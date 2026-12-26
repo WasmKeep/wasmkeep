@@ -95,8 +95,6 @@ mod app_delete;
 mod apps;
 #[path = "assets.rs"]
 mod assets;
-#[path = "assets_deploy.rs"]
-mod assets_deploy;
 #[path = "batched.rs"]
 mod batched;
 #[path = "blobs.rs"]
@@ -978,9 +976,6 @@ async fn start_node_pooled(
     // A start that met a removal watches the absent key the client's
     // request budget longer: scaled to these timings.
     cluster.after_removal_wait = Some(Duration::from_millis(2_500));
-    // Restores wait for calls sent before an upgrade: none here, but in the
-    // test of that wait (`incarnations.rs`).
-    cluster.incarnations_settle = Some(Duration::ZERO);
     // Nor does a restored actor, but in the tests of it (`restore_wait.rs`).
     cluster.restore_wait = Some(Duration::ZERO);
     // Off unless a test asks (`failover_wait.rs`): every other test sees
@@ -1414,9 +1409,6 @@ struct Flaky {
     listed_aged: Arc<std::sync::Mutex<Option<(String, Duration)>>>,
     inner: Arc<dyn ObjectStore>,
     down: Arc<AtomicBool>,
-    /// Heartbeats (`nodes/`) are written without the capability word
-    /// `handoff`, as a node of an older version writes them (ADR 0027).
-    no_handoff_word: Arc<AtomicBool>,
     /// Hold only the advertised load constant while leases keep renewing.
     /// Placement tests use this to separate observed from live capacity.
     frozen_node_load: std::sync::Mutex<Option<String>>,
@@ -1604,7 +1596,6 @@ impl Flaky {
             block_alarm_deletes: tokio::sync::watch::channel(false).0,
             alarm_deletes_sent: Arc::default(),
             hold_next_alarm_delete: Arc::default(),
-            no_handoff_word: Arc::default(),
             frozen_node_load: std::sync::Mutex::default(),
             lease_gets: Arc::default(),
             hold_lease_get_at: Arc::default(),
@@ -1798,21 +1789,6 @@ impl ObjectStore for Flaky {
         mut opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
         self.check()?;
-        let payload = if location.as_ref().starts_with("nodes/")
-            && self.no_handoff_word.load(Ordering::SeqCst)
-        {
-            let body = String::from_utf8(bytes::Bytes::from(payload).to_vec()).unwrap();
-            let words: Vec<String> = body
-                .split('\n')
-                .map(|line| {
-                    let kept: Vec<&str> = line.split(' ').filter(|w| *w != "handoff").collect();
-                    kept.join(" ")
-                })
-                .collect();
-            object_store::PutPayload::from(words.join("\n"))
-        } else {
-            payload
-        };
         let payload = if location.as_ref().starts_with("nodes/") {
             let frozen = self.frozen_node_load.lock().unwrap();
             if let Some(load) = frozen.as_ref() {

@@ -867,29 +867,6 @@ impl Report {
                 ));
             }
         }
-        // ADR 0035: an app whose live nodes differ on `recorded-head`
-        // cannot enable the format, and if it did, refuses service.
-        let mut by_app: std::collections::BTreeMap<&str, (Vec<&str>, Vec<&str>)> =
-            std::collections::BTreeMap::new();
-        for n in self.live() {
-            let e = by_app.entry(n.info.app.as_str()).or_default();
-            if n.info.can_recorded_head {
-                e.0.push(n.info.id.as_str());
-            } else {
-                e.1.push(n.info.id.as_str());
-            }
-        }
-        for (app, (with, without)) in by_app {
-            if !with.is_empty() && !without.is_empty() {
-                out.push(format!(
-                    "{app}: live nodes differ on the recorded-head ownership format: {} {} not \
-                     support it; upgrade them before `wasmkeep app format --enable` (ADR 0035), \
-                     and if it is enabled already, the app is refused service meanwhile",
-                    without.join(", "),
-                    if without.len() == 1 { "does" } else { "do" }
-                ));
-            }
-        }
         // Beyond the skew nodes allow each other (the default timings).
         let skew = wasmkeep_server::LeaseConfig::default_safe().max_skew_ms();
         let ahead: Vec<String> = self
@@ -1476,7 +1453,9 @@ mod tests {
             1_000,
         )
         .unwrap()
-        .with_app(app);
+        .with_app(app)
+        .with_place(true);
+        m.set_witness_enabled(true);
         let m = if tls {
             m.with_cluster_tls(format!("https://{id}:7443"), vec![[0xab; 32]])
         } else {
@@ -2400,25 +2379,17 @@ mod tests {
                 "{i}"
             );
         }
-        // Each version's manifest format, and each node's capability words.
+        // Each version's manifest format, and each node's words: those that not
+        // every node says.
         assert_eq!(j["apps"][0]["manifest_format"], 3);
         assert_eq!(j["apps"][1]["manifest_format"], 1);
-        let words = j["nodes"][0]["words"].as_array().unwrap();
-        for w in [
-            "flush",
-            "rate_limits",
-            "restore",
-            "actor-restore",
-            "recorded-head",
-        ] {
-            assert!(words.iter().any(|x| x == w), "{w} in {words:?}");
-        }
+        assert_eq!(
+            j["nodes"][0]["words"],
+            serde_json::json!(["place", "witness"])
+        );
         let text = r.to_text();
         assert!(text.contains("WORDS") && text.contains("FORMAT"), "{text}");
-        assert!(
-            text.contains("flush rate_limits restore actor-restore recorded-head"),
-            "{text}"
-        );
+        assert!(text.contains("place witness"), "{text}");
         assert_eq!(j["apps"][0]["actors"], 5);
         assert_eq!(j["apps"][1]["actors"], Value::Null);
         assert_eq!(j["apps"][0]["front"], true);

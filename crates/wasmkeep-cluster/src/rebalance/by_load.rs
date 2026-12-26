@@ -427,7 +427,6 @@ pub fn decide<'a>(
                 && n.drain == Some(DrainState::Serving)
                 && !n.drain_requested
                 && n.reachable
-                && n.can_take
                 && n.serving_for.is_some_and(|t| t >= rebalance.settle)
                 && has_room(n.load)
                 && !n.failed

@@ -33,23 +33,16 @@ pub(super) fn peer(app: &str) -> Peer {
         tls: None,
         app: app.into(),
         drain: None,
-        can_take: true,
-        can_handoff: true,
-        can_end: true,
-        can_blobs: true,
         instance: None,
         can_place: false,
         can_load_moves: false,
-        can_incarnations: false,
         believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
         version: String::new(),
         can_witness: false,
-        can_witness_landings: false,
         sealed_seen: None,
-        can_witness_open: false,
         witness_store: None,
         serving_since: None,
     }
@@ -456,68 +449,6 @@ async fn a_forwarder_of_several_apps_without_the_secret_does_not_forward_unsigne
             .await
             .is_ok()
     );
-}
-
-#[tokio::test]
-async fn a_live_node_without_multi_app_makes_several_apps_not_ready() {
-    let b = node_of_several("b").await;
-    b.load_secret().await;
-    let n = |id: &str, multi: bool| NodeInfo {
-        id: id.into(),
-        address: "http://x".into(),
-        version: "0".into(),
-        written_at_ms: 0,
-        app: "t/default".into(),
-        cluster_address: None,
-        tls_pins: Vec::new(),
-        drain: None,
-        reads_secrets: false,
-        can_take: true,
-        can_front: true,
-        can_handoff: true,
-        can_end: true,
-        can_flush: true,
-        can_rate_limits: true,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: true,
-        can_actor_restore: true,
-        instance: None,
-        lease: None,
-        load: None,
-        can_recorded_head: true,
-        can_multi_app: multi,
-        can_place: false,
-        can_apart: false,
-        can_genfloor: false,
-        can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
-        can_wasi3: false,
-        can_pool_total: false,
-        can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
-        can_sealed_state: false,
-        sealed_state: None,
-        pool_claims: Default::default(),
-        witness_store: None,
-        can_trace: false,
-        process: None,
-    };
-    b.note_multi_app(&[n("a", true), n("old", false)]);
-    assert_eq!(b.multi_app_missing(), ["old"]);
-    let why = b.multi_app_reason().expect("not ready");
-    assert!(why.contains("multi-app"), "{why}");
-    b.note_multi_app(&[n("a", true)]);
-    assert!(b.multi_app_missing().is_empty());
 }
 
 /// Outbound (ADR 0038, section 5): an answer or a relayed socket from a

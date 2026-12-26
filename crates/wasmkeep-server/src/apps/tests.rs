@@ -425,33 +425,6 @@ pub(super) async fn finalized(store: &Arc<dyn ObjectStore>) {
         .unwrap();
 }
 
-/// Format 8 goes through the one gate (ADR 0043, section 2): every live node
-/// announcing `apart`.
-#[tokio::test]
-async fn format_8_needs_apart_on_every_live_node() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    finalized(&store).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
-    let mut m = two_classes();
-    m.placing.apart.insert("chat".into(), "counter".into());
-    let every = "take front handoff ends flush rate_limits assets blobs";
-    let with = format!("{every} apart");
-    heartbeat(&store, "n", &with).await;
-    app.check_readers(&m).await.unwrap();
-    heartbeat(&store, "old", every).await;
-    let e = app.check_readers(&m).await.unwrap_err();
-    assert!(
-        matches!(&e, DeployError::NodesWithoutApart { nodes, .. } if nodes == "old"),
-        "{e}"
-    );
-    assert!(e.to_string().contains("manifest format 8"), "{e}");
-    // Without the keys the version is not format 8, and the wordless node
-    // reads it as before.
-    app.check_readers(&two_classes()).await.unwrap();
-    heartbeat(&store, "old", &with).await;
-    app.check_readers(&m).await.unwrap();
-}
-
 /// ADR 0043, section 5: every deploy, and a rollback with it, is refused in an
 /// app below 0.19 with state or a registered node; one of an app that holds
 /// nothing else than a deploy is judged on the floor it is about to give it. What
@@ -520,36 +493,6 @@ pub(super) async fn heartbeat(store: &Arc<dyn ObjectStore>, id: &str, words: &st
         .unwrap();
 }
 
-/// Format 5 needs `flush` and inherits the reader checks of formats 4
-/// (`ends`) and 3 (`front`), even without an idle limit or a front.
-#[tokio::test]
-async fn format_5_needs_flush_and_every_word_below_it() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    finalized(&store).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
-    let mut m = two_classes();
-    m.batched.insert("chat".into());
-    app.check_readers(&m).await.unwrap();
-    heartbeat(&store, "n", "take front handoff ends flush").await;
-    app.check_readers(&m).await.unwrap();
-    heartbeat(&store, "n", "take front handoff ends").await;
-    let e = app.check_readers(&m).await.unwrap_err();
-    assert!(
-        matches!(&e, DeployError::NodesWithoutFlush { nodes, .. } if nodes == "n"),
-        "{e}"
-    );
-    assert!(e.to_string().contains("manifest format 5"), "{e}");
-    heartbeat(&store, "n", "take front handoff flush").await;
-    let e = app.check_readers(&m).await.unwrap_err();
-    assert!(matches!(e, DeployError::NodesWithoutEnds { .. }), "{e}");
-    heartbeat(&store, "n", "take handoff ends flush").await;
-    let e = app.check_readers(&m).await.unwrap_err();
-    assert!(matches!(e, DeployError::NodesWithoutFront { .. }), "{e}");
-    // Strict classes only: format 1, read by every node as before.
-    heartbeat(&store, "n", "take").await;
-    app.check_readers(&two_classes()).await.unwrap();
-}
-
 #[test]
 fn rate_limits_manifest_identity_and_legacy_bytes() {
     let mut m = two_classes();
@@ -570,28 +513,6 @@ fn rate_limits_manifest_identity_and_legacy_bytes() {
     }
     m.limits.clear();
     assert_eq!(m.format(), old);
-}
-
-#[tokio::test]
-async fn rate_limits_require_capable_readers() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    finalized(&store).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
-    let mut m = two_classes();
-    m.limits.insert(
-        "login".into(),
-        limits::Policy::parse("/login", "ip", None, "1/s", 1).unwrap(),
-    );
-    heartbeat(&store, "old", "take front ends flush").await;
-    assert!(
-        app.check_readers(&m)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("rate_limits")
-    );
-    heartbeat(&store, "old", "take front ends flush rate_limits").await;
-    app.check_readers(&m).await.unwrap();
 }
 
 #[test]

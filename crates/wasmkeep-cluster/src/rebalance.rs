@@ -110,8 +110,6 @@ pub struct Peer<'a> {
     /// How long this node has seen it `serving` without a break, on its
     /// own monotonic clock; `None` if it is not serving now.
     pub serving_for: Option<Duration>,
-    /// It answers take calls.
-    pub can_take: bool,
     /// Its load, if fresh.
     pub load: Option<RoomLoad>,
     /// A rebalance move to it failed within a heartbeat horizon, or it is
@@ -276,7 +274,7 @@ pub fn decide<'a>(
             Some(Skip::Busy)
         } else if h.taken.is_some_and(|t| t < settings.stay) {
             Some(Skip::Stay)
-        } else if !p.can_take || p.serving_for.is_none_or(|s| s < settings.settle) {
+        } else if p.serving_for.is_none_or(|s| s < settings.settle) {
             Some(Skip::Settling)
         } else if !has_room(p.load) {
             Some(Skip::NoRoom)

@@ -408,7 +408,6 @@ an app is created. The switch is per app, one way, and made only with
 the app stopped
 ([the recorded-head ownership format](cluster-upgrades.md#the-recorded-head-ownership-format)).
 `wasmkeep app format --enable` refuses, writing nothing, while a
-registered node of the app does not announce `recorded-head`, while a
 node of the app is live, and within 40 s of the last one stopping.
 
 - **A new app** runs it before its first node starts, before or after

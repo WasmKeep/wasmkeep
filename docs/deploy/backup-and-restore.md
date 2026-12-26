@@ -495,11 +495,7 @@ deploy checks. The archive and target must have disjoint bucket/prefix locations
 Both use the `AWS_*` environment, unless `--from-env` gives the archive its own
 (below).
 
-All app nodes, including offline ones still listed under `nodes/`, must
-advertise the `restore` word on their heartbeat capability line. The version
-line remains the binary version, unchanged. Older builds without that
-capability must be stopped and upgraded before restarting. `--force` bypasses
-this capability check and permits a partial undo backup, with an explicit
+`--force` permits a partial undo backup, with an explicit
 warning naming every actor the undo cannot recover. It never permits a live
 app node, a tombstone, or a partial selected run (except the pinned partial
 undo run, again requiring `--force`).
@@ -644,7 +640,7 @@ never from a node's clock or the operator's:
   long ago has nothing left to wait for.
 - **The listing proves nothing**: an object under `nodes/` this version cannot
   read, a heartbeat that names no app (the oldest format), a node of the app
-  without a node lease or the `restore` capability, or `--force`. The command
+  without a node lease, or `--force`. The command
   then also waits 41 seconds after the bucket stored the restore fence, and checks the nodes again.
 
 After the wait the command lists `nodes/` again. If one of those objects

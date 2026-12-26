@@ -755,7 +755,7 @@ Usage: `wasmkeep app delete [OPTIONS] --app <APP> --bucket <BUCKET>`
 
 #### `wasmkeep app format`
 
-Show the app's ownership-format setting (ADR 0035): version 1 records, the recorded-head format enabled, or an unreadable setting; with --enable, switch the app to the recorded-head format, one way, once every registered node of it announces `recorded-head` and none runs it
+Show the app's ownership-format setting (ADR 0035): version 1 records, the recorded-head format enabled, or an unreadable setting; with --enable, switch the app to the recorded-head format, one way, once no node runs it
 
 Usage: `wasmkeep app format [OPTIONS] --app <APP> --bucket <BUCKET>`
 
@@ -763,4 +763,4 @@ Usage: `wasmkeep app format [OPTIONS] --app <APP> --bucket <BUCKET>`
 |---|---|---|
 | `--app <APP>` |  | The app, TENANT/APP |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
-| `--enable` |  | Enable the recorded-head format (cannot be undone): refused while a registered node of the app does not announce `recorded-head`, while one runs the app, and within the late-write window after the last stopped |
+| `--enable` |  | Enable the recorded-head format (cannot be undone): refused while a node runs the app, and within the late-write window after the last stopped |

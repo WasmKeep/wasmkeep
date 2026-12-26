@@ -234,23 +234,16 @@ async fn sender(base: &str) -> Arc<Cluster> {
             tls: None,
             app: "t/default".into(),
             drain: None,
-            can_take: true,
-            can_handoff: true,
-            can_end: true,
-            can_blobs: true,
             instance: None,
             can_place: false,
             can_load_moves: false,
-            can_incarnations: false,
             believed_until_ms: u64::MAX,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
             seen: None,
             version: String::new(),
             can_witness: false,
-            can_witness_landings: false,
             sealed_seen: None,
-            can_witness_open: false,
             witness_store: None,
             serving_since: None,
         },
@@ -350,84 +343,38 @@ async fn a_call_sends_these_bytes() {
     assert_eq!(redact(&raw, &base, Some(&nonce)), GOLDEN_CALL, "{raw}");
 }
 
-/// The caller's incarnation goes only to a node that announces it takes
-/// one, signed as the last line; to any other the call is, byte for byte,
+/// The caller's incarnation is signed as the last line. A call without one is
 /// the one of [`a_call_sends_these_bytes`].
 #[tokio::test]
-async fn the_callers_incarnation_is_signed_and_sent_to_a_node_that_takes_it() {
+async fn the_callers_incarnation_is_signed_and_sent() {
     let target = ActorAddress::new("t", "room", "a b").unwrap();
     let chain = [
         ActorAddress::new("t", "room", "one").unwrap(),
         ActorAddress::new("t", "room", "caller").unwrap(),
     ];
-    for takes in [false, true] {
-        let (base, captured) = recorder().await;
-        let me = sender(&base).await;
-        me.peers
-            .write()
-            .unwrap()
-            .get_mut("owner")
-            .unwrap()
-            .can_incarnations = takes;
-        let req = Request::post("/inner?x=1")
-            .header("x-guest", "kept")
-            .header(CALLER, "t/room/caller")
-            .header(CALLER_INCARNATION, "0123456789abcdef.7")
-            .body(http_body_util::Full::new(bytes::Bytes::from_static(
-                b"payload",
-            )))
-            .unwrap();
-        me.call("owner", &target, &chain, req).await.unwrap();
-        let raw = captured.take();
-        let (ts, nonce, hash, mac) = fields(header(&raw, INTERNAL));
-        if !takes {
-            assert_eq!(redact(&raw, &base, Some(&nonce)), GOLDEN_CALL, "{raw}");
-            continue;
-        }
-        assert_eq!(header(&raw, CALLER_INCARNATION), "0123456789abcdef.7");
-        let msg = format!(
-            "wasmkeep-call v4\n{ts}\n{nonce}\nowner\nPOST\n/actor/room/a%20b/inner?x=1\n{hash}\n\
-             x-wasmkeep-caller:t/room/caller\n\
-             x-wasmkeep-chain:t/room/one\n\
-             x-wasmkeep-chain:t/room/caller\n\
-             x-wasmkeep-app:t/default\n\
-             x-wasmkeep-caller-incarnation:0123456789abcdef.7\n"
-        );
-        assert_eq!(mac, hmac_hex(SECRET, &msg));
-    }
-}
-
-/// A view that says a node does not take the caller's incarnation is
-/// believed while the heartbeat it rests on is: past that, the call is not
-/// sent without it. One that carries none goes as before.
-#[tokio::test]
-async fn an_old_view_never_takes_the_callers_incarnation_out_of_a_call() {
-    let target = ActorAddress::new("t", "room", "a").unwrap();
-    for (age_ms, carries, sent) in [
-        (0, true, true),
-        (60_000, true, false),
-        (60_000, false, true),
-    ] {
-        let (base, captured) = recorder().await;
-        let me = sender(&base).await;
-        me.peers
-            .write()
-            .unwrap()
-            .get_mut("owner")
-            .unwrap()
-            .believed_until_ms = now_ms() + 30_000 - age_ms;
-        let mut req = Request::post("/")
-            .header(CALLER, "t/room/caller")
-            .body(http_body_util::Full::new(bytes::Bytes::new()))
-            .unwrap();
-        if carries {
-            req.headers_mut()
-                .insert(CALLER_INCARNATION, "0123456789abcdef.7".parse().unwrap());
-        }
-        let answer = me.call("owner", &target, &[], req).await;
-        assert_eq!(answer.is_ok(), sent, "{age_ms} {carries}: {answer:?}");
-        assert_eq!(captured.0.lock().unwrap().len(), usize::from(sent));
-    }
+    let (base, captured) = recorder().await;
+    let me = sender(&base).await;
+    let req = Request::post("/inner?x=1")
+        .header("x-guest", "kept")
+        .header(CALLER, "t/room/caller")
+        .header(CALLER_INCARNATION, "0123456789abcdef.7")
+        .body(http_body_util::Full::new(bytes::Bytes::from_static(
+            b"payload",
+        )))
+        .unwrap();
+    me.call("owner", &target, &chain, req).await.unwrap();
+    let raw = captured.take();
+    let (ts, nonce, hash, mac) = fields(header(&raw, INTERNAL));
+    assert_eq!(header(&raw, CALLER_INCARNATION), "0123456789abcdef.7");
+    let msg = format!(
+        "wasmkeep-call v4\n{ts}\n{nonce}\nowner\nPOST\n/actor/room/a%20b/inner?x=1\n{hash}\n\
+         x-wasmkeep-caller:t/room/caller\n\
+         x-wasmkeep-chain:t/room/one\n\
+         x-wasmkeep-chain:t/room/caller\n\
+         x-wasmkeep-app:t/default\n\
+         x-wasmkeep-caller-incarnation:0123456789abcdef.7\n"
+    );
+    assert_eq!(mac, hmac_hex(SECRET, &msg));
 }
 
 /// A call is sent only while this node holds its caller, checked once it is
@@ -488,48 +435,6 @@ fn a_call_may_start_until_its_sender_gave_up() {
         assert!(by.passed_at(at + more, 0), "{ts}: the steady clock");
         assert!(by.passed_at(at, wall + 1), "{ts}: the wall clock");
     }
-}
-
-/// The gate of `actor restore` opens once every node has announced the word
-/// for as long as a call sent by a view from before may still run.
-#[tokio::test]
-async fn the_gate_waits_for_the_views_and_the_calls_of_the_other_nodes() {
-    let me = sender("http://unused").await;
-    let node = |id: &str, word: bool| {
-        let words = if word { "take incarnations" } else { "take" };
-        let body = format!(
-            "wasmkeep-node 3\nlive i\n1\n{id}\nhttp://{id}\n0.18.0\nt/default\n\n\nserving\n\n{words}\n"
-        );
-        NodeInfo::decode(body.as_bytes()).unwrap()
-    };
-    let settle = me.incarnations_settle();
-    // The oldest view another node may act on, by a clock behind this one's,
-    // then the longest a call sent by it may wait before it runs.
-    let view = me.heartbeat_horizon_ms + me.lease_config.max_skew_ms();
-    assert_eq!(settle, Duration::from_millis(view) + FORWARD_TIMEOUT);
-    assert_eq!(super::actor_restore_settle(), Duration::from_secs(41));
-
-    let mut since = super::AnnouncedSince::default();
-    let (a, old, new) = (node("a", true), node("b", false), node("b", true));
-    let both = [a.clone(), new];
-    let start = tokio::time::Instant::now();
-    since.note(&[a.clone(), old.clone()], "t/default", start);
-    // Known by the gate's own listing alone: not yet.
-    let upgraded = start + settle * 2;
-    assert_eq!(since.settled(&both, settle, upgraded), None);
-    since.note(&both, "t/default", upgraded);
-    let last = upgraded + settle - Duration::from_millis(1);
-    since.note(&both, "t/default", last);
-    assert_eq!(since.settled(&both, settle, last), Some(false));
-    let open = upgraded + settle;
-    assert_eq!(since.settled(&both, settle, open), Some(true));
-    // Put back to the older version, then upgraded again: from the start.
-    since.note(&[a, old], "t/default", open);
-    since.note(&both, "t/default", open);
-    assert_eq!(since.settled(&both, settle, open), Some(false));
-    // Another app's nodes do not count.
-    since.note(&both, "t/other", open);
-    assert_eq!(since.settled(&both, settle, open), None);
 }
 
 /// A hello from `me` to `owner`.

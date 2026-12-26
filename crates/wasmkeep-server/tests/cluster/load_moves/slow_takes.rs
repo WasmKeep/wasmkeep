@@ -12,19 +12,25 @@ use super::*;
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sender_does_not_count_an_actor_it_is_giving_away() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // Longer above its share than b takes to fill: a's moves toward b before that
+    // would count here.
+    let patient = |c: &mut ActorConfig| {
+        let settings = &mut c.cluster.as_mut().unwrap().load_move_settings;
+        settings.as_mut().unwrap().above_for = Duration::from_secs(4);
+    };
     let dirs = [
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
     ];
-    let a = load_node("a", dirs[0].path(), &store, true).await;
+    let a = configured("a", dirs[0].path(), &store, true, patient).await;
     let on_a = names("a", 5);
     fill(&a, "a", &on_a).await;
-    let b = load_node("b", dirs[1].path(), &store, true).await;
+    let b = configured("b", dirs[1].path(), &store, true, patient).await;
     settle().await;
     let on_b = names("b", 4);
     fill(&b, "b", &on_b).await;
-    let c = load_node("c", dirs[2].path(), &store, true).await;
+    let c = configured("c", dirs[2].path(), &store, true, patient).await;
     c.service.hold_takes_for_tests(true);
     eventually("a gives its two, b its one", async || {
         starts(&[&a]) == 2 && starts(&[&b]) >= 1

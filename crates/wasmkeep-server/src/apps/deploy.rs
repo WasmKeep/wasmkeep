@@ -804,7 +804,7 @@ impl AppRef {
         }
         if !unchanged {
             self.check_readers(&manifest).await?;
-            self.check_imports(Some(runtime), &imports, &kept).await?;
+            self.check_imports(&imports, &kept).await?;
         }
         if !unchanged && !plan(&diff) {
             return Err(DeployError::Stopped);
@@ -1248,7 +1248,7 @@ impl AppRef {
         if back.front.is_some() {
             kept.push((previous.clone(), FRONT.to_owned()));
         }
-        self.check_imports(None, &[], &kept).await?;
+        self.check_imports(&[], &kept).await?;
         let mut copies: Vec<(String, String)> = kept
             .into_iter()
             .map(|(from, class)| (from, format!("{class}.wasm")))

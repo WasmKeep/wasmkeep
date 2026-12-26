@@ -581,24 +581,6 @@ async fn run_app(
     }
 }
 
-/// The live nodes on the bucket `prefix` that do not announce `multi-app`
-/// (ADR 0038, section 10): a process listing a second app refuses to start
-/// while any is found.
-pub async fn nodes_without_multi_app(
-    store: Arc<dyn object_store::ObjectStore>,
-    prefix: &str,
-) -> Result<Vec<String>, String> {
-    // The one helper every writer asks (ADR 0043, section 2), over every
-    // app's live nodes: the process serves several.
-    Ok(crate::apps::Readers::read_prefix(store, prefix)
-        .await
-        .map_err(|e| match e {
-            crate::apps::DeployError::Bucket(e) => e,
-            e => e.to_string(),
-        })?
-        .without_on_prefix(&["multi-app"]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

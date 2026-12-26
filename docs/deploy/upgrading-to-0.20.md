@@ -7,12 +7,27 @@ This page covers the upgrade from 0.19 to 0.20. The previous page is
 for what older versions left. An app that was not finalized at 0.19 is refused, and nothing is written.
 From 0.19.0, go to 0.19.1 or later first.
 
-What to change in your own code, scripts and alerts is in the changelog, under breaking changes. This page
-is about the nodes and the bucket.
+Your components run on 0.20 as they are. What changes in your code when you build it with the SDK of 0.20 is in the
+[notes of 0.20](../../CHANGELOG.md), by language. This page is about the nodes, the bucket and the commands.
+
+**Look at each line of this table before the first node:**
+
+| What | What changes | Are you concerned? |
+| --- | --- | --- |
+| [Apps that are not finalized at 0.19](#the-order) | A node, a server and a command that writes refuse them | Every app in a bucket, also one that no node serves |
+| [A data directory from before 0.4](#what-only-019-can-still-do) | 0.20 does not start over it | It has a folder `actors/TENANT/` |
+| [`cluster records backfill`](#what-only-019-can-still-do) | It is gone | You want the last objects of actors that ended before 0.15 removed |
+| [`cluster verify`](operating.md#2-a-cluster-verify) | It ends with 3, not 0, while writes may be on the disk of a live witness only | A job looks at its exit code, and a class is `peer-held` |
+| [`cluster status`](#while-both-versions-run) | It shows six words at most for a node, not all | A script looks for one, such as `restore-wait` |
+| `cluster upgrade status --json` | `too_old` in place of `markers` | A script reads it |
+| Alerts and dashboards | `wasmkeep_node_lease_removals_total` has no `outcome="blocked"`; [the reason](../monitoring.md) for an app that a node may not serve has another text | You match one of them |
+| [The hold of a sharded map](backup-and-restore.md#a-sharded-key-value-store-hold-then-check) (preview) | A deploy with the `wasmkeep` of 0.20 lifts it only with `--lift-hold`. One of 0.19 still lifts it by leaving it out | An app has a map. Upgrade no node while one is held |
+| [The operator of a sharded map](../kv-and-queues.md#the-operator-of-a-map) (preview) | Go, Python, C and Zig have no `repair` of their own any more. It has to be there before a restore | An app has a map. Deploy it with the map |
+| A restore of the whole app | Each actor notices it, if both the command and the nodes are of 0.20 | You restore apps whose actors count something: do it after step 6 |
 
 ## The order
 
-1. **Finalize every app at 0.19,** with the `wasmkeep` of 0.19 (0.19.1 or later), once every node runs it:
+1. **Go through the table above, and finalize every app at 0.19,** with the `wasmkeep` of 0.19 (0.19.1 or later), once every node runs it:
 
    ```bash
    wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX         # says what it would do
@@ -69,3 +84,12 @@ harmless. If you want them removed, run it on 0.19, for each app
 
 **An app in the bucket layout from before 0.4.** 0.20 refuses it as too old, like any app that was not finalized
 at 0.19.
+
+## While both versions run
+
+`actor restore` works, with the command of either version. For an actor that a node of 0.19 holds, it can
+wait up to 41 s after that node started, as before; a node of 0.20 carries it out at once. A restored actor waits
+31 s before it runs again, on both.
+
+The `cluster status` of 0.20 shows fewer words for every node: only those that a setting, a missing listener or a
+missing key can take away. Every node of 0.19 or later has the others.

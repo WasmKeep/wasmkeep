@@ -77,7 +77,6 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         prefix,
         attempts,
     } = crate::open_bucket_watched(&bucket)?;
-    let several = entries.len() > 1;
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: base.max_instances,
         cpu_budget: std::time::Duration::from_millis(base.cpu_budget_ms),
@@ -124,22 +123,6 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
     let cache = ComponentCache::new(runtime.clone(), &base.cache_dir)?;
     let rt = wasmkeep_cli::serving_runtime()?;
     let _entered = rt.enter();
-    // Before a second app is enabled anywhere, every live node must run a
-    // version that knows it (ADR 0038, section 10).
-    if several {
-        let older = rt
-            .block_on(wasmkeep_server::nodes_without_multi_app(
-                Arc::clone(&store),
-                &prefix,
-            ))
-            .map_err(|e| anyhow::anyhow!("reading the cluster's heartbeats: {e}"))?;
-        anyhow::ensure!(
-            older.is_empty(),
-            "nodes of an older version are live in this cluster ({}): upgrade every node, \
-             offline ones included, before serving several apps in one process",
-            older.join(", ")
-        );
-    }
     let supervisor = match file.process.id.as_deref() {
         Some(name) => wasmkeep_server::Supervisor::named(name),
         None => wasmkeep_server::Supervisor::new(),

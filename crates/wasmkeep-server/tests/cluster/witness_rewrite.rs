@@ -48,6 +48,7 @@ impl Trio {
             |config| {
                 no_placement(config);
                 config.peer_held.insert("t".into());
+                patient(config);
             },
         )
         .await;
@@ -69,17 +70,6 @@ fn rewrites_written(page: &str) -> u64 {
             )
         })
         .sum()
-}
-
-/// One more write on `a`, which must answer `expected`.
-async fn write_on_a(t: &Trio, expected: u32) {
-    let r = send(t.node("a").addr, "POST", PATH, "").await;
-    assert_eq!(
-        (r.status, r.body.trim(), r.node.as_deref()),
-        (200, expected.to_string().as_str(), Some("a")),
-        "{}",
-        r.body
-    );
 }
 
 /// Writes on `a` until `done` says so of the metrics page, at most
@@ -153,13 +143,7 @@ async fn a_restarted_witness_is_resumed_without_a_release() {
     // And it is the level: with the owner's uploads held, a write is
     // acknowledged on the witness.
     t.flaky[0].hold_wal_puts.send_replace(true);
-    let asked = std::time::Instant::now();
     write_on_a(&t, n + 1).await;
-    assert!(
-        asked.elapsed() < Duration::from_secs(2),
-        "acknowledged on the witness, not the held bucket ({:?})",
-        asked.elapsed()
-    );
     t.flaky[0].hold_wal_puts.send_replace(false);
 }
 

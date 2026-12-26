@@ -27,10 +27,8 @@ to list every upload that it answered, as
 
 An app uses it only after `wasmkeep app format --enable`
 ([how](../cluster-upgrades.md#the-recorded-head-ownership-format)). The switch
-goes one way. The command writes nothing unless:
-
-- every registered node of the app announces `recorded-head`;
-- none of them is live, and the last one wrote its lease more than 40 s ago.
+goes one way. The command writes nothing unless no node of the app is live, and the
+last one wrote its lease more than 40 s ago.
 
 Then it creates `formats/<tenant>/<app>/recorded-head` with exactly this body:
 
@@ -42,8 +40,7 @@ No object means off. Any other body stops the app. Neither a deploy, nor
 `app delete`, nor `deploy --recreate`, nor a restore changes this object.
 
 A node reads the object once for each period in which its lease is valid without a
-lapse, before the first acquisition. If it is on, every live node of the app must
-announce `recorded-head`, or the node takes no actor. An
+lapse, before the first acquisition. An
 answer that comes after a lapse is not used. "On" is never replaced by "off".
 
 A node that finds a record in version 2, in an app whose setting reads "off",
@@ -235,7 +232,6 @@ must then find a lost write.
 | The taker crashes before its restore is proven | The record still has the head | sim `crash_in_each_unverified_acquisition_window_keeps_the_floor` |
 | A holder crashes after it wrote | The head counts as a minimum only | sim `writing_and_parked_crashes_do_not_turn_lower_bounds_into_complete_heads` |
 | A restored actor changes hands | The record names the new position | `a_replacement_is_the_recorded_head`, sim `replacement_records_new_position_not_historical_source` |
-| A live node does not know the format | The app is refused | `an_enabled_app_refuses_service_beside_an_incapable_peer` |
 | The setting, a delete and a new start | The setting decides the version, and survives | `the_app_format_setting_decides_the_record_version`, sim `format_survives_rollback_replacement_and_recreate` |
 | Two reads of the setting answer in the wrong order | The older answer is dropped | `an_older_answer_does_not_replace_the_format_read_since` |
 | Another object under a segment's key | A conflict, not a landing | `other_bytes_at_the_segment_key_stay_a_conflict` |

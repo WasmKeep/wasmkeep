@@ -343,8 +343,8 @@ pub fn next_cursor(
 }
 
 /// Whether node `me` is the one that collects: the lowest id among the
-/// `live` nodes that may collect (serving the app, not draining, announcing
-/// the capability word `ends`), itself included.
+/// `live` nodes that may collect (serving the app, not draining), itself
+/// included.
 pub fn collects<'a>(me: &str, live: impl IntoIterator<Item = &'a str>) -> bool {
     live.into_iter().all(|other| other >= me)
 }

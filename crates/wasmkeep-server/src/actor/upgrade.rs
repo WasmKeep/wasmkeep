@@ -196,7 +196,6 @@ impl ActorService {
                 serving = peer.as_ref().is_some_and(|p| p.drain == Some(wasmkeep_cluster::membership::DrainState::Serving)),
                 drain_requested = peer.as_ref().is_some_and(|p| p.drain_requested),
                 reachable = peer.as_ref().is_some_and(|p| p.reachable),
-                answers_takes = peer.as_ref().is_some_and(|p| p.can_take),
                 backed_off,
                 has_room = wasmkeep_cluster::rebalance::has_room(room),
                 "socket: its home cannot be asked to take the spread actor now; woken here"
@@ -552,10 +551,7 @@ impl ActorService {
                             Held::Answer(response) => return response,
                             Held::Forward { .. } => {}
                         }
-                        // A hand-off this node does not send (the peer is
-                        // of an older version) says nothing of the peer.
-                        let sent = !crate::cluster::never_forward(&req)
-                            && (opener == Opener::Outside || cluster.can_handoff(&peer));
+                        let sent = !crate::cluster::never_forward(&req);
                         let Some(permit) = self.session_for(&req) else {
                             crate::metrics::refused(crate::metrics::Refusal::Capacity);
                             return crate::cluster::unavailable(

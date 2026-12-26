@@ -136,14 +136,6 @@ async fn an_older_node_holds_back_the_finalize_and_a_gated_deploy() {
         }
     );
     assert_eq!(floor_record(&store).await, Some(floor::encode(before)));
-    // So is a deploy that needs a word the older node does not announce.
-    let e = app.deploy_changes(&rt, batched()).await.unwrap_err();
-    assert!(
-        matches!(&e, DeployError::NodesWithoutFlush { nodes, .. } if nodes == "old"),
-        "{e}"
-    );
-    assert!(app.current().await.unwrap().is_none(), "nothing deployed");
-
     // The older node stops: the finalize is accepted and writes the
     // floor, exactly as 0.8.1 reads it.
     lease_of(&store, "old", &previous, "released", "take front ends").await;
@@ -158,20 +150,14 @@ async fn an_older_node_holds_back_the_finalize_and_a_gated_deploy() {
 
     // An older node that was starting while the floor was written and
     // read it before the write (its lease written directly: section 8,
-    // phase 5): the second listing reports it, the floor stays, and the
-    // gated deploy stays refused while it is live.
+    // phase 5): the second listing reports it, and the floor stays.
     lease_of(&store, "late", &previous, "live", "take front ends").await;
     let listed = confirm().await;
     let late: Vec<&str> = listed.late.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(late, ["late"]);
     assert_eq!(status().await.state, State::BelowFloor);
     assert_eq!(floor_record(&store).await, Some(floor::encode(this)));
-    let e = app.deploy_changes(&rt, batched()).await.unwrap_err();
-    assert!(
-        matches!(&e, DeployError::NodesWithoutFlush { nodes, .. } if nodes == "late"),
-        "{e}"
-    );
-    // Stopped: the deploy is accepted, in the gated format.
+    // Stopped: no more to say, and a deploy is accepted.
     lease_of(&store, "late", &previous, "released", "take front ends").await;
     assert!(confirm().await.late.is_empty());
     let done = app.deploy_changes(&rt, batched()).await.unwrap();

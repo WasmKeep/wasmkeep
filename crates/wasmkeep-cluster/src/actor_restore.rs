@@ -11,16 +11,6 @@ use crate::replication::SegmentId;
 /// not know the number refuses the request and replaces nothing.
 pub const HEADER: &str = "wasmkeep-restore 3";
 
-/// The capability words every node of the app must announce before a
-/// request is written, and before one is carried out.
-pub const NEEDS: [&str; 5] = [
-    "actor-restore",
-    "blobs",
-    crate::incarnation::WORD,
-    crate::restore_wait::WORD,
-    crate::restore_state::WORD,
-];
-
 /// Validated description of a staged LTX snapshot. No credentials belong here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {

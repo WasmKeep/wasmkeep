@@ -43,8 +43,11 @@ rebuild their classes with it.
 Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first: its seven patches close faults that an
 upgrade can meet.
 
-**The next release, 0.20, is meant to make things smaller:** no new feature, and what only versions before 0.19
-need goes. It will take over an app only once that is finalized at 0.19.
+**The next release, 0.20, makes the SDKs alike, and drops what only versions before 0.19 needed.** Python, Go, C and Zig
+get files, the outside databases, several calls at once and the client of a big room, and one call has one name
+everywhere. A sharded map (preview) gets an operator that repairs it after a restore, and needs no Rust toolchain. It
+takes over an app only once that is finalized at 0.19: [upgrading to 0.20](docs/deploy/upgrading-to-0.20.md) has the
+order.
 
 The [release gates](docs/releasing.md) apply to each selected release
 commit, including relevant cluster compatibility checks. A new API,

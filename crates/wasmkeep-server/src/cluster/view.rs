@@ -945,7 +945,7 @@ impl Cluster {
     /// Whether this node runs the idle-expiry passes (ADR 0028, section
     /// 4): its lease valid, not draining, and the lowest id among itself
     /// and the live peers of its app that serve (heartbeat line 9), are not
-    /// asked to drain, are not suspected, and announce `ends`. Another node
+    /// asked to drain and are not suspected. Another node
     /// takes over once this one stops heartbeating. The same node removes the
     /// records of ended actors (ADR 0054, section 5); two that each take
     /// themselves for it are safe: each removal holds its actor.
@@ -954,10 +954,9 @@ impl Cluster {
     }
 
     /// Whether this node runs the sweep of deleted actors' files (ADR
-    /// 0030, section 5): the lowest-id live node of the app that announces
-    /// `ends` and `blobs`, as idle expiry chooses with `ends`.
+    /// 0030, section 5): the one that idle expiry chooses.
     pub(crate) fn collects_blob_sweeps(&self) -> bool {
-        self.collects(|peer| peer.can_blobs)
+        self.collects_expiry()
     }
 
     /// Whether this node removes its app's released node leases (ADR 0020,
@@ -1000,7 +999,6 @@ impl Cluster {
             **id != self.node_id
                 && peer.app == self.serves
                 && peer.drain == Some(DrainState::Serving)
-                && peer.can_end
                 && also(peer)
                 && !draining.contains(*id)
                 && !suspects.contains(*id)
@@ -1666,8 +1664,6 @@ impl Cluster {
                 })
                 .collect();
         }
-        self.note_multi_app(&nodes);
-        self.note_incarnations(all);
         let mixed = older_nodes(&self.node_id, &nodes);
         let period = u64::try_from(self.heartbeat_every.as_millis()).unwrap_or(u64::MAX);
         let logged = self
@@ -2112,7 +2108,6 @@ pub(crate) struct RebalancePeer {
     pub(crate) drain_requested: bool,
     pub(crate) reachable: bool,
     pub(crate) serving_for: Option<Duration>,
-    pub(crate) can_take: bool,
     pub(crate) load: Option<wasmkeep_cluster::placement::RoomLoad>,
     /// Its load as its last heartbeat gave it, fresh or not: it outlives
     /// that heartbeat's horizon while the view is not refreshed.
@@ -2319,7 +2314,6 @@ impl Cluster {
                 drain_requested: draining.contains(id),
                 reachable: self.address_in(peer).is_some(),
                 serving_for: peer.serving_since.map(|s| s.elapsed()),
-                can_take: peer.can_take,
                 load: peer
                     .seen
                     .as_ref()

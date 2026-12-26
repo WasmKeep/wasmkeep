@@ -180,30 +180,6 @@ async fn nodes(args: &Restore, store: &Store, prefix: &str) -> anyhow::Result<()
             .is_empty(),
         "live nodes still serve {tenant}/{app}; stop them before restoring"
     );
-    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
-        Arc::clone(store),
-        if prefix.is_empty() {
-            String::new()
-        } else {
-            format!("{prefix}/")
-        },
-    );
-    // Every registered node of the app, offline ones included, through
-    // the one test of "announces this word" (ADR 0043, section 2).
-    let registered = wasmkeep_cluster::membership::all_heartbeats(&bucket).await?;
-    let served = format!("{tenant}/{app}");
-    let lacking = wasmkeep_cluster::upgrade::without(
-        &["restore"],
-        registered.iter().filter(|n| n.app == served),
-    );
-    for node in registered.iter().filter(|n| lacking.contains(&n.id)) {
-        ensure!(
-            args.force,
-            "node {} version {} ignores restore fences (including offline nodes); upgrade or use --force after stopping it",
-            node.id,
-            node.version
-        );
-    }
     ensure!(
         optional(store, &key(prefix, &format!("apps/{tenant}/{app}/deleted")))
             .await?
@@ -311,7 +287,7 @@ async fn app_nodes(store: &Store, prefix: &str, served: &str) -> anyhow::Result<
                 true
             }
             Some(node) if serves(node, served) => {
-                nodes.complete &= node.lease.is_some() && node.can_restore;
+                nodes.complete &= node.lease.is_some();
                 true
             }
             Some(_) => false,

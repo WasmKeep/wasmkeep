@@ -2998,8 +2998,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// now (ADR 0046), to name a witness (`names_witness`) or none, or take
     /// its level back on the store its record names (as naming one): the
     /// recorded-head format, and, to name a witness or resume on one, the
-    /// gate of `wasmkeep-owner 3` read open now. What a store of a node
-    /// without `witness-open` refuses is decided at each action
+    /// gate of `wasmkeep-owner 3` read open now. Whether a store
+    /// is asked anything is decided at each action
     /// ([`crate::takeover::opens`]), never here.
     pub fn may_rewrite(&self, names_witness: bool) -> bool {
         self.recorded_head() && (!names_witness || self.witness_format())

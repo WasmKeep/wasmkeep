@@ -279,7 +279,6 @@ impl World {
                 reachable: s.reachable,
                 serving_for: (s.state == State::Serving)
                     .then(|| Duration::from_secs(now.saturating_sub(s.since))),
-                can_take: true,
                 load: Some(room),
                 failed: self.nodes[o].failed.get(n).is_some_and(|u| *u > now),
             })

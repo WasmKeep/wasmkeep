@@ -689,8 +689,6 @@ async fn node(
     cluster.lease = settings.lease;
     cluster.heartbeat = settings.heartbeat;
     cluster.placement = settings.placement;
-    // An actor restore starts without the wait after a node's start.
-    cluster.incarnations_settle = Some(Duration::ZERO);
     config.cluster = Some(cluster);
     let service = ActorService::new(runtime, config, classes).unwrap();
     let (stop, stopped) = oneshot::channel::<()>();

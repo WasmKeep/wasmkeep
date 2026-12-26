@@ -409,7 +409,7 @@ async fn recreate_is_refused_while_data_is_left() {
         "{refused:?}"
     );
     assert!(none.tombstone().await.unwrap().is_none());
-    // A live node that ignores tombstones (no `ends`): refused before the
+    // A live node of a version that may ignore tombstones: refused before the
     // tombstone.
     let other = AppRef::new(Arc::clone(&store), "", TENANT, "other");
     other
@@ -419,7 +419,6 @@ async fn recreate_is_refused_while_data_is_left() {
         )
         .await
         .unwrap();
-    // A node lease with no capability words: it ignores delete fences.
     let old = format!(
         "wasmkeep-node 3\nlive test\n{0}\nn\nhttp://127.0.0.1:9\n0.3.0\ndefault/other\n",
         now_ms()
@@ -443,7 +442,7 @@ async fn recreate_is_refused_while_data_is_left() {
     )
     .await;
     assert!(
-        matches!(&refused, Err(DeployError::Refused(m)) if m.contains("ignores")),
+        matches!(&refused, Err(DeployError::Refused(m)) if m.contains("runs only beside")),
         "{refused:?}"
     );
     assert!(other.tombstone().await.unwrap().is_none());

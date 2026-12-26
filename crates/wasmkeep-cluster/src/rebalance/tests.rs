@@ -35,7 +35,6 @@ fn peer(node: &'static str) -> Peer<'static> {
         drain_requested: false,
         reachable: true,
         serving_for: Some(S * 60),
-        can_take: true,
         load: Some(room(0, 1000, 100)),
         failed: false,
     }
@@ -122,9 +121,6 @@ fn the_settle_delay_counts_to_the_edge() {
     assert_eq!(one(&[b, peer("c")], held(e)), Err(Skip::Settling));
     b.serving_for = Some(S * 9);
     assert_eq!(one(&[b, peer("c")], held(e)), Ok("b"));
-    // A peer that does not answer take calls is never a target.
-    b.can_take = false;
-    assert_eq!(one(&[b, peer("c")], held(e)), Err(Skip::Settling));
 }
 
 #[test]

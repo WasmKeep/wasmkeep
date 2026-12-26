@@ -8,8 +8,7 @@
 //! (`wasmkeep-owner 2`), one way. Anything else refuses service.
 //!
 //! Servers and the CLI enforce it: an enabled app writes version 2
-//! records and is served only by nodes that announce `recorded-head`;
-//! `wasmkeep app format --enable` writes the setting.
+//! records; `wasmkeep app format --enable` writes the setting.
 //!
 //! [ADR 0035]: ../../../docs/adr/0035-a-recorded-head-on-hand-over.md
 

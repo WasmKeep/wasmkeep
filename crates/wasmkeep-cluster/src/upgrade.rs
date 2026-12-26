@@ -212,7 +212,7 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-owner 2",
         m(0, 5),
-        Rule::Gate(&["recorded-head"]),
+        Rule::Gate(&[]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
     // Version 2 plus a witness or a tail (ADR 0046): written only for a
@@ -222,20 +222,20 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-owner 3",
         m(0, 12),
-        Rule::Gate(&["witness", "recorded-head"]),
+        Rule::Gate(&["witness"]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
     // A removal's mark over a record, and the ended index (ADR 0054).
     row(
         crate::removal::MARK_HEADER,
         m(0, 15),
-        Rule::Gate(&[crate::removal::WORD]),
+        Rule::Gate(&[]),
         "a_mark_is_never_read_as_a_record",
     ),
     row(
         "keys: ended index",
         m(0, 15),
-        Rule::Gate(&[crate::removal::WORD]),
+        Rule::Gate(&[]),
         "an_ended_entry_is_a_hint_and_junk_is_skipped",
     ),
     // The name in an ended entry's body, for a record segment shortened
@@ -251,7 +251,7 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-recorded-head 1",
         m(0, 5),
-        Rule::Gate(&["recorded-head"]),
+        Rule::Gate(&[]),
         "the_setting_is_absent_exact_or_refused",
     ),
     // With one exception to the frozen body: the line of an encrypted app (ADR
@@ -280,7 +280,7 @@ pub const FORMATS: &[Format] = &[
     row(
         crate::generation_floor::HEADER,
         crate::generation_floor::SINCE,
-        Rule::Gate(&[crate::generation_floor::WORD]),
+        Rule::Gate(&[]),
         "the_generation_floor_is_absent_exact_or_refused",
     ),
     // What a restore of the whole app brought back (ADR 0058). An object of its
@@ -312,31 +312,31 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-manifest 3",
         m(0, 1),
-        Rule::Gate(&["front"]),
+        Rule::Gate(&[]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
     row(
         "wasmkeep-manifest 4",
         m(0, 4),
-        Rule::Gate(&["ends", "front"]),
+        Rule::Gate(&[]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
     row(
         "wasmkeep-manifest 5",
         m(0, 4),
-        Rule::Gate(&["flush", "ends", "front"]),
+        Rule::Gate(&[]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
     row(
         "wasmkeep-manifest 6",
         m(0, 5),
-        Rule::Gate(&["rate_limits", "flush", "ends", "front"]),
+        Rule::Gate(&[]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
     row(
         "wasmkeep-manifest 7",
         m(0, 5),
-        Rule::Gate(&["assets", "rate_limits", "flush", "ends", "front"]),
+        Rule::Gate(&[]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
     // The first format behind the floor: the per-class placement keys
@@ -344,7 +344,7 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-manifest 8",
         m(0, 9),
-        Rule::Gate(&["apart", "assets", "rate_limits", "flush", "ends", "front"]),
+        Rule::Gate(&[]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
     // A class whose writes are acknowledged once a witness holds them
@@ -354,15 +354,7 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-manifest 9",
         m(0, 12),
-        Rule::Gate(&[
-            "witness",
-            "apart",
-            "assets",
-            "rate_limits",
-            "flush",
-            "ends",
-            "front",
-        ]),
+        Rule::Gate(&["witness"]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
     // A version with a connection (`connection <binding> ...`, ADR 0032,
@@ -373,15 +365,7 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-manifest 10",
         m(0, 13),
-        Rule::Gate(&[
-            "connect",
-            "apart",
-            "assets",
-            "rate_limits",
-            "flush",
-            "ends",
-            "front",
-        ]),
+        Rule::Gate(&[]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
     row(
@@ -393,7 +377,7 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-assets 1",
         m(0, 6),
-        Rule::Gate(&["assets"]),
+        Rule::Gate(&[]),
         "index_parser_requires_canonical_bytes",
     ),
     // An index that carries the names earlier versions served immutable (its
@@ -402,7 +386,7 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-assets 2",
         m(0, 14),
-        Rule::Gate(&["assets"]),
+        Rule::Gate(&[]),
         "an_index_of_a_later_form_is_refused",
     ),
     row(
@@ -414,14 +398,14 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),
-        Rule::Gate(&["ends"]),
+        Rule::Gate(&[]),
         "a_tombstone_is_read_by_its_id_line_alone",
     ),
     // Actors' files and restores.
     row(
         "wasmkeep-blob-sweep 1",
         m(0, 6),
-        Rule::Gate(&["blobs"]),
+        Rule::Gate(&[]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
     row(
@@ -435,7 +419,7 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-restore 3",
         m(0, 19),
-        Rule::Gate(&crate::actor_restore::NEEDS),
+        Rule::Gate(&[]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
     // What became of a restore request: beside one that only nodes with the word
@@ -443,7 +427,7 @@ pub const FORMATS: &[Format] = &[
     row(
         "wasmkeep-restore-state 1",
         m(0, 19),
-        Rule::Gate(&crate::actor_restore::NEEDS),
+        Rule::Gate(&[]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
     // An actor's incarnation (ADR 0049, amendment of 2026-12-22): the

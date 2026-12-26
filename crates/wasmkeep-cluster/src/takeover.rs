@@ -80,14 +80,11 @@ pub fn choose_witness_again<'a>(
 /// Whether a hold may tell a store where the bucket is at `at`, for its
 /// tenure `generation`, before its level comes back there or a second
 /// write of its record names it: `at` is of the tenure's own generation,
-/// or the store's node announces `witness-open` now (`announces_open`,
-/// read from the live view at each action, never kept). A store of 0.13.0
-/// refuses a position of an earlier generation, which a hold that has
-/// landed nothing of its own generation yet would send (generation 0, an
-/// empty history, is earlier too); the floor does not fence such a store,
-/// since 0.13.0 and 0.13.1 share it and a node may roll back.
-pub fn opens(generation: u64, at: Position, announces_open: bool) -> bool {
-    at.generation == generation || announces_open
+/// or the store's node announces `witness` now (`announces`, read from the
+/// live view at each action, never kept): one started again without the
+/// witness answers no such call.
+pub fn opens(generation: u64, at: Position, announces: bool) -> bool {
+    at.generation == generation || announces
 }
 
 /// The store id of a record's pointer, as the witness's calls name it.

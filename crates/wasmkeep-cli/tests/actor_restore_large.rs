@@ -153,8 +153,7 @@ fn serve(live: &S3, dir: &Path, log: &Path) -> (Killed, std::net::SocketAddr) {
 }
 
 /// A node applies the request: from the actor's own history, then from an
-/// archive in another account. The first waits 41 seconds (the node just
-/// started), and says so, within the time the command waits by default.
+/// archive in another account; the first right after the node started.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_actor_of_9_mib_is_restored_under_a_prefix() {
     let dir = tempfile::tempdir().unwrap();
@@ -205,8 +204,6 @@ async fn an_actor_of_9_mib_is_restored_under_a_prefix() {
         assert_eq!(outside(live.keys().await), [""; 0], "{source:?}: {text}");
         assert!(text.contains("Restored to txid 1 of"), "{source:?}: {text}");
         assert!(output.status.success(), "{text}");
-        let explained = text.contains("Waiting. Just after an upgrade");
-        assert!(explained || source.len() > 2, "{source:?}: {text}");
         assert!(text.contains("answers again in about 31 seconds"), "{text}");
         assert_eq!(send("GET").await, SAVED, "{source:?}");
         // As the command says, less the moment it took to see the outcome.

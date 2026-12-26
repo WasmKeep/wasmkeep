@@ -1560,6 +1560,29 @@ the node's gates of the generation floor, of the removal of ended records and of
 holder's second write of its record; and the wait for an empty backlog before a
 snapshot beside a node older than 0.18.5.
 
+## Amendment of 2026-12-25: the words that every node says (0.20)
+
+A word tells a writer that a node can read something, or a caller that it answers
+something. 24 of the 32 words were said by every node of 0.19 whatever its settings, and
+`witness-landings` and `witness-open` always with `witness`. An app is served by no
+node older than that, so nothing reads those 26 any more: not a deploy, a delete or a restore, nor
+a node that forwards, moves, sweeps or tells a witness where the bucket is.
+
+- **They are still written** (`membership::SAID_BY_ALL`). A node or a command of 0.19 beside this
+  version reads them, and would refuse a deploy, a second app in a process or an `actor restore`
+  without. They go in the version after.
+- **Six are still read,** since a setting, a missing cluster listener or a missing key withholds
+  them: `witness`, `place`, `load-moves`, `wasi3`, `traces`, `sealed-state`. `cluster status`
+  shows those.
+- **A holder asks `witness` again right before it tells a store anything,** where it asked
+  `witness-open`: the node may have been started again without its witness.
+- **`actor restore` no longer waits after a node's start.** For 41 s after it first saw every
+  node announce `incarnations`, a node carried none out: another node could still
+  hold a heartbeat without the word, and leave the caller's incarnation out of a call.
+  No heartbeat of a node that can serve the app lacks it. The 30 s within which a call may start, and
+  the 31 s that a restored actor waits, stay: they are about calls on their way.
+- **The lease of a stopped node from before 0.19 holds no restore up.** It cannot start again.
+
 ## Not settled
 
 1. **The window after an upgrade** (Context, 1). Why a room's edges

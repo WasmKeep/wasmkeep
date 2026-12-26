@@ -1178,15 +1178,44 @@ pub struct Backlog {
 }
 impl Backlog {
     /// Includes the segment whose acknowledgement is being decided.
-    pub fn within_bounds(self) -> bool {
-        self.bytes <= ACTOR_BYTES && self.oldest_age <= BACKLOG_AGE
+    pub fn within_bounds(self, patience: Patience) -> bool {
+        self.bytes <= ACTOR_BYTES && self.oldest_age <= patience.backlog
+    }
+}
+/// How long an owner waits for its witness's answer before it writes to the
+/// bucket alone, and how far behind the bucket may be: [`ANSWER_WAIT`] and
+/// [`BACKLOG_AGE`]. How fast a write is answered and how much one lost node costs
+/// hang on them, never whether an acknowledgement is true. Longer in tests that are
+/// not about them, on a machine that may stand still for a second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Patience {
+    pub answer: Duration,
+    pub backlog: Duration,
+}
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            answer: ANSWER_WAIT,
+            backlog: BACKLOG_AGE,
+        }
     }
 }
 #[derive(Debug, Default)]
 pub struct Owner {
     ended: bool,
+    patience: Patience,
 }
 impl Owner {
+    pub fn new(patience: Patience) -> Self {
+        Self {
+            ended: false,
+            patience,
+        }
+    }
+    /// The level starts anew, as patient as before.
+    pub fn restart(&mut self) {
+        self.ended = false;
+    }
     pub fn ended(&self) -> bool {
         self.ended
     }
@@ -1205,8 +1234,8 @@ impl Owner {
         landed: bool,
     ) -> Decision {
         if reply == WitnessReply::Failed
-            || elapsed > ANSWER_WAIT
-            || (reply == WitnessReply::Pending && elapsed >= ANSWER_WAIT)
+            || elapsed > self.patience.answer
+            || (reply == WitnessReply::Pending && elapsed >= self.patience.answer)
         {
             self.ended = true;
         }
@@ -1214,7 +1243,8 @@ impl Owner {
             Decision::Invalid
         } else if landed {
             Decision::Bucket
-        } else if !self.ended && reply == WitnessReply::Held && backlog.within_bounds() {
+        } else if !self.ended && reply == WitnessReply::Held && backlog.within_bounds(self.patience)
+        {
             Decision::PeerHeld
         } else {
             Decision::Wait

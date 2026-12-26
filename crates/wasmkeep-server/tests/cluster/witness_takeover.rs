@@ -150,6 +150,24 @@ async fn trio_configured(withheld: Option<&str>, sweep_age: Option<Duration>) ->
     trio_adjusted(withheld, sweep_age, |_| {}).await
 }
 
+/// For nodes that bear a machine that stands still for a second, or a disk that
+/// does. A test that holds the uploads and expects a write to be answered is not
+/// about how fast a busy machine is, and with the usual settings of these suites the
+/// write under way then ended in `503`, as it should: after a second without its
+/// witness's answer, or with a bucket 2 s behind, only the bucket may answer; and
+/// after half a second without a heartbeat (three of 100 ms, and the skew) no node
+/// trusts another's certificate. For every node of a test, one started again too: how
+/// long a heartbeat counts is reckoned by who reads it.
+fn patient(config: &mut ActorConfig) {
+    let cluster = config.cluster.as_mut().unwrap();
+    let wait = Duration::from_secs(20);
+    cluster.witness_patience = wasmkeep_cluster::witness::Patience {
+        answer: wait,
+        backlog: wait,
+    };
+    cluster.heartbeat = Duration::from_secs(1);
+}
+
 /// [`trio_configured`], `adjust` applied last to each node's configuration.
 async fn trio_adjusted(
     withheld: Option<&str>,
@@ -206,6 +224,7 @@ async fn trio_on(
                 if let Some(age) = sweep_age {
                     cluster.witness_sweep_age = age;
                 }
+                patient(config);
                 adjust(config);
             },
         )
@@ -298,22 +317,62 @@ async fn owned_by_a(t: &Trio) -> (&'static str, &'static str) {
     if w == "b" { ("b", "c") } else { ("c", "b") }
 }
 
-/// Writes on `a` while its uploads are held: acknowledged on the witness.
+/// One more write on `a`, which must answer `expected`.
+async fn write_on_a(t: &Trio, expected: u32) {
+    let r = send(t.node("a").addr, "POST", PATH, "").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, expected.to_string().as_str(), Some("a")),
+        "{}",
+        r.body
+    );
+}
+
+/// Writes on `a` while its uploads are held: acknowledged on the witness, since the
+/// bucket answers none.
 async fn backlog_on_a(t: &Trio, to: u32) {
     t.flaky[0].hold_wal_puts.send_replace(true);
     for expected in 2..=to {
-        let asked = std::time::Instant::now();
         let r = send(t.node("a").addr, "POST", PATH, "").await;
         assert_eq!(
             (r.status, r.body.trim(), r.node.as_deref()),
-            (200, expected.to_string().as_str(), Some("a"))
-        );
-        assert!(
-            asked.elapsed() < Duration::from_secs(2),
-            "acknowledged on the witness, not the held bucket ({:?})",
-            asked.elapsed()
+            (200, expected.to_string().as_str(), Some("a")),
+            "{}",
+            r.body
         );
     }
+    assert!(t.flaky[0].held_wal_puts.load(Ordering::SeqCst) > 0);
+}
+
+/// The machine stands still for a second while writes are acknowledged on the
+/// witness: with these nodes' patience each is answered all the same, so no test
+/// that holds the uploads blames the node for it. (With the default, the write
+/// under way has no answer after a second, and then only the held bucket has one.)
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_stands_still_for_a_second_fails_no_test_of_these() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    owned_by_a(&t).await;
+    backlog_on_a(&t, 2).await;
+    let stops = Stops::watch();
+    // Stopped and continued from outside: nothing here runs meanwhile.
+    let me = std::process::id();
+    let mut still = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "sleep 0.3; kill -STOP {me}; sleep 1.3; kill -CONT {me}"
+        ))
+        .spawn()
+        .unwrap();
+    let mut n = 2;
+    while still.try_wait().unwrap().is_none() {
+        n += 1;
+        write_on_a(&t, n).await;
+    }
+    assert!(stops.longest_ms() >= 1_000, "{} ms", stops.longest_ms());
     assert!(t.flaky[0].held_wal_puts.load(Ordering::SeqCst) > 0);
 }
 
@@ -849,6 +908,7 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
     let peer_held = |config: &mut ActorConfig| {
         no_placement(config);
         config.peer_held.insert("t".into());
+        patient(config);
     };
     let (idle, wall) = (Duration::from_secs(30), Duration::from_secs(30));
     let wasm = test_actor_wasm();

@@ -1459,9 +1459,6 @@ impl Cluster {
         };
         let format = app_format::decode(body.as_deref())
             .map_err(|e| OwnershipError::Broken(e.to_string()))?;
-        if format == AppFormat::RecordedHead {
-            self.recorded_head_peers().await?;
-        }
         let mut kept = self
             .pending
             .format
@@ -1504,54 +1501,10 @@ impl Cluster {
         Ok(format == AppFormat::RecordedHead)
     }
 
-    /// An app that enabled the recorded-head format is served only while
-    /// every live node of it announces `recorded-head` (ADR 0035, section
-    /// 5): one that does not (an older binary started by mistake) would
-    /// neither write version 2 nor prove the floor. Refused until it stops:
-    /// the operator's to fix, never bypassed.
-    async fn recorded_head_peers(&self) -> Result<(), OwnershipError> {
-        let nodes = tokio::time::timeout(
-            self.lease_attempt,
-            wasmkeep_cluster::membership::all_heartbeats(&self.control_keys),
-        )
-        .await;
-        let nodes = match nodes {
-            Ok(Ok(nodes)) => nodes,
-            Ok(Err(e)) => {
-                tracing::debug!(error = %e, "listing the app's nodes for their capabilities failed");
-                return Err(OwnershipError::Unavailable(
-                    "listing the app's nodes for their capabilities: the bucket answered with an \
-                     error"
-                        .into(),
-                ));
-            }
-            Err(_) => {
-                return Err(OwnershipError::Unavailable(
-                    "listing the app's nodes for their capabilities: no answer".into(),
-                ));
-            }
-        };
-        let served = format!("{}/{}", self.root.tenant(), self.root.app());
-        let old = wasmkeep_cluster::membership::without_recorded_head(
-            &nodes,
-            &served,
-            now_ms(),
-            self.heartbeat_horizon_ms,
-        );
-        if old.is_empty() {
-            return Ok(());
-        }
-        Err(OwnershipError::Refused(format!(
-            "the app enabled the recorded-head ownership format, but live nodes of it do not \
-             support it ({}): stop or upgrade them",
-            old.join(", ")
-        )))
-    }
-
     /// Whether the gate of `wasmkeep-owner 3` is open for this app (ADR
     /// 0046, rule 7): this node announces `witness`, the app writes the
     /// recorded-head format, its upgrade floor is at the row's version, and
-    /// every live node of it announces `witness` and `recorded-head`
+    /// every live node of it announces `witness`
     /// ([`wasmkeep_cluster::upgrade::gate`]). Read at most every
     /// [`WITNESS_GATE_TTL`] unless `again`; a read without an answer keeps
     /// what was last read. [`Owners::set_witness_format`] follows it.
@@ -1654,31 +1607,11 @@ impl Cluster {
             .collect()
     }
 
-    /// Whether `node`'s witness store answers an open at a position of an
-    /// earlier generation than the tenure's: it announces `witness-open`
-    /// in this node's view now (a store of 0.13.0 refuses one).
+    /// Whether `node`'s witness store answers an open now: it announces
+    /// `witness` in this node's view.
     pub(crate) fn opens_earlier(&self, node: &str) -> bool {
         let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
-        peers.get(node).is_some_and(|p| p.can_witness_open)
-    }
-
-    /// The candidates a second write of the record of a tenure
-    /// `generation` may name, told where the bucket is at `at`
-    /// ([`Self::open_position`]): the ones an acquisition may name, less
-    /// those whose store would refuse `at` (a position of an earlier
-    /// generation to a node that does not announce `witness-open`). The
-    /// list an acquisition chooses from is not narrowed: it tells the
-    /// store nothing.
-    pub(crate) fn rewrite_candidates(
-        &self,
-        generation: u64,
-        at: wasmkeep_cluster::witness::Position,
-    ) -> Vec<(String, wasmkeep_cluster::witness::StoreId)> {
-        let mut candidates = self.witness_candidates();
-        candidates.retain(|(node, _)| {
-            wasmkeep_cluster::takeover::opens(generation, at, self.opens_earlier(node))
-        });
-        candidates
+        peers.get(node).is_some_and(|p| p.can_witness)
     }
 
     /// Whether this node tends its tenures (ADR 0046, the holder's second
@@ -1697,9 +1630,7 @@ impl Cluster {
     /// the holder's second write), for `request`:
     ///
     /// 1. the store to name is chosen as at an acquisition, the stores
-    ///    this tenure named before and the one it leaves left out, and
-    ///    so is a store step 3 would ask a position it refuses (one of an
-    ///    earlier generation, to a node without `witness-open`); none for
+    ///    this tenure named before and the one it leaves left out; none for
     ///    a tail to drop or a witness that is gone with no other;
     /// 2. under the actor's lock, which an acquisition and the resolver
     ///    take, and under the backlog's (`request.settled`), the hold
@@ -1742,8 +1673,9 @@ impl Cluster {
             let candidate = gate
                 .then(|| {
                     crate::cluster::witness_actor(&address)?;
-                    let (generation, at) = Self::open_position(&lease)?;
-                    let candidates = self.rewrite_candidates(generation, at);
+                    // The hold has not ended.
+                    Self::open_position(&lease)?;
+                    let candidates = self.witness_candidates();
                     wasmkeep_cluster::takeover::choose_witness_again(
                         &encode_address(&address),
                         &self.node_id,
@@ -1784,8 +1716,8 @@ impl Cluster {
             if let Some(witness) = to {
                 match self.open_for(&lease, &address, witness).await {
                     Ok(Opened::Answered) => {}
-                    // Its node no longer announces `witness-open` (it went
-                    // back to 0.13.0 while this waited for the lock or the
+                    // Its node no longer announces `witness` (it was started
+                    // again without it while this waited for the lock or the
                     // backlog): nothing was sent, so nothing counts against
                     // that store, and the attempt is forgotten. The tenure
                     // asks again at the pace of `Not`, and that choice,
@@ -1854,7 +1786,7 @@ impl Cluster {
 
     /// Tells `witness`'s store where the bucket is for the hold's tenure,
     /// answered under its id within a second: asked before a record names
-    /// that store. The candidates were chosen by `witness-open` before the
+    /// that store. The candidates were chosen by `witness` before the
     /// waits for the actor's lock and the backlog; the word is read again
     /// here, on the live view, against the position this call sends:
     /// [`Opened::NotAsked`] if it no longer allows it, with nothing sent.
@@ -1881,7 +1813,7 @@ impl Cluster {
             &actor,
             generation,
             at,
-            wasmkeep_cluster::witness::ANSWER_WAIT,
+            self.witness_patience.answer,
         )
         .await
         .map(|()| Opened::Answered)
@@ -2636,7 +2568,7 @@ enum Opened {
     /// The store answered under the id about to be named.
     Answered,
     /// Not sent: the position is of an earlier generation and the store's
-    /// node no longer announces `witness-open`.
+    /// node no longer announces `witness`.
     NotAsked,
 }
 

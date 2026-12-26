@@ -811,7 +811,6 @@ fn check_socket_budget() {
             drain_requested: false,
             reachable: true,
             serving_for: Some(rebalance.settle),
-            can_take: true,
             load: Some(load),
             failed: false,
         },

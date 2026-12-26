@@ -681,65 +681,54 @@ async fn there_is_no_incarnation_before_the_first_on_init_is_recorded() {
     incarnation(a.addr, "late").await;
 }
 
-/// `actor restore` waits for a node of the app, live or not, that does not
-/// announce the word: it would carry one out without counting it.
+/// `actor restore` is carried out at once by a node that has just started, with
+/// everything off that a node can switch off, and beside the lease that a node of
+/// before the words left: no node that can serve the app lacks one, whatever a
+/// heartbeat says. The node still says them, for a 0.19 beside it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restore_waits_until_every_node_announces_the_word() {
+async fn a_restore_waits_for_no_word() {
     let store: Store = Arc::new(InMemory::new());
-    let dir = tempfile::tempdir().unwrap();
-    let settle = Duration::from_secs(2);
-    let a = node_as("a", dir.path(), &store, test_actor_wasm(), |config| {
-        config.cluster.as_mut().unwrap().incarnations_settle = Some(settle);
-    })
-    .await;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = node_t("a", dirs.0.path(), &store).await;
     super::deletes::write(a.addr, "x", 1).await;
     let stage = actor_restore_stage(&store, "x").await;
-    let old = Key::from("nodes/old");
-    let beat = |app: &str, at: u64, words: &str| {
-        format!(
-            "wasmkeep-node 3\nreleased i{at}\n{at}\nold\nhttp://old\n0.17.5\n{app}\n\n\nserving\n\n\
-             take ends restore actor-restore blobs{words}\n"
-        )
-        .into_bytes()
-    };
-    store
-        .put(&old, beat("default/default", now_ms() - 60_000, "").into())
-        .await
-        .unwrap();
+    a.service.shutdown(Duration::from_secs(5)).await;
+    stop_listening(a).await;
+    let old = format!(
+        "wasmkeep-node 3\nreleased i1\n{}\nold\nhttp://old\n0.17.5\ndefault/default\n\n\n\
+         serving\n\ntake ends\n",
+        now_ms() - 60_000
+    );
+    let at = Key::from("nodes/old");
+    store.put(&at, old.into_bytes().into()).await.unwrap();
+    let b = node_as("b", dirs.1.path(), &store, test_actor_wasm(), |config| {
+        config.max_blob_bytes = 0;
+        config.max_app_blob_bytes = Some(0);
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.withhold_witness = true;
+        cluster.placement = false;
+        cluster.rebalance = false;
+    })
+    .await;
+    let asked = std::time::Instant::now();
     let key = actor_restore_submit(&store, "x", "00000000000000dd", &stage).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let ended = async || super::restore::restore_ended(&store, &key).await;
-    assert_eq!(ended().await, None);
-    assert_eq!(count(&incarnation(a.addr, "x").await), 0);
-    // On 0.18: it would run a call from before the restore (ADR 0058,
-    // section 1.2).
-    let half = beat("default/default", now_ms(), " incarnations");
-    store.put(&old, half.into()).await.unwrap();
-    tokio::time::sleep(settle + Duration::from_secs(1)).await;
-    assert_eq!(ended().await, None, "restored beside a 0.18");
-    // Upgraded, after a while on a version that has neither word.
-    let none = beat("default/default", now_ms(), "");
-    store.put(&old, none.into()).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    store
-        .put(
-            &old,
-            beat(
-                "default/default",
-                now_ms(),
-                " incarnations restore-wait restore-state",
-            )
-            .into(),
-        )
-        .await
-        .unwrap();
-    // Not at once: another node may still hold its older heartbeat, and a
-    // call it sent by it may still be on its way.
-    let upgraded = std::time::Instant::now();
-    eventually("the restore's outcome", async || ended().await.is_some()).await;
-    assert!(upgraded.elapsed() >= settle);
     actor_restore_outcome(&store, &key, "done").await;
-    assert_eq!(count(&incarnation(a.addr, "x").await), 1);
+    assert!(
+        asked.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(count(&incarnation(b.addr, "x").await), 1);
+
+    let body = store.get(&Key::from("nodes/b")).await.unwrap();
+    let body = String::from_utf8(body.bytes().await.unwrap().to_vec()).unwrap();
+    let words: Vec<&str> = body.lines().nth(11).unwrap().split(' ').collect();
+    for word in wasmkeep_cluster::membership::SAID_BY_ALL {
+        assert!(words.contains(&word), "{word}: {words:?}");
+    }
+    for word in ["witness", "witness-landings", "witness-open", "place"] {
+        assert!(!words.contains(&word), "{word}: {words:?}");
+    }
 }
 
 /// A node without a bucket: a delete begins another life, and a deploy

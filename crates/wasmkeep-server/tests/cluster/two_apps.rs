@@ -843,96 +843,6 @@ async fn one_apps_tombstone_is_seen_within_a_few_periods_while_its_deploys_fail(
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
 }
 
-/// ADR 0038, section 10: a live node without `multi-app` (an older binary
-/// started after the second app was enabled) makes every runtime of a
-/// process serving several apps not ready; actors keep being served.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_older_node_joining_makes_several_apps_not_ready_and_actors_keep_serving() {
-    use object_store::ObjectStoreExt as _;
-    if !over_tls() {
-        return;
-    }
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let d = tempfile::tempdir().unwrap();
-    let p = process(&store, d.path(), &SHOP_BLOG).await;
-    // Both runtimes ready first: each waits its own heartbeat period and a
-    // half after it publishes its identity (ADR 0011), and a blog runtime
-    // still in that wait is not ready for that reason, not the one below.
-    for host in ["shop.test", "blog.test"] {
-        eventually("ready", async || {
-            to(p.public, host, "GET", "/_wasmkeep/ready", "")
-                .await
-                .status
-                == 200
-        })
-        .await;
-    }
-    let r = to_reachable(p.public, "shop.test", "POST", "/actor/counter/alice").await;
-    assert_eq!(r.status, 200);
-    // An older node, writing its heartbeat as one does.
-    let writer = {
-        let store = Arc::clone(&store);
-        tokio::spawn(async move {
-            loop {
-                let old = format!(
-                    "wasmkeep-node 3\nlive beef\n{}\nold\nhttp://127.0.0.1:1\n0\nacme/shop\n\n\nserving\n\ntake\n",
-                    now_ms()
-                );
-                let _ = store
-                    .put(
-                        &object_store::path::Path::from("nodes/old"),
-                        old.into_bytes().into(),
-                    )
-                    .await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-    };
-    eventually("not ready, naming the reason", async || {
-        to(p.public, "blog.test", "GET", "/_wasmkeep/ready", "")
-            .await
-            .status
-            == 503
-    })
-    .await;
-    let svc = p.service("blog-1").unwrap();
-    assert_eq!(
-        svc.not_ready(),
-        Some("a live node of an older version (no multi-app) runs in this cluster")
-    );
-    let r = to(p.public, "shop.test", "POST", "/actor/counter/alice", "").await;
-    assert_eq!((r.status, r.body.trim()), (200, "2"));
-    writer.abort();
-}
-
-/// ADR 0038, section 10: what a process listing a second app checks before
-/// it starts: the live nodes without `multi-app`.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_start_refusal_finds_the_live_nodes_without_multi_app() {
-    use object_store::ObjectStoreExt as _;
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    for (id, words, at) in [
-        ("old", "take", now_ms()),
-        ("new", "take multi-app", now_ms()),
-        ("gone", "take", now_ms() - 600_000),
-    ] {
-        let body = format!(
-            "wasmkeep-node 3\nlive beef\n{at}\n{id}\nhttp://127.0.0.1:1\n0\nacme/shop\n\n\nserving\n\n{words}\n"
-        );
-        store
-            .put(
-                &object_store::path::Path::from(format!("nodes/{id}")),
-                body.into_bytes().into(),
-            )
-            .await
-            .unwrap();
-    }
-    let older = wasmkeep_server::nodes_without_multi_app(Arc::clone(&store), "")
-        .await
-        .unwrap();
-    assert_eq!(older, ["old"]);
-}
-
 /// ADR 0038, section 8: the residents of a process's apps count against
 /// one pool; with the pool full of app A's idle actors, app B's wake-up
 /// evicts one of them; with A at its floor, B's waits and is refused.
@@ -1333,14 +1243,11 @@ async fn a_process_started_again_while_its_last_one_stops_starts_once_it_release
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
 }
 
-/// ADR 0038, rolling upgrade: single-app nodes (an older one among them,
-/// without `multi-app`) first; a process of several apps refuses to start
-/// while the older node is live, starts once it is upgraded, and reports
-/// not ready while an older node joins again; rolled back, the single-app
-/// nodes serve the same actors on.
+/// ADR 0038, rolling upgrade: single-app nodes first, then a process of
+/// several apps beside them; rolled back, the single-app nodes serve the same
+/// actors on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rolling_upgrade_from_single_app_nodes_and_back() {
-    use object_store::ObjectStoreExt as _;
     if !over_tls() {
         return;
     }
@@ -1377,37 +1284,6 @@ async fn a_rolling_upgrade_from_single_app_nodes_and_back() {
         let r = send_reachable(addr, "POST", "/actor/counter/alice", "").await;
         assert_eq!((r.status, r.body.trim()), (200, "1"));
     }
-    // A 0.5.x node of shop, without the word: a second app is refused.
-    let older = |live: bool| {
-        let store = Arc::clone(&store);
-        async move {
-            let state = if live { "live" } else { "released" };
-            let body = format!(
-                "wasmkeep-node 3\n{state} beef\n{}\nold\nhttp://127.0.0.1:1\n0\nacme/shop\n\n\nserving\n\ntake\n",
-                now_ms()
-            );
-            store
-                .put(
-                    &object_store::path::Path::from("nodes/old"),
-                    body.into_bytes().into(),
-                )
-                .await
-                .unwrap();
-        }
-    };
-    older(true).await;
-    let refused = wasmkeep_server::nodes_without_multi_app(Arc::clone(&store), "")
-        .await
-        .unwrap();
-    assert_eq!(refused, ["old"], "the start refusal names it");
-    // It is upgraded (it leaves): the second app is enabled.
-    older(false).await;
-    assert!(
-        wasmkeep_server::nodes_without_multi_app(Arc::clone(&store), "")
-            .await
-            .unwrap()
-            .is_empty()
-    );
     let dm = tempfile::tempdir().unwrap();
     let p = process(
         &store,
@@ -1429,38 +1305,8 @@ async fn a_rolling_upgrade_from_single_app_nodes_and_back() {
             == 200
     })
     .await;
-    // An older node joins again: not ready, actors still served. A new
-    // process, so a new instance: the one released above never writes
-    // `live` again, and a live body of it reads as stale.
-    let writer = {
-        let store = Arc::clone(&store);
-        tokio::spawn(async move {
-            loop {
-                let body = format!(
-                    "wasmkeep-node 3\nlive cafe\n{}\nold\nhttp://127.0.0.1:1\n0\nacme/shop\n\n\nserving\n\ntake\n",
-                    now_ms()
-                );
-                let _ = store
-                    .put(
-                        &object_store::path::Path::from("nodes/old"),
-                        body.into_bytes().into(),
-                    )
-                    .await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-    };
-    eventually("not ready in the mix", async || {
-        to(p.public, "blog.test", "GET", "/_wasmkeep/ready", "")
-            .await
-            .status
-            == 503
-    })
-    .await;
     let r = to_reachable(p.public, "shop.test", "POST", "/actor/counter/alice").await;
     assert_eq!((r.status, r.body.trim()), (200, "3"));
-    writer.abort();
-    older(false).await;
     // Rolled back: the process of several apps stops; the single-app
     // nodes serve the same actors on.
     drop(p);

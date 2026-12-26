@@ -169,39 +169,13 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
         tls_pins: Vec::new(),
         drain: Some(DrainState::Serving),
         reads_secrets: false,
-        can_take: false,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
-        can_flush: false,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: false,
-        can_actor_restore: false,
         instance: Some("test".into()),
         lease: Some(NodeState::Live),
         load: None,
-        can_recorded_head: false,
-        can_multi_app: false,
         can_place: false,
-        can_apart: false,
-        can_genfloor: false,
         can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
         can_wasi3: false,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -246,39 +220,13 @@ fn tls_node() -> NodeInfo {
         tls_pins: vec![[0xab; 32], [0x01; 32]],
         drain: Some(DrainState::Serving),
         reads_secrets: false,
-        can_take: false,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
-        can_flush: false,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: false,
-        can_actor_restore: false,
         instance: Some("test".into()),
         lease: Some(NodeState::Live),
         load: None,
-        can_recorded_head: false,
-        can_multi_app: false,
         can_place: false,
-        can_apart: false,
-        can_genfloor: false,
         can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
         can_wasi3: false,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -298,7 +246,8 @@ fn line_10_says_the_node_reads_secrets_and_older_readers_ignore_it() {
         ..tls_node()
     };
     let body = node.encode();
-    assert!(body.ends_with(b"\n\n\nserving\nsecrets\n\n"), "{body:?}");
+    let said = format!("\n\n\nserving\nsecrets\n{}\n", SAID_BY_ALL.join(" "));
+    assert!(body.ends_with(said.as_bytes()), "{body:?}");
     assert_eq!(NodeInfo::decode(&body), Some(node.clone()));
     // Without line 10 (a node from before ADR 0016).
     let older = NodeInfo {
@@ -312,41 +261,6 @@ fn line_10_says_the_node_reads_secrets_and_older_readers_ignore_it() {
     let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
     run(a.heartbeat()).unwrap();
     assert!(run(a.live_nodes()).unwrap()[0].reads_secrets);
-}
-
-#[test]
-fn line_11_says_the_node_takes_actors_and_older_readers_ignore_it() {
-    let node = NodeInfo {
-        cluster_address: None,
-        tls_pins: Vec::new(),
-        drain: Some(DrainState::Serving),
-        reads_secrets: false,
-        can_take: true,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
-        instance: Some("test".into()),
-        ..tls_node()
-    };
-    let body = node.encode();
-    // Line 10 is written empty so line 11 stays line 11.
-    assert!(body.ends_with(b"\n\n\nserving\n\ntake\n"), "{body:?}");
-    let read = NodeInfo::decode(&body).unwrap();
-    assert!(read.can_take && !read.reads_secrets);
-    // A list of words: `take` among others counts.
-    let words = String::from_utf8(body)
-        .unwrap()
-        .replace("\ntake\n", "\nlater take\n");
-    assert!(NodeInfo::decode(words.as_bytes()).unwrap().can_take);
-    let none = NodeInfo {
-        can_take: false,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
-        instance: Some("test".into()),
-        ..node
-    };
-    assert!(!NodeInfo::decode(&none.encode()).unwrap().can_take);
 }
 
 #[test]
@@ -440,10 +354,6 @@ fn a_node_lease_is_a_heartbeat_both_decoders_read() {
     let node = NodeInfo {
         drain: Some(DrainState::Draining),
         reads_secrets: true,
-        can_take: true,
-        can_front: true,
-        can_handoff: true,
-        can_end: true,
         // Ignored by the payload: the lease line names the process.
         instance: Some("dead".into()),
         ..tls_node()
@@ -529,7 +439,7 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
     let tls_pins = lines.next().map(pins).unwrap_or_default();
     let drain = lines.next().and_then(DrainState::parse);
     let reads_secrets = lines.next() == Some("secrets");
-    let words = NodeInfo::words(lines.next());
+    lines.next();
     Some(NodeInfo {
         id,
         address,
@@ -540,39 +450,13 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
         tls_pins,
         drain,
         reads_secrets,
-        can_take: words.can_take,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
-        can_flush: false,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: false,
-        can_actor_restore: false,
         instance: lease.instance,
         lease: Some(lease.state),
         load: None,
-        can_recorded_head: false,
-        can_multi_app: false,
         can_place: false,
-        can_apart: false,
-        can_genfloor: false,
         can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
         can_wasi3: false,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -586,10 +470,6 @@ fn loaded_node() -> NodeInfo {
     NodeInfo {
         drain: Some(DrainState::Serving),
         reads_secrets: true,
-        can_take: true,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
         load: Some(Load {
             actors: 12,
             sockets: 3,
@@ -610,7 +490,7 @@ fn payload_line_10_carries_the_load_and_older_readers_ignore_it() {
     let payload = String::from_utf8(node.payload()).unwrap();
     let lines: Vec<&str> = payload.lines().collect();
     assert_eq!(lines.len(), 10, "{payload}");
-    assert_eq!(lines[8], "take");
+    assert_eq!(lines[8], SAID_BY_ALL.join(" "));
     assert_eq!(
         lines[9],
         "load actors=12 sockets=3 events_per_min=840 front_per_min=90"
@@ -638,7 +518,7 @@ fn payload_line_10_carries_the_load_and_older_readers_ignore_it() {
     assert!(
         String::from_utf8(early.payload())
             .unwrap()
-            .ends_with("\ntake\nload actors=12 sockets=3 events_per_min=- front_per_min=-\n")
+            .ends_with("\nload actors=12 sockets=3 events_per_min=- front_per_min=-\n")
     );
     let read = NodeInfo::decode(&format3(&early, NodeState::Live, "beef")).unwrap();
     assert_eq!(read.load, early.load);
@@ -648,286 +528,60 @@ fn payload_line_10_carries_the_load_and_older_readers_ignore_it() {
         String::from_utf8(none.payload()).unwrap().lines().count(),
         9
     );
-    assert!(none.payload().ends_with(b"\nsecrets\ntake\n"));
+    let said = format!("\nsecrets\n{}\n", SAID_BY_ALL.join(" "));
+    assert!(none.payload().ends_with(said.as_bytes()));
 }
 
+/// What a node says on line 11, word for word. **The words of the first list are
+/// read by the nodes and commands of 0.19 that this version runs beside**, and by
+/// none of this version: without one of them, a 0.19 refuses a deploy, a second
+/// app in a process, or an `actor restore` (its last five). They go in 0.21 at the
+/// earliest, whatever nothing here reads. No setting of the node withholds one: the
+/// same with the witness, placement and everything else off.
 #[test]
-fn line_11_says_the_node_runs_fronts_and_older_readers_ignore_it() {
-    // ADR 0023: `front` beside `take`, as a list of words.
-    let node = NodeInfo {
-        can_front: true,
-        can_handoff: false,
-        can_end: false,
-        ..loaded_node()
-    };
-    let payload = String::from_utf8(node.payload()).unwrap();
-    assert_eq!(payload.lines().nth(8), Some("take front"), "{payload}");
-    let read = NodeInfo::decode(&format3(&node, NodeState::Live, "beef")).unwrap();
-    assert!(read.can_take && read.can_front);
-    assert_eq!(read.load, node.load);
-    // Format 2 (line 11) carries it too.
-    let read = NodeInfo::decode(&node.encode()).unwrap();
-    assert!(read.can_take && read.can_front);
-    // Without `take`, alone.
-    let alone = NodeInfo {
-        can_take: false,
-        ..node.clone()
-    };
-    let read = NodeInfo::decode(&format3(&alone, NodeState::Live, "beef")).unwrap();
-    assert!(!read.can_take && read.can_front);
-    // A node of the version before reads `take` among the words, and
-    // ignores `front`; one of this version ignores words it does not
-    // know, and a node without the word lacks it.
-    assert!(
-        decode_before_load(&format3(&node, NodeState::Live, "beef")).is_some_and(|n| n.can_take)
-    );
-    let body = "wasmkeep-node 3\nlive beef\n5\na\nhttp://a\n1\nacme/shop\n\n\nserving\n\nlater front take\n";
-    let read = NodeInfo::decode(body.as_bytes()).unwrap();
-    assert!(read.can_take && read.can_front);
-    let body = "wasmkeep-node 3\nlive beef\n5\na\nhttp://a\n1\nacme/shop\n\n\nserving\n\ntake\n";
-    assert!(!NodeInfo::decode(body.as_bytes()).unwrap().can_front);
-    // Real heartbeats say it.
+fn a_node_says_every_word_that_0_19_reads() {
     let mem = Mem::default();
     let t = Cell::new(0);
+    let said = "take front handoff ends flush rate_limits restore actor-restore recorded-head \
+                multi-app assets blobs apart genfloor connect connect-redis connect-mysql \
+                connect-nats connect-postgres-transactions records-removed pool-total \
+                incarnations restore-wait restore-state";
+    let line = |m: &Membership<&Mem, At<'_>>| {
+        let payload = String::from_utf8(m.lease_payload()).unwrap();
+        payload.lines().nth(8).unwrap().to_owned()
+    };
     let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    let payload = String::from_utf8(a.lease_payload()).unwrap();
+    assert_eq!(line(&a), said);
+    a.set_witness_enabled(true);
     assert_eq!(
-        payload.lines().nth(8),
-        Some(
-            "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql connect-nats connect-postgres-transactions records-removed pool-total incarnations restore-wait restore-state"
-        ),
-        "{payload}"
+        line(&a),
+        format!("{said} witness witness-landings witness-open")
     );
-}
-
-/// ADR 0045, section 5: `genfloor` is announced by a node of 0.10 or
-/// later only, never by an older one or one whose version does not
-/// parse.
-#[test]
-fn genfloor_is_announced_from_0_10_only() {
-    let mem = Mem::default();
-    let t = Cell::new(0);
-    for (version, announced) in [
-        ("0.9.0", false),
-        ("0.9.9+test.abc", false),
-        ("0.10.0", true),
-        ("0.10.0+test.abc", true),
-        ("1.0.0", true),
-        ("junk", false),
-    ] {
-        let m = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0)
-            .unwrap()
-            .with_version(version);
-        assert_eq!(m.info().can_genfloor, announced, "{version}");
+    for word in ["actor-restore", "blobs", "incarnations", "restore-wait"] {
+        assert!(said.split(' ').any(|w| w == word), "{word}");
     }
+    let read = NodeInfo::decode(&a.info().encode()).unwrap();
+    assert_eq!(read.capabilities().collect::<Vec<_>>(), ["witness"]);
 }
 
-/// ADR 0038: this binary announces `multi-app` and, when given, its
-/// process's id; older readers ignore both, and an id that is not one
+/// ADR 0038: a node says its process's id, when it has one; one that is no id
 /// is ignored.
 #[test]
-fn multi_app_and_the_process_are_announced() {
+fn the_process_is_announced() {
     let mem = Mem::default();
     let t = Cell::new(0);
     let membership = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0)
         .unwrap()
         .with_process("edge-1");
     let decoded = NodeInfo::decode(&format3(&membership.info(), NodeState::Live, "beef")).unwrap();
-    assert!(decoded.can_multi_app);
     assert_eq!(decoded.process.as_deref(), Some("edge-1"));
     let plain = Membership::new(&mem, At(&t), "b", "http://x:1", 3_000, 0).unwrap();
     let decoded = NodeInfo::decode(&format3(&plain.info(), NodeState::Live, "beef")).unwrap();
-    assert!(decoded.can_multi_app);
     assert_eq!(decoded.process, None);
     let words = NodeInfo::words(Some("take process=Bad_Id multi-app"));
-    assert!(words.can_multi_app);
     assert_eq!(words.process, None);
     let words = NodeInfo::words(Some("take process=edge-2"));
-    assert!(!words.can_multi_app);
     assert_eq!(words.process.as_deref(), Some("edge-2"));
-}
-
-/// ADR 0035, section 5: this binary announces `recorded-head`; a live
-/// node of the app without it is found, a stopped one or another
-/// app's is not; an older reader ignores the word.
-#[test]
-fn recorded_head_capability_is_announced_and_checked() {
-    let mem = Mem::default();
-    let t = Cell::new(0);
-    let membership = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    let mut node = membership.info();
-    let decoded = NodeInfo::decode(&format3(&node, NodeState::Live, "beef")).unwrap();
-    assert!(decoded.can_recorded_head);
-    node.app = "acme/shop".into();
-    node.written_at_ms = 10_000;
-    let mut old = node.clone();
-    old.id = "old".into();
-    old.can_recorded_head = false;
-    let mut stopped = old.clone();
-    stopped.id = "stopped".into();
-    stopped.lease = Some(NodeState::Released);
-    let mut other = old.clone();
-    other.id = "other".into();
-    other.app = "acme/blog".into();
-    let nodes = [node, old, stopped, other];
-    assert_eq!(
-        without_recorded_head(&nodes, "acme/shop", 10_500, 15_000),
-        vec!["old"]
-    );
-    // A heartbeat naming no app (format 1) counts for a `default` app.
-    let mut format1 = nodes[1].clone();
-    format1.app = String::new();
-    assert!(serves(&format1, "acme/default"));
-    assert!(!serves(&format1, "acme/shop"));
-    // Stale: no longer live.
-    assert!(without_recorded_head(&nodes, "acme/shop", 99_000, 15_000).is_empty());
-}
-
-#[test]
-fn actor_restore_capability_is_announced_and_round_trips() {
-    let mem = Mem::default();
-    let t = Cell::new(0);
-    let membership = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    let node = membership.info();
-    for bytes in [node.encode(), format3(&node, NodeState::Live, "beef")] {
-        let decoded = NodeInfo::decode(&bytes).unwrap();
-        assert!(
-            String::from_utf8(decoded.payload())
-                .unwrap()
-                .split_whitespace()
-                .any(|w| w == "actor-restore")
-        );
-    }
-}
-
-#[test]
-fn assets_capability_is_announced_and_round_trips() {
-    let mem = Mem::default();
-    let t = Cell::new(0);
-    let membership = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    let node = membership.info();
-    assert!(node.can_assets);
-    assert!(node.capabilities().any(|w| w == "assets"));
-    for bytes in [node.encode(), format3(&node, NodeState::Live, "beef")] {
-        assert!(NodeInfo::decode(&bytes).unwrap().can_assets);
-    }
-}
-
-#[test]
-fn rate_limits_capability_round_trips_and_defaults_to_absent() {
-    let node = NodeInfo {
-        can_rate_limits: true,
-        can_assets: false,
-        can_blobs: false,
-        ..loaded_node()
-    };
-    assert!(NodeInfo::decode(&node.encode()).unwrap().can_rate_limits);
-    assert!(
-        NodeInfo::decode(&format3(&node, NodeState::Live, "beef"))
-            .unwrap()
-            .can_rate_limits
-    );
-    assert!(
-        !NodeInfo::decode(&loaded_node().encode())
-            .unwrap()
-            .can_rate_limits
-    );
-    assert!(decode_before_load(&format3(&node, NodeState::Live, "beef")).is_some());
-}
-
-#[test]
-fn restore_capability_round_trips_without_changing_version() {
-    let mem = Mem::default();
-    let t = Cell::new(0);
-    let membership = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    let node = membership.info();
-    assert_eq!(node.version, crate::VERSION);
-    assert!(node.can_restore);
-    assert!(
-        NodeInfo::decode(&format3(&node, NodeState::Live, "beef"))
-            .unwrap()
-            .can_restore
-    );
-    assert!(NodeInfo::decode(&node.encode()).unwrap().can_restore);
-    let legacy = NodeInfo {
-        version: "0.4.2+restore1".into(),
-        can_restore: false,
-        can_actor_restore: false,
-        ..node
-    };
-    assert!(!NodeInfo::decode(&legacy.encode()).unwrap().can_restore);
-}
-
-/// ADR 0034, section 15: `flush`, last, from the binary alone; a node
-/// without it reads as unable, and the version before ignores it.
-#[test]
-fn line_11_says_the_node_has_flush_and_older_readers_ignore_it() {
-    let node = NodeInfo {
-        can_front: true,
-        can_handoff: true,
-        can_end: true,
-        can_flush: true,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: true,
-        can_actor_restore: false,
-        ..loaded_node()
-    };
-    let payload = String::from_utf8(node.payload()).unwrap();
-    assert_eq!(
-        payload.lines().nth(8),
-        Some("take front handoff ends flush restore")
-    );
-    let read = NodeInfo::decode(&format3(&node, NodeState::Live, "beef")).unwrap();
-    assert!(read.can_end && read.can_flush);
-    let read = NodeInfo::decode(&node.encode()).unwrap();
-    assert!(read.can_end && read.can_flush);
-    let body = "wasmkeep-node 3\nlive beef\n5\na\nhttp://a\n1\nacme/shop\n\n\nserving\n\ntake front handoff ends\n";
-    let read = NodeInfo::decode(body.as_bytes()).unwrap();
-    assert!(read.can_end && !read.can_flush);
-    assert!(
-        decode_before_load(&format3(&node, NodeState::Live, "beef")).is_some_and(|n| n.can_take)
-    );
-    // Without `flush`, the line is as a node of 0.4.2 writes it.
-    let before = NodeInfo {
-        can_flush: false,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: false,
-        can_actor_restore: false,
-        ..node
-    };
-    let payload = String::from_utf8(before.payload()).unwrap();
-    assert_eq!(payload.lines().nth(8), Some("take front handoff ends"));
-}
-
-#[test]
-fn line_11_says_the_node_takes_hand_offs_and_older_readers_ignore_it() {
-    // ADR 0027: `handoff` after `front`.
-    let node = NodeInfo {
-        can_front: true,
-        can_handoff: true,
-        can_end: true,
-        ..loaded_node()
-    };
-    let payload = String::from_utf8(node.payload()).unwrap();
-    assert_eq!(payload.lines().nth(8), Some("take front handoff ends"));
-    let read = NodeInfo::decode(&format3(&node, NodeState::Live, "beef")).unwrap();
-    assert!(read.can_take && read.can_front && read.can_handoff && read.can_end);
-    let read = NodeInfo::decode(&node.encode()).unwrap();
-    assert!(read.can_handoff && read.can_end);
-    // ADR 0028: `ends`, last; a node without it reads as unable.
-    let body = "wasmkeep-node 3\nlive beef\n5\na\nhttp://a\n1\nacme/shop\n\n\nserving\n\ntake front handoff\n";
-    assert!(!NodeInfo::decode(body.as_bytes()).unwrap().can_end);
-    // The version before reads its own words and ignores this one.
-    assert!(
-        decode_before_load(&format3(&node, NodeState::Live, "beef")).is_some_and(|n| n.can_take)
-    );
-    let body =
-        "wasmkeep-node 3\nlive beef\n5\na\nhttp://a\n1\nacme/shop\n\n\nserving\n\ntake front\n";
-    assert!(!NodeInfo::decode(body.as_bytes()).unwrap().can_handoff);
 }
 
 #[test]
@@ -935,7 +589,7 @@ fn a_payload_without_line_10_has_no_load() {
     // A node of the version before: 9 payload lines.
     let body = "wasmkeep-node 3\nlive beef\n5\na\nhttp://a\n1\nacme/shop\n\n\nserving\n\ntake\n";
     let read = NodeInfo::decode(body.as_bytes()).unwrap();
-    assert!(read.can_take);
+    assert_eq!(read.drain, Some(DrainState::Serving));
     assert_eq!(read.load, None);
 }
 
@@ -945,10 +599,7 @@ fn a_malformed_load_line_is_ignored() {
     let read = |line: &str| {
         let info = NodeInfo::decode(format!("{base}{line}\n").as_bytes()).unwrap();
         // The other fields are unaffected.
-        assert!(
-            info.can_take && info.drain == Some(DrainState::Serving),
-            "{line}"
-        );
+        assert_eq!(info.drain, Some(DrainState::Serving), "{line}");
         info.load
     };
     for bad in [
@@ -1171,23 +822,9 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
     let node = NodeInfo {
         load: Some(load),
         can_place: true,
-        can_apart: true,
-        can_genfloor: true,
         can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
         can_wasi3: false,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -1206,8 +843,8 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         Some((12, 3, Some(840), None))
     );
     assert_eq!(
-        decode_before_load(&body).map(|n| (n.id, n.can_take)),
-        Some((read.id.clone(), true))
+        decode_before_load(&body).map(|n| n.id),
+        Some(read.id.clone())
     );
     // Without rooms (a node of an earlier version): none read.
     let old = "load actors=1 sockets=2 events_per_min=- front_per_min=-";
@@ -1236,11 +873,7 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
     assert!(!loaded_node().announces("wasi3"));
     let opted_in = NodeInfo {
         can_wasi3: true,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -1254,10 +887,6 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
     assert!(NodeInfo::words(Some("take place")).can_place);
     assert!(!NodeInfo::words(Some("take")).can_place);
 
-    assert!(NodeInfo::words(Some("take apart")).can_apart);
-    assert!(!NodeInfo::words(Some("take place")).can_apart);
-    assert!(NodeInfo::words(Some("take genfloor")).can_genfloor);
-    assert!(!NodeInfo::words(Some("take apart")).can_genfloor);
     assert!(node.capabilities().any(|w| w == "place"));
     assert!(!loaded_node().capabilities().any(|w| w == "place"));
     // `traces` likewise: announced only with tracing on, last on the
@@ -1270,96 +899,6 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
     };
     assert_eq!(traced.capabilities().last(), Some("traces"));
     assert!(!loaded_node().announces("traces"));
-    // `connect` (ADR 0032, section 15): read like the others, before
-    // `traces` on the line.
-    assert!(NodeInfo::words(Some("take connect")).can_connect);
-    assert!(!NodeInfo::words(Some("take witness")).can_connect);
-    let both = NodeInfo {
-        can_connect: true,
-        can_connect_redis: true,
-        can_connect_mysql: true,
-        can_connect_nats: true,
-        can_connect_postgres_transactions: true,
-        can_remove_records: false,
-        can_wasi3: false,
-        can_pool_total: false,
-        can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
-        can_sealed_state: false,
-        sealed_state: None,
-        pool_claims: Default::default(),
-        can_trace: true,
-        ..loaded_node()
-    };
-    let words: Vec<&str> = both.capabilities().collect();
-    assert_eq!(
-        &words[words.len() - 6..],
-        [
-            "connect",
-            "connect-redis",
-            "connect-mysql",
-            "connect-nats",
-            "connect-postgres-transactions",
-            "traces"
-        ]
-    );
-    // `connect-redis` (ADR 0032, section 4): after `connect`, and
-    // unknown to a heartbeat without it (a node of 0.13).
-    assert!(NodeInfo::words(Some("take connect connect-redis")).can_connect_redis);
-    assert!(!NodeInfo::words(Some("take connect")).can_connect_redis);
-    // `connect-mysql` (0.15): unknown to a heartbeat of 0.14.
-    assert!(NodeInfo::words(Some("take connect connect-mysql")).can_connect_mysql);
-    assert!(!NodeInfo::words(Some("take connect connect-redis")).can_connect_mysql);
-    // `connect-nats` (0.15): unknown to a heartbeat of 0.14.
-    assert!(NodeInfo::words(Some("take connect connect-nats")).can_connect_nats);
-    assert!(!NodeInfo::words(Some("take connect connect-mysql")).can_connect_nats);
-    // `connect-postgres-transactions` (0.15): unknown to a heartbeat of
-    // 0.14, and not implied by `connect`.
-    assert!(
-        NodeInfo::words(Some("take connect connect-postgres-transactions"))
-            .can_connect_postgres_transactions
-    );
-    assert!(!NodeInfo::words(Some("take connect connect-nats")).can_connect_postgres_transactions);
-}
-
-/// ADR 0032, section 15: the words of the connectors are announced, and read
-/// back from the heartbeat.
-#[test]
-fn a_node_announces_its_connectors() {
-    let mem = Mem::default();
-    let t = Cell::new(0);
-    let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    let decoded = NodeInfo::decode(&a.info().encode()).unwrap();
-    for word in ["connect", "connect-redis"] {
-        assert!(a.info().announces(word) && decoded.announces(word));
-    }
-}
-
-/// `witness-open` (ADR 0046, amendment of 2026-12-08): announced with
-/// `witness-landings` by a node with the witness on, read back from
-/// its heartbeat, after `witness-landings` on the line; a heartbeat
-/// without the word (a node of 0.13.0) reads as not announcing it.
-#[test]
-fn witness_open_is_announced_with_witness_landings_and_reads_back() {
-    let mem = Mem::default();
-    let t = Cell::new(0);
-    let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    assert!(!a.info().announces("witness-open"), "the witness is off");
-    a.set_witness_enabled(true);
-    let info = a.info();
-    assert!(info.can_witness_landings && info.can_witness_open);
-    let words: Vec<&str> = info.capabilities().collect();
-    let at = |w: &str| words.iter().position(|x| *x == w).unwrap();
-    assert_eq!(at("witness-open"), at("witness-landings") + 1);
-    let decoded = NodeInfo::decode(&info.encode()).unwrap();
-    assert!(decoded.can_witness_open);
-    assert!(decoded.announces("witness-open"));
-    assert!(NodeInfo::words(Some("take witness witness-landings witness-open")).can_witness_open);
-    let old = NodeInfo::words(Some("take witness witness-landings"));
-    assert!(old.can_witness_landings && !old.can_witness_open);
-    assert!(!NodeInfo::words(Some("take witness-opens")).can_witness_open);
 }
 
 #[test]

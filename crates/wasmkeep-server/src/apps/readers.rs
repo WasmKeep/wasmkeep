@@ -5,7 +5,6 @@ use wasmkeep_cluster::app_format::floor::{self, Minor};
 use wasmkeep_cluster::app_format::{self, AppFormat};
 use wasmkeep_cluster::membership::NodeInfo;
 use wasmkeep_cluster::upgrade::{self, Blocked, Format};
-use wasmkeep_runtime::Runtime;
 
 use super::{AppRef, DeployError, Manifest, StorageImports, bucket};
 use crate::actor::FRONT_CLASS as FRONT;
@@ -64,19 +63,6 @@ impl Readers {
         })
     }
 
-    /// The live nodes under the bucket key `prefix`, of every app, with
-    /// no app's floor: for what a whole process needs (`multi-app`).
-    ///
-    /// # Errors
-    /// The bucket did not answer.
-    pub async fn read_prefix(
-        store: Arc<dyn ObjectStore>,
-        prefix: &str,
-    ) -> Result<Self, DeployError> {
-        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix.to_owned());
-        Ok(Self::of(String::new(), Ok(None), live_on(&keys).await?))
-    }
-
     /// From what was read already: `served` (`tenant/app`), its floor,
     /// and the live nodes under the prefix.
     pub fn of(
@@ -127,18 +113,6 @@ impl Readers {
     /// `words`, by id. Empty: every live node announces them.
     pub fn without(&self, words: &[&str]) -> Vec<String> {
         upgrade::without(words, self.live())
-    }
-
-    /// [`Self::without`], among the live nodes of the app that `pick`
-    /// keeps (those that read the app's secrets, for one).
-    pub fn without_among(&self, words: &[&str], pick: impl Fn(&NodeInfo) -> bool) -> Vec<String> {
-        upgrade::without(words, self.live().filter(|n| pick(n)))
-    }
-
-    /// [`Self::without`], among the live nodes of every app under the
-    /// prefix.
-    pub fn without_on_prefix(&self, words: &[&str]) -> Vec<String> {
-        upgrade::without(words, &self.nodes)
     }
 
     /// Whether `format` may be written to the app now: its floor at or
@@ -346,8 +320,7 @@ impl AppRef {
 
     /// Refuses `manifest` while it may not be written (ADR 0043, section
     /// 2): its format's row of the gate table, through [`Readers::gate`].
-    /// Format 5 needs `flush` (ADR 0034), and every format inherits the
-    /// words of those below it (4 needs `ends`, 3 needs `front`). Format 9 (a
+    /// Format 9 (a
     /// `peer-held` class, ADR 0046) needs every live node announcing
     /// `witness` and the app on the recorded-head
     /// format ([`upgrade::peer_held`]). Then the writer itself: refused
@@ -436,28 +409,9 @@ impl AppRef {
         }
         let format = upgrade::manifest_format(number)
             .ok_or_else(|| DeployError::Refused(format!("manifest format {number} has no gate")))?;
-        match readers.gate(format) {
-            Ok(()) => {}
-            Err(Blocked::Nodes { word, nodes, .. }) => {
-                let nodes = nodes.join(", ");
-                return Err(match word {
-                    "apart" => DeployError::NodesWithoutApart { app, nodes },
-                    "assets" => DeployError::NodesWithoutAssets { app, nodes },
-                    "flush" => DeployError::NodesWithoutFlush {
-                        app,
-                        nodes,
-                        what: "a version with a batched class (manifest format 5) needs".into(),
-                    },
-                    "ends" => DeployError::NodesWithoutEnds { app, nodes },
-                    "front" => DeployError::NodesWithoutFront { app, nodes },
-                    // `rate_limits`, the word of format 6.
-                    word => DeployError::Refused(format!(
-                        "manifest format {number} needs {word} on all live readers: {nodes}"
-                    )),
-                });
-            }
-            Err(blocked) => return Err(DeployError::Refused(format!("{app}: {blocked}"))),
-        }
+        readers
+            .gate(format)
+            .map_err(|blocked| DeployError::Refused(format!("{app}: {blocked}")))?;
         self.this_minor()
             .and_then(|this| readers.writer(this))
             .map_err(|why| DeployError::Refused(format!("{app}: {why}")))
@@ -609,30 +563,18 @@ impl AppRef {
         }
     }
 
-    /// Refuses a version whose components import a `storage` function a
-    /// live node of the app lacks (ADR 0034, section 15): `flush` needs the
-    /// word `flush`, `delete-self-durable` the word `ends` (for strict
-    /// classes too: section 1, exception 2). Such a node could not link the
-    /// component and would stay not ready on the version. `given` are the
-    /// components a deploy was given, already read; `kept`, `(version,
-    /// class)`, those it keeps or a rollback brings back, read from the
-    /// bucket every time: each is refused if it imports a `wasmkeep:*`
-    /// interface this build does not link ([`super::unlinked`], ADR 0052,
-    /// section 9), and if it targets WASI 0.3 while a live node lacks
-    /// `wasi3` (ADR 0048, amendment, section 6); it is compiled only when a
-    /// live node lacks another word.
+    /// Refuses a version with a component that a node of the app could not
+    /// link. `given` are the components a deploy was given, already read;
+    /// `kept`, `(version, class)`, those it keeps or a rollback brings back,
+    /// read from the bucket every time: each is refused if it imports a
+    /// `wasmkeep:*` interface this build does not link ([`super::unlinked`],
+    /// ADR 0052, section 9). One that targets WASI 0.3 is refused while a live
+    /// node lacks `wasi3` (ADR 0048, amendment, section 6).
     pub(super) async fn check_imports(
         &self,
-        runtime: Option<&Runtime>,
         given: &[(String, StorageImports)],
         kept: &[(String, String)],
     ) -> Result<(), DeployError> {
-        let needs_any = given
-            .iter()
-            .any(|(_, i)| i.flush || i.delete_self_durable || i.blobs || i.wasi3);
-        if !needs_any && kept.is_empty() {
-            return Ok(());
-        }
         // What the version keeps or brings back, whatever the words: a
         // component this build cannot judge is refused (ADR 0052, section
         // 9), and one built for WASI 0.3 needs `wasi3` below.
@@ -653,7 +595,6 @@ impl AppRef {
             }
             kept_read.push((class.clone(), bytes));
         }
-        let readers = self.readers().await?;
         let mut wasi3: Vec<&str> = given
             .iter()
             .filter(|(_, i)| i.wasi3)
@@ -666,6 +607,7 @@ impl AppRef {
                 .map(|(c, _)| c.as_str()),
         );
         if !wasi3.is_empty() {
+            let readers = self.readers().await?;
             let without = readers.without(&["wasi3"]).join(", ");
             if !without.is_empty() {
                 let what = if wasi3 == [FRONT] {
@@ -682,87 +624,6 @@ impl AppRef {
                     app: format!("{}/{}", self.tenant, self.app),
                     nodes: without,
                     what,
-                });
-            }
-        }
-        if readers.without(&["flush", "ends", "blobs"]).is_empty() {
-            return Ok(());
-        }
-        let mut imports = given.to_vec();
-        if !kept_read.is_empty() {
-            let own;
-            let runtime = match runtime {
-                Some(r) => r,
-                None => {
-                    // Reads components of either world, and only compiles
-                    // to read imports: one instance slot, not the default
-                    // pool's 1,000 (a large virtual reservation beside the
-                    // node's own engine, #374).
-                    own = Runtime::new(&wasmkeep_runtime::RuntimeConfig {
-                        experimental_wasi_0_3: true,
-                        max_instances: 1,
-                        ..wasmkeep_runtime::RuntimeConfig::default()
-                    })
-                    .map_err(|e| DeployError::Bucket(format!("checking imports: {e:#}")))?;
-                    &own
-                }
-            };
-            for (class, bytes) in &kept_read {
-                let component = runtime
-                    .compile(bytes)
-                    .map_err(|e| DeployError::Invalid(class.clone(), format!("{e:#}")))?;
-                imports.push((class.clone(), StorageImports::of(runtime, &component)));
-            }
-        }
-        let classes = |pick: fn(&StorageImports) -> bool| -> Vec<&str> {
-            imports
-                .iter()
-                .filter(|(_, i)| pick(i))
-                .map(|(c, _)| c.as_str())
-                .collect()
-        };
-        let (flush, ends) = (classes(|i| i.flush), classes(|i| i.delete_self_durable));
-        let blobs = classes(|i| i.blobs);
-        let app = format!("{}/{}", self.tenant, self.app);
-        let lacking = |word: &str| readers.without(&[word]).join(", ");
-        let what = |classes: &[&str]| {
-            if classes == [FRONT] {
-                return "the front imports".to_owned();
-            }
-            let plural = if classes.len() == 1 { "" } else { "es" };
-            format!(
-                "class{plural} {} import{}",
-                classes.join(", "),
-                if classes.len() == 1 { "s" } else { "" }
-            )
-        };
-        if !flush.is_empty() {
-            let without = lacking("flush");
-            if !without.is_empty() {
-                return Err(DeployError::NodesWithoutFlush {
-                    app,
-                    nodes: without,
-                    what: what(&flush),
-                });
-            }
-        }
-        if !blobs.is_empty() {
-            let without = lacking("blobs");
-            if !without.is_empty() {
-                return Err(DeployError::NodesWithoutBlobs {
-                    app,
-                    nodes: without,
-                    what: what(&blobs),
-                });
-            }
-        }
-        if !ends.is_empty() {
-            let without = lacking("ends");
-            if !without.is_empty() {
-                return Err(DeployError::NodesWithoutDeleteDurable {
-                    app,
-                    nodes: without,
-                    what: what(&ends),
                 });
             }
         }

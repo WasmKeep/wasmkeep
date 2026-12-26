@@ -98,25 +98,11 @@ pub async fn delete_app(
     app.check_not_restoring().await?;
     let shown = app.name();
     let existed = app.tombstone().await?;
-    // A node of a version before ADR 0028 ignores a tombstone: it would
-    // keep serving the app, and writing, while its data is removed. Asked
-    // before the tombstone, and again on a run that resumes.
-    let (old, writer) = tombstone_readers(&store, prefix, tenant, name).await?;
-    ensure!(
-        old.is_empty() || args.force,
-        "live nodes of {shown} run a version that ignores an app's tombstone ({}): upgrade \
-         or stop them first{}",
-        old.join(", "),
-        if existed.is_none() {
-            " (nothing was written)"
-        } else {
-            ""
-        }
-    );
-    // Then the writer itself (ADR 0043, sections 3 and 5): not a build
-    // older than the app's upgrade floor, nor beside a live node more than
-    // one minor version away.
-    if let Err(why) = writer
+    // Asked before the tombstone, and again on a run that resumes: not a build
+    // older than the app's upgrade floor, nor beside a live node more than one
+    // minor version away, which would keep serving the app, and writing, while
+    // its data is removed.
+    if let Err(why) = may_delete(&store, prefix, tenant, name).await?
         && !args.force
     {
         return Err(DeployError::Refused(format!(
@@ -247,13 +233,12 @@ pub async fn delete_app(
         // A node started while the command waited: it stops on the
         // tombstone; whatever it wrote goes in the next round.
         if !args.force {
-            let (old, _) = tombstone_readers(&store, prefix, tenant, name).await?;
-            ensure!(
-                old.is_empty(),
-                "{shown}: nodes that ignore a tombstone started during the delete ({}): stop \
-                 them, then run the command again",
-                old.join(", ")
-            );
+            if let Err(why) = may_delete(&store, prefix, tenant, name).await? {
+                return Err(DeployError::Refused(format!(
+                    "{shown}: {why}. It started during the delete: stop it, then run the command \
+                     again"
+                )));
+            }
             while !live_ids(&store, prefix, tenant, name).await?.is_empty() {
                 tokio::time::sleep(poll).await;
                 ensure!(
@@ -381,26 +366,18 @@ pub(crate) fn tombstone_id(body: &str) -> Option<&str> {
     body.lines().find_map(|line| line.strip_prefix("id "))
 }
 
-/// Who would read a tombstone written now (ADR 0043, section 2): the
-/// live nodes of the app that ignore one (no `ends`: such a node would
-/// keep serving and writing while the app's data is removed), and whether
-/// this build may write to the app at all.
-async fn tombstone_readers(
+/// Whether this build may delete the app now (ADR 0043, sections 3 and 5): not
+/// under a floor above its version, nor beside a live node outside its range,
+/// which may not know a tombstone. `--force` passes it: a delete is how an app
+/// with a broken floor is removed.
+async fn may_delete(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     tenant: &str,
     name: &str,
-) -> Result<(Vec<String>, Result<(), String>), DeployError> {
-    use wasmkeep_cluster::upgrade::{self, Blocked};
+) -> Result<Result<(), String>, DeployError> {
     let readers = super::Readers::read(Arc::clone(store), prefix, tenant, name).await?;
-    // An unreadable floor is the writer's refusal, which `--force`
-    // passes: a delete is how an app with a broken floor is removed.
-    let writer = upgrade::this_minor().and_then(|this| readers.remover(this));
-    let ignoring = match upgrade::format(TOMBSTONE_HEADER).map(|f| readers.gate(f)) {
-        Some(Err(Blocked::Nodes { nodes, .. })) => nodes,
-        Some(Ok(()) | Err(_)) | None => Vec::new(),
-    };
-    Ok((ignoring, writer))
+    Ok(wasmkeep_cluster::upgrade::this_minor().and_then(|this| readers.remover(this)))
 }
 
 async fn live_ids(

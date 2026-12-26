@@ -98,8 +98,6 @@ pub(super) async fn shard_node_held(
             cluster.failover_wait = Some(Duration::ZERO);
             // Actors wake where they are first asked for, as the test places them.
             cluster.placement = false;
-            // No call from before an upgrade to wait for before a restore.
-            cluster.incarnations_settle = Some(Duration::ZERO);
             cluster.restore_wait = Some(Duration::from_secs(1));
             config.cluster = Some(cluster);
             let cluster_port = cluster_listener(&mut config).await;

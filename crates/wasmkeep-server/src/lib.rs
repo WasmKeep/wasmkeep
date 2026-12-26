@@ -53,9 +53,7 @@ pub use guest_tables::{MAX_GUEST_FIELDS_BYTES, MAX_GUEST_RESOURCES};
 pub use socket_limits::{
     ByteBudget, DEFAULT_QUEUED_BYTES, QUEUE_FLOOR, SocketBudget, SocketLimits,
 };
-pub use supervisor::{
-    AppSpec, BuildRuntime, Listeners, Runtime, Supervisor, bind_port, nodes_without_multi_app,
-};
+pub use supervisor::{AppSpec, BuildRuntime, Listeners, Runtime, Supervisor, bind_port};
 
 pub use access::{Access, AccessRules};
 #[doc(hidden)]
@@ -74,8 +72,8 @@ pub use cluster::identity::{FirstRead, first_lease_read};
 pub use cluster::sealing::history_writers;
 pub use cluster::{
     ClusterConfig, ClusterPlaintext, ClusterTlsConfig, DEFAULT_HEARTBEAT, IMPLICIT_APP_NAME,
-    NodeProcess, actor_restore_settle, failover_wait_default, heartbeat_horizon_ms,
-    older_nodes_advice, restored_actor_waits, sealing::SealingConfig,
+    NodeProcess, failover_wait_default, heartbeat_horizon_ms, older_nodes_advice,
+    restored_actor_waits, sealing::SealingConfig,
 };
 pub use egress::{EgressPolicy, IpRange};
 pub use env::ActorEnv;

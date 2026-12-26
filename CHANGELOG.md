@@ -6,6 +6,11 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **Breaking:** finalize every app at 0.19 before you install this version, which refuses one that is not. When you build with the new SDKs, some errors, headers and defaults differ: the notes say what, by language. `cluster verify` can end with 3.
+- Python, Go, C and Zig get files, PostgreSQL, MySQL, Redis and NATS, several calls at once, and `flush`. One call has one name in every SDK.
+- An actor notices when the whole app was restored, also from an old backup, so its queues and counters give no number twice.
+- Sharded maps (preview) get an operator, a ready component that repairs a map after a restore and says what to do next. A map needs no Rust toolchain any more.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.19.3 (2026-12-26)

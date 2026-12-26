@@ -42,7 +42,6 @@ fn peer(node: &'static str, actors: u64, cap: u64) -> Peer<'static> {
             drain_requested: false,
             reachable: true,
             serving_for: Some(S * 600),
-            can_take: true,
             load: Some(room(actors, cap)),
             failed: false,
         },
@@ -359,10 +358,9 @@ fn each_condition_on_the_target() {
         v.start.map(|m| m.target).ok_or(v.kept)
     };
     assert_eq!(one(peer("b", 0, 1000)), Ok("b"));
-    let changes: [fn(&mut Peer<'static>); 8] = [
+    let changes: [fn(&mut Peer<'static>); 7] = [
         |p| p.word = false,
         |p| p.node.reachable = false,
-        |p| p.node.can_take = false,
         |p| p.node.serving_for = Some(Duration::from_secs(8)),
         |p| p.node.failed = true,
         |p| p.node.load = None,
