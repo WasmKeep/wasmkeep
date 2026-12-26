@@ -1,0 +1,11 @@
+language,component_bytes,request,requests,front_cpu_ms_mean,request_ms_p50,request_ms_p99,load_1m,cpus,node
+Rust,125144,alone,3000,0.016,0.10,0.19,11.8,32,wasmkeep 0.20.1+461118d09f05
+Rust,125144,with a call,3000,0.021,0.23,0.75,11.8,32,wasmkeep 0.20.1+461118d09f05
+Go (standard),4906649,alone,3000,0.478,0.61,0.92,11.3,32,wasmkeep 0.20.1+461118d09f05
+Go (standard),4906649,with a call,3000,0.449,0.69,0.96,11.3,32,wasmkeep 0.20.1+461118d09f05
+TypeScript (QuickJS),1812323,alone,3000,0.276,0.40,0.57,10.9,32,wasmkeep 0.20.1+461118d09f05
+TypeScript (QuickJS),1812323,with a call,3000,0.346,0.60,0.81,10.9,32,wasmkeep 0.20.1+461118d09f05
+TypeScript (StarlingMonkey),13293333,alone,3000,0.711,0.87,1.50,10.6,32,wasmkeep 0.20.1+461118d09f05
+TypeScript (StarlingMonkey),13293333,with a call,3000,1.114,1.39,2.81,10.6,32,wasmkeep 0.20.1+461118d09f05
+Python,18743640,alone,3000,1.498,1.77,3.26,11.2,32,wasmkeep 0.20.1+461118d09f05
+Python,18743640,with a call,3000,2.158,2.76,7.03,11.2,32,wasmkeep 0.20.1+461118d09f05

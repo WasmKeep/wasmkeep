@@ -13,6 +13,7 @@ from a file there.
 | `room-group.mjs` ([below](#reconnecting-room-harness)) | A room past one actor, through the SDK's client |
 | `idle-requests.py` ([below](#bucket-requests-at-rest)) | What an idle cluster asks of its bucket |
 | [`restart.py`](restart.py) | How long a restarted node of three takes to be ready (`--down-s 0`: right after its stop), and what its peers get from it right after |
+| [`fronts.py`](fronts.py) | What a front costs for each request, in each language |
 | [`channelsload/`](channelsload/README.md), [`aggload/`](aggload/README.md), [`shardload/`](shardload/README.md) | Channels, aggregation trees, sharded maps |
 
 ## Reproduce
