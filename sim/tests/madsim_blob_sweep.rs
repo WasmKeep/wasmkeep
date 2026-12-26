@@ -577,8 +577,11 @@ impl World {
             return Some(judged);
         }
         let settled = settled(self.head_hold, self.hold, Some(self.now - self.ended));
-        // Without a record naming nobody, nothing is taken.
-        if self.history.is_empty() || (!settled && self.broken != Broken::FencesDelete) {
+        // Removed since it ended: nobody is at any incarnation there.
+        if self.history.is_empty() {
+            return Some(Judged::Deleted);
+        }
+        if !settled && self.broken != Broken::FencesDelete {
             return None;
         }
         self.hold += 1;
@@ -603,7 +606,9 @@ impl World {
             if action == Action::Wait {
                 continue;
             }
-            let judged = if self.broken == Broken::NoRejudge && action != Action::Judge {
+            let left = self.files.keys().any(|(i, _)| *i == inc);
+            let unjudged = self.broken == Broken::NoRejudge || !left;
+            let judged = if unjudged && action != Action::Judge {
                 Some(Judged::Deleted)
             } else {
                 self.judge(&inc)
@@ -629,7 +634,9 @@ impl World {
                 }
                 blob_sweep::Outcome::Skip => {}
                 blob_sweep::Outcome::AgeOut => {
-                    self.records.remove(&inc);
+                    if !left {
+                        self.records.remove(&inc);
+                    }
                 }
             }
         }

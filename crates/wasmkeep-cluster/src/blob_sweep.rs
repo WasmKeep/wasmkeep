@@ -32,9 +32,10 @@ pub const PENDING_JUDGED_AFTER_MS: u64 = 10 * 60 * 1000;
 pub const RELIST_AFTER_MS: u64 = 60 * 60 * 1000;
 pub const LAST_LIST_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// How long a record nobody can judge (the actor has no history to fence,
-/// no ownership record, or its class is gone) is kept before it is dropped:
-/// dropping a record never deletes a file, so it is always safe.
+/// How long a record nobody can judge (another node holds the actor all
+/// along, or its class is gone) waits before it is dropped, if no file is
+/// under its folder. One with files is kept, and tried again: only the
+/// record names them.
 pub const AGE_OUT_MS: u64 = 25 * 60 * 60 * 1000;
 
 /// How often the sweep node runs a pass.
@@ -305,8 +306,8 @@ pub enum Outcome {
     Sweep(Option<State>),
     /// Drop the record, touch no file: the actor is at that incarnation.
     Drop,
-    /// Drop the record, touch no file: nobody could judge it for
-    /// [`AGE_OUT_MS`].
+    /// Touch no file: nobody could judge it for [`AGE_OUT_MS`]. The record
+    /// is dropped if no file is under its folder, and kept if one is.
     AgeOut,
 }
 

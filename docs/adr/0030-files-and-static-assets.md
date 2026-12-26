@@ -763,6 +763,7 @@ once a minute and, for each record:
   is only read, for a day, at least every half hour, does: its record ages
   out, and so does one whose ended actor is removed (ADR 0054) before its
   last listing. The files then stay, unreachable. None is removed early.
+  (Not since 0.19.3: the amendment of 2026-12-26 below.)
 
   The simulation has holds that restore without a fence, holds that write
   nothing, and rows that land late, and the schedule above step by step;
@@ -816,6 +817,45 @@ once a minute and, for each record:
     acquisitions of that epoch. An answer that is an error is not kept: the
     same again at each pass with a record due, once a minute, however many
     are due.
+
+  **Amendment (2026-12-26, 0.19.3): files name themselves by their record;
+  an empty folder needs no judgement.** Up to 0.19.2 the record of a clean
+  delete was judged at both listings like any other. In an app without the
+  recorded head, which is how an app is until its operator enables it, no
+  idle actor was judged at all; in one with it, the removal of ended actors
+  (ADR 0054, a day after the last write of the ownership record) often came
+  before the last listing, and then there was no record naming nobody to
+  take. Either way the record was dropped at 25 hours with a warning. For
+  nearly every delete nothing was there, since the delete itself removes
+  the files (step 2). But what that removal had missed (the bucket refused,
+  the node stopped), or a late upload had landed, stayed for ever, and the
+  only name of it was dropped. Now:
+
+  - *The folder is listed first* (one LIST, its first key). A `swept` or
+    `listed` record with nothing under its folder goes on to its next state
+    at once: there is no file to take from anyone, whatever incarnation the
+    actor is at. No actor is taken, no database restored, no ownership
+    record written. A `pending` record is always judged: its delete may not
+    have happened.
+  - *An actor removed since* (no ownership record, and no history) is judged
+    deleted. Nothing of an earlier hold can land a day after the record's
+    last write, and the next actor at the address draws an incarnation of
+    its own (`blob_sweep::begins`, 0.17.6). Not covered: a node before
+    0.17.6 that creates the actor again at `0` between this read and the
+    removal of the files of `0`.
+  - *An app without the recorded head*: an idle actor is taken if files are
+    there. The release begins its idle age again, as any hold's does in such
+    an app: an actor with an idle limit expires later by up to that limit,
+    and an ended one is removed a day later. Only when files were left, so
+    at most twice for a delete.
+  - *Nobody could judge it for 25 hours, and files are there*: the record is
+    kept, since nothing else names them, and tried again every half hour.
+    The log says it once, with the folder, and
+    `outcome="aged_out"` counts it once. Such is an actor made again at the
+    address that another node holds all along, or whose class is no longer
+    deployed. With no file there, it is dropped without a word.
+
+  A node before 0.19.3 that collects during an upgrade still drops at 25 hours.
 
 **Idle expiry** (ADR 0028, section 4) counts events only. A file
 downloaded through a link every day does not keep its actor alive: no
@@ -1977,7 +2017,9 @@ the tombstone's age, with its skip for apps without files, is
    activity. B4's proof includes an idle actor with a `pending` record
    that still expires on schedule. If the fence cannot be uploaded
    without moving `idle-since`, the job writes the old value back in
-   its release; it never skips the fence.
+   its release; it never skips the fence. (Without the recorded head
+   there is no `idle-since` to carry: from 0.19.3 such an actor is taken only
+   if files are under the record's folder, section 5.)
 9. **TypeScript gets the buffered calls and links, not streams, in
    `0.6.0`**, and its SDK exposes files as a module of their own, so
    that a component which does not import that module imports no

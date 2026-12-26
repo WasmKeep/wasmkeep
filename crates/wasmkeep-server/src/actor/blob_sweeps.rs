@@ -3,15 +3,17 @@
 //! `blob-sweeps/` once a minute and acts on each record by its age, and
 //! once an hour removes the files of epochs other than the app's own.
 //!
-//! Every removal is judged first, at the second and last listings too: a
+//! The folder is listed first. Nothing there, and the delete known done: the
+//! record goes on to its next state, no actor is taken. Otherwise every
+//! removal is judged first, at the second and last listings too: a
 //! job in the actor's mailbox that runs no guest code (an acquisition only
 //! of a record naming nobody, as idle expiry acquires, or the hold already
 //! here; a restore; a read of the incarnation an instance would use; the
 //! fence, if that is the record's). Another incarnation sweeps, once no
 //! earlier hold's upload can land any more (`blob_sweep::settled`); the same
 //! one drops the record in the mailbox, on the version listed, and touches
-//! no file; no judgement for 25 hours drops the record and touches no file
-//! either.
+//! no file. No judgement for 25 hours: the record is dropped if no file is
+//! there, and kept if one is, since nothing else names it.
 
 use super::*;
 use wasmkeep_cluster::blob_sweep::{self, Action, Judged};
@@ -35,12 +37,11 @@ impl ActorState {
     /// uploaded, an earlier hold's upload that may still land). A
     /// `NotDeleted` record is dropped here, in the mailbox, and only if it
     /// is still the version listed: a delete that rewrote it since keeps it.
-    /// `heads`: the pass knows that the app records heads
-    /// ([`Cluster::records_heads`]).
+    /// `take`: whether an actor nobody holds may be taken for it.
     pub(super) async fn judge_files(
         &mut self,
         listed: crate::blobs::sweep::Listed,
-        heads: bool,
+        take: bool,
     ) -> Option<Answer> {
         let cluster = self.cluster.clone()?;
         let held_here = self.held.as_ref().is_some_and(Held::is_valid);
@@ -51,15 +52,22 @@ impl ActorState {
             if self.held.is_some() || self.live.is_some() {
                 return None;
             }
-            // Without the recorded-head format a release always rewrites
-            // the record, and with it the idle age: an idle actor is not
-            // acquired to judge it (decision 8); its record ages out.
-            if !heads {
-                return None;
-            }
             // Only a record naming nobody, as listed, as idle expiry takes
             // it; its idle origin is kept at the release (decision 8).
-            let (owner, record) = cluster.owner_record_listed(&self.address).await.ok()??;
+            let Some((owner, record)) = cluster.owner_record_listed(&self.address).await.ok()?
+            else {
+                // Removed since it ended (ADR 0054), a day after its last
+                // write: nothing of an earlier hold can land any more. No
+                // actor is there, and the next one draws an incarnation of
+                // its own (`blob_sweep::begins`).
+                return cluster
+                    .no_history(&self.address)
+                    .await
+                    .then_some(Answer::Judged(Judged::Deleted));
+            };
+            if !take {
+                return None;
+            }
             let origin = owner.idle_origin_ms();
             // The bucket's stamp against this node's clock.
             let skew = cluster.lease_config.max_skew_ms();
@@ -152,6 +160,8 @@ pub(super) struct Kept {
     /// Not judged before then (ms), and no place in a pass taken: it was
     /// found waiting ([`Answer::WaitsUntil`]).
     waits_until: u64,
+    /// The log said that it is overdue, with files there.
+    told: bool,
 }
 
 type Bodies = std::collections::HashMap<String, Kept>;
@@ -273,6 +283,7 @@ pub(super) async fn pass(
                         etag: l.etag.clone(),
                         record: r.clone(),
                         waits_until: 0,
+                        told: false,
                     };
                     bodies.insert(key, kept);
                     r
@@ -297,7 +308,34 @@ pub(super) async fn pass(
             break;
         }
     }
-    if due.is_empty() {
+    // What a delete acknowledged by the bucket left nothing of needs no
+    // judgement: an empty folder has no file to take from anyone, whatever
+    // incarnation the actor is at. It is so for nearly every delete.
+    let mut to_judge = Vec::new();
+    for (l, record, action, age) in due {
+        match blobs.left_at(&l).await {
+            Ok(None) if action != Action::Judge => {
+                let judged = Some(Judged::Deleted);
+                let done = match blob_sweep::outcome(action, judged, age, ages) {
+                    blob_sweep::Outcome::Sweep(Some(state)) => {
+                        blobs
+                            .write_record(&l.class, &record.name, &l.incarnation, state)
+                            .await
+                    }
+                    _ => {
+                        crate::metrics::blob_sweep(inner.blobs.labels(), "final");
+                        blobs.drop_record_if_listed(&l).await.map(|_| ())
+                    }
+                };
+                if let Err(e) = done {
+                    not_done(inner, &l, &e);
+                }
+            }
+            Ok(left) => to_judge.push((l, record, action, age, left)),
+            Err(e) => not_done(inner, &l, &e),
+        }
+    }
+    if to_judge.is_empty() {
         return;
     }
     // Asked here, not left to an acquisition: this node may have made none
@@ -306,18 +344,22 @@ pub(super) async fn pass(
     let heads = match cluster.records_heads().await {
         Ok(heads) => {
             told.known();
-            heads
+            Some(heads)
         }
         Err(e) => {
             let epoch = cluster.lease_epoch();
             if told.news(epoch, &e) {
                 tracing::warn!(error = ?e, lease_epoch = epoch, "blob sweep: the app's record format is not known; no idle actor is judged until it is");
             }
-            false
+            None
         }
     };
-    for (l, record, action, age) in due {
-        let judged = match judge_one(inner, &l.class, &record.name, &l, heads).await {
+    for (l, record, action, age, left) in to_judge {
+        // Without the recorded-head format a release begins the actor's
+        // idle age again: it is taken only when files are at stake, which
+        // happens once or twice for a delete (decision 8).
+        let take = heads.is_some_and(|heads| heads || left.is_some());
+        let judged = match judge_one(inner, &l.class, &record.name, &l, take).await {
             Some(Answer::Judged(judged)) => Some(judged),
             Some(Answer::WaitsUntil(until)) => {
                 if let Some(kept) = bodies.get_mut(&l.key()) {
@@ -329,11 +371,18 @@ pub(super) async fn pass(
         };
         let done = match blob_sweep::outcome(action, judged, age, ages) {
             blob_sweep::Outcome::Skip | blob_sweep::Outcome::Drop => Ok(()),
-            blob_sweep::Outcome::AgeOut => {
-                crate::metrics::blob_sweep(inner.blobs.labels(), "aged_out");
-                tracing::warn!(class = %l.class, "blob sweep: a record nobody could judge for 25 hours is dropped; its files, if any, stay");
-                blobs.drop_record(&l).await
+            // Only the record names these files: kept, and tried again.
+            blob_sweep::Outcome::AgeOut if let Some(folder) = left => {
+                if let Some(kept) = bodies.get_mut(&l.key()) {
+                    kept.waits_until = now.saturating_add(ages.quiet);
+                    if !std::mem::replace(&mut kept.told, true) {
+                        crate::metrics::blob_sweep(inner.blobs.labels(), "aged_out");
+                        tracing::warn!(class = %l.class, folder, "blob sweep: files of an actor that may be deleted are still there after 25 hours, since the actor could not be read (another node holds it, its class is not deployed, or the bucket refused); the check is made again every half hour");
+                    }
+                }
+                Ok(())
             }
+            blob_sweep::Outcome::AgeOut => blobs.drop_record_if_listed(&l).await.map(|_| ()),
             blob_sweep::Outcome::Sweep(then) => {
                 match blobs
                     .remove_incarnation(&l.class, &l.name_id, &l.incarnation)
@@ -356,10 +405,14 @@ pub(super) async fn pass(
             }
         };
         if let Err(e) = done {
-            crate::metrics::blob_sweep(inner.blobs.labels(), "failed");
-            tracing::warn!(class = %l.class, error = %e, "blob sweep: a record was not acted on; the next pass tries again");
+            not_done(inner, &l, &e);
         }
     }
+}
+
+fn not_done(inner: &ServiceInner, l: &crate::blobs::sweep::Listed, e: &str) {
+    crate::metrics::blob_sweep(inner.blobs.labels(), "failed");
+    tracing::warn!(class = %l.class, error = %e, "blob sweep: a record was not acted on; the next pass tries again");
 }
 
 /// A record's judging job, in the actor's mailbox.
@@ -368,7 +421,7 @@ async fn judge_one(
     class: &str,
     name: &str,
     listed: &crate::blobs::sweep::Listed,
-    heads: bool,
+    take: bool,
 ) -> Option<Answer> {
     let address = ActorAddress::new(&inner.tenant, class, name).ok()?;
     if !read(&inner.classes).contains_key(class) {
@@ -380,7 +433,7 @@ async fn judge_one(
         inner
             .mailboxes
             .submit_wait(&address, ADMISSION_WAIT, move |state: &mut ActorState| {
-                Box::pin(state.judge_files(listed, heads))
+                Box::pin(state.judge_files(listed, take))
             });
     let judged = match tokio::time::timeout(JUDGE_WAIT, job).await {
         Ok(Ok(j)) => j,
