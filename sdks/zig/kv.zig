@@ -266,10 +266,6 @@ pub const MapClient = struct {
         self.raw.names.directory_class = class;
     }
 
-    /// Deprecated: it is `directoryClass`, as in every SDK; this name goes in
-    /// 0.22.
-    pub const withDirectoryClass = directoryClass;
-
     /// Guess the shard setup(n) gave the key, with no call.
     pub fn routeShape(self: *MapClient, n: u64) void {
         c.wk_kv_map_route_shape(&self.raw, n);
@@ -304,12 +300,6 @@ pub const MapClient = struct {
         const a = c.wk_kv_map_last_answered(&self.raw);
         if (a.shard == null) return null;
         return .{ .shard = std.mem.span(a.shard), .version = if (a.has_version) a.version else null };
-    }
-
-    /// Deprecated: it is `lastAnswered`, as in every SDK, which has the map's
-    /// version too; this name goes in 0.22.
-    pub fn answered(self: *const MapClient) []const u8 {
-        return if (self.lastAnswered()) |a| a.shard else "";
     }
 
     pub fn deinit(self: *MapClient) void {

@@ -70,11 +70,6 @@ func SelfAddress() Address {
 	return Address{Tenant: a.Tenant, Class: a.Class, Name: a.Name}
 }
 
-// Self is SelfAddress.
-//
-// Deprecated: it is [SelfAddress], as in every SDK; this name goes in 0.22.
-func Self() Address { return SelfAddress() }
-
 // Call sends req to the actor at address (`class/name`, same tenant) and
 // waits for its response; other events to this actor wait meanwhile. The
 // callee sees `x-wasmkeep-caller: <tenant>/<class>/<name>`, or

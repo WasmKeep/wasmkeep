@@ -61,3 +61,7 @@ test("call throws the CallError callMany returns", () => {
   const [r] = actors.callMany([["t/a"]]);
   assert(r instanceof CallError && r.kind === "reentrant");
 });
+
+test("the name that 0.22 took away says which one to call", () => {
+  assert.throws(() => (actors as unknown as { self(): void }).self(), /actors\.self went in 0\.22: call `actors\.selfAddress\(\)`/);
+});
