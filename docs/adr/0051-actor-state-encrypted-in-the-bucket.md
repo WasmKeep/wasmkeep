@@ -1594,6 +1594,16 @@ goes on beside a marked floor it reads the first bytes of all of the history, an
 the first sealed object: then the line was put back, and `--rewrite-current` writes the
 later one. `map check` and `map repair` ask nothing of such an app.
 
+**`state give-up-sealing`** is the way back from half way, for an app that cannot be encrypted
+after all, or whose operator does not want it any more: it takes the line `state-sealed` off
+the floor. It refuses if `current` says `sealed` or is not there, if a live node saw it say
+so, or if one object of the history, of which it reads all the first bytes, is sealed. A node
+that a floor without that line meets beside a `current` of `none` or `unused` forgets that it
+was marked, and serves the app. That gives nothing away: whoever takes the line off by hand
+and puts an older `current` back deceives a fresh node already (below). `state seal` marks the
+floor once more after it wrote `sealed`, and `give-up-sealing` reads `current` once more after
+it took the mark off, so of the two at once one sees the other.
+
 **A line that is lost is put back** by `state seal` on an app that is sealed
 already, by an authentic `current`. It asks no node first: the one that needs the
 line, since it may not read `current` and serves the app in the clear, would stop
@@ -1622,6 +1632,10 @@ in a build that seals nothing too.
 
 **What stays open:** an older `current` put back **and** the mark taken off the floor. A node
 that never saw the app sealed then serves it as one that is not, if no live node saw more.
+And one order in which the mark is still there: a node that ran the app in the clear stands still, its
+process paused, for all of the conversion; the older `current` is put back; every other node is
+replaced by one with an empty disk; and the first wakes. It goes on by what it knew, and the
+new ones take its word.
 
 **Against whom.** Whoever can delete the line can as a rule write under
 `state-keys/` too, and gains nothing by it. Credentials that may write the floor

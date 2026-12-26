@@ -162,10 +162,11 @@ pub enum OperateError {
     /// app's floor was marked.
     #[error(
         "{why}. The app is not encrypted, and is served as before. But {floor} says now that it \
-         may be, and that stays. A node that runs goes on. One that starts refuses the app if it \
+         may be. A node that runs goes on. One that starts refuses the app if it \
          may not read the app's state-keys/, or if no other live node sees what it reads there; a \
-         `wasmkeep` too old to know of it backs the app up no more. Put right what is named above and run `wasmkeep state seal` again: it goes \
-         on from there"
+         `wasmkeep` too old to know of it backs the app up no more. Put right what is named above \
+         and run `wasmkeep state seal` again: it goes on from there. To leave the app as it was: \
+         `wasmkeep state give-up-sealing`"
     )]
     Marked {
         /// What was found.
@@ -194,6 +195,11 @@ pub enum OperateError {
         /// One of them.
         object: String,
     },
+    /// It is too late to give it up.
+    #[error(
+        "the app is encrypted in the bucket, or may be: {0}. That is for good. Nothing written"
+    )]
+    Encrypted(String),
     /// The app's secrets key is being changed, and not every one was given.
     #[error(
         "the app's data key is also wrapped under secrets key {}, which was not given: a node or \
@@ -435,16 +441,7 @@ impl Operator {
     /// and every live node of it read both forms.
     async fn check_app(&self) -> Result<Readers, OperateError> {
         self.check_built()?;
-        let store = Arc::clone(&self.store);
-        AppRef::new(store, &self.prefix, &self.tenant, &self.app)
-            .check_not_deleted()
-            .await?;
-        let store = Arc::clone(&self.store);
-        let readers = Readers::read(store, &self.prefix, &self.tenant, &self.app).await?;
-        self.this
-            .map_or_else(this_minor, Ok)
-            .and_then(|this| readers.writer(this))
-            .map_err(OperateError::App)?;
+        let readers = self.check_writer().await?;
         // Before the word that they do not announce for it: what to do.
         let denied = |node: &&wasmkeep_cluster::membership::NodeInfo| {
             let said = node.sealed_state.as_ref();
@@ -463,6 +460,21 @@ impl Operator {
                 .ok_or_else(|| OperateError::App(format!("no gate for {form}")))?;
             readers.gate(row)?;
         }
+        Ok(readers)
+    }
+
+    /// Whether this version may write to the app at all.
+    async fn check_writer(&self) -> Result<Readers, OperateError> {
+        let store = Arc::clone(&self.store);
+        AppRef::new(store, &self.prefix, &self.tenant, &self.app)
+            .check_not_deleted()
+            .await?;
+        let store = Arc::clone(&self.store);
+        let readers = Readers::read(store, &self.prefix, &self.tenant, &self.app).await?;
+        self.this
+            .map_or_else(this_minor, Ok)
+            .and_then(|this| readers.writer(this))
+            .map_err(OperateError::App)?;
         Ok(readers)
     }
 
@@ -615,11 +627,88 @@ impl Operator {
             ..from
         };
         self.keys.advance(secrets, from, current).await?;
+        // Somebody who gave it up may have taken the mark off right before ([`Self::give_up`]).
+        self.keys.mark().await?;
         Ok(Sealed {
             current,
             already: false,
             waiting: self.wait_sealing(current.number, wait).await?,
         })
+    }
+
+    /// Whether encrypting the app can be given up: it was begun ([`Self::seal`] was stopped
+    /// after it had marked the app's floor), and nothing is encrypted. `false`: there is
+    /// nothing to give up. All of the history is looked at, and every live node asked what it
+    /// saw; whether a node can serve the app encrypted does not matter here. It writes nothing.
+    ///
+    /// # Errors
+    /// The app is encrypted, or may be; or the bucket did not say.
+    pub async fn can_give_up(&self) -> Result<bool, OperateError> {
+        use wasmkeep_cluster::sealed_state::standing::Marked;
+        self.check_built()?;
+        let readers = self.check_writer().await?;
+        let line = self.keys.current().await?;
+        if let Some(line) = line.filter(|line| line.used > Use::Unused) {
+            return Err(OperateError::Encrypted(format!(
+                "state-keys/current says `{}`",
+                line.shown()
+            )));
+        }
+        for node in readers.live() {
+            let said = node.sealed_state.as_ref();
+            let saw = said.is_some_and(|said| said.seen.is_some());
+            // In words of a later version: it may be anything.
+            let used = nodes::seen(node).map_or(saw, |line| line.used > Use::Unused);
+            if used || said.is_some_and(|said| said.seals.is_some()) {
+                let why = format!("live node {} saw that it is", node.id);
+                return Err(OperateError::Encrypted(why));
+            }
+        }
+        match self.keys.marked().await? {
+            Marked::Never => return Ok(false),
+            Marked::Sealed => {}
+            Marked::Unclear => {
+                let why = "its upgrade floor cannot be read".to_owned();
+                return Err(OperateError::Encrypted(why));
+            }
+        }
+        // `state seal` draws the first data key before it marks the floor.
+        if line.is_none() {
+            let why = "its upgrade floor says so, and it has no data key: that is lost, or was \
+                       deleted";
+            return Err(OperateError::Encrypted(why.into()));
+        }
+        let history = self.keys.history(None).await?;
+        if let Some(under) = history.sealed.into_values().next() {
+            let why = format!("its history holds an encrypted object: {}", under.example);
+            return Err(OperateError::Encrypted(why));
+        }
+        Ok(true)
+    }
+
+    /// Gives it up: takes the mark off the app's floor. The nodes that refused the app for it
+    /// serve it again, in the clear. The data key that was drawn stays, for the next
+    /// [`Self::seal`]. `false`: there was nothing to give up.
+    ///
+    /// # Errors
+    /// As [`Self::can_give_up`], and nothing is written then; or the app was encrypted by
+    /// another command meanwhile, and its mark is there again.
+    pub async fn give_up(&self) -> Result<bool, OperateError> {
+        if !self.can_give_up().await? {
+            return Ok(false);
+        }
+        self.keys.unmark().await?;
+        // A `state seal` that marked it before that writes its line after: it marks the floor
+        // once more then, and so does this, whichever is last.
+        let line = self.keys.current().await?;
+        if let Some(line) = line.filter(|line| line.used > Use::Unused) {
+            self.keys.mark().await?;
+            return Err(OperateError::Encrypted(format!(
+                "another command did it just now: state-keys/current says `{}`",
+                line.shown()
+            )));
+        }
+        Ok(true)
     }
 
     async fn try_copy(&self, copy: &SecretsKey) -> Result<Tried, OperateError> {

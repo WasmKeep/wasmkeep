@@ -54,6 +54,15 @@ pub(crate) enum StateCommand {
     /// and exits with 2. It runs no actor.
     #[command(hide = !STATE_SEALING_BUILT)]
     WasRestored(WasRestoredArgs),
+    /// Refused by this version, as `state seal` is. Leave an app as it was, that `state seal`
+    /// began to encrypt and did not: it was stopped, or cannot go on. From when it marked the
+    /// app's upgrade floor, a node that starts may refuse the app. This takes that mark off,
+    /// and those nodes serve the app again by themselves. Only while nothing is encrypted: it
+    /// reads the first bytes of all of the app's history, and asks what each live node saw.
+    /// An app that is encrypted stays so, for good. Without `--yes` it only looks, and exits
+    /// with 2.
+    #[command(hide = !STATE_SEALING_BUILT)]
+    GiveUpSealing(GiveUpArgs),
 }
 
 #[derive(Debug, Args)]
@@ -205,6 +214,15 @@ pub(crate) struct WasRestoredArgs {
     yes: bool,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct GiveUpArgs {
+    #[command(flatten)]
+    of: Of,
+    /// Go on; without it, only look, and exit with 2.
+    #[arg(long)]
+    yes: bool,
+}
+
 fn load_keys(paths: &[PathBuf]) -> anyhow::Result<Vec<SecretsKey>> {
     let mut keys: Vec<SecretsKey> = Vec::new();
     for path in paths {
@@ -237,6 +255,7 @@ pub(crate) fn run(command: StateCommand) -> anyhow::Result<()> {
         StateCommand::RotateKey(args) => rotate(&args),
         StateCommand::TryCopy(args) => try_copy(&args),
         StateCommand::WasRestored(args) => was_restored(&args),
+        StateCommand::GiveUpSealing(args) => give_up_sealing(&args),
     }
 }
 
@@ -451,6 +470,34 @@ fn was_restored(args: &WasRestoredArgs) -> anyhow::Result<()> {
         "{} actor(s) are had back. The nodes take them now, as any that they seal again: \
          `wasmkeep cluster status` says how far they are. Then run the --finish again.",
         found.actors
+    );
+    Ok(())
+}
+
+fn give_up_sealing(args: &GiveUpArgs) -> anyhow::Result<()> {
+    let operator = operator(&args.of)?;
+    let (tenant, app) = &args.of.app;
+    let rt = runtime()?;
+    let begun = match args.yes {
+        true => rt.block_on(operator.give_up())?,
+        false => rt.block_on(operator.can_give_up())?,
+    };
+    if !begun {
+        println!(
+            "{tenant}/{app} is not encrypted, and nothing says that it was about to be. Nothing written."
+        );
+        return Ok(());
+    }
+    if !args.yes {
+        println!(
+            "{tenant}/{app}: nothing of it is encrypted, and its upgrade floor says that it was \
+             about to be. Nothing is written. Run it again with --yes to take that off."
+        );
+        std::process::exit(2);
+    }
+    println!(
+        "{tenant}/{app} is not encrypted, as before. A node that refused it serves it again within \
+         some seconds. `wasmkeep state seal` begins anew whenever you want."
     );
     Ok(())
 }

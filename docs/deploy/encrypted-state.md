@@ -70,6 +70,7 @@ each app `T/A` that you want to encrypt:
 | **`backup restore`** into the bucket | GET, LIST and PUT | It brings the app's data keys |
 | **`actor restore`** | GET and LIST on `state-keys/` | It encrypts what it writes if the app is |
 | **Whoever encrypts an app, changes a key, or tries a copy of one** (`state seal`, `state rotate-key`, `state try-copy`, `secrets rotate-key`) | GET, LIST and PUT; DELETE for `secrets rotate-key --finish` | They write the data keys |
+| **Whoever gives encrypting it up** (`state give-up-sealing`) | GET and LIST, and PUT of `floor` | It takes a line off the floor. It reads all of the history (first bytes), and `nodes/` |
 | **Whoever says that the app was restored** (`state was-restored`) | GET and LIST | It writes beside the app's state: PUT of `state/T/A/was-restored` and of `apps/T/A/changed` |
 
 - **LIST is not optional.** On S3 it is `s3:ListBucket` on the *bucket*, with a

@@ -812,6 +812,11 @@ pub(super) async fn meanwhile(
     .await
 }
 
+async fn body_of_at(app: &StateKeys, at: &str) -> Vec<u8> {
+    let found = app.store.get(&StorePath::from(at)).await.unwrap();
+    found.bytes().await.unwrap().to_vec()
+}
+
 #[derive(Debug, Clone)]
 struct Meanwhile(Arc<Raced>);
 
@@ -1828,6 +1833,107 @@ async fn an_app_that_is_half_way_is_encrypted_by_the_next_run() {
     // As it says.
     let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
     assert_eq!(plan.number, 0);
+}
+
+/// Encrypting it was begun and is given up: the mark goes, the floor stays, and the next
+/// `state seal` goes on as if nothing had been.
+#[tokio::test]
+async fn encrypting_an_app_is_given_up_while_nothing_is_encrypted() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    assert!(!operator.give_up().await.unwrap(), "nothing was begun");
+    app.first(&keys).await.unwrap();
+    for n in 0..5 {
+        history_object(&app, n, None).await;
+    }
+    let floor = body_of_at(&app, FLOOR).await;
+    assert!(!operator.give_up().await.unwrap(), "nothing is marked");
+    app.mark().await.unwrap();
+    // A node that could never serve it encrypted is why it is given up: not in the way.
+    let words = "take\nload actors=0 sockets=0\nsealed-state unread=denied";
+    put_at(
+        &app,
+        "prod/nodes/n1",
+        &node_saying("n1", &format!("{NEXT}.0"), words),
+    )
+    .await;
+    assert!(operator.can_give_up().await.unwrap());
+    assert_eq!(app.marked().await, Ok(Marked::Sealed), "that only looks");
+    assert!(operator.give_up().await.unwrap());
+    assert_eq!(app.marked().await, Ok(Marked::Never));
+    assert_eq!(body_of_at(&app, FLOOR).await, floor);
+
+    let node = StorePath::from("prod/nodes/n1");
+    app.store.delete(&node).await.unwrap();
+    let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    assert_eq!(done.current, current(0, 0, Use::Sealed));
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
+}
+
+/// Not of an app that is encrypted, or that something says it of: the line, a live node, its
+/// history alone, or a floor beside which there is no data key.
+#[tokio::test]
+async fn an_app_that_may_be_encrypted_is_not_given_up() {
+    let keys = two_keys();
+    let refused = async |app: &StateKeys, operator: &Operator, says: &str| {
+        let before = all(app).await;
+        let refused = operator.give_up().await.unwrap_err();
+        assert!(matches!(refused, OperateError::Encrypted(_)), "{refused}");
+        assert!(refused.to_string().contains(says), "{says}: {refused}");
+        assert_eq!(all(app).await, before);
+    };
+    let (_, app, operator) = next_release().await;
+    app.first(&keys).await.unwrap();
+    let older = body_of(&app, CURRENT).await.unwrap();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    refused(&app, &operator, " sealed`").await;
+    // An older line put back.
+    let under = app.read(&keys, 0).await.unwrap();
+    put_raw(&app, CURRENT, &older).await;
+    let saw = serving(&keys, Some(current(0, 0, Use::Sealed)));
+    node_with(&app, "n1", saw).await;
+    refused(&app, &operator, "live node n1").await;
+    let node = StorePath::from("prod/nodes/n1");
+    app.store.delete(&node).await.unwrap();
+    for n in 0..5 {
+        history_object(&app, n, None).await;
+    }
+    let object = history_object(&app, 9, Some(&under)).await;
+    refused(&app, &operator, &object).await;
+
+    let (_, app, operator) = next_release().await;
+    app.mark().await.unwrap();
+    refused(&app, &operator, "no data key").await;
+}
+
+/// `state seal` and giving it up at once: whichever way they fall, a line that says `sealed`
+/// has its mark in the end.
+#[tokio::test]
+async fn a_line_that_comes_while_it_is_given_up_keeps_its_mark() {
+    let keys = two_keys();
+    // The line comes right after the mark went.
+    let (bucket, app, operator) = next_release().await;
+    app.first(&keys).await.unwrap();
+    let older = body_of(&app, CURRENT).await.unwrap();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    let sealed = body_of(&app, CURRENT).await.unwrap();
+    put_raw(&app, CURRENT, &older).await;
+    let line = (app.path(CURRENT).to_string(), sealed);
+    *bucket.follows.lock().unwrap() = Some(("floor".into(), vec![line]));
+    let refused = operator.give_up().await.unwrap_err();
+    assert!(refused.to_string().contains("another command"), "{refused}");
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
+
+    // The mark goes right after the line came.
+    let (bucket, app, operator) = next_release().await;
+    let unmarked = body_of_at(&app, FLOOR).await;
+    app.first(&keys).await.unwrap();
+    app.mark().await.unwrap();
+    let gone = vec![(FLOOR.to_owned(), unmarked)];
+    *bucket.follows.lock().unwrap() = Some((CURRENT.into(), gone));
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    assert!(bucket.follows.lock().unwrap().is_none(), "it went");
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
 }
 
 /// The mark is in the app's floor before the line says `sealed`, and the nodes

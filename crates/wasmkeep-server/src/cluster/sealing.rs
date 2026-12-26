@@ -864,6 +864,7 @@ impl Sealing {
             _ => Ok(None),
         };
         let floor = floor.map_err(|e| e.to_string())?;
+        let floor = self.given_up(&found, floor).await?;
         let there = match met {
             None => None,
             Some(path) => {
@@ -948,6 +949,37 @@ impl Sealing {
             self.marked_in_floor();
         }
         Ok(Some(found))
+    }
+
+    /// `floor`, unless the mark is there no more beside a line that says that the app is not
+    /// encrypted: whoever began to encrypt it gave that up. Asked only where it decides, and
+    /// after the line: if both are of then, no line says `sealed` without a mark that comes
+    /// after.
+    async fn given_up(
+        &self,
+        found: &Result<Option<Stand>, StateKeyError>,
+        floor: Option<Marked>,
+    ) -> Result<Option<Marked>, String> {
+        let says = |e: StateKeyError| e.to_string();
+        let plain = floor == Some(Marked::Sealed)
+            && match found {
+                Ok(Some((line, _))) => line.used == Use::Unused,
+                Ok(None) => {
+                    let glance = within(self.attempt, 1, self.keys.glance()).await;
+                    glance.map_err(says)? == Glance::NoKey
+                }
+                Err(_) => false,
+            };
+        if !plain
+            || within(self.attempt, 1, self.keys.marked())
+                .await
+                .map_err(says)?
+                != Marked::Never
+        {
+            return Ok(floor);
+        }
+        self.known().standing.unmark();
+        Ok(None)
     }
 
     /// The reason of a read that said nothing.
@@ -1109,6 +1141,7 @@ impl Sealing {
              about to be, and its {}current says that it is not. Either `wasmkeep state seal` was \
              stopped between the two: run it again, it goes on from there. Or an older one was \
              put back: bring the later one back, from a backup or from versions the bucket kept. \
+             Or to leave the app as it was before: `wasmkeep state give-up-sealing`. \
              This node looks again every few seconds, and goes on by itself. Nothing of the app \
              runs here meanwhile, or plain history might be written into an encrypted app",
             self.app, self.folder

@@ -72,7 +72,8 @@ pub fn decode(body: Option<&[u8]>) -> Result<AppFormat, Unknown> {
 ///
 /// **One more line, `state-sealed\n`,** says that the app's state is, or is
 /// about to be, encrypted in the bucket ([ADR 0051], section 9). [`floor::mark`]
-/// writes it, before `state-keys/current` says so, and nothing takes it away. A
+/// writes it, before `state-keys/current` says so. Only [`floor::unmark`] takes it away
+/// again, of an app of which nothing was encrypted yet. A
 /// node whose credentials may not read `state-keys/` tells by it an app that was
 /// never encrypted from one that it must not serve. A version that does not know
 /// the line reads the record as unreadable and refuses the app. Its nodes and
@@ -263,6 +264,22 @@ pub mod floor {
             })
         });
         Ok(!matches!(marked.await?, Changed::Kept(None)))
+    }
+
+    /// Takes the mark of [`mark`] off again, and leaves the floor as it is: only for an app
+    /// of which nothing is encrypted, whose operator gives that up. It writes as [`raise`]
+    /// does.
+    ///
+    /// # Errors
+    /// Those of [`raise`]: whether it is written is then not known.
+    pub async fn unmark<B: crate::lease::Bucket>(bucket: &B, key: &str) -> Result<(), RaiseError> {
+        let unmarked = change(bucket, key, |found| {
+            found.filter(|record| record.sealed).map(|record| Record {
+                sealed: false,
+                ..record
+            })
+        });
+        unmarked.await.map(|_| ())
     }
 
     /// What [`change`] did.

@@ -251,7 +251,8 @@ pub struct Standing<W> {
     stands: Stands,
     /// The furthest line whose MAC was checked, by this node on this data directory.
     furthest: Option<Current>,
-    /// The app's floor says that it is, or was about to be, encrypted. That stays true.
+    /// The app's floor says that it is, or was about to be, encrypted. That stays true, but
+    /// for [`Self::unmark`].
     marked: bool,
     /// Why the last answer that said something refuses it.
     reason: Option<Reason<W>>,
@@ -300,6 +301,12 @@ impl<W: Clone + PartialEq> Standing<W> {
     pub fn mark(&mut self) {
         self.marked = true;
         self.must_ask();
+    }
+
+    /// The floor does not say so any more, and the line says that the app is not encrypted:
+    /// that was given up. The node goes on asking, as of any app that has a data key.
+    pub fn unmark(&mut self) {
+        self.marked = false;
     }
 
     /// Something says that the app may be encrypted.

@@ -813,6 +813,19 @@ impl StateKeys {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn mark_for_tests(&self) {
+        self.mark().await.unwrap();
+    }
+
+    /// Takes that word back, for an app that is not encrypted after all.
+    async fn unmark(&self) -> Result<(), StateKeyError> {
+        let bucket = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
+        let key = floor::relative_key(&self.tenant, &self.app);
+        let unmarked = floor::unmark(&bucket, &key).await;
+        unmarked.map_err(|e| StateKeyError::Bucket(e.to_string().into()))
+    }
+
     /// The record that every app has by the time a command seals it, as of one
     /// that never had any.
     #[cfg(test)]

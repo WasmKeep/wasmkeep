@@ -90,6 +90,15 @@ serve it (`503`, and its log says why): a bucket in which somebody put an older 
 looks the same, and the node would write in the clear into an encrypted app. Once the command
 has ended the node goes on by itself.
 
+**If it cannot succeed, or you do not want it any more,** leave the app as it was:
+
+```bash
+wasmkeep state give-up-sealing --bucket s3://live/prod --app acme/shop --yes
+```
+
+It looks at all of the history first, and refuses as soon as anything is encrypted: from
+then on there is no way back.
+
 ## 3. What was there before
 
 The nodes write each actor once more, encrypted, and delete its old objects once those are

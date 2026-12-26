@@ -792,6 +792,35 @@ async fn a_marked_app_whose_keys_are_all_gone_is_refused() {
     assert!(!nodes[0].blocked());
 }
 
+/// Encrypting the app was given up: a node that refused it for the mark in its floor serves
+/// it again, by itself. One that is told by more than that mark does not.
+#[tokio::test]
+async fn a_node_serves_an_app_again_that_is_encrypted_no_more() {
+    for none in [false, true] {
+        let app = App::sealed(Use::Unused).await;
+        if none {
+            app.put("current", b"none\n".to_vec()).await;
+        }
+        let node = app.node();
+        node.marked_in_floor();
+        app.keys.mark_for_tests().await;
+        refused(node.gate(1).await);
+        app.unmark().await;
+        again(&node, 1).await;
+        node.gate(1).await.unwrap();
+        assert_eq!(node.encrypts(), Some(false), "none: {none}");
+    }
+    // All of the keys gone, and the mark with them: it saw the mark, and nothing explains it.
+    let app = App::sealed(Use::Sealed).await;
+    for name in ["current", "0000000000000000.id", &app.copy(0)] {
+        app.delete(name).await;
+    }
+    let node = app.node();
+    node.marked_in_floor();
+    app.unmark().await;
+    refused(node.gate(1).await);
+}
+
 /// The floor says that the app is encrypted, or was about to be, and its line that it is not.
 /// A node that begins with that would write in the clear, and cannot know: it refuses the app
 /// until the line says otherwise. One that ran the app before the mark goes on.
@@ -804,6 +833,7 @@ async fn an_app_that_is_half_way_is_not_begun() {
         }
         let runs = app.node();
         runs.gate(1).await.unwrap();
+        app.keys.mark_for_tests().await;
         // Read at its start, before anything else.
         let begins = app.node();
         begins.marked_in_floor();
