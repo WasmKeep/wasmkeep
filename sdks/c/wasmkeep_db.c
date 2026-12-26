@@ -641,20 +641,174 @@ bool wk_db_decode_reply(uint16_t status, wk_bytes body, const wk_db_statement *s
 /* -------------------------------------------------------------- client */
 
 wk_db wk_db_client(const char *address) {
-  wk_db db = {address};
+  wk_db db = {.address = address};
   return db;
 }
 
-static bool send_(const wk_db *db, const char *path, const wk_db_statement *statements, size_t count,
-                  wk_db_outcome *out, wk_db_error *err) {
-  static const wk_header headers[] = {{"content-type", "application/json"}};
-  wk_db_error unread;
-  if (!err) err = &unread;
+/* `err`, or `unread` without one, as it is before anything has failed. */
+static wk_db_error *fresh(wk_db_error *err, wk_db_error *unread) {
+  if (!err) err = unread;
   memset(err, 0, sizeof *err);
   err->sql_kind = "";
   err->statement = -1;
-  if (count) memset(out, 0, count * sizeof *out);
+  return err;
+}
+
+/* False: no answer, as err says. */
+static bool post(const wk_db *db, const char *path, const wk_writer *w, wk_call_response *r, wk_db_error *err) {
+  static const wk_header headers[] = {{"content-type", "application/json"}};
   char failure[512];
+  bool ok = wk_call_known(db->address, "POST", path, headers, 1, w->ptr, w->len, r, failure, sizeof failure);
+  if (!ok) set(err, WK_DB_CALL, 0, "", wk_str(failure));
+  return ok;
+}
+
+/* ---------------------------------------------------------- migrations */
+
+/* The point of a directory (wk_directory_point), of text that comes in pieces. */
+static uint64_t hashed(uint64_t h, const char *s) {
+  for (; *s; s++) h = (h ^ (unsigned char)*s) * 0x100000001b3u;
+  return h;
+}
+
+/* The digest of the list: a chain over the exact bytes of each statement, against
+ * accidents and not attacks. */
+static void digest_of(const wk_db *db, char last[17]) {
+  last[0] = 0;
+  for (size_t i = 0; i < db->migration_count; i++) {
+    uint64_t h = hashed(hashed(hashed(0xcbf29ce484222325u, last), ":"), db->migrations[i]);
+    h = (h ^ h >> 33) * 0xff51afd7ed558ccdu;
+    h = (h ^ h >> 33) * 0xc4ceb9fe1a85ec53u;
+    snprintf(last, 17, "%016llx", (unsigned long long)(h ^ h >> 33));
+  }
+}
+
+/* Names the list at the end of a request; nothing without one. */
+static void put_named(wk_writer *w, const wk_db *db) {
+  if (!db->migration_count) return;
+  char last[17], named[96];
+  digest_of(db, last);
+  snprintf(named, sizeof named, ",\"migrations\":{\"count\":%zu,\"digest\":\"%s\"}}", db->migration_count, last);
+  w->len--;
+  puts_(w, named);
+}
+
+static void put_list(wk_writer *w, const wk_db *db) {
+  puts_(w, "{\"migrations\":[");
+  for (size_t i = 0; i < db->migration_count; i++) {
+    if (i) puts_(w, ",");
+    put_string(w, db->migrations[i], strlen(db->migrations[i]));
+  }
+  puts_(w, "]}");
+}
+
+/* The members of an answer that is an object; `t->at` and the text that is given
+ * back are to be freed. NULL if there is no room for it. */
+static char *read_copy(tree *t, wk_bytes body, bool *valid) {
+  memset(t, 0, sizeof *t);
+  char *text = malloc(body.len + 1);
+  if (!text) return NULL;
+  if (body.len) memcpy(text, body.ptr, body.len);
+  text[body.len] = 0;
+  *valid = read_tree(t, text, body.len);
+  return text;
+}
+
+/* Whether the answer is an error with this code. */
+static bool code_is(wk_bytes body, const char *code) {
+  tree t;
+  bool valid = false, same = false;
+  char *text = read_copy(&t, body, &valid);
+  if (text && valid && t.at[0].type == NODE_OBJECT)
+    for (size_t at = 1; at < t.at[0].end; at = t.at[at + 1].end)
+      if (is(t.at[at].as.string, "error"))
+        same = t.at[at + 1].type == NODE_STRING && is(t.at[at + 1].as.string, code);
+  free(t.at);
+  free(text);
+  return same;
+}
+
+/* What a client with migrations says of an answer that a class of before them
+ * gives. */
+static void explain(wk_bytes body, wk_db_error *err) {
+  if (err->kind != WK_DB_REFUSED || !(code_is(body, "bad-request") || code_is(body, "not-found"))) return;
+  size_t n = strlen(err->message);
+  snprintf(err->message + n, sizeof err->message - n, "%s",
+           " (a database class that is older than this client takes no migrations from it: deploy db.wasm of 0.21 or "
+           "later, or leave them out of the client)");
+}
+
+/* What came of a call to migrate that failed, or whose outcome is not known. */
+static void migrate_failed(wk_db_error *err) {
+  static const char AFTER[] =
+      ". Nothing else of this request ran, and each migration is applied once: it is safe to send again";
+  char why[sizeof err->message];
+  memcpy(why, err->message, sizeof why);
+  wk_bytes said = wk_str(why);
+  /* What is cut is why it failed, not what to do. */
+  size_t most = sizeof why - sizeof AFTER - (sizeof "migrations: " - 1);
+  if (said.len > most) {
+    said.len = most;
+    while (said.len && ((unsigned char)why[said.len] & 0xc0) == 0x80) said.len--;
+  }
+  set(err, WK_DB_CALL, 0, "migrations: ", said);
+  size_t n = strlen(err->message);
+  snprintf(err->message + n, sizeof err->message - n, "%s", AFTER);
+}
+
+static bool decode_migrated(uint16_t status, wk_bytes body, uint64_t *applied, wk_db_error *err) {
+  if (status != 200) {
+    wk_db_decode_reply(status, body, NULL, 0, NULL, err);
+    explain(body, err);
+    return false;
+  }
+  static const char *const keys[] = {"applied", "count"};
+  const node *m[2];
+  tree t;
+  uint64_t count;
+  bool valid = false;
+  char *text = read_copy(&t, body, &valid);
+  bool ok = text && valid && members(&t, 0, keys, 2, m) && count_of(m[0], applied) && count_of(m[1], &count);
+  if (!text || t.no_room) {
+    set(err, WK_DB_CALL, 0, "", wk_str("no memory left for the database's answer"));
+    migrate_failed(err);
+  } else if (!ok) {
+    refused(err, 200, wk_str("malformed reply from database"));
+  }
+  free(t.at);
+  free(text);
+  return ok;
+}
+
+bool wk_db_migrate(const wk_db *db, uint64_t *applied, wk_db_error *err) {
+  wk_db_error unread;
+  uint64_t n = 0;
+  err = fresh(err, &unread);
+  bool ok = true;
+  if (db->migration_count) {
+    wk_writer w = {0};
+    put_list(&w, db);
+    wk_call_response r;
+    ok = post(db, "/wasmkeep-db/v1/migrate", &w, &r, err);
+    free(w.ptr);
+    if (ok) {
+      ok = decode_migrated(r.status, r.body, &n, err);
+      wk_call_response_free(&r);
+    } else {
+      migrate_failed(err);
+    }
+  }
+  if (applied) *applied = ok ? n : 0;
+  return ok;
+}
+
+/* ------------------------------------------------------------ requests */
+
+static bool send_(const wk_db *db, const char *path, const wk_db_statement *statements, size_t count,
+                  wk_db_outcome *out, wk_db_error *err) {
+  wk_db_error unread;
+  err = fresh(err, &unread);
+  if (count) memset(out, 0, count * sizeof *out);
   /* Over what a call carries even before it is encoded: said as the host says it
    * of the encoded one, without the memory for that. */
   size_t left = 16 << 20;
@@ -663,6 +817,7 @@ static bool send_(const wk_db *db, const char *path, const wk_db_statement *stat
       const wk_value *v = &statements[i].params[j];
       size_t n = v->type == WK_TEXT || v->type == WK_BLOB ? v->as.bytes.len : 0;
       if (n > left) {
+        char failure[512];
         snprintf(failure, sizeof failure, "call to %s: body too large", db->address);
         set(err, WK_DB_CALL, 0, "", wk_str(failure));
         return false;
@@ -671,14 +826,18 @@ static bool send_(const wk_db *db, const char *path, const wk_db_statement *stat
     }
   wk_writer w = {0};
   wk_db_encode_request(&w, statements, count);
+  put_named(&w, db);
   wk_call_response r;
-  bool ok = wk_call_known(db->address, "POST", path, headers, 1, w.ptr, w.len, &r, failure, sizeof failure);
-  free(w.ptr);
-  if (!ok) {
-    set(err, WK_DB_CALL, 0, "", wk_str(failure));
-    return false;
+  bool ok = post(db, path, &w, &r, err);
+  /* Nothing ran: the migrations, then the same request. */
+  if (ok && db->migration_count && r.status == 409 && code_is(r.body, "migrate-first")) {
+    wk_call_response_free(&r);
+    ok = wk_db_migrate(db, NULL, err) && post(db, path, &w, &r, err);
   }
+  free(w.ptr);
+  if (!ok) return false;
   ok = wk_db_decode_reply(r.status, r.body, statements, count, out, err);
+  if (!ok && db->migration_count) explain(r.body, err);
   wk_call_response_free(&r);
   return ok;
 }

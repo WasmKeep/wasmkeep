@@ -56,7 +56,16 @@ let main = db::Client::new("db/main").migrations(&[
 ]);
 ```
 
-Python, Go, C and Zig cannot bring one yet: call the database from them, and migrate from Rust or TypeScript.
+```python
+main = db.Client("db/main", migrations=[
+    "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX todos_done ON todos (done)",
+])
+```
+
+In Go `db.New("db/main", wasmkeep.Caller).Migrations(first, second)`, in C the fields `.migrations` and
+`.migration_count` of a `wk_db`, and in Zig `wk.db.Client.init("db/main").migrations(&.{ first, second })`: the same
+list, and the same requests.
 
 - **Each migration runs once,** in its own durable transaction, before the first request that needs it. The
   request then runs as if nothing had been. Later ones cost nothing more.
@@ -190,8 +199,9 @@ main.read([{ sql: "SELECT COUNT(*) FROM todos", rows: true }]);
 
 ### Python, Go, C and Zig
 
-The same calls, errors and texts, since 0.21. The class itself stays in Rust or
-TypeScript: the one above will do as it is, with your migrations.
+The same calls, errors and texts, since 0.21, and the same list of migrations
+([above](#the-database-class)). The class itself is `db.wasm`, or one in Rust or
+TypeScript.
 
 ```python
 from wasmkeep import db

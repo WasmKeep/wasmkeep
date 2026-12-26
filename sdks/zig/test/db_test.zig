@@ -90,3 +90,20 @@ test "errors have their kind, their text and what they are about" {
     try equal(@as(u16, 403), db.lastStatus());
     try equalText("database answered 403: no", db.lastError());
 }
+
+test "a client with a list migrates, and names it in each request" {
+    const with = comptime main.migrations(&.{ "a", "bc" });
+    answers(200, "{\"applied\":2,\"count\":2}");
+    try equal(@as(u64, 2), try with.migrate());
+    try equalText("/wasmkeep-db/v1/migrate", said(&fake_path));
+    try equalText("{\"migrations\":[\"a\",\"bc\"]}", said(&fake_body));
+    answers(200, "{\"results\":[{\"changes\":1}]}");
+    _ = try with.exec("x", .{});
+    try equalText(
+        \\{"statements":[{"sql":"x","params":[],"rows":false}],"migrations":{"count":2,"digest":"0a1190b6b419b356"}}
+    , said(&fake_body));
+    answers(409, "{\"error\":\"migrations-differ\",\"statement\":0,\"message\":\"m\"}");
+    try std.testing.expectError(error.Refused, with.migrate());
+    try equalText("database answered 409: m", db.lastError());
+    try equal(@as(u64, 0), try main.migrate());
+}

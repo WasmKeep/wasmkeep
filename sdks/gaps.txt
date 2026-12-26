@@ -18,7 +18,6 @@
 gap map-repair not-planned a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it
 gap pattern-classes not-planned the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map, a counting tree, a big room and a database ready to deploy
 gap store-classes not-planned the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`)
-gap db-migrations #1092 Python, Go, C and Zig: the migrations of a database that is a release's `db.wasm`, which its client brings
 gap fronts #1093 Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front`
 gap workflow-engine #1094 Python, Go, C and Zig: writing a workflow. They start one, follow it, send it events and cancel it
 gap typed-clients if-asked Python and Go: clients made from a contract, whose requests and answers have types
@@ -28,4 +27,3 @@ vectors map-repair go,python,c shard/accepted shard/advice shard/aside shard/old
 vectors pattern-classes go,python,c broadcast/agree broadcast/history broadcast/pull broadcast/push broadcast/scaling/pusher broadcast/wake
 vectors pattern-classes go,python,c aggregate/apply aggregate/flush aggregate/send directory/note shard/incarnation shard/page shard/policy shard/step
 vectors pattern-classes typescript directory/note shard/incarnation
-vectors db-migrations go,python,c db/migrate

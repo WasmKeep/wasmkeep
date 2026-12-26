@@ -3,7 +3,8 @@
  * the app's other actors send it. Included by wasmkeep.h; add wasmkeep_db.c to
  * the build to use it.
  *
- *     static const wk_db main_db = {.address = "db/main"}; // or wk_db_client("db/main")
+ *     static const char *const schema[] = {"CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL)"};
+ *     static const wk_db main_db = {.address = "db/main", .migrations = schema, .migration_count = 1};
  *
  *     wk_db_error err;
  *     if (!wk_db_exec(&main_db, NULL, &err, "INSERT INTO todos (text) VALUES (?1)", wk_text("buy milk")))
@@ -17,8 +18,8 @@
  *     }
  *     wk_db_rows_free(&rows);
  *
- * The class that owns the tables is in Rust or TypeScript (examples/db,
- * examples/ts-db); this client speaks its protocol (`/wasmkeep-db/v1`) over
+ * The class that owns the tables is db.wasm of a release, or one in Rust or
+ * TypeScript (examples/db, examples/ts-db); this client speaks its protocol (`/wasmkeep-db/v1`) over
  * actors.call, byte for byte as their own clients do.
  *
  * SQL comes from your code, never from a client: the database runs whatever SQL
@@ -96,6 +97,15 @@ static inline wk_bytes wk_db_get_text(const wk_db_rows *r, size_t row, size_t co
 /* Reaches one database actor. A plain value: copy it freely. */
 typedef struct wk_db {
   const char *address; /* class/name, borrowed */
+  /* The schema, for a database whose class is db.wasm of a release: statements,
+   * in order, borrowed. A request to a database that has not applied them all
+   * brings them first, and is then sent again. Only ever append to the list, and
+   * give the same one to every client of the database.
+   *
+   * A list that is a beginning of what is applied goes on, so old code works
+   * while a deploy rolls: a migration must leave the version before working. */
+  const char *const *migrations;
+  size_t migration_count;
 } wk_db;
 
 /* The database at `address` (`db/main`). If the name comes from a request (one
@@ -103,6 +113,11 @@ typedef struct wk_db {
 wk_db wk_db_client(const char *address);
 
 /* `err` may be NULL in every call. */
+
+/* Applies the migrations that the database lacks, each once and in its own
+ * durable transaction. *applied (may be NULL) gets how many. For a deploy step:
+ * a slow one is then in no user's request. */
+bool wk_db_migrate(const wk_db *db, uint64_t *applied, wk_db_error *err);
 
 /* Runs one read. It never changes the database: it runs in a transaction that
  * is rolled back. False on failure, with *rows empty. */

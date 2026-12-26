@@ -6,7 +6,13 @@
 
 #include "said.h"
 
-static const wk_db main_db = {.address = "db/main"};
+/* That of examples/db, which db.wasm takes from its client. */
+static const char *const schema[] = {
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL UNIQUE)",
+    "CREATE TABLE vals (k TEXT PRIMARY KEY, v)",
+    "CREATE TABLE tags (note INTEGER NOT NULL REFERENCES notes (id) DEFERRABLE INITIALLY DEFERRED, tag TEXT NOT NULL)",
+};
+static const wk_db main_db = {.address = "db/main", .migrations = schema, .migration_count = 3};
 static const char NOTE[] = "INSERT INTO notes (body) VALUES (?1)";
 static wk_db_error err;
 

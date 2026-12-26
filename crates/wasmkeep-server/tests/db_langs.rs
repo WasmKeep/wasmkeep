@@ -4,7 +4,7 @@
 //! TypeScript one, on both engines), with the same routes and the same
 //! answers byte for byte. The SDKs that have the client alone (Python, Go, C and
 //! Zig) answer the same routes from a guest (`/db/...` in `tests/guests/*-fetch`),
-//! against the Rust class. Covers writes with `RETURNING`, reads, a failed
+//! against the Rust class and the released one, whose schema they bring. Covers writes with `RETURNING`, reads, a failed
 //! statement and a failed batch leaving nothing behind, a write inside a
 //! read rolled back, a commit that fails (a deferred foreign key),
 //! transaction control refused, every SQL type round
@@ -315,4 +315,9 @@ pairs! {
     zig_app_rust_database: "rust", "zig";
     python_app_typescript_database: "quickjs", "python";
     go_app_typescript_database: "quickjs", "go";
+    python_app_released_database: "component", "python";
+    go_app_released_database: "component", "go";
+    go_standard_app_released_database: "component", "go_standard";
+    c_app_released_database: "component", "c";
+    zig_app_released_database: "component", "zig";
 }

@@ -14,6 +14,13 @@ import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/wasmkeep"
 )
 
+// schema is that of examples/db, which db.wasm takes from its client.
+var schema = []string{
+	"CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL UNIQUE)",
+	"CREATE TABLE vals (k TEXT PRIMARY KEY, v)",
+	"CREATE TABLE tags (note INTEGER NOT NULL REFERENCES notes (id) DEFERRABLE INITIALLY DEFERRED, tag TEXT NOT NULL)",
+}
+
 const insertNote = "INSERT INTO notes (body) VALUES (?1)"
 
 func dbShow(v any) string {
@@ -45,7 +52,7 @@ func dbSaid(err error) string {
 }
 
 func dbAnswer(method, route, text string) wasmkeep.Response {
-	out, err := dbAsked(db.New("db/main", wasmkeep.Caller), method+" "+route, text)
+	out, err := dbAsked(db.New("db/main", wasmkeep.Caller).Migrations(schema...), method+" "+route, text)
 	if err != nil {
 		return wasmkeep.Text(400, dbSaid(err)+"\n")
 	}

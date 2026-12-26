@@ -263,13 +263,13 @@ limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.20.0/e
 ## A database kept by one actor
 
 `wasmkeep.db` sends SQL to an actor that keeps an app's shared tables. That
-class is written in Rust or TypeScript
+class is `db.wasm` of a release, or one written in Rust or TypeScript
 ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/database.md)); only the client is in Python.
 
 ```python
 from wasmkeep import db
 
-main = db.Client("db/main")
+main = db.Client("db/main", migrations=["CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL)"])
 main.exec("INSERT INTO todos (text) VALUES (?1)", ["buy milk"])     # rows changed
 main.query("SELECT id, text FROM todos").objects()                  # [{"id": 1, "text": "buy milk"}]
 main.batch([db.exec_stmt("DELETE FROM todos"), db.query_stmt("SELECT 1")])  # all kept, or none
