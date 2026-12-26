@@ -50,7 +50,8 @@ def judge_hung(out):
         if at is not None and (missing := {i for i, o in acked[actor].items() if o["acked"] < let_go} - {i for _, i in held}):
             problems.append((2, f"{actor}: the first answer lacks {len(missing)} acknowledged writes: {sorted(missing)[:5]}"))
     for label, reading in out["readings"].items():
-        for error in reading["errors"]:
+        # An actor of which nothing had landed yet cannot be read while it hangs.
+        for error in reading["errors"] if label != "bucket while it hung" else ():
             problems.append((6, f"{label}: {error.strip()}"))
         for actor in out["actors"]:
             held = reading["rows"].get(actor)

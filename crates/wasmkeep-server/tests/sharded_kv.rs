@@ -226,6 +226,9 @@ async fn python_front_writes_under_a_split() {
         return;
     };
     let runtime = Runtime::new(&RuntimeConfig {
+        // Ten times the default: this build instantiates the Python component in 6 to 11 ms
+        // of it on a fast machine, a release build in less than 1.
+        cpu_budget: Duration::from_millis(500),
         max_instances: 64,
         ..RuntimeConfig::default()
     })

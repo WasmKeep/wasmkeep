@@ -195,6 +195,13 @@ class Hung(unittest.TestCase):
         out["readings"]["witness dead, node a"]["rows"][CALM].pop()
         self.assertEqual(lines(out), [5])
 
+    def test_an_actor_that_cannot_be_read(self):
+        out = hung()
+        out["readings"]["bucket while it hung"]["errors"].append("actor has no retained history in this bucket")
+        self.assertEqual(lines(out), [], "nothing of it had landed yet")
+        out["readings"]["back, node b"]["errors"].append("503")
+        self.assertEqual(lines(out), [6])
+
     def test_an_actor_that_takes_no_write(self):
         out = hung()
         out["ops"][-2]["acked"] = 161  # only once the witness was back
