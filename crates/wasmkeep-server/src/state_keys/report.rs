@@ -301,7 +301,7 @@ impl Report {
                  where you keep it, and run `wasmkeep state try-copy`"
             ));
         }
-        self.judge_gaps(current);
+        self.judge_gaps(line);
         // Of the current one only: a rotation is what gives a new age, and
         // changes nothing of the others.
         if let Some(number) = current
@@ -377,29 +377,52 @@ impl Report {
 
     /// Numbers of which nothing is left: each is drawn after every one before
     /// it, so a number that is skipped was there.
-    fn judge_gaps(&mut self, current: Option<u64>) {
+    fn judge_gaps(&mut self, line: Option<Current>) {
+        let mut gaps = Vec::new();
         let mut next = 0;
-        let mut gap = |from: u64, to: u64| {
-            let which = if from == to {
-                format!("data key {from}: nothing is left of it")
-            } else {
-                format!("data keys {from} to {to}: nothing is left of them")
-            };
-            self.problems.push(format!(
-                "{which}, not even a reservation. What was sealed under them cannot be read; a \
-                 backup carries the keys"
-            ));
-        };
         for &number in self.numbers.keys() {
             if number > next {
-                gap(next, number - 1);
+                gaps.push((next, number - 1));
             }
             next = number.saturating_add(1);
         }
-        if let Some(current) = current
-            && current >= next
+        if let Some(line) = line
+            && line.number >= next
         {
-            gap(next, current);
+            gaps.push((next, line.number));
+        }
+        // What the app takes no more, and what it does, each on its own.
+        let oldest = line.map_or(0, |line| line.oldest);
+        for (from, to) in gaps {
+            if from < oldest {
+                self.judge_gap(from, to.min(oldest - 1), Some(oldest));
+            }
+            if to >= oldest {
+                self.judge_gap(from.max(oldest), to, None);
+            }
+        }
+    }
+
+    /// Of the data keys `from` to `to` nothing is left. `retired`: the app takes nothing under
+    /// a number below that one, theirs among them.
+    fn judge_gap(&mut self, from: u64, to: u64, retired: Option<u64>) {
+        let which = if from == to {
+            format!("data key {from}: nothing is left of it")
+        } else {
+            format!("data keys {from} to {to}: nothing is left of them")
+        };
+        let sealed = self.history.as_ref().map(|history| &history.sealed);
+        let needed = sealed.is_some_and(|sealed| sealed.range(from..=to).next().is_some());
+        match retired.filter(|_| !needed) {
+            Some(oldest) => self.notes.push(format!(
+                "{which}. The app takes nothing under a data key below {oldest}, so nothing here \
+                 needs it: a restore into a new place brings the keys that its backup needs. An \
+                 older backup carries its own"
+            )),
+            None => self.problems.push(format!(
+                "{which}, not even a reservation. What was sealed under them cannot be read; a \
+                 backup carries the keys"
+            )),
         }
     }
 

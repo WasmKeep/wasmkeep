@@ -198,6 +198,43 @@ async fn a_status_says_what_it_can_with_and_without_a_key() {
 
 type Damage = (&'static str, String, Option<Vec<u8>>, bool, &'static str);
 
+/// An app that was restored elsewhere from a backup of after a rotation's end has nothing of
+/// the data keys before: nothing needs them there, so nothing is wrong. It is if the app
+/// still takes what is under one, or if something is.
+#[tokio::test]
+async fn a_data_key_that_the_app_takes_no_more_may_be_gone() {
+    let keys = two_keys();
+    let (_, app) = new_app();
+    app.first(&keys).await.unwrap();
+    let (unused, sealed) = (current(0, 0, Use::Unused), current(0, 0, Use::Sealed));
+    app.advance(&keys, unused, sealed).await.unwrap();
+    let first = app.read(&keys, 0).await.unwrap();
+    app.rotate(&keys, 0).await.unwrap();
+    app.rotate(&keys, 1).await.unwrap();
+    for (at, _) in all(&app).await {
+        if at.contains("/0000000000000000.") {
+            app.store.delete(&StorePath::from(at)).await.unwrap();
+        }
+    }
+    let gone = "data key 0: nothing is left of it";
+    let says = async |history: bool| {
+        let history = match history {
+            true => Some(app.history(None).await.unwrap()),
+            false => None,
+        };
+        let report = app.report(&keys, history, 0).await.unwrap();
+        let has = |all: &[String]| all.iter().any(|one| one.contains(gone));
+        (has(&report.problems), has(&report.notes))
+    };
+    assert_eq!(says(false).await, (true, false), "still taken");
+    let (from, to) = (current(2, 0, Use::Sealed), current(2, 1, Use::Sealed));
+    app.advance(&keys, from, to).await.unwrap();
+    assert_eq!(says(false).await, (false, true));
+    assert_eq!(says(true).await, (false, true));
+    history_object(&app, 0, Some(&first)).await;
+    assert_eq!(says(true).await, (true, false), "something is under it");
+}
+
 /// Each way in which something is missing or damaged is named, with a key and,
 /// where names and forms are enough, without.
 #[tokio::test]
