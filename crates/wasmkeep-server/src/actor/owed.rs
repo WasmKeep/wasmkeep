@@ -58,6 +58,17 @@ const AGAIN: Duration = Duration::from_secs(300);
 /// the log says so as a warning: past the first five tries.
 const LATE: Duration = Duration::from_secs(600);
 
+/// How often one pass tries to take an actor that this node gave up itself, and
+/// how long the pass waits in between, for all of them at once. A node that is
+/// asked for the actor, and has no copy, takes it for a moment, fails at the dead
+/// witness and lets it go, after 1, 2, 4, 8, 16 and then every 30 s: a try that met
+/// it there finds the actor free soon after.
+const TRIES: usize = 3;
+const BETWEEN: Duration = Duration::from_secs(1);
+/// A record written longer ago than this is not of a node that only failed at the
+/// dead witness (it asks for 5 s at most): somebody has the actor.
+const MOMENT: Duration = Duration::from_secs(10);
+
 /// Why a take found no such actor, though its record points at this store. A
 /// tenure's first write goes to the witness only after the actor's first
 /// snapshot is in the bucket (`ActorState::start_replication`), so there is
@@ -76,6 +87,9 @@ enum Found {
     /// A live node holds the actor, or a request to delete or restore it is
     /// under way.
     Held,
+    /// A live node took the actor within the last [`MOMENT`]: to serve it, or to
+    /// find that it cannot.
+    Met,
     /// Not now, and why.
     Later(String),
     /// The actor's name is not known: the store holds it by a digest, and no
@@ -112,7 +126,7 @@ impl Looks {
     fn note(&mut self, tenure: &Quiet, found: &Found, first: Duration) {
         let most = match found {
             Found::Home | Found::NotOwed => None,
-            Found::Held => Some(AGAIN_HELD),
+            Found::Held | Found::Met => Some(AGAIN_HELD),
             Found::Later(_) | Found::Unnamed => Some(AGAIN),
         };
         let known = self.0.get(&tenure.key());
@@ -133,6 +147,16 @@ impl Looks {
                 failing,
             },
         );
+    }
+
+    /// Has `tenure` looked at again after `wait` at most, if it is to be at all.
+    fn no_later(&mut self, tenure: &Quiet, wait: Duration) {
+        if let Some(look) = self.0.get_mut(&tenure.key())
+            && let Some(at) = &mut look.at
+        {
+            look.wait = look.wait.min(wait);
+            *at = (*at).min(Instant::now() + wait);
+        }
     }
 
     /// How long the tenure is owed whose tries have failed for longest.
@@ -166,11 +190,14 @@ pub(super) async fn owed_loop(service: Weak<ServiceInner>, cluster: Weak<Cluster
         if inner.mailboxes.is_closed() {
             return;
         }
-        own_pass(&inner, &cluster, &mut own, after).await;
-        if let Some(witness) = inner.witness.clone() {
-            pass(&inner, &cluster, &witness, &mut looks, after).await;
-            crate::metrics::witness_owed_for(&shown.0, looks.oldest());
-        }
+        // Side by side: neither waits for the other's pauses.
+        let others = async {
+            if let Some(witness) = inner.witness.clone() {
+                pass(&inner, &cluster, &witness, &mut looks, after).await;
+                crate::metrics::witness_owed_for(&shown.0, looks.oldest());
+            }
+        };
+        tokio::join!(own_pass(&inner, &cluster, &mut own, after), others);
     }
 }
 
@@ -247,7 +274,7 @@ async fn pass(
             Found::Unnamed if first => {
                 tracing::info!(%app, %actor, generation, "this node's witness store holds bytes of an actor by a digest of its name, and the name is not found yet: if its owner is gone, they wait for a call to the actor until it is");
             }
-            Found::Unnamed | Found::Held | Found::NotOwed => {}
+            Found::Unnamed | Found::Held | Found::Met | Found::NotOwed => {}
         }
     }
 }
@@ -272,44 +299,82 @@ async fn own_pass(
     };
     let known: std::collections::HashSet<_> = kept.iter().map(|e| as_tenure(e).key()).collect();
     looks.0.retain(|key, _| known.contains(key));
-    let due: Vec<_> = kept
+    let mut due: Vec<_> = kept
         .into_iter()
         .map(|e| (as_tenure(&e), e))
         .filter(|(t, _)| t.since.elapsed() >= after && looks.due(t))
         .collect();
-    let mut looked = futures_util::stream::iter(due)
-        .map(|(tenure, entry)| async move {
-            // Never closed.
-            let _turn = LOOKING.acquire().await;
-            let tail = entry.kept.tail();
-            let (node, store) = (tail.node.as_str(), takeover::store_of(tail));
-            let owed = |record: &OwnerRecord| owed_to(record, node, store, tail.generation);
-            // A node that drains takes none, and a peer has no copy: it would
-            // only wait for the witness.
-            if !cluster.takes_actors() {
-                return (tenure, entry, Found::Held);
+    for round in 1..=TRIES {
+        let mut again = Vec::new();
+        let mut looked = futures_util::stream::iter(due)
+            .map(|(tenure, entry)| async move {
+                // Never closed. Held for one look, never for a pause.
+                let _turn = LOOKING.acquire().await;
+                let began = Instant::now();
+                let found = look_at_own(inner, cluster, &entry).await;
+                (tenure, entry, found, began.elapsed())
+            })
+            .buffer_unordered(AT_ONCE);
+        while let Some((tenure, entry, found, took)) = looked.next().await {
+            // One that took long waited for the bucket: no quick second.
+            let lost = matches!(found, Found::Met | Found::Later(_)) && took < BETWEEN;
+            if lost && round < TRIES {
+                again.push((tenure, entry));
+            } else {
+                own_found(inner, cluster, looks, &tenure, &entry, found, after);
             }
-            // Not left to its mailbox, as a tenure of another owner is: the
-            // actor was given up here, so it mostly has one, that waits.
-            let found = look(inner, cluster, &entry.address, tail.generation, owed).await;
-            (tenure, entry, found)
-        })
-        .buffer_unordered(AT_ONCE);
-    while let Some((tenure, entry, found)) = looked.next().await {
-        looks.note(&tenure, &found, after);
-        let app = crate::logging::named(&inner.app_name);
-        let actor = crate::logging::actor(&entry.address);
-        let generation = tenure.generation;
-        match found {
-            Found::Home => {
-                tracing::info!(%app, %actor, generation, "an actor that this node had given up with writes its witness alone was known to have was taken again: they are in the bucket");
-            }
-            Found::NotOwed => cluster.owner_tails.forget_this(&entry),
-            Found::Later(why) => {
-                tracing::info!(%app, %actor, generation, why = %crate::logging::text(&why), "an actor that this node gave up with writes its witness alone was known to have could not be taken again now: tried again later");
-            }
-            Found::Held | Found::Unnamed => {}
         }
+        if again.is_empty() {
+            break;
+        }
+        due = again;
+        tokio::time::sleep(BETWEEN).await;
+    }
+}
+
+/// One look at what this node kept in `entry`.
+async fn look_at_own(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, entry: &Entry) -> Found {
+    // A node that drains takes none, and a peer has no copy: it would only
+    // wait for the witness.
+    if !cluster.takes_actors() {
+        return Found::Held;
+    }
+    let tail = entry.kept.tail();
+    let (node, store) = (tail.node.as_str(), takeover::store_of(tail));
+    let owed = |record: &OwnerRecord| owed_to(record, node, store, tail.generation);
+    // Not left to its mailbox, as a tenure of another owner is: the actor was
+    // given up here, so it mostly has one, that waits.
+    look(inner, cluster, &entry.address, tail.generation, owed).await
+}
+
+/// What the last look of a pass at `entry` found.
+fn own_found(
+    inner: &ServiceInner,
+    cluster: &Cluster,
+    looks: &mut Looks,
+    tenure: &Quiet,
+    entry: &Arc<Entry>,
+    found: Found,
+    after: Duration,
+) {
+    looks.note(tenure, &found, after);
+    // At an even pace while somebody may be asking: a try can lose to a node that
+    // has no copy more than once.
+    if entry.since.elapsed() < LATE {
+        looks.no_later(tenure, after);
+    }
+    let app = crate::logging::named(&inner.app_name);
+    let actor = crate::logging::actor(&entry.address);
+    let generation = tenure.generation;
+    match found {
+        Found::Home => {
+            tracing::info!(%app, %actor, generation, "an actor that this node had given up with writes its witness alone was known to have was taken again: they are in the bucket");
+        }
+        Found::NotOwed => cluster.owner_tails.forget_this(entry),
+        Found::Later(why) => {
+            tracing::info!(%app, %actor, generation, why = %crate::logging::text(&why), "an actor that this node gave up with writes its witness alone was known to have could not be taken again now: tried again later");
+        }
+        Found::Held | Found::Met | Found::Unnamed => {}
     }
 }
 
@@ -337,8 +402,8 @@ async fn look(
     {
         return Found::Held;
     }
-    let record = match cluster.owner_record_listed(address).await {
-        Ok(Some((_, Some(record)))) => record,
+    let (written_ms, record) = match cluster.owner_record_listed(address).await {
+        Ok(Some((listed, Some(record)))) => (listed.modified_ms, record),
         Ok(None) => return Found::NotOwed,
         // A removal's mark, which goes, or a record of a later version.
         Ok(Some((_, None))) => {
@@ -351,7 +416,15 @@ async fn look(
     }
     match cluster.other_owner(address).await {
         Ok(None) => {}
-        Ok(Some(_)) => return Found::Held,
+        // By two clocks, which may differ a little: it decides a pause only.
+        Ok(Some(_)) => {
+            let age = Duration::from_millis(crate::alarm::now_ms().saturating_sub(written_ms));
+            return if age < MOMENT {
+                Found::Met
+            } else {
+                Found::Held
+            };
+        }
         Err(e) => return Found::Later(format!("{e:?}")),
     }
     take(inner, cluster, address).await
@@ -386,7 +459,7 @@ async fn take(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, address: &Actor
         };
         return match cluster.take(&peer, address).await.0 {
             TakeAnswer::Held => Found::Home,
-            TakeAnswer::HeldBy(_) => Found::Held,
+            TakeAnswer::HeldBy(_) => Found::Met,
             TakeAnswer::NoSuchActor => Found::Later(NOTHING.into()),
             TakeAnswer::Unavailable(why) | TakeAnswer::Failed(why) => Found::Later(why),
         };
@@ -403,7 +476,7 @@ async fn take(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, address: &Actor
     }
     match taken {
         Taken::Held => Found::Home,
-        Taken::HeldBy(_) => Found::Held,
+        Taken::HeldBy(_) => Found::Met,
         Taken::NoSuchActor => Found::Later(NOTHING.into()),
         Taken::Refused(why) => Found::Later(why),
     }
@@ -487,6 +560,12 @@ mod tests {
         }
         assert_eq!(waits, [15, 30, 60, 120, 240, 300, 300]);
         assert!(looks.oldest().is_some_and(|age| age.as_secs() >= 1_065));
+        // Kept at the first pace, as an owner's own copies are.
+        looks.no_later(&x, first);
+        looks.note(&x, &Found::Later("slow".into()), first);
+        looks.no_later(&x, first);
+        tokio::time::sleep(first).await;
+        assert!(looks.due(&x));
         looks.note(&x, &Found::Held, first);
         assert_eq!(looks.oldest(), None);
         tokio::time::sleep(AGAIN_HELD).await;

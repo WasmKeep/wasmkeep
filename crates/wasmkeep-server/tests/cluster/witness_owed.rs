@@ -4,6 +4,7 @@
 //! like them it runs in the copy of the suite over TLS only.
 
 use super::*;
+use object_store::ObjectStoreExt as _;
 
 /// How long a tenure is quiet before its witness looks, on these nodes.
 const OWED: Duration = Duration::from_secs(1);
@@ -522,4 +523,85 @@ async fn a_draining_owner_keeps_its_copies_and_says_so() {
     home(&t).await;
     let r = served(&t, "a").await;
     assert_eq!(r.body.trim(), acknowledged.to_string());
+}
+
+/// After an outage a node may have given up hundreds of actors, their witness
+/// dead, and other nodes have most of them by now. The few that it can bring home
+/// are not held up by those: what a try waits before the next, it waits for all of
+/// them at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn actors_that_others_have_hold_up_none_that_can_come_home() {
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    const ELSEWHERE: usize = 400;
+    const FREE: usize = 8;
+    if !over_tls() {
+        return;
+    }
+    let t = soon_trio().await;
+    // One write of a real actor: the history of all of them.
+    let r = send_reachable(t.at("a").addr, "POST", PATH, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let of = |name: &str| test_key(Family::History, &format!("t/{name}"));
+    let mut history = Vec::new();
+    {
+        use futures_util::TryStreamExt as _;
+        let listed: Vec<_> = t
+            .shared
+            .list(Some(&StorePath::from(of("x"))))
+            .try_collect()
+            .await
+            .unwrap();
+        for meta in listed {
+            let key = meta.location.as_ref().strip_prefix(&of("x")).unwrap();
+            let body = t.shared.get(&meta.location).await.unwrap();
+            history.push((key.to_owned(), body.bytes().await.unwrap()));
+        }
+    }
+    assert!(!history.is_empty());
+    // As node b has them now.
+    let lease = t.shared.get(&StorePath::from("nodes/b")).await.unwrap();
+    let lease =
+        wasmkeep_cluster::node_lease::NodeLeaseObject::decode(&lease.bytes().await.unwrap());
+    let b = ("b".to_owned(), lease.unwrap().instance.unwrap());
+    let store = [9; 16];
+    let tail = Tail {
+        node: NodeName::new("gone").unwrap(),
+        store: StoreId(store),
+        generation: 1,
+    };
+    let recorded = RecordedHead {
+        tail: Some(tail),
+        ..RecordedHead::UNKNOWN
+    };
+    let free = |n: usize| format!("free-{n}");
+    let names = (0..FREE).map(|n| (free(n), None));
+    let names = names.chain((0..ELSEWHERE).map(|n| (format!("had-{n}"), Some(b.clone()))));
+    for (name, holder) in names {
+        if holder.is_none() {
+            for (key, body) in &history {
+                let key = StorePath::from(format!("{}{key}", of(&name)));
+                t.shared.put(&key, body.clone().into()).await.unwrap();
+            }
+        }
+        let record = OwnerRecord {
+            generation: 1 + u64::from(holder.is_some()),
+            holder,
+            recorded: Some(recorded),
+        };
+        let key = StorePath::from(test_key(Family::Owners, &format!("t/{name}")));
+        t.shared.put(&key, record.encode().into()).await.unwrap();
+        let service = &t.at("a").service;
+        service.give_up_for_tests("t", &name, "gone", store, 1);
+    }
+
+    let started = std::time::Instant::now();
+    for n in 0..FREE {
+        let key = test_key(Family::Owners, &format!("t/{}", free(n)));
+        while record_at(&t.shared, &key).await.unwrap().carries() {
+            // One after the other, each pause its own: over 100 s.
+            assert!(started.elapsed() < HOME, "{} waits still", free(n));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    println!("the last of {FREE} came home after {:?}", started.elapsed());
 }
