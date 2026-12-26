@@ -8,7 +8,7 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 - **Sharded maps (preview):** after a restore, `wasmkeep map check` finds an app's maps and says what each needs, and `wasmkeep map repair` holds, repairs and opens them again in one command.
 - A release carries the classes of a database kept by one actor, a counting tree and a big room (preview), ready to deploy with an app in any language. Those written in TypeScript are deprecated and go in 0.22.
-- Python, Go, C and Zig are clients of that database, and a client in any language brings its schema.
+- Python, Go, C and Zig write an app's front, and are clients of that database; a client in any language brings its schema.
 - Files: a delete, or the end of a large write, from an event that was cut takes nothing from a later write of the file any more. A restart after a deploy compiles nothing again.
 
 [Full notes](docs/changelog/unreleased.md)
