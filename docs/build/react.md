@@ -2,7 +2,8 @@
 
 You will build a todo app with a React page and one actor, from an empty
 directory to a deployed app. The actor is TypeScript, `todos`: one shared
-list per name, in SQLite. The page is React, built with Vite. Both use one
+list per name, in SQLite. The page is React, built with Vite, and shows what others change
+while it is open. Both use one
 **contract**, a TypeScript file that says what each call takes and
 answers, so the page cannot call the actor wrongly without the compiler
 or a run-time check saying so. You will run it with `wasmkeep dev` and
@@ -50,8 +51,9 @@ cat > package.json <<'EOF'
     "dev": "vite web",
     "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json",
     "build:actor": "wasmkeep-ts build src/todos.ts -o todos.wasm",
+    "build:front": "wasmkeep-ts build src/front.ts --world front -o front.wasm",
     "build:web": "tsc -p web/tsconfig.json && vite build web",
-    "build": "npm run build:actor && npm run build:web"
+    "build": "npm run build:actor && npm run build:front && npm run build:web"
   }
 }
 EOF
@@ -79,7 +81,7 @@ Keep the build output and local state out of git:
 ```bash
 cat > .gitignore <<'EOF'
 node_modules/
-todos.wasm
+*.wasm
 web/dist/
 .wasmkeep/
 .env.local
@@ -119,6 +121,7 @@ cat > web/tsconfig.json <<'EOF'
     "moduleResolution": "Bundler",
     "lib": ["ES2022", "ESNext.Disposable", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
+    "preserveSymlinks": true,
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
@@ -209,7 +212,7 @@ cat > src/todos.ts <<'EOF'
 // the contract in ./contract.ts; failures use the error envelope, so the
 // page can tell "no such item" from "the server is down". Each change is durable before its
 // answer (`storage.flush`): what the page shows as saved is there on the next node too.
-import { defineActor, json, storage } from "@wasmkeep/sdk";
+import { actors, defineActor, json, room, storage } from "@wasmkeep/sdk";
 import { problem } from "@wasmkeep/sdk/contracts";
 import { MAX_TEXT } from "./contract";
 
@@ -217,6 +220,16 @@ type Row = ReturnType<typeof storage.query>[number];
 
 const item = (row: Row) => ({ id: Number(row.id), text: String(row.text), done: Number(row.done) !== 0 });
 const notFound = () => problem(404, "todos.not_found", "No such item");
+
+/** Tells every open page of this list to load it again. The change is made: a room that cannot
+ * be reached does not undo it, and the pages see it with the next one. */
+function changed() {
+  try {
+    new room.Client(`room/${actors.selfAddress().name}`).publish([{ body: "changed" }]);
+  } catch (e) {
+    console.error("the pages were not told:", e);
+  }
+}
 
 export default defineActor({
   init() {
@@ -245,19 +258,24 @@ export default defineActor({
       }
       const [row] = storage.query("INSERT INTO todos (text) VALUES (?1) RETURNING id, text, done", trimmed);
       storage.flush();
+      changed();
       return json(item(row), 201);
     }
     const toggle = /^\/([0-9]{1,15})\/toggle$/.exec(path);
     if (toggle && method === "POST") {
       const [row] = storage.query("UPDATE todos SET done = 1 - done WHERE id = ?1 RETURNING id, text, done", Number(toggle[1]));
+      if (!row) return notFound();
       storage.flush();
-      return row ? json(item(row)) : notFound();
+      changed();
+      return json(item(row));
     }
     const one = /^\/([0-9]{1,15})$/.exec(path);
     if (one && method === "DELETE") {
       const rows = storage.query("DELETE FROM todos WHERE id = ?1 RETURNING id", Number(one[1]));
+      if (rows.length === 0) return notFound();
       storage.flush();
-      return rows.length > 0 ? { status: 204 } : notFound();
+      changed();
+      return { status: 204 };
     }
     return { status: 404, body: "not found\n" };
   },
@@ -274,6 +292,51 @@ npm run build:actor
 
 `wasmkeep-ts` bundles `src/todos.ts` into `todos.wasm`, a WebAssembly
 component, as `wasmkeep dev` does in [your first hour](../tutorials/first-actor.md).
+
+### The front, for live updates
+
+After each change the actor publishes into a **room** with the list's name, and every open page of that list is told
+at once. Whoever only wants to load the list again needs no more than that. A room's classes come with each release,
+ready to deploy: `big-room.wasm`, for four classes, and `directory.wasm`. Fetch those of your version:
+
+<!-- test: components -->
+```bash
+v=$(wasmkeep --version | cut -d' ' -f2)
+for f in big-room.wasm directory.wasm; do
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
+done
+```
+
+A page reaches a room through the app's **front**, which says who may read it:
+
+<!-- test: front -->
+```bash
+cat > src/front.ts <<'EOF'
+// The front: it lets the page into the room of its list, to read. Everything else that is no
+// file and no actor is not here.
+import { defineFront, room } from "@wasmkeep/sdk/front";
+
+export default defineFront({
+  fetch(req) {
+    const answer = room.serve(req, {
+      path: "/rooms/",
+      // The lists are open, so are their rooms. With users, check the session here:
+      // 401 for nobody, 403 for a list that is not theirs, and their own name.
+      who: (list) => (/^[a-z0-9-]{1,32}$/.test(list) ? { name: "page" } : 403),
+    });
+    return answer ?? { status: 404, body: "not found\n" };
+  },
+});
+EOF
+```
+
+The page only reads here, so it gets no `write`. Pages of other sites are refused without a word from you
+([the front's half](../designing-for-hot-actors.md#the-fronts-half)).
+
+<!-- test: build-front -->
+```bash
+npm run build:front
+```
 
 ## 5. Write the page
 
@@ -304,8 +367,9 @@ EOF
 ```bash
 cat > web/vite.config.ts <<'EOF'
 // `npm run dev` serves the page with hot reload and sends every request to
-// an actor (`/actor/...`) to `wasmkeep dev`, so the page and the API share
-// one origin, as they do when the node serves the built files.
+// an actor (`/actor/...`) or a room (`/rooms/...`) to `wasmkeep dev`, so the page and the
+// API share one origin, as they do when the node serves the built files. The host stays
+// the browser's: the front lets in no page of another site.
 import react from "@vitejs/plugin-react";
 import { realpathSync } from "node:fs";
 import { defineConfig } from "vite";
@@ -316,10 +380,12 @@ const sdk = realpathSync(new URL("../node_modules/@wasmkeep/sdk", import.meta.ur
 
 export default defineConfig({
   plugins: [react()],
+  // One React, the project's: also for the hooks of a linked SDK.
+  resolve: { dedupe: ["react"] },
   server: {
     // `..` is the project: the contract is in ../src.
     fs: { allow: ["..", sdk] },
-    proxy: { "/actor": "http://127.0.0.1:8080" },
+    proxy: { "/actor": "http://127.0.0.1:8080", "/rooms": { target: "http://127.0.0.1:8080", ws: true } },
   },
 });
 EOF
@@ -327,7 +393,8 @@ EOF
 
 The configuration reads where npm put the SDK: when it is a link to a
 clone of WasmKeep, as in this repository's test of this page, it lives
-outside the project, and the dev server has to be allowed to serve it.
+outside the project, and the dev server has to be allowed to serve it. `dedupe`, and `preserveSymlinks`
+in `web/tsconfig.json`, are there for the same reason: the SDK's hooks then use this project's React.
 
 The browser's typed client. The SDK's `Client` is synchronous, as an
 actor's calls are, and `fetch` is not: so this file sends the operation's
@@ -412,13 +479,15 @@ EOF
 
 The page: the list is named by the path, `/l/groceries`, and `/` is the
 list `main`. Every button is a typed call; a failure is shown as the
-message the actor gave:
+message the actor gave. `useLive` loads the list, and again whenever the room says that it changed. It
+finds its way back after a lost connection or a sleeping laptop, and loads once more then if something was missed:
 
 <!-- test: app -->
 ```bash
 cat > web/src/App.tsx <<'EOF'
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { MAX_TEXT, type Todo } from "../../src/contract";
+import { useState, type FormEvent } from "react";
+import { useLive } from "@wasmkeep/sdk/react";
+import { MAX_TEXT } from "../../src/contract";
 import { describe, todoList } from "./api";
 
 /** The list is the last part of `/l/<name>`; the page is served at any such
@@ -430,28 +499,23 @@ function listName(path: string): string {
 
 export function App() {
   const name = listName(window.location.pathname);
-  const [todos, setTodos] = useState<Todo[] | undefined>();
   const [text, setText] = useState("");
   const [error, setError] = useState<string | undefined>();
   const api = todoList(name);
 
-  const load = useCallback(async () => {
-    const r = await todoList(name).list();
-    if (r.ok) {
-      setTodos(r.value.todos);
-      setError(undefined);
-    } else setError(describe(r.failure));
-  }, [name]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  // Loaded at the start, and again each time that somebody changes the list, here or elsewhere.
+  const live = useLive(`/rooms/${name}`, async () => {
+    const r = await api.list();
+    if (!r.ok) throw new Error(describe(r.failure));
+    return r.value.todos;
+  });
+  const todos = live.data;
 
   async function run(done: () => Promise<{ ok: boolean; failure?: Parameters<typeof describe>[0] }>) {
     const r = await done();
     if (r.ok) setError(undefined);
     else if (r.failure) setError(describe(r.failure));
-    await load();
+    live.refresh();
     return r.ok;
   }
 
@@ -477,9 +541,9 @@ export function App() {
         <input id="new-todo" value={text} maxLength={MAX_TEXT} onChange={(e) => setText(e.target.value)} autoFocus />
         <button type="submit">Add</button>
       </form>
-      {error && <p role="alert" className="error">{error}</p>}
+      {(error ?? live.error) !== undefined && <p role="alert" className="error">{error ?? (live.error as Error).message}</p>}
       {todos === undefined ? (
-        !error && <p>Loading</p>
+        live.error === undefined && <p>Loading</p>
       ) : todos.length === 0 ? (
         <p>Nothing to do.</p>
       ) : (
@@ -646,7 +710,7 @@ npm run typecheck
 
 ## 6. Write the project file
 
-`wasmkeep.toml` describes the app: the class and the assets, and how each
+`wasmkeep.toml` describes the app: the front, the assets and the classes, and how each
 is built ([The project file](../project-file.md), [Static assets](../static-assets.md)):
 
 <!-- test: project-file -->
@@ -655,6 +719,11 @@ cat > wasmkeep.toml <<'EOF'
 [app]
 tenant = "acme"
 name = "react-todos"
+
+[front]
+component = "front.wasm"
+build = "npm run build:front"
+watch = ["src/front.ts"]
 
 [assets]
 dir = "web/dist"
@@ -667,7 +736,23 @@ immutable = ["assets/"]
 component = "todos.wasm"
 access = "open"
 build = "npm run build:actor"
-watch = ["src"]
+watch = ["src/todos.ts", "src/contract.ts"]
+
+[classes.room]
+component = "big-room.wasm"
+
+[classes.pusher]
+component = "big-room.wasm"
+writes = "batched"
+
+[classes.edge]
+component = "big-room.wasm"
+
+[classes.relay]
+component = "big-room.wasm"
+
+[classes.directory]
+component = "directory.wasm"
 
 [dev]
 port = 8080
@@ -684,13 +769,14 @@ EOF
   `index.html` is never kept without asking.
 - **`[classes.todos]`** is `access = "open"`: a browser calls the actor
   directly, at `/actor/todos/<name>/`, as it would any URL. A class of a
-  project file is `internal` without it. There is no front: the node serves
-  the assets, and the actors answer the API.
+  project file is `internal` without it, as are the room's.
+- **`[front]`** gets what is neither an asset nor `/actor/`: here the rooms.
+- **The room's classes** need no code of yours. Each list has a room of its own, made when somebody opens it.
 
 An open class has no sign-in. Anyone who knows a list's name can read and
 change it, and a new name is a new actor. That is fine to try, and not
-for private data. [Your first app](../tutorials/first-app.md) puts a front
-in between, which signs users in and chooses the actor, and
+for private data. [Your first app](../tutorials/first-app.md) has the front
+sign users in and choose the actor, and
 [ingress limits](../project-file.md#ingress-limits) bound how fast a client
 may call.
 
@@ -719,7 +805,8 @@ address `wasmkeep dev` uses.) `dev.log` says what is served:
 ... serving todos at http://127.0.0.1:8080/actor/todos/<name>/ (access open)
 ```
 
-Open <http://127.0.0.1:5173/> in a browser, add an item, tick it. Change
+Open <http://127.0.0.1:5173/> in a browser, add an item, tick it. Open it in a second window: what you do in one
+shows in the other. Change
 `App.tsx` and the page updates without a reload. The same page, as built,
 is at <http://localhost:8080/>, served by `wasmkeep dev` the way a node will
 serve it. Ask both for the page, and the actor through Vite's proxy:
@@ -752,6 +839,19 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/assets/missing.js
 
 ```text
 404
+```
+
+### The page is told of a change
+
+The list's room has a message for the item you added. Ask as the page does, for all since the beginning:
+
+<!-- test: live -->
+```bash
+curl -s '127.0.0.1:5173/rooms/main/history?after=1.0' | grep -o '"body":"[a-z]*"'
+```
+
+```text
+"body":"changed"
 ```
 
 ### Errors are typed
@@ -822,6 +922,12 @@ wasmkeep deploy --bucket s3://demo --yes
 
 ```text
 acme/react-todos from wasmkeep.toml, before switching:
+  front: added
+  class directory: added (internal)
+  class edge: added (internal)
+  class pusher: added (internal)
+  class relay: added (internal)
+  class room: added (internal)
   class todos: added (open)
   asset assets/index-B9NGg959.js: 233627 bytes, text/javascript;charset=utf-8
   asset assets/index-CRwcsRHU.css: 1413 bytes, text/css;charset=utf-8
@@ -894,7 +1000,10 @@ moto kept the bucket in memory, so it is gone too.
   a typed value, not as a status code to guess at.
 - **The browser calls the actor.** An `open` class is a URL,
   `/actor/todos/<name>/`. There is no server code between the page and the
-  actor, and no sign-in either: add a front when you need one.
+  actor, and no sign-in either: the front is the place for it.
+- **Every open page is told.** The actor publishes one word into the list's room, and each page loads the list
+  again, from where it is kept. If the actor's node dies between its change and that word, pages show the change
+  with the next one or when they come back.
 - **Two servers in development, none in production.** Vite serves the page
   and proxies `/actor/` to `wasmkeep dev`; deployed, the node serves the
   built files and the actors from one origin, so the page needs no CORS and no

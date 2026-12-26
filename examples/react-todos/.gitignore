@@ -1,5 +1,5 @@
 node_modules/
-todos.wasm
+*.wasm
 web/dist/
 .wasmkeep/
 .env.local

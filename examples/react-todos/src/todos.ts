@@ -3,7 +3,7 @@
 // the contract in ./contract.ts; failures use the error envelope, so the
 // page can tell "no such item" from "the server is down". Each change is durable before its
 // answer (`storage.flush`): what the page shows as saved is there on the next node too.
-import { defineActor, json, storage } from "@wasmkeep/sdk";
+import { actors, defineActor, json, room, storage } from "@wasmkeep/sdk";
 import { problem } from "@wasmkeep/sdk/contracts";
 import { MAX_TEXT } from "./contract";
 
@@ -11,6 +11,16 @@ type Row = ReturnType<typeof storage.query>[number];
 
 const item = (row: Row) => ({ id: Number(row.id), text: String(row.text), done: Number(row.done) !== 0 });
 const notFound = () => problem(404, "todos.not_found", "No such item");
+
+/** Tells every open page of this list to load it again. The change is made: a room that cannot
+ * be reached does not undo it, and the pages see it with the next one. */
+function changed() {
+  try {
+    new room.Client(`room/${actors.selfAddress().name}`).publish([{ body: "changed" }]);
+  } catch (e) {
+    console.error("the pages were not told:", e);
+  }
+}
 
 export default defineActor({
   init() {
@@ -39,19 +49,24 @@ export default defineActor({
       }
       const [row] = storage.query("INSERT INTO todos (text) VALUES (?1) RETURNING id, text, done", trimmed);
       storage.flush();
+      changed();
       return json(item(row), 201);
     }
     const toggle = /^\/([0-9]{1,15})\/toggle$/.exec(path);
     if (toggle && method === "POST") {
       const [row] = storage.query("UPDATE todos SET done = 1 - done WHERE id = ?1 RETURNING id, text, done", Number(toggle[1]));
+      if (!row) return notFound();
       storage.flush();
-      return row ? json(item(row)) : notFound();
+      changed();
+      return json(item(row));
     }
     const one = /^\/([0-9]{1,15})$/.exec(path);
     if (one && method === "DELETE") {
       const rows = storage.query("DELETE FROM todos WHERE id = ?1 RETURNING id", Number(one[1]));
+      if (rows.length === 0) return notFound();
       storage.flush();
-      return rows.length > 0 ? { status: 204 } : notFound();
+      changed();
+      return { status: 204 };
     }
     return { status: 404, body: "not found\n" };
   },

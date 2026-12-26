@@ -7,8 +7,9 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json",
     "test": "node scripts/test.mjs",
     "build:actor": "wasmkeep-ts build src/todos.ts -o todos.wasm",
+    "build:front": "wasmkeep-ts build src/front.ts --world front -o front.wasm",
     "build:web": "tsc -p web/tsconfig.json && vite build web",
-    "build": "npm run build:actor && npm run build:web"
+    "build": "npm run build:actor && npm run build:front && npm run build:web"
   },
   "dependencies": {
     "@wasmkeep/sdk": "file:../../sdks/typescript",

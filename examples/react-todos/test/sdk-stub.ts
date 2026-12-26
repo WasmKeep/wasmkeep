@@ -1,5 +1,5 @@
 // What the actor takes from the SDK, without a host: it notes what the actor asks of its
-// database, in order. scripts/test.mjs puts it in the place of "@wasmkeep/sdk".
+// database and of its room, in order. scripts/test.mjs puts it in the place of "@wasmkeep/sdk".
 export { json } from "../../../sdks/typescript/src/request";
 
 export const asked: string[] = [];
@@ -16,5 +16,15 @@ export const storage = {
   },
   flush() {
     asked.push("flush");
+  },
+};
+
+export const actors = { selfAddress: () => ({ tenant: "default", class: "todos", name: "main" }) };
+
+export const room = {
+  Client: class {
+    publish() {
+      asked.push("publish");
+    }
   },
 };
