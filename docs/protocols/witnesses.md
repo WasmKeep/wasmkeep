@@ -318,9 +318,10 @@ the same keys, the same restore.
 The node takes the actor again by itself, as [the witness](#without-a-call) would, since
 a request may go to another node, which has no copy. That node takes the actor for a moment
 when it is asked, after 1, 2, 4, 8, 16 and then every 30 s, and lets it go when the witness
-does not answer. So the owner's tries that met such a node are made again a second later,
-twice, all at once and only where the record was written in the last 10 s: an older one is of
-a node that has the actor. For the first ten minutes the owner tries every 15 s, later ever
+does not answer. So the owner's tries that met such a node, or failed within a second for
+another reason, are made again a second later, twice at most, all at once. A record written
+more than 10 s ago (the bucket's time on it, against this node's clock) is of a node that has
+the actor, and gets no quick try; a wrong clock changes the pace only. For the first ten minutes the owner tries every 15 s, later ever
 less often. Copies take 64 MiB at most in a
 process, an actor's whole or not at all, and the oldest goes for a new one. After an hour, or
 with the process, a copy is gone, and the actor waits for the witness as before.
