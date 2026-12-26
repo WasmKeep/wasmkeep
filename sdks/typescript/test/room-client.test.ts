@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Receiver, backoff, joinURL } from "../src/room-client";
+import { Receiver, backoff, joinURL, pageWakes } from "../src/room-client";
 test("client drops repeats, fetches gaps and preserves reconnect position", async () => {
     const delivered: number[] = [], queries: unknown[] = [];
     const r = new Receiver({ onMessage(p) { delivered.push(p.n); }, history: async (p) => {
@@ -177,7 +177,7 @@ test("front history adapter preserves R2 identities and refuses unsafe integers"
 });
 test("failed opens back off; stale callbacks cannot stop a replacement socket", async () => {
     const clock = new FakeClock(), sockets: FakeSocket[] = [];
-    const c = new RoomClient({ join: "wss://x/join", history: "https://x/history", clock, random: () => .5, socket: () => { const s = new FakeSocket(); sockets.push(s); return s; } });
+    const c = new RoomClient({ join: "wss://x/join", history: "https://x/history", clock, random: () => .5, socket: () => { const s = new FakeSocket(); sockets.push(s); return s; }, fetch: (async () => { throw Error("away"); }) as typeof fetch });
     c.connect();
     sockets[0].onerror?.();
     clock.tick(250);
@@ -495,4 +495,172 @@ test("an announced position more than one epoch ahead, or behind the client's ep
     await behind.receive({ t: "ready", e: 1, b: 0, n: 7 });
     assert.deepEqual(queries, [{ e: 2, n: 7 }]);
     assert.deepEqual(behind.last, { e: 2, n: 7 });
+});
+/** A client over fakes: its sockets, states and history requests. `answer` is history's. */
+function driven(answer: () => Response | Promise<Response> = () => { throw Error("unexpected fetch"); }) {
+    const clock = new FakeClock(), sockets: FakeSocket[] = [], states: string[] = [], queries: string[] = [], errors: string[] = [];
+    let wake: (() => void) | undefined;
+    const client = new RoomClient({ join: "wss://x/join", history: "https://x/history", clock, random: () => .5,
+        socket: () => { const s = new FakeSocket(); sockets.push(s); return s; },
+        onState: s => { states.push(s); }, onError: e => { errors.push(String(e)); },
+        wakes: fn => { wake = fn; return () => { wake = undefined; }; },
+        fetch: (async (url: unknown) => { queries.push(String(url)); return answer(); }) as typeof fetch });
+    client.connect();
+    return { clock, sockets, states, queries, errors, client, listens: () => wake !== undefined, wake: () => wake!(),
+        ready(n = 2) { const s = sockets[sockets.length - 1]; s.onopen?.(); s.frame({ t: "ready", e: 1, n }); return settle(); } };
+}
+for (const status of [401, 403])
+    test(`a join that is refused, and a history that answers ${status}: signed out, and it stops`, async () => {
+        const d = driven(() => new Response(null, { status }));
+        // A browser says 1006 of a refused join, and of a server that is not there: the
+        // second failure in a row asks over HTTP.
+        d.sockets[0].onerror?.();
+        d.sockets[0].onclose?.({ code: 1006 });
+        await settle();
+        assert.deepEqual(d.queries, []);
+        d.clock.tick(250);
+        d.sockets[1].onclose?.({ code: 1006 });
+        await settle();
+        assert.deepEqual(d.queries, ["https://x/history?limit=1"]);
+        assert.equal(d.states.at(-1), "signed-out");
+        d.clock.tick(600000);
+        assert.equal(d.sockets.length, 2);
+        assert.equal(d.clock.tasks.size, 0);
+        assert(!d.listens());
+        // Signed in again.
+        d.client.connect();
+        assert.equal(d.sockets.length, 3);
+        await d.ready();
+        assert.equal(d.states.at(-1), "ready");
+        d.client.close();
+        assert.equal(d.states.at(-1), "closed");
+    });
+for (const [what, answer] of [
+    ["the front answers", () => new Response("{}")], ["the server is away", () => { throw Error("network"); }],
+    ["the room is not there now", () => new Response(null, { status: 503 })],
+] as [string, () => Response][])
+    test(`a join that fails while ${what} is tried again`, async () => {
+        const d = driven(answer);
+        for (let k = 0; k < 6; k++) {
+            assert.equal(d.sockets.length, k + 1);
+            d.sockets[k].onclose?.({ code: 1006 });
+            await settle();
+            d.clock.tick(16000);
+            await settle();
+        }
+        // One request for each failure after the first, never repeated by itself.
+        assert.equal(d.queries.length, 5);
+        assert.deepEqual(d.errors, []);
+        d.client.close();
+        assert.equal(d.clock.tasks.size, 0);
+    });
+test("an answer about a refused join that comes after a new socket opened ends nothing", async () => {
+    let answer!: (r: Response) => void;
+    const d = driven(() => new Promise<Response>(resolve => { answer = resolve; }));
+    d.sockets[0].onclose?.({ code: 1006 });
+    d.clock.tick(250);
+    d.sockets[1].onclose?.({ code: 1006 });
+    await settle();
+    d.clock.tick(500);
+    await d.ready();
+    answer(new Response(null, { status: 401 }));
+    await settle();
+    assert.equal(d.states.at(-1), "ready");
+    assert(!d.sockets[2].closed);
+    d.client.close();
+});
+test("a history that answers 401 on an open socket: signed out, the socket closed", async () => {
+    const d = driven(() => new Response(null, { status: 401 }));
+    await d.ready();
+    d.sockets[0].frame({ t: "behind", e: 1, n: 9 });
+    await settle();
+    assert.equal(d.states.at(-1), "signed-out");
+    assert(d.sockets[0].closed);
+    d.clock.tick(600000);
+    assert.equal(d.sockets.length, 1);
+    assert.deepEqual(d.errors, []);
+    assert.deepEqual(d.client.last, { e: 1, n: 2 });
+});
+test("a close with 4403 ends it: the app took the access away", async () => {
+    const d = driven();
+    await d.ready();
+    d.sockets[0].onclose?.({ code: 4403 });
+    assert.equal(d.states.at(-1), "ended");
+    d.clock.tick(600000);
+    assert.equal(d.sockets.length, 1);
+    assert.equal(d.clock.tasks.size, 0);
+    assert(!d.listens());
+});
+test("a page that wakes asks at once whether its socket lives", async () => {
+    const d = driven();
+    await d.ready();
+    // Looked at again right after a frame: nothing to ask.
+    d.clock.tick(5000);
+    d.wake();
+    assert.deepEqual(d.sockets[0].sent, []);
+    // Asleep: its timers stood still, and only the clock went on.
+    d.clock.time += 3600000;
+    for (const t of d.clock.tasks.values()) t.at += 3600000;
+    d.wake();
+    assert.deepEqual(d.sockets[0].sent, ['{"t":"ping"}']);
+    d.wake();
+    assert.equal(d.sockets[0].sent.length, 1);
+    d.clock.tick(9999);
+    assert(!d.sockets[0].closed);
+    d.clock.tick(1);
+    assert(d.sockets[0].closed);
+    d.client.close();
+});
+test("a page that wakes does not sit out its pause", async () => {
+    const d = driven(() => { throw Error("network"); });
+    for (let k = 0; k < 7; k++) {
+        d.sockets[k].onclose?.({ code: 1006 });
+        await settle();
+        if (k < 6) d.clock.tick(15000);
+    }
+    assert.equal(d.sockets.length, 7);
+    d.wake();
+    d.wake();
+    d.clock.tick(999);
+    assert.equal(d.sockets.length, 7);
+    d.clock.tick(1);
+    assert.equal(d.sockets.length, 8);
+    d.clock.tick(14000);
+    assert.equal(d.sockets.length, 8);
+    d.client.close();
+});
+test("waking never makes a pause longer", async () => {
+    const d = driven();
+    await d.ready();
+    d.sockets[0].onclose?.({ code: 1006 });
+    d.wake();
+    d.clock.tick(250);
+    assert.equal(d.sockets.length, 2);
+    d.client.close();
+});
+test("the page's own events wake it, only while somebody can see it", () => {
+    const g = globalThis as any, page = Object.assign(new EventTarget(), { visibilityState: "hidden" }), win = new EventTarget();
+    const kept = [g.document, g.addEventListener, g.removeEventListener];
+    g.document = page;
+    g.addEventListener = win.addEventListener.bind(win);
+    g.removeEventListener = win.removeEventListener.bind(win);
+    try {
+        let woke = 0;
+        const stop = pageWakes(() => { woke++; });
+        page.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(woke, 0);
+        page.visibilityState = "visible";
+        page.dispatchEvent(new Event("visibilitychange"));
+        win.dispatchEvent(new Event("online"));
+        assert.equal(woke, 2);
+        stop();
+        page.dispatchEvent(new Event("visibilitychange"));
+        win.dispatchEvent(new Event("online"));
+        assert.equal(woke, 2);
+    }
+    finally {
+        [g.document, g.addEventListener, g.removeEventListener] = kept;
+    }
+    // Outside a page (Node, a worker of a kind that has no such events): nothing.
+    pageWakes(() => { })();
 });

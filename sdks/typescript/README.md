@@ -735,6 +735,10 @@ browser's `RoomClient` halves it after a 5xx. A room of an earlier release
 has no such operation; the front then converts the binary page itself.
 Numbers above 2^53 - 1 are refused rather than rounded.
 
+Let `/history` refuse whom `/join` refuses, with `401` or `403`: a browser cannot see the status of a refused
+WebSocket, so `RoomClient` asks the history and then stops, with the state `signed-out`. A close with 4403, as
+`disconnect` makes it, ends it too (`ended`). `connect()` starts again.
+
 Deploy the pusher batched. The room records one durable epoch boundary at the
 first operation after each cold start, history included, so reconnects learn
 losses before the next publish. It keeps 2,000 messages or 8 MiB of UTF-8

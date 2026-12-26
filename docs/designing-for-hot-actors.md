@@ -455,6 +455,11 @@ Use `RoomClient` or implement all of the ADR's client rules:
   jitter (up to 30 seconds); handle 4801, 4802, 1012 and failed opens.
 - Ping after 45 seconds without a frame; reconnect after another 10 seconds
   without a response. Honour HTTP 429/503 and `Retry-After`.
+- Stop when access ended: after a close with 4403, and after a `401` or `403` from the history. A browser
+  cannot see why a join was refused, so after two failed joins `RoomClient` asks the history: let the front
+  judge the join and the history by the same rule. `onState` then says `signed-out` or `ended`, and `connect()`
+  starts again from the last position.
+- When a page is looked at again, or its network is back, ping at once and do not sit out the pause.
 - Retry an uncertain HTTP publish with the same id while it remains in the
   history window. Authorization, presence and application state remain the
   application's responsibility.
