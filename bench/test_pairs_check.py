@@ -124,6 +124,113 @@ class PairsCheck(unittest.TestCase):
         self.assertIsNotNone(pairs_check.judge(out)[1])
 
 
+KEPT, CALM = "ledgerh/r1-0", "ledger/r1-1"
+
+
+def hung():
+    """The uploads of a hang from 100 to 136 s, b killed at 100.8 s. Each actor got
+    writes 1 to 4 before; the bucket had 2 of KEPT's. Its fifth was answered with an
+    error. It answers 5 s after the bucket does, and takes one more write."""
+    ops, rows = [], {}
+    for k, actor in enumerate((KEPT, CALM)):
+        ops += [{"actor": actor, "id": f"w1-{k}-{n}", "sent": 96.0 + n, "acked": 96.1 + n, "seq": n} for n in range(1, 5)]
+        rows[actor] = [[n, f"w1-{k}-{n}"] for n in range(1, 5)]
+    ops.append({"actor": KEPT, "id": "w1-0-5", "sent": 101, "acked": None, "seq": None, "why": "http-500"})
+    after = {a: [*held, [5, f"w1-more-{k}-0"]] for k, (a, held) in enumerate(rows.items())}
+    ops += [{"actor": a, "id": f"w1-more-{k}-0", "sent": 150, "acked": 151, "seq": 5} for k, a in enumerate(rows)]
+    tail = record("held-a", "held-b").replace("held-a 6f2a", "-").replace("witness held-b " + "0" * 32, "witness -").replace("tail -", f"tail held-b {'0' * 32} 4")
+    lease = "wasmkeep_node_lease_failures_total"
+    return json.loads(json.dumps({
+        "round": 1, "ending": "hung", "pair": "ab", "owner": "a", "how": "late", "actors": [KEPT, CALM], "ops": ops,
+        "kills": [{"node": "b", "before": 100.8, "after": 100.81}], "hung": 100, "let go": 136, "started": 160,
+        "records": {KEPT: record("held-a", "held-b"), CALM: record("c", "-")}, "records then": {KEPT: tail, CALM: record("c", "-")},
+        "counters": [{lease: 3}, {lease: 3}, {lease: 4}], "ready": [], "relay": {"how": "late", "held": 2, "total": 7},
+        "answers": {KEPT: [141, "c", "held-a", 9, rows[KEPT]]}, "operator": [{"words": ["cluster", "verify"], "exit": 0, "stdout": ""}],
+        "readings": {"bucket while it hung": {"at": 135, "rows": {KEPT: rows[KEPT][:2], CALM: rows[CALM]}, "errors": []},
+                     "witness dead, node a": {"at": 145, "rows": rows, "errors": []},
+                     "back, node b": {"at": 170, "rows": after, "errors": []},
+                     "bucket at the end": {"at": 180, "rows": after, "errors": []}}}))
+
+
+class Hung(unittest.TestCase):
+    def test_what_should_happen_passes(self):
+        problems, void, numbers = pairs_check.judge(hung())
+        self.assertEqual((problems, void), ([], None))
+        self.assertEqual(numbers, {"given_up": 1, "of_the_third": 1, "only_kept": 2, "refused_writes": 1, "slowest_answer_ms": 5000})
+
+    def test_an_actor_that_waits_for_its_witness(self):
+        for at in (None, 136 + 61):
+            out = hung()
+            out["answers"][KEPT][0] = at
+            self.assertEqual(lines(out), [1], at)
+
+    def test_an_acknowledged_write_that_is_missing(self):
+        for label in ("witness dead, node a", "back, node b", "bucket at the end"):
+            out = hung()
+            del out["readings"][label]["rows"][KEPT][3:]
+            self.assertIn(2, lines(out), label)
+        out = hung()
+        out["answers"][KEPT][4].pop()
+        self.assertEqual(lines(out), [2], "in the first answer")
+
+    def test_a_refused_write_that_is_there(self):
+        for label, at in (("witness dead, node a", 4), ("bucket at the end", 5)):
+            out = hung()
+            held = out["readings"][label]["rows"][KEPT]
+            held.insert(at, [at + 1, "w1-0-5"])
+            self.assertEqual(lines(out), [3], label)
+
+    def test_doubles_holes_strangers_and_other_numbers(self):
+        for row in ([5, "w1-0-4"], [6, "w1-more-0-0"], [5, "w1-0-9"]):
+            out = hung()
+            out["readings"]["witness dead, node a"]["rows"][KEPT].append(row)
+            self.assertIn(4, lines(out), row)
+        out = hung()
+        held = out["readings"]["witness dead, node a"]["rows"][KEPT]
+        held[2][1], held[3][1] = held[3][1], held[2][1]
+        self.assertEqual(lines(out), [4])
+
+    def test_the_other_actors_lose_nothing(self):
+        out = hung()
+        out["readings"]["witness dead, node a"]["rows"][CALM].pop()
+        self.assertEqual(lines(out), [5])
+
+    def test_an_actor_that_takes_no_write(self):
+        out = hung()
+        out["ops"][-2]["acked"] = 161  # only once the witness was back
+        self.assertEqual(lines(out), [6])
+
+    def test_verify_at_the_end(self):
+        out = hung()
+        out["operator"][-1]["exit"] = 3
+        self.assertEqual(lines(out), [7])
+
+    def test_void(self):
+        def lease(out):
+            out["counters"][-1]["wasmkeep_node_lease_failures_total"] = 5
+
+        def ready(out):
+            out["ready"].append([110, "not ready 503"])
+
+        def kept(out):
+            out["records then"][KEPT] = record("held-a", "held-b")
+
+        def landed(out):
+            out["readings"]["bucket while it hung"]["rows"][KEPT] = out["readings"]["witness dead, node a"]["rows"][KEPT]
+
+        def held(out):
+            out["relay"]["total"] = 0
+
+        def refused(out):
+            out["ops"] = [o for o in out["ops"] if o["acked"]]
+        for how in (lease, ready, kept, landed, held, refused):
+            out = hung()
+            how(out)
+            problems, void, _ = pairs_check.judge(out)
+            self.assertEqual(problems, [], how.__name__)
+            self.assertIsNotNone(void, how.__name__)
+
+
 class TheEnd(unittest.TestCase):
     def test_an_actor_unread_and_a_verify_that_found_something(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -93,7 +93,15 @@ REVIEWED_PATHS = {
     "bench/kill/relay.py": {"/pass", "/rule", "/rule?from=IP&how=HOW"},
     "bench/kill/getprobe/src/main.rs": {"/wal/"},
     "bench/kill/sample.py": {"/metrics"},
-    "bench/kill/pairs.py": {"/actor/class_/{path}", "/kill"},
+    "bench/kill/pairs.py": {"/actor/class_/{path}", "/kill", "/_wasmkeep/ready"},
+    # Routes of its control, and parts of S3 requests; the same in its test.
+    "bench/kill/uploads.py": {"/actors/.+/wal/", "/hold", "/hold?how=late", "/hold?how=lost", "/pass", "/s3/aws4_request", "/{scope}"},
+    "bench/test_uploads.py": {
+        "/?lifecycle", "/?max-keys=2&prefix=J", "/b/absent", "/b/after", "/b/pieces", "/b/x", "/b/run/nodes/held-a",
+        "/b/run/state/kill/held/owners/ledgerh/r0-0", "/b/run/state/kill/held/actors/ledgerh/r0-0/snapshot/0001-0001.ltx",
+        "/b/run/state/kill/held/actors/ledgerh/r0-0/wal/0001-0001-0001.ltx",
+        "/hold", "/hold?how=pass", "/hold?how=x", "/hold?how={how}", "/pass", "/x?how=late",
+    },
     "bench/kill/node.py": {"/start", "/kill", "/stop", "/wipe"},
     "bench/channels-room/README.md": {
         "/channels", "/r/*", "/r/R/join?name=U", "/r/R/publish?name=P",
