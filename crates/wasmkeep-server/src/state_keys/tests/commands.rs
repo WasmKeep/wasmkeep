@@ -725,6 +725,8 @@ struct Raced {
     keeps: bool,
     /// This request is denied, and no other.
     denies: Option<usize>,
+    /// This write is done and gets no answer, and the request after it none either.
+    loses: Option<usize>,
     /// These are denied, each time: a kind of request, in a folder.
     forbids: Option<(&'static str, &'static str)>,
     /// What was denied last: "GET key".
@@ -752,7 +754,8 @@ impl Raced {
         }
         let forbidden =
             |(kind, folder): (&str, &str)| what == kind && format!("{of}/").starts_with(folder);
-        if Some(nth) == self.denies || self.forbids.is_some_and(forbidden) {
+        let after = self.loses.is_some_and(|lost| nth == lost + 1);
+        if after || Some(nth) == self.denies || self.forbids.is_some_and(forbidden) {
             *self.denied.lock().unwrap() = Some(format!("{what} {of}"));
             return Err(object_store::Error::PermissionDenied {
                 path: of.into(),
@@ -765,6 +768,10 @@ impl Raced {
 
 /// A copy of the bucket of `app`, whose requests `of` says more of.
 async fn copy_of(app: &StateKeys, of: impl FnOnce(&mut Raced)) -> Arc<dyn ObjectStore> {
+    Arc::new(Meanwhile(raced(app, of).await))
+}
+
+async fn raced(app: &StateKeys, of: impl FnOnce(&mut Raced)) -> Arc<Raced> {
     let inner = Arc::new(InMemory::new());
     for (at, body) in all(app).await {
         let at = StorePath::from(at);
@@ -779,12 +786,13 @@ async fn copy_of(app: &StateKeys, of: impl FnOnce(&mut Raced)) -> Arc<dyn Object
         deletes: Mutex::default(),
         keeps: false,
         denies: None,
+        loses: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
     };
     of(&mut raced);
-    Arc::new(Meanwhile(Arc::new(raced)))
+    Arc::new(raced)
 }
 
 /// One in which each request of that kind in that folder is denied.
@@ -834,8 +842,13 @@ impl ObjectStore for Meanwhile {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        let lost = Some(self.0.sent()) == self.0.loses;
         self.0.request("PUT", at.as_ref()).await?;
-        self.0.inner.put_opts(at, payload, options).await
+        let done = self.0.inner.put_opts(at, payload, options).await;
+        if lost {
+            return Err(super::failure());
+        }
+        done
     }
     async fn put_multipart_opts(
         &self,
@@ -949,6 +962,7 @@ async fn a_data_key_drawn_while_the_old_key_is_retired_is_not_lost() {
                     deletes: Mutex::default(),
                     keeps: false,
                     denies: None,
+                    loses: None,
                     forbids: None,
                     denied: Mutex::default(),
                     absent: None,
@@ -1022,6 +1036,7 @@ async fn a_kept_copy_that_goes_away_is_missed_before_the_next_delete() {
                 deletes: Mutex::default(),
                 keeps: false,
                 denies: None,
+                loses: None,
                 forbids: None,
                 denied: Mutex::default(),
                 absent: None,
@@ -1064,6 +1079,7 @@ fn denying_and_drawn(
         deletes: Mutex::default(),
         keeps: false,
         denies: Some(at),
+        loses: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -1238,6 +1254,7 @@ async fn a_missing_permission_stops_the_end_of_a_change_of_key() {
                 deletes: Mutex::default(),
                 keeps: false,
                 denies: None,
+                loses: None,
                 forbids: Some((kind, folder)),
                 denied: Mutex::default(),
                 absent: None,
@@ -1296,6 +1313,7 @@ async fn a_denied_request_is_never_read_as_damage() {
         let beside = [
             ("state-keys-tried/", "was last tried"),
             ("control/asks", "what maps were asked"),
+            ("shop/floor", "upgrade floor"),
         ];
         if let Some((_, says)) = beside.iter().find(|(folder, _)| of.contains(folder)) {
             let not = said.unwrap().not_checked.join(" ");
@@ -1552,6 +1570,7 @@ async fn a_copy_that_stays_after_its_delete_ends_the_run() {
         deletes: Mutex::default(),
         keeps: true,
         denies: None,
+        loses: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -1581,6 +1600,7 @@ async fn a_bucket_that_remembers_what_was_absent_is_refused() {
         deletes: Mutex::default(),
         keeps: false,
         denies: None,
+        loses: None,
         forbids: None,
         denied: Mutex::default(),
         absent: Some(Mutex::default()),
@@ -1904,6 +1924,165 @@ async fn an_app_that_may_be_encrypted_is_not_given_up() {
     let (_, app, operator) = next_release().await;
     app.mark().await.unwrap();
     refused(&app, &operator, "no data key").await;
+}
+
+/// An app that `state seal` was stopped over, and its line once it had gone on.
+async fn half_way() -> (StateKeys, Vec<u8>) {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let older = body_of(&app, CURRENT).await.unwrap();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    let sealed = body_of(&app, CURRENT).await.unwrap();
+    put_raw(&app, CURRENT, &older).await;
+    for n in 0..3 {
+        history_object(&app, n, None).await;
+    }
+    (app, sealed)
+}
+
+/// `state seal` goes to its end between any two requests of the one that gives up, and then
+/// any one request of that gets no answer, or a write is done that is told as failed: an app
+/// whose line says `sealed` never stays without its mark.
+#[tokio::test(start_paused = true)]
+async fn nothing_that_gives_up_leaves_an_encrypted_app_without_its_mark() {
+    let (app, sealed) = half_way().await;
+    let mut back = 0;
+    for nth in 0..40 {
+        for fails in 0..40 {
+            for lost in [false, true] {
+                let mut raced = None;
+                let store = copy_of(&app, |plan| {
+                    plan.at = nth;
+                    plan.objects.push((app.path(CURRENT), sealed.clone()));
+                    match lost {
+                        true => plan.loses = Some(fails),
+                        false => plan.denies = Some(fails),
+                    }
+                    raced = Some(Arc::clone(&plan.inner));
+                })
+                .await;
+                let operator = Operator::new(store, "prod", "acme", "shop").with_built(NEXT);
+                let said = operator.give_up().await;
+                let after = app_in(raced.unwrap());
+                let when = format!("sealed at {nth}, {fails} fails, lost: {lost}: {said:?}");
+                let line = body_of(&after, CURRENT).await.unwrap();
+                if line == sealed {
+                    assert_eq!(after.marked().await, Ok(Marked::Sealed), "{when}");
+                    back += usize::from(said.is_err());
+                }
+            }
+        }
+    }
+    assert!(back > 0);
+}
+
+/// One that went to its end while the history was read is seen before anything is written.
+#[tokio::test(start_paused = true)]
+async fn giving_up_looks_once_more_after_it_read_the_history() {
+    let (app, sealed) = half_way().await;
+    let mut seen = 0;
+    for nth in 0..40 {
+        let raced = raced(&app, |plan| {
+            plan.at = nth;
+            plan.objects.push((app.path(CURRENT), sealed.clone()));
+            plan.forbids = Some(("PUT", "prod/formats/"));
+        })
+        .await;
+        let store = Arc::new(Meanwhile(Arc::clone(&raced)));
+        let operator = Operator::new(store, "prod", "acme", "shop").with_built(NEXT);
+        let said = operator.give_up().await.unwrap_err().to_string();
+        let wrote = raced.denied.lock().unwrap().is_some();
+        seen += usize::from(said.contains("another command") && !wrote);
+    }
+    // The history is four requests at least: its list, and each object.
+    assert!(seen >= 4, "{seen}");
+}
+
+/// It cannot say what became of the mark: then it says so, and what to run.
+#[tokio::test(start_paused = true)]
+async fn giving_up_without_an_answer_says_that_the_mark_may_be_gone() {
+    let (app, _) = half_way().await;
+    let mut said_so = 0;
+    for nth in 0..40 {
+        let inner = app_in(copy_of(&app, |_| {}).await);
+        // From the nth write on, nothing answers any more.
+        let bucket = Bucket::default();
+        for (at, body) in all(&inner).await {
+            let at = StorePath::from(at);
+            bucket.inner.put(&at, body.into()).await.unwrap();
+        }
+        bucket.plan().fault = Some((nth, Fault::LostThenDown));
+        let bucket = Arc::new(bucket);
+        let operator = Operator::new(bucket.clone(), "prod", "acme", "shop").with_built(NEXT);
+        let said = operator.give_up().await;
+        if !bucket.heal().await {
+            assert!(said.unwrap());
+            break;
+        }
+        let said = said.unwrap_err();
+        assert!(matches!(said, OperateError::MarkMayBeOff(_)), "{said}");
+        for part in ["state status", "`wasmkeep state seal` again"] {
+            assert!(said.to_string().contains(part), "{said}");
+        }
+        said_so += 1;
+    }
+    assert_eq!(said_so, 1, "one write is made");
+}
+
+/// Not beside a restore, of an actor or of the app; nor if something else than the history
+/// was ever encrypted: a staged restore, or what a map was asked.
+#[tokio::test]
+async fn an_app_is_not_given_up_beside_a_restore_or_what_else_is_encrypted() {
+    let (app, _) = half_way().await;
+    let operator = Operator::new(app.store.clone(), "prod", "acme", "shop").with_built(NEXT);
+    let not = async |at: &str, body: &[u8], says: &str| {
+        put_at(&app, at, body).await;
+        let refused = operator.give_up().await.unwrap_err().to_string();
+        assert!(refused.contains(says), "{says}: {refused}");
+        assert_eq!(app.marked().await, Ok(Marked::Sealed));
+        app.store.delete(&StorePath::from(at)).await.unwrap();
+    };
+    let root = StateRoot::new("prod", "acme", "shop");
+    let request = root.bucket_key(
+        wasmkeep_cluster::state_root::Family::Restores,
+        "cart/78/0123456789abcdef",
+    );
+    not(&request, b"x", "a restore of cart/x is asked").await;
+    not("prod/apps/acme/shop/restoring", b"x", "restoring").await;
+    let under = app.read(&two_keys(), 0).await.unwrap();
+    let staged = crate::sealed::ObjectName::staged(&root, "cart/78/0123456789abcdef.ltx");
+    let staged = crate::sealed::seal(&under, &staged, b"LTX1 and a file".to_vec()).unwrap();
+    not(&format!("{request}.ltx"), &staged, "encrypted object").await;
+    let ask = r#"{"call":{"sealed":"HEX"}}"#;
+    let object: String = staged.iter().map(|b| format!("{b:02x}")).collect();
+    let ask = ask.replace("HEX", &object);
+    not(
+        "prod/control/asks/acme/shop/0123456789abcdef",
+        ask.as_bytes(),
+        "control/asks/",
+    )
+    .await;
+    assert!(operator.give_up().await.unwrap());
+}
+
+/// The line says that the app is encrypted, and its floor does not.
+#[tokio::test]
+async fn a_status_names_an_encrypted_app_without_its_mark() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    let unmarked = body_of_at(&app, FLOOR).await;
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    let names = async || {
+        let report = app.report(&keys, None, 0).await.unwrap();
+        report.to_do.iter().any(|one| one.contains("upgrade floor"))
+    };
+    assert!(!names().await);
+    put_at(&app, FLOOR, &unmarked).await;
+    assert!(names().await);
+    // As it says.
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    assert!(!names().await);
 }
 
 /// `state seal` and giving it up at once: whichever way they fall, a line that says `sealed`

@@ -200,6 +200,13 @@ pub enum OperateError {
         "the app is encrypted in the bucket, or may be: {0}. That is for good. Nothing written"
     )]
     Encrypted(String),
+    /// The mark of the app's floor was to go, and what became of it is not known.
+    #[error(
+        "{0}. The app's upgrade floor may say no more that the app is, or was about to be, \
+         encrypted. Look with `wasmkeep state status` when the bucket answers again. If the app is \
+         encrypted, run `wasmkeep state seal` again, which puts that back; if not, run this again"
+    )]
+    MarkMayBeOff(String),
     /// The app's secrets key is being changed, and not every one was given.
     #[error(
         "the app's data key is also wrapped under secrets key {}, which was not given: a node or \
@@ -298,6 +305,9 @@ impl From<DeployError> for OperateError {
         Self::App(e.to_string())
     }
 }
+
+/// How often the mark is tried again, a second apart, that must go back to the floor.
+const MARK_AGAIN: usize = 5;
 
 /// What [`Operator::seal`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -638,15 +648,20 @@ impl Operator {
 
     /// Whether encrypting the app can be given up: it was begun ([`Self::seal`] was stopped
     /// after it had marked the app's floor), and nothing is encrypted. `false`: there is
-    /// nothing to give up. All of the history is looked at, and every live node asked what it
-    /// saw; whether a node can serve the app encrypted does not matter here. It writes nothing.
+    /// nothing to give up. Looked at is every place where an encrypted object can be: all of
+    /// the history, the databases of restores that wait, and what maps were asked. Not
+    /// backups: one is encrypted only if the line once said `sealed`, and then the app is.
+    /// Every live node is asked what it saw; whether a node can serve the app encrypted does
+    /// not matter here. It writes nothing.
     ///
     /// # Errors
-    /// The app is encrypted, or may be; or the bucket did not say.
+    /// The app is encrypted, or may be; a restore is under way; or the bucket did not say.
     pub async fn can_give_up(&self) -> Result<bool, OperateError> {
         use wasmkeep_cluster::sealed_state::standing::Marked;
         self.check_built()?;
         let readers = self.check_writer().await?;
+        // One may bring encrypted history.
+        self.check_none_pending().await?;
         let line = self.keys.current().await?;
         if let Some(line) = line.filter(|line| line.used > Use::Unused) {
             return Err(OperateError::Encrypted(format!(
@@ -683,6 +698,17 @@ impl Operator {
             let why = format!("its history holds an encrypted object: {}", under.example);
             return Err(OperateError::Encrypted(why));
         }
+        // The one other place where something is: what its maps were asked, and answered.
+        // However old it is.
+        let plain = |under: Option<u64>| under.is_none();
+        let root = self.full_root();
+        let (sealed, _) = crate::asks::refused_by(self.store.as_ref(), &root, plain, 0)
+            .await
+            .map_err(crate::state_keys::bucket("read", "control/asks/"))?;
+        if let Some(at) = sealed.first() {
+            let why = format!("one of its maps was asked something in {at}, not in the clear");
+            return Err(OperateError::Encrypted(why));
+        }
         Ok(true)
     }
 
@@ -691,24 +717,50 @@ impl Operator {
     /// [`Self::seal`]. `false`: there was nothing to give up.
     ///
     /// # Errors
-    /// As [`Self::can_give_up`], and nothing is written then; or the app was encrypted by
-    /// another command meanwhile, and its mark is there again.
+    /// As [`Self::can_give_up`], and the mark is as it was, or there again;
+    /// [`OperateError::MarkMayBeOff`] where that is not known.
     pub async fn give_up(&self) -> Result<bool, OperateError> {
         if !self.can_give_up().await? {
             return Ok(false);
         }
-        self.keys.unmark().await?;
-        // A `state seal` that marked it before that writes its line after: it marks the floor
-        // once more then, and so does this, whichever is last.
-        let line = self.keys.current().await?;
-        if let Some(line) = line.filter(|line| line.used > Use::Unused) {
-            self.keys.mark().await?;
-            return Err(OperateError::Encrypted(format!(
-                "another command did it just now: state-keys/current says `{}`",
-                line.shown()
-            )));
+        // The history took its time: a `state seal` may have gone to its end meanwhile.
+        self.check_still_unused().await?;
+        let unmarked = self.keys.unmark().await;
+        // Whatever came of that, for a write that is told as failed may be done: unless the
+        // line is read now and says "not encrypted", the mark goes back. A `state seal` that
+        // writes its line after this look marks the floor once more, after its line.
+        let Err(why) = self.check_still_unused().await else {
+            return match unmarked {
+                Ok(()) => Ok(true),
+                Err(e) => Err(OperateError::MarkMayBeOff(e.to_string())),
+            };
+        };
+        let mut back = self.keys.mark().await;
+        for _ in 0..MARK_AGAIN {
+            if back.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            back = self.keys.mark().await;
         }
-        Ok(true)
+        match back {
+            Ok(()) => Err(why),
+            Err(e) => Err(OperateError::MarkMayBeOff(format!("{why}; and {e}"))),
+        }
+    }
+
+    /// The line is there, and says that nothing is encrypted.
+    async fn check_still_unused(&self) -> Result<(), OperateError> {
+        match self.keys.current().await? {
+            Some(line) if line.used == Use::Unused => Ok(()),
+            Some(line) => Err(OperateError::Encrypted(format!(
+                "another command did it meanwhile: state-keys/current says `{}`",
+                line.shown()
+            ))),
+            None => Err(OperateError::Encrypted(
+                "its data key went away while this ran".into(),
+            )),
+        }
     }
 
     async fn try_copy(&self, copy: &SecretsKey) -> Result<Tried, OperateError> {

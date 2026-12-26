@@ -645,10 +645,13 @@ async fn a_node_without_the_rights_refuses_an_app_that_the_floor_says_is_sealed(
         let said = node.said().1.unwrap();
         assert_eq!(said.refused.as_deref(), Some("denied"));
         assert_eq!(said.unread.as_deref(), Some("denied"));
-        // Found once, the mark is not asked for again: it stays.
+        // The mark is asked for each time: encrypting the app may have been given up.
         app.asked();
         again(&node, 1).await;
-        assert_eq!(app.asked(), ["GET /current"]);
+        assert_eq!(
+            app.asked(),
+            ["GET /current", "GET p/formats/acme/shop/floor"]
+        );
     }
     let unused = App::sealed(Use::Unused).await;
     let before = unused.object("current").await;
@@ -810,6 +813,17 @@ async fn a_node_serves_an_app_again_that_is_encrypted_no_more() {
         node.gate(1).await.unwrap();
         assert_eq!(node.encrypts(), Some(false), "none: {none}");
     }
+    // One that may not read the line, and refused the app for the mark alone.
+    let app = App::sealed(Use::Unused).await;
+    app.fault(Some(Fault::NoRights));
+    app.keys.mark_for_tests().await;
+    let node = app.node();
+    node.marked_in_floor();
+    refused(node.gate(1).await);
+    app.unmark().await;
+    again(&node, 1).await;
+    node.gate(1).await.unwrap();
+    assert_eq!(node.encrypts(), Some(false));
     // All of the keys gone, and the mark with them: it saw the mark, and nothing explains it.
     let app = App::sealed(Use::Sealed).await;
     for name in ["current", "0000000000000000.id", &app.copy(0)] {

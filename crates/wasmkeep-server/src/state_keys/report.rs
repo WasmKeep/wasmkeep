@@ -12,6 +12,7 @@ use super::{
     Current, History, Plain, RESERVATION, StateKeyError, StateKeys, Use, age, answered, copy_name,
     created_ms, id_of, parse_copy, unwrap_copy,
 };
+use wasmkeep_cluster::sealed_state::standing::Marked;
 use wasmkeep_cluster::state_root::StateRoot;
 
 use crate::secrets::SecretsKey;
@@ -121,8 +122,24 @@ impl StateKeys {
             not_checked: Vec::new(),
         };
         if let Some(line) = report.line().filter(|line| line.used > Use::Unused) {
+            match self.marked().await? {
+                Marked::Sealed => {}
+                Marked::Never => report.to_do.push(
+                    "the app's upgrade floor does not say that the app is encrypted. A node that \
+                     may not read state-keys/ would take it for one that is not, and write in the \
+                     clear: run `wasmkeep state seal` again, which says it there and changes \
+                     nothing else"
+                        .into(),
+                ),
+                Marked::Unclear => report.not_checked.push(
+                    "whether the app's upgrade floor says that it is encrypted: it cannot be read"
+                        .into(),
+                ),
+            }
             let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
-            let found = crate::asks::refused_by(self.store.as_ref(), &root, line, now_ms).await;
+            let found =
+                crate::asks::refused_by(self.store.as_ref(), &root, |u| line.takes(u), now_ms)
+                    .await;
             match found.map(|(refused, old)| [refused, old].concat()) {
                 Ok(there) if there.is_empty() => {}
                 Ok(there) => report.to_do.push(format!(

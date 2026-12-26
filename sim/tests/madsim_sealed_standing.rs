@@ -156,6 +156,7 @@ struct Seen {
     peers: usize,
     healed: usize,
     half_way: usize,
+    given_up: usize,
 }
 
 fn is_sealed(line: &Current) -> bool {
@@ -244,7 +245,7 @@ impl World {
             None
         } else if let Found::Line(line, _) = &line {
             // Of a line that says "not encrypted", what the node read at its start.
-            let half_way = line.used == Use::Unused && process.marked;
+            let half_way = line.used == Use::Unused && process.marked && self.marked;
             (half_way && mutation != Mutation::LineBelieved).then_some(Marked::Sealed)
         } else if machine.denied && machine.floor_denied {
             Some(Marked::Unclear)
@@ -295,9 +296,13 @@ impl World {
     fn asks(&mut self, node: usize) {
         let answer = self.answer(node, self.mutation);
         let right = self.answer(node, Mutation::None);
+        // The mark is gone: nobody encrypts the app any more, and the node forgets it.
+        let marked = self.marked;
         let takes = self.rng.below(4);
         let now = self.now;
         let process = self.machines[node].runs.as_mut().unwrap();
+        process.marked &= marked;
+        process.blind &= marked;
         process.reading = Some(Reading {
             at: now + takes,
             epoch: process.epoch,
@@ -500,6 +505,12 @@ impl World {
                     self.marked = true;
                     return;
                 }
+                // Or it is given up, as nothing is encrypted yet.
+                if self.rng.chance(30) {
+                    self.marked = false;
+                    self.seen.given_up += 1;
+                    return;
+                }
                 self.seen.sealed += 1;
                 Current {
                     used: Use::Sealed,
@@ -662,6 +673,7 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
         all.peers += seen.peers;
         all.healed += seen.healed;
         all.half_way += seen.half_way;
+        all.given_up += seen.given_up;
     }
     let reached = [
         all.sealed,
@@ -674,6 +686,7 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
         all.peers,
         all.healed,
         all.half_way,
+        all.given_up,
     ];
     assert!(reached.iter().all(|n| *n > 0), "{all:?}");
 }

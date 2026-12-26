@@ -439,6 +439,11 @@ impl Operator {
     /// restored nor deleted.
     pub(super) async fn check_no_restore(&self) -> Result<(), OperateError> {
         self.check_app().await?;
+        self.check_none_pending().await
+    }
+
+    /// No request of an `actor restore` is pending.
+    pub(super) async fn check_none_pending(&self) -> Result<(), OperateError> {
         let (bucket, root) = (self.bucket(), self.root());
         let pending = wasmkeep_cluster::control::app_pending_restores(&bucket, &root).await;
         let pending = pending.map_err(|e| OperateError::App(e.to_string()))?;
@@ -468,7 +473,9 @@ impl Operator {
 
     async fn asks(&self, to: Current) -> Result<(Vec<StorePath>, Vec<StorePath>), OperateError> {
         let now = self.bucket_now().await?;
-        let found = crate::asks::refused_by(self.store.as_ref(), &self.full_root(), to, now).await;
+        let found =
+            crate::asks::refused_by(self.store.as_ref(), &self.full_root(), |u| to.takes(u), now)
+                .await;
         found.map_err(|e| bucket("read", "control/asks/")(e).into())
     }
 

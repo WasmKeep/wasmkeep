@@ -940,13 +940,17 @@ impl Sealing {
     }
 
     /// What the app's upgrade floor says of an app whose line may not be read.
+    ///
+    /// Read each time, also once it was marked: encrypting it may have been given up
+    /// (`state give-up-sealing`), and this node would refuse the app for ever.
     async fn floor(&self) -> Result<Option<Marked>, StateKeyError> {
-        if self.marked() {
-            return Ok(Some(Marked::Sealed));
-        }
         let found = within(self.attempt, 1, self.keys.marked()).await?;
-        if found == Marked::Sealed {
-            self.marked_in_floor();
+        match found {
+            Marked::Sealed => self.marked_in_floor(),
+            Marked::Never => self.known().standing.unmark(),
+            // It says no less than before.
+            Marked::Unclear if self.marked() => return Ok(Some(Marked::Sealed)),
+            Marked::Unclear => {}
         }
         Ok(Some(found))
     }

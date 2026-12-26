@@ -56,7 +56,7 @@ use wasmkeep_cluster::state_root::StateRoot;
 
 use crate::sealed::{self, Accept, DataKey, Form, ObjectName, Opened};
 use crate::secrets::SecretsKey;
-use crate::state_keys::{Current, NoAnswer, StateKeyError, StateKeys, Use};
+use crate::state_keys::{NoAnswer, StateKeyError, StateKeys, Use};
 
 /// How long these objects are kept at most, by the bucket's clock.
 pub const TTL_MS: u64 = 10 * 60 * 1000;
@@ -357,12 +357,12 @@ pub(crate) fn carries(body: &[u8]) -> Carries {
 }
 
 /// What lies in the folder of the app of `root`, the bucket prefix with it, that has keys of
-/// rows and that the app takes no more, as it stands by `line`; and apart what is older than
+/// rows and that the app does not take, by `takes` ([`crate::state_keys::Current::takes`]); and apart what is older than
 /// anybody waits for, by `now_ms` of the bucket's clock.
 pub(crate) async fn refused_by(
     store: &dyn ObjectStore,
     root: &StateRoot,
-    line: Current,
+    takes: impl Fn(Option<u64>) -> bool,
     now_ms: u64,
 ) -> object_store::Result<(Vec<StorePath>, Vec<StorePath>)> {
     let at = StorePath::from(root.whole(&folder(root)));
@@ -384,8 +384,8 @@ pub(crate) async fn refused_by(
         };
         let taken = match carries(&body) {
             Carries::Nothing => true,
-            Carries::InTheClear => line.takes(None),
-            Carries::Under(number) => line.takes(Some(number)),
+            Carries::InTheClear => takes(None),
+            Carries::Under(number) => takes(Some(number)),
             Carries::Unknown => false,
         };
         if !taken {

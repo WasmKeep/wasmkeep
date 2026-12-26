@@ -1600,13 +1600,26 @@ later one. `map check` and `map repair` ask nothing of such an app.
 
 **`state give-up-sealing`** is the way back from half way, for an app that cannot be encrypted
 after all, or whose operator does not want it any more: it takes the line `state-sealed` off
-the floor. It refuses if `current` says `sealed` or is not there, if a live node saw it say
-so, or if one object of the history, of which it reads all the first bytes, is sealed. A node
-that a floor without that line meets beside a `current` of `none` or `unused` forgets that it
-was marked, and serves the app. That gives nothing away: whoever takes the line off by hand
-and puts an older `current` back deceives a fresh node already (below). `state seal` marks the
-floor once more after it wrote `sealed`, and `give-up-sealing` reads `current` once more after
-it took the mark off, so of the two at once one sees the other.
+the floor.
+
+- **It refuses** if `current` says `sealed` or is not there, if a live node saw it say so, or
+  beside a restore, of an actor or of the app. And if one sealed object is in any of the
+  places that have some: the history, of which it reads all the first bytes, the databases of
+  staged restores, and what maps were asked. It does not look at backups: one is encrypted
+  only if the line once said `sealed`.
+- **A node** that finds the mark gone forgets it and serves the app: beside a `current` of
+  `none` or `unused`, and where it may not read `current` and the floor alone told it. For
+  that it reads the floor each time it asks. That gives nothing away: whoever takes the line
+  off by hand deceives a fresh node already (below).
+- **Beside a `state seal`,** which marks the floor before its line and once more after it: the
+  command reads `current` right before it takes the mark off, and again after, whatever came
+  of its write, and puts the mark back unless that says `unused`. If it cannot, its error says
+  that the mark may be off, and `state status` names an encrypted app without one; `state seal`
+  again puts it back.
+- **What is left:** both at once, and one of them killed between its two steps, or its write on
+  its way for longer than it waits. And while the mark is off for a moment, a node that begins
+  just then and may not read `current` serves the app in the clear until it asks again, some
+  seconds later.
 
 **A line that is lost is put back** by `state seal` on an app that is sealed
 already, by an authentic `current`. It asks no node first: the one that needs the

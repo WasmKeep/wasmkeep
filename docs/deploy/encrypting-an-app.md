@@ -97,7 +97,8 @@ wasmkeep state give-up-sealing --bucket s3://live/prod --app acme/shop --yes
 ```
 
 It looks at all of the history first, and refuses as soon as anything is encrypted: from
-then on there is no way back.
+then on there is no way back. It refuses beside a restore too. Your backups are not looked at:
+none is encrypted unless the app was. Do not run it while a `state seal` runs.
 
 ## 3. What was there before
 
