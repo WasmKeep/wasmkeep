@@ -1046,8 +1046,10 @@ impl World {
     fn map(&self) -> Map {
         self.dir.borrow().as_ref().unwrap().map.clone()
     }
-    /// The directory put back.
+    /// The directory put back. It waits first, as every actor does: a change that was on
+    /// its way to it has arrived before, and is gone with the restore, or never does.
     fn dir_back(&self, to: &Option<directory::State>) {
+        self.dir_late.borrow_mut().clear();
         self.dir.borrow_mut().clone_from(to);
         self.dir_restores.set(self.dir_restores.get() + 1);
         let seen = |n: u64| change::meta(&mut self.ctx(&shard(n), true)).unwrap().0;
