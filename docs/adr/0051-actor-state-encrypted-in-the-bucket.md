@@ -706,11 +706,15 @@ hand; what is stored has what that needs (section 2).
 2. Nodes seal new objects under `n+1` once they have read `current`. The
    command waits until every live node says that it does. **When nothing older can
    come from any node any more** is a rule of its own, which the pass of step 3 asks
-   before it begins and `--finish` before it reads (`sealed_state::Quiet`). Every
-   node lease of the app must, for **two minutes**, say `seals` at `n+1` or later
-   (section 9); or be released; or have ended without a word: fenced, or not written
-   again for longer than it lasts. The times are the bucket's own, on the lease
-   objects, and for "now" the latest that the bucket has shown. Two minutes are
+   before it begins and `--finish` before it reads (`sealed_state::Quiet`). **Two
+   minutes** (120 s) must have passed, for every process that had a node lease of the
+   app, since it first said `seals` at `n+1` or later (section 9); or since it was
+   released; or since the last lease it can have had was over: ttl and grace after a
+   lease that is not written again, after a fence (`cluster fence` can come while the
+   lease lasts), or after the first look that finds its object gone or another
+   process's. The times are the bucket's own, on the lease objects, and for "now" the
+   bucket's time from before the listing was asked for. A listing is looked at whole or
+   not at all, and the first time that nobody is left is final. Two minutes are
    longer than a bucket, or a gateway before it, keeps a connection on which nothing
    comes.
 

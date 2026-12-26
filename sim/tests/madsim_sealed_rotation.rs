@@ -30,7 +30,9 @@
 //!   the same: caught if it does.
 //!
 //! - A machine whose clock stood still sends one small upload after it wakes, under
-//!   whatever number: it lands, and does no harm to what was acknowledged.
+//!   whatever number: it lands, and nothing that was acknowledged is lost by it. Only
+//!   that: whether its actor opens then is for the restore, which this model does not
+//!   have.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -155,8 +157,9 @@ struct Record {
 #[derive(Debug, Clone)]
 enum Step {
     Idle,
-    /// `current` moved: until nothing older can come from any node.
-    Waiting(Quiet),
+    /// `current` moved: until nothing older can come from any node. Looked at again
+    /// at that time.
+    Waiting(Quiet, u64),
     /// So it is.
     Reported,
 }
@@ -622,16 +625,19 @@ impl World {
                     node.reads_at = self.now + 1 + self.rng.below(60);
                 }
                 let lease = LeaseConfig::new_unchecked(LEASE * 1_000, 0, 0, 0);
-                self.step = Step::Waiting(Quiet::new(next, &lease));
+                self.step = Step::Waiting(Quiet::new(next, &lease), self.now);
             }
             Step::Idle => {}
-            Step::Waiting(mut quiet) => {
+            Step::Waiting(quiet, at) if self.now < at => self.step = Step::Waiting(quiet, at),
+            Step::Waiting(mut quiet, _) => {
                 if self.not_quiet(&mut quiet) == 0 {
                     self.out.silent += usize::from(!quiet.silent().is_empty());
                     self.step = Step::Reported;
                 } else {
                     self.out.held_back += 1;
-                    self.step = Step::Waiting(quiet);
+                    // A pass looks when its turn comes.
+                    let next = self.now + 1 + self.rng.below(90);
+                    self.step = Step::Waiting(quiet, next);
                 }
             }
             Step::Reported => {
@@ -906,10 +912,10 @@ fn asking_live_nodes_only_is_caught() {
 /// that holds the same bytes takes them for landed.
 #[test]
 fn an_object_that_is_late_takes_no_history_with_it() {
-    let after = |mutation| {
+    let after = |mutation, seeds| {
         let mut late = 0;
         let mut lost = BTreeSet::new();
-        for seed in 0..seeds() {
+        for seed in 0..seeds {
             let mut world = World::new(seed, mutation);
             while world.now < RUN {
                 world.tick();
@@ -931,9 +937,13 @@ fn an_object_that_is_late_takes_no_history_with_it() {
         assert!(late > 0);
         lost
     };
-    assert_eq!(after(Mutation::LiveOnly), BTreeSet::new());
-    assert_eq!(after(Mutation::ClockStoodStill), BTreeSet::new());
-    assert_eq!(after(Mutation::LiveOnlySweepingBytes), [UNREADABLE].into());
+    assert_eq!(after(Mutation::LiveOnly, seeds()), BTreeSet::new());
+    // Nothing is lost by it. That its actor opens is not shown here: this model's
+    // restore leaves such an object out already, and the one there is does not.
+    assert_eq!(after(Mutation::ClockStoodStill, seeds()), BTreeSet::new());
+    // Seldom reached: about once in 1,000 seeds.
+    let found = after(Mutation::LiveOnlySweepingBytes, seeds().max(2_000));
+    assert_eq!(found, [UNREADABLE].into());
 }
 
 #[test]
