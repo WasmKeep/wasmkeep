@@ -77,16 +77,24 @@ class Built(unittest.TestCase):
         ours = ("import wasmkeep:actor/blobs", "import wasmkeep:connect/")
         return sorted(i.split("/")[1].split("@")[0] for i in found if i.startswith(ours))
 
-    def _imports(self, app, directory):
+    def test_a_front_imports_nothing_of_an_actors_own(self):
+        with tempfile.TemporaryDirectory() as app:
+            with open(os.path.join(app, "main_app.py"), "w") as f:
+                f.write("from wasmkeep import Front\n\nIncomingHandler = Front.exports()\n")
+            found = self._imports("main_app", app, "--world", "front")
+        ours = sorted(i.split("/")[1].split("@")[0] for i in found if i.startswith("import wasmkeep:"))
+        self.assertEqual(ours, ["actors", "calls", "env"])
+
+    def _imports(self, app, directory, *more):
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out.wasm")
-            done = _python("-m", "wasmkeep", "build", app, "-p", directory, "-o", out)
+            done = _python("-m", "wasmkeep", "build", app, "-p", directory, "-o", out, *more)
             self.assertEqual(done.returncode, 0, done.stderr)
             wit = subprocess.run(
                 ["wasm-tools", "component", "wit", out], capture_output=True, text=True, check=True
             ).stdout
         imports = [line.strip() for line in wit.splitlines() if line.strip().startswith("import ")]
-        self.assertIn("import wasmkeep:actor/storage@0.2.0;", imports)
+        self.assertEqual("import wasmkeep:actor/storage@0.2.0;" in imports, not more)
         return imports
 
     def test_a_component_imports_the_files_and_connectors_it_uses_and_no_more(self):

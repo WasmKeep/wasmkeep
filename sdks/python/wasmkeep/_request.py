@@ -4,7 +4,7 @@ nothing here imports the host."""
 import re
 from dataclasses import dataclass
 from typing import Optional
-from urllib.parse import unquote_to_bytes
+from urllib.parse import quote, unquote_to_bytes
 
 from .headers import Headers
 
@@ -26,6 +26,12 @@ class ActorAddress:
 
     def __repr__(self) -> str:
         return f"ActorAddress({self.tenant!r}, {self.class_name!r}, {self.name!r})"
+
+
+def encode_name(name: str) -> str:
+    """Percent-encodes every byte but ASCII letters, digits and `-._~`, as the
+    node encodes names in `x-wasmkeep-caller`."""
+    return quote(name, safe="")
 
 
 @dataclass(frozen=True)

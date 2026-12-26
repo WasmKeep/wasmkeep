@@ -391,7 +391,7 @@ It writes into `DIR` (created, or empty: anything else is refused) a class
   `/actor/counter/<name>`. This page does that.
 - With `--front`, the project also has a **front**, a page and an API at `/`
   that call the class. The class is then `internal`, and
-  `/actor/counter/<name>` answers 403. Fronts are Rust or TypeScript.
+  `/actor/counter/<name>` answers 403. It writes a front in Rust or TypeScript.
 - `--app` names the app. The default is the tenant `my-team` and the
   directory's name. Choose both before the first real deploy: nodes find the
   app by them.

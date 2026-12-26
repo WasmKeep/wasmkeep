@@ -449,6 +449,14 @@ async fn big_room(asked: &mut Asked) {
     asked.get(past, "", 503, "invalid browser position").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_in_python() {
+    let Some(wasm) = built("py-front/py_front.wasm") else {
+        return;
+    };
+    script("Python", &wasm).await;
+}
+
 /// A component that `file` of `tests/guests/` was built to.
 fn built(file: &str) -> Option<Vec<u8>> {
     let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/guests");
