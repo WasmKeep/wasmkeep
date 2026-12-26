@@ -11,5 +11,10 @@ const check = spawnSync(process.execPath, [join(root, 'node_modules/typescript/b
 if (check.status !== 0) process.exit(check.status ?? 1);
 // Every entry of package.json's `exports`, so that a new one is checked too.
 const entries = Object.values(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).exports);
-await build({ entryPoints: entries.map(entry => join(root, entry)), outdir: join(root, 'dist'), bundle: true, write: false, format: 'esm', platform: 'neutral', target: 'es2022', external: ['wasmkeep:*', 'wasi:*'] });
+// One that names its types is for Node, in tests; the others run in a component, and may not import `node:`.
+const node = entries.filter(entry => entry.default).map(entry => entry.default);
+const component = entries.filter(entry => !entry.default);
+const checked = (paths, more) => build({ entryPoints: paths.map(path => join(root, path)), outdir: join(root, 'dist'), bundle: true, write: false, format: 'esm', target: 'es2022', ...more });
+await checked(component, { platform: 'neutral', external: ['wasmkeep:*', 'wasi:*'] });
+await checked(node, { platform: 'node' });
 console.log(`Built ${entries.length} public SDK entries (validation only; package ships sources).`);

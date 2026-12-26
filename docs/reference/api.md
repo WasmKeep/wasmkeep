@@ -1543,12 +1543,12 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `test_kit::TestApp` | if somebody asks | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::TestApp::start` | if somebody asks | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::TestApp::node_dies` | if somebody asks | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::TestApp::node_dies_now` | if somebody asks | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::TestApp::deaths` | if somebody asks | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::every_death` | if somebody asks | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
+| `test_kit::TestApp` | `TestApp` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
+| `test_kit::TestApp::start` | `TestApp.start` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
+| `test_kit::TestApp::node_dies` | `TestApp.nodeDies` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
+| `test_kit::TestApp::node_dies_now` | `TestApp.nodeDiesNow` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
+| `test_kit::TestApp::deaths` | `TestApp.deaths` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
+| `test_kit::every_death` | `everyDeath` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
 
 ### Writing a workflow
 
@@ -1629,7 +1629,7 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
 | not planned | the classes that serve a pattern are in Rust, and each release has those of a map, a counting tree, a big room and a database ready to deploy: the SDKs have their clients |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
-| if somebody asks | TypeScript, Python, Go, C and Zig: tests of an app whose node dies at a write. The Rust one tests an app in any language |
+| if somebody asks | Python, Go, C and Zig: tests of an app whose node dies at a write. Those in Rust and TypeScript test an app in any language |
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | Python, Go, C and Zig: writing a workflow. They start one, follow it, send it events and cancel it |

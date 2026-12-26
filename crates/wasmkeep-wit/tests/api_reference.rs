@@ -686,12 +686,12 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["room::Client::join", "room.Client.join", "room.Client.join", "room.Client.Join", "wk_room_join", "wk.room.Client.join"],
     ]),
     ("Tests in which a node dies", "build/testing.md", &[
-        ["test_kit::TestApp", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::TestApp::start", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::TestApp::node_dies", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::TestApp::node_dies_now", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::TestApp::deaths", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::every_death", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp", "TestApp", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::start", "TestApp.start", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::node_dies", "TestApp.nodeDies", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::node_dies_now", "TestApp.nodeDiesNow", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::deaths", "TestApp.deaths", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::every_death", "everyDeath", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
     ]),
     ("Writing a workflow", "workflows.md#writing-a-workflow", &[
         ["workflow::Run", "workflow.define", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
@@ -734,6 +734,7 @@ const MODULES: &[(&str, &str, &str)] = &[
     ("TypeScript", "broadcast", "the client of `room`, under its older name"),
     ("TypeScript", "room-client", "for a browser, whose language is JavaScript"),
     ("TypeScript", "channels-client", "for a browser, whose language is JavaScript"),
+    ("TypeScript", "test-kit", "the names of the row Tests in which a node dies, for Node and not for a component"),
     ("Python", "front", "the helpers of the row Fronts, which `wasmkeep` has too"),
     ("Python", "headers", "the type of a request's headers, which each SDK has beside its requests"),
     ("Python", "wire", "the bytes of the clients' requests, for the package itself"),
@@ -1212,7 +1213,11 @@ fn source(directory: &Path, extension: &str, out: &mut String) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             source(&path, extension, out);
-        } else if path.extension().is_some_and(|e| e == extension) {
+        } else if path
+            .extension()
+            // `.d.mts` too: the types of what runs in Node.
+            .is_some_and(|e| e == extension || (extension == "ts" && e == "mts"))
+        {
             out.push_str(&std::fs::read_to_string(&path).unwrap());
         }
     }

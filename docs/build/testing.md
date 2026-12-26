@@ -27,8 +27,24 @@ fn an_order_sent_again_is_kept_once() {
 }
 ```
 
-`Before::Save` kills the node before the write is in the bucket: nothing is left of it.
-`After::Save` kills it once the write is there. The client gets no answer in either, and
+In TypeScript, with Node's test runner or another:
+
+```ts
+import { TestApp, everyDeath } from "@wasmkeep/sdk/test-kit";
+
+test("an order sent again is kept once", async () => {
+  await using app = await TestApp.start("wasmkeep.toml");
+  const order = () =>
+    app.fetch("/orders", { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" });
+  await app.nodeDies({ after: "save", actor: "orders/main" });
+  await assert.rejects(order());
+  assert.equal((await order()).status, 200);
+  assert.equal(await (await app.fetch("/orders")).text(), "tea\n");
+});
+```
+
+`Before::Save` (`before: "save"`) kills the node before the write is in the bucket: nothing is left of it.
+`After::Save` (`after: "save"`) kills it once the write is there. The client gets no answer in either, and
 cannot tell them apart. That is what your app has to bear.
 
 ## Every death
@@ -42,6 +58,15 @@ every_death("wasmkeep.toml", |app| {
     let order = || app.post("/orders").header("idempotency-key", "k1").body("tea").send();
     while order().is_err() {} // as a client does
     assert_eq!(app.get("/orders").send().unwrap().text(), "tea\n");
+});
+```
+
+```ts
+await everyDeath("wasmkeep.toml", async (app) => {
+  const order = () =>
+    app.fetch("/orders", { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" });
+  while (!(await order().catch(() => undefined))); // as a client does
+  assert.equal(await (await app.fetch("/orders")).text(), "tea\n");
 });
 ```
 
@@ -61,7 +86,8 @@ key is for: without it, one of the deaths leaves two orders.
   overdue alarm rings within half a second here, and within 10 s there.
 - **No clock can be moved.** An alarm in an hour is not tested in a second.
 - **What your app calls outside is the real thing,** or a fake of yours. For one on this
-  machine: `TestApp::start_with(project, &["--allow-outbound", "127.0.0.1"])`.
+  machine: `TestApp::start_with(project, &["--allow-outbound", "127.0.0.1"])`, or
+  `TestApp.start(project, { serve: ["--allow-outbound", "127.0.0.1"] })`.
 - **A machine that stands still** for most of a second makes a node give up its actors, as a
   long pause does in production. The kit notices, runs that case again, and at last says
   `this machine stalled` rather than that your app is wrong.

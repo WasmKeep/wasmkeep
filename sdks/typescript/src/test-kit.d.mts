@@ -1,0 +1,74 @@
+/**
+ * Tests of an app whose node dies, at the moment of a write that no request from outside
+ * can choose. For Node, with any test runner; not for a component.
+ *
+ * ```ts
+ * import { test } from "node:test";
+ * import assert from "node:assert/strict";
+ * import { TestApp, everyDeath } from "@wasmkeep/sdk/test-kit";
+ *
+ * test("an order sent again is kept once", async () => {
+ *   await using app = await TestApp.start("wasmkeep.toml");
+ *   const order = () =>
+ *     app.fetch("/orders", { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" });
+ *   await app.nodeDies({ after: "save", actor: "orders/main" });
+ *   await assert.rejects(order());
+ *   assert.equal((await order()).status, 200);
+ *   assert.equal(await (await app.fetch("/orders")).text(), "tea\n");
+ * });
+ * ```
+ *
+ * It builds the project and runs it on a real node, with a bucket in memory, and needs the
+ * `wasmkeep` command of this version: on `PATH`, or named by `WASMKEEP_BIN`. The app's
+ * language does not matter.
+ *
+ * What it does not promise: docs/build/testing.md.
+ */
+
+/** At an actor's next durable write: `before`, nothing of it is left; `after`, it is kept, and nobody hears of it. */
+export type Moment =
+  | { before: "save"; after?: undefined; actor: string }
+  | { after: "save"; before?: undefined; actor: string };
+
+export interface StartOptions {
+  /** Flags of `wasmkeep serve` for the node, such as `["--allow-outbound", "127.0.0.1"]`. */
+  serve?: string[];
+}
+
+/** An app of a `wasmkeep.toml` on a node of its own. */
+export class TestApp implements AsyncDisposable {
+  private constructor();
+  /** Where the app answers, `http://127.0.0.1:PORT`: the same through every death. */
+  readonly url: string;
+  /**
+   * Builds the project (a `wasmkeep.toml`, or its directory) and starts it. The local values,
+   * `.env.local`, reach the front and every class, as with `wasmkeep dev`.
+   */
+  static start(project: string, options?: StartOptions): Promise<TestApp>;
+  /**
+   * The app's answer to a request for this path. It rejects when the node dies: what was
+   * asked for may have happened. One that comes while a node is dead waits for the next.
+   */
+  fetch(path: string, init?: RequestInit): Promise<Response>;
+  /** Kills the node at this moment, once. The next one starts by itself, with an empty disk. */
+  nodeDies(moment: Moment): Promise<void>;
+  /** Kills the node now, and resolves when the next one is there. */
+  nodeDiesNow(): Promise<void>;
+  /** How many nodes have died. */
+  deaths(): Promise<number>;
+  /** How often this machine stood still for longer than a node's lease: a failure may come from that alone. */
+  stalls(): Promise<number>;
+  /** Ends the app. `await using` does it too. */
+  close(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
+/**
+ * Runs `test` once without a death, and then once for each death that can come: before each
+ * write that the app saved in the first run, and after it. Each run has the app as it was
+ * deployed. Allow some 3 s for each: give your runner's test a longer time limit.
+ *
+ * Write the test as its clients behave: one that has no answer sends the same again. It
+ * rejects as `test` does, after a line that says where the node died.
+ */
+export function everyDeath(project: string, test: (app: TestApp) => Promise<void>): Promise<void>;
