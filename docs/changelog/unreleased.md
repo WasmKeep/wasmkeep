@@ -189,6 +189,19 @@
   Now the epoch after a restore is taken from the clock: pages take away what the room no longer has (`onLost`), and
   show what is written since. **Epochs of such a room jump to about 1,770,000,000,000,000,** which a browser reads
   exactly. What to do: rebuild the room's class with this SDK. Browsers, edges and pushers stay as they are.
+- **An aggregation tree counts what is added to a leaf after a restore. Before, those adds were lost.** This concerns
+  you if you use `aggregate` and put a leaf or a middle node back with `wasmkeep actor restore`, or the app with
+  `wasmkeep backup restore --in-place`. A node numbers what it sends up. One that was put back used numbers again that
+  its parent had already, and the parent skipped them as repeats, though the add had been answered `204`. That went on
+  until the node had sent as many batches as before. So it has been since trees came (0.11), in Rust and TypeScript.
+  Now such a node goes on from the clock. What to do: rebuild the class of the leaves and that of the nodes above them;
+  they can be updated in any order, and the clients stay as they are. **Whether a leaf loses adds now:** compare
+  `wasmkeep actor sql acme/shop leaf/TREE.0 "SELECT next_seq - 1 FROM wasmkeep_aggregate_meta"` with that leaf's `have`
+  in `wasmkeep actor sql acme/shop sum/TREE "SELECT child, have FROM wasmkeep_aggregate_children"`. If the parent's is
+  the higher one, it does. Once the leaf has caught up, only your own records show that a total is short. The lost adds do
+  not come back; to mend a sum, add the difference to it (one `add`, which counts as one). After a restore, what a node had
+  not sent at the restored moment, at most one flush, is counted twice. While the root still has an older SDK,
+  its `batches_missed` shows a huge number after a restore; the totals are right.
 - **With several apps in one process, a restart answers no visitor with `503` while the second app still
   starts:** the public port opens once every app has started, or failed to, and until then a balancer
   tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not

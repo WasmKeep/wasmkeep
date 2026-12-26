@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { install as host, setSelf } from "./host-stub";
+import * as envStub from "./env-stub";
 import * as sqlite from "./directory-storage-stub";
 import * as alarmStub from "./room-alarms-stub";
 import {
@@ -95,7 +96,7 @@ test("send vectors: one new batch per call, oldest first, stop at a failure", ()
 
 test("apply vectors: skip, apply, gap, the answer", () => {
     const lines = vectors("apply-vectors.txt");
-    assert.equal(lines.length, 5);
+    assert.equal(lines.length, 6);
     for (const line of lines) {
         const p = line.split("|"), initial = nums(p[0]), expected = nums(p[2]), s = newState();
         s.children.set("child", { have: initial[0], durable: initial[1] });
@@ -915,4 +916,39 @@ test("a read's names decode in one pass as they did one by one (#734)", () => {
         assert.deepEqual(got, want, what);
     }
     assert.equal(decodeRead(body(many)).length, 1000);
+});
+
+test("a leaf that was put back loses none of the adds that come after", () => {
+    reset();
+    const INCARNATION = "WASMKEEP_HOST_INCARNATION";
+    envStub.set(INCARNATION, "aa.0");
+    try {
+        const views = new aggregate.Client("tree", { route: { leaves: 1 } });
+        views.setup(1);
+        drain("sum/tree");
+        const leaf = "leaf/tree.0";
+        const add = () => {
+            views.add("u", [["total", 1n]]);
+            for (let i = 0; i < 3; i++) {
+                tick([leaf]);
+                drain("sum/tree");
+            }
+        };
+        const total = () => views.read(["total"])[0]!.count;
+        add();
+        const restore = within(leaf, () => sqlite.moment());
+        for (let i = 0; i < 5; i++)
+            add();
+        assert.equal(total(), 6n);
+        within(leaf, restore);
+        envStub.set(INCARNATION, "aa.1");
+        for (let i = 0; i < 3; i++)
+            add();
+        assert.equal(total(), 9n);
+        const { gaps, batchesMissed } = views.stats();
+        assert.deepEqual([gaps, batchesMissed], [1n, 0n]);
+    }
+    finally {
+        envStub.set(INCARNATION, undefined);
+    }
 });

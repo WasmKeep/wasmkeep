@@ -10,6 +10,7 @@ mod support;
 
 mod queues;
 mod rooms;
+mod trees;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};

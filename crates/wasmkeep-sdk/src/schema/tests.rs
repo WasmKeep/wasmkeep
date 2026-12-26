@@ -458,3 +458,18 @@ fn a_queue_that_was_put_back_goes_past_the_clock_once() {
     let first = 1_770_000_000_000_001;
     goes_past_the_clock_once(&crate::queue::store::PATTERN, send, first);
 }
+
+#[test]
+fn a_node_of_a_tree_that_was_put_back_goes_past_the_clock_once() {
+    // As `seal` numbers a batch.
+    fn seal(db: &mut Db, own: Option<&str>, now: u64) -> i64 {
+        crate::aggregate::node::counts_on(db, own, now).unwrap();
+        let next = "SELECT next_seq FROM wasmkeep_aggregate_meta";
+        let next: i64 = db.0.query_row(next, [], |r| r.get(0)).unwrap_or(1);
+        let sql = "INSERT INTO wasmkeep_aggregate_meta (id,next_seq,confirm_wait,stats) VALUES (1,?1,0,x'') ON CONFLICT(id) DO UPDATE SET next_seq=?1";
+        db.0.execute(sql, [next + 1]).unwrap();
+        next
+    }
+    let first = 1_770_000_000_000_000;
+    goes_past_the_clock_once(&crate::aggregate::node::PATTERN, seal, first);
+}
