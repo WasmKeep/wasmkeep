@@ -241,6 +241,33 @@ impl Sealing {
         })
     }
 
+    /// Whether the app is encrypted; `None`: this node cannot tell, or refuses it.
+    pub(crate) fn encrypts(&self) -> Option<bool> {
+        let known = self.known();
+        match known.standing.writes() {
+            _ if known.standing.reason().is_some() => None,
+            Writes::Plain => Some(false),
+            Writes::Under(_) => Some(true),
+            Writes::Not(_) => None,
+        }
+    }
+
+    /// `words` for a command, sealed as `name` ([`crate::asks`]) under the data key in use.
+    ///
+    /// # Errors
+    /// The app is not known to be encrypted, or its key is not here: they go nowhere.
+    pub(crate) fn seal_words(&self, name: &ObjectName, words: Vec<u8>) -> Result<Vec<u8>, String> {
+        let key = {
+            let known = self.known();
+            match known.standing.writes() {
+                Writes::Under(_) => known.sealing_key(),
+                Writes::Plain | Writes::Not(_) => None,
+            }
+        };
+        let key = key.ok_or_else(|| format!("how {} is encrypted is not known", self.app))?;
+        sealed::seal(&key, name, words).map_err(|failed| failed.error.to_string())
+    }
+
     fn begin(self: &Arc<Self>) -> Result<(Option<Arc<DataKey>>, Unsent), NotSealed> {
         let mut known = self.known();
         if !known.standing.asks() {

@@ -172,7 +172,5 @@ provider opens it.
 ## What encryption will not hide
 
 Names of apps, classes and actors, sizes, times, ownership records, your components,
-static assets and [files](../files.md) stay as they are. `wasmkeep map repair`, if it stops
-for rows that a sharded map leaves behind, has the keys of some of them in the bucket until
-it has read them. The ADR has
+static assets and [files](../files.md) stay as they are. The ADR has
 [the whole list](../adr/0051-actor-state-encrypted-in-the-bucket.md#10-what-stays-visible).

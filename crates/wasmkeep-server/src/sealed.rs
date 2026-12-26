@@ -278,6 +278,17 @@ pub struct ObjectName {
     tenant: String,
     app: String,
     key: String,
+    holds: Holds,
+}
+
+/// What an object holds, for a caller that would seal something else as it: the name says
+/// it, and each kind of object has names that no other has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// An LTX file.
+    Ltx,
+    /// What a command asks a node, or what that answers ([`crate::asks`]).
+    Words,
 }
 
 impl ObjectName {
@@ -300,11 +311,34 @@ impl ObjectName {
         Self::of(root, Family::Restores, tail)
     }
 
+    /// The call in the request `id` of a command ([`crate::asks`]). No name of an answer,
+    /// nor of an object under the app's state root, is the same.
+    #[must_use]
+    pub fn asked(root: &StateRoot, id: &str) -> Self {
+        Self::words(root, format!("control/asks/{id}/request"))
+    }
+
+    /// What `node` answers to the request `id`.
+    #[must_use]
+    pub fn answered(root: &StateRoot, id: &str, node: &str) -> Self {
+        Self::words(root, format!("control/asks/{id}/answer/{node}"))
+    }
+
     fn of(root: &StateRoot, family: Family, tail: &str) -> Self {
         Self {
             tenant: root.tenant().to_owned(),
             app: root.app().to_owned(),
             key: format!("{}/{tail}", family.folder()),
+            holds: Holds::Ltx,
+        }
+    }
+
+    fn words(root: &StateRoot, key: String) -> Self {
+        Self {
+            tenant: root.tenant().to_owned(),
+            app: root.app().to_owned(),
+            key,
+            holds: Holds::Words,
         }
     }
 
@@ -405,7 +439,8 @@ pub fn peek(first: &[u8]) -> Result<Form, SealedError> {
     })
 }
 
-/// Seals the LTX file `ltx` as `name` under `key`.
+/// Seals the LTX file `ltx` as `name` under `key`; for a name of [`ObjectName::asked`] or
+/// [`ObjectName::answered`], whatever bytes it is given.
 ///
 /// Sealing twice gives two different objects. Seal once per upload and send
 /// those bytes at every attempt: a landed first attempt is recognized by
@@ -439,7 +474,7 @@ fn seal_with_random(
     ltx: Vec<u8>,
     random: &[u8; SALT_LEN],
 ) -> Result<Vec<u8>, SealFailed> {
-    let salted = check(&ltx)
+    let salted = check(name, &ltx)
         .and_then(|()| key.salt(random, &name.associated_data(key.number, key.id), &ltx));
     match salted {
         Ok(salt) => seal_with_salt(key, name, ltx, &salt),
@@ -447,9 +482,9 @@ fn seal_with_random(
     }
 }
 
-/// Whether `ltx` is a file to seal.
-fn check(ltx: &[u8]) -> Result<(), SealedError> {
-    if !ltx.starts_with(ltx::MAGIC) {
+/// Whether `ltx` is what may be sealed as `name`.
+fn check(name: &ObjectName, ltx: &[u8]) -> Result<(), SealedError> {
+    if name.holds == Holds::Ltx && !ltx.starts_with(ltx::MAGIC) {
         return Err(SealedError::NotLtx);
     }
     within(ltx.len() as u64, MAX_LTX_LEN)
@@ -465,7 +500,7 @@ fn seal_with_salt(
     salt: &[u8; SALT_LEN],
 ) -> Result<Vec<u8>, SealFailed> {
     let len = object.len();
-    let cipher = match check(&object).and_then(|()| key.object_key(salt)) {
+    let cipher = match check(name, &object).and_then(|()| key.object_key(salt)) {
         Ok(cipher) => cipher,
         Err(error) => return Err(SealFailed { error, ltx: object }),
     };

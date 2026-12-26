@@ -800,6 +800,12 @@ impl Cluster {
         Ok(crate::asks::in_time(key, within_ms, &listed).unwrap_or(false))
     }
 
+    /// What this node's answer to the request `key` is sealed as.
+    pub(crate) fn answer_name(&self, key: &str) -> crate::sealed::ObjectName {
+        let id = crate::asks::id_of(key);
+        crate::sealed::ObjectName::answered(&self.root, id, &self.node_id)
+    }
+
     /// Writes this node's answer to the request `key`: the first one stands. A request
     /// that a listing from before it brings again finds the call taken, and would say
     /// that none was made.

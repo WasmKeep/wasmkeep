@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt as _, TryStreamExt as _};
+use object_store::ObjectStoreExt as _;
 use object_store::path::Path as StorePath;
 use tokio::time::Instant;
 use wasmkeep_cluster::app_changed;
@@ -272,6 +273,7 @@ impl Operator {
         let mut began = BTreeSet::new();
         for _ in 0..TIMES {
             let quiet = self.wait_quiet(line.number, wait).await?;
+            self.check_no_ask(to).await?;
             // Before the look for one that is under way.
             let restored = self.restored().await?;
             self.check_no_restore().await?;
@@ -302,6 +304,7 @@ impl Operator {
                 began = BTreeSet::from(["a restore of the whole app".to_owned()]);
                 continue;
             }
+            self.check_no_ask(to).await?;
             self.keys.advance(secrets, line, to).await?;
             return Ok(Finished {
                 current: to,
@@ -445,6 +448,54 @@ impl Operator {
         Err(OperateError::RestoresPending(
             pending.into_iter().map(name).collect(),
         ))
+    }
+
+    /// Nothing that a command asked of the app's maps, nor an answer, is there that has keys
+    /// of rows in it and that the line `to` refuses ([`crate::asks`]). What is too old for
+    /// anybody goes: a node deletes it too, but only when it looks.
+    async fn check_no_ask(&self, to: Current) -> Result<(), OperateError> {
+        use crate::asks::{Carries, TTL_MS, carries, folder};
+        let failed = |doing| bucket(doing, "control/asks/");
+        let at = StorePath::from(self.full_root().whole(&folder(&self.full_root())));
+        let listed = self.store.list(Some(&at)).try_collect::<Vec<_>>().await;
+        let listed = listed.map_err(failed("list"))?;
+        if listed.is_empty() {
+            return Ok(());
+        }
+        let now = self.bucket_now().await?;
+        let mut there = Vec::new();
+        for meta in listed {
+            let modified = u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0);
+            if now.saturating_sub(modified) > TTL_MS {
+                self.store
+                    .delete(&meta.location)
+                    .await
+                    .map_err(failed("delete"))?;
+                continue;
+            }
+            // The claim of a node has its name in it, and no more.
+            if meta.location.as_ref().ends_with("=claim") {
+                continue;
+            }
+            let body = match self.store.get(&meta.location).await {
+                Ok(found) => found.bytes().await.map_err(failed("read"))?,
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(e) => return Err(failed("read")(e).into()),
+            };
+            let taken = match carries(&body) {
+                Carries::Nothing => true,
+                Carries::InTheClear => to.takes(None),
+                Carries::Under(number) => to.takes(Some(number)),
+                Carries::Unknown => false,
+            };
+            if !taken {
+                there.push(meta.location.to_string());
+            }
+        }
+        if there.is_empty() {
+            return Ok(());
+        }
+        Err(OperateError::Asked(there))
     }
 
     /// Reads the first bytes of the whole history, and finds what the line `to` refuses.

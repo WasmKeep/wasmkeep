@@ -123,6 +123,14 @@ pub enum OperateError {
         .0.join(", ")
     )]
     RestoresPending(Vec<String>),
+    /// What a command asks the app's maps, or was answered.
+    #[error(
+        "`wasmkeep map check` or `map repair` asks the app's maps, or was cut off, and what it \
+         left has keys of rows in the clear, or under an older data key: {}. Let it end; what is \
+         older than ten minutes goes by itself. Then run this again. Nothing written",
+        .0.join(", ")
+    )]
+    Asked(Vec<String>),
     /// Something still needs what the app would take no more.
     #[error("{0}")]
     Left(Box<Left>),

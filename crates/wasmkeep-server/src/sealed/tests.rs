@@ -168,6 +168,7 @@ fn the_known_objects_still_open_and_seal_the_same() {
             tenant: field("tenant").to_owned(),
             app: field("app").to_owned(),
             key: field("key").to_owned(),
+            holds: Holds::Ltx,
         };
         let number = field("number").parse().unwrap();
         let id = DataKeyId::new(unhex(field("id")).try_into().unwrap());
@@ -222,6 +223,12 @@ fn a_name_is_the_key_under_the_apps_state_root() {
             format!("prod/state/acme/shop/{}", name.key)
         );
     }
+    // What a command asks is not under it, nor named as anything there. Its reader is
+    // another version some day.
+    let asked = ObjectName::asked(&root(), "0123456789abcdef");
+    assert_eq!(asked.key, "control/asks/0123456789abcdef/request");
+    let answered = ObjectName::answered(&root(), "0123456789abcdef", "n1");
+    assert_eq!(answered.key, "control/asks/0123456789abcdef/answer/n1");
     // The bucket prefix is not part of it.
     let moved = StateRoot::new("elsewhere", "acme", "shop");
     assert_eq!(

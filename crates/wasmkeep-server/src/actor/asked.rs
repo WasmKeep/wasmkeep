@@ -1,6 +1,8 @@
 //! A node answers what a command asks through the bucket ([`crate::asks`]).
 use super::*;
-use crate::asks::{Answer, Ask, Call, Called};
+use crate::asks::{Answer, Ask, Call, Called, Carried};
+use crate::cluster::sealing::NotOpened;
+use crate::sealed::ObjectName;
 
 /// The class of a map's operator, and the path of its calls.
 const OPERATOR: &str = "operator";
@@ -57,8 +59,14 @@ async fn answer(
         false if !this => Some(Err("it runs another deploy".into())),
         false => Some(settle(inner, &ask.held).await),
     };
-    let called = match &ask.call {
-        Some(call) if this && cluster.claim_ask(key).await? => {
+    let call = match ask.call {
+        Some(call) if this => Some(readable(cluster, key, call).await?),
+        _ => None,
+    };
+    let called = match call {
+        // Said by each node: whoever asks reads one.
+        Some(Err(why)) => Some(Carried::Plain(Called::Failed(why))),
+        Some(Ok((call, sealed))) if cluster.claim_ask(key).await? => {
             let (run, map, op) = (&ask.run, &call.map, &call.op);
             tracing::info!(
                 run,
@@ -66,9 +74,13 @@ async fn answer(
                 op,
                 "a command asks for a call to a map's operator"
             );
-            Some(match cluster.claimed_in_time(key, ask.within_ms).await? {
-                true => made(inner, call).await,
+            let called = match cluster.claimed_in_time(key, ask.within_ms).await? {
+                true => made(inner, &call).await,
                 false => Called::Failed("the request came too late to this node".into()),
+            };
+            Some(match sealed {
+                true => sealed_answer(cluster, key, &called),
+                false => Carried::Plain(called),
             })
         }
         _ => None,
@@ -82,6 +94,71 @@ async fn answer(
         called,
     };
     cluster.write_answer(key, answer.encode()).await
+}
+
+/// The call of the request at `key`, and whether it came sealed; or, in words for whoever
+/// asked, why this node makes none. `Err`: it cannot tell yet, and the request is looked at
+/// again.
+async fn readable(
+    cluster: &Arc<Cluster>,
+    key: &str,
+    call: Carried<Call>,
+) -> Result<Result<(Call, bool), String>, String> {
+    let sealing = cluster.sealing();
+    let epoch = cluster.lease_epoch();
+    if sealing.on() {
+        // As before an actor is acquired: known in this epoch.
+        sealing.gate(epoch).await.map_err(|e| said_of(&e))?;
+    }
+    let object = match (call, sealing.encrypts()) {
+        (_, None) => return Err("how the app is encrypted is not known here yet".into()),
+        (Carried::Plain(call), Some(false)) => return Ok(Ok((call, false))),
+        (Carried::Plain(_), Some(true)) => {
+            return Ok(Err(
+                "the app is encrypted in the bucket, and the request was not: \
+                               run the command again, with this version of wasmkeep"
+                    .into(),
+            ));
+        }
+        (Carried::Sealed(object), Some(_)) => object,
+    };
+    let name = ObjectName::asked(cluster.state_root(), crate::asks::id_of(key));
+    let words = match sealing.open_words(epoch, name, key, object).await {
+        Ok(words) => words,
+        Err(NotOpened::TakenNoMore(_)) => {
+            return Ok(Err("the app's data key was rotated since: run the \
+                                       command again"
+                .into()));
+        }
+        Err(NotOpened::Refused(why) | NotOpened::Bucket(why)) => return Err(why),
+        Err(NotOpened::Corrupt(why) | NotOpened::NoKey(why)) => return Ok(Err(why)),
+    };
+    Ok(crate::asks::call_in(&words)
+        .map(|call| (call, true))
+        .ok_or_else(|| "this node does not know such a call".into()))
+}
+
+fn said_of(e: &OwnershipError) -> String {
+    match e {
+        OwnershipError::Unavailable(why)
+        | OwnershipError::Refused(why)
+        | OwnershipError::Broken(why) => why.clone(),
+        OwnershipError::NotOwner { .. } | OwnershipError::Elsewhere { .. } => {
+            "this node may not say now".into()
+        }
+    }
+}
+
+/// What came of a call that was asked for sealed: sealed, or not said at all.
+fn sealed_answer(cluster: &Arc<Cluster>, key: &str, called: &Called) -> Carried<Called> {
+    let name = cluster.answer_name(key);
+    let words = crate::asks::words_of(called);
+    match cluster.sealing().seal_words(&name, words) {
+        Ok(object) => Carried::Sealed(object),
+        Err(why) => Carried::Plain(Called::Failed(format!(
+            "the call was made, and its answer could not be encrypted: {why}"
+        ))),
+    }
 }
 
 /// How long the events that were running when the hold came may take to end: as long as

@@ -1472,6 +1472,38 @@ Three rows in the gate table (ADR 0043, section 2):
   as long as 0.x promises N-1 compatibility; a later sealed form gets a
   new magic and its own row.
 
+#### What a command asks a node
+
+`map check` and `map repair` reach the operator of a sharded map through the bucket
+(`control/asks/`, [ADR 0049](0049-sharding-on-the-directory.md), section 9). A repair stops
+for rows that the map leaves behind and names up to a hundred keys for each range; accepted,
+they go back in the next request. So for an encrypted app both the call and what came of it
+are sealed.
+
+- **As what:** a sealed object of section 3 under the data key in use. Its name, which is
+  associated data beside tenant and app, is `control/asks/<id>/request`, or
+  `control/asks/<id>/answer/<node>`. So a request is no answer, and neither fits another id,
+  app or node. The map and the operation are inside.
+- **In the clear** stay the run, the deploy, how long the request holds, the held maps, and of
+  an answer the deploy, the version and whether the node has settled: every node answers by
+  these, also one that does not make the call.
+- **No way down.** A node of an encrypted app makes no call that came in the clear. It says
+  so, in the clear, in words that hold no key. The command reads how the app stands before
+  each call: denied is not absent, a floor that says `state-sealed` without a line is not
+  either, and without the secrets key it writes nothing. A plain answer to a sealed request is
+  not believed, but for why there is none.
+- **Under a retired number** a request is refused with "run the command again", which reads
+  the line anew.
+- **`--finish` looks here too**, before the history is read and again right before the line
+  moves. It deletes what is older than ten minutes, and refuses beside a call or an answer
+  that is in the clear, or under a number that the new line refuses. Why a call failed is in a
+  node's own words, and holds up nothing.
+- **A version before this form** does not know it. Its nodes would leave the request alone, its
+  commands could not read the answer. There is none of either: that rests on the app's floor,
+  which `map check` and `map repair` ask from this release on. 0.21's do not ask it: what one
+  sends an encrypted app is in the clear, and has keys of rows only if it was given a list of
+  accepted ones. No node acts on it, and `--finish` waits for it.
+
 #### Nodes that may not read the keys
 
 Until this release a node needed nothing under `state-keys/`, so credentials
@@ -1596,11 +1628,9 @@ To a reader of the bucket or a backup without the key:
   [ADR 0054](0054-ownership-records-that-are-removed.md) is built, its
   index of ended actors and its removal marks (which actors ended, and
   when).
-- **What `map check` and `map repair` ask of a node, and its answer**
-  (`control/asks/`, [ADR 0049](0049-sharding-on-the-directory.md), section 9).
-  `map repair` stops for rows that the map leaves behind, and names some of their
-  keys, with versions and never a value. The command deletes both once it has read
-  them, and a node after ten minutes; a bucket that keeps versions keeps them.
+- **That `map check` or `map repair` asks something**, of which map, for which deploy, how
+  each node stands, and how long call and answer are. What is asked and answered is
+  encrypted ([section 9](#what-a-command-asks-a-node)).
 
 The record says this in the operator docs in these words: sealing hides
 what actors store, not that they exist, how much they write or when.

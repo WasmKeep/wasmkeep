@@ -8,6 +8,7 @@ use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, P
 
 use super::*;
 
+mod asks;
 mod carry;
 mod commands;
 mod finish;

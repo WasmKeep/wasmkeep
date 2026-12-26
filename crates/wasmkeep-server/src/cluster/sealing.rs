@@ -547,6 +547,26 @@ impl Sealing {
         open_aside(opening, object).await.map(|(ltx, _)| ltx)
     }
 
+    /// What a command asks, in `object`, which was sealed as `name`; `at`: where it was read.
+    /// It says nothing of the app, as what is staged does not.
+    ///
+    /// # Errors
+    /// As [`Self::open_staged`]. One that is not sealed is corrupt.
+    pub(crate) async fn open_words(
+        &self,
+        epoch: u64,
+        name: ObjectName,
+        at: &str,
+        object: Vec<u8>,
+    ) -> Result<bytes::Bytes, NotOpened> {
+        if Self::number_of(&object).is_none() {
+            return Err(corrupt(at, "it is no encrypted object"));
+        }
+        let (at, limit) = (StorePath::from(at), object.len() as u64);
+        self.open_as(Of::Staged, epoch, || name, &at, object.into(), limit)
+            .await
+    }
+
     /// Whether the bytes under a segment's name in the bucket count as that segment:
     /// not in an app that takes such an object no more, though they are those that
     /// were to land, nor while this node cannot tell. Whoever drops a copy because

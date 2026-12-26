@@ -763,6 +763,31 @@ impl Raced {
     }
 }
 
+/// A copy of the bucket of `app` in which each request of that kind in that folder is denied.
+pub(super) async fn forbidding(
+    app: &StateKeys,
+    forbids: (&'static str, &'static str),
+) -> Arc<dyn ObjectStore> {
+    let inner = Arc::new(InMemory::new());
+    for (at, body) in all(app).await {
+        let at = StorePath::from(at);
+        inner.put(&at, body.into()).await.unwrap();
+    }
+    Arc::new(Meanwhile(Arc::new(Raced {
+        inner,
+        requests: 0.into(),
+        at: usize::MAX,
+        objects: Vec::new(),
+        removed: Vec::new(),
+        deletes: Mutex::default(),
+        keeps: false,
+        denies: None,
+        forbids: Some(forbids),
+        denied: Mutex::default(),
+        absent: None,
+    })))
+}
+
 #[derive(Debug, Clone)]
 struct Meanwhile(Arc<Raced>);
 

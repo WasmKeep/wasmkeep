@@ -579,6 +579,60 @@ async fn what_was_restored_is_said_of_an_encrypted_app_at_rest() {
     assert_eq!(all(&app.app).await, before);
 }
 
+/// What a command asked the app's maps has keys of rows in it. No end of a conversion or of
+/// a rotation comes beside one that the app would take no more, also one that came while the
+/// history was read. What is too old for anybody goes with it.
+#[tokio::test]
+async fn nothing_ends_beside_what_maps_are_asked_in_the_clear() {
+    use crate::asks::{Call, seal_call};
+    let app = sealed().await;
+    node_with(&app.app, "n1", serving(&app.keys, Some(SEALED))).await;
+    let id = "0123456789abcdef";
+    let call = Call {
+        map: "users".into(),
+        op: "check".into(),
+        body: Vec::new(),
+    };
+    let relative = StateRoot::new("", "acme", "shop");
+    let at = crate::asks::key(&relative, id);
+    let sealed = seal_call(&relative, &at, &call, &app.first).unwrap();
+    let sealed = format!(r#"{{"call":{{"sealed":"{}"}}}}"#, crate::asks::hex(&sealed));
+    let plain = r#"{"call":{"map":"users","op":"check","body":""}}"#;
+    // In nobody's way: what every node answers, a claim, and one under the key in use.
+    let claim = format!("{id}=claim");
+    for (tail, body) in [
+        (format!("{id}.n1"), r#"{"deploy":1,"version":"1"}"#),
+        (claim.clone(), "n1\n"),
+        (id.to_owned(), &sealed),
+    ] {
+        asks::put_ask(&app.app, &tail, body.as_bytes()).await;
+    }
+    let is = asks::put_ask(&app.app, "0123456789abcde0", plain.as_bytes()).await;
+    let parts = ["map repair", is.as_str(), "ten minutes", "Nothing written"];
+    let refused = app.refused(Finish::Conversion, &parts).await;
+    assert!(matches!(refused, OperateError::Asked(all) if all.len() == 1));
+    app.deletes(&is).await;
+
+    let late = |line: &str| {
+        let asks = line.contains("Looking");
+        let asks = asks.then(|| (is.clone(), plain.as_bytes().to_vec()));
+        asks.into_iter().collect()
+    };
+    let refused = app.finish_beside(late).await;
+    assert!(
+        matches!(refused, Err(OperateError::Asked(_))),
+        "{refused:?}"
+    );
+    app.deletes(&is).await;
+    app.finish(Finish::Conversion).await.unwrap();
+
+    app.app.rotate(&app.keys, 0).await.unwrap();
+    let line = current(1, 0, Use::SealedOnly);
+    node_with(&app.app, "n1", serving(&app.keys, Some(line))).await;
+    let refused = app.refused(Finish::Rotation, &[id]).await;
+    assert!(matches!(refused, OperateError::Asked(all) if all.len() == 1));
+}
+
 /// A copy of the secrets key opens the app's data key before anything is sealed under it,
 /// leaves the date, and says so in the status; one that does not would not save the app.
 #[tokio::test]
