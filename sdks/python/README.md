@@ -260,6 +260,25 @@ numbers outside Rust's `u32`/`u64` raise `ValueError`. The
 [guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/kv-and-queues.md#python) covers the semantics and
 limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.20.0/examples/py-jobs) is a working app.
 
+## A database kept by one actor
+
+`wasmkeep.db` sends SQL to an actor that keeps an app's shared tables. That
+class is written in Rust or TypeScript
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.19.3/docs/database.md)); only the client is in Python.
+
+```python
+from wasmkeep import db
+
+main = db.Client("db/main")
+main.exec("INSERT INTO todos (text) VALUES (?1)", ["buy milk"])     # rows changed
+main.query("SELECT id, text FROM todos").objects()                  # [{"id": 1, "text": "buy milk"}]
+main.batch([db.exec_stmt("DELETE FROM todos"), db.query_stmt("SELECT 1")])  # all kept, or none
+```
+
+`read` runs several reads on the same data. A failure raises `db.DbError`
+(`.kind`: sql, not-allowed, too-large, call, refused; after "call" a write may
+have been kept). Bind every value as a parameter; never pass SQL from a request.
+
 ## Aggregation trees and sharded maps
 
 The callers of the scaling patterns (ADR 0047, ADR 0049). The

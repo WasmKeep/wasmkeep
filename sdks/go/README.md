@@ -138,7 +138,7 @@ line at the release's version; it fails while the line still names
 | `SetAlarm(ms)`, `GetAlarm()`, `ClearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `CallMany([]ActorCall)` | Several calls at once, at most 16: a `CallResult` (`Response`, `Err`) for each, in order |
 | `Call(address, CallRequest{...})` | Calls another actor (`class/name`); a `Response`, or a `*call.Error` when there was no answer |
-| `Caller` | The `call.Caller` the `kv`, `queue`, `workflow`, `directory` and `shard` clients take |
+| `Caller` | The `call.Caller` the `kv`, `queue`, `db`, `workflow`, `directory` and `shard` clients take |
 | `HeaderCaller` | The `call.HeaderCaller` the `aggregate` client takes: `Caller` with the answer's headers |
 | `Send`, `SendBinary`, `Broadcast`, `BroadcastBinary`, `Close`, `Connections` | WebSockets; `Send` returns a `*SendError` (`unknown-connection`, `backpressure`) |
 | `Request` | `Method`, `Path` (with the query), `Headers`; `Header(name)`, `LookupHeader`, `Body()`, `Text()`, `ReadBody()` |
@@ -202,6 +202,7 @@ start as earlier ones finish.
 | `call` | `call.Caller`, the function the clients send requests through, and `call.Failure`, which words a failed call as the other SDKs do |
 | `kv` | `kv.New(class, shards, caller)`: `Get`, `GetFresh`, `Put`, `PutWith`, `CompareAndSet`, `Delete`, `DeleteIf`, `List`, `ListAfter`, `WithReadCache`; `ShardFor`, `ShardName` |
 | `queue` | `queue.New(address, caller)`: `Send`, `SendDelayed`, `SendBatch`, `Lease`, `Ack`, `Retry`, `RetryAfter`, `Settle`, `Stats`, `DeadLetters`; `IsDelivery`, `CallerFrom`, `HandleDelivery` for push consumers |
+| `db` | `db.New(address, caller)`, the client of a [database kept by one actor](../../docs/database.md): `Query`, `Exec`, `Batch`, `Read`; `QueryStmt`, `ExecStmt` |
 | `workflow` | `workflow.New(class, caller)`: `Start`, `Status`, `SendEvent`, `Cancel`; `workflow.Status`, `workflow.State` |
 
 They speak `/wasmkeep-kv/v1`, `/wasmkeep-queue/v1` and

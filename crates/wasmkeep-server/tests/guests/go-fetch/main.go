@@ -48,6 +48,9 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	if route, ok := strings.CutPrefix(path, "/sdk/"); ok {
 		return script(req, route, strings.TrimPrefix(query, "url="))
 	}
+	if route, ok := strings.CutPrefix(path, "/db/"); ok {
+		return dbAnswer(req.Method, route, req.Text())
+	}
 	if question, ok := strings.CutPrefix(path, "/pg/"); ok {
 		return wasmkeep.Text(200, pgAnswer(question, query))
 	}

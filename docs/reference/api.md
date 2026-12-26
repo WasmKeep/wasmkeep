@@ -1514,11 +1514,11 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `db::Client::new` | `new db.Client` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
-| `db::Client::query` | `db.Client.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
-| `db::Client::exec` | `db.Client.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
-| `db::Client::batch` | `db.Client.batch` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
-| `db::Client::read` | `db.Client.read` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
+| `db::Client::new` | `new db.Client` | `db.Client` | `db.New` | `wk_db_client` | `wk.db.Client.init` |
+| `db::Client::query` | `db.Client.query` | `db.Client.query` | `db.Client.Query` | `wk_db_query` | `wk.db.Client.query` |
+| `db::Client::exec` | `db.Client.exec` | `db.Client.exec` | `db.Client.Exec` | `wk_db_exec` | `wk.db.Client.exec` |
+| `db::Client::batch` | `db.Client.batch` | `db.Client.batch` | `db.Client.Batch` | `wk_db_batch` | `wk.db.Client.batch` |
+| `db::Client::read` | `db.Client.read` | `db.Client.read` | `db.Client.Read` | `wk_db_read` | `wk.db.Client.read` |
 
 ### Fronts
 
@@ -1604,7 +1604,6 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 
 | | What |
 | --- | --- |
-| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | Python, Go, C and Zig: the client of a database kept by one actor |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front` |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
 | not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients |
