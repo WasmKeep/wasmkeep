@@ -161,7 +161,7 @@ fn zero(url: [*:0]const u8) Response {
 pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response {
     const Route = enum {
         values, syntax, durable, tx, int, keep, delete, flush, @"delete-durable", who, random, env, many, alarm, fired,
-        caller, called, unavailable,
+        caller, called, unavailable, @"header-values",
         fails, ttl, @"many-calls", texts, gone, why, zero, first, twice, type, @"bad-header", echo,
     };
     var ok = wk.reply(200, "ok", .{});
@@ -245,6 +245,14 @@ pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response 
                 .actor => |a| wk.reply(200, "actor {s}/{s}/{s} {s} {s}", .{ a.tenant, a.class, a.name, host, scheme }),
                 else => |who| wk.reply(200, "{s} {s} {s}", .{ @tagName(who), host, scheme }),
             };
+        },
+        // A header read first, and used after the others were.
+        .@"header-values" => {
+            const one = req.header("x-one").?;
+            const two = req.header("x-two").?;
+            const who = req.caller();
+            const scheme = req.scheme();
+            return wk.reply(200, "{s} {s} {s} {s}", .{ one, two, scheme, @tagName(who) });
         },
         // What another actor reads of this one, which gives itself out as the front.
         .called => {

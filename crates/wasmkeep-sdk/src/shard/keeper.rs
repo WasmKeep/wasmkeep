@@ -245,9 +245,9 @@ pub(crate) fn serve<E: Env, D: Dir>(
     // One that was put back, or whose directory was, answers for
     // nothing until a repair has confirmed it.
     if matches!(op, "begin" | "commit" | "end" | "named" | "fate") {
-        match trusted(env, dir) {
-            Ok(true) => {}
-            Ok(false) => return Some(reply(503, "not confirmed: hold the map and repair it")),
+        match doubts(env, dir) {
+            Ok(None) => {}
+            Ok(Some(why)) => return Some(reply(503, why)),
             Err(e) => return Some(reply(500, &e.to_string())),
         }
     }
@@ -260,7 +260,7 @@ pub(crate) fn serve<E: Env, D: Dir>(
         "begin" => begin(env, dir, &names, (&local, from), body),
         "commit" => commit(env, dir, &local, body),
         "end" => end_grant(env, dir, &local, body),
-        "named" => named(env, dir, body),
+        "named" => named(env, dir, &local, body),
         "fate" => fate(env, dir, body),
         // All of it only to a caller that asks for it: one from before 0.16 refuses
         // any byte after the fields that it knows.
@@ -295,13 +295,21 @@ pub(crate) fn serve<E: Env, D: Dir>(
 }
 /// Whether this keeper may answer for the map, as the directory gives it now.
 pub(crate) fn trusted<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<bool, Error> {
-    match load(env)?.map(|k| known(dir, &k.directory)) {
-        None => super::life::confirmed(env, 0, None),
-        Some(Err(_)) => Ok(false),
+    Ok(doubts(env, dir)?.is_none())
+}
+/// What an unconfirmed keeper answers. A shard that ends its change goes on without an
+/// answer then, and not where the directory is only slow.
+pub(crate) const UNCONFIRMED: &str = "not confirmed: hold the map and repair it";
+/// Why it may not, if so.
+fn doubts<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<&'static str>, Error> {
+    let confirmed = match load(env)?.map(|k| known(dir, &k.directory)) {
+        None => super::life::confirmed(env, 0, None)?,
+        Some(Err(_)) => return Ok(Some("the directory did not answer")),
         Some(Ok((map, _, life))) => {
-            super::life::confirmed(env, map.version, life.as_ref().map(|l| l.as_deref()))
+            super::life::confirmed(env, map.version, life.as_ref().map(|l| l.as_deref()))?
         }
-    }
+    };
+    Ok((!confirmed).then_some(UNCONFIRMED))
 }
 /// The map, and the incarnation of the directory that gives it: `None` from one
 /// before the question.
@@ -1014,14 +1022,44 @@ fn commit<E: Env, D: Dir>(
     flushed(env, answer)
 }
 /// Which shards the map names for a range, now (0.19): the map's version,
-/// then each entry over the range, cut to it. Reads only. A source asks
+/// then each entry over the range, cut to it. A source asks
 /// before it gives its range up, or deletes it: a map put back can name it
-/// again.
-fn named<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
-    let (lo, hi) = Named::ask_of(body).ok_or_else(invalid)?;
+/// again. Reads only, but for a source that serves the range again on this word: it names
+/// the change that it ends, which is shut out at the directory first, or was made.
+fn named<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    caller: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
+    let (lo, hi, ends) = Named::ask_of(body).ok_or_else(invalid)?;
     let Some(k) = load(env)? else {
         return Ok(reply(409, "no: this keeper has no map"));
     };
+    let current = match (ends, k.current) {
+        (Some(_), Some(seq)) => grant_where(env, "seq = ?1", &[i(seq)])?,
+        _ => None,
+    };
+    // Committed too: made again after its directory was put back, that call can be late.
+    let runs = |g: &Grant| matches!(g.state.as_str(), "granted" | "committed");
+    let current =
+        current.filter(|g| (g.op == ends || ends == Some(0)) && g.caller == caller && runs(g));
+    if let Some(g) = current.filter(|g| g.change.is_some()) {
+        match fence(env, dir, &k.directory, &g) {
+            // It never is now, and the source is told so if it asks for its commit.
+            Ok(false) => {
+                env.exec(
+                    "UPDATE wasmkeep_shard_grants SET state = 'failed' WHERE seq = ?1",
+                    &[i(g.seq)],
+                )
+                .map_err(sql)?;
+            }
+            // Made: the map says so below. Or a directory from before 0.19, which cannot:
+            // no repair confirms a keeper over one.
+            Ok(true) | Err(directory::Error::NotFound(_)) => {}
+            Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
+        }
+    }
     let (map, note) = match asked(env, dir, &k) {
         Ok(m) => m,
         Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
@@ -1279,11 +1317,19 @@ impl Named {
         w.u64(lo).u64(hi.unwrap_or(0));
         w.finish()
     }
-    fn ask_of(body: &[u8]) -> Option<(u64, Option<u64>)> {
+    /// And the change that the caller, its source, ends with the answer; 0: it is in none,
+    /// whatever the keeper grants it. A keeper before
+    /// 0.20.2 does not read it.
+    pub(crate) fn ask_ending(lo: u64, hi: Option<u64>, op: Option<u64>) -> Vec<u8> {
+        let mut body = Self::ask(lo, hi);
+        body.extend(op.into_iter().flat_map(u64::to_be_bytes));
+        body
+    }
+    fn ask_of(body: &[u8]) -> Option<(u64, Option<u64>, Option<u64>)> {
         let mut r = Reader::new(body);
         let (lo, hi) = (r.u64()?, r.u64()?);
         let hi = (hi > 0).then_some(hi);
-        hi.is_none_or(|h| lo < h).then_some((lo, hi))
+        hi.is_none_or(|h| lo < h).then_some((lo, hi, r.u64()))
     }
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();

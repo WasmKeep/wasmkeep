@@ -686,7 +686,7 @@ compared by what it has.
 
 | The late call | Why it does no harm |
 | --- | --- |
-| The keeper's change of the map | A grant that ends without a commit ends only once the directory has shut the change out |
+| The keeper's change of the map | A grant that ends without a commit ends only once the directory has shut the change out. From 0.20.2 a repair that cancels a change past its fence waits for that too, before the target drops its copy and the range serves again: so the change is made with a server for the range, or never. While the directory does not answer, the source stays fenced |
 | The keeper's note, after the change ended | Removed at the next question if the keeper knows that it ended. Otherwise it counts as a change that runs, until a `repair`. |
 | `commit` of a source that was put back since | Made, if the keeper has not heard of the restore: the source then learns that it runs. Refused otherwise. |
 | `begin` of such a source | Its next call ends the grant |

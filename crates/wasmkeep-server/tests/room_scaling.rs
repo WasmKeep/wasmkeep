@@ -774,3 +774,44 @@ async fn room_scaling_an_emptied_edge_merges_across_the_pushers_hibernation() {
     let _ = stop.send(());
     server.await.unwrap().unwrap();
 }
+
+/// A room with `confirm` hands a message to its pusher only once it is durable, in each
+/// instance: `on-init` runs once for a component, not for each instance of an actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_room_that_confirms_does_so_after_a_hibernation_too() {
+    let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
+    let rt = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let component = guests::compile(&rt, &wasm);
+    let data = tempfile::tempdir().unwrap();
+    let mut cfg = ActorConfig::new(data.path());
+    cfg.mailbox.idle_timeout = Duration::from_millis(300);
+    let class = |name: &str| (name.to_owned(), component.clone(), wasm.clone());
+    let svc = ActorService::new(rt, cfg, vec![class("room"), class("pusher")]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let node = tokio::spawn(wasmkeep_server::serve(
+        listener,
+        svc.clone(),
+        std::future::pending(),
+    ));
+    for (room, instance) in [
+        ("confirmed", 1),
+        ("confirmed", 2),
+        ("plain", 1),
+        ("plain", 2),
+    ] {
+        // The first event of an instance opens an epoch, durably.
+        let path = format!("/actor/pusher/{room}/test-publish-and-pull");
+        assert_eq!(get(addr, &path).await, (200, "1".into()));
+        let before = wasmkeep_storage::faults::local_syncs();
+        assert_eq!(get(addr, &path).await, (200, "1".into()));
+        let synced = wasmkeep_storage::faults::local_syncs() > before;
+        assert_eq!(synced, room == "confirmed", "{room}, instance {instance}");
+        let begun = Instant::now();
+        while svc.resident() > 0 {
+            assert!(begun.elapsed().as_secs() < 20, "no hibernation");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    node.abort();
+}

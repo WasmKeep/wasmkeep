@@ -24,7 +24,7 @@ impl Actor for Guest {
             "edge" => EdgeActor::on_init(),
             "relay" => RelayActor::on_init(),
             "pusher" => Ok(()),
-            _ => handler::init(false),
+            _ => handler::init(actors::self_address().name == "confirmed"),
         }
     }
     /// The pusher runs the rounds and scaling (ADR 0040, section 13); the
@@ -125,6 +125,21 @@ impl http::Guest for Guest {
                 BORN.set(wasmkeep_sdk::now_ms());
             }
             http::respond(out, 200, "text/plain", format!("{}@{}", ALARMS.get(), BORN.get()).as_bytes());
+            return;
+        }
+        // As the pusher: a message published, then the room asked for it.
+        if path == "/test-publish-and-pull" {
+            use wasmkeep_sdk::broadcast::{Client, Publish, Pulled, Source};
+            let room = format!("room/{}", actors::self_address().name);
+            let message = Publish { id: None, body: "m".into() };
+            let result = Client::new(&room).publish(&[message]).map_err(|e| e.to_string()).and_then(|at| {
+                let after = Position { e: at[0].e, n: at[0].n - 1 };
+                Pulled::new(room).pull(Some(after), 65536, false, wasmkeep_sdk::now_ms())
+            });
+            match result {
+                Ok(p) => http::respond(out, 200, "text/plain", p.messages.len().to_string().as_bytes()),
+                Err(e) => http::respond(out, 500, "text/plain", e.as_bytes()),
+            }
             return;
         }
         if path == "/test-trap" {

@@ -1,4 +1,4 @@
-/* Native body-reader tests, with generated actor.h and fake WASI imports.
+/* Native tests of a request's body and headers, with generated actor.h and fake WASI imports.
  * run-http.sh links only the exercised SDK sections; no component is built. */
 #include <assert.h>
 #include <stdlib.h>
@@ -142,7 +142,37 @@ static void check_failure(void) {
   assert(stream_drops == (fail_consume || fail_open ? 0u : 1u));
 }
 
+static wasi_http_types_tuple2_field_name_field_value_t header(const char *name, const char *value) {
+  wasi_http_types_tuple2_field_name_field_value_t h;
+  h.f0.ptr = (uint8_t *)name, h.f0.len = strlen(name);
+  h.f1.ptr = (uint8_t *)value, h.f1.len = strlen(value);
+  return h;
+}
+
+/* A header's value stays until the request ends, whatever is read after it. */
+static void check_headers(void) {
+  wasi_http_types_tuple2_field_name_field_value_t raw[] = {
+      header("authorization", "Bearer one"), header("x-two", "Bearer two"), header("x-two", "the second one"),
+      header("x-wasmkeep-caller", "acme/room/a"), header("x-forwarded-proto", "https"), header("x-empty", "")};
+  request_state state = {0};
+  state.headers.ptr = raw, state.headers.len = sizeof raw / sizeof *raw;
+  wk_request req = {.raw_ = &state};
+  const char *first = wk_request_header(&req, "authorization");
+  const char *second = wk_request_header(&req, "x-two");
+  assert(strcmp(first, "Bearer one") == 0 && strcmp(second, "Bearer two") == 0);
+  assert(wk_get_caller(&req).from == WK_FROM_ACTOR);
+  assert(strcmp(first, "Bearer one") == 0);
+  assert(strcmp(wk_scheme(&req), "https") == 0);
+  assert(strcmp(wk_request_header(&req, "x-empty"), "") == 0 && !wk_request_header(&req, "x-none"));
+  assert(strcmp(first, "Bearer one") == 0 && strcmp(second, "Bearer two") == 0);
+  /* Asked again, it is the same text and no more memory. */
+  for (int i = 0; i < 1000; i++) assert(wk_request_header(&req, "authorization") == first);
+  free_request(&state);
+  puts("HTTP headers: passed");
+}
+
 int main(void) {
+  check_headers();
   for (unsigned empty = 0; empty < 2; empty++) {
     reset();
     empty_body = empty;

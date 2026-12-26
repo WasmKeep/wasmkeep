@@ -5,7 +5,7 @@
 //! serve goes through here ([`settled`]).
 use super::change::{self, Side, Step};
 use super::node::{Db, Env, i, int, pt, ranges_in, sql, text, transaction};
-use super::serve::{Born, Says, To, ask, lay};
+use super::serve::{Born, Says, To, ask_ending, lay};
 use super::*;
 use crate::Value;
 
@@ -239,10 +239,12 @@ pub(crate) fn rejoin<E: Env>(env: &mut E) -> Result<bool, Error> {
         };
     }
     while let Some(r) = left.pop() {
-        let says = ask(env, r.lo, r.hi)?;
+        // In no change any more: one that the keeper still grants it is shut out first.
+        let none = change::load(env)?.is_none();
+        let says = ask_ending(env, (r.lo, r.hi), none.then_some(0))?;
         // The part whose name comes from a change that has not ended: closed,
         // or, given to this shard, older than what its source holds: aside.
-        if let Says::Pending { lo, hi, mine } = says {
+        if let Says::Pending { lo, hi, mine, .. } = says {
             let to = if mine { To::Aside } else { To::Closed };
             transaction(env, false, |db| lay(db, lo, hi, to, 0))?;
             all &= mine;

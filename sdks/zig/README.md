@@ -62,7 +62,7 @@ of 0.57 MB, measured with huge pages on).
 | `wk.callMany(calls, out)` | Several calls at once, at most 16 (`wk.CallEntry`); each `CallResult`: `ok()`, `status()`, `body()`, `errorKind()`, `deinit()` |
 | `wk.fetch(url, options)`, `wk.fetchAll(requests, out)` | Outbound HTTP, one request or several at once ([below](#outbound-http)); `Fetched`: `status()`, `body()`, `header(name)`, `err()`, `deinit()`; `error.Fetch` |
 | `wk.send`, `wk.sendBinary`, `wk.broadcast`, `wk.close`, `wk.connectionCount`, `wk.connections` | WebSockets; a send that returns false has its reason in `wk.lastErrorKind()`: `unknown-connection` (gone) or `backpressure` (the client reads too slowly) |
-| `req.method`, `req.path`, `req.readBody()`, `req.header("name")` | The request; `readBody` returns `error.Body` on failure (`lastError()` has the detail) |
+| `req.method`, `req.path`, `req.readBody()`, `req.header("name")` | The request; `readBody` returns `error.Body` on failure (`lastError()` has the detail). The body and each header's value live until the handler returns: copy what you keep longer |
 | `req.caller()` | Who sent the request: `.front` (the app's front), `.{ .actor = address }` (another actor) or `.outside` (a client). A client cannot forge it: `if (req.caller() != .front) return wk.reply(403, "forbidden\n", .{});` |
 | `req.host()`, `req.scheme()`, `wk.unavailable()` | The request's authority, or `null`; `"https"` or `"http"`; and the answer to the call that failed just now: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
 | `wk.reply(status, fmt, args)`, `wk.replyBytes(status, content_type, body)` | Responses |

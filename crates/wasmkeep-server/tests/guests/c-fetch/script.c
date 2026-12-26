@@ -177,6 +177,15 @@ static wk_response called_by(wk_request *req) {
   return wk_reply(200, "%s %s %s", who.from == WK_FROM_FRONT ? "front" : "outside", host, scheme);
 }
 
+/* A header read first, and used after the others were. */
+static wk_response header_values(wk_request *req) {
+  const char *one = wk_request_header(req, "x-one");
+  const char *two = wk_request_header(req, "x-two");
+  wk_caller who = wk_get_caller(req);
+  const char *scheme = wk_scheme(req);
+  return wk_reply(200, "%s %s %s %s", one, two, scheme, who.from == WK_FROM_OUTSIDE ? "outside" : "inside");
+}
+
 /* What another actor reads of this one, which gives itself out as the front. */
 static wk_response called(void) {
   static const wk_header forged = {"x-wasmkeep-caller", "default/_front/main"};
@@ -281,6 +290,7 @@ wk_response script(wk_request *req, const char *route, const char *url) {
   }
   if (is(route, "caller")) return called_by(req);
   if (is(route, "called")) return called();
+  if (is(route, "header-values")) return header_values(req);
   if (is(route, "unavailable")) return unavailable();
   if (is(route, "zero")) return zero(url);
   if (is(route, "first")) return first(req, url);

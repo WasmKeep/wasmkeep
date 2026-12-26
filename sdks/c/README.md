@@ -82,7 +82,7 @@ same with 64 KiB and with 1 MiB.
 | `wk_call_many(calls, count, results)` | Several calls at once, at most 16 (`wk_call_entry`, `wk_call_result`): each as the same call alone; then `wk_call_result_free` |
 | `wk_http_fetch(&req, &resp)`, `wk_http_fetch_all(reqs, count, resps)` | Outbound HTTP, one request or several at once ([below](#outbound-http)); then `wk_http_response_free` |
 | `wk_send`, `wk_send_n`, `wk_send_binary`, `wk_broadcast`, `wk_broadcast_n`, `wk_close`, `wk_connections` | WebSockets; a send that returns false has its reason in `wk_error_kind()`: `unknown-connection` (gone) or `backpressure` (the client reads too slowly) |
-| `wk_request_body_read(req, &body)`, `wk_request_header(req, "name")` | The request (`req->method`, `req->path`); body reads return false on failure (`wk_error()`, kind `body`) |
+| `wk_request_body_read(req, &body)`, `wk_request_header(req, "name")` | The request (`req->method`, `req->path`); body reads return false on failure (`wk_error()`, kind `body`). The body and each header's value live until the handler returns: copy what you keep longer |
 | `wk_reply(status, fmt, ...)`, `wk_reply_copy`, `wk_reply_static` | Responses |
 | `wk_get_caller(req)` | Who sent the request, a `wk_caller`: `from` is `WK_FROM_FRONT` (the app's front), `WK_FROM_ACTOR` (another actor: `address`) or `WK_FROM_OUTSIDE` (a client). A client cannot forge it: `if (wk_get_caller(req).from != WK_FROM_FRONT) return wk_reply(403, "forbidden\n");` |
 | `wk_host(req)`, `wk_scheme(req)`, `wk_unavailable()` | The request's authority, or `NULL`; `"https"` or `"http"`; and the answer to the call that failed just now: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
@@ -175,8 +175,9 @@ The guide is [Key-value and queues](../../docs/kv-and-queues.md#c); the
 jobs app is [`examples/c-jobs`](../../examples/c-jobs). `test/run.sh` runs
 the native unit tests of the framing, codecs, shard hash, read cache,
 workflow status and clients with the host's C compiler.
-`test/run-http.sh` tests body reads against fake WASI imports, including
-broken streams, unavailable bodies, allocation failures and repeated reads.
+`test/run-http.sh` tests body and header reads against fake WASI imports,
+including broken streams, unavailable bodies, allocation failures and
+repeated reads.
 It needs `wit-bindgen` to generate the C declarations.
 
 ## Scaling patterns

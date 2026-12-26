@@ -309,6 +309,10 @@ pub(super) struct World {
     running: RefCell<Vec<String>>,
     /// How often the directory was put back.
     dir_restores: Cell<u64>,
+    /// After how many calls the changes in `dir_late` land by themselves; 0: not.
+    lands_after: Cell<u64>,
+    /// Which question to shut a change out gets no answer, counted from 1; 0: none.
+    fence_fails: Cell<u64>,
     /// The highest change that a shard had seen when the directory was put back last,
     /// and what an operator has accepted since.
     line: Cell<u64>,
@@ -646,6 +650,8 @@ impl World {
             dir: RefCell::new(None),
             running: RefCell::new(Vec::new()),
             dir_restores: Cell::new(0),
+            lands_after: Cell::new(0),
+            fence_fails: Cell::new(0),
             line: Cell::new(0),
             given: RefCell::default(),
             accepted: RefCell::default(),
@@ -789,6 +795,15 @@ impl World {
         if self.running.borrow().iter().any(|a| a == to) {
             REFUSED.with(|n| n.set(n.get() + 1));
             return Err("reentrant".into());
+        }
+        if self
+            .lands_after
+            .replace(self.lands_after.get().saturating_sub(1))
+            == 1
+        {
+            for c in self.dir_late.take() {
+                self.late_dir(&c);
+            }
         }
         let _event = self.event(to);
         // What a shard of an SDK before 0.19 does not know, and what it refuses.
@@ -1513,7 +1528,8 @@ impl Dir for MDir<'_> {
                 on && f.rng.chance(p.lost_after),
             )
         };
-        if before {
+        let fails = &self.w.fence_fails;
+        if before || fails.replace(fails.get().saturating_sub(1)) == 1 {
             return Err(directory::Error::Call("lost".into()));
         }
         let mut d = self.w.dir.borrow_mut();

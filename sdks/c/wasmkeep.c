@@ -916,7 +916,7 @@ typedef struct request_state {
   char *body;
   size_t body_len;
   wasi_http_types_list_tuple2_field_name_field_value_t headers;
-  char *header_value; /* the last value wk_request_header returned */
+  char **values; /* what wk_request_header gave, by the index in headers */
   char *caller;       /* what wk_get_caller's address points to */
   char *host;
 } request_state;
@@ -1021,15 +1021,29 @@ const char *wk_request_header(wk_request *req, const char *name) {
   for (size_t i = 0; i < st->headers.len; i++) {
     wasi_http_types_tuple2_field_name_field_value_t *h = &st->headers.ptr[i];
     if (h->f0.len == len && memcmp(h->f0.ptr, name, len) == 0) {
-      free(st->header_value);
-      st->header_value = malloc(h->f1.len + 1);
-      if (!st->header_value) return NULL;
-      memcpy(st->header_value, h->f1.ptr, h->f1.len);
-      st->header_value[h->f1.len] = 0;
-      return st->header_value;
+      /* Kept until the request ends, so that one value stays while others are read. */
+      if (!st->values && !(st->values = calloc(st->headers.len, sizeof *st->values))) abort();
+      if (!st->values[i]) {
+        char *value = malloc(h->f1.len + 1);
+        if (!value) abort();
+        if (h->f1.len) memcpy(value, h->f1.ptr, h->f1.len);
+        value[h->f1.len] = 0;
+        st->values[i] = value;
+      }
+      return st->values[i];
     }
   }
   return NULL;
+}
+
+/* What the request gave out ends with it. */
+static void free_request(request_state *st) {
+  if (st->values)
+    for (size_t i = 0; i < st->headers.len; i++) free(st->values[i]);
+  free(st->values);
+  free(st->caller);
+  free(st->host);
+  free(st->body);
 }
 
 wk_caller wk_get_caller(wk_request *req) {
@@ -1226,11 +1240,8 @@ void exports_wasi_http_incoming_handler_handle(exports_wasi_http_incoming_handle
 
   if (r.owned_) free((void *)r.body.ptr);
   free_headers(&r);
+  free_request(&st);
   wasi_http_types_list_tuple2_field_name_field_value_free(&st.headers);
-  free(st.header_value);
-  free(st.caller);
-  free(st.host);
-  free(st.body);
   free(method_name);
   free(path);
   wasi_http_types_incoming_request_drop_own(request);

@@ -741,6 +741,36 @@ async fn c_sdk() {
     behaviour_of(&C, "c-fetch/c_fetch.wasm").await;
 }
 
+/// In C and Zig a header's value is memory of the SDK: one that was read first is
+/// still right after others were, and after who called was asked.
+async fn header_values(lang: &str, guest: &str) {
+    let guest = format!("crates/wasmkeep-server/tests/guests/{guest}");
+    let Some(wasm) = prebuilt(&guest) else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &wasm).await;
+    // Of one length: what is freed is what the next one gets.
+    let headers = "X-One: the-token-of-a-user\r\nX-Two: one-of-that-length!\r\n\
+                   X-Forwarded-Proto: https,and-more-here\r\n";
+    let path = "/actor/counter/a/sdk/header-values";
+    let got = ask(server.addr, "GET", path, headers, b"").await;
+    let got = (got.status, String::from_utf8(got.body).unwrap());
+    let want = "the-token-of-a-user one-of-that-length! https outside";
+    assert_eq!(got, (200, want.into()), "{lang}");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c_header_values() {
+    header_values("c", "c-fetch/c_fetch.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zig_header_values() {
+    header_values("zig", "zig-fetch/zig_fetch.wasm").await;
+}
+
 /// A C actor's call stack that overflows ends the event: it does not run over
 /// the actor's static data (sdks/c/README.md, the link flags).
 #[tokio::test(flavor = "multi_thread")]
