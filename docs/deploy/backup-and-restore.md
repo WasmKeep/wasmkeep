@@ -353,6 +353,11 @@ has files.
   never encrypted is restored as before, with a warning. A restore of an encrypted
   run, or into an app that is encrypted or that nobody can tell of, is refused, and
   the missing right is named.
+- **Into a place where the app is new,** run `wasmkeep app format --enable --app T/A` there
+  first. An encrypted app needs the recorded-head format (`state seal` asks for it), and a
+  backup does not bring that setting. Without it the restore ends with an error if a class is
+  `peer-held`, and otherwise goes on: the app then opens fewer actors by itself beside an
+  object that it takes no more, and what an actor was idle is not known.
 - **The app comes back encrypted**, whatever `--deploy` says. Its data keys are
   written before any of its history, wrapped under the key given with
   `--secrets-key`: the one that the target's nodes hold.
