@@ -284,7 +284,7 @@ how nodes behave in a cluster (step 7 above), and it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from v0.19.2 to this checkout's version
+./scripts/mixed-version.sh            # from v0.19.3 to this checkout's version
 ./scripts/mixed-version.sh v0.18.2    # or OLD_VERSION=v0.18.2
 ```
 
@@ -295,7 +295,7 @@ becomes the default.
 What becomes of an app that is older than that is a drill of its own, a few minutes long:
 `./scripts/drills/old-app.sh` makes an app and a backup with the released v0.16.1, v0.17.6 and v0.18.7. It then
 checks that this checkout refuses the app without a write, restores the backup, and starts the app once
-it was finalized on v0.19.2. It runs nightly; run it before the tag of a release that takes out a reader or moves the
+it was finalized on v0.19.3. It runs nightly; run it before the tag of a release that takes out a reader or moves the
 oldest floor.
 
 The old version must be 0.17.0 or later: for an older pair, use the script of
