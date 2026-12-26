@@ -23,8 +23,10 @@ fn backup(app: &App, args: &[&str]) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queue_of_an_old_backup_gives_no_number_again() {
     let mut old = Jobs::classes();
-    let dir = "crates/wasmkeep-sdk/tests/queue-guest-v0192";
-    old[2].1 = built(dir, "queue_guest_v0192");
+    old[2].1 = prebuilt::guest(
+        "crates/wasmkeep-sdk/tests/queue-guest-v0192",
+        "queue_guest_v0192",
+    );
     let mut jobs = Jobs(App::start(&old, None).await);
     for n in 1..=3 {
         jobs.push(&format!("kept-{n}"));
