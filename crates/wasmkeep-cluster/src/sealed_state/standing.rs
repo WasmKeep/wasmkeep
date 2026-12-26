@@ -626,3 +626,133 @@ fn went_back<W>(line: Option<Current>, seen: Current, peers: &[(Current, String)
     by.sort_unstable();
     Reason::WentBack { line, seen, by }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const NODE: Node = Node {
+        asks: true,
+        serves: true,
+        stale_ms: 10,
+    };
+
+    fn line(number: u64, used: Use) -> Current {
+        Current {
+            number,
+            oldest: 0,
+            used,
+        }
+    }
+
+    fn answer(line: Found<&'static str>) -> Answer<&'static str> {
+        Answer {
+            line,
+            floor: None,
+            peers: Vec::new(),
+            there: None,
+        }
+    }
+
+    fn told(standing: &mut Standing<&'static str>, answer: Answer<&'static str>) {
+        let verdict = standing.judge(1, answer);
+        standing.settle(1, 0, 0, verdict);
+    }
+
+    /// A node that runs in the clear, of an app that is not encrypted as far as it knows.
+    fn plain() -> Standing<&'static str> {
+        let mut standing = Standing::new(NODE);
+        assert_eq!(standing.writes(), Writes::Not(None), "not read yet");
+        told(
+            &mut standing,
+            answer(Found::Line(line(0, Use::Unused), Ok(()))),
+        );
+        assert_eq!(standing.writes(), Writes::Plain);
+        standing
+    }
+
+    /// Found by the simulation. In the middle of an epoch the line may not be read any
+    /// more, the floor says nothing, and a live node says that the app is encrypted: the
+    /// node went on in the clear until its next epoch.
+    #[test]
+    fn a_live_node_that_says_encrypted_ends_the_clear_beside_a_denied_read() {
+        let mut standing = plain();
+        let denied = |peers| Answer {
+            floor: Some(Marked::Unclear),
+            peers,
+            ..answer(Found::Denied("denied"))
+        };
+        told(&mut standing, denied(Vec::new()));
+        assert_eq!(standing.writes(), Writes::Plain, "until its next epoch");
+        let peers = vec![(line(0, Use::Sealed), "b".to_owned())];
+        told(&mut standing, denied(peers));
+        let by = Told::Nodes(vec!["b".into()]);
+        let why = "denied";
+        assert_eq!(standing.reason(), Some(&Reason::Denied { why, by }));
+    }
+
+    /// Found by the simulation. An object that was met stays one while another reason
+    /// refuses the app, and beside a line that names its number and that no key proves.
+    #[test]
+    fn an_object_that_was_met_is_forgotten_only_once_it_is_gone_or_explained() {
+        let mut standing = plain();
+        standing.meets(Reason::Met {
+            path: "wal/1".into(),
+            number: 2,
+            id: "a".into(),
+            above: false,
+        });
+        let beside = |line| Answer {
+            there: Some(true),
+            ..answer(line)
+        };
+        let unused = || Found::Line(line(0, Use::Unused), Ok(()));
+        let forged = Err(KeyFault::Forged("forged"));
+        let forged = Found::Line(line(2, Use::Sealed), forged);
+        for other in [Found::Broken("corrupt"), forged] {
+            told(&mut standing, beside(other));
+            assert!(matches!(standing.reason(), Some(Reason::Broken(_))));
+            told(&mut standing, beside(unused()));
+            assert!(matches!(standing.reason(), Some(Reason::Met { .. })));
+        }
+        // Nobody had met one when the bucket was asked: that says nothing of it.
+        told(&mut standing, answer(unused()));
+        assert!(standing.met().is_some());
+        let mut explained = standing.clone();
+        let proven = Found::Line(line(2, Use::Sealed), Ok(()));
+        told(&mut explained, beside(proven));
+        assert_eq!(explained.writes(), Writes::Under(2));
+        assert_eq!(explained.reason(), None);
+        let gone = Answer {
+            there: Some(false),
+            ..answer(unused())
+        };
+        told(&mut standing, gone);
+        assert_eq!(standing.writes(), Writes::Plain);
+    }
+
+    /// Of an app that no version can have encrypted nothing is asked, until something says
+    /// that it may be.
+    #[test]
+    fn nothing_is_asked_until_something_says_so() {
+        let node = Node {
+            asks: false,
+            serves: false,
+            ..NODE
+        };
+        let mut standing: Standing<&'static str> = Standing::new(node);
+        assert!(!standing.asks() && standing.is_of(7));
+        assert_eq!(standing.takes(Some(3)), Some(true));
+        // Somebody asked for an object that is not the app's own.
+        told(&mut standing, answer(Found::Absent));
+        assert!(!standing.asks());
+        standing.mark();
+        assert!(standing.asks() && !standing.is_of(7));
+        let sealed = Found::Line(line(0, Use::Sealed), Ok(()));
+        told(&mut standing, answer(sealed));
+        assert_eq!(standing.reason(), Some(&Reason::Version));
+        assert_eq!(standing.writes(), Writes::Under(0));
+        assert_eq!(standing.takes(None), None);
+    }
+}
