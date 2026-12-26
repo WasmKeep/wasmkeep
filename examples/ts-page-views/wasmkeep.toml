@@ -1,0 +1,32 @@
+# The project file (docs/project-file.md): `wasmkeep dev` runs this app
+# locally, `wasmkeep deploy` deploys it.
+
+[app]
+tenant = "acme"
+name = "views"
+
+[front]
+component = "front.wasm"
+build = "npm run build"
+watch = ["src"]
+
+# The tree's nodes: one component of the release, the same in every language, as the
+# class of the leaves and as the class of the sums. The front calls them, nobody from
+# outside. A `config` file with `FLUSH_EVERY_MS=2000` changes how late the counts are.
+[classes.leaf]
+component = "tree.wasm"
+access = "internal"
+writes = "batched"
+
+[classes.sum]
+component = "tree.wasm"
+access = "internal"
+writes = "batched"
+
+# The tree's map: which leaf takes which keys. From the release too.
+[classes.directory]
+component = "directory.wasm"
+access = "internal"
+
+[dev]
+port = 8080
