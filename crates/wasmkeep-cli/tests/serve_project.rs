@@ -7,6 +7,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
 #[path = "../../wasmkeep-server/tests/support/skips.rs"]
 mod skips;
 mod support;
@@ -95,22 +97,9 @@ wasmkeep_sdk::export!(Notes);
 
 /// `examples/todo-front`'s front and class, built.
 fn todo() -> (Vec<u8>, Vec<u8>) {
-    let example = repo().join("examples/todo-front");
-    for part in ["front", "todos"] {
-        build(&example.join(part));
-    }
-    let read = |part: &str, file: &str| {
-        std::fs::read(
-            example
-                .join(part)
-                .join(format!("target/wasm32-wasip2/release/{file}")),
-        )
-        .unwrap()
-    };
-    (
-        read("front", "todo_front.wasm"),
-        read("todos", "todo_todos.wasm"),
-    )
+    let front = prebuilt::guest("examples/todo-front/front", "todo_front");
+    let todos = prebuilt::guest("examples/todo-front/todos", "todo_todos");
+    (std::fs::read(front).unwrap(), std::fs::read(todos).unwrap())
 }
 
 const APP: &str = "[app]\ntenant = \"acme\"\nname = \"shop\"\n";

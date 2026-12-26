@@ -5,6 +5,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
 #[path = "../../wasmkeep-server/tests/support/skips.rs"]
 mod skips;
 mod support;
@@ -20,18 +22,8 @@ fn examples() -> PathBuf {
 
 /// The map's component `class`, as `release.yml` builds it.
 fn component(class: &str) -> PathBuf {
-    let dir = examples().join("sharded-kv").join(class);
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&dir)
-        .args(["build", "--release", "--locked"])
-        .args(["--target", "wasm32-wasip2"])
-        .status()
-        .unwrap();
-    assert!(status.success(), "building {}", dir.display());
-    dir.join(format!(
-        "target/wasm32-wasip2/release/sharded_kv_{class}.wasm"
-    ))
+    let example = format!("examples/sharded-kv/{class}");
+    prebuilt::guest(&example, &format!("sharded_kv_{class}"))
 }
 
 struct Node {

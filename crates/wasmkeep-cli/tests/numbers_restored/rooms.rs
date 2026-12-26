@@ -70,7 +70,7 @@ async fn an_open_page_of_a_room_put_back(rust: bool) {
     let mut classes =
         ["room", "pusher", "edge", "relay", "directory"].map(|name| (name, class(name)));
     if rust {
-        classes[0].1 = built("crates/wasmkeep-sdk/tests/room-guest", "room_guest");
+        classes[0].1 = prebuilt::guest("crates/wasmkeep-sdk/tests/room-guest", "room_guest");
     }
     let mut app = App::start(&classes, Some(class("front"))).await;
     let write = |app: &App, text: &str| {

@@ -2,6 +2,8 @@
 //! codes: they only make sense on a terminal.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
 mod support;
 
 use std::path::PathBuf;
@@ -18,21 +20,7 @@ impl Drop for Node {
 }
 
 fn counter_wasm() -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&root)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-wasip2",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success(), "building examples/counter failed");
-    root.join("target/wasm32-wasip2/release/counter.wasm")
+    prebuilt::guest("examples/counter", "counter")
 }
 
 #[test]

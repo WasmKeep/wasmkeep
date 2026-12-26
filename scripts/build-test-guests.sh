@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Builds, ahead of the test run, every guest the server tests build at run
-# time (build_guest in crates/wasmkeep-server/tests/support/guests.rs), and
-# copies each component to <out dir>/<name>.wasm. CI's Linux test shards run
-# it before `cargo nextest run`, with WASMKEEP_TEST_GUESTS naming that
-# directory: build_guest then reads the component instead of running cargo.
+# Builds, ahead of the test run, the guests that the tests build at run time
+# (build_guest in crates/wasmkeep-server/tests/support/guests.rs, and
+# support/prebuilt.rs beside it), and copies each component to
+# <out dir>/<name>.wasm. CI runs it before `cargo nextest run`, with
+# WASMKEEP_TEST_GUESTS naming that directory: the tests then read the component
+# instead of running cargo.
 #
 #   scripts/build-test-guests.sh <out dir> [<name> ...]
+#   scripts/build-test-guests.sh <out dir> --for <path> ...
 #
 # With names, only those guests are built (bench/run.sh builds the benches'
-# own this way); a name not in the list below is an error.
+# own this way); with --for, only those that these test files or folders name.
+# scripts/test-guests.py makes the list. A name that is not in it is an error.
 #
 # Why: each guest is a Cargo workspace of its own, built in release with LTO.
 # A test that finds its guest cold builds it inside its own time limit, and
@@ -23,42 +26,24 @@
 # (CARGO_TARGET_DIR, default target/test-guests-build), so the dependencies
 # they have in common are compiled once.
 #
-# The list: every `build_guest("<dir>", "<name>")` written out in the server
-# crate (its tests and its benches), the guests the jobs, workflows and
-# sharded-kv tests name through format!, and the workflow bench's guest, named
-# in a table, all listed below. bench/run.sh runs this script too, so no
-# benchmark builds a guest while it is being timed. A guest that is in neither still builds the first
-# time a test asks for it, as before.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-out=${1:?usage: scripts/build-test-guests.sh <out dir> [<name> ...]}
+out=${1:?usage: scripts/build-test-guests.sh <out dir> [<name> ... | --for <path> ...]}
 shift
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target/test-guests-build}
 
-server=crates/wasmkeep-server
-# "<dir relative to the server crate> <name>", one per line.
-pairs=$(
-  {
-    # A call may span lines.
-    find "$server/src" "$server/tests" "$server/benches" -name '*.rs' -exec cat {} + | python3 -c '
-import re, sys
-for d, n in re.findall(r"build_guest\(\s*\"([^\"]+)\",\s*\"([^\"]+)\"", sys.stdin.read()):
-    print(d, n)'
-    # Named through format! in tests/jobs.rs, workflows.rs and sharded_kv.rs.
-    for class in kv queue app; do echo "../../examples/jobs/$class jobs_$class"; done
-    for class in orders ledger app; do echo "../../examples/workflows/$class workflows_$class"; done
-    for class in kv directory operator app; do echo "../../examples/sharded-kv/$class sharded_kv_$class"; done
-    # Named in a table in benches/workflow.rs.
-    echo "tests/guests/wf-bench wf_bench"
-  } | sort -u
-)
-
-# One component per name: two guests under one name would overwrite each other.
-dupes=$(awk '{print $2}' <<<"$pairs" | sort | uniq -d)
-[ -z "$dupes" ] || { echo "guests with the same name: $dupes" >&2; exit 1; }
+# "<dir> <name>", one per line.
+if [ "${1:-}" = --for ]; then
+  shift
+  [ $# -gt 0 ] || { echo "--for needs a path" >&2; exit 2; }
+  pairs=$(python3 -I scripts/test-guests.py "$@")
+  set --
+else
+  pairs=$(python3 -I scripts/test-guests.py)
+fi
 
 if [ $# -gt 0 ]; then
   for want in "$@"; do
@@ -71,8 +56,7 @@ fi
 count=0
 start=$SECONDS
 while read -r dir name; do
-  path=$server/$dir
-  [ -f "$path/Cargo.toml" ] || { echo "no guest at $path ($name)" >&2; exit 1; }
+  path=$dir
   artifact=$(
     cd "$path" && cargo build --release --locked --target wasm32-wasip2 \
       --message-format=json-render-diagnostics \

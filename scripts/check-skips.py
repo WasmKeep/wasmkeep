@@ -31,6 +31,7 @@ IGNORED = re.compile(r'#\[ignore(?:\s*=\s*"((?:[^"\\]|\\.)*)")?\s*\](?:\s*#\[[^\
 # Read by hand, and no reason to leave a test out: the file, and what it reads.
 BY_HAND = {
     'crates/wasmkeep-server/tests/support/guests.rs': 'where the guests are that CI built before; without it the test builds its own',
+    'crates/wasmkeep-server/tests/support/prebuilt.rs': 'the same',
     'crates/wasmkeep-server/tests/support/namespace.rs': 'in CI the test fails without a namespace',
     'crates/wasmkeep-storage/tests/storage.rs': 'SQLite as published: the job "SQLite as published" counts them, and the shards run them',
     'crates/wasmkeep-storage/tests/sqlite_stops.rs': 'the same',

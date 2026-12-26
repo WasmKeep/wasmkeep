@@ -57,7 +57,7 @@ env:
 jobs:
   # A pull request runs format, clippy, MSRV, the simulations, the
   # examples, the C SDK's unit tests, licences, the docs, and the Linux
-  # x86_64 tests in ten shards.
+  # x86_64 tests in shards.
   # The arm64 tests, every language, the S3 suites and the PostgreSQL
   # connector run on a push (main, release/**), nightly and by hand; macOS
   # only nightly and by hand. Their names stay required checks: a skipped
@@ -201,17 +201,18 @@ jobs:
       - run: WASMKEEP_C_SANITIZERS=required sdks/c/test/run.sh
 
   sdk-tests:
-    # The SDKs' native unit tests and the shared vectors they read, on a pull
-    # request or a merge queue entry that touches an SDK, a vector file or the
-    # WIT (the output "sdks" of scripts/ci-changes.sh, "run" on any doubt).
-    # Every other run has them in "every language passes the same tests",
-    # which also builds the components and asks each the behaviour script.
-    # C has a job of its own, above; D and MoonBit are in that other job.
+    # The SDKs' native unit tests and the shared vectors they read. On a pull
+    # request or a merge queue entry only if it touches an SDK, a vector file or
+    # the WIT (the output "sdks" of scripts/ci-changes.sh, "run" on any doubt).
+    # C has a job of its own, above; D and MoonBit are in "every language
+    # passes the same tests", which builds the components and asks each the
+    # behaviour script. Python's run there again: those of its build command
+    # need the toolchain of that job.
     # No Rust and no WASI toolchain: a few minutes.
     name: SDK unit tests
     timeout-minutes: 15
     needs: changes
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.sdks != 'skip') }}
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || (needs.changes.outputs.code != 'false' && needs.changes.outputs.sdks != 'skip')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -421,10 +422,17 @@ jobs:
   # none after it), each shard a build of its own. A matrix skipped as a
   # whole reports one check under its unexpanded name, so the required
   # checks `test (ubuntu-latest)` and `test (ubuntu-24.04-arm)` are the
-  # aggregator jobs after each matrix. Unsharded, the suite took 51 to 53
-  # minutes on x86_64 and about as long on arm64.
+  # aggregator jobs after each matrix.
   #
-  # x86_64: ten shards, on every run (a pull request too). A pull request
+  # How many: enough that no shard is over half an hour. A shard spends 10 to 14
+  # minutes on building (its own tests and guests), and the rest on tests, four
+  # at once, that mostly wait for a real clock. More shards wait for no runner:
+  # in 59 runs with up to 81 jobs at once, no job waited 20 seconds.
+  #
+  # A job's limit is about twice what it takes: a slow runner then costs a
+  # warning (scripts/job-times.py, in "full suite") and not the run.
+  #
+  # x86_64: on every run (a pull request too). A pull request
   # and a merge queue entry use the nextest `pr` profile
   # (.config/nextest.toml): a test failing once is run again and reported
   # as FLAKY. A push, nightly or dispatched
@@ -432,7 +440,7 @@ jobs:
   # TLS copy.
   test-linux:
     name: test shard (ubuntu-latest, ${{ matrix.shard }}/10)
-    timeout-minutes: 45
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     strategy:
@@ -482,10 +490,10 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
-      # Every guest the server tests build at run time, built once before
-      # the run, in one target directory, instead of cold inside the tests'
-      # time limits (scripts/build-test-guests.sh says why). The tests read
-      # them from WASMKEEP_TEST_GUESTS.
+      # Every guest the tests build at run time, built once before the run, in
+      # one target directory, instead of cold inside the tests' time limits
+      # (scripts/build-test-guests.sh says why). The tests read them from
+      # WASMKEEP_TEST_GUESTS.
       - name: Test guests
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
@@ -525,18 +533,18 @@ jobs:
             *) echo "::error::a test shard on ubuntu-latest did not pass ($RESULT): see the shard jobs"; exit 1 ;;
           esac
 
-  # arm64: six shards, on a push, nightly and by hand; never on a pull
+  # arm64: on a push, nightly and by hand; never on a pull
   # request or a merge queue entry (its check reports as passed there,
   # from the aggregator below).
   test-linux-arm:
-    name: test shard (ubuntu-24.04-arm, ${{ matrix.shard }}/6)
-    timeout-minutes: 45
+    name: test shard (ubuntu-24.04-arm, ${{ matrix.shard }}/8)
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -556,10 +564,10 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
-      # Every guest the server tests build at run time, built once before
-      # the run, in one target directory, instead of cold inside the tests'
-      # time limits (scripts/build-test-guests.sh says why). The tests read
-      # them from WASMKEEP_TEST_GUESTS.
+      # Every guest the tests build at run time, built once before the run, in
+      # one target directory, instead of cold inside the tests' time limits
+      # (scripts/build-test-guests.sh says why). The tests read them from
+      # WASMKEEP_TEST_GUESTS.
       - name: Test guests
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
@@ -568,7 +576,7 @@ jobs:
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/8
       - name: Keep the list
         if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -602,17 +610,16 @@ jobs:
   # force. Without it such a format first runs in these suites on the
   # release's own pull request (the removal of ended actors' records at
   # 0.15 did), and so does a unit test that holds a constant against this
-  # build's version. Three shards, on every run, a pull request too; not a
-  # required check.
+  # build's version. On every run, a pull request too; not a required check.
   test-next-release:
-    name: cluster suites as the next release (${{ matrix.shard }}/3)
-    timeout-minutes: 45
+    name: cluster suites as the next release (${{ matrix.shard }}/6)
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -636,11 +643,13 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
         run: |
-          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
+          # Those that these suites use, a third of all.
+          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
+            crates/wasmkeep-server/tests/cluster crates/wasmkeep-server/src crates/wasmkeep-cli/src
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/3 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
+      - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
       - name: Keep the list
         if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -766,7 +775,7 @@ jobs:
 
   sim:
     name: simulation (madsim, 200 seeds)
-    timeout-minutes: 20
+    timeout-minutes: 40
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
@@ -816,6 +825,15 @@ jobs:
       - name: install the S3 server
         run: |
           pip install --require-hashes --only-binary=:all: -r scripts/requirements/moto.txt
+      - name: Test guests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
+        run: |
+          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
+            crates/wasmkeep-server/tests/cluster crates/wasmkeep-cluster/tests/s3.rs \
+            crates/wasmkeep-cli/tests/{failover,cluster_tls,cluster_status,deploy_config,cluster_diagnose}.rs \
+            crates/wasmkeep-cli/tests/{actor_list,state_keys,sealed_readers,sealed_backup,serve_project}.rs
+          echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: S3 suites and the backup-restore drill
         run: ./scripts/s3-suites.sh
       - name: Keep the list
@@ -883,6 +901,14 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
+      - name: Test guests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
+        run: |
+          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
+            crates/wasmkeep-server/tests/connect_{examples,langs,mysql,nats,postgres,redis,redis_cluster,redis_sentinel}.rs \
+            crates/wasmkeep-server/tests/cluster/connect.rs
+          echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       # The service's port is the one named above, also after a restart.
       - env:
           WASMKEEP_TEST_REDIS_RESTART: docker restart -t 0 ${{ job.services.valkey.id }} >/dev/null
@@ -973,34 +999,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          # The tests build their Rust guests with cargo at run time, each
-          # guest a Cargo workspace of its own with its own target directory.
-          # Listing only the root cached none of them, so every run rebuilt
-          # their dependencies cold (a Rust room took 50-60 s on the runner,
-          # against a few seconds with a warm directory), and tests sharing
-          # a guest waited on cargo's lock for it. The root stays first.
-          workspaces: |
-            .
-            examples/counter
-            examples/chat-room
-            examples/jobs/kv
-            examples/jobs/queue
-            examples/jobs/app
-            examples/sharded-kv/kv
-            examples/sharded-kv/directory
-            examples/sharded-kv/operator
-            examples/sharded-kv/app
-            examples/workflows/orders
-            examples/workflows/ledger
-            examples/workflows/app
-            examples/db/database
-            examples/db/app
-            examples/pg
-            examples/redis
-            examples/todo-front/todos
-            examples/todo-front/front
-            crates/wasmkeep-sdk/tests/room-guest
-            crates/wasmkeep-server/tests/guests/test-actor
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26
@@ -1008,10 +1006,7 @@ jobs:
           cache-dependency-path: |
             sdks/typescript/package-lock.json
             examples/ts-*/package-lock.json
-            examples/react-todos/package-lock.json
             crates/wasmkeep-server/tests/guests/ts-fetch/package-lock.json
-            crates/wasmkeep-server/tests/guests/ts-released/package-lock.json
-            bench/channels-room/package-lock.json
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
@@ -1089,35 +1084,41 @@ jobs:
         # each checked by SHA-256 (GO_STD and COMPONENTIZE_GO, which the
         # build scripts and sdks/go/scripts/generate.sh read).
         run: scripts/install-standard-go.sh "$RUNNER_TEMP/standard-go" >> "$GITHUB_ENV"
-      - name: TypeScript SDK (types and WIT in sync with the host, type-check)
+      - name: TypeScript SDK (types and WIT in sync with the host)
         working-directory: sdks/typescript
         run: |
           npm ci
           npm run sync
           git diff --exit-code -- wit types
-          npm run check
-          npm test
-      - name: TypeScript SDK (the packed tarball, installed outside the checkout)
-        run: sdks/typescript/scripts/pack-test.sh "$RUNNER_TEMP/ts-sdk-pack"
       - name: Go SDK (bindings and WIT in sync with the host)
         run: |
           sdks/go/scripts/generate.sh
           git add -N sdks/go
           git diff --exit-code -- sdks/go/internal/gen sdks/go/internal/stdgen sdks/go/wit
-      - name: Go SDK (vet, unit tests)
+      - name: Go SDK (vet, the generated bindings)
         working-directory: sdks/go
+        # They read the host's pointers out of linear memory, which vet's
+        # unsafeptr check flags by design.
+        run: go vet -unsafeptr=false ./internal/gen/...
+      # The Rust guests of the tests below, built once before them.
+      - name: Test guests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
         run: |
-          # The generated bindings read the host's pointers out of linear
-          # memory, which vet's unsafeptr check flags by design.
-          # shellcheck disable=SC2046 # package paths, one word each
-          go vet $(go list ./... | grep -v /internal/gen/)
-          go vet -unsafeptr=false ./internal/gen/...
-          GOOS=wasip1 GOARCH=wasm go vet ./wasmkeep   # the standard-Go side
-          go test ./...
+          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
+            crates/wasmkeep-server/tests/{languages,chat,sharded_kv}.rs \
+            crates/wasmkeep-server/tests/{patterns,jobs,workflows,fetch,db,room,connect}_langs.rs \
+            crates/wasmkeep-server/tests/{workflows_ts,connect_examples,connect_redis}.rs \
+            crates/wasmkeep-server/tests/cluster/{main,saved_langs,blobs}.rs \
+            crates/wasmkeep-cli/tests/sharded_examples.rs
+          echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: build every example
         run: |
-          for ex in examples/ts-*/; do (cd "$ex" && npm ci && npm run build && npm run build:starlingmonkey); done
-          (cd examples/react-todos && npm ci && npm run build && npm test)
+          for ex in examples/ts-*/; do
+            # Tested in the job "TypeScript", which builds them.
+            case "$ex" in */ts-big-room/|*/ts-page-views/|*/ts-todo-front/) continue ;; esac
+            (cd "$ex" && npm ci && npm run build && npm run build:starlingmonkey)
+          done
           for ex in examples/c-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/c-fetch/build.sh
           crates/wasmkeep-server/tests/guests/c-stack/build.sh
@@ -1132,17 +1133,9 @@ jobs:
           crates/wasmkeep-server/tests/guests/go-patterns/build-std.sh
           (cd crates/wasmkeep-server/tests/guests/ts-fetch && npm ci && npm run build && npm run build:starlingmonkey)
           (cd crates/wasmkeep-server/tests/guests/files-ts && npm ci && npm run build && npm run build:starlingmonkey)
-          # A map's classes on released SDKs, from the registry.
-          (cd crates/wasmkeep-server/tests/guests/ts-released && npm ci && npm run build)
-          # The channels bench app (bench/channels-room): built, not run.
-          (cd bench/channels-room && npm ci && npm run build)
           for ex in examples/d-*/; do "$ex/build.sh"; done
           for ex in examples/moonbit-*/; do "$ex/build.sh"; done
           for ex in examples/csharp-*/; do "$ex/build.sh"; done
-      # The Zig SDK's native unit tests (its clients over the C SDK and a fake
-      # actors.call), with the pip package's Zig, as the examples build.
-      - name: Zig SDK unit tests
-        run: ZIG="python -m ziglang" sdks/zig/test/run.sh
       # C and C++ link as components (wasi-sdk's wasm32-wasip2 target): no
       # C component (examples/c-*, the C fetch guest) may carry the WASI 0.1
       # adapter.
@@ -1188,7 +1181,7 @@ jobs:
           sdks/python/scripts/package.sh "$RUNNER_TEMP/python-package"
           cp "$RUNNER_TEMP/python-package/counter.wasm" examples/py-counter/counter.wasm
       - name: the counter contract and the chat suite, against every language
-        run: cargo nextest run -p wasmkeep-server --test languages --test chat --test sharded_kv --test typescript_to_rust_maps --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --locked
+        run: cargo nextest run -p wasmkeep-server --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --locked
       # `flush` and the durable delete of each language: written on one node,
       # the node killed, read on the other.
       - name: what each language was told is saved, on two nodes, and its files
@@ -1213,6 +1206,77 @@ jobs:
           WASMKEEP_TEST_REDIS_URL: redis://127.0.0.1:6379
           WASMKEEP_TEST_NATS_URL: nats://langsuser:langs-test@127.0.0.1:4222
         run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --test connect_redis --locked -E 'not binary(=connect_redis) | test(=the_example_counts_a_visit_once_per_key)'
+      - name: the projects wasmkeep new writes
+        run: cargo nextest run -p wasmkeep-cli --test new_project --locked
+      - name: the sharded examples from their project files, with the components as a release names them
+        run: cargo nextest run -p wasmkeep-cli --test sharded_examples --locked
+      - name: Keep the list
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skips-languages
+          path: ${{ runner.temp }}/skips
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  typescript:
+    # What takes long and needs no other language: the TypeScript classes of a
+    # sharded map moved to Rust and repaired, the big room, the aggregation tree,
+    # the todo front, the SDK as a package. The rest of TypeScript is in "every
+    # language passes the same tests".
+    name: TypeScript (maps, big rooms, trees, fronts)
+    timeout-minutes: 60
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    runs-on: ubuntu-24.04
+    env:
+      WASMKEEP_REQUIRE_LANGS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Where tests write what they needed and did not find (scripts/check-skips.py)
+        run: ./scripts/skips-here.sh typescript
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: |
+            sdks/typescript/package-lock.json
+            examples/ts-*/package-lock.json
+            examples/react-todos/package-lock.json
+            crates/wasmkeep-server/tests/guests/ts-fetch/package-lock.json
+            crates/wasmkeep-server/tests/guests/ts-released/package-lock.json
+            bench/channels-room/package-lock.json
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Test guests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
+        run: |
+          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
+            crates/wasmkeep-server/tests/{typescript_to_rust_maps,big_room,aggregate}.rs \
+            crates/wasmkeep-cli/tests/{todo_front,shard_restored}.rs crates/wasmkeep-cli/tests/numbers_restored/rooms.rs
+          echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
+      - name: The SDK as a package, installed outside the checkout
+        run: |
+          (cd sdks/typescript && npm ci)
+          sdks/typescript/scripts/pack-test.sh "$RUNNER_TEMP/ts-sdk-pack"
+      - name: Build the examples and the guests
+        run: |
+          for dir in examples/ts-{big-room,page-views,todo-front} crates/wasmkeep-server/tests/guests/ts-fetch; do
+            (cd "$dir" && npm ci && npm run build && npm run build:starlingmonkey)
+          done
+          (cd examples/react-todos && npm ci && npm run build && npm test)
+          # A map's classes on released SDKs, from the registry.
+          (cd crates/wasmkeep-server/tests/guests/ts-released && npm ci && npm run build)
+          # The channels bench app (bench/channels-room): built, not run.
+          (cd bench/channels-room && npm ci && npm run build)
+      - name: a sharded map whose classes are those of released TypeScript SDKs, moved to the Rust ones
+        run: cargo nextest run -p wasmkeep-server --test typescript_to_rust_maps --locked --no-fail-fast
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the
       # runner's few cores push over.
@@ -1230,19 +1294,17 @@ jobs:
       - name: the speed-sensitive StarlingMonkey full-window test (ignored in the other jobs)
         if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         run: cargo nextest run -p wasmkeep-server --test big_room --locked --run-ignored only -E 'test(=typescript_big_room_full_window_at_default_budget_starlingmonkey)'
-      - name: the todo front, in Rust and in TypeScript, with its actor; the projects wasmkeep new writes
-        run: cargo nextest run -p wasmkeep-cli --test todo_front --test new_project --locked
+      - name: the todo front, in Rust and in TypeScript, with its actor
+        run: cargo nextest run -p wasmkeep-cli --test todo_front --locked
       - name: a sharded map whose shards are TypeScript, repaired with the Rust SDK, then with the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
       - name: an open page of a big room that is put back, whose room is TypeScript, then Rust
         run: cargo nextest run -p wasmkeep-cli --test numbers_restored --locked -E 'test(/^rooms::/)'
-      - name: the sharded examples from their project files, with the components as a release names them
-        run: cargo nextest run -p wasmkeep-cli --test sharded_examples --locked
       - name: Keep the list
         if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: skips-languages
+          name: skips-typescript
           path: ${{ runner.temp }}/skips
           if-no-files-found: error
           overwrite: true
@@ -1348,13 +1410,21 @@ jobs:
       - s3
       - connect
       - ltx
+      - sdk-tests
       - languages
+      - typescript
       - docs
       - examples
     if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # the times of this run's jobs
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
@@ -1366,12 +1436,15 @@ jobs:
           fi
           echo "every job of the full suite passed"
       # nextest hides what a test that passed prints, "skipped" too.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: skips-*
           path: skips
       - name: Every test did its work in one job at least
         run: python3 -I scripts/check-skips.py --ran skips
+      - name: How near each job came to its time limit
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" | python3 -I scripts/job-times.py

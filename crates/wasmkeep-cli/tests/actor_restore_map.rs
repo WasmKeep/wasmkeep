@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -42,19 +44,8 @@ fn text(output: &Output) -> String {
 
 /// The example's component `class`.
 fn component(class: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/sharded-kv");
-    let root = root.join(class);
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&root)
-        .args(["build", "--release", "--locked"])
-        .args(["--target", "wasm32-wasip2"])
-        .status()
-        .unwrap();
-    assert!(status.success(), "building examples/sharded-kv/{class}");
-    root.join(format!(
-        "target/wasm32-wasip2/release/sharded_kv_{class}.wasm"
-    ))
+    let example = format!("examples/sharded-kv/{class}");
+    prebuilt::guest(&example, &format!("sharded_kv_{class}"))
 }
 
 struct Killed(Child);

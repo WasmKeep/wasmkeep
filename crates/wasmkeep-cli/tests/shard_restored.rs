@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
 #[path = "../../wasmkeep-server/tests/support/skips.rs"]
 mod skips;
 mod support;
@@ -42,20 +44,8 @@ fn text(output: &Output) -> String {
     )
 }
 fn component(class: &str) -> PathBuf {
-    let example = format!("../../examples/sharded-kv/{class}");
-    built(&example, &format!("sharded_kv_{class}"))
-}
-fn built(dir: &str, name: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir);
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&root)
-        .args(["build", "--release", "--locked"])
-        .args(["--target", "wasm32-wasip2"])
-        .status()
-        .unwrap();
-    assert!(status.success(), "building {dir}");
-    root.join(format!("target/wasm32-wasip2/release/{name}.wasm"))
+    let example = format!("examples/sharded-kv/{class}");
+    prebuilt::guest(&example, &format!("sharded_kv_{class}"))
 }
 
 /// A node that is a process.
@@ -511,7 +501,7 @@ impl Shop {
 async fn rows_left_aside_are_exported_and_written_again() {
     const QUARTER: u64 = 1 << 62;
     let mut shop = Shop::deployed().await;
-    let driver = built("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    let driver = prebuilt::guest("crates/wasmkeep-sdk/tests/shard-guest", "shard_guest");
     shop.driver = Some(driver);
     shop.deploy(false);
     let mut a = shop.node("a");
@@ -661,7 +651,10 @@ async fn rows_left_aside_are_exported_and_written_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_store_of_one_actor_gives_no_version_again_after_a_restore() {
     let mut shop = Shop::deployed().await;
-    shop.driver = Some(built("../wasmkeep-sdk/tests/shard-guest", "shard_guest"));
+    shop.driver = Some(prebuilt::guest(
+        "crates/wasmkeep-sdk/tests/shard-guest",
+        "shard_guest",
+    ));
     shop.deploy(false);
     let mut node = shop.node("a");
     // A write, until the store answers.
