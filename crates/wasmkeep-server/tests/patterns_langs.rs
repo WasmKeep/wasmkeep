@@ -25,6 +25,8 @@ use wasmkeep_server::{ActorConfig, ActorService};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// A prebuilt front (`<dir under the repository>/<file>`), or `None` to
 /// skip.
@@ -33,14 +35,7 @@ fn prebuilt(dir: &str, file: &str) -> Option<Vec<u8>> {
         .join("../..")
         .join(dir)
         .join(file);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!("{} not built; skipping", path.display());
-            None
-        }
-        Err(e) => panic!("{}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 async fn start(data: &std::path::Path, app: &[u8]) -> (SocketAddr, oneshot::Sender<()>) {

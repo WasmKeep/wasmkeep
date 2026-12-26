@@ -18,6 +18,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -150,14 +152,8 @@ fn ts_sdk() -> Option<PathBuf> {
     let sdk = repo().join("sdks/typescript");
     let ready =
         sdk.join("node_modules").is_dir() && Command::new("node").arg("--version").output().is_ok();
-    if ready {
-        return Some(sdk);
-    }
-    assert!(
-        std::env::var("WASMKEEP_REQUIRE_LANGS").as_deref() != Ok("1"),
-        "the TypeScript variants need node and sdks/typescript/node_modules (npm ci there)"
-    );
-    None
+    let needs = "node and sdks/typescript/node_modules (npm ci there)";
+    skips::language(ready, needs).then_some(sdk)
 }
 
 /// What `npm install` would do with the pinned SDK, from this checkout;
@@ -268,19 +264,6 @@ fn a_typescript_actor_with_a_front_builds_and_dev_serves_it() {
     counts_through_the_front(&dev(temp, dir));
 }
 
-/// Whether `ready`; without, the variant is skipped, or fails where every
-/// language must run.
-fn or_skip(ready: bool, needs: &str) -> bool {
-    assert!(
-        ready || std::env::var("WASMKEEP_REQUIRE_LANGS").as_deref() != Ok("1"),
-        "this variant needs {needs}"
-    );
-    if !ready {
-        eprintln!("skipped: it needs {needs}");
-    }
-    ready
-}
-
 /// What `program args` prints, if it runs.
 fn output(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).output().ok()?;
@@ -295,7 +278,7 @@ fn a_python_actor_builds_and_dev_serves_it() {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
     let ready = output("componentize-py", &["--version"]).is_some()
         || output(&python, &["-c", "import componentize_py"]).is_some();
-    if !or_skip(ready, "componentize-py") {
+    if !skips::language(ready, "componentize-py") {
         return;
     }
     let (temp, dir) = generate(&["--lang", "python"]);
@@ -343,7 +326,7 @@ fn a_go_actor_builds_with_tinygo_and_dev_serves_it() {
         .nth(2)
         .and_then(|v| v.strip_prefix("0."))
         .and_then(|v| v.split('.').next()?.parse::<u32>().ok());
-    if !or_skip(minor.is_some_and(|m| m >= 45), "TinyGo 0.45 or later") {
+    if !skips::language(minor.is_some_and(|m| m >= 45), "TinyGo 0.45 or later") {
         return;
     }
     let (temp, dir) = generate(&["--lang", "go"]);
@@ -354,7 +337,7 @@ fn a_go_actor_builds_with_tinygo_and_dev_serves_it() {
 #[test]
 fn a_go_actor_builds_with_standard_go_and_dev_serves_it() {
     let componentize = std::env::var("COMPONENTIZE_GO").unwrap_or("componentize-go".into());
-    if !or_skip(
+    if !skips::language(
         output(&componentize, &["--version"]).is_some(),
         "componentize-go",
     ) {

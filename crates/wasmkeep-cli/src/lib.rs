@@ -320,6 +320,10 @@ fn private_builder() -> tempfile::Builder<'static, 'static> {
 mod sealed_app;
 
 #[cfg(test)]
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+
+#[cfg(test)]
 mod late_landing_tests {
     use std::time::Duration;
 
@@ -524,8 +528,8 @@ mod private_tempdir_tests {
     #[test]
     fn private_directories_do_not_take_default_rights() {
         let parent = tempfile::tempdir().unwrap();
-        if !super::default_rights::open_to_all(parent.path()) {
-            eprintln!("skipped: no default rights on this file system");
+        let open = super::default_rights::open_to_all(parent.path());
+        if !super::skips::need(open, "a file system with default rights") {
             return;
         }
         let mode =

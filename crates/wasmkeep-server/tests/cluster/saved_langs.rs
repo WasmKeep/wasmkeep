@@ -138,12 +138,8 @@ async fn saved_in(guest: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/guests")
         .join(guest);
-    match std::fs::read(&path) {
-        Ok(wasm) => saved(&wasm).await,
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!("{guest} not built; skipping (see its build.sh)");
-        }
-        Err(e) => panic!("{}: {e}", path.display()),
+    if let Some(wasm) = skips::built(&path) {
+        saved(&wasm).await;
     }
 }
 

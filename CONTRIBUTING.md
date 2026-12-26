@@ -40,6 +40,13 @@ Run `./scripts/check.sh` before committing:
   `sdks/zig/test/run.sh` runs its clients over the C SDK natively (with
   Zig 0.17, on a change to either).
 
+A test that needs what may not be there (a component that it does not build, a
+server, a program) asks for it with `skips::built`, `skips::var` or
+`skips::need` (`crates/wasmkeep-server/tests/support/skips.rs`) and returns
+without it. nextest hides what a passed test prints, so a test that prints
+"skipped" and returns looks like any other: CI finds one that no job ever ran
+with those calls (`scripts/check-skips.py`, exceptions in `scripts/skips.txt`).
+
 The base is the merge base with `origin/main`; fetch first. Set `CHECK_BASE` to
 an explicit PR base when needed. Checks include staged, unstaged and untracked
 changes, and scan the commits introduced since that base for personal
@@ -156,7 +163,7 @@ repository rules, not elapsed time:
   an almost-finished code entry when that avoids a redundant broad run. Merge
   when required checks pass; optional jobs do not hold the merge.
 - **On a push to `main` or to a `release/**` branch**: the full suite but
-  macOS. That adds the tests on Linux arm64 (four shards, with no retry on
+  macOS. That adds the tests on Linux arm64 (six shards, with no retry on
   either platform), the advisories, every language, the S3 suites and the
   PostgreSQL suites. The job `full suite` passes when every one of them
   did; a release needs it on its commit ([releasing](docs/releasing.md)).

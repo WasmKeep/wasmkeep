@@ -26,6 +26,8 @@ use wasmkeep_server::{ActorConfig, ActorService};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// A connector: its server, its Rust guest, and what it is asked.
 struct Connector {
@@ -193,11 +195,7 @@ const NATS: Connector = Connector {
 /// one it does not listen on), and that address: the only one the connection is
 /// allowed to.
 fn server(connector: &Connector) -> Option<(String, SocketAddr)> {
-    let url = std::env::var(connector.variable).ok();
-    let Some(url) = url.filter(|u| !u.is_empty()) else {
-        eprintln!("{} is not set: skipped", connector.variable);
-        return None;
-    };
+    let url = skips::var(connector.variable)?;
     let (scheme, rest) = url.split_once("://").unwrap();
     let (user, after) = rest.rsplit_once('@').map_or(("", rest), |(u, a)| (u, a));
     let (host, path) = after.split_once('/').unwrap_or((after, ""));
@@ -406,13 +404,8 @@ async fn like_rust(connector: &Connector, lang: &str, guest: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/guests")
         .join(guest);
-    let wasm = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!("{lang}: {} not built; skipping", path.display());
-            return;
-        }
-        Err(e) => panic!("{lang}: {}: {e}", path.display()),
+    let Some(wasm) = skips::built(&path) else {
+        return;
     };
     let rust = guests::build_guest(connector.guest.0, connector.guest.1);
     // Each on a node, and with a table, of its own.

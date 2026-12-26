@@ -121,8 +121,9 @@ def judge(out):
         more = [o for i, o in ops[actor].items() if "-more-" in i]
         if not any(o["acked"] for o in more):
             problems.append((8, f"{actor}: no write accepted after the ending"))
-    # From 0.19 it ends with 1 for an actor that waits for a lost witness, as here.
-    found = [o for o in out["operator"] or [] if o["words"][:2] == ["cluster", "verify"] and o["exit"]]
+    # From 0.19 it ends with 1 for an actor that waits for a lost witness, as here; from
+    # 0.20 with 3 for one whose witness is live, which says nothing of this ending.
+    found = [o for o in out["operator"] or [] if o["words"][:2] == ["cluster", "verify"] and o["exit"] not in (0, 3)]
     if any(o["exit"] != 1 or "down until the witness is back" not in o["stdout"] or "problems found" in o["stdout"] for o in found):
         problems.append((8, "cluster verify found something"))
     return problems, void, numbers

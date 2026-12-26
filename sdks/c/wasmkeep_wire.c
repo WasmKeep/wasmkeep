@@ -82,6 +82,72 @@ int wk_bytes_compare(wk_bytes a, wk_bytes b) {
   return a.len < b.len ? -1 : a.len > b.len ? 1 : 0;
 }
 
+static int hex_digit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* What the node never sends is outside, so that nothing passes for the front or
+ * for an actor. */
+wk_caller wk_caller_parse(const char *value, char **mem) {
+  wk_caller outside = {WK_FROM_OUTSIDE, {NULL, NULL, NULL}}, out = outside;
+  *mem = NULL;
+  const char *class_name = value ? strchr(value, '/') : NULL;
+  const char *name = class_name ? strchr(class_name + 1, '/') : NULL;
+  if (!name || class_name == value || name == class_name + 1 || !name[1]) return outside;
+  size_t class_len = (size_t)(name - class_name - 1);
+  if (class_len == 6 && memcmp(class_name + 1, "_front", 6) == 0) {
+    if (strcmp(name + 1, "main") == 0) out.from = WK_FROM_FRONT;
+    return out;
+  }
+  if (class_name[1] < 'a' || class_name[1] > 'z') return outside;
+  char *all = malloc(strlen(value) + 1);
+  if (!all) abort();
+  strcpy(all, value);
+  all[class_name - value] = all[name - value] = 0;
+  char *to = all + (name - value) + 1;
+  const char *decoded = to;
+  for (const char *p = name + 1; *p; p++) {
+    char c = *p;
+    if (c == '%') {
+      int high = hex_digit(p[1]), low = high < 0 ? -1 : hex_digit(p[2]);
+      c = (char)(low < 0 ? 0 : high * 16 + low);
+      p += 2;
+      /* A broken escape, or a NUL, at which the name would end. */
+      if (!c) {
+        free(all);
+        return outside;
+      }
+    }
+    *to++ = c;
+  }
+  *to = 0;
+  if (!wk_utf8_valid(decoded, (size_t)(to - decoded))) {
+    free(all);
+    return outside;
+  }
+  *mem = all;
+  out.from = WK_FROM_ACTOR;
+  out.address.tenant = all;
+  out.address.class_name = all + (class_name - value) + 1;
+  out.address.name = decoded;
+  return out;
+}
+
+const char *wk_scheme_parse(const char *forwarded_proto) {
+  static const char https[] = "https";
+  const char *p = forwarded_proto ? forwarded_proto : "";
+  p += strspn(p, " \t");
+  for (size_t i = 0; https[i]; i++, p++)
+    if ((*p >= 'A' && *p <= 'Z' ? *p + 32 : *p) != https[i]) return "http";
+  p += strspn(p, " \t");
+  return *p == 0 || *p == ',' ? "https" : "http";
+}
+
+bool wk_call_may_work_again(const char *kind) { return strcmp(kind, "failed") == 0 || strcmp(kind, "timeout") == 0; }
+
 bool wk_utf8_valid(const void *p, size_t len) {
   const uint8_t *s = p;
   size_t i = 0;

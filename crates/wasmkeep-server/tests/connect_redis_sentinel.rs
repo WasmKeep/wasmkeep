@@ -39,6 +39,8 @@ use wasmkeep_server::{ActorConfig, ActorService};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 fn sentinel_mode(master: &str) -> Option<RedisMode> {
     Some(RedisMode::Sentinel {
@@ -791,8 +793,8 @@ async fn a_sentinel_without_a_password_is_asked_without_one() {
 /// The suite's URL (its hosts the sentinels), the name they monitor, the
 /// sentinels' addresses and the password; `None` when not configured.
 fn real() -> Option<(String, String, Vec<SocketAddr>, String)> {
-    let url = std::env::var("WASMKEEP_TEST_REDIS_SENTINEL").ok()?;
-    let master = std::env::var("WASMKEEP_TEST_REDIS_SENTINEL_MASTER").ok()?;
+    let url = skips::var("WASMKEEP_TEST_REDIS_SENTINEL")?;
+    let master = skips::var("WASMKEEP_TEST_REDIS_SENTINEL_MASTER")?;
     let rest = url.strip_prefix("redis://").expect("a redis:// URL");
     let (password, hosts) = match rest.rsplit_once('@') {
         Some((auth, hosts)) => (
@@ -819,13 +821,7 @@ macro_rules! real_or_skip {
     () => {
         match real() {
             Some(c) => c,
-            None => {
-                eprintln!(
-                    "WASMKEEP_TEST_REDIS_SENTINEL and WASMKEEP_TEST_REDIS_SENTINEL_MASTER are \
-                     not set: skipped"
-                );
-                return;
-            }
+            None => return,
         }
     };
 }

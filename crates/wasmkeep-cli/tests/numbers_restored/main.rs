@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
 #[path = "../support/mod.rs"]
 mod support;
 

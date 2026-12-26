@@ -733,9 +733,7 @@ async fn f5_schema_drift_views() {
         .arg("--version")
         .output()
         .is_ok();
-    if !duckdb {
-        eprintln!("DuckDB execution NOT RUN: offline duckdb binary unavailable; SQL shape checked");
-    }
+    crate::skips::need(duckdb, VIEWS);
     fn query(sql: &str, query: &str) -> String {
         use std::io::Write;
         let mut child = std::process::Command::new("duckdb")
@@ -1032,6 +1030,9 @@ async fn f7_compaction_recovers_and_poll_continues() {
     }
 }
 
+/// What the tests of the views read them with.
+const VIEWS: &str = "DuckDB (without it, the files are checked and not the views)";
+
 // DuckDB remains optional, as in F5. The Python package is also a real DuckDB
 // engine and lets a local test dependency live outside the workspace/toolchain.
 fn f7_view_rows(out: &Path) -> Option<serde_json::Value> {
@@ -1039,12 +1040,11 @@ fn f7_view_rows(out: &Path) -> Option<serde_json::Value> {
         io::Write,
         process::{Command, Stdio},
     };
-    if !Command::new("python3")
+    let duckdb = Command::new("python3")
         .args(["-c", "import duckdb"])
         .output()
-        .is_ok_and(|r| r.status.success())
-    {
-        eprintln!("F7 DuckDB execution NOT RUN: Python duckdb unavailable");
+        .is_ok_and(|r| r.status.success());
+    if !crate::skips::need(duckdb, VIEWS) {
         return None;
     }
     let mut child = Command::new("python3")

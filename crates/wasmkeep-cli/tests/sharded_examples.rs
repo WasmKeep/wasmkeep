@@ -5,6 +5,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
 mod support;
 
 use std::net::SocketAddr;
@@ -81,12 +83,7 @@ impl Node {
 fn the_sharded_examples_run_from_their_project_files() {
     for example in ["ts-sharded-kv", "go-sharded-kv"] {
         let from = examples().join(example);
-        if !from.join("app.wasm").exists() {
-            assert!(
-                std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none(),
-                "examples/{example} is not built"
-            );
-            eprintln!("examples/{example} is not built; skipped");
+        if !skips::is_built(&from.join("app.wasm")) {
             continue;
         }
         let dir = tempfile::tempdir().unwrap();

@@ -25,7 +25,9 @@
 
 use serde::{Deserialize, Serialize};
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
-use wasmkeep_sdk::{Actor, Message, Value, actors, alarms, now_ms, params, storage, websockets};
+use wasmkeep_sdk::{
+    Actor, Caller, Message, Value, actors, alarms, caller, now_ms, params, storage, websockets,
+};
 
 /// Checks kept per monitor.
 const KEEP: i64 = 1_000;
@@ -415,15 +417,10 @@ impl http::Guest for Monitor {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
         let path = request.path_with_query().unwrap_or_default();
         let path = path.split('?').next().unwrap_or("/").to_owned();
-        // Changes come from the hub only: the host sets this header on calls
-        // between actors ("<tenant>/<class>/<name>") and strips it from
-        // outside requests. Without the check, anyone could point a monitor
-        // at any URL or delete it, around the hub and its token.
-        let from_hub = request
-            .headers()
-            .get("x-wasmkeep-caller")
-            .first()
-            .is_some_and(|c| String::from_utf8_lossy(c).split('/').nth(1) == Some("hub"));
+        // Changes come from the hub only: the host says who called, and a
+        // client cannot forge it. Without the check, anyone could point a
+        // monitor at any URL or delete it, around the hub and its token.
+        let from_hub = matches!(caller(&request), Caller::Actor(a) if a.class == "hub");
         if !matches!(request.method(), Method::Get | Method::Head) && !from_hub {
             return http::respond(out, 403, "text/plain", b"changes go through the hub\n");
         }

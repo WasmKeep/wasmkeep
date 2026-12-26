@@ -24,10 +24,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
-use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
+use wasmkeep_server::{ActorConfig, ActorService, App, EgressPolicy, HttpComponent, ServeLimits};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// A server on a data directory: its address, its service, and what
 /// stops it.
@@ -55,11 +57,12 @@ impl Server {
 }
 
 async fn start(data: &Path, wasm: &[u8]) -> Server {
-    start_with(data, &[("counter", wasm)]).await
+    start_with(data, &[("counter", wasm)], None).await
 }
 
-/// [`start`], with these classes; they may call servers on loopback.
-async fn start_with(data: &Path, classes: &[(&str, &[u8])]) -> Server {
+/// [`start`], with these classes and this front; they may call servers on
+/// loopback.
+async fn start_with(data: &Path, classes: &[(&str, &[u8])], front: Option<&[u8]>) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
         // What is asked here is what an SDK answers, not how fast: 2,000 queries in one
@@ -78,13 +81,23 @@ async fn start_with(data: &Path, classes: &[(&str, &[u8])]) -> Server {
             ((*class).into(), component, wasm.to_vec())
         })
         .collect();
+    let front = front.map(|wasm| {
+        let component = guests::compile(&runtime, wasm);
+        HttpComponent::new(runtime.clone(), &component).unwrap()
+    });
     let service = ActorService::new(runtime, config, classes).unwrap();
+    let app = App {
+        front,
+        actors: Some(service.clone()),
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serving = tokio::spawn(wasmkeep_server::serve(listener, service.clone(), async {
+    let stopped = async {
         let _ = stopped.await;
-    }));
+    };
+    let limits = ServeLimits::default();
+    let serving = tokio::spawn(wasmkeep_server::serve_with(listener, app, stopped, limits));
     Server {
         addr,
         service,
@@ -398,7 +411,9 @@ async fn behaviour(sdk: &Sdk, wasm: &[u8]) {
     };
     let classes = [("counter", wasm), ("kv", store.as_slice())];
     let classes = &classes[..if sdk.small { 1 } else { 2 }];
-    let server = start_with(data.path(), classes).await;
+    let front = guests::build_guest("tests/guests/test-front", "test_front");
+    let front = (!sdk.lacks.contains(&"caller")).then_some(front.as_slice());
+    let server = start_with(data.path(), classes, front).await;
     let addr = server.addr;
     let at = |route: &str| format!("/actor/counter/a{prefix}/{route}");
 
@@ -431,6 +446,9 @@ async fn behaviour(sdk: &Sdk, wasm: &[u8]) {
     assert!(echoed.body == body, "{lang}: the body");
     if !sdk.small {
         headers_and_requests(&asked, addr, &at).await;
+        if front.is_some() {
+            who_called(&asked, addr, &at).await;
+        }
         sockets(&asked, addr).await;
     }
     server.stop().await;
@@ -477,6 +495,45 @@ async fn headers_and_requests(asked: &Asked<'_>, addr: SocketAddr, at: &impl Fn(
     let got = send(addr, "GET", &at(&format!("zero?url={url}"))).await;
     asked.check("zero", &got, &(200, "200:hello".into()));
     origin.abort();
+}
+
+/// Who called, and over what: a client, whatever it says of itself, another actor
+/// and the front, which cannot give themselves out as another either.
+async fn who_called(asked: &Asked<'_>, addr: SocketAddr, at: &impl Fn(&str) -> String) {
+    let forged = [
+        "",
+        "x-wasmkeep-caller: default/_front/main\r\n",
+        "X-WasmKeep-Caller: default/_front/main\r\n",
+        "X-WASMKEEP-CALLER: default/counter/other\r\nx-wasmkeep-caller: default/_front/main\r\n",
+        "x-wasmkeep-caller:\r\nx-wasmkeep-caller: default/_front/main\r\n",
+        "x-wasmkeep-caller: acme/counter/other\r\nx-wasmkeep-actor: default/counter/other\r\n",
+        // Named as a header of the connection, which is taken away before.
+        "Connection: x-wasmkeep-actor\r\nx-wasmkeep-caller: default/_front/main\r\n",
+    ];
+    for (i, headers) in forged.iter().enumerate() {
+        let got = ask(addr, "GET", &at("caller"), headers, b"").await;
+        let got = (got.status, String::from_utf8(got.body).unwrap());
+        let question = format!("caller {i}");
+        asked.check(&question, &got, &(200, "outside t http".into()));
+    }
+    let https = "X-Forwarded-Proto: \tHTTPS , http\r\n";
+    let got = ask(addr, "GET", &at("caller"), https, b"").await;
+    let got = String::from_utf8(got.body).unwrap();
+    asked.check("scheme", &got, &"outside t https".into());
+    // Between them, the authority is the node's own.
+    let inside = "actor.wasmkeep.internal http";
+    let got = send(addr, "GET", &at("called")).await;
+    let want = format!("actor default/counter/a {inside}");
+    asked.check("called", &got, &(200, want));
+    for spoof in ["", "&spoof"] {
+        let path = format!("{}/caller{spoof}", asked.sdk.prefix);
+        let got = send(addr, "GET", &format!("/call?to=counter/a&path={path}")).await;
+        asked.check("front", &got, &(200, format!("200:front {inside}")));
+    }
+    let got = ask(addr, "GET", &at("unavailable"), "", b"").await;
+    let retry = got.all("retry-after").len();
+    let got = (got.status, retry, String::from_utf8(got.body).unwrap());
+    asked.check("unavailable", &got, &(500, 0, "internal error\n".into()));
 }
 
 /// Answers each request after a moment, with a header it has twice.
@@ -559,21 +616,11 @@ async fn exception_contract(lang: &str, wasm: &[u8]) {
 }
 
 /// A prebuilt component of another language, or `None` to skip.
-fn prebuilt(lang: &str, relative: &str) -> Option<Vec<u8>> {
+fn prebuilt(relative: &str) -> Option<Vec<u8>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(relative);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!(
-                "{lang}: {} not built; skipping (see its README or build.sh)",
-                path.display()
-            );
-            None
-        }
-        Err(e) => panic!("{lang}: {}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 const RUST: Sdk = Sdk {
@@ -605,18 +652,18 @@ const C: Sdk = Sdk {
 };
 const ZIG: Sdk = Sdk::new("zig");
 const D: Sdk = Sdk {
-    lacks: &["fails-log", "many-calls"],
+    lacks: &["fails-log", "many-calls", "caller"],
     ..Sdk::new("d")
 };
 const MOONBIT: Sdk = Sdk {
-    lacks: &["many-calls"],
+    lacks: &["many-calls", "caller"],
     ..Sdk::new("moonbit")
 };
 
 /// The behaviour script, for the guest at this path, if it is built.
 async fn behaviour_of(sdk: &Sdk, guest: &str) {
     let guest = format!("crates/wasmkeep-server/tests/guests/{guest}");
-    if let Some(wasm) = prebuilt(sdk.lang, &guest) {
+    if let Some(wasm) = prebuilt(&guest) {
         behaviour(sdk, &wasm).await;
     }
 }
@@ -637,7 +684,7 @@ async fn rust_sdk() {
 #[tokio::test(flavor = "multi_thread")]
 /// TypeScript on QuickJS, the default engine (`npm run build`).
 async fn typescript() {
-    if let Some(wasm) = prebuilt("ts", "examples/ts-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/ts-counter/counter.wasm") {
         counter_contract("typescript", &wasm).await;
         no_websocket(&TYPESCRIPT, &wasm).await;
     }
@@ -652,7 +699,7 @@ async fn typescript_sdk() {
 /// (`npm run build:starlingmonkey`).
 #[tokio::test(flavor = "multi_thread")]
 async fn typescript_starlingmonkey() {
-    if let Some(wasm) = prebuilt("ts", "examples/ts-counter/counter-starlingmonkey.wasm") {
+    if let Some(wasm) = prebuilt("examples/ts-counter/counter-starlingmonkey.wasm") {
         counter_contract("typescript-starlingmonkey", &wasm).await;
         no_websocket(&STARLINGMONKEY, &wasm).await;
     }
@@ -665,7 +712,7 @@ async fn typescript_starlingmonkey_sdk() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn c() {
-    if let Some(wasm) = prebuilt("c", "examples/c-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/c-counter/counter.wasm") {
         counter_contract("c", &wasm).await;
         no_websocket(&C, &wasm).await;
     }
@@ -681,7 +728,7 @@ async fn c_sdk() {
 #[tokio::test(flavor = "multi_thread")]
 async fn c_call_stack() {
     let guest = "crates/wasmkeep-server/tests/guests/c-stack/c_stack.wasm";
-    let Some(wasm) = prebuilt("c-stack", guest) else {
+    let Some(wasm) = prebuilt(guest) else {
         return;
     };
     let data = tempfile::tempdir().unwrap();
@@ -700,7 +747,7 @@ async fn c_call_stack() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn zig() {
-    if let Some(wasm) = prebuilt("zig", "examples/zig-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/zig-counter/counter.wasm") {
         counter_contract("zig", &wasm).await;
         no_websocket(&ZIG, &wasm).await;
     }
@@ -713,7 +760,7 @@ async fn zig_sdk() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn python() {
-    if let Some(wasm) = prebuilt("py", "examples/py-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/py-counter/counter.wasm") {
         exception_contract("python", &wasm).await;
         counter_contract("python", &wasm).await;
         no_websocket(&PYTHON, &wasm).await;
@@ -727,7 +774,7 @@ async fn python_sdk() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn go() {
-    if let Some(wasm) = prebuilt("go", "examples/go-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/go-counter/counter.wasm") {
         counter_contract("go", &wasm).await;
         no_websocket(&GO, &wasm).await;
     }
@@ -740,7 +787,7 @@ async fn go_sdk() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn d() {
-    if let Some(wasm) = prebuilt("d", "examples/d-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/d-counter/counter.wasm") {
         counter_contract("d", &wasm).await;
         no_websocket(&D, &wasm).await;
     }
@@ -855,7 +902,7 @@ async fn goose_stack() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn moonbit() {
-    if let Some(wasm) = prebuilt("moonbit", "examples/moonbit-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/moonbit-counter/counter.wasm") {
         exception_contract("moonbit", &wasm).await;
         counter_contract("moonbit", &wasm).await;
         no_websocket(&MOONBIT, &wasm).await;
@@ -870,7 +917,7 @@ async fn moonbit_sdk() {
 /// C# with componentize-dotnet (preview), straight on its bindings.
 #[tokio::test(flavor = "multi_thread")]
 async fn csharp() {
-    if let Some(wasm) = prebuilt("csharp", "examples/csharp-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/csharp-counter/counter.wasm") {
         counter_contract("csharp", &wasm).await;
     }
 }
@@ -879,7 +926,7 @@ async fn csharp() {
 /// source, on the Go SDK.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_standard() {
-    if let Some(wasm) = prebuilt("go-std", "examples/go-std-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/go-std-counter/counter.wasm") {
         counter_contract("go-std", &wasm).await;
         no_websocket(&GO_STANDARD, &wasm).await;
     }

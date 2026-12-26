@@ -226,6 +226,13 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 filter = 'binary(=typescript_to_rust_maps)'
 slow-timeout = { period = "60s", terminate-after = 6 }
 
+[[profile.default.overrides]]
+# Backups and restores that are cut off, or fail, at each of their requests in
+# turn: work for the processor alone, 60 to 96 s on a CI runner, and a third
+# more on a slow one.
+filter = 'package(wasmkeep-cli) & test(/^backup::tests::(sealed_restore|parallel)::/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Pull requests (ci.yml). The cluster suite is compiled twice, plain and
 # over mutual TLS (tests/cluster_over_tls.rs); the TLS copy differs only
 # where nodes talk to each other. A pull request runs it without the

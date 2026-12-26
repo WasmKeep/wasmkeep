@@ -26,13 +26,13 @@ use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// The server's URL, naming the address it answers on, and that address;
 /// `None` when the suite is not configured.
 fn server() -> Option<(String, SocketAddr)> {
-    let url = std::env::var("WASMKEEP_TEST_NATS_URL")
-        .ok()
-        .filter(|u| !u.is_empty())?;
+    let url = skips::var("WASMKEEP_TEST_NATS_URL")?;
     let (scheme, rest) = url.split_once("://").unwrap();
     let (user, host_port) = match rest.rsplit_once('@') {
         Some((u, h)) => (format!("{u}@"), h.trim_end_matches('/')),
@@ -53,10 +53,7 @@ macro_rules! server_or_skip {
     () => {
         match server() {
             Some(s) => s,
-            None => {
-                eprintln!("WASMKEEP_TEST_NATS_URL is not set: skipped");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -557,8 +554,9 @@ async fn a_cluster_list_reaches_the_server_that_answers() {
 async fn the_credentials_are_in_no_answer_or_metric() {
     let (url, at) = server_or_skip!();
     let rest = url.split_once("://").unwrap().1;
-    let Some((userinfo, _)) = rest.rsplit_once('@') else {
-        eprintln!("WASMKEEP_TEST_NATS_URL names no user: skipped");
+    let userinfo = rest.rsplit_once('@').map(|(user, _)| user);
+    skips::need(userinfo.is_some(), "a user in WASMKEEP_TEST_NATS_URL");
+    let Some(userinfo) = userinfo else {
         return;
     };
     let (user, password) = userinfo.split_once(':').unwrap();

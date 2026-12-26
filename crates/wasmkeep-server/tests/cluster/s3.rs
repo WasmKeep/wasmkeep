@@ -4,8 +4,7 @@ use futures_util::{FutureExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 
 pub(super) async fn run(name: &str, test: impl AsyncFnOnce(Arc<dyn ObjectStore>)) {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping S3 {name}");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let s3 = object_store::aws::AmazonS3Builder::from_env()

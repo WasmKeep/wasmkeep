@@ -37,10 +37,12 @@ use wasmkeep_server::{ActorConfig, ActorService};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// The cluster's nodes; `None` when the suite is not configured.
 fn cluster() -> Option<Vec<SocketAddr>> {
-    let list = std::env::var("WASMKEEP_TEST_REDIS_CLUSTER").ok()?;
+    let list = skips::var("WASMKEEP_TEST_REDIS_CLUSTER")?;
     Some(
         list.split(',')
             .map(|n| {
@@ -57,10 +59,7 @@ macro_rules! cluster_or_skip {
     () => {
         match cluster() {
             Some(c) => c,
-            None => {
-                eprintln!("WASMKEEP_TEST_REDIS_CLUSTER is not set: skipped");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -670,11 +669,10 @@ fn run(cmd: &str, port: u16) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_primary_killed_inside_atomic_blocks_never_answers_a_part() {
     let nodes = cluster_or_skip!();
-    let (Ok(kill), Ok(restart)) = (
-        std::env::var("WASMKEEP_TEST_REDIS_CLUSTER_KILL"),
-        std::env::var("WASMKEEP_TEST_REDIS_CLUSTER_START"),
+    let (Some(kill), Some(restart)) = (
+        skips::var("WASMKEEP_TEST_REDIS_CLUSTER_KILL"),
+        skips::var("WASMKEEP_TEST_REDIS_CLUSTER_START"),
     ) else {
-        eprintln!("WASMKEEP_TEST_REDIS_CLUSTER_KILL and _START are not set: skipped");
         return;
     };
     let dir = tempfile::tempdir().unwrap();

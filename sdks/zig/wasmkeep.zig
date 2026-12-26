@@ -399,7 +399,57 @@ pub const Request = struct {
         const v = c.wk_request_header(self.raw, name) orelse return null;
         return std.mem.span(v);
     }
+
+    /// Who sent the request, as the node says in `x-wasmkeep-caller`:
+    ///
+    /// ```zig
+    /// if (req.caller() != .front) return wk.reply(403, "forbidden\n", .{});
+    /// ```
+    ///
+    /// Only the node sets that header: it takes away any that a client sends, and
+    /// any that an actor sets on a call. A class that is `internal` is not
+    /// reached from outside at all.
+    pub fn caller(self: *Request) Caller {
+        const who = c.wk_get_caller(self.raw);
+        return switch (who.from) {
+            c.WK_FROM_FRONT => .front,
+            c.WK_FROM_ACTOR => .{ .actor = .{
+                .tenant = std.mem.span(who.address.tenant),
+                .class = std.mem.span(who.address.class_name),
+                .name = std.mem.span(who.address.name),
+            } },
+            else => .outside,
+        };
+    }
+
+    /// The request's authority: the client's `Host`, or null. Behind a proxy,
+    /// the client's only if the proxy passes it. The client chooses it and the
+    /// node does not check it: escape it where it goes, and hold it against the
+    /// names you serve before you trust it.
+    pub fn host(self: *Request) ?[]const u8 {
+        return std.mem.span(c.wk_host(self.raw) orelse return null);
+    }
+
+    /// `https` when the first `X-Forwarded-Proto` value is `https`, else `http`.
+    /// A client can send that header too: the answer is as good as the proxy in
+    /// front of the node, which must replace it. Use it to build links and
+    /// redirects, never to decide what a request may do.
+    pub fn scheme(self: *Request) []const u8 {
+        return std.mem.span(c.wk_scheme(self.raw));
+    }
 };
+
+/// Who sent a request: a client (or anything that the node does not vouch for),
+/// the app's front, or another actor of the app, by its address.
+pub const Caller = union(enum) { outside, front, actor: Address };
+
+/// The answer for a call that failed just now (it reads `lastErrorKind`): 503 with
+/// `Retry-After: 1` for `failed` and `timeout` (busy, overloaded or unreachable,
+/// or out of time: trying again may work), 500 for anything else. The body says
+/// nothing of the cause: that is for your log, not for the client.
+pub fn unavailable() Response {
+    return c.wk_unavailable();
+}
 
 pub const Response = c.wk_response;
 

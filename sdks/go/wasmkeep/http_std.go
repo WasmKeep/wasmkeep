@@ -128,6 +128,9 @@ func incoming(req *http.IncomingRequest) *Request {
 	if p := req.PathWithQuery(); p.IsSome() {
 		r.Path = p.Some()
 	}
+	if a := req.Authority(); a.IsSome() {
+		r.authority = a.Some()
+	}
 	headers := req.Headers()
 	for _, e := range headers.Entries() {
 		r.Headers = append(r.Headers, [2]string{e.F0, string(e.F1)})

@@ -565,14 +565,7 @@ fn files_wasm(file: &str) -> Option<Vec<u8>> {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/guests")
         .join(file);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!("{} not built; skipping", path.display());
-            None
-        }
-        Err(e) => panic!("{}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 const INVALID_KEY: &str = "err:invalid-key: an empty segment";

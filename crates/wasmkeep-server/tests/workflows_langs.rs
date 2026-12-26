@@ -23,6 +23,8 @@ use wasmkeep_server::{ActorConfig, ActorEnv, ActorService};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// The Rust classes, built once per test binary: (class, wasm file stem).
 const RUST: [(&str, &str); 2] = [
@@ -51,17 +53,7 @@ fn prebuilt(example: &str, file: &str) -> Option<Vec<u8>> {
         .join("../../examples")
         .join(example)
         .join(file);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!(
-                "{example}: {} not built; skipping (see its README)",
-                path.display()
-            );
-            None
-        }
-        Err(e) => panic!("{example}: {}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 /// A node with `orders` and `ledger`, and `app` as class `app`.

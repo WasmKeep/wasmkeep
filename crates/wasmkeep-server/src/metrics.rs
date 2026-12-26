@@ -1911,10 +1911,11 @@ pub(crate) const FRONT_CALL_OUTCOMES: [&str; 4] = ["ok", "busy", "timeout", "fai
 /// [`crate::ActorService::not_ready`], of the cluster's readiness and the
 /// words of a stopped node. A reason not listed here is still rendered
 /// while it holds; a test keeps the list complete.
-pub(crate) const NOT_READY_REASONS: [&str; 26] = [
+pub(crate) const NOT_READY_REASONS: [&str; 27] = [
     "shutting down",
     "checking that no other process runs with this node id",
     "another process runs with this node id",
+    "another process wrote this node's lease while it started",
     "this node was fenced",
     "this node's lease was released by another process",
     "this node's lease object was deleted",

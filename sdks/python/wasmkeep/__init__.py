@@ -29,6 +29,7 @@ import json as _json
 import sys as _sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from ._request import ActorAddress, Caller, caller, host, scheme
 from .headers import Headers, HeadersInit, first_values, pairs_of, response_pairs
 
 # componentize-py generates these two modules into the component: they exist
@@ -89,6 +90,7 @@ __all__ = [
     "ActorAddress",
     "CallError",
     "CallResponse",
+    "Caller",
     "Headers",
     "Request",
     "Response",
@@ -96,15 +98,19 @@ __all__ = [
     "actors",
     "aggregate",
     "alarms",
+    "caller",
     "directory",
     "env",
+    "host",
     "http",
     "json",
     "kv",
     "queue",
+    "scheme",
     "shard",
     "sockets",
     "storage",
+    "unavailable",
     "workflow",
 ]
 
@@ -268,19 +274,6 @@ def _kebab(name: str) -> str:
     return "".join("-" + c.lower() if c.isupper() else c for c in tag).lstrip("-")
 
 
-class ActorAddress:
-    """An actor's address. Within a tenant, `f"{class_name}/{name}"` is what
-    `actors.call` takes."""
-
-    def __init__(self, tenant: str, class_name: str, name: str):
-        self.tenant = tenant
-        self.class_name = class_name
-        self.name = name
-
-    def __repr__(self) -> str:
-        return f"ActorAddress({self.tenant!r}, {self.class_name!r}, {self.name!r})"
-
-
 def _call_request(
     method: str = "GET", path: str = "/", headers: Optional[HeadersInit] = None, body: Union[str, bytes] = b""
 ):
@@ -411,6 +404,8 @@ class Request:
             method.value if isinstance(method, Method_Other) else type(method).__name__.split("_", 1)[1].upper()
         )
         self.path: str = incoming.path_with_query() or "/"
+        # The client's `Host` (see `host`); None without one.
+        self.authority: Optional[str] = incoming.authority()
         # Every header in the order received, repeats included.
         fields = incoming.headers()
         try:
@@ -461,6 +456,16 @@ class Response:
 def json(value: Any, status: int = 200) -> Response:
     """A JSON response."""
     return Response(_json.dumps(value), status, {"content-type": "application/json"})
+
+
+def unavailable(error: BaseException) -> Response:
+    """The answer for a call that failed: 503 with `Retry-After: 1` for a
+    `CallError` of kind `failed` or `timeout` (busy, overloaded or unreachable,
+    or out of time: trying again may work), 500 for anything else. The body says
+    nothing of the cause: that is for your log, not for the client."""
+    if isinstance(error, CallError) and error.kind in ("failed", "timeout"):
+        return Response("unavailable, retry\n", 503, {"retry-after": "1"})
+    return Response("internal error\n", 500)
 
 
 class _IncompleteBody(Exception):

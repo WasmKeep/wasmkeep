@@ -362,6 +362,8 @@ test("handleDelivery answers one outcome per message", () => {
     headers: { "content-type": "text/plain" },
     body: "deliveries come from queue actors\n",
   });
+  const empty = request("POST", queue.DELIVER_PATH, { "x-wasmkeep-caller": "" }, encodeMessages(batch));
+  assert.equal((queue.handleDelivery(empty, () => "ack") as { status: number }).status, 403);
   const garbage = request("POST", queue.DELIVER_PATH, { "x-wasmkeep-caller": "q" }, Uint8Array.of(1, 2, 3));
   assert.deepEqual(queue.handleDelivery(garbage, () => "ack"), {
     status: 400,

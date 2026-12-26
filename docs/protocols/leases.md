@@ -228,7 +228,10 @@ What may happen during the wait:
   date plus twice the skew.
 - **A fence that names this very process** stops the start. An instance never
   writes `live` again after its own end.
-- **Any other change** is another writer. The start stops and says which.
+- **Any other change** is another writer. The start stops and says which. If the
+  lease was written `live`, it says both that it can be: a process that runs, or the
+  last write of one that was killed, landing late. One read cannot tell them apart.
+  The next start waits its whole time again and passes if it was the late write.
 
 A date becomes a wait once. The wall clock is read before the clock that nobody
 sets, so a process that stands still between the two waits longer, not less.
@@ -683,6 +686,7 @@ another broken promise. This shows that it can see the fault.
 | --- | --- | --- |
 | The bucket ignores conditional writes | The node does not start | `a_bucket_that_ignores_conditional_writes_is_refused` |
 | A second process with a running node's id | It takes nothing and stops | `a_second_node_with_a_live_nodes_id_runs_nothing`, `a_second_process_with_a_live_node_id_takes_no_lease` |
+| The last write of a killed process lands during the next one's start check | That start ends and says so; the next one passes | `a_late_write_of_a_killed_process_is_not_called_a_twin_for_sure` |
 | Two processes with one id start together | One stops | `a_twin_started_at_the_same_moment_is_found_while_running` |
 | No lease under the id: it may have been deleted while its process ran | The start waits ttl plus grace | `a_new_node_id_waits_ttl_plus_grace_too` |
 | A restarted node reads the old process's body again | Not another process; the node goes on | `a_predecessors_body_read_after_a_restart_is_not_a_twin`, `only_the_replaced_writers_past_is_not_a_twin` |

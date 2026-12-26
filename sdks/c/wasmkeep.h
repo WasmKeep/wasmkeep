@@ -279,6 +279,36 @@ wk_bytes wk_request_body(wk_request *req);
 /* A header's value (NUL-terminated), or NULL. Names are lowercase. */
 const char *wk_request_header(wk_request *req, const char *name);
 
+typedef enum wk_origin {
+  WK_FROM_OUTSIDE, /* a client, or anything that the node does not vouch for */
+  WK_FROM_FRONT,   /* the app's front */
+  WK_FROM_ACTOR    /* another actor of the app: `address` is its own */
+} wk_origin;
+typedef struct wk_caller {
+  wk_origin from;
+  wk_address address; /* for WK_FROM_ACTOR, until the handler returns; else NULLs */
+} wk_caller;
+/* Who sent the request, as the node says in x-wasmkeep-caller:
+ *
+ *     if (wk_get_caller(req).from != WK_FROM_FRONT) return wk_reply(403, "forbidden\n");
+ *
+ * Only the node sets that header: it takes away any that a client sends, and any
+ * that an actor sets on a call. A class that is `internal` is not reached from
+ * outside at all. */
+wk_caller wk_get_caller(wk_request *req);
+
+/* The request's authority: the client's Host, or NULL. Behind a proxy, the
+ * client's only if the proxy passes it. The client chooses it and the node does
+ * not check it: escape it where it goes, and hold it against the names you serve
+ * before you trust it. Lives until the handler returns. */
+const char *wk_host(wk_request *req);
+
+/* "https" when the first X-Forwarded-Proto value is https, else "http". A client
+ * can send that header too: the answer is as good as the proxy in front of the
+ * node, which must replace it. Use it to build links and redirects, never to
+ * decide what a request may do. */
+const char *wk_scheme(wk_request *req);
+
 typedef struct wk_response {
   uint16_t status;
   const char *content_type; /* NULL: text/plain; charset=utf-8 */
@@ -368,6 +398,12 @@ void wk_http_fetch_all(const wk_http_request *requests, size_t count, wk_http_re
 const char *wk_http_header(const wk_http_response *response, const char *name);
 
 void wk_http_response_free(wk_http_response *response);
+
+/* The answer for a call that failed just now (it reads wk_error_kind): 503 with
+ * Retry-After: 1 for failed and timeout (busy, overloaded or unreachable, or out
+ * of time: trying again may work), 500 for anything else. The body says nothing
+ * of the cause: that is for your log, not for the client. */
+wk_response wk_unavailable(void);
 
 /* -------------------------------------------------------------- hooks */
 

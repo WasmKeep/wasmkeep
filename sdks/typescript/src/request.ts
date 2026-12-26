@@ -70,7 +70,9 @@ function first(req: ActorRequest, name: string): string | undefined {
 function decodeName(s: string): string | undefined {
   if (/%(?![0-9a-fA-F]{2})/.test(s)) return undefined;
   try {
-    return decodeURIComponent(s);
+    const name = decodeURIComponent(s);
+    // The host names no actor with a NUL, at which a C string would end.
+    return name.includes("\0") ? undefined : name;
   } catch {
     return undefined;
   }
@@ -118,7 +120,8 @@ export function host(req: ActorRequest): string | undefined {
  * links and redirects, never to decide what a request may do. */
 export function scheme(req: ActorRequest): "http" | "https" {
   const v = first(req, "x-forwarded-proto");
-  return v !== undefined && v.split(",")[0].trim().toLowerCase() === "https" ? "https" : "http";
+  // Spaces and tabs alone: `trim` takes a byte order mark, and more, away.
+  return v !== undefined && /^[ \t]*https[ \t]*$/i.test(v.split(",")[0]) ? "https" : "http";
 }
 
 /** The answer for a call that failed: `503` with `Retry-After: 1` for

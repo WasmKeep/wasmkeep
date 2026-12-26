@@ -44,6 +44,12 @@
   place of `markers`, whose per-actor markers no app of 0.19 has.
 - **`wasmkeep_node_lease_removals_total` has no `outcome="blocked"` any more:** nothing blocks the
   removal of a released lease now. Take it out of a dashboard or an alert that names it.
+- **`cluster verify` ends with 3, not 0, while writes that a `peer-held` actor acknowledged may be on the
+  disk of a live witness only,** and `whole` is false in `--json`. With 0, a script could take the data
+  directories for spare and lose them. Each line says whether the witness brings the writes into the bucket
+  by itself (from 0.19.1, within some minutes) or needs a request. A job that alerts on any code but 0
+  should run again some minutes later before it does so for a 3
+  ([exit codes](../deploy/operating.md#2-a-cluster-verify)).
 - **An expiry of 0 ms expires a key at once in Go, D and MoonBit too,** as in the other SDKs; it was
   dropped, and the key then never expired. In Go, `kv.PutOptions.TTLMs` is a pointer now: write
   `kv.TTL(60_000)`, or nothing for a key that stays.
@@ -122,6 +128,14 @@
   `wk_call_many`, `wk.callMany`; at most 16), as Rust and TypeScript do. Their listing of a sharded map
   asks 16 shards at once with it, instead of one after the other
   ([#1068](https://github.com/WasmKeep/wasmkeep/issues/1068)).
+- **Python, Go, C and Zig say who called an actor** (`caller(req)`, `req.Caller()`, `wk_get_caller(req)`,
+  `req.caller()`), as Rust and TypeScript do: the app's front, another actor by its address, or outside.
+  With it `host`, `scheme` and `unavailable`, the answer to a call that failed
+  ([who called](../reference/api.md#who-called)). An actor no longer has to read the header by hand to
+  decide who may do what.
+- What Rust, TypeScript, Python, Go, C or Zig lacks although another of them has it is
+  [one list](../reference/api.md#what-an-sdk-does-not-have) now, whole modules included, each with its
+  issue or its reason.
 - The client of a sharded map says under which version of the map a request was answered in Go, C and Zig
   too (`LastAnswered().Version`, `wk_kv_map_last_answered`, `lastAnswered`). In Go, make it with
   `kv.NewMap(class, map, wasmkeep.Actors)`: `kv.NewMapped` still works, asks one shard after the other and
@@ -154,6 +168,10 @@
 
 ### Fixed
 
+- An empty `x-wasmkeep-caller` counts as no caller in every SDK's queue consumer, database, workflow and store,
+  as it did in Go. The node never sends one, so no request is answered otherwise today.
+- `scheme` in TypeScript took a byte order mark or a no-break space before `https` away, and Rust the latter; both
+  leave only spaces and tabs out now, and answer `http`.
 - **With several apps in one process, a restart answers no visitor with `503` while the second app still
   starts:** the public port opens once every app has started, or failed to, and until then a balancer
   tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not
@@ -178,3 +196,9 @@
   a line at `info` now, and a warning when the write before it had failed too.
   `wasmkeep_node_lease_conflicts_total{found}` counts what the node found
   ([metrics](../monitoring.md#metrics)).
+- **A start no longer claims that another process runs with its node id when it cannot know.** After a
+  `SIGKILL`, a lease write that the dead process had sent can reach the bucket seconds later, and the next
+  start took it for a second process. It says both now, that the next start checks again for about 15 s,
+  and that you have to act only if that one ends the same way. The reason in `/_wasmkeep/ready`, in
+  `wasmkeep_not_ready` and in the exit line is new for this case: `another process wrote this node's lease while it started`
+  ([node not ready](../troubleshooting.md#node-not-ready)).

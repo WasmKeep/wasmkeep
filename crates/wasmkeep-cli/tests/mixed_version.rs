@@ -27,14 +27,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+
 use std::path::PathBuf;
 use std::process::Command;
 
 #[test]
 #[ignore = "downloads the previous release and runs three nodes for minutes: scripts/mixed-version.sh"]
 fn mixed_version_cluster() {
-    if std::env::var_os("WASMKEEP_MIXED_VERSION").is_none() {
-        eprintln!("skipped: set WASMKEEP_MIXED_VERSION=1 to run scripts/mixed-version.sh");
+    if skips::var("WASMKEEP_MIXED_VERSION").is_none() {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

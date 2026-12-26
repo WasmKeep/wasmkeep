@@ -568,12 +568,13 @@ async fn a_second_process_with_a_live_node_id_takes_no_lease() {
     let second = fast_node("a", &store);
     let why = second.identity().await.unwrap_err();
     assert!(
-        why.starts_with("another process runs with this node id: ") && why.contains("node a"),
+        why.starts_with("another process wrote this node's lease while it started: ")
+            && why.contains("node a"),
         "{why}"
     );
     assert_eq!(
         second.not_ready(),
-        Some("another process runs with this node id")
+        Some("another process wrote this node's lease while it started")
     );
     // Its leases would read as the first's: it takes none.
     let other = ActorAddress::new("t", "c", "y").unwrap();
@@ -582,6 +583,43 @@ async fn a_second_process_with_a_live_node_id_takes_no_lease() {
         Err(OwnershipError::Refused(_))
     ));
     drop(hold);
+}
+
+/// The last write of a killed process lands during the start check of the
+/// next one. That start cannot tell it from a process that runs: it ends,
+/// saying both, that the next one waits again, and when somebody has to
+/// act. The next start waits its whole time again, and passes.
+#[tokio::test]
+async fn a_late_write_of_a_killed_process_is_not_called_a_twin_for_sure() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let key = StorePath::from("nodes/a");
+    let written = now_ms();
+    let body = |at| node_lease_body("a", "live", "cafe", at);
+    store.put(&key, body(written).into()).await.unwrap();
+    let next = fast_node("a", &store);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    store.put(&key, body(written + 1).into()).await.unwrap();
+    let landed = std::time::Instant::now();
+    let why = next.identity().await.unwrap_err();
+    assert!(
+        why.starts_with("another process wrote this node's lease while it started: "),
+        "{why}"
+    );
+    for said in [
+        "another process runs with this node id, or the one before was killed",
+        "the next one checks again for about 2 s",
+        "If it ends the same way",
+    ] {
+        assert!(why.contains(said), "{said}: {why}");
+    }
+    assert_eq!(
+        next.not_ready(),
+        Some("another process wrote this node's lease while it started")
+    );
+    drop(next);
+    let again = fast_node("a", &store);
+    again.identity().await.unwrap();
+    assert!(landed.elapsed() >= Duration::from_millis(1_200));
 }
 
 #[tokio::test]

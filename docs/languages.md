@@ -243,12 +243,19 @@ Among them:
 - The client of a [big room](designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
   publishes and reads the history with the same bytes and errors. Not in D and MoonBit; the front that
   lets browsers join is Rust or TypeScript.
+- Who sent a request is the app's front, another actor by its address, or outside. What a client says of
+  itself in the caller's header never counts: the node takes it away, and a value the node would not send
+  is outside. Not in D and MoonBit.
 - An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.
 
-What an SDK does not have yet, although another one does, is listed with its issue in
-[`sdks/gaps.txt`](../sdks/gaps.txt), or CI fails.
+Not every SDK has everything yet. What Rust, TypeScript, Python, Go, C or Zig lacks although another of
+them has it is in [one list](reference/api.md#what-an-sdk-does-not-have), each with its issue or the reason
+why it is not planned. CI fails when a host function, a module or a shared test file of one SDK is missing
+in another and is not in that list. It does not compare the functions inside a module that both have, but for
+those in the [tables of the clients](reference/api.md#the-clients). D and MoonBit have less:
+their rows in [the table](#which-language-to-use) say what.
 
 ## Component sizes
 

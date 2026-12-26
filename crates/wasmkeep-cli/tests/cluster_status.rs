@@ -6,6 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,8 +89,7 @@ async fn finalized(store: &Arc<dyn ObjectStore>, prefix: &str) {
 
 #[test]
 fn status_reads_nodes_and_deploys_from_the_bucket() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let prefix = format!("cluster-status-{}-{}", std::process::id(), now_ms());
@@ -200,8 +202,7 @@ fn wasmkeep(args: &[&str]) -> Output {
 #[test]
 fn drain_and_move_requests_reach_the_bucket() {
     use wasmkeep_cluster::control;
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let prefix = format!("cluster-control-{}-{}", std::process::id(), now_ms());
@@ -425,8 +426,7 @@ fn wasmkeep_with_stdin(args: &[&str], stdin: &[u8]) -> Output {
 /// change and a reset after a lost key.
 #[test]
 fn secrets_round_trip_through_the_bucket() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let prefix = format!("secrets-{}-{}", std::process::id(), now_ms());

@@ -20,6 +20,8 @@ use wasmkeep_server::{Access, ActorConfig, ActorService};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 const ROOM: [&str; 5] = ["room", "pusher", "edge", "directory", "relay"];
 
@@ -96,13 +98,8 @@ async fn answers(lang: &str, guest: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/guests")
         .join(guest);
-    let wasm = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!("{lang}: {} not built; skipping", path.display());
-            return;
-        }
-        Err(e) => panic!("{lang}: {}: {e}", path.display()),
+    let Some(wasm) = skips::built(&path) else {
+        return;
     };
     let data = tempfile::tempdir().unwrap();
     let node = start(data.path(), &wasm).await;

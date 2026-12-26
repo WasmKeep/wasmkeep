@@ -1,7 +1,7 @@
 // The behaviour script's routes (/sdk/...): what every SDK must answer
 // alike. crates/wasmkeep-server/tests/languages.rs holds the answers; the
 // guests of the other languages have the same routes.
-import { CallError, SqlError, actors, alarms, env, http, kv, sockets, storage, type ActorRequest, type ActorResponse } from "@wasmkeep/sdk";
+import { CallError, SqlError, actors, alarms, caller, env, host, http, kv, scheme, sockets, storage, unavailable, type ActorRequest, type ActorResponse } from "@wasmkeep/sdk";
 
 /** Bytes the SDK handed out: the app's own `Uint8Array` on every engine. */
 export function bytes(v: unknown): Uint8Array {
@@ -196,6 +196,20 @@ export function script(req: ActorRequest, route: string, url: string): ActorResp
       return sockets.trySend(999999n, "x");
     case "why":
       return String(storage.query("SELECT v FROM t WHERE k = 'why'")[0]?.v ?? "nothing");
+    case "caller": {
+      const who = caller(req);
+      const from = who.kind === "actor" ? `actor ${who.address.tenant}/${who.address.class}/${who.address.name}` : who.kind;
+      return `${from} ${host(req)} ${scheme(req)}`;
+    }
+    // What another actor reads of this one, which gives itself out as the front.
+    case "called":
+      return actors.call("counter/other", { path: "/sdk/caller", headers: { "x-wasmkeep-caller": "default/_front/main" } }).text();
+    case "unavailable":
+      try {
+        return actors.call("nowhere/x").text();
+      } catch (e) {
+        return unavailable(e);
+      }
     case "zero":
       return zero(url);
     case "first":

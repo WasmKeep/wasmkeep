@@ -7,6 +7,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
 mod support;
 
 use std::io::{Read, Write};
@@ -86,8 +88,7 @@ impl Drop for Killed {
 
 #[test]
 fn rules_and_config_travel_with_deploys() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let now = SystemTime::now()
@@ -238,8 +239,7 @@ fn current(bucket: &str, prefix: &str, app: &str) -> String {
 /// deploys and starts.
 #[test]
 fn apps_of_a_tenant_share_a_prefix_and_old_currents_are_refused() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let now = SystemTime::now()
@@ -294,8 +294,7 @@ fn apps_of_a_tenant_share_a_prefix_and_old_currents_are_refused() {
 /// serving its rules.
 #[test]
 fn a_deploy_from_the_file_is_the_file() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let now = SystemTime::now()
@@ -449,8 +448,7 @@ fn url_prefix(url: &str) -> String {
 /// sequence alone; a rollback names the versions it went from and to.
 #[test]
 fn nodes_start_before_the_first_deploy_and_deploys_say_what_they_did() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let now = SystemTime::now()
@@ -550,8 +548,7 @@ fn nodes_start_before_the_first_deploy_and_deploys_say_what_they_did() {
 #[test]
 fn an_app_below_the_oldest_floor_is_refused_alone() {
     use object_store::{ObjectStoreExt as _, path::Path as Key};
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let now = SystemTime::now()

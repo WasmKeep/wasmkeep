@@ -25,7 +25,7 @@ every SDK manifest carries (`scripts/check-versions.py`).
 ## What CI must pass
 
 Every push to `main` or to a `release/**` branch runs the full suite but
-macOS: the tests on Linux x86_64 (ten shards) and arm64 (four shards), the
+macOS: the tests on Linux x86_64 (ten shards) and arm64 (six shards), the
 cluster suites as the next minor release, the simulations, the advisories,
 every language, the S3 suites and the PostgreSQL suites. The
 CI job `full suite` passes when every one of those jobs passed (a skipped
@@ -63,6 +63,18 @@ cancelled by a later merge: the commit's own full suite is waited for
 then. Any other change, a single line of code or a hand edit beside the
 bump, gets the rule above. The push still runs the commit's full suite;
 nothing waits for it.
+
+A test that needs a component built before, a server or a program passes
+without it, and says so to CI: `full suite` fails when a test did all of its
+work in no job (`scripts/check-skips.py`). `scripts/skips.txt` holds the
+exceptions, each with its reason; macOS and the nightly do not count.
+
+Five tests of the TypeScript rooms, at the default CPU budget, depend on the
+speed of the machine, so no CI run has them. **For a minor release** (X.Y.0),
+the maintainer who makes it runs them once, on an idle workstation, after the
+release pull request is merged and before `release.sh tag`:
+`./scripts/check.sh --full` does it. The result goes in a comment on that pull
+request.
 
 The tests on macOS run nightly and when CI is started by hand. They are
 not part of `full suite` and do not gate a release: macOS is no release

@@ -12,7 +12,11 @@ use wasmkeep_cluster::takeover::Awaited;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
     /// The node is live.
-    Live,
+    Live {
+        /// Whether the version it says it runs brings such writes into the
+        /// bucket by itself (0.19.1); `false` if it does not say.
+        by_itself: bool,
+    },
     /// It is live, with another store than the one the actor waits for: it came
     /// back without its data directory.
     Replaced,
@@ -42,10 +46,13 @@ impl Heard {
             return Self::Unknown;
         };
         if is_live(&lease, now_ms) {
-            let store = NodeInfo::decode(body).and_then(|node| node.witness_store);
+            let node = NodeInfo::decode(body);
+            let store = node.as_ref().and_then(|node| node.witness_store);
             return match store {
                 Some(store) if store.0 != awaited.store.0 => Self::Replaced,
-                _ => Self::Live,
+                _ => Self::Live {
+                    by_itself: node.is_some_and(|node| brings_home(&node.version)),
+                },
             };
         }
         Self::Gone {
@@ -53,6 +60,16 @@ impl Heard {
             fenced: lease.state == NodeState::Fenced,
         }
     }
+}
+
+/// Whether a node of `version` brings the writes that only its witness store
+/// has into the bucket without a call for the actor: from 0.19.1.
+fn brings_home(version: &str) -> bool {
+    let mut parts = version
+        .split(['.', '-', '+'])
+        .map_while(|part| part.parse::<u64>().ok());
+    let mut next = || parts.next().unwrap_or(0);
+    (next(), next(), next()) >= (0, 19, 1)
 }
 
 /// Whether a node whose lease says `lease` is live at `now_ms`.
@@ -108,22 +125,47 @@ impl Waiting {
     /// or came back without the store. `None` if its lease was not read.
     pub fn down(&self) -> Option<bool> {
         match self.witness {
-            Heard::Live => Some(false),
+            Heard::Live { .. } => Some(false),
             Heard::Replaced | Heard::Gone { .. } | Heard::Absent => Some(true),
             Heard::Unknown => None,
         }
+    }
+
+    /// Whether the witness, which is live, brings the writes into the bucket
+    /// without a request for the actor: not if it runs an older version, nor
+    /// for a name so long that the keys hold a digest of it.
+    pub fn comes_home(&self) -> bool {
+        let named = || {
+            let name = self.actor.split_once('/').map_or("", |(_, name)| name);
+            wasmkeep_storage::decode_segment(&wasmkeep_storage::encode_segment(name)).is_some()
+        };
+        self.witness == Heard::Live { by_itself: true } && named()
     }
 
     /// Why, for whom, since when, and what ends it.
     pub fn text(&self, now_ms: u64, bucket: &str) -> String {
         let node = self.awaited.node.as_str();
         let heard = match &self.witness {
-            Heard::Live => {
-                format!(
-                    "{node} is live: the next request for the actor ends the wait. From 0.19.1 \
-                     {node} ends it by itself, within some minutes: if the actor is still here \
-                     then, look at wasmkeep_witness_owed_oldest_seconds and at the log of {node}"
-                )
+            Heard::Live { .. } => {
+                let ends = if self.comes_home() {
+                    format!(
+                        "and brings them into the bucket by itself: about a minute after the \
+                         actor's own node was given up, some minutes if there are many. If the \
+                         actor is still named after 15 minutes, look at \
+                         wasmkeep_witness_owed_oldest_seconds and at the log of {node}. A request \
+                         for the actor does it at once"
+                    )
+                } else {
+                    "but does not bring them into the bucket by itself (it runs a version before \
+                     0.19.1, or the actor's name is too long): send the actor one request"
+                        .to_owned()
+                };
+                return format!(
+                    "{} waits for its witness {node}: the last writes acknowledged before its own \
+                     node stopped may be on {node}'s disk only. {node} is live, {ends}. Keep its \
+                     data directory until the actor is no longer named here",
+                    self.actor
+                );
             }
             Heard::Replaced => format!(
                 "{node} is live, with another witness store: it started without its old data \
@@ -152,7 +194,7 @@ impl Waiting {
     /// For scripts.
     pub fn to_json(&self) -> Value {
         let (live, written) = match &self.witness {
-            Heard::Live | Heard::Replaced => (Some(true), None),
+            Heard::Live { .. } | Heard::Replaced => (Some(true), None),
             Heard::Gone { written_at_ms, .. } => (Some(false), Some(*written_at_ms)),
             Heard::Absent => (Some(false), None),
             Heard::Unknown => (None, None),
@@ -164,6 +206,7 @@ impl Waiting {
             "store": store_id(&self.awaited),
             "generation": self.awaited.generation,
             "witness_live": live,
+            "comes_home": self.comes_home(),
             "witness_store_replaced": self.witness == Heard::Replaced,
             "witness_lease_written_ms": written,
         })

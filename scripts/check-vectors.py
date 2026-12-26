@@ -75,7 +75,7 @@ def gaps(text):
             continue
         if fields[0] == 'gap' and len(fields) > 3:
             names[fields[1]] = (fields[2], ' '.join(fields[3:]))
-            if not re.fullmatch(r'#[1-9][0-9]*|not-planned', fields[2]):
+            if not re.fullmatch(r'#[1-9][0-9]*|not-planned|if-asked', fields[2]):
                 problems.append(f'sdks/gaps.txt:{number}: gap {fields[1]} needs an open issue: "{" ".join(fields[3:])}"')
         elif fields[0] == 'vectors' and len(fields) > 3:
             for language in fields[2].split(','):

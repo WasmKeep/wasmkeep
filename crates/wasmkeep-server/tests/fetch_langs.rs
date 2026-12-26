@@ -29,6 +29,8 @@ use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 fn rust_guest() -> Vec<u8> {
     guests::build_guest("tests/guests/test-actor", "test_actor")
@@ -65,14 +67,7 @@ fn prebuilt(dir: &str, file: &str) -> Option<Vec<u8>> {
         .join("tests/guests")
         .join(dir)
         .join(file);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!("{} not built; skipping", path.display());
-            None
-        }
-        Err(e) => panic!("{}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 /// A plain HTTP server on 127.0.0.1:

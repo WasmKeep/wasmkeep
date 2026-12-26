@@ -179,8 +179,8 @@ async fn the_files_of_a_sealed_app_are_private_whatever_the_default_rights() {
     for there in [false, true] {
         let parent = dir.path().join(format!("{there}"));
         std::fs::create_dir(&parent).unwrap();
-        if !crate::default_rights::open_to_all(&parent) {
-            eprintln!("skipped: no default rights on this file system");
+        let open = crate::default_rights::open_to_all(&parent);
+        if !crate::skips::need(open, "a file system with default rights") {
             return;
         }
         let (out, state) = (parent.join("out"), parent.join("state"));

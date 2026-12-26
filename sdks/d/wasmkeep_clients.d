@@ -521,7 +521,7 @@ bool isDelivery(ref const Request req) => req.method == "POST" && req.path == de
 /// when a duplicate delivery would matter.
 Response handleDelivery(alias handle)(ref Request req) {
     auto caller = req.header(callerHeader);
-    if (caller is null) return replyText(403, "deliveries come from queue actors\n");
+    if (caller.length == 0) return replyText(403, "deliveries come from queue actors\n");
     const(ubyte)[] body;
     QueueMessage[] messages;
     if (!req.readBody(body) || !decodeMessages(body, &arena, messages))

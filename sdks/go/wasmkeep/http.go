@@ -17,10 +17,11 @@ type Request struct {
 
 	// src is a live request's body, read on first use; nil once the
 	// handler returned, and in [NewRequest]'s requests.
-	src      bodySource
-	body     []byte
-	bodyErr  error
-	bodyRead bool
+	src       bodySource
+	authority string
+	body      []byte
+	bodyErr   error
+	bodyRead  bool
 }
 
 // Header is the first value of the header name (any case), or "".

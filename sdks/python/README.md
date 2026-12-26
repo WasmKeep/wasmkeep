@@ -127,6 +127,8 @@ plain values.
 | `alarms.set(at_ms)`, `alarms.get()`, `alarms.clear()` | The actor's single alarm, in ms since the Unix epoch |
 | `env.get(name, default=None)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.19.2/docs/reference/api.md#interface-env)), or `default` |
 | `actors.self_address()` | This actor's `ActorAddress` (`tenant`, `class_name`, `name`) |
+| `caller(req)` | Who sent the request, a `Caller`: `kind` is `"front"` (the app's front), `"actor"` (another actor: `address`) or `"outside"` (a client). A client cannot forge it: `if caller(req).kind != "front": return Response("forbidden\n", 403)` |
+| `host(req)`, `scheme(req)`, `unavailable(error)` | The request's authority, or `None`; `"https"` or `"http"`; and the answer to a call that failed: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
 | `actors.call("class/name", method=, path=, headers=, body=)` | Calls another actor; returns a `CallResponse` (`status`, `headers`, `body`, `text()`, `json()`) |
 | `actors.call_many([(address, {...}), ...])` | Several calls at once, at most 16, each with the other arguments of `call`: a `CallResponse` or a `CallError` for each, in order |
 | `sockets.send(conn, data)`, `try_send(conn, data)` (`"ok"`, `"gone"` or `"backpressure"`), `broadcast(data, except_conn=)`, `close(conn, code, reason)`, `connections()` | The actor's WebSockets (str is text, bytes binary) |

@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { CallError } from "../src/errors";
 import { caller, encodeName, handOff, host, isWebSocket, parseCaller, scheme, unavailable, type ActorRequest } from "../src/request";
 
@@ -142,4 +143,29 @@ test("a header is found without case, in the list or the record", () => {
   assert.deepEqual(caller(fromList), { kind: "front" });
   const fromRecord = { ...request([]), headerList: undefined, headers: { "X-WasmKeep-Caller": "default/_front/main" } };
   assert.deepEqual(caller(fromRecord), { kind: "front" });
+});
+
+test("a request reads as in every SDK (request-vectors.txt)", () => {
+  const text = readFileSync("../../crates/wasmkeep-sdk/src/request-vectors.txt", "utf8");
+  const lines = text.split("\n").filter((l) => l !== "" && !l.startsWith("#"));
+  assert(lines.length > 50);
+  for (const line of lines) {
+    const [what, given, want] = line.split("|");
+    const pairs = given.split(" ;; ").filter((h) => h.includes(": "));
+    const req = request(pairs.map((h) => [h.slice(0, h.indexOf(": ")), h.slice(h.indexOf(": ") + 2)]));
+    let got: string;
+    if (what === "scheme") got = scheme(req);
+    else if (what === "caller") {
+      const who = caller(req);
+      got = who.kind;
+      if (who.kind === "actor") {
+        const { tenant, class: cls, name } = who.address;
+        got = `actor ${tenant} ${cls} ${[...new TextEncoder().encode(name)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+      }
+    } else {
+      const r = unavailable(new CallError(given, "why")) as { status: number; headers?: Record<string, string>; body: string };
+      got = `${r.status} ${r.headers?.["retry-after"] ?? "-"} ${r.body.replace(/\n$/, "")}`;
+    }
+    assert.equal(got, want, line);
+  }
 });

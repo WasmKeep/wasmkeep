@@ -192,6 +192,8 @@ pub(crate) fn caller(request: &crate::http::IncomingRequest) -> Option<String> {
         .into_iter()
         .next()
         .and_then(|v| String::from_utf8(v).ok())
+        // Never empty from the host: what it does not send is no caller.
+        .filter(|v| !v.is_empty())
 }
 
 /// The headers of an incoming request, as pairs (non-UTF-8 values dropped).

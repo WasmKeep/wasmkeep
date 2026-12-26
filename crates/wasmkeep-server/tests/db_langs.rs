@@ -29,6 +29,8 @@ use wasmkeep_server::{ActorConfig, ActorService};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// A class's component: Rust (built once per test binary) or prebuilt
 /// TypeScript.
@@ -50,17 +52,7 @@ fn component(lang: &str, role: &str) -> Option<Vec<u8>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/ts-db")
         .join(&file);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!(
-                "ts-db: {} not built; skipping (see its README)",
-                path.display()
-            );
-            None
-        }
-        Err(e) => panic!("ts-db: {}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 async fn start(data: &std::path::Path, db: &[u8], app: &[u8]) -> (SocketAddr, oneshot::Sender<()>) {

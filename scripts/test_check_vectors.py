@@ -23,7 +23,7 @@ FILES = {
     'sdks/go/aggregate/aggregate_test.go': f'os.ReadFile("../../../{SOURCE}/aggregate/" + name)\nvectors(t, "wire-vectors.txt")\n',
     'sdks/python/test/test_wire.py': 'vectors("shard/wire-vectors.txt")\nvectors("aggregate/wire-vectors.txt")\n',
     'sdks/c/test/test.c': 'vectors("shard/wire-vectors.txt");\nvectors("aggregate/wire-vectors.txt");\n',
-    'sdks/gaps.txt': '# gaps\ngap maps #12 the maps\ngap classes not-planned the classes\n',
+    'sdks/gaps.txt': '# gaps\ngap maps #12 the maps\ngap classes not-planned the classes\ngap types if-asked the types\n',
 }
 
 

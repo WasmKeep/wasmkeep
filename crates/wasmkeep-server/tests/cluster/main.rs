@@ -79,6 +79,8 @@ pub(crate) fn test_dir(class: &str) -> std::path::PathBuf {
 
 #[path = "../support/guests.rs"]
 mod guests;
+#[path = "../support/skips.rs"]
+mod skips;
 
 // The tests, by theme; this file keeps what they share.
 #[path = "alarms.rs"]

@@ -5,6 +5,8 @@ use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_server::{ActorConfig, ActorService};
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn example_http_api_splits_and_merges() {
@@ -216,13 +218,8 @@ fn shard_of(r: &reqwest::Response) -> Option<(String, u64)> {
 async fn python_front_writes_under_a_split() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/py-sharded-kv/sharded-kv.wasm");
-    let app = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!("{} not built; skipping", path.display());
-            return;
-        }
-        Err(e) => panic!("{}: {e}", path.display()),
+    let Some(app) = skips::built(&path) else {
+        return;
     };
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 64,

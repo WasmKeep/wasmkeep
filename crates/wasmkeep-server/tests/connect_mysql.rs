@@ -31,6 +31,8 @@ use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// The test server's URL with `ssl-mode=DISABLED`, and its address; `None`
 /// when the suite is not configured.
@@ -40,7 +42,7 @@ fn database() -> Option<(String, SocketAddr)> {
 
 /// The URL the variable `var` holds, as [`database`] reads it.
 fn database_at(var: &str) -> Option<(String, SocketAddr)> {
-    let url = std::env::var(var).ok().filter(|u| !u.is_empty())?;
+    let url = skips::var(var)?;
     let url = if url.contains("ssl-mode=") {
         url
     } else if url.contains('?') {
@@ -198,10 +200,7 @@ macro_rules! database_or_skip {
     () => {
         match database() {
             Some(d) => d,
-            None => {
-                eprintln!("WASMKEEP_TEST_MYSQL_URL is not set: skipped");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -230,7 +229,7 @@ const FIRST_ADMIN: &str = "WASMKEEP_TEST_MYSQL_FIRST_ADMIN";
 /// a failed command panics.
 fn admin(var: &str, sql: &str) -> Option<String> {
     use std::io::Write as _;
-    let command = std::env::var(var).ok().filter(|c| !c.is_empty())?;
+    let command = skips::var(var)?;
     let mut child = std::process::Command::new("sh")
         .arg("-c")
         .arg(&command)
@@ -453,8 +452,7 @@ async fn one_statement_at_a_time_without_backslash_escapes() {
     let dir = tempfile::tempdir().unwrap();
     let node = Setup::new(&url, db).start(dir.path()).await;
     let version = post(&node, "a", "query", "SELECT VERSION()").await;
-    if !version.contains("MariaDB") {
-        eprintln!("not a MariaDB: skipped");
+    if !skips::need(version.contains("MariaDB"), "a MariaDB") {
         return;
     }
     // `init_connect` is not run for an administrator: only this test's
@@ -470,7 +468,6 @@ async fn one_statement_at_a_time_without_backslash_escapes() {
         ),
     );
     if made.is_none() {
-        eprintln!("{ADMIN} is not set: skipped");
         return;
     }
     let (scheme, rest) = url.split_once("://").unwrap();
@@ -802,7 +799,6 @@ async fn a_statement_on_a_connection_the_server_closed_runs_once() {
     )
     .is_none()
     {
-        eprintln!("WASMKEEP_TEST_MYSQL_ADMIN is not set: skipped");
         return;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -929,11 +925,9 @@ async fn the_binding_follows_the_server_that_takes_writes() {
         database_at("WASMKEEP_TEST_MYSQL_FIRST_URL"),
         database_at("WASMKEEP_TEST_MYSQL_SECOND_URL"),
     ) else {
-        eprintln!("WASMKEEP_TEST_MYSQL_FIRST_URL and _SECOND_URL are not set: skipped");
         return;
     };
-    if std::env::var(FIRST_ADMIN).is_err() {
-        eprintln!("{FIRST_ADMIN} is not set: skipped");
+    if skips::var(FIRST_ADMIN).is_none() {
         return;
     }
     let host = |url: &str| -> String {
@@ -1025,11 +1019,9 @@ async fn over_plain_tcp_only_the_cache_or_native_log_a_user_in() {
     let (url, db) = database_or_skip!();
     let dir = tempfile::tempdir().unwrap();
     let node = Setup::new(&url, db).start(dir.path()).await;
-    if post(&node, "a", "query", "SELECT VERSION()")
-        .await
-        .contains("MariaDB")
-    {
-        eprintln!("a MariaDB: no caching_sha2_password user to make: skipped");
+    let version = post(&node, "a", "query", "SELECT VERSION()").await;
+    let what = "a MySQL: a MariaDB has no caching_sha2_password user";
+    if !skips::need(!version.contains("MariaDB"), what) {
         return;
     }
     let (fresh, native) = (table("k2fresh"), table("k2native"));
@@ -1042,7 +1034,6 @@ async fn over_plain_tcp_only_the_cache_or_native_log_a_user_in() {
         ),
     );
     if made.is_none() {
-        eprintln!("WASMKEEP_TEST_MYSQL_ADMIN is not set: skipped");
         return;
     }
     let as_user = |user: &str| {

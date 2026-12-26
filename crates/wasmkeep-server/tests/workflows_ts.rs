@@ -23,19 +23,14 @@ use wasmkeep_server::{ActorConfig, ActorEnv, ActorService, EgressPolicy};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 fn prebuilt(file: &str) -> Option<Vec<u8>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/ts-workflows")
         .join(file);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!("{} not built; skipping (see its README)", path.display());
-            None
-        }
-        Err(e) => panic!("{}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 /// The ledger: records `(what, key)` per call; fails the next calls whose

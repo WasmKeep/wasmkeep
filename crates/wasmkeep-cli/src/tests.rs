@@ -2451,7 +2451,7 @@ fn an_actor_that_waits_for_a_lost_witness_is_said_to() {
     // The witness is back: said too, since the actor still waits for an event.
     put(&node, lease(NodeState::Live, 0).encode());
     let text = looked().to_text(super::status::now_ms());
-    assert!(text.contains("n3 is live: the next request"), "{text}");
+    assert!(text.contains("n3 is live, but does not"), "{text}");
     put(&node, lease(NodeState::Fenced, 240_000).encode());
 
     let super::ActorCommand::AcceptLoss(args) =

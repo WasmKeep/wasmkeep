@@ -170,6 +170,18 @@ code says the same:
 | 0 | The bucket is whole, and everything was read | Nothing |
 | 1 | A problem was found | Read each `problem:` line: it names the key |
 | 2 | No problem found, but no verdict: something was not read | Read the `not read:` lines, fix access or wait, run it again |
+| 3 | What the bucket holds is whole, but writes that a [`peer-held`](../what-saved-means.md#opt-in-to-writes-held-by-a-peer) actor acknowledged may be on the disk of its witness only, and that node is live | Keep every node's data directory. Run it again until it exits with 0 |
+
+**Only 0 says that no data directory is needed**, and only of nodes that are stopped.
+A running actor of a `peer-held` class has its writes of the last seconds on two nodes;
+a `note:` line counts such actors, and the code stays 0. Before you remove data
+directories, stop the nodes cleanly, wait 15 s and run it then: a node that was killed looks
+live until its lease has ended. A `waiting:` line names each actor behind a 3. From 0.19.1
+its witness brings the writes into the bucket by itself: about a minute after the actor's
+own node was given up, and some minutes for a thousand actors. If one is still named
+after 15 minutes, look at `wasmkeep_witness_owed_oldest_seconds` and at the log of the
+node that the line names. A witness of 0.19.0 or before, and an actor with a very long
+name, need one request for the actor; the line says so. Up to 0.19 the code was 0 in this case.
 
 **"Whole" means that every actor can be restored, not that nothing is
 missing.** If the newest object of an actor's history is deleted, nothing in

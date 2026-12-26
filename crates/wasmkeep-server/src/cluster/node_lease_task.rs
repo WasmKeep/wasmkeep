@@ -577,7 +577,7 @@ impl Cluster {
                 "`wasmkeep cluster forget` replaced it with its mark; this process stops, and \
                  a restart writes it again once that command is done"
             }
-            Stopped::Twin | Stopped::Unreadable => {
+            Stopped::Twin | Stopped::WrittenAtStart | Stopped::Unreadable => {
                 "this one stops and the other goes on; give each node an id of its own"
             }
         };

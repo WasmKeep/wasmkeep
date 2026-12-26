@@ -13,6 +13,8 @@ mod fuel;
 #[path = "support/guests.rs"]
 #[allow(dead_code)]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 async fn example(suffix: &str, rust_directory: bool) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep=debug")
@@ -23,12 +25,7 @@ async fn example(suffix: &str, rust_directory: bool) {
         .iter()
         .map(|c| root.join(format!("{c}{suffix}.wasm")))
         .collect();
-    if paths.iter().any(|p| !p.exists()) {
-        assert!(
-            std::env::var("WASMKEEP_REQUIRE_LANGS").is_err(),
-            "build examples/ts-big-room first"
-        );
-        eprintln!("skipped: build examples/ts-big-room ({suffix})");
+    if !paths.iter().all(|p| skips::is_built(p)) {
         return;
     }
     let rt = Runtime::new(&RuntimeConfig {
@@ -197,12 +194,7 @@ async fn node_with(
     if let Some(edge) = edge {
         paths[3] = edge;
     }
-    if paths.iter().any(|p| !p.exists()) {
-        assert!(
-            std::env::var("WASMKEEP_REQUIRE_LANGS").is_err(),
-            "build examples/ts-big-room and tests/guests/ts-fetch first"
-        );
-        eprintln!("skipped: build examples/ts-big-room and tests/guests/ts-fetch ({suffix})");
+    if !paths.iter().all(|p| skips::is_built(p)) {
         return None;
     }
     let mut config = RuntimeConfig {

@@ -31,10 +31,12 @@ use wasmkeep_server::{ActorConfig, ActorService};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// The test database's URL with `sslmode=disable`, and its address.
 fn database() -> Option<(String, SocketAddr)> {
-    let url = std::env::var("WASMKEEP_TEST_POSTGRES_URL").ok()?;
+    let url = skips::var("WASMKEEP_TEST_POSTGRES_URL")?;
     let url = if url.contains("sslmode=") {
         url
     } else if url.contains('?') {
@@ -79,10 +81,7 @@ macro_rules! database_or_skip {
     () => {
         match database() {
             Some(d) => d,
-            None => {
-                eprintln!("WASMKEEP_TEST_POSTGRES_URL is not set: skipped");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -100,17 +99,7 @@ fn component(lang: &str) -> Option<Vec<u8>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/ts-pg")
         .join(file);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!(
-                "ts-pg: {} not built; skipping (see its README)",
-                path.display()
-            );
-            None
-        }
-        Err(e) => panic!("ts-pg: {}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 /// A node serving the example as class `orders`, its binding `main` at

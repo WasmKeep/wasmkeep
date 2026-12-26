@@ -16,7 +16,7 @@
 //! `/entries`, which the example's tests and readers use.
 
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
-use wasmkeep_sdk::{Actor, Value, params, storage};
+use wasmkeep_sdk::{Actor, Caller, Value, caller, params, storage};
 
 struct Ledger;
 
@@ -25,10 +25,6 @@ fn param<'a>(path: &'a str, name: &str) -> Option<&'a str> {
         .1
         .split('&')
         .find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
-}
-
-fn caller(request: &IncomingRequest) -> bool {
-    !request.headers().get("x-wasmkeep-caller").is_empty()
 }
 
 impl Actor for Ledger {
@@ -77,7 +73,7 @@ impl http::Guest for Ledger {
         let path = request.path_with_query().unwrap_or_default();
         let route = path.split('?').next().unwrap_or_default().to_owned();
         let result = match (request.method(), route.as_str()) {
-            (Method::Post, "/record") if caller(&request) => record(
+            (Method::Post, "/record") if caller(&request) != Caller::Outside => record(
                 param(&path, "what").unwrap_or_default(),
                 param(&path, "key").unwrap_or_default(),
             ),
