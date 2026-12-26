@@ -30,7 +30,8 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	switch req.Method {
 	case "GET":
 	case "POST":
-		// Durable: the caller gets an answer only once the write is safe.
+		// Durable: the caller gets an answer only once the write is safe. With
+		// `Exec` the answer comes first, and what it said is lost if the node dies then.
 		if _, err := wasmkeep.ExecDurable("UPDATE counter SET value = value + 1 WHERE id = 1"); err != nil {
 			return failed(err)
 		}

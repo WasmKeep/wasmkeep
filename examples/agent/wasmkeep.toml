@@ -1,0 +1,12 @@
+# The project file (docs/project-file.md): `wasmkeep dev` runs this app with the values of
+# .env.local, MODEL_URL and MODEL at least (README.md).
+[app]
+tenant = "acme"
+name = "agent"
+
+[classes.agent]
+component = "target/wasm32-wasip2/release/agent.wasm"
+build = "cargo build --release --locked --target wasm32-wasip2"
+watch = ["src", "Cargo.toml"]
+access = "open"
+requires = ["MODEL_URL", "MODEL"]

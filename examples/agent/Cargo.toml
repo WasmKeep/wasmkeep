@@ -17,6 +17,9 @@ wasmkeep-sdk = { path = "../../crates/wasmkeep-sdk" }
 # JSON for the chat-completions API and the history (as in examples/watch).
 serde_json = "1"
 
+[dev-dependencies]
+wasmkeep-sdk = { path = "../../crates/wasmkeep-sdk", features = ["test-kit"] }
+
 [profile.release]
 opt-level = "s"
 strip = true
