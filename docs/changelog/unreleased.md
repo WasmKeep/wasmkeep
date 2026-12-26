@@ -169,6 +169,18 @@
   `wasmkeep actor restore` of it, to now, closes the gap. Nothing tells whether it has happened to you. Not
   covered: a write with `durable: false`, which a node's death can lose together with its version, and the TypeScript SDK's
   own shard class.
+- **A queue gives no message id twice after a restore. Before, a message could be lost.** This concerns you if you put
+  a queue back with `wasmkeep actor restore`, or an app with `wasmkeep backup restore --in-place`, while workers held
+  messages, or if your consumers record the ids that they handled. A queue counts its ids itself, and one that was put
+  back counted on from that moment. A new message could get the id of one that a worker had leased before the restore:
+  that worker's `ack` then deleted the new message, which nobody had worked on, and its `retry` moved it. A consumer
+  that drops the ids it has seen dropped the new message as a duplicate. So it has been since `actor restore` exists
+  (0.5.0). Now a queue that was put back goes on from the clock. **Its ids jump once for each restore, to about
+  1,770,000,000,000,000,** and then count by one again; a queue that nobody restores counts as before. What to do:
+  rebuild the class of the queue with this SDK; clients in any language stay as they are. If you put a queue back with
+  an older version: before the update, stop the workers and drop the ids that your consumers recorded since that
+  moment. A queue that was put back with the whole app by an older version does not notice that: one `wasmkeep actor
+  restore` of it, to now, closes the gap. Nothing tells whether it has happened to you.
 - **With several apps in one process, a restart answers no visitor with `503` while the second app still
   starts:** the public port opens once every app has started, or failed to, and until then a balancer
   tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not

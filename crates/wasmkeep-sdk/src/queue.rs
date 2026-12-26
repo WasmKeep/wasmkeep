@@ -559,7 +559,8 @@ pub mod store {
 
     /// The queue's tables, in the form `wasmkeep_schema` names.
     // AUTOINCREMENT: ids are never reused, so a late ack cannot settle a
-    // newer message that took a deleted one's id.
+    // newer message that took a deleted one's id. A restore takes the counter
+    // back with the rows: `counts_on` moves it past what was given since.
     pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
         name: "queue",
         version: 1,
@@ -615,7 +616,36 @@ pub mod store {
             &[],
         )?;
         storage::exec(PATTERN.tables[1].ddl, &[])?;
-        Ok(())
+        crate::life::init(&mut crate::schema::Host).map_err(internal)
+    }
+
+    fn internal(message: String) -> SqlError {
+        SqlError {
+            kind: crate::SqlErrorKind::Internal,
+            message,
+        }
+    }
+
+    /// Before ids are given: a queue that was put back goes on from the clock. The
+    /// numbers that it gave since the moment it was put back to are with workers and in
+    /// what consumers recorded, and must not come again for other messages.
+    pub(crate) fn counts_on(
+        db: &mut impl crate::schema::Sql,
+        own: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        crate::life::counts_on(db, PATTERN.name, own, now_ms, |db, clock| {
+            // No row yet in a queue that nothing was ever sent to.
+            db.exec(
+                "INSERT INTO sqlite_sequence (name, seq) SELECT 'wasmkeep_queue', 0
+                 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'wasmkeep_queue')",
+                &[],
+            )?;
+            db.exec(
+                "UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'wasmkeep_queue'",
+                &[clock.into()],
+            )
+        })
     }
 
     /// Runs `f` in a (local, not durable) transaction: committed when it
@@ -657,6 +687,8 @@ pub mod store {
             sql.push_str(if i == 0 { "(?, ?, ?)" } else { ", (?, ?, ?)" });
             args.extend(params![body.as_slice(), int(now), int(visible)]);
         }
+        let own = crate::life::own();
+        counts_on(&mut crate::schema::Host, own.as_deref(), now).map_err(internal)?;
         storage::exec_durable(&sql, &args)?;
         // AUTOINCREMENT with one writer: one statement's rows take
         // consecutive ids, ending at the last one inserted.

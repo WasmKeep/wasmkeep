@@ -982,6 +982,13 @@ The differences from Rust:
 - **Stale acks are ignored.** An ack or retry names its lease
   (`id`, `attempt`); once the message is leased again, the old one does
   nothing.
+- **A message id is never used again,** not after `wasmkeep actor restore`
+  either (from 0.19.3): a queue that was put back goes on from the clock, so
+  its ids jump once, to about 1,770,000,000,000,000. A worker's ack for a
+  message that the restore took back then does nothing, and a new message is
+  no duplicate of one that a consumer recorded. A queue class built with an
+  SDK before 0.19.3 gives the ids again: stop its workers before the restore,
+  and drop the ids that its consumers recorded.
 - **Ordering**: oldest visible first; FIFO only with one consumer, batches
   of one and no retries.
 - **Failover**: a shard or queue is one actor, unavailable while another
