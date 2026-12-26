@@ -82,6 +82,22 @@ jobs:
         env:
           TAG: ${{ matrix.tag }}
 
+  # A deploy goes from node to node: a big room's classes of 0.21.0, whose clients nobody can
+  # disconnect, beside this version's.
+  released-room:
+    name: a big room beside the released v0.21.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: git fetch --depth 1 origin refs/tags/v0.21.0:refs/tags/v0.21.0
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      - run: scripts/released-room.sh v0.21.0
+
   # The cluster suites and the unit tests as the version after the next. CI runs
   # them as the next on every push, and the commit that releases it is the first
   # whose next is the one after: a floor or a version written into a test would

@@ -190,6 +190,8 @@ mod restore;
 // ADR 0058, section 1.2: a restored actor waits before it runs again.
 mod restore_wait;
 mod room;
+#[path = "room_versions.rs"]
+mod room_versions;
 #[path = "routing.rs"]
 mod routing;
 // Seals an app's history as the CLI's tests do.
