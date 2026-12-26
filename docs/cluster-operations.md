@@ -511,7 +511,8 @@ While it drains, the node ([ADR 0014](adr/0014-draining-a-node-and-moving-an-act
   run, since the draining node does not take the room back to run them;
 - **reports `drained`** once it holds nothing, no WebSocket included, and
   keeps running and forwarding until you stop it. You can then stop it
-  with nothing left to hand over. A WebSocket this node relays to another
+  with nothing left to hand over, unless its log warns of
+  [copies that only it has](#an-actor-that-waits-for-its-witness). A WebSocket this node relays to another
   node is not counted, and is cut when the node stops.
 
 **A drain that takes long.** Each actor is handed over once the events
@@ -808,6 +809,23 @@ called about it for 15 s and its owner is gone, some actors at a time. It logs
 each one, `writes that only this node's witness store held are in the bucket`. If
 its tries fail, `wasmkeep_witness_owed_oldest_seconds` rises above 0 and the log
 says why, as a warning after ten minutes. A node of 0.19.0 waits for a call.
+
+**If the actor's own node still runs,** you may have nothing to do. A node that gave an actor
+up because the bucket did not answer keeps those writes in memory for an hour. Once
+the bucket answers it takes the actor again by itself, without the witness, within a
+minute or so. So look whether the node that had the actor lives before you accept a
+loss, and do not restart it: the copy goes with the process.
+
+**Do not drain it either,** until `wasmkeep_owner_tails_bytes` is 0 on that node. A node that
+drains takes no actor, and no other node has its copies. It warns when it reports `drained`
+with copies left, and when it stops with them. If you have to stop it now:
+
+- **the witness's data directory still exists:** stop the node. The witness has the same
+  writes on its disk. Start it with that directory, and it brings them into the bucket;
+- **the witness is lost for good, and the bucket answers:** `wasmkeep cluster undrain` the
+  node if it drains, wait until the metric is 0, some minutes at most, then drain and stop it;
+- **the witness is lost for good, and the bucket does not answer:** only this process has the
+  writes. If you stop it they are lost, and the actors wait until you accept that.
 
 **Not from an older copy of its disk.** A machine put back from a snapshot or
 a backup of the whole machine has an older store under the same id, and nothing

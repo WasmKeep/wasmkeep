@@ -43,8 +43,8 @@ mod early;
 mod peer;
 pub(crate) use early::EarlyReads;
 pub(crate) use peer::{
-    FirstStep, Outcome, PeerLevel, Rewrite, Standing, TenureMark, Unopened, Why, WitnessCalls,
-    backlog_gauges, tenure_gauges,
+    FirstStep, Frozen, Outcome, PeerLevel, Rewrite, Standing, TenureMark, Unopened, Why,
+    WitnessCalls, backlog_gauges, tenure_gauges,
 };
 mod restore;
 mod snapshots;

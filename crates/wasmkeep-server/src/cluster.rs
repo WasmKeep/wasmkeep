@@ -39,6 +39,7 @@ pub(crate) mod identity;
 mod lease_hold;
 mod lease_removal_task;
 mod node_lease_task;
+pub(crate) mod owner_tails;
 mod placing;
 pub(crate) mod pool_claims;
 mod process;
@@ -891,6 +892,8 @@ pub(crate) struct Cluster {
     pub(crate) witness_sweep_age: Duration,
     /// [`ClusterConfig::witness_owed_after`].
     pub(crate) witness_owed_after: Duration,
+    /// What is kept of holds given up with a backlog on their witness.
+    pub(crate) owner_tails: owner_tails::OwnerTails,
     /// [`ClusterConfig::removal_pass`].
     pub(crate) removal_pass: bool,
     /// The removal of ended actors' records (ADR 0054).
@@ -1475,6 +1478,7 @@ impl Cluster {
             ended_record_age: config.ended_record_age,
             witness_sweep_age: config.witness_sweep_age,
             witness_owed_after: config.witness_owed_after,
+            owner_tails: owner_tails::OwnerTails::default(),
             removal_pass: config.removal_pass,
             removals: removing::Removals::default(),
             blob_sweep_every: config.blob_sweep_every,
@@ -1728,6 +1732,7 @@ impl Cluster {
     /// land, has that lease say that the stop was complete (ADR 0020, amendment of
     /// 2026-12-24).
     pub(crate) async fn stop_writing(&self, ended: bool, deadline: tokio::time::Instant) {
+        self.owner_tails.warn_left(self.serves(), "this node stops");
         let may_land = Duration::from_millis(wasmkeep_cluster::removal::LATE_REQUEST_MS);
         // The calls first: once each of its own ended, so did their attempts.
         let finished = self.writes.finished(deadline).await
@@ -3004,6 +3009,8 @@ impl Cluster {
     pub(crate) fn app_tombstoned(&self) {
         self.app_gate
             .store(APP_DELETED, std::sync::atomic::Ordering::SeqCst);
+        // Generations begin again if the app is created again.
+        self.owner_tails.clear();
         // No idle pass of a deleted app (ADR 0042): what this node
         // remembered names the app's old incarnation.
         self.idle_passes.clear();

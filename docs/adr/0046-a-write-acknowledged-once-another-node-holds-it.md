@@ -115,6 +115,7 @@ file at the tag `v0.19.0`.
 | 2026-12-23 | The sweep asks the ownership record first (#622). Segments collected since were kept for good. | [When a store forgets](../protocols/witnesses.md#when-a-store-forgets) |
 | 2026-12-24 | Snapshots under steady writes: a takeover replayed up to 1,140 segments, where other classes replay about 64 | [Writing](../protocols/witnesses.md#writing) |
 | 2026-12-25 | A witness starts the takeover of an actor whose owner is gone. Acknowledged writes stayed on its disk alone for as long as nobody called the actor. | [Without a call](../protocols/witnesses.md#without-a-call) |
+| 2026-12-26 | An owner that gives an actor up keeps what it had acknowledged on the witness, for its own next takeover. With the witness dead, the actor was down though its owner lived and had every write. Keeping the actor instead, and sending on, was rejected: it changes the path of every write, and does not help when the lease runs out too. | [When the owner lives and the witness does not](../protocols/witnesses.md#when-the-owner-lives-and-the-witness-does-not) |
 
 ## Alternatives
 

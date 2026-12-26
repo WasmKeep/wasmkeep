@@ -319,7 +319,32 @@ impl Cluster {
     }
 }
 
+impl Cluster {
+    /// The runtime, as [`owner_tails`](super::owner_tails) tells one life of
+    /// the app from another.
+    pub(crate) fn life(&self) -> &str {
+        self.membership.instance().unwrap_or_default()
+    }
+}
+
 impl crate::replica::WitnessCalls for NodeWitness {
+    fn keep(&self, frozen: crate::replica::Frozen) {
+        let Some(cluster) = self.0.upgrade() else {
+            return;
+        };
+        let address = frozen.address.clone();
+        let life = cluster.life().to_owned();
+        let bytes = frozen.bytes();
+        let kept = cluster
+            .owner_tails
+            .keep(&address, bytes, || frozen.kept(life));
+        if kept {
+            tracing::info!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(&address), bytes, "a hold ended with acknowledged writes that only its witness was known to have: this node keeps them too, for its own next takeover");
+        } else {
+            tracing::warn!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(&address), "the actor was given up with acknowledged writes on its witness, and this node has no room to keep them too: if that witness is lost, the actor waits for it");
+        }
+    }
+
     fn tends(&self) -> bool {
         self.0.upgrade().is_some_and(|cluster| cluster.tends())
     }

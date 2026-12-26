@@ -15,6 +15,9 @@
 //!   is the store told it landed. The hold is marked resolved last, under
 //!   its cell's lock. Each step can be repeated: a seal asked twice answers
 //!   the same, and an upload puts the same bytes under the same key.
+//!   A store that gives no answer that counts ([`Silence`]: none in time, an
+//!   error, another store's) has one stand-in: what this very process
+//!   kept of the tenure, if it was the owner ([`crate::owner_tail`]).
 //! - [`accept_loss`]: the operator's write that gives a pointer up, one
 //!   generation up, naming nobody, with neither field and no recorded head.
 //!
@@ -226,6 +229,20 @@ pub trait TailCalls {
         tail: &Tail,
         at: Position,
     ) -> impl Future<Output = Result<(), Silence>> + Send;
+    /// What this process kept of the tenure that `tail` names, its own, as a
+    /// store would answer a seal at `head` ([`crate::owner_tail`]): asked only
+    /// when the store named gives no answer that counts ([`Silence`]).
+    /// `None`: nothing. By default nothing is.
+    fn kept(&mut self, tail: &Tail, head: Position) -> Option<Sealed> {
+        let _ = (tail, head);
+        None
+    }
+    /// Whether the actor's record, read now, still carries `tail`: asked
+    /// once before the first upload of what this process kept.
+    fn carried(&mut self, tail: &Tail) -> impl Future<Output = Result<bool, String>> + Send {
+        let _ = tail;
+        async { Ok(false) }
+    }
     /// The store sealed `tail` at `head` and returned `entries` segments,
     /// checked as one chain: called once, before the first upload, so that
     /// a takeover interrupted between its seal and its uploads can be told
@@ -255,6 +272,8 @@ pub enum Resolved {
         /// Whether the store was told they landed. Not required: the bucket
         /// holds them; a store not told keeps their files until it is.
         landed: bool,
+        /// Whether they are what this process kept, its witness silent.
+        kept: bool,
     },
 }
 
@@ -270,6 +289,9 @@ pub enum Unresolved {
     Behind,
     /// What the store returned is not one chain on the bucket's head.
     NotAChain(String),
+    /// The record, read again, carries the tail no more: what this process
+    /// kept is not uploaded.
+    Moved,
     /// The hold ended or lapsed before it was marked resolved.
     Late,
 }
@@ -281,6 +303,7 @@ impl std::fmt::Display for Unresolved {
             Self::Bucket(why) => write!(f, "the bucket: {why}"),
             Self::Behind => f.write_str("every listing was behind what the store knows landed"),
             Self::NotAChain(why) => write!(f, "the sealed tail is not one chain: {why}"),
+            Self::Moved => f.write_str("the record carries the tail no more"),
             Self::Late => f.write_str("the hold ended before its tail was resolved"),
         }
     }
@@ -305,6 +328,11 @@ pub enum Fault {
     LandedFirst,
     /// A refusal by the named store is read as an empty tail.
     FailedAsEmpty,
+    /// What this process kept is looked at before rule 6.
+    KeptBeforeCovered,
+    /// The record is not read again before what this process kept is
+    /// uploaded.
+    KeptUnchecked,
 }
 
 #[cfg(not(madsim))]
@@ -352,21 +380,33 @@ async fn resolve_inner<C: TailCalls + Send>(
     fault: Fault,
 ) -> Result<Resolved, Unresolved> {
     let mut tries = 0;
-    let (head, entries) = loop {
+    let (head, entries, kept) = loop {
         let listing = calls.listing().await.map_err(Unresolved::Bucket)?;
         let head = listed_head(&listing).map_err(Unresolved::Bucket)?;
         #[cfg(madsim)]
         let covers = covered(tail, head)
             || (fault == Fault::CoveredAtItsGeneration && head.generation == tail.generation);
+        #[cfg(madsim)]
+        let covers =
+            covers && !(fault == Fault::KeptBeforeCovered && calls.kept(tail, head).is_some());
         #[cfg(not(madsim))]
         let covers = covered(tail, head);
         if covers {
             mark().map_err(|_| Unresolved::Late)?;
             return Ok(Resolved::Covered { head });
         }
-        match calls.seal(tail, head).await.map_err(Unresolved::Silent)? {
+        // The witness first, at each takeover: what this process kept is for
+        // one whose answer counts as none.
+        let (sealed, kept) = match calls.seal(tail, head).await {
+            Ok(sealed) => (sealed, false),
+            Err(silence) => match calls.kept(tail, head) {
+                Some(sealed) => (sealed, true),
+                None => return Err(Unresolved::Silent(silence)),
+            },
+        };
+        match sealed {
             Sealed::Tail(entries) => match chain(tail, actor, &listing, head, &entries) {
-                Ok(()) => break (head, entries),
+                Ok(()) => break (head, entries, kept),
                 // Its base is not in this listing: one behind the bucket.
                 Err(Chain::Unlisted) => {}
                 Err(Chain::Broken(why)) => return Err(Unresolved::NotAChain(why)),
@@ -378,6 +418,13 @@ async fn resolve_inner<C: TailCalls + Send>(
             return Err(Unresolved::Behind);
         }
     };
+    #[cfg(madsim)]
+    let check = kept && fault != Fault::KeptUnchecked;
+    #[cfg(not(madsim))]
+    let check = kept;
+    if check && !calls.carried(tail).await.map_err(Unresolved::Bucket)? {
+        return Err(Unresolved::Moved);
+    }
     calls.started(tail, head, entries.len());
     let top = entries.last().map_or(head, |a| a.segment);
     let mut landed = false;
@@ -388,7 +435,8 @@ async fn resolve_inner<C: TailCalls + Send>(
     for append in &entries {
         calls.upload(append).await.map_err(Unresolved::Bucket)?;
     }
-    if !entries.is_empty() && !landed {
+    // A silent store is not waited for again: its own sweep reads the record.
+    if !entries.is_empty() && !landed && !kept {
         landed = calls.landed(tail, top).await.is_ok();
     }
     let _ = fault;
@@ -397,6 +445,7 @@ async fn resolve_inner<C: TailCalls + Send>(
         count: entries.len(),
         top,
         landed,
+        kept,
     })
 }
 

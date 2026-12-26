@@ -71,6 +71,7 @@ pub mod membership;
 pub mod node_lease;
 #[cfg(feature = "object-store")]
 pub mod object_store;
+pub mod owner_tail;
 pub mod placement;
 pub mod pool_total;
 pub mod rebalance;

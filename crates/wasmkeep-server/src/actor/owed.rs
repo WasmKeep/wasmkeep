@@ -17,6 +17,9 @@
 //! that points at no store (the writes landed, or their loss was accepted)
 //! starts nothing.
 //!
+//! The owner does the same for what it kept itself, if it lives and its witness
+//! does not ([`own_pass`]).
+//!
 //! [`ClusterConfig::witness_owed_after`]: crate::cluster::ClusterConfig::witness_owed_after
 
 use std::collections::HashMap;
@@ -25,11 +28,12 @@ use std::sync::Weak;
 use futures_util::StreamExt as _;
 use tokio::time::Instant;
 use wasmkeep_cluster::node_lease::OwnerRecord;
-use wasmkeep_cluster::takeover::owed_to;
+use wasmkeep_cluster::takeover::{self, owed_to};
 
 use super::moving::Taken;
 use super::*;
 use crate::cluster::TakeAnswer;
+use crate::cluster::owner_tails::Entry;
 use crate::cluster::witness::{Quiet, Witness};
 
 /// The tenures a process looks at, or takes the actor of, at once, of all its
@@ -152,6 +156,7 @@ pub(super) async fn owed_loop(service: Weak<ServiceInner>, cluster: Weak<Cluster
     };
     let every = (after / 2).max(Duration::from_millis(100));
     let mut looks = Looks::default();
+    let mut own = Looks::default();
     let shown = Shown(app);
     loop {
         tokio::time::sleep(every).await;
@@ -161,6 +166,7 @@ pub(super) async fn owed_loop(service: Weak<ServiceInner>, cluster: Weak<Cluster
         if inner.mailboxes.is_closed() {
             return;
         }
+        own_pass(&inner, &cluster, &mut own, after).await;
         if let Some(witness) = inner.witness.clone() {
             pass(&inner, &cluster, &witness, &mut looks, after).await;
             crate::metrics::witness_owed_for(&shown.0, looks.oldest());
@@ -199,7 +205,21 @@ async fn pass(
         .map(|tenure| async move {
             // Never closed.
             let _turn = LOOKING.acquire().await;
-            let found = look(inner, cluster, witness, &tenure).await;
+            let address = tenure
+                .tail
+                .as_deref()
+                .and_then(|tail| address_of(cluster.serves(), tail));
+            let found = match address {
+                None => Found::Unnamed,
+                // Being used here: whoever holds it, or is taking it, asks the
+                // store.
+                Some(address) if inner.mailboxes.contains(&address) => Found::Held,
+                Some(address) => {
+                    let (store, generation) = (witness.id(), tenure.generation);
+                    let owed = |r: &OwnerRecord| owed_to(r, &cluster.node_id, store, generation);
+                    look(inner, cluster, &address, generation, owed).await
+                }
+            };
             (tenure, found)
         })
         .buffer_unordered(AT_ONCE);
@@ -232,28 +252,83 @@ async fn pass(
     }
 }
 
-/// Looks at one tenure, and starts the takeover its actor's record asks for.
+/// The same for what this node kept of the actors it gave up itself
+/// (`cluster::owner_tails`): if nobody has them since and their witness is
+/// dead, only this node ends their wait, and a request may go to another. A
+/// witness that answers is asked first, as in every takeover.
+async fn own_pass(
+    inner: &Arc<ServiceInner>,
+    cluster: &Arc<Cluster>,
+    looks: &mut Looks,
+    after: Duration,
+) {
+    let kept = cluster.owner_tails.all();
+    let as_tenure = |e: &Arc<Entry>| Quiet {
+        actor: e.address.to_string(),
+        generation: e.kept.tail().generation,
+        serial: 0,
+        since: e.since,
+        tail: None,
+    };
+    let known: std::collections::HashSet<_> = kept.iter().map(|e| as_tenure(e).key()).collect();
+    looks.0.retain(|key, _| known.contains(key));
+    let due: Vec<_> = kept
+        .into_iter()
+        .map(|e| (as_tenure(&e), e))
+        .filter(|(t, _)| t.since.elapsed() >= after && looks.due(t))
+        .collect();
+    let mut looked = futures_util::stream::iter(due)
+        .map(|(tenure, entry)| async move {
+            // Never closed.
+            let _turn = LOOKING.acquire().await;
+            let tail = entry.kept.tail();
+            let (node, store) = (tail.node.as_str(), takeover::store_of(tail));
+            let owed = |record: &OwnerRecord| owed_to(record, node, store, tail.generation);
+            // A node that drains takes none, and a peer has no copy: it would
+            // only wait for the witness.
+            if !cluster.takes_actors() {
+                return (tenure, entry, Found::Held);
+            }
+            // Not left to its mailbox, as a tenure of another owner is: the
+            // actor was given up here, so it mostly has one, that waits.
+            let found = look(inner, cluster, &entry.address, tail.generation, owed).await;
+            (tenure, entry, found)
+        })
+        .buffer_unordered(AT_ONCE);
+    while let Some((tenure, entry, found)) = looked.next().await {
+        looks.note(&tenure, &found, after);
+        let app = crate::logging::named(&inner.app_name);
+        let actor = crate::logging::actor(&entry.address);
+        let generation = tenure.generation;
+        match found {
+            Found::Home => {
+                tracing::info!(%app, %actor, generation, "an actor that this node had given up with writes its witness alone was known to have was taken again: they are in the bucket");
+            }
+            Found::NotOwed => cluster.owner_tails.forget_this(&entry),
+            Found::Later(why) => {
+                tracing::info!(%app, %actor, generation, why = %crate::logging::text(&why), "an actor that this node gave up with writes its witness alone was known to have could not be taken again now: tried again later");
+            }
+            Found::Held | Found::Unnamed => {}
+        }
+    }
+}
+
+/// Looks at one tenure, and starts the takeover its actor's record asks for:
+/// `owed`, whether it still asks for this tenure.
 async fn look(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
-    witness: &Witness,
-    tenure: &Quiet,
+    address: &ActorAddress,
+    generation: u64,
+    owed: impl Fn(&OwnerRecord) -> bool,
 ) -> Found {
     if cluster.stopping() || inner.mailboxes.is_closed() {
         return Found::Held;
     }
-    let Some(address) = tenure
-        .tail
-        .as_deref()
-        .and_then(|tail| address_of(cluster.serves(), tail))
-    else {
-        return Found::Unnamed;
-    };
     if !read(&inner.classes).contains_key(address.class()) {
         return Found::Held; // not served here yet, or no more
     }
-    // Being used here: whoever holds it, or is taking it, asks the store.
-    if inner.mailboxes.contains(&address) || cluster.holds_here(&address) {
+    if cluster.holds_here(address) {
         return Found::Held;
     }
     let asked = |class: &str, name: &str| class == address.class() && name == address.name();
@@ -262,7 +337,7 @@ async fn look(
     {
         return Found::Held;
     }
-    let record = match cluster.owner_record_listed(&address).await {
+    let record = match cluster.owner_record_listed(address).await {
         Ok(Some((_, Some(record)))) => record,
         Ok(None) => return Found::NotOwed,
         // A removal's mark, which goes, or a record of a later version.
@@ -271,15 +346,15 @@ async fn look(
         }
         Err(e) => return Found::Later(e),
     };
-    if !owed_to(&record, &cluster.node_id, witness.id(), tenure.generation) {
-        return not_asked(&record, tenure.generation);
+    if !owed(&record) {
+        return not_asked(&record, generation);
     }
-    match cluster.other_owner(&address).await {
+    match cluster.other_owner(address).await {
         Ok(None) => {}
         Ok(Some(_)) => return Found::Held,
         Err(e) => return Found::Later(format!("{e:?}")),
     }
-    take(inner, cluster, &address).await
+    take(inner, cluster, address).await
 }
 
 /// What `record`, which points at none of the tenure at `generation` of this

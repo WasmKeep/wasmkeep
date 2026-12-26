@@ -83,6 +83,9 @@ pub enum Fault {
     /// An answer asked under an earlier naming number is taken as one of
     /// this level.
     NamingUnchecked,
+    /// What is kept of a hold that ended has the writes that were not
+    /// acknowledged too.
+    FreezeWhole,
 }
 
 /// Why a level does not come back now, or a record is not written again.
@@ -200,6 +203,34 @@ impl<T> Queue<T> {
     /// Stops the uploads for `reason`; the first reason is kept.
     pub fn stop(&mut self, reason: impl Into<String>) {
         self.stopped.get_or_insert_with(|| reason.into());
+    }
+
+    /// Takes the queue from a hold that ended, for good: its acknowledged
+    /// segments, in order, and the last of the tenure that the bucket is
+    /// known to hold ([`crate::owner_tail`]). Cut at the first segment that
+    /// was not acknowledged: no later one can have been, since a store holds
+    /// a segment only after the one before, and nothing lands out of order.
+    /// The rest is dropped here, with whatever its payload keeps.
+    pub fn freeze(&mut self, reason: impl Into<String>) -> (Option<u64>, Vec<T>) {
+        self.stop(reason);
+        let entries = std::mem::take(&mut self.entries);
+        debug_assert!(
+            entries
+                .iter()
+                .skip_while(|e| e.acknowledged)
+                .all(|e| !e.acknowledged),
+            "an acknowledged segment after one that is not"
+        );
+        #[cfg(madsim)]
+        let whole = self.fault == Fault::FreezeWhole;
+        #[cfg(not(madsim))]
+        let whole = false;
+        let kept = entries
+            .into_iter()
+            .take_while(|e| e.acknowledged || whole)
+            .map(|e| e.payload)
+            .collect();
+        (self.bucket_head, kept)
     }
 
     /// Whether the bucket holds every segment queued.

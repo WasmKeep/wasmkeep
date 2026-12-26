@@ -154,7 +154,7 @@ pub(super) fn render_page(
         &mut out,
         "wasmkeep_witness_tails_total",
         "counter",
-        "Tails resolved before a restore, by outcome (covered by a later generation, or uploaded).",
+        "Tails resolved before a restore, by outcome (covered by a later generation, uploaded from the witness, or uploaded from what this node, their owner, had kept).",
     );
     m.witness_tails.each(|labels, v| {
         let _ = writeln!(
@@ -166,8 +166,25 @@ pub(super) fn render_page(
     counter(
         &mut out,
         "wasmkeep_witness_tail_segments_total",
-        "Segments a takeover uploaded from a witness's store.",
+        "Segments a takeover uploaded from a witness's store, or from what this node had kept.",
         m.witness_tail_segments.load(Ordering::Relaxed),
+    );
+    family(
+        &mut out,
+        "wasmkeep_owner_tails_total",
+        "Actors given up here with acknowledged writes that only their witness was known to have, by whether this node kept a copy in memory (kept, no_room), and copies dropped after an hour (expired).",
+        &m.owner_tails,
+    );
+    head(
+        &mut out,
+        "wasmkeep_owner_tails_bytes",
+        "gauge",
+        "Bytes of such copies in memory.",
+    );
+    let _ = writeln!(
+        out,
+        "wasmkeep_owner_tails_bytes {}",
+        crate::cluster::owner_tails::kept_bytes()
     );
     head(
         &mut out,

@@ -230,3 +230,8 @@
   and that you have to act only if that one ends the same way. The reason in `/_wasmkeep/ready`, in
   `wasmkeep_not_ready` and in the exit line is new for this case: `another process wrote this node's lease while it started`
   ([node not ready](../troubleshooting.md#node-not-ready)).
+- **An actor of a `peer-held` class is no longer down while its own node lives.** If uploads to the bucket
+  failed for some 20 s, the node gave the actor up, and with its witness dead no node could take it, not even
+  the one that had every write: `503` until the witness was back. That node now keeps the acknowledged writes
+  in memory, for an hour and 64 MiB at most, and serves the actor again soon after the bucket answers
+  ([how](../protocols/witnesses.md#when-the-owner-lives-and-the-witness-does-not)).

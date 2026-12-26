@@ -67,3 +67,13 @@ as long as the history is kept, so nothing that needs an old tenure could show.
 A network cut between nodes and a bucket that is slow or refuses (`relay.py` is
 there for both), machines instead of processes, operator commands during faults
 (delete, restore, move), an upgrade during the load, AWS S3.
+
+Rounds of a node and its witness with uploads that hang on purpose need two things:
+
+- **a relay before one node's bucket that reads requests** (it ends the TLS under the bucket's
+  name) and holds only `PUT .../wal/...`: `relay.py` cannot tell them apart, and a stall of
+  everything ends the node's lease after 8 s, before its uploads give up after about 21 s;
+- **a new ending in `pairs.py`:** hold the owner's uploads, kill the witness alone, let go once
+  the owner gave the actors up; `pairs_check.py` then wants every acknowledged write served
+  before the witness is back, and none that was answered with an error. The stall of
+  everything is worth an ending of its own: a lease that runs out leaves a copy too.

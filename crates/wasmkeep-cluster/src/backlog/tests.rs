@@ -299,3 +299,44 @@ fn a_reopened_level_ignores_answers_of_before() {
     assert!(q.level_ended());
     assert_eq!(q.rewritable(), Err(NotNow::Backlog));
 }
+
+/// What is kept of a hold that ended is cut after the last write that was
+/// acknowledged on the witness: not the one it held past the bounds, nor the
+/// ones it refused, did not answer for, or was not asked about. The payloads
+/// of those go, and nothing is queued any more.
+#[test]
+fn a_frozen_queue_has_the_acknowledged_writes_only() {
+    use std::rc::Rc;
+    let ms = Duration::from_millis(5);
+    let token = Rc::new(());
+    let refused = [
+        Some((WitnessReply::Held, 2_100)),
+        Some((WitnessReply::NoRoom, 5)),
+        Some((WitnessReply::Pending, 5)),
+        Some((WitnessReply::Failed, 5)),
+        None,
+    ];
+    for last in refused {
+        let c = cell();
+        let mut q = Queue::new();
+        for n in 1..=3 {
+            q.push(n, at(n), 10, 0, (n, Rc::clone(&token)));
+            q.answered(&c, || true, n, WitnessReply::Held, ms, 5);
+        }
+        let _ = q.landed(&c, || true, 1).unwrap().unwrap();
+        q.push(4, at(4), 10, 5, (4, Rc::clone(&token)));
+        if let Some((reply, now)) = last {
+            let decision = q.answered(&c, || true, 4, reply, ms, now);
+            assert_eq!(decision, Decision::Wait, "{last:?}");
+        }
+        q.push(5, at(5), 10, 6, (5, Rc::clone(&token)));
+        let (landed, kept) = q.freeze("given up");
+        assert_eq!(landed, Some(1));
+        let txids: Vec<u64> = kept.iter().map(|(n, _)| *n).collect();
+        assert_eq!(txids, [2, 3], "{last:?}");
+        assert_eq!(Rc::strong_count(&token), 3);
+        assert_eq!((q.len(), q.stopped()), (0, Some("given up")));
+        // An upload under way when the hold ended.
+        assert!(q.landed(&c, || true, 2).is_none());
+    }
+}

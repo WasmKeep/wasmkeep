@@ -201,8 +201,10 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_witness_resumes_total` | counter | none | Levels that came back on the witness their record names, with no record write. |
 | `wasmkeep_witness_acquired_not_set_below_total` | counter | none | Acquisitions whose ownership record was not set below its generation, which none should write; each with a `WARN` line. |
 | `wasmkeep_witness_takeover_waits_total` | counter | `reason` (`no_answer`, `other_store`, `refused`, `bucket`, `not_a_chain`) | Takeovers that waited for the store of the tail their record carries. |
-| `wasmkeep_witness_tails_total` | counter | `outcome` (`covered`, `uploaded`) | Tails resolved before a restore. |
-| `wasmkeep_witness_tail_segments_total` | counter | none | Segments a takeover uploaded from a witness's store. |
+| `wasmkeep_witness_tails_total` | counter | `outcome` (`covered`, `uploaded`, `kept`) | Tails resolved before a restore. |
+| `wasmkeep_witness_tail_segments_total` | counter | none | Segments a takeover uploaded from a witness's store, or from what this node had kept. |
+| `wasmkeep_owner_tails_total` | counter | `outcome` (`kept`, `no_room`, `expired`) | Actors given up here with acknowledged writes that only their witness was known to have, by whether this node kept a copy in memory, and copies dropped after an hour. |
+| `wasmkeep_owner_tails_bytes` | gauge | none | Bytes of such copies in memory. |
 | `wasmkeep_witness_tails_started_total` | counter | none | Takeovers that sealed a tail's store and start uploading what it returned, each with a log line. |
 | `wasmkeep_witness_sweeps_total` | counter | `outcome` (`dropped`, `over`, `loss_accepted`, `removed`, `not_in_bucket`, `unnamed`, `failed`) | Tenures held on this node's witness store, quiet for an hour, that its sweep judged: dropped because the bucket returned its segments held (`dropped`), the actor's ownership record shows it over (`over`, or `loss_accepted` after an accepted loss) or was removed (`removed`); kept otherwise. |
 | `wasmkeep_witness_owed_total` | counter | `outcome` (`home`, `failed`) | Tries to bring writes into the bucket that only this node's witness store held, their owner gone and nobody calling the actor: the actor was taken over, or not this time. |

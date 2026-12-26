@@ -1101,6 +1101,7 @@ impl Replica {
                     .lease
                     .tail_resolved()
                     .map_err(|_| ReplicaError::Late)?;
+                cluster.owner_tails.forget(address);
             }
             Ok(replica)
         });

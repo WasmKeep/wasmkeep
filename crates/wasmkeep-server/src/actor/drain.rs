@@ -305,6 +305,8 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
     // The records that name this node as their witness, counted while it
     // is drained.
     let named = Named::default();
+    // Whether this drain said that copies are left (`cluster::owner_tails`).
+    let mut copies_said = false;
     loop {
         tokio::time::sleep(every).await;
         let Some(inner) = service.upgrade() else {
@@ -334,6 +336,7 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         // every actor).
         if !cluster.draining() {
             named.forget();
+            copies_said = false;
             handing.forget();
             moving::moves_pass(&inner, &cluster, &moving, &awaiting).await;
             continue;
@@ -419,6 +422,12 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
             (_, true) => DrainState::Draining,
             (_, false) => DrainState::Stuck,
         };
+        if state == DrainState::Drained && !copies_said {
+            let left = cluster
+                .owner_tails
+                .warn_left(&inner.app_name, "this node is drained");
+            copies_said = left > 0;
+        }
         cluster.set_drain_state(state);
         drop(inner);
     }

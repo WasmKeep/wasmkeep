@@ -25,7 +25,7 @@ It builds on [node leases](leases.md) and on [the recorded head](hand-over.md).
 | What is lost | Acknowledged writes |
 | --- | --- |
 | The owner | Kept. The next owner takes them from the witness. |
-| The witness | Kept. The owner uploads them. Later writes are strict until another witness is named. |
+| The witness | Kept. The owner uploads them. Later writes are strict until another witness is named. If its uploads fail too, [it keeps a copy](#when-the-owner-lives-and-the-witness-does-not). |
 | The bucket, for a while | Kept. Writes go on until the backlog is full, then they wait. |
 | **The owner and the witness, before the upload** | **Lost,** for the writes that the bucket does not have. The actor waits until an operator accepts this. |
 
@@ -270,6 +270,8 @@ the bucket has every acknowledged write:
    then on the store takes nothing more for it: a late write of the old owner is refused,
    and never acknowledged. If the store says that the head is behind what it knows, list
    again, three times at most.
+   If it does not answer, or answers with an error or as another store, and this very process owned the actor in that tenure,
+   [its own copy](#when-the-owner-lives-and-the-witness-does-not) stands in for it.
 3. Check that the segments it returns are one chain on the listed history. Upload them
    in order, under the keys that their owner would have used.
    A late segment of an earlier generation may stand at the end of the listed chain,
@@ -289,6 +291,38 @@ If the new owner is the witness itself, it asks its own store.
 
 If the tail cannot be resolved, the actor stays unavailable (`503`). The node tries
 again after 1, 2, 4, 8, 16, then 30 s, and logs the store that it waits for.
+
+### When the owner lives and the witness does not
+
+An owner gives an actor up when its uploads fail for about 21 s, and the tail then names
+the witness. If that witness is dead, the owner has the same writes: each was in its own
+queue first. So it keeps them in memory when the hold ends, and its own next takeover uses
+them where the witness does not answer, or answers with an error or as another store. The rest is as above: the same check of the chain,
+the same keys, the same restore.
+
+- **Step 1 comes first.** A later generation in the bucket covers the tail, and the copy is
+  not looked at. This protects the strict writes of a node that resolved the tail and died
+  with it still in its record. Like every takeover from a strict owner that died, it rests
+  on a listing that shows them.
+- **Only what was acknowledged.** The queue is cut after the last write that was
+  acknowledged on the witness. A write that was answered with an error does not come back
+  from it.
+- **The record is read once more** before the first upload. If it no longer carries this
+  tail, the loss was accepted, and nothing is sent.
+- **"Behind" is an answer,** and every refusal by the named store reads as that. Then the witness is asked again, and the copy is not used.
+- **No seal is needed.** It keeps an old owner from acknowledging more. Here the old owner is
+  this process, and its hold ended before the copy was taken.
+- **One life of the app.** The copy goes when the app is deleted: generations begin again in
+  the next one, and the chain check compares numbers, not bytes.
+
+The node takes the actor again by itself, at the pace of [the witness](#without-a-call), since
+a request may go to another node, which has no copy. Copies take 64 MiB at most in a
+process, an actor's whole or not at all, and the oldest goes for a new one. After an hour, or
+with the process, a copy is gone, and the actor waits for the witness as before.
+
+**A node that drains takes no actor,** and a peer has no copy to give it to. So its copies
+wait until it serves again. It says so in its log when it reports `drained`, and when it stops
+([what to do](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
 
 ### Without a call
 
@@ -446,6 +480,9 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | Many actors at once | Four at a time | `many_actors_come_home_a_few_at_a_time` |
 | A new actor on a bucket that takes nothing | No write is acknowledged yet, and none is on the witness | `no_write_is_on_a_witness_before_the_bucket_has_the_actor` |
 | The old owner uploads late | The same segment; no harm | `an_owners_late_upload_beside_the_tails_is_the_same_segment` |
+| The witness is dead, and the owner gave the actor up | The owner brings its writes into the bucket and serves | `an_owner_that_lives_needs_no_witness_for_its_own_writes`, sim `an_owner_that_lives_serves_without_its_witness_and_nothing_given_up` |
+| The same, and the loss was accepted meanwhile | Nothing comes back | `an_owner_brings_nothing_back_whose_loss_was_accepted`, sim `a_queue_used_after_the_loss_was_accepted_is_caught` |
+| The same, and another node served the actor since | A later generation covers the tail; the copy is not looked at | `what_the_owner_kept_stands_in_for_a_silent_witness_only`, sim `a_queue_looked_at_before_rule_6_is_caught` |
 | Owner and witness are both dead | The actor waits until the loss is accepted | `both_killed_the_actor_waits_until_the_loss_is_accepted` |
 | The witness's disk was replaced | Its answer does not count | `a_seal_answer_from_the_named_store_only`, sim `another_store_empty_answer_is_caught` |
 | The listing is behind | Listed again, never restored short | `a_covered_tail_asks_nobody_and_failures_keep_it`, sim `a_restore_that_does_not_reach_the_tail_is_caught` |
@@ -482,6 +519,11 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 
 ## Known limits
 
+- **A listing that lags.** Rule 6 and the restore need a listing of the bucket that shows
+  what landed before it was asked. S3 promises that. If a bucket hid the strict writes of
+  an owner that died, the next one would restore below them: with a witness, with an
+  owner's own copy, and in a class without either. A store catches one case more than a
+  copy does: a listing behind what other nodes told it had landed.
 - **Two stores lost under one tenure.** The tenure has then written "no witness" once
   and cannot do it again. Its record goes on naming a store that left. `cluster forget`
   refuses that node, and a takeover waits for it. Move the actor
@@ -516,5 +558,6 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | `wasmkeep_witness_rewrites_total`, `wasmkeep_witness_resumes_total` | Changes of witness, and levels that came back |
 | `wasmkeep_witness_bytes`, `wasmkeep_witness_sweeps_total` | What a store holds, and what the sweep did with it |
 | `wasmkeep_witness_owed_total`, `wasmkeep_witness_owed_oldest_seconds` | Takeovers that the witness started itself, and how long the oldest writes wait since a first try failed. Alert above 600 |
+| `wasmkeep_owner_tails_total`, `wasmkeep_owner_tails_bytes` | Copies that owners kept of what they gave up. `no_room` means that an actor can wait for a dead witness |
 
 All are in [the reference](../reference/metrics.md).
