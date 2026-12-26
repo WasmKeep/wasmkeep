@@ -79,7 +79,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use wasmkeep_cluster::backlog::Queue;
 use wasmkeep_cluster::hold_cell::{Attempt, NoRewrite};
-use wasmkeep_cluster::recorded_head::Witness;
+use wasmkeep_cluster::recorded_head::{StoreId, Witness};
 use wasmkeep_cluster::witness::{self as wire, Answer, Decision, Patience, WitnessReply};
 
 use super::*;
@@ -705,23 +705,89 @@ impl Telling {
     }
 }
 
+/// Landing calls to one witness at once, of every actor of this process. The witness does
+/// them one after the other anyway, and each takes a connection of its cluster port, which
+/// has 1,024 for all nodes ([`crate::fds::CLUSTER_CONNECTIONS`]).
+pub(super) const LANDINGS_AT_ONCE: usize = 32;
+/// How long a landing waits for its turn. After that it is not told: the next one of the
+/// tenure says as much and more, and what none tells is swept.
+pub(super) const LANDING_WAIT: Duration = Duration::from_secs(10);
+
+/// The turns of each witness, by its store: one for the apps of a node, as its port is.
+static LANDINGS: SyncMutex<Vec<(StoreId, std::sync::Weak<tokio::sync::Semaphore>)>> =
+    SyncMutex::new(Vec::new());
+
+/// The turns of `store`, which live as long as somebody waits for one or has one.
+pub(super) fn landing_turns(store: StoreId) -> Arc<tokio::sync::Semaphore> {
+    let mut all = LANDINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let known = all.iter().find(|(of, _)| *of == store);
+    if let Some(turns) = known.and_then(|(_, turns)| turns.upgrade()) {
+        return turns;
+    }
+    all.retain(|(_, turns)| turns.strong_count() > 0);
+    let turns = Arc::new(tokio::sync::Semaphore::new(LANDINGS_AT_ONCE));
+    all.push((store, Arc::downgrade(&turns)));
+    turns
+}
+
 /// Tells the landings of a tenure, one after the other: there is one at a time. If it is
 /// cut before the last, or panics, the next landing makes another.
 pub(super) struct Teller(Option<Arc<Telling>>);
 
 impl Teller {
-    /// The next landing to tell; `None` once there is none, and then this one is done.
-    pub(super) fn next(&mut self) -> Option<(Witness, u64)> {
-        let telling = self.0.as_ref()?;
-        let mut due = telling.due();
-        if !due.0.is_empty() {
-            return Some(due.0.remove(0));
+    /// Of which store the next landing is: only this one takes any away, so it stays so.
+    /// `None` once there is none, and then this one is done.
+    fn whose(&mut self) -> Option<Witness> {
+        let mut due = self.0.as_ref()?.due();
+        if let Some((witness, _)) = due.0.first() {
+            return Some(*witness);
         }
         // Under the lock: whoever adds one from now on finds nobody at work.
         due.1 = false;
         drop(due);
         self.0 = None;
         None
+    }
+
+    /// Tells what there is, until there is nothing. Waits for a turn first and looks then
+    /// what to tell: what lands meanwhile is in it.
+    pub(super) async fn tell(
+        mut self,
+        calls: Arc<dyn WitnessCalls>,
+        actor: String,
+        generation: u64,
+    ) {
+        while let Some(of) = self.whose() {
+            let turn = tokio::time::timeout(LANDING_WAIT, landing_turns(of.store).acquire_owned());
+            let turn = turn.await.ok().and_then(Result::ok);
+            let Some((witness, txid)) = self.next() else {
+                return;
+            };
+            if turn.is_none() {
+                tracing::debug!(witness = %witness.node.as_str(), "no turn to tell the witness a segment landed");
+                continue;
+            }
+            let told = calls.landed(
+                witness,
+                actor.clone(),
+                generation,
+                wire::Position { generation, txid },
+            );
+            if let Ok(Err(e)) | Err(e) = tokio::time::timeout(calls.patience().answer, told)
+                .await
+                .map_err(|_| "no answer".to_owned())
+            {
+                tracing::debug!(error = %crate::logging::text(&e), "telling the witness a segment landed failed");
+            }
+        }
+    }
+
+    /// The next landing to tell; `None` once there is none, and then this one is done.
+    pub(super) fn next(&mut self) -> Option<(Witness, u64)> {
+        self.whose()?;
+        Some(self.0.as_ref()?.due().0.remove(0))
     }
 }
 
@@ -740,7 +806,9 @@ impl Drop for Teller {
 /// One call at a time: what lands during it is told after it, and then the last alone,
 /// since it says all that the ones before do. After a bucket that was away every segment
 /// of every actor lands at once, and a call for each took every connection that the
-/// witness's port has (#1130).
+/// witness's port has (#1130). For the same reason only [`LANDINGS_AT_ONCE`] actors of
+/// this process tell one witness at a time. Nothing waits for any of this: no write, and
+/// no end of a hold.
 fn tell_landed(
     shared: &Shared,
     calls: &Arc<dyn WitnessCalls>,
@@ -749,26 +817,9 @@ fn tell_landed(
     generation: u64,
     txid: u64,
 ) {
-    let Some(mut teller) = shared.telling.add(witness, txid) else {
-        return;
-    };
-    let (calls, actor) = (Arc::clone(calls), actor.to_owned());
-    tokio::spawn(async move {
-        while let Some((witness, txid)) = teller.next() {
-            let told = calls.landed(
-                witness,
-                actor.clone(),
-                generation,
-                wire::Position { generation, txid },
-            );
-            if let Ok(Err(e)) | Err(e) = tokio::time::timeout(calls.patience().answer, told)
-                .await
-                .map_err(|_| "no answer".to_owned())
-            {
-                tracing::debug!(error = %crate::logging::text(&e), "telling the witness a segment landed failed");
-            }
-        }
-    });
+    if let Some(teller) = shared.telling.add(witness, txid) {
+        tokio::spawn(teller.tell(Arc::clone(calls), actor.to_owned(), generation));
+    }
 }
 
 fn wire_position(id: SegmentId) -> wire::Position {

@@ -62,4 +62,5 @@ build that calls one while the module loads stops, and says what to deploy inste
   `peer-held` actors told their witness of every segment that landed in a call of its own, all at once. That could take
   every connection of the witness's cluster port (1,024) for up to 30 s. Other nodes did not reach it then, and an actor
   taken over from a node that was cut off could answer `503` for that long. No write was lost. A node makes one such
-  call at a time for each actor now ([#1130](https://github.com/WasmKeep/wasmkeep/issues/1130)).
+  call at a time for each actor now, and at most 32 at once to one witness, however many actors it has
+  ([#1130](https://github.com/WasmKeep/wasmkeep/issues/1130)).

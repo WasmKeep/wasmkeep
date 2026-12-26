@@ -368,6 +368,69 @@ fn who_tells_the_landings_is_one_at_a_time_and_replaced_when_cut() {
     drop(third);
 }
 
+/// More actors land than one witness is told of at once: the others wait for a turn, and
+/// tell what is the newest then. No write waits for them.
+#[tokio::test]
+async fn one_witness_is_told_of_so_many_landings_at_once_and_no_more() {
+    use crate::replica::peer::{LANDINGS_AT_ONCE, Telling};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    w.landed_waits.send_replace(true);
+    let calls: Arc<dyn WitnessCalls> = Arc::new(Arc::clone(&w));
+    let tell = |telling: &Arc<Telling>, n: usize| {
+        let teller = telling.add(witness_ref(), 1).unwrap();
+        tokio::spawn(teller.tell(Arc::clone(&calls), format!("many/{n}"), 1))
+    };
+    let mut told = Vec::new();
+    for n in 0..LANDINGS_AT_ONCE {
+        told.push(tell(&Arc::default(), n));
+    }
+    tokio::time::timeout(PATIENCE, async {
+        while w.landed_asked.load(SeqCst) < u32::try_from(LANDINGS_AT_ONCE).unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let waiting: Arc<Telling> = Arc::default();
+    told.push(tell(&waiting, LANDINGS_AT_ONCE));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(waiting.add(witness_ref(), 9).is_none(), "it waits");
+    assert_eq!(w.landed_asked.load(SeqCst) as usize, LANDINGS_AT_ONCE);
+    // A write goes to the same witness meanwhile.
+    let step = step(0, 64);
+    let shipped = tokio::time::timeout(Duration::from_secs(5), r.ship(&step)).await;
+    shipped.unwrap().unwrap();
+    w.landed_waits.send_replace(false);
+    for one in told {
+        tokio::time::timeout(PATIENCE, one).await.unwrap().unwrap();
+    }
+    let told = w.landed.lock().unwrap().clone();
+    assert_eq!(told.iter().filter(|at| **at == 9).count(), 1, "{told:?}");
+}
+
+/// The witness is silent and every turn is taken: a landing waits for its turn so long
+/// and no longer, is not told then, and the next one of the tenure is told as ever.
+#[tokio::test(start_paused = true)]
+async fn a_landing_without_a_turn_is_given_up() {
+    use crate::replica::peer::{LANDING_WAIT, LANDINGS_AT_ONCE, Telling, landing_turns};
+    let w = Witness::new();
+    let calls: Arc<dyn WitnessCalls> = Arc::new(Arc::clone(&w));
+    let turns = landing_turns(witness_ref().store);
+    let all = u32::try_from(LANDINGS_AT_ONCE).unwrap();
+    let taken = turns.acquire_many(all).await.unwrap();
+    let telling: Arc<Telling> = Arc::default();
+    let begun = tokio::time::Instant::now();
+    let teller = telling.add(witness_ref(), 1).unwrap();
+    teller.tell(Arc::clone(&calls), "one".into(), 1).await;
+    assert_eq!(begun.elapsed().as_secs(), LANDING_WAIT.as_secs());
+    assert_eq!(w.landed_asked.load(SeqCst), 0);
+    drop(taken);
+    let teller = telling.add(witness_ref(), 2).expect("nobody is at work");
+    teller.tell(calls, "one".into(), 1).await;
+    assert_eq!(w.landed.lock().unwrap().as_slice(), [2]);
+}
+
 /// The bucket held still: writes are acknowledged at the witness's
 /// answer, the head moving with them, until the backlog would pass 4 MiB;
 /// that write waits until a segment lands.
