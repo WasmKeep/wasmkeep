@@ -9980,7 +9980,7 @@ async fn pending_pass_release(name: &str) -> PassReleasePending {
             fruitless: 0,
             erase: false,
             again_ms: None,
-            reseal: false,
+            reseal: None,
         },
     );
     gate.refuse_owner_releases

@@ -784,15 +784,32 @@ hand; what is stored has what that needs (section 2).
    **The idle clock** of an actor goes on in its ownership record, which has a place for
    it since version 2. In an app that never took the recorded-head setting, whose
    records are version 1, each write of the record begins it anew: the pass delays an
-   idle expiry by its one or two writes per actor, and no more, since an actor that it
-   cannot do is not taken again.
+   idle expiry by its one or two writes per actor, and by a day at most for one that it
+   cannot do.
 
-   **Left for the next step, and counted as `stuck`:** a deleted actor, whose head may
-   not move past its delete (ADR 0054); a database above 64 MiB; a name that the keys do
-   not tell (a hash); a class that is not deployed; what a removed actor left. Such an
-   actor is remembered: it is tried again after a day, and a deleted one only once its
-   history has changed, since each time writes its record, from whose age its removal
-   counts (ADR 0054).
+   **Four kinds of actor** would not get to the end that way:
+   - **Deleted.** One line more would move its head past the delete, so that it counts as
+     living and is never removed (ADR 0054). It is deleted once more instead, as it is: a
+     new reset and snapshot, and the history before goes at once. Unlike any other
+     delete, it keeps the namespace of its files, and no file is swept. Its removal
+     counts from then on. One with an alarm has something to come, and goes the
+     ordinary way.
+   - **Larger than an idle snapshot may be** (64 MiB). It gets one that is sent as a
+     segment is, for up to a second per megabyte, off the mailbox, one at a time on a
+     node, in the room that the node has for such copies. Whatever would wait for it (a
+     delete, a move, a drain, a node that needs the room) ends it, and it is made again
+     later.
+   - **With a long name**, which its keys give as a hash. The name is in its database: it
+     is read in the smallest snapshot that the actor has, and counts if the same folder
+     is made of it.
+   - **Of a class that is not deployed any more.** No mailbox makes a state for it. This
+     job gets a class without code; an event that comes meanwhile is told what it is told
+     of any class that went, and an alarm stays where it is.
+
+   **What it cannot do** is counted as `stuck`: an actor that does not restore, and what a
+   removed actor left, which is below the generation floor and no actor may take. Such an
+   actor is remembered, and tried again after a day or when its history has changed: each
+   time writes its ownership record.
 
    `serve --no-resealing` (`[process] resealing = false`) keeps a node out of it, its own
    actors included; it says so in its heartbeat (`pass=off`), and another collects.

@@ -516,6 +516,7 @@ struct ServiceInner {
     /// [`ActorConfig::channels`].
     channels: crate::ChannelLimits,
     classes: Classes,
+    codeless: Arc<classes::Codeless>,
     /// Kept so new class versions can be linked (`replace_class`).
     linker: Linker<ActorHost>,
     runtime: Runtime,

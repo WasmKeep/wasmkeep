@@ -173,6 +173,8 @@ impl ActorService {
         let storage = Storage::new(storage_config, crate::state_dir(&root));
         crate::scratch::sweep(&storage.scratch_dir());
         let factory_classes = Arc::clone(&classes);
+        let codeless: Arc<classes::Codeless> = Arc::default();
+        let factory_codeless = Arc::clone(&codeless);
         let factory_runtime = runtime.clone();
         let limits = EventLimits {
             wall: config.wall_per_event,
@@ -247,6 +249,7 @@ impl ActorService {
             mailbox,
             move |address: ActorAddress, residency| {
                 let class = read(&factory_classes).get(address.class()).cloned();
+                let class = class.or_else(|| factory_codeless.class_of(&runtime, &address));
                 let (runtime, storage, alarms) = (
                     runtime.clone(),
                     factory_storage.clone(),
@@ -398,6 +401,7 @@ impl ActorService {
         );
         let service = Self {
             inner: Arc::new(ServiceInner {
+                codeless,
                 blobs,
                 assets: std::sync::RwLock::new(assets),
                 app_labels,
@@ -562,6 +566,7 @@ impl ActorService {
             tokio::spawn(resealing::resealing_loop(
                 Arc::downgrade(&service.inner),
                 Arc::downgrade(&cluster),
+                storage.clone(),
                 !config.no_alarms,
             ));
             // Deleted actors' files and other epochs' (ADR 0030), on the

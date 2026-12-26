@@ -33,11 +33,26 @@
 //! remembered. So while the pass runs, whoever lets an actor go looks at its history
 //! once more ([`ActorState::owes_a_snapshot`], [`ActorState::collect_resealed_at_rest`]).
 //!
-//! **Not done yet**, and counted as `stuck`: an actor that was deleted, one larger than
-//! an idle snapshot may be, one whose name its keys do not tell, one of a class that is
-//! not deployed, and what a removed actor left. Such an actor is remembered, and not
-//! taken again while its history is what it was ([`Resealing::stuck`]): each time costs a
-//! rewrite of its record, from whose age the removal of a deleted actor counts.
+//! **Four kinds need more:**
+//!
+//! - a database larger than an idle snapshot may be gets one that is sent for minutes,
+//!   one at a time on a node, off the mailbox ([`SnapshotKind::Large`]). Whatever would
+//!   wait for it ends it, and it is made again later;
+//! - a long name, which the keys give as a hash, is read in a snapshot of the actor and
+//!   checked by encoding it again ([`name_in_a_snapshot`]);
+//! - an actor of a class that is not deployed any more gets a class without code for the
+//!   job ([`super::classes::Codeless`]);
+//! - an actor that was deleted is deleted once more, as it is
+//!   ([`ActorState::delete_again`]). One line more would move its head past the delete:
+//!   it would count as living, and never be removed (ADR 0054). Its removal counts from
+//!   then on.
+//!
+//! **What it cannot do** is counted as `stuck`: an actor that does not restore, and what a
+//! removed actor left, which no actor may take. Such a one is remembered, and not taken
+//! again for a day while its history is what it was ([`Resealing::stuck`]): each time
+//! costs a rewrite of its record.
+//!
+//! [`SnapshotKind::Large`]: crate::replica::SnapshotKind::Large
 //!
 //! [ADR 0051]: ../../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 
@@ -56,7 +71,7 @@ use super::compaction::Entry as Collection;
 use super::*;
 use crate::cluster::RECORD_CHANGED;
 use crate::cluster::sealing::Goal;
-use crate::replica::{IDLE_SNAPSHOT_MAX_BYTES, PeriodicOutcome};
+use crate::replica::{Asked, COPIES, CopyRoom, IDLE_SNAPSHOT_MAX_BYTES, PeriodicOutcome};
 
 /// Jobs under way at once, as idle expiry's.
 const PARALLEL: usize = 4;
@@ -73,8 +88,8 @@ const JOB_WAIT: Duration = Duration::from_secs(120);
 const NEXT_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Actors that this node remembers as clean.
 const CLEAN_MAX: usize = 200_000;
-/// Why a deleted actor is left alone.
-const WAS_DELETED: &str = "it was deleted";
+/// Long names that it remembers.
+const NAMES_MAX: usize = 10_000;
 /// Added to when a collection is due: the bucket's times are whole seconds.
 const LATER_MS: u64 = 1_000;
 
@@ -93,8 +108,6 @@ pub(super) enum Resealed {
     Busy(&'static str),
     /// The pass cannot do it.
     Stuck(String),
-    /// Nor this: it was deleted.
-    Deleted,
     /// Not this time.
     Failed(String),
 }
@@ -108,7 +121,7 @@ impl Resealed {
             Self::Collecting(_) => "collecting",
             Self::Elsewhere => "elsewhere",
             Self::Busy(_) => "busy",
-            Self::Stuck(_) | Self::Deleted => "stuck",
+            Self::Stuck(_) => "stuck",
             Self::Failed(_) => "failed",
         }
     }
@@ -272,8 +285,6 @@ struct StuckAt {
     /// The history it had, where that was read.
     history: Option<u64>,
     at: tokio::time::Instant,
-    /// Trying again would not help while its history is what it was.
-    for_good: bool,
 }
 
 /// What tells one state of a history from another: its keys.
@@ -306,13 +317,12 @@ impl Resealing {
     }
 
     /// Why `address` is left alone: it could not be done, and its history (where the
-    /// caller read it) is what it was then. Most kinds are tried again after a day.
+    /// caller read it) is what it was then. It is tried again after a day.
     fn stuck(&self, address: &ActorAddress, history: Option<u64>) -> Option<String> {
         let known = self.known();
         let stuck = known.stuck.get(address)?;
         let same = history.is_none() || stuck.history == history;
-        let again = stuck.at.elapsed() >= NEXT_DAY && !(stuck.for_good && history.is_some());
-        (same && !again).then(|| stuck.why.clone())
+        (same && stuck.at.elapsed() < NEXT_DAY).then(|| stuck.why.clone())
     }
 
     /// Remembers what came of `address`, whose history was `history`.
@@ -321,22 +331,17 @@ impl Resealing {
         if known.goal != Some(goal) {
             return;
         }
-        let (why, for_good) = match outcome {
-            Resealed::Stuck(why) => (why.clone(), false),
-            Resealed::Deleted => (WAS_DELETED.to_owned(), true),
-            _ => {
-                known.stuck.remove(address);
-                return;
-            }
+        let Resealed::Stuck(why) = outcome else {
+            known.stuck.remove(address);
+            return;
         };
         if known.stuck.len() >= CLEAN_MAX {
             known.stuck.clear();
         }
         let stuck = StuckAt {
-            why,
+            why: why.clone(),
             history,
             at: tokio::time::Instant::now(),
-            for_good,
         };
         known.stuck.insert(address.clone(), stuck);
     }
@@ -419,7 +424,7 @@ impl ActorState {
         let Some(slot) = self.replica().cloned() else {
             return Resealed::Failed("no replication for the actor".into());
         };
-        let (_, _, alarm) = match self.delete_marks().await {
+        let (marker, stale, alarm) = match self.delete_marks().await {
             Ok(read) => read,
             Err(e) => return Resealed::Failed(format!("reading the database: {e}")),
         };
@@ -438,8 +443,12 @@ impl ActorState {
             Ok(Ok(meta)) => meta.len(),
             other => return Resealed::Failed(format!("the size of the database: {other:?}")),
         };
-        if bytes > IDLE_SNAPSHOT_MAX_BYTES {
-            return Resealed::Stuck(format!("its database is large ({} MiB)", bytes >> 20));
+        // The room of a large copy before the history is read, and before the write: both
+        // would be for nothing.
+        let large = bytes > IDLE_SNAPSHOT_MAX_BYTES;
+        let copy = if large { COPIES.take(bytes) } else { None };
+        if large && copy.is_none() {
+            return Resealed::Busy("another large snapshot");
         }
         let objects = match look(cluster, goal, &self.address).await {
             Ok(objects) => objects,
@@ -462,12 +471,10 @@ impl ActorState {
             }
             Owed::Later(_) | Owed::Writing => {}
         }
-        match self.has_ended(&slot, alarm).await {
-            Ok(false) => {}
-            // A write would move its head past the delete, and it would never be removed.
-            Ok(true) => return Resealed::Deleted,
+        let ended = match self.has_ended(&slot, alarm).await {
+            Ok(ended) => ended,
             Err(e) => return Resealed::Failed(format!("reading the database: {e}")),
-        }
+        };
         if waiting() {
             return Resealed::Busy("an event");
         }
@@ -478,12 +485,22 @@ impl ActorState {
             Ok(true) => return Resealed::Busy("a restore"),
             Err(e) => return Resealed::Failed(format!("its restore requests: {e}")),
         }
-        let written = self.write_again(cluster, goal, &slot, waiting).await;
+        if ended {
+            // What came of the restore of the whole app goes with this, as with any
+            // delete. The restore requests from before it had their turn, above.
+            return match self.delete_again(stale, marker).await {
+                Ok(()) => Resealed::Written,
+                Err(e) => Resealed::Failed(format!("recording its delete again: {e}")),
+            };
+        }
+        let written = self.write_again(cluster, goal, &slot, copy, waiting).await;
         // What is older than the window already goes now, under the hold that wrote: a
         // later one that only reads would have the actor written once more.
         let old = objects.iter().filter(|o| o.old);
         let newest_ms = old.map(|o| o.modified_ms).max().unwrap_or_default();
-        if written != Resealed::Written || waiting() || now_ms() < due_ms(cluster, newest_ms) {
+        let past = now_ms() >= due_ms(cluster, newest_ms);
+        // A large one is on its way: once it has ended ([`one`]).
+        if written != Resealed::Written || large || waiting() || !past {
             return written;
         }
         self.collect_resealed(cluster, &slot, waiting).await
@@ -542,6 +559,7 @@ impl ActorState {
         cluster: &Arc<Cluster>,
         goal: Goal,
         slot: &SharedReplica,
+        copy: Option<CopyRoom>,
         waiting: &Waiting,
     ) -> Resealed {
         let Some(generation) = self.hold_generation() else {
@@ -557,7 +575,9 @@ impl ActorState {
         }
         // Whatever becomes of the snapshot: a later one of this hold will do.
         let key = cluster.owner_key(&self.address);
-        cluster.idle_passes.owe_reseal(&key, generation);
+        cluster
+            .idle_passes
+            .owe_reseal(&key, generation, &self.address);
         if !self.at_barrier().await {
             return Resealed::Failed("the write is not in the bucket yet".into());
         }
@@ -565,13 +585,22 @@ impl ActorState {
             return Resealed::Failed("the node takes as many snapshots as it may".into());
         };
         let batched = self.batched_replica().is_some();
-        let Some(job) = self.start_head_snapshot(slot, batched, true).await else {
+        // Only a large one has a room of its own.
+        let large = copy.is_some();
+        let asked = if large { Asked::OwedLarge } else { Asked::Owed };
+        let started = self.start_head_snapshot(slot, batched, asked, copy).await;
+        let Some(job) = started else {
             return Resealed::Failed("the snapshot did not start".into());
         };
         let upload = tokio::spawn(async move {
             let _permit = permit;
             job.run().await
         });
+        if large {
+            // For minutes: nothing waits for it here, and the next look finds what became
+            // of it. An actor that nobody asks for is let go once it has ended.
+            return Resealed::Written;
+        }
         let outcome = tokio::select! {
             outcome = upload => outcome.unwrap_or(PeriodicOutcome::Failed),
             // It goes on without the actor, and the next look finds what became of it.
@@ -622,7 +651,9 @@ impl ActorState {
         }
         if let Some(generation) = self.hold_generation() {
             let key = cluster.owner_key(&self.address);
-            cluster.idle_passes.owe_reseal(&key, generation);
+            cluster
+                .idle_passes
+                .owe_reseal(&key, generation, &self.address);
         }
         match owed {
             Owed::Writing => true,
@@ -729,10 +760,13 @@ struct Pass {
     waiting: usize,
     /// Those that cannot be done.
     stuck_here: usize,
+    /// The actors whose names were read in their history, by their folder.
+    named: HashMap<Folder, ActorAddress>,
+    storage: Storage,
 }
 
 impl Pass {
-    fn new(cluster: &Cluster, goal: Goal) -> Self {
+    fn new(cluster: &Cluster, storage: &Storage, goal: Goal) -> Self {
         let config = cluster.sealing().config();
         let late = u64::try_from(config.late.as_millis()).unwrap_or(u64::MAX);
         Self {
@@ -748,6 +782,8 @@ impl Pass {
             later: HashMap::new(),
             waiting: 0,
             stuck_here: 0,
+            named: HashMap::new(),
+            storage: storage.clone(),
         }
     }
 
@@ -842,7 +878,7 @@ impl Pass {
                     self.later.insert(address, due);
                 }
                 Resealed::Busy(_) | Resealed::Failed(_) => self.waiting += 1,
-                Resealed::Stuck(_) | Resealed::Deleted => self.stuck_here += 1,
+                Resealed::Stuck(_) => self.stuck_here += 1,
             }
         }
     }
@@ -881,11 +917,12 @@ impl Pass {
             taken += found.len();
             let mut actors = Vec::new();
             for (class, record) in found {
-                match address_in(inner, &class, &record) {
+                let folder = (class, record);
+                match self.address_of(inner, cluster, &folder).await {
                     Ok(address) => actors.push((address, 0)),
                     Err(why) => {
                         crate::metrics::resealed(cluster.sealing().labels(), "stuck");
-                        self.round.stuck.insert((class, record), why.into());
+                        self.round.stuck.insert(folder, why);
                     }
                 }
             }
@@ -930,6 +967,33 @@ impl Pass {
         Ok(found)
     }
 
+    /// The actor whose folder is `folder`: by its name, or as its history says.
+    async fn address_of(
+        &mut self,
+        inner: &ServiceInner,
+        cluster: &Arc<Cluster>,
+        folder: &Folder,
+    ) -> Result<ActorAddress, String> {
+        if let Some(address) = self.named.get(folder) {
+            return Ok(address.clone());
+        }
+        let (class, record) = folder;
+        let of = |name: &str| {
+            let address = ActorAddress::new(&inner.tenant, class, name);
+            address.map_err(|_| "it is not an actor's folder".to_owned())
+        };
+        if let Some(name) = wasmkeep_storage::decode_segment(record) {
+            return of(&name);
+        }
+        let name = name_in_a_snapshot(cluster, &self.storage, &inner.tenant, folder).await;
+        let address = of(&name.map_err(|e| format!("its name could not be read: {e}"))?)?;
+        if self.named.len() >= NAMES_MAX {
+            self.named.clear();
+        }
+        self.named.insert(folder.clone(), address.clone());
+        Ok(address)
+    }
+
     /// Runs the jobs of `actors`, each with how often it was tried.
     async fn take(
         &mut self,
@@ -955,7 +1019,6 @@ impl Pass {
                     continue;
                 }
                 Resealed::Stuck(why) | Resealed::Failed(why) => why,
-                Resealed::Deleted => WAS_DELETED.into(),
                 _ => continue,
             };
             let record = wasmkeep_storage::encode_segment(address.name());
@@ -1020,18 +1083,67 @@ impl Pass {
     }
 }
 
-/// The actor whose folder is `record` in `class`, if a job can be run for it.
-fn address_in(
-    inner: &ServiceInner,
-    class: &str,
-    record: &str,
-) -> Result<ActorAddress, &'static str> {
-    let name =
-        wasmkeep_storage::decode_segment(record).ok_or("its name is not in its keys (long)")?;
-    if !read(&inner.classes).contains_key(class) {
-        return Err("its class is not deployed");
-    }
-    ActorAddress::new(&inner.tenant, class, &name).map_err(|_| "not an actor's folder")
+/// The name that the database of the actor in `folder` has for itself, read in the
+/// smallest snapshot there is: every one has it. It counts if it is one that this folder
+/// is made of.
+async fn name_in_a_snapshot(
+    cluster: &Arc<Cluster>,
+    storage: &Storage,
+    tenant: &str,
+    (class, record): &Folder,
+) -> Result<String, String> {
+    use object_store::ObjectStoreExt as _;
+    let root = cluster.state_root();
+    let prefix = format!(
+        "{}/",
+        root.bucket_key(Family::History, &format!("{class}/{record}"))
+    );
+    let limit = Some(cluster.lease_attempt);
+    let listed = crate::replica::list_listed(&cluster.store, &prefix, limit).await;
+    let listed = listed.map_err(|e| e.to_string())?;
+    let snapshots = listed.into_iter().filter(|(key, _)| {
+        let one = Listing::from_keys([key.as_str()]);
+        !one.snapshots.is_empty()
+    });
+    let smallest = snapshots.min_by_key(|(_, meta)| meta.size);
+    let (key, meta) = smallest.ok_or("no snapshot of it is there")?;
+    let copy = COPIES
+        .take(meta.size)
+        .ok_or("no room for a copy of it now")?;
+    let took = Duration::from_secs(10 + (meta.size >> 20));
+    let read = async { cluster.store.get(&meta.location).await?.bytes().await };
+    let body = tokio::time::timeout(took, read)
+        .await
+        .map_err(|_| format!("{}: no answer", meta.location))?
+        .map_err(|e| e.to_string())?;
+    let name = || crate::sealed::ObjectName::history(root, class, record, &key);
+    let most = storage.config().max_db_bytes;
+    let sealing = cluster.sealing();
+    let opened = sealing
+        .open_stored(name, &meta.location, body, u64::MAX)
+        .await;
+    let ltx = opened.map_err(|e| format!("{e:?}"))?;
+    let scratch = storage.scratch_dir();
+    let address = tokio::task::spawn_blocking(move || {
+        let _copy = copy;
+        let scratch = crate::scratch::Scratch::new(&scratch).map_err(|e| e.to_string())?;
+        let path = scratch.path().join("actor.db");
+        let mut restorer =
+            wasmkeep_storage::wal::Restorer::create(&path, most).map_err(|e| e.to_string())?;
+        restorer.apply(&ltx).map_err(|e| e.to_string())?;
+        restorer.finish().map_err(|e| e.to_string())?;
+        wasmkeep_storage::readonly::backup_address(&path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let address = address.ok_or("its database has no address")?;
+    let name = address
+        .strip_prefix(tenant)
+        .and_then(|rest| rest.strip_prefix('/')?.strip_prefix(class.as_str()))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|name| wasmkeep_storage::encode_segment(name) == *record);
+    name.map(str::to_owned)
+        .ok_or_else(|| "its database says that it is another actor".into())
 }
 
 fn note(cluster: &Cluster, address: &ActorAddress, outcome: &Resealed) {
@@ -1105,7 +1217,7 @@ async fn one(
                             now_ms(),
                         );
                         entry.due_ms = due;
-                        cluster.idle_passes.push_reseal(entry);
+                        cluster.idle_passes.push_reseal(entry, address);
                         return Resealed::Collecting(due);
                     }
                     Owed::Later(newest_ms) if now_ms() < due_ms(cluster, newest_ms) => {
@@ -1126,8 +1238,22 @@ async fn one(
         return Resealed::Busy("no room on this node");
     }
     let done = run(inner, goal, address, take, arms).await;
-    if done != Resealed::Busy("active") {
-        inner.mailboxes.hibernate(address);
+    let sending = cluster.periodic_flights.settled(address);
+    match sending.filter(|_| cluster.periodic_flights.is_long(address)) {
+        // Let go once its large snapshot has ended, and what is old already gone under
+        // the hold that wrote. The node goes on with others.
+        Some(sent) => {
+            let (inner, address) = (Arc::downgrade(inner), address.clone());
+            tokio::spawn(async move {
+                sent.await;
+                if let Some(inner) = inner.upgrade() {
+                    run(&inner, goal, &address, Take::Held, arms).await;
+                    inner.mailboxes.hibernate(&address);
+                }
+            });
+        }
+        None if done != Resealed::Busy("active") => inner.mailboxes.hibernate(address),
+        None => {}
     }
     cluster.resealing.note(goal, address, &done, history);
     done
@@ -1148,6 +1274,9 @@ async fn run(
                 .is_some_and(|i| i.mailboxes.waiting(&address) > 0)
         })
     };
+    // No state is made for an actor whose class is not deployed, but for this.
+    let deployed = read(&inner.classes).contains_key(address.class());
+    let _codeless = (!deployed).then(|| inner.codeless.admit(address));
     let held = matches!(take, Take::Held);
     let done = if held {
         let job = inner
@@ -1219,6 +1348,7 @@ impl Asks {
 pub(super) async fn resealing_loop(
     service: std::sync::Weak<ServiceInner>,
     cluster: std::sync::Weak<Cluster>,
+    storage: Storage,
     arms: bool,
 ) {
     let Some((reseals, every)) = cluster.upgrade().map(|cluster| {
@@ -1278,7 +1408,7 @@ pub(super) async fn resealing_loop(
         }
         if pass.as_ref().is_none_or(|pass| pass.goal != goal) {
             cluster.resealing.set(None);
-            pass = Some(Pass::new(&cluster, goal));
+            pass = Some(Pass::new(&cluster, &storage, goal));
         }
         let Some(pass) = pass.as_mut() else { continue };
         if pass.begun {

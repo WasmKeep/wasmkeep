@@ -43,6 +43,86 @@ pub(super) struct ActorClass {
     pub(super) spread: bool,
 }
 
+/// A component that has nothing: the header alone.
+const NO_CODE: &[u8] = b"\0asm\x0d\0\x01\0";
+
+/// The actors of classes that are not deployed any more, for which a job of the node's
+/// own runs now ([ADR 0051], section 7). Without one, the mailbox of such an actor finds
+/// no class and makes no state. An event that comes meanwhile is told what it is told of
+/// any class that went ([`ActorState::refresh_class`]), and an alarm stays.
+///
+/// [ADR 0051]: ../../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
+#[derive(Default)]
+pub(super) struct Codeless {
+    actors: std::sync::Mutex<HashMap<ActorAddress, usize>>,
+    class: std::sync::OnceLock<Option<Arc<ActorClass>>>,
+}
+
+impl Codeless {
+    /// Lets `address` have a state, until what this gives is dropped.
+    pub(super) fn admit(self: &Arc<Self>, address: &ActorAddress) -> CodelessJob {
+        *self.actors().entry(address.clone()).or_insert(0) += 1;
+        CodelessJob(Arc::clone(self), address.clone())
+    }
+
+    fn actors(&self) -> std::sync::MutexGuard<'_, HashMap<ActorAddress, usize>> {
+        self.actors.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The class that `address` has for its job, if there is one.
+    pub(super) fn class_of(
+        &self,
+        runtime: &Runtime,
+        address: &ActorAddress,
+    ) -> Option<Arc<ActorClass>> {
+        if !self.actors().contains_key(address) {
+            return None;
+        }
+        let class = self.class.get_or_init(|| {
+            let made = runtime.compile(NO_CODE).map_err(|e| e.to_string());
+            let made = made.and_then(|component| {
+                let linker = Linker::<ActorHost>::new(runtime.engine());
+                let pre = linker.instantiate_pre(&component);
+                pre.map_err(|e| format!("{e:#}"))
+            });
+            match made {
+                Ok(pre) => Some(Arc::new(ActorClass {
+                    pre,
+                    version: "none".into(),
+                    seq: 0,
+                    rules: Arc::default(),
+                    env: Arc::default(),
+                    requires: Arc::default(),
+                    warned: Arc::default(),
+                    writes: crate::apps::Writes::Strict,
+                    apart: None,
+                    spread: false,
+                })),
+                Err(error) => {
+                    tracing::error!(%error, "a class without code could not be made");
+                    None
+                }
+            }
+        });
+        class.clone()
+    }
+}
+
+/// See [`Codeless::admit`].
+pub(super) struct CodelessJob(Arc<Codeless>, ActorAddress);
+
+impl Drop for CodelessJob {
+    fn drop(&mut self) {
+        let mut actors = self.0.actors();
+        if let Some(n) = actors.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                actors.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// The actor `address` is kept apart from, by `class` (ADR 0041,
 /// amendment of 2026-11-22): the same name in the companion class.
 pub(super) fn companion_of(class: &ActorClass, address: &ActorAddress) -> Option<ActorAddress> {

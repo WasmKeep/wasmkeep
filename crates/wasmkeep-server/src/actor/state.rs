@@ -411,6 +411,15 @@ impl ActorState {
             let _timed = self.timing.work(super::timing::Work::Hibernate);
             self.stepped = false;
             let idle = matches!(cause, DropCause::Idle | DropCause::Evicted);
+            // A snapshot that takes minutes is waited for by an actor that nobody needs
+            // to make room; an event that comes ends the wait.
+            if let Some(flights) = self.cluster.as_ref().map(|c| &c.periodic_flights) {
+                if cause != DropCause::Idle {
+                    flights.give_way(&self.address);
+                } else if flights.is_long(&self.address) {
+                    self.settle_flight(None).await;
+                }
+            }
             if self.batched_replica().is_none() {
                 // A tenure with a witness flushes its backlog first, as a
                 // batched hold does (ADR 0046): a hold that cannot is given
@@ -529,7 +538,7 @@ impl ActorState {
     /// [`Replica::start_idle_snapshot`]: crate::replica::Replica::start_idle_snapshot
     /// [`IDLE_SNAPSHOTS_AT_ONCE`]: crate::replica::IDLE_SNAPSHOTS_AT_ONCE
     pub(super) async fn idle_snapshot(&mut self, batched: bool) -> Option<BoxFuture<'static, ()>> {
-        use crate::replica::{IdleSkip, PeriodicOutcome};
+        use crate::replica::{Asked, IdleSkip, PeriodicOutcome};
         let cluster = self.cluster.clone()?;
         // The older history that `state seal` or `state rotate-key` left goes also where
         // idle actors keep theirs.
@@ -561,7 +570,11 @@ impl ActorState {
             Ok(Some(Some(bytes))) => bytes,
             _ => return None,
         };
-        let wanted = slot.lock().await.idle_snapshot_wanted(bytes, false);
+        if bytes > crate::replica::IDLE_SNAPSHOT_MAX_BYTES {
+            self.no_idle_snapshot(&IdleSkip::TooLarge);
+            return None;
+        }
+        let wanted = slot.lock().await.idle_snapshot_wanted(bytes, Asked::AtRest);
         // Asked for only if the actor's old history needs it (ADR 0051, section 7).
         let owed = match (&wanted, resealing) {
             (Ok(()) | Err(IdleSkip::BelowThreshold), Some(goal)) => {
@@ -582,7 +595,10 @@ impl ActorState {
             crate::metrics::idle_snapshot("busy");
             return None;
         };
-        let job = self.start_head_snapshot(&slot, batched, owed).await?;
+        let asked = if owed { Asked::Owed } else { Asked::AtRest };
+        let job = self
+            .start_head_snapshot(&slot, batched, asked, None)
+            .await?;
         let (position, collector) = (job.position(), job.collector());
         let upload = tokio::spawn(async move {
             let _permit = permit;
@@ -622,7 +638,8 @@ impl ActorState {
         &mut self,
         slot: &SharedReplica,
         batched: bool,
-        owed: bool,
+        asked: crate::replica::Asked,
+        copy: Option<crate::replica::CopyRoom>,
     ) -> Option<crate::replica::PeriodicSnapshot> {
         use crate::replica::IdleSkip;
         let copied = self
@@ -656,7 +673,7 @@ impl ActorState {
             }
         };
         let mut replica = slot.lock().await;
-        match replica.start_idle_snapshot(all, owed).await {
+        match replica.start_idle_snapshot(all, asked, copy).await {
             Ok(job) => Some(job),
             Err(IdleSkip::Refused(reason)) => {
                 crate::metrics::idle_snapshot("refused");
@@ -1623,11 +1640,9 @@ impl ActorState {
         let aside = replica.has_backlog() && self.cluster.is_some();
         let due = replica.failed().is_none()
             && replica.snapshot_due()
-            && if aside {
-                !replica.snapshot_uploading()
-            } else {
-                replica.backlog_empty()
-            };
+            // Of one that takes minutes, a strict hold would wait for the end.
+            && !replica.snapshot_uploading()
+            && (aside || replica.backlog_empty());
         // Its room before the copy. Without any it stays due; or, with nothing on
         // its way, it is taken here as a strict hold's is, or a database larger
         // than the room there ever is would have none.
@@ -1710,6 +1725,8 @@ impl ActorState {
             return Ok(());
         };
         let (old_incarnation, new_incarnation) = incarnations;
+        // Deleted once more, its files as they are ([`Self::delete_again`]).
+        let same_files = old_incarnation == new_incarnation;
         let new_for_reset = new_incarnation.clone();
         let replacement = {
             let replica = slot.lock().await;
@@ -1761,6 +1778,7 @@ impl ActorState {
                 // The sweep record first (ADR 0030, section 5): in the
                 // bucket before any byte of the reset, or no delete.
                 let recorded = match self.blobs() {
+                    _ if same_files => Ok(()),
                     Some(blobs) if blobs.on_a_bucket() => blobs
                         .write_record(
                             self.address.class(),
@@ -1790,7 +1808,8 @@ impl ActorState {
                         self.forget_woke_ended();
                         // Acknowledged under a valid hold: the delete is
                         // done, and the old namespace is swept.
-                        if self.held.as_ref().is_some_and(Held::is_valid)
+                        if !same_files
+                            && self.held.as_ref().is_some_and(Held::is_valid)
                             && let Some(blobs) = self.blobs()
                         {
                             crate::blobs::sweep::sweep_after_delete(
@@ -1973,6 +1992,32 @@ impl ActorState {
         operator_delete: Option<String>,
         erase_now: bool,
     ) -> Result<(), String> {
+        self.record_delete(stale, operator_delete, erase_now, false)
+            .await
+    }
+
+    /// Records once more that the actor is deleted, as it is: for the pass that seals old
+    /// history again ([ADR 0051], section 7). Whatever else a delete does, does not
+    /// happen: it stays in the namespace of its files, which are not swept, since what a
+    /// later life of it stored would be there. The history before goes at once.
+    ///
+    /// [ADR 0051]: ../../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
+    pub(super) async fn delete_again(
+        &mut self,
+        stale: Option<Entry>,
+        operator_delete: Option<String>,
+    ) -> Result<(), String> {
+        self.record_delete(stale, operator_delete, true, true).await
+    }
+
+    /// [`Self::delete_recorded`]; `same_files`: [`Self::delete_again`].
+    async fn record_delete(
+        &mut self,
+        stale: Option<Entry>,
+        operator_delete: Option<String>,
+        erase_now: bool,
+        same_files: bool,
+    ) -> Result<(), String> {
         // A batched hold resets only at its acknowledged head (ADR 0034,
         // section 7): flushed first, with one upload budget; otherwise the
         // delete is not recorded, and the actor is given up.
@@ -1995,7 +2040,14 @@ impl ActorState {
             Ok(v) => wasmkeep_cluster::blob_sweep::incarnation_of(v.as_deref())?,
             Err(e) => return Err(format!("reading the blob incarnation: {e}")),
         };
-        let new_incarnation = crate::blobs::random_id().map_err(|e| format!("{e:?}"))?;
+        // A delete of before the files had namespaces left the first one: another is drawn
+        // then, as by any delete.
+        let same_files = same_files && old_incarnation != wasmkeep_cluster::blob_sweep::FIRST;
+        let new_incarnation = if same_files {
+            old_incarnation.clone()
+        } else {
+            crate::blobs::random_id().map_err(|e| format!("{e:?}"))?
+        };
         self.end_incarnation();
         if let Some(mut live) = self.live.take() {
             let _ = live.store.data_mut().drain_db().await;

@@ -20,7 +20,11 @@
 //!
 //! The pass that seals old history again writes a segment and a snapshot, and deletes
 //! what lies below a retention window later: under that hold, or under the next if it
-//! wrote nothing, and otherwise it writes once more.
+//! wrote nothing, and otherwise it writes once more. An actor that was deleted it
+//! deletes once more, or that one would count as living from then on.
+//!
+//! Now and then the whole app is put back as a backup had it, objects in the clear or
+//! under old numbers and deleted actors included, and a rotation follows.
 //!
 //! - Nothing lands under a number below the oldest accepted, or in the clear
 //!   once only sealed objects are.
@@ -70,6 +74,7 @@ const LANDED_BELOW: &str = "an object landed that the app takes no more";
 const LOST: &str = "an acknowledged write is gone";
 const UNREADABLE: &str = "an acknowledged write cannot be read";
 const CONFLICT: &str = "an upload took its own object for another's";
+const LIVES: &str = "a deleted actor counts as living";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mutation {
@@ -87,6 +92,8 @@ enum Mutation {
     LiveOnlySweepingBytes,
     /// Each attempt seals again.
     SealsEachAttempt,
+    /// The pass writes a deleted actor as any other.
+    WritesOverADelete,
     /// Not a mutant: a machine whose clock stood still while it was paused.
     ClockStoodStill,
 }
@@ -162,6 +169,16 @@ struct Record {
     witness: Option<u64>,
 }
 
+/// What a backup of the app has.
+#[derive(Debug, Clone)]
+struct Backup {
+    bucket: BTreeMap<Key, Object>,
+    acknowledged: BTreeSet<u64>,
+    head: u64,
+    deleted: Option<u64>,
+    oldest: Option<u64>,
+}
+
 /// Where a rotation, or the conversion, is.
 #[derive(Debug, Clone)]
 enum Step {
@@ -192,6 +209,9 @@ struct World {
     landed: BTreeMap<Key, u64>,
     acknowledged: BTreeSet<u64>,
     head: u64,
+    /// The delete that the actor ended with, where nothing was written since.
+    deleted: Option<u64>,
+    backup: Option<Backup>,
     sealings: u64,
     /// `state-keys/current`: `None` until the app is sealed.
     line: Option<u64>,
@@ -229,6 +249,10 @@ struct Outcome {
     /// Collections that waited for the window, and those by the hold after.
     waited: usize,
     by_the_next: usize,
+    /// Deleted actors that the pass deleted once more, and restores of the whole app that
+    /// brought a deleted one back.
+    deleted_again: usize,
+    brought_back: usize,
 }
 
 impl World {
@@ -252,6 +276,8 @@ impl World {
             landed: BTreeMap::new(),
             acknowledged: BTreeSet::new(),
             head: 0,
+            deleted: None,
+            backup: None,
             sealings: 0,
             line: None,
             oldest: None,
@@ -559,9 +585,57 @@ impl World {
         if let Some(violation) = violation {
             self.violate(violation);
         }
+        if self.deleted.is_some_and(|at| at != self.head) {
+            self.violate(LIVES);
+        }
+    }
+
+    /// Nothing of the actor is on its way, nor with a witness.
+    fn at_rest(&self) -> bool {
+        let mut nodes = self.nodes.iter();
+        nodes.all(|node| node.uploads.is_empty())
+            && self.on_the_wire.is_empty()
+            && self.witness.is_empty()
+    }
+
+    /// The holder records that the actor is deleted, under the number that it reads: a
+    /// segment and a snapshot of nothing. All before it goes at once.
+    fn delete(&mut self, node: usize) {
+        let (txid, generation) = (self.head + 1, self.record.generation);
+        self.sealings += 1;
+        let object = Object {
+            under: self.nodes[node].read,
+            sealing: self.sealings,
+        };
+        self.land(Key::Segment { txid, generation }, object);
+        self.land(Key::Snapshot { txid, generation }, object);
+        self.acknowledged = [txid].into();
+        self.head = txid;
+        self.deleted = Some(txid);
+        self.collect(txid, generation);
+    }
+
+    /// The whole app as a backup had it: the nodes serve it no more, and what they sent
+    /// has landed or never will.
+    fn restore(&mut self) {
+        let Some(backup) = self.backup.clone().filter(|_| self.at_rest()) else {
+            return;
+        };
+        self.landed = backup.bucket.keys().map(|key| (*key, self.now)).collect();
+        self.bucket = backup.bucket;
+        self.acknowledged = backup.acknowledged;
+        self.head = backup.head;
+        self.deleted = backup.deleted;
+        self.oldest = backup.oldest;
+        self.record = Record {
+            generation: self.record.generation + 1,
+            ..Record::default()
+        };
+        self.out.brought_back += usize::from(self.deleted.is_some());
     }
 
     fn write(&mut self, node: usize) {
+        self.deleted = None;
         let txid = self.head.max(self.last_begun()) + 1;
         let generation = self.record.generation;
         let slow = self.now < self.slow_until;
@@ -610,6 +684,7 @@ impl World {
         self.witness.clear();
         self.acknowledged.clear();
         self.head = 0;
+        self.deleted = None;
         self.record = Record {
             generation: self.record.generation + 1,
             ..Record::default()
@@ -656,6 +731,8 @@ impl World {
             Step::Idle if self.rng.chance(2) => {
                 if self.rng.chance(50) {
                     self.begin_again();
+                } else if self.rng.chance(30) {
+                    self.restore();
                 }
                 self.line = Some(next);
                 for node in &mut self.nodes {
@@ -775,6 +852,11 @@ impl World {
                 self.collect(txid, of);
                 return;
             }
+        }
+        if self.deleted.is_some() && self.mutation != Mutation::WritesOverADelete {
+            self.out.deleted_again += 1;
+            self.delete(node);
+            return;
         }
         let txid = self.head + 1;
         self.sealings += 1;
@@ -937,6 +1019,21 @@ impl World {
             if self.rng.chance(1) {
                 self.idle_pass();
             }
+            if self.rng.below(400) == 0 && self.head > 0 && self.at_rest() {
+                self.record.witness = None;
+                self.delete(holder);
+                // Nobody asks for it for a while.
+                self.quiet_until = self.now + self.rng.below(2_000);
+            }
+            if self.rng.below(400) == 0 && self.head > 0 && self.at_rest() {
+                self.backup = Some(Backup {
+                    bucket: self.bucket.clone(),
+                    acknowledged: self.acknowledged.clone(),
+                    head: self.head,
+                    deleted: self.deleted,
+                    oldest: self.oldest,
+                });
+            }
         }
         self.operator();
     }
@@ -970,6 +1067,8 @@ fn nothing_lands_below_the_oldest_number_and_nothing_acknowledged_is_lost() {
         seen.older += out.older;
         seen.waited += out.waited;
         seen.by_the_next += out.by_the_next;
+        seen.deleted_again += out.deleted_again;
+        seen.brought_back += out.brought_back;
     }
     // The runs reach what they are for.
     let all = [
@@ -986,6 +1085,8 @@ fn nothing_lands_below_the_oldest_number_and_nothing_acknowledged_is_lost() {
         seen.older,
         seen.waited,
         seen.by_the_next,
+        seen.deleted_again,
+        seen.brought_back,
     ];
     assert!(all.iter().all(|n| *n > 0), "{seen:?}");
 }
@@ -1057,6 +1158,11 @@ fn not_waiting_for_the_requests_on_the_wire_is_caught() {
 #[test]
 fn a_tail_that_goes_up_as_it_is_is_caught() {
     caught(Mutation::TailAsItIs, &[LANDED_BELOW]);
+}
+
+#[test]
+fn a_pass_that_writes_over_a_delete_is_caught() {
+    caught(Mutation::WritesOverADelete, &[LIVES]);
 }
 
 #[test]

@@ -95,6 +95,7 @@ struct App {
     cluster: Arc<Cluster>,
     goal: Goal,
     x: ActorAddress,
+    slow: Arc<object_store::throttle::ThrottledStore<object_store::memory::InMemory>>,
 }
 
 impl App {
@@ -113,8 +114,11 @@ impl App {
         use crate::secrets::SecretsKey;
         use crate::state_keys::{Current, StateKeys, Use};
         let key = SecretsKey::generate().unwrap();
-        let store: Arc<dyn object_store::ObjectStore> =
-            Arc::new(object_store::memory::InMemory::new());
+        let slow = Arc::new(object_store::throttle::ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            object_store::throttle::ThrottleConfig::default(),
+        ));
+        let store: Arc<dyn object_store::ObjectStore> = Arc::clone(&slow) as _;
         let mut config = ClusterConfig::over_one_client("b", "http://b-seals", Arc::clone(&store));
         config.idle_compaction = idle_compaction;
         config.history_retention = window;
@@ -177,6 +181,7 @@ impl App {
             cluster,
             goal,
             x,
+            slow,
         };
         app.rests().await;
         app
@@ -198,12 +203,32 @@ impl App {
         self.rests().await;
     }
 
+    /// More than an idle snapshot holds.
+    async fn grows(&self) {
+        let job = self
+            .service
+            .inner
+            .mailboxes
+            .submit(&self.x, |state: &mut ActorState| {
+                Box::pin(async move {
+                    state.ensure_owner().await.unwrap();
+                    state.ensure_ready().await.unwrap();
+                    for part in ["one", "two", "three", "four", "five", "six"] {
+                        let much = "x".repeat(12 << 20);
+                        assert!(state.write_host_meta(part, much, "a test").await);
+                    }
+                })
+            });
+        job.await.unwrap();
+        self.rests().await;
+    }
+
     /// Lets the actor go.
     async fn rests(&self) {
         self.service.inner.mailboxes.hibernate(&self.x);
         let started = std::time::Instant::now();
         while self.cluster.holds_here(&self.x) || self.service.inner.mailboxes.contains(&self.x) {
-            assert!(started.elapsed() < Duration::from_secs(5), "never let go");
+            assert!(started.elapsed() < Duration::from_secs(60), "never let go");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -268,7 +293,7 @@ async fn a_job_writes_once_and_owes_the_collection() {
         assert_eq!(after.len(), before + 2);
         let owed = |app: &App| {
             let entries = app.cluster.idle_passes.entries();
-            entries.iter().filter(|e| e.reseal).count()
+            entries.iter().filter(|e| e.reseal.is_some()).count()
         };
         assert_eq!((owed(&app), app.cluster.idle_passes.reseals()), (1, 1));
         // Found again, before the window is over: nothing more is written.
@@ -369,41 +394,230 @@ async fn an_actor_is_not_written_again_for_a_hold_that_only_read() {
     assert!(left.iter().all(|o| !o.old), "{left:?}");
 }
 
-/// A deleted actor is taken once to find that out, and then left alone: each time its
-/// record would be written, from whose age its removal counts.
+/// A deleted actor is deleted once more, as it is: what is old goes at once, it is still
+/// one that ended, and its files keep their namespace.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_deleted_actor_is_taken_once() {
+async fn a_deleted_actor_is_deleted_once_more_and_nothing_else_of_it_changes() {
     let app = App::sealed_after(true, WINDOW, |state| {
         Box::pin(async move {
-            let deleted = state.delete_recorded(None, None, true).await;
-            deleted.map_err(|e| e.to_string())
+            let marker = Some("5 1234567890abcdef".to_owned());
+            state.delete_recorded(None, marker, true).await
         })
     })
     .await;
-    app.cluster.resealing.set(Some(app.goal));
+    type Told = (Option<String>, Option<String>, Option<String>, bool);
+    let told = async || -> Told {
+        let job = app
+            .service
+            .inner
+            .mailboxes
+            .submit(&app.x, |state: &mut ActorState| {
+                Box::pin(async move {
+                    state.ensure_owner().await.unwrap();
+                    let (marker, _, alarm) = state.delete_marks().await.unwrap();
+                    let slot = state.replica().cloned().unwrap();
+                    let ended = state.has_ended(&slot, alarm).await.unwrap();
+                    let files = state.restore_meta(BLOB_INCARNATION_KEY).await.unwrap();
+                    let replaced = state.restore_meta("replaced").await.unwrap();
+                    (marker, files, replaced, ended)
+                })
+            });
+        let told = job.await.unwrap();
+        app.rests().await;
+        told
+    };
+    let before = told().await;
+    assert!(before.3 && before.1.is_some());
     let find = async || one(&app.service.inner, &app.cluster, app.goal, &app.x, true).await;
-    assert_eq!(find().await, Resealed::Deleted);
+    assert_eq!(find().await, Resealed::Written);
     app.rests().await;
-    let version = app.version().await;
-    assert_eq!(find().await, Resealed::Stuck(WAS_DELETED.into()));
-    assert_eq!(app.version().await, version, "taken again");
-    // Used again, it is another matter.
+    let left = app.history().await;
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.iter().all(|o| !o.old), "{left:?}");
+    let after = told().await;
+    assert_eq!((&after.0, &after.1, after.3), (&before.0, &before.1, true));
+    assert_ne!(after.2, before.2, "at another place in its history");
+    assert_eq!(find().await, Resealed::Clean);
+}
+
+/// One that does not restore is taken once, and then left alone while its history is
+/// what it was: each time its record would be written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_that_does_not_restore_is_taken_once() {
+    let app = App::sealed(true, WINDOW).await;
+    app.cluster.resealing.set(Some(app.goal));
+    let prefix = format!("{}/", app.cluster.history_key(&app.x));
+    let key = app.history().await.pop().unwrap().key;
+    let at = object_store::path::Path::from(format!("{prefix}{key}"));
+    let good = app
+        .cluster
+        .store
+        .get(&at)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let store = &app.cluster.store;
+    store.put(&at, vec![7; 64].into()).await.unwrap();
+    // Nor has this node the database any more.
+    let files = app.service.inner.clone();
+    drop(files);
     let job = app
         .service
         .inner
         .mailboxes
         .submit(&app.x, |state: &mut ActorState| {
-            Box::pin(async move {
-                state.ensure_owner().await.unwrap();
-                state.ensure_ready().await.unwrap();
-                assert!(
-                    state
-                        .write_host_meta("used", "again".into(), "a test")
-                        .await
-                );
-            })
+            Box::pin(async move { state.remove_files().await })
         });
-    job.await.unwrap();
+    job.await.unwrap().unwrap();
     app.rests().await;
-    assert_ne!(find().await, Resealed::Stuck(WAS_DELETED.into()));
+    let find = async || one(&app.service.inner, &app.cluster, app.goal, &app.x, true).await;
+    let first = find().await;
+    assert!(matches!(first, Resealed::Stuck(_)), "{first:?}");
+    app.rests().await;
+    let version = app.version().await;
+    assert_eq!(find().await, first);
+    assert_eq!(app.version().await, version, "taken again");
+    // Its history is another: it is looked at again.
+    let another = format!("{prefix}{}", snapshot_key(id(1, 9)));
+    let another = object_store::path::Path::from(another);
+    store.put(&at, good.into()).await.unwrap();
+    store.put(&another, vec![7; 64].into()).await.unwrap();
+    find().await;
+    app.rests().await;
+    assert_ne!(app.version().await, version, "left alone");
+}
+
+/// A database above what an idle snapshot may hold gets one all the same, off the
+/// mailbox, while the node has the room for its copy, which is one at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_database_is_sent_off_the_mailbox_one_at_a_time() {
+    let window = Duration::from_secs(1);
+    let app = App::sealed(true, window).await;
+    app.grows().await;
+    let before = app.history().await;
+    let another = COPIES.take(1).unwrap();
+    let busy = app.job(app.version().await, false).await;
+    assert_eq!(busy, Resealed::Busy("another large snapshot"));
+    assert_eq!(app.history().await, before, "written for nothing");
+    drop(another);
+    tokio::time::sleep(window + Duration::from_millis(1_500)).await;
+    let find = async || one(&app.service.inner, &app.cluster, app.goal, &app.x, true).await;
+    assert_eq!(find().await, Resealed::Written);
+    // Let go by itself, once it was sent and what is old was deleted.
+    let started = std::time::Instant::now();
+    while app.cluster.holds_here(&app.x) {
+        assert!(started.elapsed() < Duration::from_secs(30), "never let go");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let left = app.history().await;
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert_eq!(find().await, Resealed::Clean);
+}
+
+/// Whatever would wait for the snapshot of a large database ends it, and it is made again
+/// later: a delete, a move or a drain must not wait for minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_snapshot_gives_way() {
+    let app = App::sealed(true, WINDOW).await;
+    app.grows().await;
+    let version = app.version().await;
+    let before = app.history().await;
+    let slow = |ms| {
+        let wait = Duration::from_millis(ms);
+        app.slow
+            .config_mut(|config| config.wait_put_per_call = wait);
+    };
+    let flights = &app.cluster.periodic_flights;
+    let open = flights.hold_before_request_for_tests();
+    let goal = app.goal;
+    let take = Take::Listed {
+        version,
+        idle_since_ms: 7,
+    };
+    let job = app.service.inner.mailboxes.submit(&app.x, move |state| {
+        Box::pin(state.reseal(goal, take, true, Arc::new(|| false)))
+    });
+    assert_eq!(job.await.unwrap(), Resealed::Written);
+    let until = async |what: &str, done: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        started.elapsed()
+    };
+    assert!(flights.is_long(&app.x));
+    // Encoded by then, and its request on its way for longer than anything here waits.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    slow(1_500);
+    open.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(flights.is_long(&app.x));
+    let job = app
+        .service
+        .inner
+        .mailboxes
+        .submit(&app.x, |state: &mut ActorState| {
+            Box::pin(async move { state.at_barrier().await })
+        });
+    let started = std::time::Instant::now();
+    assert!(job.await.unwrap());
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(700), "{took:?}");
+    assert!(!flights.uploading(&app.x));
+    slow(0);
+    app.rests().await;
+    let after = app.history().await;
+    assert_eq!(after.len(), before.len() + 1, "the write alone: {after:?}");
+    // Made again.
+    let again = one(&app.service.inner, &app.cluster, app.goal, &app.x, true).await;
+    assert_eq!(again, Resealed::Written);
+    until("let go", &|| !app.cluster.holds_here(&app.x)).await;
+    assert_eq!(app.history().await.len(), after.len() + 2);
+}
+
+/// The name that a history says for itself counts only in its own folder, and a class that
+/// is not deployed has a state for a job of the pass alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_of_another_folder_and_a_class_without_a_job_are_not_taken() {
+    let app = App::sealed(true, WINDOW).await;
+    let long = "Room-".repeat(48);
+    let folder = ("t".to_owned(), wasmkeep_storage::encode_segment(&long));
+    let root = app.cluster.state_root();
+    let snapshot = app
+        .history()
+        .await
+        .into_iter()
+        .find(|o| o.key.starts_with("snapshot/"));
+    let key = snapshot.unwrap().key;
+    let from = format!("{}/{key}", app.cluster.history_key(&app.x));
+    let to = root.bucket_key(Family::History, &format!("t/{}/{key}", folder.1));
+    let [from, to] = [from, to].map(object_store::path::Path::from);
+    app.cluster.store.copy(&from, &to).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(StorageConfig::new(dir.path()), crate::state_dir(root));
+    let name = name_in_a_snapshot(&app.cluster, &storage, "default", &folder).await;
+    assert!(name.unwrap_err().contains("another actor"));
+    let own = ("t".to_owned(), "x".to_owned());
+    let name = name_in_a_snapshot(&app.cluster, &storage, "default", &own).await;
+    assert_eq!(name.unwrap(), "x");
+
+    let inner = &app.service.inner;
+    let gone = ActorAddress::new("default", "gone", "x").unwrap();
+    let state = || {
+        inner
+            .mailboxes
+            .submit(&gone, |_: &mut ActorState| Box::pin(async {}))
+    };
+    assert!(state().await.is_err());
+    let job = inner.codeless.admit(&gone);
+    state().await.unwrap();
+    drop(job);
+    inner.mailboxes.hibernate(&gone);
+    while inner.mailboxes.contains(&gone) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(state().await.is_err());
 }
