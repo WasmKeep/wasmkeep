@@ -126,6 +126,7 @@ jobs:
       - run: ./scripts/next-release-suites.sh --no-fail-fast --partition hash:${{ matrix.shard }}/6
         env:
           NEXT_RELEASE_VERSION: after-next
+          WASMKEEP_TEST_THREADS: "8"
 
   # The tutorials run as written (scripts/test-tutorials.sh): three nodes
   # against moto, a kill -9, a drain; the first hour and one server too, from
