@@ -25,7 +25,7 @@ every SDK manifest carries (`scripts/check-versions.py`).
 ## What CI must pass
 
 Every push to `main` or to a `release/**` branch runs the full suite but
-macOS: the tests on Linux x86_64 (ten shards) and arm64 (four shards), the
+macOS: the tests on Linux x86_64 (ten shards) and arm64 (six shards), the
 cluster suites as the next minor release, the simulations, the advisories,
 every language, the S3 suites and the PostgreSQL suites. The
 CI job `full suite` passes when every one of those jobs passed (a skipped

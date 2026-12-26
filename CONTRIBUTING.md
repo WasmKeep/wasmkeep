@@ -156,7 +156,7 @@ repository rules, not elapsed time:
   an almost-finished code entry when that avoids a redundant broad run. Merge
   when required checks pass; optional jobs do not hold the merge.
 - **On a push to `main` or to a `release/**` branch**: the full suite but
-  macOS. That adds the tests on Linux arm64 (four shards, with no retry on
+  macOS. That adds the tests on Linux arm64 (six shards, with no retry on
   either platform), the advisories, every language, the S3 suites and the
   PostgreSQL suites. The job `full suite` passes when every one of them
   did; a release needs it on its commit ([releasing](docs/releasing.md)).

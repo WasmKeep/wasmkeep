@@ -512,18 +512,18 @@ jobs:
             *) echo "::error::a test shard on ubuntu-latest did not pass ($RESULT): see the shard jobs"; exit 1 ;;
           esac
 
-  # arm64: four shards, on a push, nightly and by hand; never on a pull
+  # arm64: six shards, on a push, nightly and by hand; never on a pull
   # request or a merge queue entry (its check reports as passed there,
   # from the aggregator below).
   test-linux-arm:
-    name: test shard (ubuntu-24.04-arm, ${{ matrix.shard }}/4)
+    name: test shard (ubuntu-24.04-arm, ${{ matrix.shard }}/6)
     timeout-minutes: 45
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -553,7 +553,7 @@ jobs:
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/4
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6
 
   test-linux-arm-result:
     name: test (ubuntu-24.04-arm)
