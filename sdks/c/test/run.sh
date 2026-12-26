@@ -2,7 +2,7 @@
 # Native unit tests of the C SDK's kv, queue and workflow clients (sdks/c/test/wire_test.c):
 # the pure parts (framing, codecs, shard hash, read cache, workflow status) and the clients over a
 # fake actors.call, then the scaling patterns' callers against the shared vectors
-# (sdks/c/test/patterns_test.c), compiled with the host's C compiler. No WASI toolchain needed.
+# (sdks/c/test/patterns_test.c) and the client of a database (sdks/c/test/db_test.c), compiled with the host's C compiler. No WASI toolchain needed.
 #   CC=gcc ./run.sh to use another compiler.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -25,5 +25,8 @@ fi
   wire_test.c ../wasmkeep_wire.c ../wasmkeep_kv.c ../wasmkeep_workflow.c -o "$out/wire_test"
 "$out/wire_test"
 "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror -I.. "${san[@]}" \
-  patterns_test.c ../wasmkeep_patterns.c ../wasmkeep_wire.c ../wasmkeep_kv.c ../wasmkeep_workflow.c -o "$out/patterns_test"
+  patterns_test.c ../wasmkeep_patterns.c ../wasmkeep_db.c ../wasmkeep_wire.c ../wasmkeep_kv.c ../wasmkeep_workflow.c -o "$out/patterns_test"
 "$out/patterns_test"
+"$CC" -std=c11 -O1 -g -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I.. "${san[@]}" \
+  db_test.c ../wasmkeep_wire.c ../wasmkeep_kv.c -lm -o "$out/db_test"
+"$out/db_test"

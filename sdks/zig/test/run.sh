@@ -17,3 +17,7 @@ $ZIG test -lc -I "$C" fake_call.c "$C/wasmkeep_wire.c" "$C/wasmkeep_kv.c" "$C/wa
   --dep wasmkeep -Mroot=patterns_test.zig \
   --dep wasmkeep_c -Mwasmkeep=../wasmkeep.zig \
   -Mwasmkeep_c="$out/wasmkeep_c.zig"
+$ZIG test -lc -I "$C" fake_call.c "$C/wasmkeep_wire.c" "$C/wasmkeep_kv.c" "$C/wasmkeep_db.c" \
+  --dep wasmkeep -Mroot=db_test.zig \
+  --dep wasmkeep_c -Mwasmkeep=../wasmkeep.zig \
+  -Mwasmkeep_c="$out/wasmkeep_c.zig"
