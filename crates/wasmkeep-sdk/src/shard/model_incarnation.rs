@@ -2961,6 +2961,17 @@ fn two_copies_of_which_none_is_complete_are_served_again_by_the_calls_advised() 
     eprintln!("{ways} pairs ended with the operator");
 }
 
+/// That moment as an SDK before 0.19 would have left it: no actor has stored who it is.
+fn unnamed(f: &Frame) -> Frame {
+    let mut f = f.clone();
+    for copy in f.buckets.values_mut() {
+        let conn = restore(copy);
+        let _ = conn.execute("DELETE FROM wasmkeep_shard_life", []);
+        *copy = snapshot(&conn);
+    }
+    f
+}
+
 /// A backup restored whole: each actor at its own moment, and a new scope
 /// for all, so that every member leaves its change and the map serves nothing
 /// until it is repaired (ADR 0058, section 7). A run reads many actors at once,
@@ -2983,20 +2994,43 @@ fn a_backup_restored_whole_loses_nothing_and_ends() {
         let mut at = || rng.below(f.len() as u64) as usize;
         let (a, b, k, d, c) = (at(), at(), at(), at(), at());
         let settings = Settings::of(seed);
-        for held in [true, false] {
+        // The restore of 0.20 has every actor count from 1, one before it from 0. And a
+        // backup from before 0.19 has nothing stored of whom its actors were.
+        for (held, counted, stored) in [
+            (true, 0, true),
+            (false, 0, true),
+            (true, 1, true),
+            (false, 1, true),
+            (true, 1, false),
+            (false, 1, false),
+        ] {
             let end = {
+                let of = |at: usize| {
+                    if stored {
+                        f[at].clone()
+                    } else {
+                        unnamed(&f[at])
+                    }
+                };
+                let copies = [of(a), of(b), of(c), of(k), of(d)];
                 let back: [(&str, &Frame); 5] = [
-                    (&source, &f[a]),
-                    (&target, &f[b]),
-                    (&third, &f[c]),
-                    (KEEPER, &f[k]),
-                    ("directory", &f[d]),
+                    (&source, &copies[0]),
+                    (&target, &copies[1]),
+                    (&third, &copies[2]),
+                    (KEEPER, &copies[3]),
+                    ("directory", &copies[4]),
                 ];
                 let last = &f[a.max(b).max(k).max(d).max(c)];
                 let w = restored_with(settings.config(), seed, last, &back);
                 for a in w.actors.values() {
                     let mut a = a.borrow_mut();
-                    (a.scope, a.restores) = (1, 0);
+                    (a.scope, a.restores) = (1, counted);
+                }
+                if counted > 0 {
+                    // Each knows that it was put back, though nothing else differs.
+                    let map = w.report(Some(SHARDS - 1));
+                    let doubts = map.keeper.is_none_or(|k| k.unconfirmed);
+                    assert!(doubts, "seed {seed} stored {stored}");
                 }
                 let mut first = String::new();
                 if held {
@@ -3011,10 +3045,15 @@ fn a_backup_restored_whole_loses_nothing_and_ends() {
                 let end = repair_and_lift(&w);
                 (first, end)
             };
-            let context = format!("seed {seed} a={a} b={b} k={k} d={d} held {held}");
+            let context = format!(
+                "seed {seed} a={a} b={b} k={k} d={d} held {held} counted {counted} stored {stored}"
+            );
             assert!(!end.1.starts_with("LOST"), "{context}: {end:?}");
             let word = |s: &str| s.split([',', '(']).next().unwrap().to_owned();
-            let at = format!("held {held}: {}", word(&end.1));
+            let at = format!(
+                "held {held} counted {counted} stored {stored}: {}",
+                word(&end.1)
+            );
             *ends.entry(at).or_default() += 1;
         }
     }
