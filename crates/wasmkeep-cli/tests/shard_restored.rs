@@ -765,3 +765,68 @@ async fn a_restore_of_the_whole_app_names_its_map_which_waits_for_the_repair() {
         assert_eq!(b.until("GET", &format!("kv/key-{n}"), "").await, "old");
     }
 }
+
+/// The same, and the shards and the keeper had run the released SDK 0.18.7, in
+/// TypeScript, when the backup was made: none of them has stored who it is. The classes
+/// of today run after the restore. That it is a restored one each part has from the count
+/// of its host alone: without it, it takes itself for new, and serves the backup's rows
+/// before anybody has looked at the map.
+#[tokio::test(flavor = "multi_thread")]
+async fn typescript_shards_of_0_18_wait_after_a_restore_of_the_whole_app() {
+    let old = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../wasmkeep-server/tests/guests/ts-released/mapped-0.18.7.wasm");
+    if !skips::is_built(&old) {
+        return;
+    }
+    let mut shop = Shop::deployed_with(old).await;
+    shop.shards = 3;
+    shop.deploy(false);
+    let mut a = shop.node("a");
+    a.until("POST", "admin/setup", "").await;
+    for n in 0..12 {
+        a.until("PUT", &format!("kv/key-{n}"), "old").await;
+    }
+    let backup = |shop: &Shop, args: &[&str]| {
+        let app = ["--app", "acme/shop"];
+        wasmkeep(&shop.live, &[&["backup"], args, &app].concat())
+    };
+    let made = backup(&shop, &["create", "--to", "s3://live/archive"]);
+    assert!(made.status.success(), "{}", text(&made));
+    a.until("PUT", "kv/key-0", "new").await;
+    a.kill();
+    let own = "SELECT name FROM sqlite_master WHERE name = 'wasmkeep_shard_life'";
+    let stored = shop.sql("kv/users.0", own);
+    assert!(!stored.contains("wasmkeep_shard_life"), "{stored}");
+
+    // Until the killed node's lease has run out.
+    let from = ["restore", "--from", "s3://live/archive"];
+    let restore = [&from[..], &["--in-place", "--deploy", "keep"]].concat();
+    let begun = Instant::now();
+    loop {
+        let restored = backup(&shop, &restore);
+        if restored.status.success() {
+            break;
+        }
+        assert!(begun.elapsed().as_secs() < 90, "{}", text(&restored));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    shop.kv = component("kv");
+    shop.deploy(false);
+    let b = shop.node("b");
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(5) {
+        for n in 0..12 {
+            let answer = b.ask("GET", &format!("kv/key-{n}"), "");
+            assert!(!matches!(answer, Some((200, _))), "{answer:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    shop.deploy(true);
+    let repaired = b.until("POST", "admin/repair?highest=2", "").await;
+    assert!(repaired.contains("clean"), "{repaired}");
+    shop.deploy(false);
+    for n in 0..12 {
+        assert_eq!(b.until("GET", &format!("kv/key-{n}"), "").await, "old");
+    }
+}
