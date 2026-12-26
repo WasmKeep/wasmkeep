@@ -1370,6 +1370,7 @@ jobs:
             examples/sharded-kv/directory
             examples/sharded-kv/operator
             examples/patterns/tree
+            examples/patterns/big-room
             examples/sharded-kv/app
             examples/workflows/orders
             examples/workflows/ledger

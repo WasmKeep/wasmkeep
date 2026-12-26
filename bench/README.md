@@ -315,8 +315,8 @@ Add reviewed deployment revision, hardware, bucket, storage and confirm-mode
 metadata before comparing runs; the driver cannot infer those remotely.
 
 For a bounded local correctness smoke, install the SDK dependencies and use
-prebuilt CLI and components (`examples/ts-big-room`, and `examples/sharded-kv/directory`
-with `cargo build --release --target wasm32-wasip2`), then run:
+prebuilt CLI and components (`examples/ts-big-room`, and `examples/sharded-kv/directory` and
+`examples/patterns/big-room` with `cargo build --release --target wasm32-wasip2`), then run:
 
 ```bash
 python3 -I scripts/check-room-bench.py

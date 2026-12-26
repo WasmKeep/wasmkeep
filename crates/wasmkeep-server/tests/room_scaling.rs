@@ -775,43 +775,97 @@ async fn room_scaling_an_emptied_edge_merges_across_the_pushers_hibernation() {
     server.await.unwrap().unwrap();
 }
 
-/// A room with `confirm` hands a message to its pusher only once it is durable, in each
-/// instance: `on-init` runs once for a component, not for each instance of an actor.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_room_that_confirms_does_so_after_a_hibernation_too() {
-    let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
+type Stop = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), wasmkeep_server::Error>>,
+);
+async fn stopped(svc: ActorService, (stop, server): Stop) {
+    drop(stop);
+    server.await.unwrap().unwrap();
+    drop(svc);
+}
+/// A node with the class `pusher` of the test guest, and `room` of `room`, with this
+/// configuration; its actors hibernate after 300 ms.
+async fn room_and_pusher(
+    data: &std::path::Path,
+    room: &[u8],
+    config: &str,
+) -> (ActorService, SocketAddr, Stop) {
+    let pusher = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
     let rt = Runtime::new(&RuntimeConfig::default()).unwrap();
-    let component = guests::compile(&rt, &wasm);
-    let data = tempfile::tempdir().unwrap();
-    let mut cfg = ActorConfig::new(data.path());
+    let mut cfg = ActorConfig::new(data);
     cfg.mailbox.idle_timeout = Duration::from_millis(300);
-    let class = |name: &str| (name.to_owned(), component.clone(), wasm.clone());
-    let svc = ActorService::new(rt, cfg, vec![class("room"), class("pusher")]).unwrap();
+    let vars = wasmkeep_server::env::parse(config).unwrap();
+    cfg.config.insert("room".into(), vars);
+    let class =
+        |name: &str, wasm: &[u8]| (name.to_owned(), guests::compile(&rt, wasm), wasm.to_vec());
+    let classes = vec![class("room", room), class("pusher", &pusher)];
+    let svc = ActorService::new(rt, cfg, classes).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let node = tokio::spawn(wasmkeep_server::serve(
-        listener,
-        svc.clone(),
-        std::future::pending(),
-    ));
-    for (room, instance) in [
-        ("confirmed", 1),
-        ("confirmed", 2),
-        ("plain", 1),
-        ("plain", 2),
-    ] {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(wasmkeep_server::serve(listener, svc.clone(), async {
+        let _ = stopped.await;
+    }));
+    (svc, addr, (stop, server))
+}
+
+/// Whether the room syncs a message before its pusher has it, in two instances.
+async fn confirms(svc: &ActorService, addr: SocketAddr, room: &str) -> [bool; 2] {
+    let mut synced = [false; 2];
+    for synced in &mut synced {
         // The first event of an instance opens an epoch, durably.
         let path = format!("/actor/pusher/{room}/test-publish-and-pull");
         assert_eq!(get(addr, &path).await, (200, "1".into()));
         let before = wasmkeep_storage::faults::local_syncs();
         assert_eq!(get(addr, &path).await, (200, "1".into()));
-        let synced = wasmkeep_storage::faults::local_syncs() > before;
-        assert_eq!(synced, room == "confirmed", "{room}, instance {instance}");
+        *synced = wasmkeep_storage::faults::local_syncs() > before;
         let begun = Instant::now();
         while svc.resident() > 0 {
             assert!(begun.elapsed().as_secs() < 20, "no hibernation");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-    node.abort();
+    synced
+}
+
+/// A room with `confirm` hands a message to its pusher only once it is durable, in each
+/// instance: `on-init` runs once for a component, not for each instance of an actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_room_that_confirms_does_so_after_a_hibernation_too() {
+    let room = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
+    let data = tempfile::tempdir().unwrap();
+    let (svc, addr, stop) = room_and_pusher(data.path(), &room, "").await;
+    assert_eq!(confirms(&svc, addr, "confirmed").await, [true, true]);
+    assert_eq!(confirms(&svc, addr, "plain").await, [false, false]);
+    stopped(svc, stop).await;
+}
+
+/// The room that a release has is told by its configuration, and says what is wrong in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_released_room_is_told_by_configuration() {
+    let room = guests::build_guest("../../examples/patterns/big-room", "patterns_big_room");
+    let data = tempfile::tempdir().unwrap();
+    for (config, says) in [
+        ("CONFIRM=yes", "CONFIRM must be true or false"),
+        ("CAPACITY=501", "CAPACITY must be a number from 1 to 500"),
+        (
+            "ROOM_CLASS=lobby",
+            "this class is room, and the room's are lobby, pusher, edge and relay",
+        ),
+        ("EDGE_CLASS=relay", "must be four classes"),
+    ] {
+        let (svc, addr, stop) = room_and_pusher(data.path(), &room, config).await;
+        let (status, body) = get(addr, "/actor/room/r/").await;
+        assert_eq!(status, 500, "{config}: {body}");
+        assert!(body.contains(says), "{config}: {body}");
+        stopped(svc, stop).await;
+    }
+    // The same actor: `on-init` does not run again for another configuration.
+    let (svc, addr, stop) = room_and_pusher(data.path(), &room, "CONFIRM=true").await;
+    assert_eq!(confirms(&svc, addr, "r").await, [true, true]);
+    stopped(svc, stop).await;
+    let (svc, addr, stop) = room_and_pusher(data.path(), &room, "").await;
+    assert_eq!(confirms(&svc, addr, "r").await, [false, false]);
+    stopped(svc, stop).await;
 }

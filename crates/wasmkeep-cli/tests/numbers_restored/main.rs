@@ -80,10 +80,23 @@ impl App {
     }
 
     fn deploy(live: &S3, classes: &[(&str, PathBuf)], front: Option<PathBuf>) {
+        Self::deploy_with(live, classes, front, None);
+    }
+
+    /// The same, with this configuration for each class.
+    fn deploy_with(
+        live: &S3,
+        classes: &[(&str, PathBuf)],
+        front: Option<PathBuf>,
+        config: Option<&std::path::Path>,
+    ) {
         let mut deploy = command(live);
         deploy.args(["deploy", "--app", "acme/shop"]).args(BUCKET);
         for (class, wasm) in classes {
             deploy.args(["--actor", &format!("{class}={}", wasm.display())]);
+            if let Some(config) = config {
+                deploy.args(["--config", &format!("{class}={}", config.display())]);
+            }
         }
         if let Some(front) = front {
             deploy.arg("--front").arg(front);
@@ -153,6 +166,14 @@ impl App {
                 log().unwrap_or_default()
             );
             std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn wait_for(&self, there: impl Fn() -> bool, what: &str) {
+        let begun = Instant::now();
+        while !there() {
+            assert!(begun.elapsed().as_secs() < 90, "not there: {what}");
+            std::thread::sleep(Duration::from_millis(300));
         }
     }
 

@@ -16,7 +16,7 @@
 # closed fails too: take it away with the change that closes it.
 
 gap map-repair not-planned a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it
-gap pattern-classes not-planned the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map and of a counting tree ready to deploy
+gap pattern-classes not-planned the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map, a counting tree and a big room ready to deploy
 gap store-classes not-planned the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`)
 gap db-client #1092 Python, Go, C and Zig: the client of a database kept by one actor
 gap fronts #1093 Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front`
@@ -25,7 +25,7 @@ gap typed-clients if-asked Python and Go: clients made from a contract, whose re
 gap typed-clients-c not-planned C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig
 
 vectors map-repair go,python,c shard/accepted shard/advice shard/aside shard/older-map shard/repair shard/repair-019 shard/report
-vectors pattern-classes go,python,c broadcast/agree broadcast/history broadcast/pull broadcast/push broadcast/wake
+vectors pattern-classes go,python,c broadcast/agree broadcast/history broadcast/pull broadcast/push broadcast/scaling/pusher broadcast/wake
 vectors pattern-classes go,python,c aggregate/apply aggregate/flush aggregate/send directory/note shard/incarnation shard/page shard/policy shard/step
 vectors pattern-classes typescript directory/note shard/incarnation
 vectors db-client python,c real

@@ -1888,6 +1888,28 @@ somebody put back; an edge that finds out by itself, which knows no directory an
 each refusal; a word at `backup restore`, which mends nothing. Tests: `agree-vectors.txt` (both SDKs, each case also
 cut at every call), and `numbers_restored/groups.rs` with the binary.
 
+### 15. The classes are components of the release (amendment of 2026-12-26)
+
+The room, pusher, edge and relay run no code of the app: who may join or publish is decided in the front. So there
+is one of each, in Rust, for every language: `big-room.wasm` (`examples/patterns/big-room`), deployed as all
+four. Its settings are configuration, read at each event. TypeScript's classes are deprecated in 0.21 and go in
+0.22.
+
+**The rows of a TypeScript pusher.** The room's and the edges' tables are the same in both SDKs. The pusher's
+state and its change are JSON in columns of text there, and bytes here. The pusher reads them once, replaces both
+tables by its own and writes them in one transaction (`scaling/typescript.rs`; the vectors are in
+`scaling/pusher-vectors.txt`, read by both SDKs). Both count the steps of a change alike, so it goes on in the
+middle of a split. Rows that it cannot read are dropped: it is then a pusher that was made anew, and goes by the
+directory (section 14).
+
+**TypeScript's pusher refuses those tables afterwards,** as it refuses any form that it does not know. Both forms
+have the same table names, so they never stand beside each other; the text form comes back only with a restore,
+which the host reports. A node that has the old version still, and gets the pusher in that moment, answers its
+events with an error until it has read the new version (one poll, 3 s). The room takes messages all the
+while, the edges keep their clients and admit others. A poke that failed is not repeated: what was published
+meanwhile arrives with the next message, or with the pusher's idle round, 60 s at most, as after a node's death.
+Run in `numbers_restored/groups.rs`, by a deploy forward, back and forward again.
+
 ## Consequences
 
 - A room of tens of thousands of clients is four small classes and a

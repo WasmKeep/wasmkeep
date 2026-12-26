@@ -1,7 +1,7 @@
 # Reconnecting room, in TypeScript
 
-A public lobby built from the SDK's room, pusher, edge and relay
-classes and a release's directory ([ADR 0040](../../docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)).
+A public lobby over the room, pusher, edge, relay and directory classes that a release
+carries ready to deploy ([ADR 0040](../../docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)).
 The room numbers messages and keeps the history; the pusher pulls from it and
 delivers to the edges, so a slow delivery round never holds a publish.
 The front serves a plain HTML page and bundles `@wasmkeep/sdk/room-client`:
@@ -9,31 +9,24 @@ messages, send box, connection state, delivery counters and a button that drops
 the socket. Rejoining always goes through the front and directory; missing
 messages come back over HTTP. No framework or external browser assets.
 
-From the repository root:
+You write the front alone. Build it, and fetch the two components (`$v` is the version of your
+`wasmkeep`, 0.21.0 or later):
 
 ```bash
-(cd sdks/typescript && npm ci)
-(cd examples/ts-big-room && npm ci && npm run build)
-(cd examples/ts-big-room && curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/directory.wasm")
-cargo run -p wasmkeep-cli -- serve examples/ts-big-room/front.wasm \
-  --actor room=examples/ts-big-room/room.wasm \
-  --actor pusher=examples/ts-big-room/pusher.wasm \
-  --actor edge=examples/ts-big-room/edge.wasm \
-  --actor relay=examples/ts-big-room/relay.wasm \
-  --actor directory=examples/ts-big-room/directory.wasm \
-  --access room=internal --access pusher=internal --access edge=internal \
-  --access relay=internal --access directory=internal \
-  --writes pusher=batched
+cd examples/ts-big-room
+(cd ../../sdks/typescript && npm ci) && npm ci && npm run build   # writes front.wasm
+for f in big-room.wasm directory.wasm; do
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
+done
+wasmkeep serve --project .   # wasmkeep.toml names the classes, room.env has their settings
 ```
 
-`directory.wasm` is a component of the release, the same for every language: `$v` is
-the version of your `wasmkeep`, 0.20.0 or later. From a clone, build it instead with
-`cargo build --release --target wasm32-wasip2` in
-[`examples/sharded-kv/directory`](../sharded-kv/directory), and copy
-`sharded_kv_directory.wasm` here under that name.
+From a clone, build them instead: `cargo build --release --target wasm32-wasip2` in
+[`examples/patterns/big-room`](../patterns/big-room) and
+[`examples/sharded-kv/directory`](../sharded-kv/directory), then copy `patterns_big_room.wasm` here
+as `big-room.wasm` and `sharded_kv_directory.wasm` as `directory.wasm`.
 
-Deploy the pusher with batched writes, here and on a cluster
-(`wasmkeep deploy --writes pusher=batched`, or `writes = "batched"` under
+The pusher has batched writes, here and on a cluster (`writes = "batched"` under
 `[classes.pusher]` in `wasmkeep.toml`;
 [ADR 0040, section 13](../../docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#13-the-pusher-amended-2026-11-20)).
 Its only per-round write is its alarm, and strict replicates each alarm
@@ -49,8 +42,7 @@ Names are public labels, **not authentication**; this example has no accounts,
 presence or private rooms. Add real authorization in the front before exposing
 private content.
 
-`npm run build:starlingmonkey` builds the same five components with the
-`-starlingmonkey.wasm` suffix. Both builds run `npm test` first and are picked up
+`npm run build:starlingmonkey` builds the front as `front-starlingmonkey.wasm`. Both builds run `npm test` first and are picked up
 by CI and `scripts/languages.sh` through their `examples/ts-*/` loop. The browser
 bundle and HTML are embedded in the front; `src/assets.ts` is generated.
 
@@ -74,7 +66,7 @@ map to the pusher by itself once the five classes are deployed together; see
 the [changelog](../../docs/changelog/0.7.0.md). The room uses plain writes (`confirm`
 defaults to false); on a
 cluster, choose batched writes in deployment configuration for throughput, and
-set `confirm: true` in `src/room.ts` when delivery must wait for upload. The
+set `CONFIRM=true` in `room.env` when delivery must wait for upload. The
 history window is bounded: a client away too long receives a reset, and lost
 batched writes are explicitly announced as void after failover.
 
