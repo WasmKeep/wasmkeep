@@ -72,7 +72,7 @@ pub struct Server {
     addr: SocketAddr,
     objects: Mutex<Objects>,
     trap: Mutex<Option<Trap>>,
-    /// The keys of the segments that were sent, in order ([`Self::saves`]).
+    /// The keys of the segments that were sent and not refused, in order ([`Self::saves`]).
     saves: Mutex<Vec<String>>,
     sprung: mpsc::UnboundedSender<Sprung>,
 }
@@ -170,6 +170,11 @@ impl Server {
     /// sprang a trap too.
     pub fn saves(&self) -> Vec<String> {
         std::mem::take(&mut *lock(&self.saves))
+    }
+
+    /// How many of them there are so far.
+    pub fn saved(&self) -> usize {
+        lock(&self.saves).len()
     }
 
     /// What it holds now: to go back to.
@@ -277,6 +282,10 @@ impl Server {
             (&Method::PUT, key) => {
                 if let Some(from) = header("x-amz-copy-source") {
                     return Ok(self.copy(&decoded(from), key));
+                }
+                // One that is refused is no save.
+                if !conditions.hold(lock(&self.objects).by_key.get(key)) {
+                    return Ok(precondition_failed());
                 }
                 let trap = self.springs(key);
                 if trap.as_ref().is_some_and(|trap| !trap.landed) {
@@ -883,6 +892,15 @@ mod tests {
             for other in ["state/h/x/snapshot/1", "state/h/y/wal/1", "state/h/x"] {
                 store.put(&Path::from(other), "1".into()).await.unwrap();
             }
+            // Nor does one that the bucket refuses.
+            let version = UpdateVersion {
+                e_tag: Some("\"other\"".into()),
+                version: None,
+            };
+            let refused = PutOptions::from(PutMode::Update(version));
+            let key = Path::from("state/h/x/wal/0");
+            let refused = store.put_opts(&key, "1".into(), refused);
+            assert!(refused.await.is_err());
             let key = Path::from("state/h/x/wal/1");
             let sending = {
                 let (store, key) = (Arc::clone(&store), key.clone());

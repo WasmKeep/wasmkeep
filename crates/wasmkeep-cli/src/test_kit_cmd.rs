@@ -14,9 +14,10 @@
 //!   first answer is `{"case":{"number":0}}`: the app is as it was deployed, and no death is
 //!   armed. The test runs, and asks again: the next cases arm one, before the first write
 //!   that an actor saved in the first run, after it, before the second, and so on, each
-//!   with the app as it was deployed. `{"case":null,...}` is the end. With `"failed":true`,
-//!   the test did: the answer has the same case `again` if this machine stood still
-//!   meanwhile, and otherwise `failed`, which says where the node died.
+//!   with the app as it was deployed. (Number 0 comes twice: both have to save the same.)
+//!   `{"case":null,...}` is the end. With `"failed":true`, the test did: the answer has the
+//!   same case `again` if this machine stood still meanwhile, and otherwise `failed`, which
+//!   says where the node died. `{"says":"..."}`: the test proves nothing, and why.
 //! - `{"do":"stop"}`, or the end of the input, ends it.
 //!
 //! An answer is `{"ok":...}` or `{"error":"..."}`.
@@ -132,14 +133,88 @@ const TRIES: u32 = 3;
 struct Cases {
     /// The actors of the writes that the first run saved, in order; `None` during it.
     saves: Option<Vec<String>>,
-    /// The case that runs: 0 is the first run, then two for each write.
+    /// Whether a second run saved the same.
+    counted: bool,
+    /// The case that runs: 0 is a run without a death, made twice, then two for each write.
     number: usize,
     /// Which try of it.
     tries: u32,
     /// The stalls that were counted before it.
     stalls: u64,
-    /// Cases whose death did not come.
-    missed: u32,
+}
+
+impl Default for Cases {
+    fn default() -> Self {
+        Self {
+            saves: None,
+            counted: false,
+            number: 0,
+            tries: 1,
+            stalls: 0,
+        }
+    }
+}
+
+/// `.wasmkeep/test-kit` of the project, held by one kit at a time while it builds and
+/// deploys: `cargo test` runs a project's tests side by side, and a build that writes a
+/// component must not be read half way. The cache of compiled components bears many nodes.
+struct Home {
+    dir: PathBuf,
+    /// Locked.
+    _lock: std::fs::File,
+}
+
+/// A kit's own folder: the disk of its node, and the values that its test gave. It goes with
+/// the kit; that of one that was killed, with the next.
+struct Run {
+    path: PathBuf,
+    /// Locked for as long as the kit runs.
+    _alive: std::fs::File,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+impl Home {
+    fn enter(project: &Project) -> anyhow::Result<Self> {
+        let dir = project.dir.join(".wasmkeep/test-kit");
+        let made = std::fs::create_dir_all(dir.join("cache")).and_then(|()| dir.canonicalize());
+        let dir = made.with_context(|| format!("creating {}", dir.display()))?;
+        let lock = std::fs::File::create(dir.join("lock"))?;
+        lock.lock()
+            .context("waiting for another test of this project")?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    fn run(&self) -> anyhow::Result<Run> {
+        for entry in std::fs::read_dir(&self.dir)?.flatten() {
+            let path = entry.path();
+            if !entry.file_name().to_string_lossy().starts_with("run-") {
+                continue;
+            }
+            let dead = std::fs::File::open(path.join("alive")).map(|f| f.try_lock().is_ok());
+            if dead.unwrap_or(true) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+        let mut name = [0; 8];
+        getrandom::fill(&mut name).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+        let name: String = name.iter().map(|b| format!("{b:02x}")).collect();
+        let path = self.dir.join(format!("run-{name}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path)?;
+        let alive = std::fs::File::create(path.join("alive"))?;
+        alive.lock()?;
+        Ok(Run {
+            path,
+            _alive: alive,
+        })
+    }
 }
 
 struct Kit {
@@ -148,7 +223,7 @@ struct Kit {
     bucket: Arc<Server>,
     springs: mpsc::UnboundedReceiver<Sprung>,
     secret: String,
-    dir: tempfile::TempDir,
+    dir: Run,
     /// The files with the values of the front and every class, later ones over the others.
     values: Vec<PathBuf>,
     /// Compiled components, kept between runs.
@@ -180,19 +255,18 @@ impl Kit {
         values: Vec<(String, String)>,
         serve: Vec<OsString>,
     ) -> anyhow::Result<Self> {
-        let dir = tempfile::Builder::new()
-            .prefix("wasmkeep-test-kit-")
-            .tempdir()?;
-        let values = value_files(&project, &values, dir.path())?;
+        let home = Home::enter(&project)?;
+        let dir = home.run()?;
+        let values = value_files(&project, &values, &dir.path)?;
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
         let secret: String = secret.iter().map(|b| format!("{b:02x}")).collect();
         let (bucket, springs) = Server::start(secret.clone()).await?;
         deploy(&project, &bucket).await?;
         let deployed = bucket.contents();
-        let cache = project.dir.join(".wasmkeep/test-kit-cache");
-        std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
-        let cache = cache.canonicalize()?;
+        let cache = home.dir.join("cache");
+        // The next test of this project may build now.
+        drop(home);
         let (target, _) = watch::channel(None);
         let url = proxy(target.subscribe()).await?;
         let heard = Arc::new(Heard::default());
@@ -200,7 +274,7 @@ impl Kit {
             project: &project,
             serve: &serve,
             line: handoff(bucket.port(), &secret),
-            data: &dir.path().join("data"),
+            data: &dir.path.join("data"),
             cache: &cache,
             values: &values,
             heard: &heard,
@@ -238,11 +312,7 @@ impl Kit {
                 // First: what follows a death asks about it.
                 biased;
                 Some(sprung) = self.springs.recv() => {
-                    let Some(mut death) = self.armed.take() else { continue };
-                    if death.actor.is_empty() {
-                        death.actor = self.actor_of(&sprung.key);
-                    }
-                    self.die(death, Some(sprung)).await?;
+                    self.sprung(sprung).await?;
                 }
                 status = self.node.wait() => {
                     anyhow::bail!("the node ended by itself ({}): its log is above", status?);
@@ -354,51 +424,81 @@ impl Kit {
 
     /// The outer error ends the kit; the inner one is the test's.
     async fn case(&mut self, failed: bool) -> anyhow::Result<Result<Value, String>> {
-        let stalls = self.heard.stalls.load(Ordering::Relaxed);
-        let mut again = false;
-        let mut cases = match self.cases.take() {
-            None if failed => return Ok(Err("no case runs".into())),
-            None => Cases {
-                saves: None,
-                number: 0,
-                tries: 1,
-                stalls,
-                missed: 0,
-            },
-            Some(mut cases) if failed => {
-                let why = cases.place();
-                if stalls == cases.stalls {
-                    return Ok(Ok(json!({"failed": why})));
-                }
-                if cases.tries == TRIES {
-                    return Ok(Ok(json!({"stalled": format!(
-                        "this machine stalled: it stood still for longer than a node's lease in \
-                         each of {TRIES} tries ({why}), so this says nothing of the app"
-                    )})));
-                }
-                cases.tries += 1;
-                again = true;
-                cases
+        let Some(mut cases) = self.cases.take() else {
+            if failed {
+                return Ok(Err("no case runs".into()));
             }
-            Some(mut cases) => {
-                cases.missed += u32::from(self.armed.is_some());
-                if cases.saves.is_none() {
-                    let saves = self.bucket.saves();
-                    cases.saves = Some(saves.iter().map(|key| self.actor_of(key)).collect());
-                }
-                cases.number += 1;
-                cases.tries = 1;
-                cases
-            }
+            return self.run_case(Cases::default(), false).await.map(Ok);
         };
+        // A plain write is saved after its answer, so the test can be done before it.
+        if !failed && (cases.number == 0 || self.armed.is_some()) {
+            self.settle().await?;
+        }
+        let mut wrong = None;
+        if cases.number == 0 && !failed {
+            let saves = self.bucket.saves();
+            let saves: Vec<String> = saves.iter().map(|key| self.actor_of(key)).collect();
+            match &cases.saves {
+                None => cases.saves = Some(saves),
+                Some(first) if *first == saves => cases.counted = true,
+                Some(first) => {
+                    let first = first.join(", ");
+                    wrong = Some(format!(
+                        "this test does not save the same each time it runs: [{first}], and then [{}]",
+                        saves.join(", ")
+                    ));
+                }
+            }
+        } else if self.armed.is_some() && !failed {
+            wrong = Some(format!(
+                "a save did not come at which the node was to die ({}): this test does not save \
+                 the same each time it runs",
+                cases.place()
+            ));
+        }
+        let place = cases.place();
+        if failed || wrong.is_some() {
+            if self.heard.stalls.load(Ordering::Relaxed) == cases.stalls {
+                let Some(mut wrong) = wrong else {
+                    return Ok(Ok(json!({"failed": place})));
+                };
+                if self.batches() {
+                    wrong.push_str(
+                        ". A class with `writes = \"batched\"` answers before it saves, and saves \
+                         several answers at once: test it with TestApp and one death at a time",
+                    );
+                }
+                return Ok(Ok(json!({"says": wrong})));
+            }
+            let still = "this machine stood still, or was too busy, for longer than a node's lease";
+            if cases.tries == TRIES {
+                return Ok(Ok(json!({"says": format!(
+                    "{still}, in each of {TRIES} tries ({place}): this says nothing of the app"
+                )})));
+            }
+            eprintln!("every death: {still} ({place}): the same once more");
+            // The second count is made again, not the first.
+            if wrong.is_some() && cases.number == 0 {
+                cases.counted = false;
+            }
+            cases.tries += 1;
+            return self.run_case(cases, true).await.map(Ok);
+        }
+        if cases.tries > 1 {
+            eprintln!("every death: it passed at try {} ({place})", cases.tries);
+        }
+        cases.tries = 1;
+        cases.number += usize::from(cases.counted);
+        self.run_case(cases, false).await.map(Ok)
+    }
+
+    /// Begins this case, with the app as it was deployed; or says that there is none.
+    async fn run_case(&mut self, mut cases: Cases, again: bool) -> anyhow::Result<Value> {
         self.armed = None;
         self.bucket.trap(None);
-        let total = cases.saves.as_ref().map(|saves| 2 * saves.len());
+        let total = cases.counted.then(|| cases.deaths());
         if total.is_some_and(|total| cases.number > total) {
-            let deaths = total.unwrap_or(0);
-            return Ok(Ok(
-                json!({"case": null, "deaths": deaths, "missed": cases.missed}),
-            ));
+            return Ok(json!({"case": null, "deaths": total}));
         }
         // As it was deployed: no actor has anything, and no node was ever there.
         self.kill().await;
@@ -425,7 +525,44 @@ impl Kit {
             });
         }
         self.cases = Some(cases);
-        Ok(Ok(json!({"case": said})))
+        Ok(json!({"case": said}))
+    }
+
+    /// Whether a class answers before it saves, by its own choice.
+    fn batches(&self) -> bool {
+        let batched = wasmkeep_server::apps::Writes::Batched;
+        self.project.classes.values().any(|c| c.writes == batched)
+    }
+
+    /// Waits until no save has come for a while, or the death that is armed has.
+    async fn settle(&mut self) -> anyhow::Result<()> {
+        // A batched write waits behind the one before it, half a second at most.
+        let quiet = Duration::from_millis(if self.batches() { 1_000 } else { 300 });
+        let (mut saved, mut since) = (self.bucket.saved(), Instant::now());
+        while since.elapsed() < quiet {
+            let wait = Duration::from_millis(10);
+            if let Ok(Some(sprung)) = tokio::time::timeout(wait, self.springs.recv()).await {
+                return self.sprung(sprung).await;
+            }
+            let now = self.bucket.saved();
+            if now != saved {
+                (saved, since) = (now, Instant::now());
+            }
+        }
+        Ok(())
+    }
+
+    /// The write came at which the node is to die.
+    async fn sprung(&mut self, sprung: Sprung) -> anyhow::Result<()> {
+        let Some(mut death) = self.armed.take() else {
+            // Disarmed as it came.
+            let _ = sprung.dead.send(());
+            return Ok(());
+        };
+        if death.actor.is_empty() {
+            death.actor = self.actor_of(&sprung.key);
+        }
+        self.die(death, Some(sprung)).await
     }
 
     fn arm(&mut self, death: Death) {
@@ -466,7 +603,7 @@ impl Kit {
     }
 
     fn data(&self) -> PathBuf {
-        self.dir.path().join("data")
+        self.dir.path.join("data")
     }
 
     fn empty_disk(&self) -> anyhow::Result<()> {
@@ -497,6 +634,11 @@ impl Kit {
 }
 
 impl Cases {
+    /// How many deaths there are.
+    fn deaths(&self) -> usize {
+        2 * self.saves.as_ref().map_or(0, Vec::len)
+    }
+
     /// The write at which the node dies in this case, from 0.
     fn death(&self) -> Option<(usize, At)> {
         let n = self.number.checked_sub(1)?;
@@ -511,7 +653,7 @@ impl Cases {
     /// The same in words.
     fn place(&self) -> String {
         let Some((save, at)) = self.death() else {
-            return "no node died: the test fails by itself".to_owned();
+            return "no node died: it fails, or passes, by itself".to_owned();
         };
         let saves = self.saves.as_deref().unwrap_or_default();
         let actor = saves.get(save).map_or("an actor", String::as_str);

@@ -74,12 +74,16 @@ export class TestApp implements AsyncDisposable {
 }
 
 /**
- * Runs `test` once without a death, and then once for each death that can come: before each
+ * Runs `test` twice without a death, and then once for each death that can come: before each
  * write that the app saved in the first run, and after it. Each run has the app as it was
  * deployed. Allow some 3 s for each: give your runner's test a longer time limit.
  *
- * Write the test as its clients behave: one that has no answer sends the same again. It
- * rejects as `test` does, after a line that says where the node died.
+ * Write the test as its clients behave: one that has no answer sends the same again. And have
+ * it save the same each time: no random number of requests, no alarm that may come or not.
+ *
+ * It rejects as `test` does, after a line that says where the node died; and if the app does
+ * not save the same in each run, or nothing. If the machine stood still, or was too busy,
+ * meanwhile, the run is made again; the third time it says so, and nothing of the app.
  */
 export function everyDeath(
   project: string,

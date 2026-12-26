@@ -269,7 +269,7 @@ struct App {
     process: Child,
     said: std::io::BufReader<std::process::ChildStdout>,
     addr: SocketAddr,
-    dir: tempfile::TempDir,
+    dir: Option<tempfile::TempDir>,
 }
 impl Drop for App {
     fn drop(&mut self) {
@@ -281,15 +281,23 @@ impl Drop for App {
 impl App {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        Self::write(dir.path());
+        let mut app = Self::of(dir.path());
+        app.dir = Some(dir);
+        app
+    }
+
+    /// The test actor's project.
+    fn write(dir: &std::path::Path) {
         let wasm = prebuilt::guest(
             "crates/wasmkeep-server/tests/guests/test-actor",
             "test_actor",
         );
-        std::fs::copy(wasm, dir.path().join("app.wasm")).unwrap();
+        std::fs::copy(wasm, dir.join("app.wasm")).unwrap();
         let project = "[app]\ntenant = \"acme\"\nname = \"shop\"\n\n[classes.t]\n\
                        component = \"app.wasm\"\naccess = \"open\"\nrequires = [\"KEY\"]\n";
-        std::fs::write(dir.path().join("wasmkeep.toml"), project).unwrap();
-        let values = dir.path().join(".env.local");
+        std::fs::write(dir.join("wasmkeep.toml"), project).unwrap();
+        let values = dir.join(".env.local");
         std::fs::write(&values, "KEY=local\n").unwrap();
         #[cfg(unix)]
         {
@@ -297,9 +305,12 @@ impl App {
             let ours = std::fs::Permissions::from_mode(0o600);
             std::fs::set_permissions(&values, ours).unwrap();
         }
+    }
+
+    fn of(dir: &std::path::Path) -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
             .args(["test-kit", "--project"])
-            .arg(dir.path())
+            .arg(dir)
             // Another bucket, which nothing of it may use.
             .env("AWS_ENDPOINT", "http://127.0.0.1:1")
             .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
@@ -313,7 +324,7 @@ impl App {
             process,
             said,
             addr: ([127, 0, 0, 1], 1).into(),
-            dir,
+            dir: None,
         };
         let ready = app.line();
         assert_eq!(ready["ready"]["app"], "acme/shop");
@@ -406,7 +417,14 @@ fn an_app_goes_on_through_the_deaths_of_its_nodes() {
     assert_eq!(at(0), (Some("before-save"), Some("empty")));
     assert_eq!(at(1), (Some("after-save"), Some("kept")));
     assert_eq!(at(2), (Some("now"), Some("empty")));
-    assert!(app.dir.path().join(".wasmkeep/test-kit-cache").is_dir());
+    assert!(
+        app.dir
+            .as_ref()
+            .unwrap()
+            .path()
+            .join(".wasmkeep/test-kit/cache")
+            .is_dir()
+    );
 
     // What is asked wrongly is answered, and the kit goes on.
     for (asked, why) in [
@@ -471,6 +489,9 @@ fn a_test_is_run_for_each_death() {
     let first = app.ok(r#"{"do":"case"}"#);
     assert_eq!(first["case"]["number"], 0);
     assert_eq!(run(&app), "1");
+    let second = app.ok(r#"{"do":"case"}"#);
+    assert_eq!(second["case"]["number"], 0);
+    assert_eq!(run(&app), "1");
     let mut seen = Vec::new();
     let end = loop {
         let said = app.ok(r#"{"do":"case"}"#);
@@ -485,7 +506,6 @@ fn a_test_is_run_for_each_death() {
     // Its tables, and the write; or both in one.
     let writes = end["deaths"].as_u64().unwrap() / 2;
     assert_eq!(seen.len() as u64, 2 * writes, "{seen:?}");
-    assert_eq!(end["missed"], 0, "{seen:?}");
     let kept = |at: &str| {
         (
             at.to_owned(),
@@ -499,10 +519,10 @@ fn a_test_is_run_for_each_death() {
     );
 
     // One that fails.
-    app.ok(r#"{"do":"case"}"#);
-    run(&app);
-    app.ok(r#"{"do":"case"}"#);
-    run(&app);
+    for _ in 0..3 {
+        app.ok(r#"{"do":"case"}"#);
+        run(&app);
+    }
     let said = app.ok(r#"{"do":"case","failed":true}"#);
     let why = said["failed"].as_str().unwrap();
     assert!(why.starts_with("the node died before save 1 of "), "{why}");
@@ -517,8 +537,27 @@ fn a_test_is_run_for_each_death() {
         said = app.ok(r#"{"do":"case","failed":true}"#);
         assert_eq!(said["case"]["again"] == true, again, "{said}");
     }
-    let why = said["stalled"].as_str().unwrap();
-    assert!(why.starts_with("this machine stalled"), "{why}");
+    let why = said["says"].as_str().unwrap();
+    assert!(why.starts_with("this machine stood still"), "{why}");
+
+    // One that saves otherwise the second time, and one whose death does not come.
+    app.ok(r#"{"do":"case"}"#);
+    run(&app);
+    app.ok(r#"{"do":"case"}"#);
+    run(&app);
+    run(&app);
+    let said = app.ok(r#"{"do":"case"}"#);
+    let why = said["says"].as_str().unwrap();
+    assert!(why.contains("[t/x], and then [t/x, t/x]"), "{why}");
+    for _ in 0..2 {
+        app.ok(r#"{"do":"case"}"#);
+        run(&app);
+    }
+    let armed = app.ok(r#"{"do":"case"}"#);
+    assert_eq!(armed["case"]["save"], 1);
+    let said = app.ok(r#"{"do":"case"}"#);
+    let why = said["says"].as_str().unwrap();
+    assert!(why.starts_with("a save did not come"), "{why}");
 }
 
 /// A name that the project requires and nobody gives is said before anything is built:
@@ -556,4 +595,60 @@ fn a_required_value_is_given_or_missed_at_once() {
     assert!(started.status.success(), "{started:?}");
     let said = String::from_utf8(started.stdout).unwrap();
     assert!(said.starts_with("{\"ready\":"), "{said}");
+}
+
+/// Two tests of one project at once, as `cargo test` runs them: a component is not read
+/// while the other's build writes it, and what a killed kit left goes with the next.
+#[test]
+fn two_tests_of_a_project_build_one_after_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = prebuilt::guest(
+        "crates/wasmkeep-server/tests/guests/test-actor",
+        "test_actor",
+    );
+    std::fs::copy(wasm, dir.path().join("whole.wasm")).unwrap();
+    // One that finds another at work fails.
+    let project = "[app]\ntenant = \"acme\"\nname = \"shop\"\n\n[classes.t]\n\
+                   component = \"app.wasm\"\naccess = \"open\"\n\
+                   build = \"mkdir busy && sleep 0.4 && cp whole.wasm app.wasm && rmdir busy\"\n";
+    std::fs::write(dir.path().join("wasmkeep.toml"), project).unwrap();
+    let home = dir.path().join(".wasmkeep/test-kit");
+    let left = home.join("run-left");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("alive"), "").unwrap();
+    std::fs::write(left.join("values.env"), "TOKEN=x\n").unwrap();
+    std::thread::scope(|s| {
+        for wait in [0, 200, 300] {
+            let (dir, left) = (dir.path(), &left);
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(wait));
+                let app = App::of(dir);
+                assert!(!left.exists());
+                assert_eq!(app.post(), Some((200, "1".into())), "its own app");
+            });
+        }
+    });
+    let runs = std::fs::read_dir(home).unwrap().flatten();
+    let runs = runs.filter(|e| e.file_name().to_string_lossy().starts_with("run-"));
+    assert_eq!(runs.count(), 0);
+}
+
+/// An actor that deletes itself, durably: a save like another, before and after which the
+/// node can die.
+#[test]
+fn the_delete_of_an_actor_is_a_save() {
+    let mut app = App::start();
+    for (at, left) in [("before-save", "1"), ("after-save", "0")] {
+        app.ok(r#"{"do":"case"}"#);
+        assert_eq!(app.post(), Some((200, "1".into())));
+        app.ok(&format!(r#"{{"do":"die","at":"{at}","actor":"t/x"}}"#));
+        let path = "/actor/t/x/delete-durable";
+        assert_eq!(
+            support::request(app.addr, "POST", path, "", ""),
+            None,
+            "{at}"
+        );
+        assert_eq!(app.has(), left, "{at}");
+        app.ok(r#"{"do":"case","failed":true}"#);
+    }
 }

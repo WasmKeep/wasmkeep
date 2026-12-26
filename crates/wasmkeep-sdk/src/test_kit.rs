@@ -337,8 +337,9 @@ impl Drop for TestApp {
                 .unwrap_or(0);
             if stalls > 0 {
                 eprintln!(
-                    "note: this machine stalled {stalls} times during this test, for longer than a \
-                     node's lease. The failure may come from that alone: run it again"
+                    "note: this machine stood still, or was too busy, {stalls} times during this \
+                     test, for longer than a node's lease. The failure may come from that alone: run \
+                     it again"
                 );
             }
         }
@@ -354,16 +355,19 @@ impl Drop for TestApp {
     }
 }
 
-/// Runs `test` once without a death, and then once for each death that can come: before
+/// Runs `test` twice without a death, and then once for each death that can come: before
 /// each write that the app saved in the first run, and after it. Each run has the app as
 /// it was deployed. Allow some 3 s for each: a test whose app saves ten times takes a
 /// minute.
 ///
-/// Write the test as its clients behave: one that has no answer sends the same again.
+/// Write the test as its clients behave: one that has no answer sends the same again. And
+/// have it save the same each time: no random number of requests, and no alarm that may
+/// come or not.
 ///
 /// # Panics
-/// With `test`, after a line that says where the node died. If the machine stood still
-/// meanwhile, the run is made again; the third time it says that the machine stalled.
+/// With `test`, after a line that says where the node died; if the app does not save the
+/// same in each run, or nothing. If the machine stood still, or was too busy, meanwhile, the
+/// run is made again; the third time it says so, and nothing of the app.
 pub fn every_death(project: impl Into<Project>, test: impl Fn(&TestApp)) {
     let app = TestApp::start(project);
     // The last case can end without its death.
@@ -375,31 +379,22 @@ pub fn every_death(project: impl Into<Project>, test: impl Fn(&TestApp)) {
             Ok(()) => app.told(r#"{"do":"case"}"#),
             Err(why) => {
                 let said = app.told(r#"{"do":"case","failed":true}"#);
-                if let Some(stalled) = said.get("stalled").and_then(Json::as_str) {
-                    panic!("{stalled}");
-                }
                 if let Some(place) = said.get("failed").and_then(Json::as_str) {
                     eprintln!("every_death: {place}");
                     drop(app);
                     resume_unwind(why);
                 }
-                eprintln!("every_death: this machine stalled: the same once more");
                 said
             }
         };
+        if let Some(why) = said.get("says").and_then(Json::as_str) {
+            panic!("every_death: {why}");
+        }
     }
-    let of = |name: &str| said.get(name).and_then(Json::as_count).unwrap_or(0);
-    let (deaths, missed) = (of("deaths"), of("missed"));
     assert!(
-        deaths > 0,
+        said.get("deaths").and_then(Json::as_count) > Some(0),
         "every_death: the app saved nothing in this test, so no node died"
     );
-    if missed > 0 {
-        eprintln!(
-            "every_death: {missed} of {deaths} deaths did not come: this test does not save the \
-             same number of times in each run"
-        );
-    }
 }
 
 /// A request to the app: [`TestApp::get`], [`TestApp::post`].

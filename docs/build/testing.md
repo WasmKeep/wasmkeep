@@ -77,9 +77,9 @@ your own at `app.url()`: it closes with the node.
 
 ## Every death
 
-You need not know where a death hurts. `every_death` runs a test once and counts what the
-app saved, then once more for each write and each of the two moments, with the app as it was
-deployed:
+You need not know where a death hurts. `every_death` runs a test and notes what the app
+saves, runs it once more to see that it saves the same, and then once for each write and each
+of the two moments, with the app as it was deployed:
 
 ```rust
 every_death("wasmkeep.toml", |app| {
@@ -100,6 +100,13 @@ await everyDeath("wasmkeep.toml", async (app) => {
 One that fails says where: `the node died after save 1 of 1 was in the bucket, one of
 orders/main`. Allow some 3 s for each: an app that saves ten times in a test takes a minute.
 
+**A test has to save the same each time.** If it does not, it fails and says so, since a death
+that never came has tested nothing: no random number of requests, no alarm that may come or
+not. A class with `writes = "batched"` answers before it saves, and saves several answers at
+once: its saves are not where its answers are. Test such a class with `TestApp`, one death at a
+time. A class with `writes = "peer-held"` saves as a strict one does here: there is no second
+node to hold its writes.
+
 [`examples/orders`](../../examples/orders) has both, and a third test that shows what the
 key is for: without it, one of the deaths leaves two orders.
 
@@ -115,6 +122,10 @@ key is for: without it, one of the deaths leaves two orders.
 - **What your app calls outside is the real thing,** or a fake of yours. For one on this
   machine: `Project::at(path).serve(&["--allow-outbound", "127.0.0.1"])`, or
   `TestApp.start(path, { serve: ["--allow-outbound", "127.0.0.1"] })`.
-- **A machine that stands still** for most of a second makes a node give up its actors, as a
-  long pause does in production. The kit notices, runs that case again, and at last says
-  `this machine stalled` rather than that your app is wrong.
+- **A machine that stands still, or is too busy,** for most of a second makes a node give up its
+  actors, as a long pause does in production. The kit notices and runs that case again, says
+  so, and after three tries says that rather than that your app is wrong.
+
+Its files are in `.wasmkeep/test-kit` beside your `wasmkeep.toml`: compiled components, and for
+each running test the disk of its node and the values that you gave it. Tests of one project
+build one after another and then run side by side.

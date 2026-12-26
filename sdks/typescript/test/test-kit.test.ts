@@ -90,7 +90,7 @@ test("a kit of another form, and none", async () => {
 test("each death is a run; a stall is not the app's fault", async () => {
   const one = (more: object) => ({ ok: { case: { number: 1, ...more } } });
   let runs = 0;
-  let asked = fake(ready, [one({}), one({}), one({}), { ok: { case: null, deaths: 2, missed: 0 } }]);
+  let asked = fake(ready, [one({}), one({}), one({}), { ok: { case: null, deaths: 2 } }]);
   await everyDeath("p", async () => void runs++);
   assert.equal(runs, 3);
   assert.deepEqual(asked()[0], '{"do":"case","failed":false}');
@@ -102,9 +102,12 @@ test("each death is a run; a stall is not the app's fault", async () => {
   await assert.rejects(wrong, /run 2/);
   assert.equal(asked()[1], '{"do":"case","failed":true}');
 
-  fake(ready, [one({}), { ok: { stalled: "this machine stalled: it stood still" } }]);
-  await assert.rejects(everyDeath("p", async () => assert.fail("the app")), /^Error: this machine stalled/);
-  fake(ready, [one({}), { ok: { case: null, deaths: 0, missed: 0 } }]);
+  fake(ready, [one({}), { ok: { says: "this machine stood still, or was too busy" } }]);
+  await assert.rejects(everyDeath("p", async () => assert.fail("the app")), /^Error: everyDeath: this machine stood still/);
+  // A test that passes, and saves otherwise each time.
+  fake(ready, [one({}), { ok: { says: "this test does not save the same" } }]);
+  await assert.rejects(everyDeath("p", async () => {}), /does not save the same/);
+  fake(ready, [one({}), { ok: { case: null, deaths: 0 } }]);
   await assert.rejects(everyDeath("p", async () => {}), /saved nothing/);
 });
 

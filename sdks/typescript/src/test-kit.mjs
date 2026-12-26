@@ -135,7 +135,7 @@ export class TestApp {
     const { armed, stalls } = await this.#kit.ask({ do: "status" }).catch(() => ({}));
     if (stalls > 0) {
       console.error(
-        `note: this machine stalled ${stalls} times during this test, for longer than a node's lease. ` +
+        `note: this machine stood still, or was too busy, ${stalls} times during this test, for longer than a node's lease. ` +
           "If it failed, that may be why: run it again",
       );
     }
@@ -163,21 +163,14 @@ export async function everyDeath(project, test, options) {
         failed = { e };
       }
       said = await TestApp.case(app, failed !== undefined);
-      if (!failed) continue;
-      if (said.stalled) throw new Error(said.stalled);
+      if (said.says) throw new Error(`everyDeath: ${said.says}`);
       if (said.failed) {
         console.error(`everyDeath: ${said.failed}`);
         throw failed.e;
       }
-      console.error("everyDeath: this machine stalled: the same once more");
     }
     if (said.deaths === 0) {
       throw new Error("everyDeath: the app saved nothing in this test, so no node died");
-    }
-    if (said.missed > 0) {
-      console.error(
-        `everyDeath: ${said.missed} of ${said.deaths} deaths did not come: this test does not save the same number of times in each run`,
-      );
     }
   } finally {
     await app.close();
