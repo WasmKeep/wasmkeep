@@ -1604,10 +1604,9 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 
 | | What |
 | --- | --- |
-| not planned | a repair compares the rows that a map would leave behind, so it has no need to refuse them |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | Python, Go, C and Zig: the client of a database kept by one actor |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front` |
-| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | Python, Go, C and Zig: `advice`, `clear_aside` and the repair of 0.19 of a sharded map |
+| not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
 | not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
