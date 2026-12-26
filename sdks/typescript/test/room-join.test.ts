@@ -25,7 +25,7 @@ test('join batches lookup and the pusher poke, ignores poke failure, retries mis
     assert.equal(requests[1], 'pusher/r/wasmkeep-pusher/v1/poke');
     assert(JSON.stringify(r).includes('&e=1&n=7'));
     assert(JSON.stringify(r).includes('client%26x'));
-    // The old name, until 0.21.
+    // The old name, until 0.22.
     assert.deepEqual(join('room/r', 'directory/bg:r', 'client&x', { e: 1n, n: 7n }), r);
 });
 const poke = (actor: ReturnType<typeof definePusher>, body: Uint8Array = new Uint8Array()) => {

@@ -2,7 +2,13 @@
 
 [All versions](../../CHANGELOG.md)
 
+**Before you upgrade:** finalize every app at 0.20 first. A node of 0.21 does not start for one that is not
+([upgrading to 0.21](../deploy/upgrading-to-0.21.md)).
+
 ### Breaking changes
+
+- **Rust and TypeScript: `join` of a big room with an empty client name is an error,** `a client needs a name to join`.
+  Such a client was sent back to the front for ever. Give each client a name of its own.
 
 ### Added
 
@@ -32,13 +38,34 @@
   ([how](../database.md#the-database-class)). `new db.Client(address, { migrations })` in TypeScript,
   `db::Client::new(address).migrations(&[...])` in Rust, and the same in Python, Go, C and Zig.
 
+- **Python, Go, C and Zig write the app's front,** as Rust and TypeScript do: `wasmkeep.Front`, `wasmkeep.ServeFront`,
+  `wasmkeep_front.h` and `wk.front`. A client's WebSocket, its channels and its place in a big room are handed to
+  actors as in the others. `wasmkeep new --front` writes one in Python and Go too
+  ([which language to take](../languages.md#which-language-for-a-front),
+  [#1093](https://github.com/WasmKeep/wasmkeep/issues/1093)).
+- **A front has the SDK's clients:** key-value stores, queues, workflows, databases, directories and sharded maps. In Rust
+  they need no feature, and TypeScript has them in `@wasmkeep/sdk/front`. They were an actor's only.
+- **A request's body can be read up to a limit, in every SDK:** `req.bytes(limit)` in Python, `ReadBodyUpTo` in Go,
+  `wk_request_body_read_up_to` in C and `readBodyUpTo` in Zig, as Rust and TypeScript had it.
+
 ### Changed
 
 - **A restart after a deploy compiles nothing again.** A node that took a new version over while it ran kept the compiled
   components in memory only, so its next start compiled them once more: seconds for one that carries a JavaScript
   or Python engine, for each app. They go into `--cache-dir` now, and a deploy compiles only the components that it changes.
+- **`wasmkeep cluster upgrade status` says for which app no node of its own version would start,** since the upgrade before
+  was never finalized, and what to do first. **It ends with 1 then,** where it ended with 3. Ask with the new `wasmkeep`
+  before you install it on a node.
+- **What 0.20 deprecated is still there, and goes in 0.22:** its notes said 0.21.
+- **TypeScript: `room.join(room, directory, client, after)` is deprecated, and goes in 0.22.** Write `new
+  room.Client(room).join(directory, client, after)`.
+- **Error texts that are the same in every SDK now:** a TypeScript front that throws answers `internal server error`
+  (it was `internal error`); a sharded map without a directory says `directory: directory 404: ...` in TypeScript; a
+  `join` whose directory gives no answer says `call to ADDRESS failed: ...`; those of maps and trees have no newline at
+  their end in C and Zig. Look at alerts that match a text.
 - **A node's own `--env`, or a secret, no longer takes a deployed `WASMKEEP_SHARD_HOLD` away:** it can only hold more maps.
   One node without the hold served what the others did not, also in the middle of a repair. The new server is enough.
+  If you lifted a hold so, lift it with a deploy.
 - **The operator of a map says what to add when `OPERATOR_CALLERS` leaves its caller out:** the name of the class, `_front`
   for the front, or `_command` for `wasmkeep map check` and `map repair`. It said `only actors of the app that may
   repair`. Deploy this version's `map-operator.wasm` for it.
@@ -48,7 +75,9 @@
   clients stay connected ([trees](../designing-for-hot-actors.md#add-into-an-aggregation-tree),
   [rooms](../designing-for-hot-actors.md#from-typescripts-own-classes),
   [databases](../database.md#from-a-class-of-your-own-to-the-component)). A room needs its classes built with 0.20.1 or
-  later first; a database, its client with the list first.
+  later first, and one with a fixed list of `edges` must name it in `EDGES`; a database, its client with the list first.
+  **Nothing stops working in 0.21:** move once every node runs it
+  ([step by step](../deploy/upgrading-to-0.21.md#classes-in-typescript-move-to-components)).
 
 ### Fixed
 
