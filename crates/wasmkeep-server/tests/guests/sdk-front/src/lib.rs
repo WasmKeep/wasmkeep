@@ -131,6 +131,21 @@ impl http::Guest for Front {
         let full = request.path_with_query().unwrap_or_default();
         let (path, query) = full.split_once('?').unwrap_or((&full, ""));
         let headers = http::request_headers(&request);
+        // Who asks for a room of a page: `?name=`.
+        let who = |room: &str, _: &IncomingRequest| match param(query, "name") {
+            None => room::Access::SignIn,
+            Some("nothing") => room::Access::Read(String::new()),
+            Some("fails") => panic!("sdk-test-secret"),
+            Some("reader") if room == "new" => room::Access::Read("reader".into()),
+            Some("ann") if room == "new" => room::Access::Write("ann".into()),
+            Some(_) => room::Access::Refuse,
+        };
+        let rooms = room::Rooms::at("/rooms/")
+            .origin("https://app.example")
+            .message(|text, name, room| (text != "no").then(|| format!("{name}@{room}: {text}")));
+        let Some((request, out)) = rooms.serve(request, out, who) else {
+            return;
+        };
         let text = |out, body: &str| http::respond(out, 200, "text/plain", body.as_bytes());
         if let Some(name) = path.strip_prefix("/ws/") {
             let name = decoded(name);
@@ -225,6 +240,11 @@ impl http::Guest for Front {
             "/channels" => {
                 let answer = front::accept_channels(&request, &["/sub/*"], &["cookie"]);
                 http::respond_with(out, &answer);
+            }
+            "/disconnect" => {
+                let done = room::Rooms::disconnect("new", param(query, "name").unwrap_or_default());
+                let done = done.map(|d| format!("{},{}", d.closed, d.moved));
+                text(out, &done.unwrap_or_else(|e| e));
             }
             "/join" => {
                 let at = |name| param(query, name).and_then(|v| v.parse().ok());

@@ -1487,8 +1487,8 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `room::Client::publish` | `room.Client.publish` | `room.Client.publish` | `room.Client.Publish` | `wk_room_publish` | `wk.room.Client.publish` |
 | `room::Client::disconnect` | `room.Client.disconnect` | `room.Client.disconnect` | `room.Client.Disconnect` | `wk_room_disconnect` | `wk.room.Client.disconnect` |
 | `room::Client::history` | `room.Client.history` | `room.Client.history` | `room.Client.History` | `wk_room_history` | `wk.room.Client.history` |
-| `room::Rooms::serve` | `room.serve` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `room::Rooms::disconnect` | `room.disconnect` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
+| `room::Rooms::serve` | `room.serve` | `room.serve` | `room.Serve` | `wk_rooms_serve` | `wk.room.serve` |
+| `room::Rooms::disconnect` | `room.disconnect` | `room.disconnect` | `room.Disconnect` | `wk_rooms_disconnect` | `wk.room.disconnect` |
 | `room::Client::history_json` | `room.Client.historyJSON` | `room.Client.history_json` | `room.Client.HistoryJSON` | `wk_room_history_json` | `wk.room.Client.historyJson` |
 
 ### Requests out
@@ -1634,7 +1634,6 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 | not planned | the client that a page has for a big room is TypeScript alone, as a page is; its rules are in vectors for another one |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
 | not planned | the classes that serve a pattern are in Rust, and each release has those of a map, a counting tree, a big room and a database ready to deploy: the SDKs have their clients |
-| if somebody asks | Python, Go, C and Zig: the ready handler of a front for the rooms of a page. Their fronts write the three routes with the client of the room |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |

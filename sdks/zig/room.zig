@@ -24,6 +24,7 @@
 //! ```
 const std = @import("std");
 const c = @import("wasmkeep_c");
+const wk = @import("wasmkeep.zig");
 
 /// Why a call failed; `lastError()` and `lastStatus()` say more.
 /// - `Refused`: the room's status is not 200 (400: an invalid request; 503: it
@@ -227,3 +228,92 @@ pub const Client = struct {
         return out;
     }
 };
+
+/// What the app says of a request to a room: a `status`, or the client's `name`.
+pub const Access = struct {
+    /// 401 for nobody signed in, 403 for one who is not in this room, as for a room that
+    /// the app does not have. The page's client then stops. 0: `name` may read.
+    status: u16 = 0,
+    /// The user's, as `disconnect` takes it.
+    name: [:0]const u8 = "",
+    /// Publishes too.
+    write: bool = false,
+};
+
+/// How `serve` serves the app's rooms to its pages.
+pub const Rooms = struct {
+    /// Where they are: `/rooms/` for `/rooms/<room>/join`, `history` and `publish`.
+    path: [:0]const u8,
+    /// Who asks, and what they may do in `room`. **Answer 403 for a room that your app does
+    /// not have,** as a room is made by the first who gets in. Read the session here; the
+    /// page's cookies come with every one of the three. An access with neither a name nor
+    /// one of the two statuses is a fault of the app: it is logged, the page gets 500, and
+    /// the room is not asked.
+    who: *const fn (room: [:0]const u8, req: *wk.Request) Access,
+    /// What is published for a text that the page sent: put the author in here, never trust
+    /// one that the page writes. It is copied. null refuses the text (422). As it came,
+    /// without this.
+    message: ?*const fn (text: []const u8, name: [:0]const u8, room: [:0]const u8) ?[]const u8 = null,
+    /// Other sites whose pages may use the rooms (`https://app.example`), with their user's
+    /// cookies: their browsers are told so (CORS). **Such a page then acts as that user in
+    /// every room that `who` allows.** Never `null`, which any page can be. The front's own
+    /// may always; without `Host` from your proxy, name it here.
+    origins: []const [*:0]const u8 = &.{},
+};
+
+const Serving = struct {
+    req: *wk.Request,
+    rooms: *const Rooms,
+
+    fn who(room: [*c]const u8, _: [*c]c.wk_request, context: ?*anyopaque) callconv(.c) c.wk_room_access {
+        const self: *Serving = @ptrCast(@alignCast(context.?));
+        const access = self.rooms.who(std.mem.span(room), self.req);
+        return .{ .status = access.status, .name = access.name.ptr, .write = access.write };
+    }
+
+    fn message(text: c.wk_bytes, name: [*c]const u8, room: [*c]const u8, context: ?*anyopaque, out: [*c]c.wk_bytes) callconv(.c) bool {
+        const self: *Serving = @ptrCast(@alignCast(context.?));
+        const said = self.rooms.message.?(slice(text), std.mem.span(name), std.mem.span(room)) orelse return false;
+        // The C SDK frees it.
+        const copy = std.heap.c_allocator.dupe(u8, said) catch @panic("out of memory");
+        out.* = .{ .ptr = copy.ptr, .len = copy.len };
+        return true;
+    }
+};
+
+/// Answers a page's request to a room: the join, the history and the publish of
+/// `@wasmkeep/sdk/browser`. null if the request is not for one: go on with yours.
+///
+/// ```zig
+/// fn who(room: [:0]const u8, req: *wk.Request) wk.room.Access {
+///     const user = session(req) orelse return .{ .status = 401 }; // yours
+///     if (!std.mem.eql(u8, room, "lobby")) return .{ .status = 403 };
+///     return .{ .name = user, .write = true };
+/// }
+/// // The author is who you say, not who the page says.
+/// if (wk.room.serve(req, .{ .path = "/rooms/", .who = who, .message = line })) |answer| return answer;
+/// ```
+///
+/// The room `lobby` is `room/lobby`, with its map at `directory/bg:lobby`, as a release's
+/// `big-room.wasm` has them by default.
+pub fn serve(req: *wk.Request, rooms: Rooms) ?c.wk_response {
+    var serving = Serving{ .req = req, .rooms = &rooms };
+    const raw = c.wk_rooms{
+        .path = rooms.path.ptr,
+        .who = Serving.who,
+        .message = if (rooms.message == null) null else Serving.message,
+        .origins = @ptrCast(rooms.origins.ptr),
+        .origin_count = rooms.origins.len,
+        .context = &serving,
+    };
+    var out: c.wk_response = undefined;
+    return if (c.wk_rooms_serve(req.raw, &raw, &out)) out else null;
+}
+
+/// Closes every connection that `name` has to the room `room` of `serve`: see
+/// `Client.disconnect`, and let `who` refuse them first.
+pub fn disconnect(room: [*:0]const u8, name: [*:0]const u8) Error!Disconnected {
+    var out: Disconnected = undefined;
+    if (!c.wk_rooms_disconnect(room, name, &out, &last)) return failed();
+    return out;
+}

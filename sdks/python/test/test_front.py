@@ -3,13 +3,15 @@ reads (crates/wasmkeep-sdk/src/front-vectors.txt), and `join` of a big room."""
 
 import os
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from types import SimpleNamespace
 
 import host_stub  # noqa: F401 - before wasmkeep
 from host_stub import Response, fail
 
 import wasmkeep
-from wasmkeep import accept_channels, directory, hand_off, is_channel, is_channel_handshake, is_websocket, room
+from wasmkeep import _room_serve, accept_channels, directory, hand_off, is_channel, is_channel_handshake, is_websocket, room
 from wasmkeep.headers import Headers
 from wasmkeep.wire import Reader
 
@@ -60,6 +62,127 @@ class Vectors(unittest.TestCase):
             with self.subTest(line):
                 self.assertEqual(got, want)
         self.assertGreater(len(lines), 30)
+
+
+class Serve(unittest.TestCase):
+    """The handler of a page's rooms: its own decision against the vectors of every
+    SDK, and what it does with it."""
+
+    @staticmethod
+    def access(who):
+        async def pending():
+            return {"name": "ann", "write": True}
+
+        may, _, name = who.partition(":")
+        if may in ("read", "write"):
+            name, _, write = name.partition(":")
+            return {"name": name, "write": write or may == "write"}
+        mistakes = {"nothing": lambda: None, "pending": pending, "other": lambda: int(name), "name": lambda: {"name": int(name)}}
+        return mistakes[may]() if may in mistakes else int(may)
+
+    def decided(self, line, asks, who):
+        given = {"-": None, "(empty)": ""}
+        method, target, upgrade, origin, host, *more = asks.split(" ")
+        options = dict(m.split("=", 1) for m in more)
+        kind = options.get("type", "application/json")
+        facts = _room_serve.Facts(
+            method, target, given.get(upgrade, upgrade), given.get(origin, origin), given.get(host, host), options.get("proto") == "https", given.get(kind, kind)
+        )
+
+        def answers(_):
+            self.assertNotEqual(who, "-", f"the app is asked: {line}")
+            return self.access(who)
+
+        d = _room_serve.decide("/rooms/", ["https://app.example"], facts, answers)
+        said = {"else": "none", "status": str(d.status), "preflight": f"preflight {d.method}"}.get(d.do)
+        if said is None:
+            a = d.ask
+            after = "" if a.after is None else " %d.%d" % a.after
+            said = {"join": f"join {a.room} {a.name}{after}", "history": f"history {a.room} {a.limit}{after}", "publish": f"publish {a.room} {a.name}"}[a.op]
+        return said + (" shared" if d.shared else "")
+
+    def test_a_page_is_served_as_in_every_sdk(self):
+        with open(os.path.join(_SRC, "broadcast/serve-vectors.txt"), encoding="utf-8") as f:
+            lines = [line for line in f.read().split("\n") if line and not line.startswith("#")]
+        counts = {"ask": 0, "body": 0}
+        for line in lines:
+            what, _, rest = line.partition("|")
+            counts[what] += 1
+            if what == "body":
+                sent, _, want = rest.rpartition("|")
+                read = _room_serve.message(sent.encode())
+                got = "400" if read is None else " ".join(read)
+            else:
+                asks, who, want = rest.split("|")
+                got = self.decided(line, asks, who)
+            with self.subTest(line):
+                self.assertEqual(got, want)
+        self.assertEqual(counts, {"ask": 164, "body": 39})
+
+    def test_what_is_no_text(self):
+        long = "é" * 32768
+        for sent, ok in [
+            (f'{{"id":"k","body":"{long}"}}'.encode(), True),
+            (f'{{"id":"k","body":"{long}x"}}'.encode(), False),
+            (b'{"id":"k","body":"\xff"}', False),
+            (b'{"id":"k","body":"a\nb"}', False),
+            (b'{"id":"k","body":"a","n":NaN}', False),
+            (b'{"id":"k","body":"a","n":-0.5e+3}', True),
+            (b'{"id":"k","body":"a","n":' + b"9" * 5000 + b"}", True),
+            (b'{"id":"k","body":"a","n":01}', False),
+            # Deeper than the reader itself could go.
+            (b'{"id":"k","body":"a","n":' + b"[" * 200000, False),
+            # Strings that do not end: read once each, not once for each quote in them.
+            (b'{"id":"' + b'\\"' * 190000, False),
+            (b'{"id":"' + b'\\"' * 190000 + b"\\", False),
+            (b'{"id":"k","body":"[[[[[[[[[[[[[[[[[[[["}', True),
+            (b'{"id":"k","body":"a","n":["\\ud800"]}', False),
+        ]:
+            with self.subTest(sent[:60]):
+                self.assertEqual(_room_serve.message(sent) is not None, ok)
+
+    def serve(self, method, path, answer, body=b'{"id":"k","body":"a"}', who=lambda room, req: {"name": "ann", "write": True}, **options):
+        """The answer, and the paths that the room was asked."""
+        asked = []
+
+        def called(address, r):
+            asked.append(f"{address}{r.path}")
+            return answer
+
+        host_stub.install(called)
+        fields = Headers([("Content-Type", "application/json")])
+        req = SimpleNamespace(method=method, path=path, fields=fields, authority="h", bytes=lambda limit: body if len(body) <= limit else None)
+        return room.serve(req, "/rooms/", who, **options), asked
+
+    def test_a_who_that_says_nothing_usable_opens_no_room(self):
+        async def pending():
+            return {"name": "ann", "write": True}
+
+        for who in (None, {}, [], "ann", True, 401.0, "401", 0, 200, {"name": ""}, {"name": None}, {"name": b"ann"}, {"write": True}):
+            for method, op in (("GET", "history"), ("POST", "publish")):
+                with self.subTest(who=who, op=op), redirect_stderr(StringIO()) as said:
+                    r, asked = self.serve(method, f"/rooms/a/{op}", None, who=lambda room, req: who)
+                    self.assertEqual((r.status, asked), (500, []))
+                    self.assertIn("none of 401, 403", said.getvalue())
+        with redirect_stderr(StringIO()) as said:
+            r, asked = self.serve("GET", "/rooms/a/history", None, who=lambda room, req: pending())
+        self.assertEqual((r.status, asked), (500, []))
+        self.assertIn("a coroutine", said.getvalue())
+        for write in (1, "yes", None):
+            r, asked = self.serve("POST", "/rooms/a/publish", None, who=lambda room, req: {"name": "ann", "write": write})
+            self.assertEqual((r.status, asked), (403, []))
+
+    def test_what_the_room_answers_is_told(self):
+        for status, want, retry in ((400, 400, False), (503, 503, True)):
+            for method, op in (("GET", "history"), ("POST", "publish")):
+                with redirect_stderr(StringIO()):
+                    r, _ = self.serve(method, f"/rooms/a/{op}", Response(status))
+                self.assertEqual((r.status, "retry-after" in dict(r.headers)), (want, retry))
+        r, asked = self.serve("GET", "/rooms/a/history", Response(200, b"{}"))
+        self.assertEqual((r.body, asked), (b"{}", ["room/a/wasmkeep-room/v1/history-json"]))
+        r, _ = self.serve("POST", "/rooms/a/publish", None, body=b"x" * 400000)
+        self.assertEqual(r.status, 413)
+        self.assertEqual(self.serve("GET", "/x", None), (None, []))
 
 
 class Join(unittest.TestCase):

@@ -12,6 +12,7 @@
 #define WASMKEEP_WIRE_H
 
 #include "wasmkeep_kv.h"
+#include "wasmkeep_front.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -74,6 +75,14 @@ int wk_bytes_compare(wk_bytes a, wk_bytes b);
 
 /* Whether `len` bytes are valid UTF-8 (Rust's String::from_utf8). */
 bool wk_utf8_valid(const void *p, size_t len);
+
+/* Reads the texts of a small JSON object that came from a stranger: out[i] is the value of the
+ * member keys[i], or {NULL, 0} if there is none or it is no string. False for what is not one
+ * JSON object, and for what two readers could take differently: a key twice, half a surrogate
+ * pair, bytes that are not UTF-8, nesting past 16, more than 64 members. The rules are those of
+ * the Rust SDK's reader (crates/wasmkeep-sdk/src/json.rs). The texts are in *memory: free it, in
+ * both cases. A text may hold a NUL. */
+bool wk_json_texts(const void *text, size_t len, const char *const *keys, size_t count, wk_bytes *out, char **memory);
 
 /* ------------------------------------------------------------------ kv */
 
@@ -232,6 +241,46 @@ bool wk_call_known(const char *address, const char *method, const char *path, co
                    const void *body, size_t len, wk_call_response *out, char *failure, size_t size);
 /* The same for one result of wk_call_many to `address`. */
 bool wk_call_result_known(const char *address, const wk_call_result *result, char *failure, size_t size);
+
+/* ------------------------------------------------ a front's rooms, decided */
+
+/* What wk_rooms_serve looks at in a request; NULL for a header that is not there. */
+typedef struct wk_serve_facts {
+  const char *method;
+  const char *target;  /* path and query */
+  const char *upgrade; /* what the host says that it opens (x-wasmkeep-upgrade) */
+  const char *origin;
+  const char *host;
+  bool https; /* the front's own scheme, as the proxy says */
+  const char *content;
+} wk_serve_facts;
+
+typedef enum wk_serve_op { WK_SERVE_JOIN, WK_SERVE_HISTORY, WK_SERVE_PUBLISH } wk_serve_op;
+
+typedef struct wk_serve_decision {
+  enum {
+    WK_SERVE_ELSE,      /* not for a room */
+    WK_SERVE_STATUS,    /* answered with status and why */
+    WK_SERVE_PREFLIGHT, /* the browser's question before the page's request, of method */
+    WK_SERVE_ASK        /* the room is asked: what follows */
+  } what;
+  uint16_t status;
+  const char *why;
+  const char *method;
+  wk_serve_op op;
+  char room[65];
+  const char *name;
+  bool has_after;
+  wk_room_position after;
+  uint32_t limit;
+  bool shared; /* a page of another, allowed site reads the answer */
+} wk_serve_decision;
+
+/* All that wk_rooms_serve decides (crates/wasmkeep-sdk/src/broadcast/serve-vectors.txt). `req` is
+ * for rooms->who alone, which is asked once at most. */
+wk_serve_decision wk_serve_decide(const wk_rooms *rooms, const wk_serve_facts *facts, wk_request *req);
+/* The id and the text of a publish. Free *memory, in both cases. */
+bool wk_serve_message(wk_bytes sent, wk_bytes *id, wk_bytes *text, char **memory);
 
 #ifdef __cplusplus
 }

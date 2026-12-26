@@ -115,6 +115,7 @@ the C SDK's `wasmkeep_front.c`
 | `req.isWebSocket()`, `wk.handOff(class, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `req.isChannelHandshake()`, `wk.acceptChannels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `req.isChannel()` | One channel of it, to `wk.handOff` or refuse. `isWebSocket` is false for it |
+| `wk.room.serve(req, rooms)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](https://github.com/WasmKeep/wasmkeep/blob/main/docs/designing-for-hot-actors.md#the-fronts-half)) |
 | `wk.room.Client.join(directory, client, after)` | The answer that hands a client to the edge of a big room that has it |
 
 A front has every client of the SDK. Each request gets a new instance, so it has no

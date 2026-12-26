@@ -197,10 +197,42 @@ static wk_response join(const char *query) {
   return wk_reply(503, "%s", err.message);
 }
 
+/* Who asks for a room of a page: `?name=`. */
+static wk_room_access page_who(const char *room, wk_request *req, void *context) {
+  (void)context;
+  static char name[64];
+  const char *query = strchr(req->path, '?');
+  if (!param(query ? query + 1 : "", "name", true, name, sizeof name)) return (wk_room_access){.status = 401};
+  if (strcmp(name, "fails") == 0) {
+    fprintf(stderr, "sdk-test-secret\n");
+    abort();
+  }
+  if (strcmp(name, "nothing") == 0) return (wk_room_access){0};
+  bool writes = strcmp(name, "ann") == 0;
+  if (strcmp(room, "new") != 0 || (!writes && strcmp(name, "reader") != 0)) return (wk_room_access){.status = 403};
+  return (wk_room_access){.name = name, .write = writes};
+}
+
+static bool page_line(wk_bytes text, const char *name, const char *room, void *context, wk_bytes *out) {
+  (void)context;
+  if (text.len == 2 && memcmp(text.ptr, "no", 2) == 0) return false;
+  size_t head = strlen(name) + strlen(room) + 3;
+  char *line = malloc(head + text.len + 1);
+  sprintf(line, "%s@%s: ", name, room);
+  memcpy(line + head, text.ptr, text.len);
+  *out = (wk_bytes){line, head + text.len};
+  return true;
+}
+
 wk_response wk_fetch(wk_request *req) {
   char path[256];
   const char *mark = strchr(req->path, '?'), *query = mark ? mark + 1 : "";
   snprintf(path, sizeof path, "%.*s", (int)(mark ? mark - req->path : (long)strlen(req->path)), req->path);
+  static const char *const origins[] = {"https://app.example"};
+  const wk_rooms rooms = {
+      .path = "/rooms/", .who = page_who, .message = page_line, .origins = origins, .origin_count = 1};
+  wk_response page;
+  if (wk_rooms_serve(req, &rooms, &page)) return page;
   if (strncmp(path, "/ws/", 4) == 0) {
     char class_name[64], to[128], name[128], escaped[160];
     if (!wk_is_websocket(req)) return wk_reply(404, "no websocket");
@@ -272,6 +304,14 @@ wk_response wk_fetch(wk_request *req) {
   if (IS("/channels")) {
     static const char *const paths[] = {"/sub/" "*"}, *const keep[] = {"cookie"};
     return wk_accept_channels(req, paths, 1, keep, 1);
+  }
+  if (IS("/disconnect")) {
+    char name[64];
+    param_or(query, "name", "", name, sizeof name);
+    wk_room_disconnected done;
+    wk_room_error err;
+    if (!wk_rooms_disconnect("new", name, &done, &err)) return TEXT("%s", err.message);
+    return TEXT("%" PRIu64 ",%" PRIu64, done.closed, done.moved);
   }
   if (IS("/join")) return join(query);
   return wk_reply(404, "not found");

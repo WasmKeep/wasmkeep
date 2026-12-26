@@ -112,9 +112,28 @@ def join(query):
         return Response(str(error), 503)
 
 
+def who(of, req):
+    """Who asks for a room of a page: `?name=`."""
+    name = param(req.path.partition("?")[2], "name", None)
+    if name == "fails":
+        raise RuntimeError("sdk-test-secret")
+    if name == "nothing":
+        return None
+    if name is None:
+        return 401
+    return {"name": name, "write": name == "ann"} if of == "new" and name in ("reader", "ann") else 403
+
+
+def line(text, name, of):
+    return None if text == "no" else f"{name}@{of}: {text}"
+
+
 class Script(Front):
     def fetch(self, req):
         path, _, query = req.path.partition("?")
+        page = room.serve(req, "/rooms/", who, message=line, origins=["https://app.example"])
+        if page is not None:
+            return page
         if path.startswith("/ws/"):
             if not is_websocket(req):
                 return Response("no websocket", 404)
@@ -171,6 +190,12 @@ class Script(Front):
             return hand_off("r", "x", "/ws")
         if path == "/channels":
             return accept_channels(req, ["/sub/*"], ["cookie"])
+        if path == "/disconnect":
+            try:
+                done = room.disconnect("new", param(query, "name"))
+                return f"{done.closed},{done.moved}"
+            except (room.CallFailed, room.RoomError) as e:
+                return str(e)
         if path == "/join":
             return join(query)
         return Response("not found", 404)

@@ -141,6 +141,7 @@ and `wasmkeep_front.c` with the other files
 | `wk_is_websocket(req)`, `wk_hand_off(class_name, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `wk_is_channel_handshake(req)`, `wk_accept_channels(req, paths, n, keep, m)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `wk_is_channel(req)` | One channel of it, to `wk_hand_off` or refuse. `wk_is_websocket` is false for it |
+| `wk_rooms_serve(req, &rooms, &out)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](../../docs/designing-for-hot-actors.md#the-fronts-half)) |
 | `wk_room_join(&room, directory, client, after, &out, &err)` | The answer that hands a client to the edge of a big room that has it |
 
 A front has every client of the SDK. Each request gets a new instance, so it has no

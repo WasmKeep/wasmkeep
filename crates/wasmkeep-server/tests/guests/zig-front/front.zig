@@ -146,10 +146,37 @@ fn join(query: []const u8) !wk.Response {
         wk.reply(503, "{s}", .{wk.room.lastError()});
 }
 
+/// Who asks for a room of a page: `?name=`.
+fn pageWho(room: [:0]const u8, req: *wk.Request) wk.room.Access {
+    const mark = std.mem.indexOfScalar(u8, req.path, '?') orelse req.path.len;
+    const name = param(req.path[@min(mark + 1, req.path.len)..], "name") orelse return .{ .status = 401 };
+    if (is(name, "fails")) {
+        std.debug.print("sdk-test-secret\n", .{});
+        @panic("who fails");
+    }
+    if (is(name, "nothing")) return .{};
+    if (!is(room, "new")) return .{ .status = 403 };
+    if (is(name, "ann")) return .{ .name = "ann", .write = true };
+    if (is(name, "reader")) return .{ .name = "reader" };
+    return .{ .status = 403 };
+}
+
+fn pageLine(said: []const u8, name: [:0]const u8, room: [:0]const u8) ?[]const u8 {
+    if (is(said, "no")) return null;
+    return print("{s}@{s}: {s}", .{ name, room, said }) catch null;
+}
+
 pub fn fetch(req: *wk.Request) !wk.Response {
     const mark = std.mem.indexOfScalar(u8, req.path, '?') orelse req.path.len;
     const path = req.path[0..mark];
     const query = if (mark < req.path.len) req.path[mark + 1 ..] else "";
+    const rooms = wk.room.Rooms{
+        .path = "/rooms/",
+        .who = pageWho,
+        .message = pageLine,
+        .origins = &.{"https://app.example"},
+    };
+    if (wk.room.serve(req, rooms)) |page| return page;
     if (std.mem.startsWith(u8, path, "/ws/")) {
         if (!req.isWebSocket()) return wk.reply(404, "no websocket", .{});
         const class = try decoded(param(query, "class") orelse "r");
@@ -208,6 +235,11 @@ pub fn fetch(req: *wk.Request) !wk.Response {
     // Without a look at what the request is: the node says no.
     if (is(path, "/hand-off-anything")) return wk.handOff("r", "x", "/ws");
     if (is(path, "/channels")) return wk.acceptChannels(req, &.{"/sub/*"}, &.{"cookie"});
+    if (is(path, "/disconnect")) {
+        const done = wk.room.disconnect("new", try print("{s}", .{param(query, "name") orelse ""})) catch
+            return text(wk.room.lastError());
+        return wk.reply(200, "{d},{d}", .{ done.closed, done.moved });
+    }
     if (is(path, "/join")) return join(query);
     return wk.reply(404, "not found", .{});
 }

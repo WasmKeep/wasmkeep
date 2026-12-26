@@ -152,6 +152,26 @@ func join(query string) wasmkeep.Response {
 func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	path, query, _ := strings.Cut(req.Path, "?")
 	text := func(s string) wasmkeep.Response { return wasmkeep.Text(200, s) }
+	if page, ok := room.Serve(req, room.Rooms{
+		Path: "/rooms/", Origins: []string{"https://app.example"},
+		// Who asks for a room of a page: `?name=`.
+		Who: func(of string, _ *wasmkeep.Request) room.Access {
+			switch name := param(query, "name", "-"); {
+			case name == "fails":
+				panic("sdk-test-secret")
+			case name == "nothing":
+				return room.Access{}
+			case name == "-":
+				return room.Access{Status: 401}
+			case of == "new" && (name == "reader" || name == "ann"):
+				return room.Access{Name: name, Write: name == "ann"}
+			}
+			return room.Access{Status: 403}
+		},
+		Message: func(text, name, of string) (string, bool) { return name + "@" + of + ": " + text, text != "no" },
+	}); ok {
+		return page
+	}
 	if name, ok := strings.CutPrefix(path, "/ws/"); ok {
 		if !req.IsWebSocket() {
 			return wasmkeep.Text(404, "no websocket")
@@ -231,6 +251,9 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 		return wasmkeep.HandOff("r", "x", "/ws")
 	case "/channels":
 		return wasmkeep.AcceptChannels(req, []string{"/sub/*"}, []string{"cookie"})
+	case "/disconnect":
+		done, err := room.Disconnect("new", param(query, "name", ""))
+		return text(orError(fmt.Sprintf("%d,%d", done.Closed, done.Moved), err))
 	case "/join":
 		return join(query)
 	}

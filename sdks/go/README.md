@@ -208,6 +208,7 @@ wasmkeep serve front.wasm --actor todos=todos.wasm --front-env front.env
 | `req.IsWebSocket()`, `HandOff(class, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `req.IsChannelHandshake()`, `AcceptChannels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `req.IsChannel()` | One channel of it, to `HandOff` or refuse. `IsWebSocket` is false for it |
+| `room.Serve(req, room.Rooms{...})` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](../../docs/designing-for-hot-actors.md#the-fronts-half)) |
 | `room.Client.Join(directory, client, after)` | The `Edge` of a big room that has a client, for `HandOff` |
 
 A front has every client of the module, `Fetch`, `Env` and what reads a request. Each

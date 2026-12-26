@@ -740,11 +740,11 @@ WebSocket, so `RoomClient` asks the history, twice, and then stops, with the sta
 as `disconnect` makes it, ends it too (`ended`). `connect()` starts again.
 
 `room.serve(req, { path: "/rooms/", who })` answers all three routes of a page for you
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.21.0/docs/designing-for-hot-actors.md#the-fronts-half)).
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/designing-for-hot-actors.md#the-fronts-half)).
 
 In the page, `@wasmkeep/sdk/browser` has `live(url, load)`, which loads again after each change, and `openRoom(url)`,
 with the messages and `send`; `@wasmkeep/sdk/react` has them as the hooks `useLive` and `useRoom`
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.21.0/docs/designing-for-hot-actors.md#the-pages-half)). Both are over
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/designing-for-hot-actors.md#the-pages-half)). Both are over
 `RoomClient`.
 
 `RoomClient` also sends, if you give it `publish`, the address of your front's route:
