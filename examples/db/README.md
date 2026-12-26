@@ -10,7 +10,7 @@ over `actors.call`.
 | [`database`](database) | `db` | one actor per database (`db/main`): its schema applied by `db::migrate`, the SDK's handler serving the app's actors only, with lowered limits so the tests reach them |
 | [`app`](app) | `app` | an HTTP API over `db::Client`: notes written, listed and counted, a batch that is all or none, a write inside a read rolled back, a refused `COMMIT`, every SQL type round trip (routes at the top of [`app/src/lib.rs`](app/src/lib.rs)) |
 
-The same two classes in TypeScript are [`examples/ts-db`](../ts-db), with
+The same app in TypeScript, over a release's `db.wasm`, is [`examples/ts-db`](../ts-db), with
 the same routes and answers; any of the four components works with
 either of the other language's (`crates/wasmkeep-server/tests/db_langs.rs`
 runs every pair).

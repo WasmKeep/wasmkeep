@@ -40,11 +40,13 @@ import {
   DEFAULT_LIMITS,
   type Decoded,
   type Limits,
+  type Named,
   PREFIX,
   READ,
   WRITE,
   controlsTransaction,
   decodeRequest,
+  digests,
   limitsOf,
   errorBody,
   rowsBody,
@@ -52,7 +54,7 @@ import {
 } from "./db-wire";
 import { header } from "./wire";
 
-export { Client, objects } from "./db-client";
+export { Client, objects, type ClientOptions } from "./db-client";
 export {
   DEFAULT_LIMITS,
   DbError,
@@ -170,7 +172,9 @@ function run(limits: Limits, write: boolean, statements: Decoded[]): ActorRespon
   return answer(200, parts.join(""));
 }
 
-/** Serves the client's protocol: call it from `fetch`. Requests from
+/** @deprecated Goes in 0.22, as `define`.
+ *
+ * Serves the client's protocol: call it from `fetch`. Requests from
  * outside clients (without `x-wasmkeep-caller`) get 403: only the app's
  * actors and its front may use the database. */
 export function handle(req: ActorRequest, options: HandlerOptions = {}): ActorResponse {
@@ -189,9 +193,30 @@ export function handle(req: ActorRequest, options: HandlerOptions = {}): ActorRe
   if (body === undefined) {
     return answer(413, errorBody("too-large", `request body over ${limits.maxRequestBytes} bytes`));
   }
-  const decoded = decodeRequest(body, limits);
+  let list: Named | undefined;
+  const decoded = decodeRequest(body, limits, (n) => (list = n));
   if (!Array.isArray(decoded)) return answer(decoded.status, errorBody(decoded.code, decoded.message));
+  if (list !== undefined) {
+    // The same list as this class's own, or a beginning of it: so a client can have
+    // its list before the class is `db.wasm`.
+    const known = digests(appliedHere());
+    if (known[list.count - 1] !== list.digest) {
+      const message =
+        `the client has ${list.count} migrations, and this database's class has others of its own (${known.length} are ` +
+        "applied): give both the same list, or deploy db.wasm, which takes the client's";
+      return answer(409, errorBody("migrations-differ", message));
+    }
+  }
   return run(limits, write, decoded);
+}
+
+function appliedHere(): string[] {
+  try {
+    const rows = wkStorage.query("SELECT sql FROM wasmkeep_db_migrations ORDER BY version", []);
+    return rows.values.map(([sql]) => (sql?.tag === "text" ? sql.val : ""));
+  } catch {
+    return []; // No table: none are applied.
+  }
 }
 
 /** Thrown by `migrate`. */
@@ -203,7 +228,9 @@ export class MigrationError extends Error {
 }
 
 
-/** Applies the schema: `migrations` are statements, in order, each applied
+/** @deprecated Goes in 0.22, as `define`.
+ *
+ * Applies the schema: `migrations` are statements, in order, each applied
  * once (in its own durable transaction) and recorded in the table
  * `wasmkeep_db_migrations`. Call it from `init`; returns how many it
  * applied. Only ever append to the list: a recorded migration whose text
@@ -258,7 +285,11 @@ export function migrate(migrations: readonly string[]): number {
   return migrations.length - applied.values.length;
 }
 
-/** A database class: the whole actor definition. */
+/** A database class: the whole actor definition.
+ *
+ * @deprecated Goes in 0.22: deploy the release's `db.wasm` as this class, and give the
+ * migrations to `Client` (`new db.Client("db/main", { migrations })`). It goes on with
+ * the tables and with what is applied. `limits` and `allow` are its configuration. */
 export function define(options: HandlerOptions & { migrations?: readonly string[] } = {}): ActorDefinition {
   const migrations = options.migrations ?? [];
   return {

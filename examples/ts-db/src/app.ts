@@ -5,7 +5,15 @@
 // becomes SQL text.
 import { db, defineActor, type ActorResponse, type SqlValue } from "@wasmkeep/sdk";
 
-const main = new db.Client("db/main");
+const main = new db.Client("db/main", {
+  // The schema, in order: the database applies what it has not yet. Append to it;
+  // never edit an applied entry.
+  migrations: [
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL UNIQUE)",
+    "CREATE TABLE vals (k TEXT PRIMARY KEY, v)",
+    "CREATE TABLE tags (note INTEGER NOT NULL REFERENCES notes (id) DEFERRABLE INITIALLY DEFERRED, tag TEXT NOT NULL)",
+  ],
+});
 const encoder = new TextEncoder();
 
 function hex(bytes: Uint8Array): string {

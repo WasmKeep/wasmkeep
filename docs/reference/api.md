@@ -1515,6 +1515,8 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
 | `db::Client::new` | `new db.Client` | `db.Client` | `db.New` | `wk_db_client` | `wk.db.Client.init` |
+| `db::Client::migrations` | `new db.Client` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
+| `db::Client::migrate` | `db.Client.migrate` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
 | `db::Client::query` | `db.Client.query` | `db.Client.query` | `db.Client.Query` | `wk_db_query` | `wk.db.Client.query` |
 | `db::Client::exec` | `db.Client.exec` | `db.Client.exec` | `db.Client.Exec` | `wk_db_exec` | `wk.db.Client.exec` |
 | `db::Client::batch` | `db.Client.batch` | `db.Client.batch` | `db.Client.Batch` | `wk_db_batch` | `wk.db.Client.batch` |
@@ -1594,6 +1596,7 @@ Every other name on this page is the same word in every SDK, and CI holds it to 
 | `Actor::on_websocket_close` | Zig | `ws` for WebSocket, as in the C SDK it is made of |
 | `export_front!` | TypeScript | the module's default export is a front, made by `defineFront` |
 | `broadcast::pusher::handler` | TypeScript | `define` makes a class of actors, and Rust's delegates to a handler |
+| `db::Client::migrations` | TypeScript | an option of the constructor: `new db.Client(address, { migrations })` |
 | `env::get` | Go | one flat namespace, where `get` alone says nothing: the call is the variable |
 | `env::get` | C | one flat namespace, where `get` alone says nothing: the call is the variable |
 | `env::get` | Zig | one flat namespace, where `get` alone says nothing: the call is the variable |
@@ -1604,9 +1607,10 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 
 | | What |
 | --- | --- |
+| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | Python, Go, C and Zig: the migrations of a database that is a release's `db.wasm`, which its client brings |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front` |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
-| not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map, a counting tree and a big room ready to deploy |
+| not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map, a counting tree, a big room and a database ready to deploy |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |

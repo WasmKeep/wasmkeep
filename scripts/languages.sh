@@ -60,6 +60,7 @@ rust_examples=(
   'sharded-kv/operator|sharded_kv_operator|actor'
   'patterns/tree|patterns_tree|actor'
   'patterns/big-room|patterns_big_room|actor'
+  'patterns/db|patterns_db|actor'
   'sharded-kv/app|sharded_kv_app|actor'
   'workflows/orders|workflows_orders|actor'
   'workflows/ledger|workflows_ledger|actor'

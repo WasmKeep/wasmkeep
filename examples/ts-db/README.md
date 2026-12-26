@@ -1,23 +1,21 @@
 # A database kept by one actor, in TypeScript
 
-The [db example](../db) in TypeScript, with the
-[`@wasmkeep/sdk`](../../sdks/typescript) `db` handler and client
-([guide](../../docs/database.md)): [`src/database.ts`](src/database.ts) is
-the database class (`db.define` with its migrations and limits) and
-[`src/app.ts`](src/app.ts) the app, with the Rust app's routes and the
-same answers. Either works with the Rust class of the other kind: the
-wire format is the same byte for byte.
+The [db example](../db) with its app in TypeScript, over
+[`@wasmkeep/sdk`](../../sdks/typescript)'s `db.Client` ([guide](../../docs/database.md)). The
+database's class is a ready component that a release carries, and
+[`src/app.ts`](src/app.ts) brings its schema. The routes and answers are the Rust app's.
 
-From the repository root:
+Build the app, and fetch the component (`$v` is the version of your `wasmkeep`, 0.21.0 or later):
 
 ```bash
-(cd sdks/typescript && npm ci)
-(cd examples/ts-db && npm ci && npm run build)  # writes database.wasm and app.wasm
-(cd examples/ts-db && npm run build:starlingmonkey)  # or on StarlingMonkey: *-starlingmonkey.wasm
-cargo run -p wasmkeep-cli -- serve \
-  --actor db=examples/ts-db/database.wasm \
-  --actor app=examples/ts-db/app.wasm \
-  --access db=internal
+cd examples/ts-db
+(cd ../../sdks/typescript && npm ci) && npm ci && npm run build   # writes app.wasm
+curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/db.wasm"
+wasmkeep serve --project .   # wasmkeep.toml names both classes, db.env has the limits
 ```
+
+From a clone, build it instead: `cargo build --release --target wasm32-wasip2` in
+[`examples/patterns/db`](../patterns/db), then copy `patterns_db.wasm` here as `db.wasm`.
+`npm run build:starlingmonkey` builds the app as `app-starlingmonkey.wasm`.
 
 Then the requests in the [Rust example's README](../db/README.md#run-it).
