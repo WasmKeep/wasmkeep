@@ -7,47 +7,28 @@ internal tools and staging
 published release is [0.20.1](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.20.1).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
-the next release. The [upgrade guides](docs/deploy/upgrading-to-0.19.md)
+the next release. The [upgrade guides](docs/deploy/upgrading-to-0.20.md)
 state compatibility requirements; [benchmarks](docs/benchmarks.md) hold
 measured results. This roadmap describes priorities, not release dates or
 a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.19 is the current line.** Most of it makes what is there hold when nodes, answers of the bucket or the
-process itself are lost at the wrong moment.
-[Upgrading to 0.19](docs/deploy/upgrading-to-0.19.md) says what can stop a node or a script that worked on
-0.18, and [its notes](CHANGELOG.md) have every change:
+**0.20 is the current line.** [Upgrading to 0.20](docs/deploy/upgrading-to-0.20.md) has the order: an app has to be
+finalized at 0.19 before a node of 0.20 takes it over. [Its notes](docs/changelog/0.20.1.md) have every change:
 
-- **Restores.** What `actor restore` answers holds, whatever is lost on the way, and an actor can tell that it
-  was restored. The restored actor waits about 31 s, until its calls to other actors from before are over.
-- **Sharded maps (preview).** With classes built with the Rust SDK of 0.19, a shard, the keeper or the directory can be put back: it
-  serves only what the map gives it now. Classes in TypeScript do not notice a restore.
-- **Limits.** The SQL limits stop the computation of a single row and a sort too.
-- **Restarts.** After a clean stop, a node of a cluster of three was ready in 4 s instead of 20
-  ([measured](docs/benchmarks.md#restarting-a-node-of-three)).
-- **One server without a bucket.** `wasmkeep serve --project PATH` is all it takes.
+- **The SDKs are more alike.** Python, Go, C and Zig get files, the outside databases, several calls at once and the
+  client of a big room, and one call has one name everywhere.
+- **Restores.** An actor notices when the whole app was restored, so its queues and counters give no number twice.
+- **Sharded maps (preview).** A ready component repairs a map after a restore, and a map needs no Rust toolchain.
+- **TypeScript, security.** `Math.random()` gave the same numbers in every actor: build your components again with
+  0.20.1, and replace the tokens and secrets that were made with it.
 
-**[0.19.1](docs/changelog/0.19.1.md)** brings acknowledged writes that only one node's disk holds into the bucket by
-itself, and makes the quick restart work more often on a bucket that is slow to delete. Upgrade soon if a class has
-`writes = "peer-held"`.
+Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first, then to [0.19.3](docs/changelog/0.19.3.md).
 
-**[0.19.2](docs/changelog/0.19.2.md)** mends two things in the Rust SDK: a `repair` of a sharded map after a restore shows
-the rows that it would leave behind before it does anything, and a file reader kept for a later event no longer tells
-the end of a file that it did not read to the end.
-
-**[0.19.3](docs/changelog/0.19.3.md)** gives no number twice after a restore: a queue, a counting tree, a room and a
-key-value store go on behind the numbers that somebody may hold already. If you restore actors that use one of them,
-rebuild their classes with it.
-
-Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first: its seven patches close faults that an
-upgrade can meet.
-
-**The next release, 0.20, makes the SDKs alike, and drops what only versions before 0.19 needed.** Python, Go, C and Zig
-get files, the outside databases, several calls at once and the client of a big room, and one call has one name
-everywhere. A sharded map (preview) gets an operator that repairs it after a restore, and needs no Rust toolchain. It
-takes over an app only once that is finalized at 0.19: [upgrading to 0.20](docs/deploy/upgrading-to-0.20.md) has the
-order.
+**The next minor release, 0.21, puts every language on the same parts,** written once in Rust: the client of a database
+kept by one actor in Python, Go, C and Zig; counting trees, big rooms and that database as ready components; and fronts
+in Python and Go. After it comes actor state encrypted in the bucket.
 
 The [release gates](docs/releasing.md) apply to each selected release
 commit, including relevant cluster compatibility checks. A new API,
@@ -96,9 +77,9 @@ In no fixed order, and with no date:
   lists every known case.
 - **Actor state encrypted in the bucket**, per app and opt-in
   ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
-  It comes after 0.20. Backups,
+  It comes after 0.21. Backups,
   restores and checks of an encrypted app are in the sources, and so are its keys;
-  the nodes' part is being built. No release encrypts anything yet, and 0.19 serves no
+  the nodes' part is being built. No release encrypts anything yet, and none serves an
   encrypted app.
 - **An app's files encrypted too**, after its actor state
   ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).

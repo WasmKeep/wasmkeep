@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tag: [v0.19.3, v0.19.1]
+        tag: [v0.20.1, v0.19.3]
     env:
       WASMKEEP_SHARD_TIMES: "25"
     steps:
