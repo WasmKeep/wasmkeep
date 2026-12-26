@@ -75,11 +75,11 @@ func database() (string, error) {
 	main := db.New("db/main", wasmkeep.Caller).
 		Migrations("CREATE TABLE front (n INTEGER UNIQUE, r REAL, b BLOB)")
 	const add = "INSERT INTO front VALUES (?, ?, ?)"
-	n, err := main.Exec(add, 9007199254740993, 0.5, []byte("ab"))
+	n, err := main.Exec(add, int64(9007199254740993), 0.5, []byte("ab"))
 	if err != nil {
 		return "", err
 	}
-	_, again := main.Exec(add, 9007199254740993, 0.5, nil)
+	_, again := main.Exec(add, int64(9007199254740993), 0.5, nil)
 	rows, err := main.Query("SELECT CAST(n AS TEXT), r * 2, length(b) FROM front")
 	if err != nil {
 		return "", err
