@@ -630,8 +630,9 @@ tables (it names the column and both types) instead of loading no state
 and overwriting it at the next save. A workflow's step results are
 stored as the code encodes them (a `Stored` value in Rust, JSON in
 TypeScript), which no column type tells apart: keep a workflow class in
-one language. A sharded map and a directory are the exception: the Rust classes [take over what the
-TypeScript ones wrote](kv-and-queues.md#from-the-typescript-classes-to-the-components). The other SDKs
+one language. A sharded map, a directory and an aggregation tree are the exception: the Rust classes take over what
+the TypeScript ones wrote ([map](kv-and-queues.md#from-the-typescript-classes-to-the-components),
+[tree](designing-for-hot-actors.md#add-into-an-aggregation-tree)). The other SDKs
 keep no pattern tables of their own.
 
 **The scaling patterns' callers.** The aggregation tree
@@ -639,7 +640,8 @@ keep no pattern tables of their own.
 sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) have node classes. Those of a map
 (shard, keeper, directory) are Rust, and a release carries them [as
 components](kv-and-queues.md#the-map-without-a-rust-toolchain): no language needs a class of its own.
-TypeScript has them too, deprecated in 0.20 and gone in 0.21. A tree's (leaf, sum) are Rust or TypeScript.
+TypeScript has them too, deprecated in 0.20 and gone in 0.21. A tree's (leaf, sum) are [a component
+too](designing-for-hot-actors.md#add-into-an-aggregation-tree) from 0.21; TypeScript's go in 0.22.
 The Go and Python SDKs also have their callers: `directory` (a
 map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
 (`kv.NewMap` in Go, `kv.MapClient` in Python) and `shard.Admin`
