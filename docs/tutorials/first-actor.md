@@ -391,13 +391,13 @@ It writes into `DIR` (created, or empty: anything else is refused) a class
   `/actor/counter/<name>`. This page does that.
 - With `--front`, the project also has a **front**, a page and an API at `/`
   that call the class. The class is then `internal`, and
-  `/actor/counter/<name>` answers 403. It writes a front in Rust or TypeScript.
+  `/actor/counter/<name>` answers 403. The front is in the class's language.
 - `--app` names the app. The default is the tenant `my-team` and the
   directory's name. Choose both before the first real deploy: nodes find the
   app by them.
 
 The Python project builds in a `.venv` of its own. The Go one builds with TinyGo,
-or with standard Go if you change two lines of its `build.sh`.
+or with standard Go if you change a line or two of its `build.sh`.
 
 The templates are in the binary, so it needs no network. The SDK is pinned to
 the version of the `wasmkeep` that wrote the project: upgrade the two together.

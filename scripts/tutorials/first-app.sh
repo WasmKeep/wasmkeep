@@ -1,7 +1,8 @@
 # docs/tutorials/first-app.md: the todo-front example copied, `wasmkeep
 # dev` with a token from .env.local (the page, 401, 201/200, 403 on
 # /actor/), then a deploy to moto, one node, the front's 503 until its
-# secret is set, a change of the front redeployed and rolled back.
+# secret is set, a change of the front redeployed and rolled back, then the front
+# in Python.
 # Sourced by scripts/test-tutorials.sh after lib.sh, from the repository's
 # root, which stands for the reader's clone (the `clone` block is not run).
 #
@@ -165,7 +166,26 @@ run after-rollback
 expect '^<h1>Todos</h1>$'
 grep -q '<h1>Our todos</h1>' front/src/page.html || fail "the page says the file keeps the change"
 
-# 13. Clean up.
+# 13. The front in Python, over the same actors.
+if python3 -c 'import componentize_py' 2>/dev/null || command -v componentize-py >/dev/null 2>&1; then
+  run python
+  expect_status 0
+  shown=$(awk '/^## 13\./ { s = 1 } s && /^```toml$/ { i = 1; next } i && /^```$/ { exit } i' "$TUTORIAL")
+  [ "$OUT" = "$shown" ] || fail "the page's [front] is not what its command writes"
+  grep -qF "$(awk '/^## 13\./ { s = 1 } s && /^```python$/ { i = 1; next } i && /^```$/ { exit } i' "$TUTORIAL")" front.py \
+    || fail "the line that the page quotes is not in front.py"
+  run python-deploy
+  expect_status 0
+  expect '^  front: changed$'
+  expect_not 'class todos'
+  expect '^acme/todo: version [0-9a-f]{16} is current \(deploy 4\)$'
+  expect '^\[{"id":1,"text":"ship it"}\]$'
+else
+  [ -z "${WASMKEEP_TUTORIALS_NO_SKIP:-}" ] || fail "componentize-py is not installed: part 13 needs it"
+  echo "  not run: part 13 (the front in Python) needs componentize-py"
+fi
+
+# 14. Clean up.
 run cleanup
 expect_status 0
 [ "$PWD" = "$root" ] || fail "the cleanup did not return to the clone"

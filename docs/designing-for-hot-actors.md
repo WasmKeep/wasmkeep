@@ -357,8 +357,7 @@ The browser has a client, `@wasmkeep/sdk/room-client`. See the runnable
 An actor in any of the supported languages publishes into the room and reads its
 history through its SDK's `room` (`wasmkeep_sdk::room`, `room` of `@wasmkeep/sdk`,
 `wasmkeep.room`, `sdks/go/room`, `wk_room` and `wk.room`:
-[the names](reference/api.md#the-clients)); the front that admits browsers is Rust or
-TypeScript.
+[the names](reference/api.md#the-clients)); the front that admits browsers is in Rust, TypeScript, Python or Go.
 
 Name the classes in the app's [`wasmkeep.toml`](project-file.md), all `access = "internal"`: `room`,
 `pusher` (with `writes = "batched"`), `edge` and `relay` with `component = "big-room.wasm"`, and

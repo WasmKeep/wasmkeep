@@ -149,6 +149,9 @@ jobs:
       # instead when the runner has it).
       - run: |
           pip install --require-hashes --only-binary=:all: -r scripts/requirements/moto.txt
+      # componentize-py, for the front in Python of the first app.
+      - run: |
+          pip install --require-hashes --only-binary=:all: -r scripts/requirements/languages.txt
       # The React tutorial builds a TypeScript actor and a Vite page, with
       # the clone's SDK.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

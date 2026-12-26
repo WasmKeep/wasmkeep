@@ -1,0 +1,85 @@
+// The app's front: every request outside `/actor/` comes here. It holds no state; it
+// calls class `counter`, which it reaches as an inside caller, so the class stays
+// `internal` (no client reaches it directly).
+//
+//   - `GET /`: a page with the count of actor `counter/main`, and a button
+//   - `POST /`: adds one to `counter/main`, then back to the page
+//   - `GET /api/counter/<name>`, `POST /api/counter/<name>`: any counter, by name
+//     (1 to 32 of `a-z`, `0-9`, `-`)
+//
+// Anyone may count: there is no sign-in. examples/go-todo-front in the WasmKeep
+// repository has one, with a token per user from a secret.
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/wasmkeep/wasmkeep/sdks/go/wasmkeep"
+)
+
+const page = `<!doctype html>
+<meta charset="utf-8">
+<title>{{app}}</title>
+<h1>{{app}}</h1>
+<p>Count: <strong>COUNT</strong></p>
+<form method="post" action="/"><button>Add one</button></form>
+`
+
+func init() {
+	wasmkeep.ServeFront(wasmkeep.Front{Fetch: fetch})
+}
+
+func fetch(req *wasmkeep.Request) wasmkeep.Response {
+	path, _, _ := strings.Cut(req.Path, "?")
+	if req.Method != "GET" && req.Method != "POST" {
+		return wasmkeep.Text(405, "use GET or POST\n")
+	}
+	if path == "/" {
+		r := count("main", req.Method)
+		if r.Status != 200 {
+			return r
+		}
+		if req.Method == "POST" {
+			return wasmkeep.Text(303, "").WithHeader("location", "/")
+		}
+		// The actor's answer is digits, but take nothing else anyway.
+		value := strings.Map(func(c rune) rune {
+			if c < '0' || c > '9' {
+				return -1
+			}
+			return c
+		}, string(r.Body))
+		return wasmkeep.Bytes(200, "text/html; charset=utf-8", []byte(strings.ReplaceAll(page, "COUNT", value))).
+			WithHeader("x-content-type-options", "nosniff").
+			WithHeader("content-security-policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
+	}
+	// Checked before any call: a name taken from a request would create one actor,
+	// and one database, per guess.
+	if name, ok := strings.CutPrefix(path, "/api/counter/"); ok && isName(name) {
+		return count(name, req.Method)
+	}
+	return wasmkeep.Text(404, "not found\n")
+}
+
+// count calls actor `counter/<name>`: its value with status 200, or the answer to
+// give instead.
+func count(name, method string) wasmkeep.Response {
+	r, err := wasmkeep.Call("counter/"+name, wasmkeep.CallRequest{Method: method, Path: "/"})
+	if err != nil {
+		fmt.Println("counter/"+name+":", err)
+		return wasmkeep.Unavailable(err)
+	}
+	if r.Status != 200 {
+		fmt.Println("counter/"+name+": status", r.Status)
+		return wasmkeep.Text(502, "the counter did not answer\n")
+	}
+	return wasmkeep.Text(200, string(r.Body))
+}
+
+func isName(s string) bool {
+	return s != "" && len(s) <= 32 && strings.Trim(s, "abcdefghijklmnopqrstuvwxyz0123456789-") == ""
+}
+
+// main is never called: the host calls what init registered.
+func main() {}
