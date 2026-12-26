@@ -632,3 +632,56 @@ no-secrets = true
         assert!(store.head(&lease).await.is_err(), "no lease written");
     });
 }
+
+/// `deploy --recreate` makes a deleted app again, and says which nodes had it before
+/// and are too old for it now; not the one that is not.
+#[test]
+fn an_app_made_again_names_the_nodes_that_are_too_old_for_it() {
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let prefix = format!("recreate-{}-{now}", std::process::id());
+    let url = format!("s3://{bucket}/{prefix}");
+    for (id, version) in [
+        ("old-one", "0.17.6"),
+        ("this-one", env!("CARGO_PKG_VERSION")),
+    ] {
+        let lease = format!(
+            "wasmkeep-node 3\nreleased beef\n1000\n{id}\nhttp://127.0.0.1:9\n{version}\n\
+             acme/shop\n\n\nserving\n\ntake ends\n"
+        );
+        put(&bucket, &format!("{prefix}/nodes/{id}"), &lease);
+    }
+    put(
+        &bucket,
+        &format!("{prefix}/apps/acme/shop/deleted"),
+        "wasmkeep-app-deleted 1\nby test\nat 5\nid 0a1b\n",
+    );
+    let actor = format!("counter={}", counter_wasm().display());
+    // A write that was sent before the delete may land for 40 s after it.
+    let started = Instant::now();
+    let (out, err) = loop {
+        let (ok, out, err) = deploy(&url, &["--recreate", "--actor", &actor]);
+        if ok {
+            break (out, err);
+        }
+        assert!(err.contains("deleted moments ago"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(90), "{err}");
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    assert!(out.contains("deploying it anew"), "{out}");
+    let warning = err
+        .lines()
+        .find(|l| l.starts_with("warning: these nodes had the app before"))
+        .unwrap_or_else(|| panic!("no warning: {err}"));
+    assert!(warning.contains("old-one"), "{warning}");
+    assert!(warning.contains("0.17.6"), "{warning}");
+    assert!(!warning.contains("this-one"), "{warning}");
+    // It is an app like another now: nothing is said twice.
+    let (ok, _, err) = deploy(&url, &["--recreate", "--actor", &actor]);
+    assert!(ok && !err.contains("these nodes had the app"), "{err}");
+}
