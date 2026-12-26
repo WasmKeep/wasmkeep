@@ -287,6 +287,38 @@ pub fn pusher_of(room: &str) -> String {
         room.split_once('/').map_or(room, |(_, name)| name)
     )
 }
+/// What [`Client::disconnect`] did, as the edges count it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disconnected {
+    /// Connections of this client that were closed for good (4403).
+    pub closed: u64,
+    /// Connections closed because the edge had slept since and no longer knew whose they
+    /// were (4801). They join again by themselves within 2 s and miss nothing; this client is refused.
+    pub moved: u64,
+}
+pub(super) fn naming(client: &str) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.bytes(client.as_bytes());
+    w.finish()
+}
+/// Reads the pusher's answer.
+pub(super) fn disconnected(status: u16, body: &[u8]) -> Result<Disconnected, String> {
+    // It says what went wrong, and at which edge.
+    let said = std::str::from_utf8(body).ok().filter(|s| !s.is_empty());
+    match (status, said) {
+        (200, _) => {
+            let mut r = Reader::new(body);
+            let (closed, moved) = (number(&mut r)?, number(&mut r)?);
+            end(&r)?;
+            Ok(Disconnected { closed, moved })
+        }
+        (404, _) => {
+            Err("the room's pusher is from an SDK before 0.22 and disconnects nobody".into())
+        }
+        (501 | 503, Some(said)) => Err(said.into()),
+        _ => Err(format!("pusher answered {status}")),
+    }
+}
 /// Front-side helper: publish and gap requests go over HTTP to the front,
 /// which authorizes them and calls this client. Never call it from an edge.
 #[derive(Debug)]
@@ -366,6 +398,19 @@ impl Client {
         let entry = crate::directory::decode_entry(&mut r).ok_or_else(bad)?;
         end(&r)?;
         joined(client, &entry.target, position)
+    }
+    /// Closes every connection that `client` has to the room, for an app that takes its
+    /// access away. **Let the front refuse the client first:** a client that is closed joins
+    /// again. For 30 s more the edge refuses it too, for a join that the front allowed a
+    /// moment before; an edge that moves or restarts forgets that, so call again after 30 s
+    /// where it matters. An edge that was not reached is an error: ask again.
+    pub fn disconnect(&self, client: &str) -> Result<Disconnected, String> {
+        if client.is_empty() {
+            return Err("a client needs a name to be disconnected".into());
+        }
+        let (path, body) = (super::DISCONNECT.into(), naming(client));
+        let r = wire::call_known(&self.pusher, "POST", path, vec![], body)?;
+        disconnected(r.status, &r.body)
     }
     pub fn publish(&self, messages: &[Publish]) -> Result<Vec<Position>, String> {
         let mut w = Writer::default();

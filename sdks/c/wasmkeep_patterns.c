@@ -2314,6 +2314,36 @@ static bool room_do(const wk_room *room, const char *op, wk_writer *w, wk_call_r
   return false;
 }
 
+bool wk_room_disconnect(const wk_room *room, const char *client, wk_room_disconnected *out, wk_room_error *err) {
+  if (!*client) return room_fail(err, 0, false, "a client needs a name to be disconnected");
+  wk_writer w = {0};
+  wk_write_bytes(&w, client, strlen(client));
+  char *pusher = wk_room_pusher(room), failure[512];
+  wk_call_response r;
+  bool ok = call(pusher, "POST", "/wasmkeep-pusher/v1/disconnect", NULL, 0, w.ptr, w.len, &r, failure, sizeof failure);
+  free(w.ptr);
+  free(pusher);
+  if (!ok) return room_fail(err, 0, false, failure);
+  if (r.status == 200) {
+    rd d = rd_of(r.body.ptr, r.body.len, NULL);
+    out->closed = rd_num(&d);
+    out->moved = rd_num(&d);
+    ok = !d.bad && wk_reader_empty(&d.r);
+    wk_call_response_free(&r);
+    return ok || room_bad(err);
+  }
+  room_fail(err, r.status, true, NULL);
+  if (err && r.status == 404)
+    snprintf(err->message, sizeof err->message, "the room's pusher is from an SDK before 0.22 and disconnects nobody");
+  /* It says what went wrong, and at which edge. */
+  else if (err && (r.status == 501 || r.status == 503) && r.body.len && wk_utf8_valid(r.body.ptr, r.body.len))
+    snprintf(err->message, sizeof err->message, "%.*s", (int)(r.body.len < 511 ? r.body.len : 511), (const char *)r.body.ptr);
+  else if (err)
+    snprintf(err->message, sizeof err->message, "pusher answered %u", (unsigned)r.status);
+  wk_call_response_free(&r);
+  return false;
+}
+
 /* A number of at most `most`. */
 static uint64_t rd_most(rd *r, uint64_t most) {
   uint64_t v = rd_num(r);

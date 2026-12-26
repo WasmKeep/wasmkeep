@@ -1,0 +1,19 @@
+# A room client's `disconnect`, the same in every SDK: `POST /wasmkeep-pusher/v1/disconnect`
+# to the room's pusher, and what the client makes of the answer.
+#
+#   <name>|<request, hex>|<status>|<answer, hex>|<closed> <moved>
+#   <name>|<request, hex>|<status>|<answer, hex>|!<status, 0 if it cannot be read> <what it says>
+#
+# Request: u32 length, the name in UTF-8. Answer: u64 closed, u64 moved; or a text that says
+# what went wrong. A count is never answered for an edge that did not do it.
+ann|00000003616e6e|200|00000000000000020000000000000000|2 0
+ann|00000003616e6e|200|000000000000000000000000000001f4|0 500
+é b/c|00000006c3a920622f63|200|00000000000000000000000000000000|0 0
+ann|00000003616e6e|503|656467652f6c6f6262792e653120776173206e6f7420726561636865643a2074696d656f7574|!503 edge/lobby.e1 was not reached: timeout
+ann|00000003616e6e|501|656467652f6c6f6262792e6531206973206f6c64|!501 edge/lobby.e1 is old
+ann|00000003616e6e|404|756e6b6e6f776e207075736865722070617468|!404 the room's pusher is from an SDK before 0.22 and disconnects nobody
+ann|00000003616e6e|400|78|!400 pusher answered 400
+ann|00000003616e6e|503|ff|!503 pusher answered 503
+ann|00000003616e6e|503||!503 pusher answered 503
+ann|00000003616e6e|200|000000000000000200000000000000|!0 invalid room protocol
+ann|00000003616e6e|200|0000000000000002000000000000000000|!0 invalid room protocol

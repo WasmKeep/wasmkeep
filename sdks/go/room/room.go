@@ -38,6 +38,8 @@ import (
 const (
 	prefix = "/wasmkeep-room/v1/"
 	poke   = "/wasmkeep-pusher/v1/poke"
+
+	disconnect = "/wasmkeep-pusher/v1/disconnect"
 )
 
 // Position is a place in the ordered stream: its epoch and its number.
@@ -202,6 +204,47 @@ func (c *Client) do(op string, body []byte) ([]byte, error) {
 		return nil, &Error{Status: status}
 	}
 	return reply, nil
+}
+
+// Disconnected is what [Client.Disconnect] did, as the edges count it.
+type Disconnected struct {
+	// Closed counts the client's connections that were closed for good (4403).
+	Closed uint64
+	// Moved counts connections closed because the edge had slept since and no
+	// longer knew whose they were (4801). They join again by themselves within
+	// 2 s and miss nothing; this client is refused.
+	Moved uint64
+}
+
+// Disconnect closes every connection that client has to the room, for an app that
+// takes its access away. Let the front refuse the client first: a client that is
+// closed joins again. For 30 s more the edge refuses it too, for a join that the
+// front allowed a moment before; an edge that moves or restarts forgets that, so
+// call again after 30 s where it matters. An edge that was not reached is an
+// error: ask again.
+func (c *Client) Disconnect(client string) (Disconnected, error) {
+	if client == "" {
+		return Disconnected{}, &Error{Reason: "a client needs a name to be disconnected"}
+	}
+	status, reply, err := c.call(c.pusher, "POST", disconnect, [][2]string{}, new(wire.Writer).Bytes([]byte(client)).Finish())
+	if err != nil {
+		return Disconnected{}, err
+	}
+	switch {
+	case status == 200:
+		r := &reader{Reader: wire.NewReader(reply)}
+		done := Disconnected{Closed: r.any(), Moved: r.any()}
+		if err := r.end(); err != nil {
+			return Disconnected{}, err
+		}
+		return done, nil
+	case status == 404:
+		return Disconnected{}, &Error{status, "the room's pusher is from an SDK before 0.22 and disconnects nobody"}
+	case (status == 501 || status == 503) && len(reply) > 0 && utf8.Valid(reply):
+		// It says what went wrong, and at which edge.
+		return Disconnected{}, &Error{status, string(reply)}
+	}
+	return Disconnected{}, &Error{status, "pusher answered " + strconv.Itoa(int(status))}
 }
 
 // Edge is the actor of a room that has a client, and the path of its WebSocket

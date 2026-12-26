@@ -771,6 +771,20 @@ class Room(unittest.TestCase):
         self.assertEqual([x[4] for x in calls], [v[0], Writer().u64(1).finish(), v[2], v[4]])
         self.assertEqual([x[0] for x in calls[:2]], ["room/lobby", "pusher/lobby"])
 
+    def test_the_bytes_of_disconnect(self):
+        lines = [line.split("|") for line in vectors("broadcast/disconnect-vectors.txt")]
+        self.assertEqual(len(lines), 11)
+        for name, request, status, answer, result in lines:
+            calls = host(lambda a, r, n: Response(int(status), bytes.fromhex(answer)))
+            try:
+                done = room.Client("room/lobby").disconnect(name)
+                got = f"{done.closed} {done.moved}"
+            except room.RoomError as e:
+                got = f"!{e.status or 0} {e}"
+            self.assertEqual(got, result)
+            self.assertEqual((calls[0][0], calls[0][4]), ("pusher/lobby", bytes.fromhex(request)))
+        self.assertRaisesRegex(room.RoomError, "needs a name", room.Client("room/lobby").disconnect, "")
+
     def test_a_poke_is_tried_three_times_and_never_fails_the_publish(self):
         body = Writer().u64(1).u64(1).u64(5).u64(1).finish()
         calls = host(lambda a, r, n: Response(200, body) if a == "room/a" else respond(fail("timeout", None)))

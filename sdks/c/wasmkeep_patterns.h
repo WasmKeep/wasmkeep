@@ -156,6 +156,21 @@ wk_room wk_room_client(const char *address);
 /* The address of its pusher, wherever it comes from. Free it. */
 char *wk_room_pusher(const wk_room *room);
 
+/* What wk_room_disconnect did, as the edges count it. `closed`: connections of this
+ * client that were closed for good (4403). `moved`: connections closed because the edge
+ * had slept since and no longer knew whose they were (4801); they join again by
+ * themselves within 2 s and miss nothing, and this client is refused. */
+typedef struct wk_room_disconnected {
+  uint64_t closed, moved;
+} wk_room_disconnected;
+
+/* Closes every connection that `client` has to the room, for an app that takes its
+ * access away. Let the front refuse the client first: a client that is closed joins
+ * again. For 30 s more the edge refuses it too, for a join that the front allowed a
+ * moment before; an edge that moves or restarts forgets that, so call again after 30 s
+ * where it matters. False if an edge was not reached: ask again. */
+bool wk_room_disconnect(const wk_room *room, const char *client, wk_room_disconnected *out, wk_room_error *err);
+
 /* A message to publish: UTF-8, at most 64 KiB, and an id of at most 64 bytes. A
  * room that still holds a message with this id keeps that one, and answers its
  * position. */

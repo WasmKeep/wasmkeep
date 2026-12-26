@@ -57,6 +57,12 @@ pub const Position = c.wk_room_position;
 /// An epoch and the number before its first.
 pub const Epoch = c.wk_room_epoch;
 
+/// What `Client.disconnect` did, as the edges count it: connections of this client that
+/// were `closed` for good (4403), and those `moved` (4801) because the edge had slept since
+/// and no longer knew whose they were. These join again by themselves within 2 s and miss
+/// nothing; this client is refused.
+pub const Disconnected = c.wk_room_disconnected;
+
 fn slice(b: c.wk_bytes) []const u8 {
     return if (b.len == 0) "" else b.ptr[0..b.len];
 }
@@ -179,6 +185,17 @@ pub const Client = struct {
         const position = after orelse std.mem.zeroes(Position);
         var out: c.wk_response = undefined;
         if (!c.wk_room_join(&self.raw, directory, client, if (after == null) null else &position, &out, &last)) return failed();
+        return out;
+    }
+
+    /// Closes every connection that `client` has to the room, for an app that takes its
+    /// access away. **Let the front refuse the client first:** a client that is closed
+    /// joins again. For 30 s more the edge refuses it too, for a join that the front
+    /// allowed a moment before; an edge that moves or restarts forgets that, so call again
+    /// after 30 s where it matters. An edge that was not reached is an error: ask again.
+    pub fn disconnect(self: *const Client, client: [*:0]const u8) Error!Disconnected {
+        var out: Disconnected = undefined;
+        if (!c.wk_room_disconnect(&self.raw, client, &out, &last)) return failed();
         return out;
     }
 

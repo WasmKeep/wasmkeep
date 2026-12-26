@@ -3,8 +3,10 @@ package room
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -74,6 +76,40 @@ func TestTheRoomsBytes(t *testing.T) {
 		{"room/lobby/wasmkeep-room/v1/history", v[2]}, {"room/lobby/wasmkeep-room/v1/history-json", v[4]},
 	}; !reflect.DeepEqual(calls, want) {
 		t.Fatalf("%q", calls)
+	}
+}
+
+func TestTheBytesOfDisconnect(t *testing.T) {
+	b, err := os.ReadFile("../../../crates/wasmkeep-sdk/src/broadcast/disconnect-vectors.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		n++
+		f := strings.Split(line, "|")
+		status, _ := strconv.Atoi(f[2])
+		answer, _ := hex.DecodeString(f[3])
+		var to, body string
+		c := New("room/lobby", func(address, _, path string, _ [][2]string, b []byte) (uint16, []byte, error) {
+			to, body = address+path, hex.EncodeToString(b)
+			return uint16(status), answer, nil
+		})
+		done, err := c.Disconnect(f[0])
+		got := fmt.Sprintf("%d %d", done.Closed, done.Moved)
+		var refused *Error
+		if errors.As(err, &refused) {
+			got = fmt.Sprintf("!%d %s", refused.Status, refused)
+		}
+		if got != f[4] || to != "pusher/lobby/wasmkeep-pusher/v1/disconnect" || body != f[1] {
+			t.Errorf("%s: %s %s %s", line, got, to, body)
+		}
+	}
+	if _, err := New("room/lobby", nil).Disconnect(""); n != 11 || err == nil {
+		t.Fatal(n, err)
 	}
 }
 

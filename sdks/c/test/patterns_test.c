@@ -2335,6 +2335,43 @@ static void test_room(void) {
   lines_free(&l);
 }
 
+static void disconnect_answer(int index, const call_seen *c, reply *r) {
+  (void)index, (void)c;
+  char **f = fake.ctx;
+  size_t len;
+  uint8_t *body = unhex(f[3], &len);
+  put_raw(&r->body, body, len);
+  free(body);
+  r->status = (uint16_t)atoi(f[2]);
+}
+
+/* The bytes of a disconnect, shared with every SDK. */
+static void test_room_disconnect(void) {
+  lines l = vectors("broadcast/disconnect-vectors.txt");
+  wk_room room = wk_room_client("room/lobby");
+  wk_room_disconnected done;
+  wk_room_error err;
+  CHECK(l.count == 11);
+  for (size_t i = 0; i < l.count; i++) {
+    char *f[5], *own, got[600];
+    split(l.at[i], '|', f, 5, &own);
+    fake_reset(disconnect_answer, f);
+    if (wk_room_disconnect(&room, f[0], &done, &err))
+      snprintf(got, sizeof got, "%llu %llu", (unsigned long long)done.closed, (unsigned long long)done.moved);
+    else snprintf(got, sizeof got, "!%u %s", (unsigned)err.status, err.message);
+    CHECK_STR(got, f[4], l.at[i]);
+    size_t len;
+    uint8_t *want = unhex(f[1], &len);
+    CHECK(fake.calls[0].body.len == len && memcmp(fake.calls[0].body.ptr, want, len) == 0);
+    CHECK_STR(fake.calls[0].address, "pusher/lobby", "the pusher");
+    free(want);
+    free(own);
+  }
+  fake_reset(NULL, NULL);
+  CHECK(!wk_room_disconnect(&room, "", &done, &err) && !err.called);
+  lines_free(&l);
+}
+
 /* -------------------------------------------------------- a request */
 
 /* The first value of header `name` (lower case) in a vector's headers, malloc'd;
@@ -2530,6 +2567,7 @@ int main(void) {
   test_join();
   test_request_vectors();
   test_room();
+  test_room_disconnect();
   test_mapped_list_failure_and_version();
   test_client_error_vectors();
   test_point_vectors();

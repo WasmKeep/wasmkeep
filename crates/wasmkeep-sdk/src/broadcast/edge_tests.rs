@@ -461,3 +461,44 @@ fn wake_announcement_backpressure_closes_slow() {
     assert_eq!(ack.sockets, 0);
     assert_eq!(ack.slow, 1);
 }
+/// The sockets that were closed, with the code.
+#[derive(Default)]
+struct Closings(Vec<(u64, u16)>);
+impl SocketIo for Closings {
+    fn send(&mut self, _: u64, _: &str) -> SendResult {
+        SendResult::Ok
+    }
+    fn close(&mut self, id: u64, code: u16) {
+        self.0.push((id, code));
+    }
+}
+#[test]
+fn a_client_is_disconnected_and_those_nobody_knows_join_again() {
+    let mut edge = Edge::default();
+    for (id, name) in [(2, "ann"), (3, "bob"), (4, "ann"), (5, "anna")] {
+        edge.set_name(id, name.into());
+    }
+    let mut io = Closings::default();
+    // 1 is from before the edge slept.
+    let ids = [1, 2, 3, 4, 5];
+    assert_eq!(edge.disconnect("ann", 1000, &ids, &mut io), (2, 1));
+    assert_eq!(io.0, [(1, 4801), (2, 4403), (4, 4403)]);
+    // Again: only what came since.
+    io.0.clear();
+    assert_eq!(edge.disconnect("ann", 2000, &[3, 5], &mut io), (0, 0));
+    assert!(io.0.is_empty());
+    assert!(!edge.names.contains_key(&2) && edge.names.contains_key(&3));
+}
+#[test]
+fn a_late_join_is_refused_for_thirty_seconds() {
+    let mut edge = Edge::default();
+    let io = &mut Closings::default();
+    edge.disconnect("ann", 1000, &[], io);
+    assert!(edge.refuses("ann", 1000) && edge.refuses("ann", 30_999));
+    assert!(!edge.refuses("ann", 31_000) && !edge.refuses("bob", 1000));
+    // A second call counts from there, and one entry stays for each client.
+    edge.disconnect("ann", 20_000, &[], io);
+    assert!(edge.refuses("ann", 49_999));
+    edge.disconnect("bob", 60_000, &[], io);
+    assert_eq!(edge.ended.len(), 1);
+}

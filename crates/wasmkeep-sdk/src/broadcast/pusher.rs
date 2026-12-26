@@ -6,6 +6,51 @@ use crate::wire::{self, Reader, Writer};
 const PREFIX: &str = "/wasmkeep-room/v1/";
 /// The pusher's only path: a join's poke (empty body) or a publish's (`u64` 1).
 pub(super) const POKE: &str = "/wasmkeep-pusher/v1/poke";
+/// The longest name of a client that it takes.
+const NAME: usize = 2048;
+/// An edge's status and body, or why there is none.
+type Answer = Result<(u16, Vec<u8>), String>;
+/// What the edges answered to [`DISCONNECT`], each with its address: the sum, or the status
+/// and the text of what went wrong. An edge that did not do it is an error, never a zero.
+pub(super) fn disconnected(answers: Vec<(String, Answer)>) -> Result<(u64, u64), (u16, String)> {
+    let (mut closed, mut moved, mut wrong) = (0u64, 0u64, None);
+    for (edge, answer) in answers {
+        let said = match answer {
+            Ok((200, body)) => {
+                let body = std::str::from_utf8(&body).ok();
+                let body = body.and_then(crate::json::parse_unique);
+                let counted = body.and_then(|j| {
+                    let n = |key: &str| super::edge::number(&j, key).ok();
+                    n("closed").zip(n("moved"))
+                });
+                match counted {
+                    Some((c, m)) => {
+                        closed = closed.saturating_add(c);
+                        moved = moved.saturating_add(m);
+                        continue;
+                    }
+                    None => (503, format!("{edge} answered what nobody can read")),
+                }
+            }
+            Ok((400 | 404, _)) => (
+                501,
+                format!(
+                    "{edge} is from an SDK before 0.22 and disconnects nobody: deploy its class again"
+                ),
+            ),
+            Ok((status, _)) => (503, format!("{edge} answered {status}")),
+            Err(why) => (503, format!("{edge} was not reached: {why}")),
+        };
+        // What asking again does not mend is told first.
+        if wrong.as_ref().is_none_or(|(status, _)| *status > said.0) {
+            wrong = Some(said);
+        }
+    }
+    match wrong {
+        Some((status, why)) => Err((status, format!("{why}. Others may be done: ask again"))),
+        None => Ok((closed, moved)),
+    }
+}
 fn bad() -> String {
     "invalid pull answer".into()
 }
@@ -306,6 +351,75 @@ pub mod handler {
             crate::alarms::set_alarm(now);
         }
     }
+    /// Closes every connection of the client named in the request, at `edges`: those that
+    /// may have it, by the point of its name ([`ScaleHost::edges_at`]).
+    fn disconnect(
+        body: Option<Vec<u8>>,
+        out: crate::http::ResponseOutparam,
+        edges: impl FnOnce(u64) -> Result<Vec<String>, String>,
+    ) {
+        let name = body.and_then(|b| {
+            let mut r = Reader::new(&b);
+            let name = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+            (r.is_empty() && !name.is_empty() && name.len() <= NAME).then_some(name)
+        });
+        let Some(name) = name else {
+            return crate::http::respond(
+                out,
+                400,
+                "text/plain",
+                b"a client's name, at most 2048 bytes",
+            );
+        };
+        let edges = match edges(crate::directory::point(name.as_bytes())) {
+            Ok(edges) => edges,
+            Err(why) => return crate::http::respond(out, 503, "text/plain", why.as_bytes()),
+        };
+        let request = crate::actors::Request {
+            method: "POST".into(),
+            path: "/wasmkeep-edge/v1/disconnect".into(),
+            headers: vec![],
+            body: name.into_bytes(),
+        };
+        let mut answers = vec![];
+        // As many as one batch of calls takes.
+        for some in edges.chunks(16) {
+            let calls: Vec<_> = some.iter().map(|e| (e.clone(), request.clone())).collect();
+            let answered = crate::calls::call_many(&calls);
+            answers.extend(some.iter().zip(answered).map(|(edge, answer)| {
+                let answer = answer
+                    .map_err(|e| wire::call_failed(edge, e))
+                    .and_then(|r| wire::known(edge, r))
+                    .map(|r| (r.status, r.body));
+                (edge.clone(), answer)
+            }));
+        }
+        match disconnected(answers) {
+            Ok((closed, moved)) => {
+                let mut w = Writer::default();
+                w.u64(closed).u64(moved);
+                crate::http::respond(out, 200, "application/octet-stream", &w.finish());
+            }
+            Err((status, why)) => {
+                crate::http::respond(out, status, "text/plain", why.as_bytes());
+            }
+        }
+    }
+    /// [`handle`], and the room client's `disconnect`: `edges` are those that may have a
+    /// client, given its name's point ([`ScaleHost::edges_at`], or all of a fixed list).
+    pub fn handle_at(
+        req: crate::http::IncomingRequest,
+        out: crate::http::ResponseOutparam,
+        edges: impl FnOnce(u64) -> Result<Vec<String>, String>,
+    ) {
+        if wire::caller(&req).is_some()
+            && matches!(req.method(), crate::http::Method::Post)
+            && req.path_with_query().as_deref() == Some(DISCONNECT)
+        {
+            return disconnect(crate::http::read_body(&req, NAME + 4), out, edges);
+        }
+        handle(req, out);
+    }
     pub fn handle(req: crate::http::IncomingRequest, out: crate::http::ResponseOutparam) {
         if wire::caller(&req).is_none() {
             crate::http::respond(out, 403, "text/plain", b"inside callers only");
@@ -334,6 +448,61 @@ pub mod handler {
                 crate::http::respond(out, 200, "text/plain", b"");
             }
             None => crate::http::respond(out, 400, "text/plain", b"invalid poke"),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::disconnected;
+
+    /// What the edges said, in the pusher's words: a sum only if each of them did it.
+    #[test]
+    fn an_edge_that_was_not_reached_is_never_a_zero() {
+        let ok =
+            |c: u64, m: u64| Ok((200, format!(r#"{{"closed":{c},"moved":{m}}}"#).into_bytes()));
+        let at = |name: &str, answer| (format!("edge/{name}"), answer);
+        let status = |s: u16| Ok((s, vec![]));
+        assert_eq!(disconnected(vec![]), Ok((0, 0)));
+        assert_eq!(
+            disconnected(vec![at("a", ok(1, 0)), at("b", ok(2, 7))]),
+            Ok((3, 7))
+        );
+        let wrong = |answers| {
+            disconnected(answers).map_err(|(status, why)| {
+                assert!(why.ends_with(". Others may be done: ask again"), "{why}");
+                (status, why.split(". ").next().map(str::to_owned))
+            })
+        };
+        let says = |status, why: &str| Err((status, Some(why.to_owned())));
+        let lost = || Err("call to edge/b timed out".to_owned());
+        assert_eq!(
+            wrong(vec![at("a", ok(1, 0)), at("b", lost())]),
+            says(503, "edge/b was not reached: call to edge/b timed out")
+        );
+        assert_eq!(
+            wrong(vec![at("a", status(409))]),
+            says(503, "edge/a answered 409")
+        );
+        assert_eq!(
+            wrong(vec![at("a", status(403)), at("b", ok(1, 0))]),
+            says(503, "edge/a answered 403")
+        );
+        assert_eq!(
+            wrong(vec![at("a", Ok((200, b"{}".to_vec())))]),
+            says(503, "edge/a answered what nobody can read")
+        );
+        // Asking again does not mend an old edge: that is told, whatever else went wrong.
+        let old =
+            "edge/c is from an SDK before 0.22 and disconnects nobody: deploy its class again";
+        for s in [400, 404] {
+            assert_eq!(
+                wrong(vec![at("b", lost()), at("c", status(s))]),
+                says(501, old)
+            );
+            assert_eq!(
+                wrong(vec![at("c", status(s)), at("b", lost())]),
+                says(501, old)
+            );
         }
     }
 }

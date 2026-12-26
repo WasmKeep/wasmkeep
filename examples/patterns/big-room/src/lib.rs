@@ -268,7 +268,13 @@ impl Guest for BigRoom {
                     && request.path_with_query().as_deref() == Some("/stats")
                     && !matches!(caller(&request), Caller::Outside);
                 if !stats {
-                    return pusher::handler::handle(request, out);
+                    return pusher::handler::handle_at(request, out, |point| {
+                        if config.edges.is_empty() {
+                            config.host().edges_at(point)
+                        } else {
+                            Ok(config.edges.clone())
+                        }
+                    });
                 }
                 match config.stats() {
                     Ok(stats) => respond(out, 200, "application/json", stats.as_bytes()),

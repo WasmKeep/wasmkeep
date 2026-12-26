@@ -13,7 +13,8 @@ const QUIET_IDLE_MS: u64 = 3000;
 /// test holds a merge for as long as it needs and then releases it, rather than
 /// racing a timer.
 fn hysteresis_override() -> Option<u64> {
-    let rows = wasmkeep_sdk::storage::query("SELECT CAST(ms AS TEXT) FROM test_hysteresis", &[]).ok()?;
+    let rows =
+        wasmkeep_sdk::storage::query("SELECT CAST(ms AS TEXT) FROM test_hysteresis", &[]).ok()?;
     rows.values.first()?[0].as_str()?.parse().ok()
 }
 struct Guest;
@@ -99,6 +100,8 @@ thread_local! {
     static BORN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The batched pusher test's stuck operation: this edge refuses `range`.
     static REFUSE_RANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What this edge answers to `disconnect`, instead of doing it; 0: it does it.
+    static REFUSE_DISCONNECT: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
 }
 impl http::Guest for Guest {
     fn handle(req: http::IncomingRequest, out: http::ResponseOutparam) {
@@ -124,20 +127,39 @@ impl http::Guest for Guest {
             if BORN.get() == 0 {
                 BORN.set(wasmkeep_sdk::now_ms());
             }
-            http::respond(out, 200, "text/plain", format!("{}@{}", ALARMS.get(), BORN.get()).as_bytes());
+            http::respond(
+                out,
+                200,
+                "text/plain",
+                format!("{}@{}", ALARMS.get(), BORN.get()).as_bytes(),
+            );
             return;
         }
         // As the pusher: a message published, then the room asked for it.
         if path == "/test-publish-and-pull" {
             use wasmkeep_sdk::broadcast::{Client, Publish, Pulled, Source};
             let room = format!("room/{}", actors::self_address().name);
-            let message = Publish { id: None, body: "m".into() };
-            let result = Client::new(&room).publish(&[message]).map_err(|e| e.to_string()).and_then(|at| {
-                let after = Position { e: at[0].e, n: at[0].n - 1 };
-                Pulled::new(room).pull(Some(after), 65536, false, wasmkeep_sdk::now_ms())
-            });
+            let message = Publish {
+                id: None,
+                body: "m".into(),
+            };
+            let result = Client::new(&room)
+                .publish(&[message])
+                .map_err(|e| e.to_string())
+                .and_then(|at| {
+                    let after = Position {
+                        e: at[0].e,
+                        n: at[0].n - 1,
+                    };
+                    Pulled::new(room).pull(Some(after), 65536, false, wasmkeep_sdk::now_ms())
+                });
             match result {
-                Ok(p) => http::respond(out, 200, "text/plain", p.messages.len().to_string().as_bytes()),
+                Ok(p) => http::respond(
+                    out,
+                    200,
+                    "text/plain",
+                    p.messages.len().to_string().as_bytes(),
+                ),
                 Err(e) => http::respond(out, 500, "text/plain", e.as_bytes()),
             }
             return;
@@ -153,6 +175,21 @@ impl http::Guest for Guest {
         if let Some(on) = path.strip_prefix("/test-refuse-range?on=") {
             REFUSE_RANGE.set(on == "1");
             http::respond(out, 200, "text/plain", b"ok");
+            return;
+        }
+        // A pusher that was put back to before its group.
+        if path == "/test-forget-edges" {
+            wasmkeep_sdk::storage::exec("DELETE FROM wasmkeep_room_scale", &[]).unwrap();
+            http::respond(out, 200, "text/plain", b"ok");
+            return;
+        }
+        if let Some(status) = path.strip_prefix("/test-refuse-disconnect?status=") {
+            REFUSE_DISCONNECT.set(status.parse().unwrap());
+            http::respond(out, 200, "text/plain", b"ok");
+            return;
+        }
+        if path == "/wasmkeep-edge/v1/disconnect" && REFUSE_DISCONNECT.get() > 0 {
+            http::respond(out, REFUSE_DISCONNECT.get(), "text/plain", b"invalid path");
             return;
         }
         if path == "/wasmkeep-edge/v1/range" && REFUSE_RANGE.get() {
@@ -184,7 +221,8 @@ impl http::Guest for Guest {
         if path == "/test-legacy-boot" {
             let a = actors::self_address();
             let result = (|| -> Result<(), String> {
-                let mut core = wasmkeep_sdk::broadcast::Core::new(wasmkeep_sdk::broadcast::Host, false);
+                let mut core =
+                    wasmkeep_sdk::broadcast::Core::new(wasmkeep_sdk::broadcast::Host, false);
                 core.init()?;
                 let mut scale = Scaling::new(
                     ScaleHost {
@@ -274,7 +312,16 @@ impl http::Guest for Guest {
             "directory" => Directory::handle(req, out),
             "edge" => EdgeActor::handle(req, out),
             "relay" => RelayActor::handle(req, out),
-            "pusher" => pusher::handler::handle(req, out),
+            "pusher" => pusher::handler::handle_at(req, out, |point| {
+                let a = actors::self_address();
+                let host = ScaleHost {
+                    directory: format!("directory/bg:{}", a.name),
+                    room: String::new(),
+                    capacity: 5,
+                    head: Position { e: 0, n: 0 },
+                };
+                host.edges_at(point)
+            }),
             _ => handler::handle(req, out),
         }
     }
