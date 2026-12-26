@@ -534,7 +534,32 @@ pub(super) fn warn_if_public(advertise: &str) {
     }
 }
 
-pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
+pub(super) fn serve(args: ServeArgs) -> anyhow::Result<()> {
+    serve_on(args, None)
+}
+
+/// `wasmkeep test-kit-node`: a node of a cluster, of one app, on the kit's bucket.
+pub(super) fn serve_for_the_test_kit(mut args: ServeArgs) -> anyhow::Result<()> {
+    use wasmkeep_cli::test_kit::{BUCKET_URL, KitBucket};
+    let kit = KitBucket::from_stdin()?;
+    anyhow::ensure!(
+        args.bucket.as_deref() == Some(BUCKET_URL)
+            && args.app.is_some()
+            && args.node_id.is_some()
+            && args.node_file.is_none(),
+        "a node of the test kit serves one app, with --node-id, on --bucket {BUCKET_URL}"
+    );
+    // A signed link would be for a bucket that the environment names.
+    args.blob_links = wasmkeep_cli::blob_links::Mode::Node;
+    tracing::info!("a node of the test kit: its leases last a second");
+    serve_on(args, Some(&kit))
+}
+
+/// `kit`: the bucket is the test kit's, and so are the timings.
+fn serve_on(
+    mut args: ServeArgs,
+    kit: Option<&wasmkeep_cli::test_kit::KitBucket>,
+) -> anyhow::Result<()> {
     huge_pages(args.transparent_huge_pages);
     // The test-only version override (wasmkeep-cluster's `test-version`
     // feature): no release is built with it.
@@ -817,7 +842,13 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             .sqlite_heap_bytes
             .unwrap_or(wasmkeep_storage::DEFAULT_SQLITE_HEAP_BYTES);
         if let (Some((tenant, name)), Some(bucket)) = (&args.app, &args.bucket) {
-            let (store, prefix) = open_bucket(bucket)?;
+            let (store, prefix) = match kit {
+                Some(kit) => {
+                    let opened = kit.watched()?;
+                    (opened.store, opened.prefix)
+                }
+                None => open_bucket(bucket)?,
+            };
             let app_store = std::sync::Arc::clone(&store);
             let app_ref = AppRef::new(store, &prefix, tenant, name);
             // A node of a cluster asks as it starts, before its first lease.
@@ -1027,7 +1058,10 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         if let (Some(node_id), Some(advertise), Some(bucket)) =
             (&args.node_id, &args.advertise, &args.bucket)
         {
-            let opened = crate::open_bucket_watched(bucket)?;
+            let opened = match kit {
+                Some(kit) => kit.watched()?,
+                None => crate::open_bucket_watched(bucket)?,
+            };
             // Waited for here too, for classes given on the command line.
             rt.block_on(wasmkeep_server::data_lock::hold_soon(
                 &args.data_dir,
@@ -1076,6 +1110,9 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                 ClusterPlaintext::Accept => wasmkeep_server::ClusterPlaintext::Accept,
                 ClusterPlaintext::Refuse => wasmkeep_server::ClusterPlaintext::Refuse,
             };
+            if let Some(kit) = kit {
+                kit.shorten(&mut cluster);
+            }
             config.cluster = Some(cluster);
             tracing::info!(
                 node = %node_id,

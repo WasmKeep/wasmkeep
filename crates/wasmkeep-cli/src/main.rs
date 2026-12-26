@@ -120,6 +120,10 @@ enum Command {
     /// Act on a whole app, through its bucket.
     #[command(subcommand)]
     App(AppCommand),
+    /// A node of the test kit, which starts it: `serve` on the kit's own bucket, with
+    /// leases of a second ([`wasmkeep_cli::test_kit`]).
+    #[command(hide = true)]
+    TestKitNode(Box<ServeArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -787,6 +791,7 @@ fn main() -> anyhow::Result<()> {
         Command::Inspect(args) => inspect::run(args),
         Command::Assets(AssetsCommand::Collect(args)) => assets_collect(args),
         Command::Serve(args) => serve(*args),
+        Command::TestKitNode(args) => serve_for_the_test_kit(*args),
         Command::Deploy(args) => deploy(args),
         Command::Build(args) => build_cmd::run(&args),
         Command::Cluster(ClusterCommand::Status(args)) => cluster_status(args),
