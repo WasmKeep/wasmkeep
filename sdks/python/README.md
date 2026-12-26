@@ -333,7 +333,7 @@ the semantics.
 ## Writing a front
 
 A front is an app's stateless component
-([ADR 0023](https://github.com/WasmKeep/wasmkeep/blob/v0.20.1/docs/adr/0023-the-front.md)):
+([ADR 0023](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/adr/0023-the-front.md)):
 it gets every request outside `/actor/` and `/_wasmkeep/`, routes, signs users in,
 and calls the app's actors as an inside caller, so their classes can be `internal`.
 Subclass `Front` in the place of `Actor`, and export one name:
@@ -372,8 +372,8 @@ A front also has `env`, `http`, `caller`, `host`, `scheme`, and the clients: `kv
 `queue`, `workflow`, `room`, `aggregate`, `directory`, and the database and broker
 modules. Each request gets a new instance, so it has no `storage`, `alarms` or
 `sockets`: using one raises an error that says so. CPython starts for each request
-too: [which language to take for a front](https://github.com/WasmKeep/wasmkeep/blob/v0.20.1/docs/languages.md#which-language-for-a-front).
-[`examples/py-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.20.1/examples/py-todo-front)
+too: [which language to take for a front](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/languages.md#which-language-for-a-front).
+[`examples/py-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.20.2/examples/py-todo-front)
 is a whole one.
 
 ## From a clone
