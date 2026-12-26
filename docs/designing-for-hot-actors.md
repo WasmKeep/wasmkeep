@@ -461,7 +461,9 @@ Use `RoomClient` or implement all of the ADR's client rules:
   starts again from the last position.
 - When a page is looked at again, or its network is back, ping at once and do not sit out the pause.
 - Retry an uncertain HTTP publish with the same id while it remains in the
-  history window. Authorization, presence and application state remain the
+  history window. `RoomClient.send` does that: in order, one at a time, for a minute of tries, and never once
+  the room may have forgotten the id. It then rejects with `unknown`: the message may be there.
+  Authorization, presence and application state remain the
   application's responsibility.
 
 The [reconnecting-room harness](benchmarks.md#reconnecting-room-harness)

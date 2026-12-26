@@ -739,6 +739,18 @@ Let `/history` refuse whom `/join` refuses, with `401` or `403`: a browser canno
 WebSocket, so `RoomClient` asks the history and then stops, with the state `signed-out`. A close with 4403, as
 `disconnect` makes it, ends it too (`ended`). `connect()` starts again.
 
+`RoomClient` also sends, if you give it `publish`, the address of your front's route:
+
+```ts
+const at = await client.send("hello");   // its position; rejects with a SendError
+```
+
+It posts `{"id": "...", "body": "..."}`. Publish the body under that id, and answer the position that
+the room gives. (A function in the place of the address serves a front with routes of its own.) Messages go one at a time, in order,
+while the room is there. One without an answer goes again under the same id, so the room has it once.
+A `SendError` says `not-sent`, or `unknown` where a try had no answer. What waits is lost with the page, and
+given up at `close()` and at a sign-out. A `403` refuses that one message; a `401` signs the page out.
+
 Deploy the pusher batched. The room records one durable epoch boundary at the
 first operation after each cold start, history included, so reconnects learn
 losses before the next publish. It keeps 2,000 messages or 8 MiB of UTF-8

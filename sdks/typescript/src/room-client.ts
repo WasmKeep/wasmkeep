@@ -2,6 +2,8 @@
 import type { Position, Item } from "./room-history";
 export type { Position } from "./room-history";
 import type { History } from "./room-history";
+import { Outbox, type Outgoing } from "./room-outbox";
+export { SendError, type Outgoing } from "./room-outbox";
 export { historyJSON, type History } from "./room-history";
 export type Frame = {
     t: "m";
@@ -270,6 +272,10 @@ class SignedOut extends Error {
 export interface ClientOptions extends Omit<ReceiverOptions, "history"> {
     join: string;
     history: string;
+    /** For `send`: where a message goes, as `POST` with `{"id": ..., "body": ...}`; the front
+     * answers its position. Or a function, for a front with routes of its own: only the status
+     * of what it answers counts. It gives the room the same id at each call. */
+    publish?: string | ((message: Outgoing, signal: AbortSignal) => Promise<Response>);
     last?: Position;
     random?: () => number;
     clock?: Clock;
@@ -279,6 +285,10 @@ export interface ClientOptions extends Omit<ReceiverOptions, "history"> {
     wakes?: (wake: () => void) => () => void;
     onState?: (state: State) => void;
     onError?: (error: unknown) => void;
+}
+/** An id nobody guesses. `crypto.randomUUID` is only there on https and localhost. */
+function newId(): string {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 }
 /** Call connect() to start and close() to cancel transport and pending retries. */
 export class RoomClient {
@@ -302,10 +312,26 @@ export class RoomClient {
     private attempt = 0;
     private generation = 0;
     private abort = new AbortController();
+    private outbox: Outbox;
     constructor(private options: ClientOptions) {
         this.clock = options.clock ?? { now: Date.now, set: (fn, ms) => setTimeout(fn, ms), clear: id => clearTimeout(id as ReturnType<typeof setTimeout>) };
         this.random = options.random ?? Math.random;
-        this.receiver = new Receiver({ ...options, history: (p, signal) => this.history(p, signal) }, options.last);
+        this.receiver = new Receiver({ ...options, history: (p, signal) => this.history(p, signal),
+            onMessage: (p, body, id, at) => {
+                options.onMessage?.(p, body, id, at);
+                this.outbox.arrived(p, body, id);
+            },
+            onReset: p => {
+                options.onReset?.(p);
+                this.outbox.reset();
+            },
+        }, options.last);
+        this.outbox = new Outbox({
+            post: message => this.post(message),
+            later: (fn, ms) => { this.later(fn, ms); },
+            pause: tries => backoff(tries, this.random),
+            signedOut: () => this.stop("signed-out", 401),
+        });
     }
     get last() { return this.receiver.last; }
     private later(fn: () => void, ms: number) {
@@ -325,7 +351,33 @@ export class RoomClient {
         this.open();
     }
     close() { this.stop("closed"); }
-    private stop(state: State) {
+    /** Sends `body` once the room is there, after what was sent before it. Again under the same
+     * `id` until there is an answer, so the room has it once. Resolves with its position, if
+     * the front tells it. Rejects with a `SendError`: with `unknown` the room may have it, and
+     * the same id is safe to use again for as long as the room keeps the message. Nothing waits
+     * across `close()`, a sign-out, or a reload of the page. */
+    send(body: string, id = newId()): Promise<Position | undefined> {
+        if (this.options.publish === undefined)
+            throw Error("`publish` is not set");
+        const sent = this.outbox.send({ id, body });
+        if (this.stopped)
+            this.outbox.stop();
+        return sent;
+    }
+    private async post(message: Outgoing) {
+        const to = this.options.publish!, { signal } = this.abort;
+        const send = typeof to === "function" ? (cut: AbortSignal) => to(message, cut) : (cut: AbortSignal) =>
+            (this.options.fetch ?? fetch)(to, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(message), signal: cut });
+        const { status, retry, text } = await this.request(send, signal);
+        let said: any;
+        try {
+            said = JSON.parse(text ?? "");
+        }
+        catch { /* a front that does not tell */ }
+        const at = Array.isArray(said) ? said[0] : said;
+        return { status, retry, position: position(at) ? { e: at.e, n: at.n } : undefined };
+    }
+    private stop(state: State, status?: number) {
         this.stopped = true;
         this.generation++;
         this.abort.abort();
@@ -337,6 +389,7 @@ export class RoomClient {
         this.unwatch = this.retry = this.ask = undefined;
         this.opened = false;
         this.socket?.close();
+        this.outbox.stop(status);
         this.options.onState?.(state);
     }
     private wake() {
@@ -364,7 +417,7 @@ export class RoomClient {
         try {
             const url = new URL(this.options.history);
             url.searchParams.set("limit", "1");
-            const response = await this.request(url, signal);
+            const response = await this.get(url, signal);
             if (!signal.aborted && !this.opened && (response.status === 401 || response.status === 403))
                 this.stop("signed-out");
         }
@@ -389,6 +442,7 @@ export class RoomClient {
                 return this.stop("ended");
             const wasOpen = this.opened;
             this.opened = false;
+            this.outbox.pause();
             this.receiver.cancel();
             this.cancel(this.heartbeat);
             this.cancel(this.stable);
@@ -448,6 +502,7 @@ export class RoomClient {
                         // never while it is still behind.
                         void work.then(() => {
                             if (!ended && generation === this.generation && !this.stopped) {
+                                this.outbox.open(this.last);
                                 this.cancel(this.stable);
                                 this.stable = this.later(() => { this.attempt = 0; }, 10000);
                             }
@@ -486,20 +541,25 @@ export class RoomClient {
         return this.fetchHistory(p, signal);
     }
     /** One request, cut after 30 s. The body is read within that time too. */
-    private async request(url: URL, signal: AbortSignal): Promise<{ status: number; retry: string | null; history?: History }> {
+    private async request(send: (cut: AbortSignal) => Promise<Response>, signal: AbortSignal): Promise<{ status: number; retry: number; text?: string }> {
         const deadline = new AbortController();
-        const timer = this.later(() => deadline.abort(Error("history deadline exceeded")), 30000);
+        const timer = this.later(() => deadline.abort(Error("no answer within 30 s")), 30000);
         try {
             const attempt = AbortSignal.any([signal, deadline.signal]);
-            const response = await (this.options.fetch ?? fetch)(url.toString(), { signal: attempt });
+            const response = await send(attempt);
             attempt.throwIfAborted();
-            const history = response.ok ? await response.json() as History : undefined;
+            const text = response.ok ? await response.text() : undefined;
             attempt.throwIfAborted();
-            return { status: response.status, retry: response.headers.get("Retry-After"), history };
+            const retry = response.headers.get("Retry-After") ?? "0", seconds = Number(retry);
+            const wait = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retry) - this.clock.now();
+            return { status: response.status, retry: Math.max(0, wait || 0), text };
         }
         finally {
             this.cancel(timer);
         }
+    }
+    private get(url: URL, signal: AbortSignal) {
+        return this.request(cut => (this.options.fetch ?? fetch)(url.toString(), { signal: cut }), signal);
     }
     /** Rule 6: a 429 or any 5xx is retried, the socket kept, after
      * `Retry-After` plus full jitter; only a 4xx is an error. Each request
@@ -512,10 +572,10 @@ export class RoomClient {
                 url.searchParams.set("after", `${p.e}.${p.n}`);
             if (this.limit < HISTORY_PAGE)
                 url.searchParams.set("limit", String(this.limit));
-            const response = await this.request(url, signal);
+            const response = await this.get(url, signal);
             if (response.status < 300) {
                 this.limit = Math.min(HISTORY_PAGE, this.limit * 2);
-                return response.history!;
+                return JSON.parse(response.text!) as History;
             }
             if (response.status === 401 || response.status === 403)
                 throw new SignedOut(`history answered ${response.status}`);
@@ -525,11 +585,9 @@ export class RoomClient {
             // big for the front: it keeps the page.
             if (response.status >= 500 && response.status !== 503)
                 this.limit = Math.max(1, Math.floor(this.limit / 2));
-            const retry = response.retry ?? "0";
-            const seconds = Number(retry), delay = Number.isFinite(seconds) ? seconds * 1000 : Math.max(0, Date.parse(retry) - this.clock.now());
             await new Promise<void>((resolve, reject) => {
                 const aborted = () => { this.cancel(id); reject(Error("closed")); };
-                const id = this.later(() => { signal.removeEventListener("abort", aborted); resolve(); }, Math.max(0, delay || 0) + backoff(k, this.random));
+                const id = this.later(() => { signal.removeEventListener("abort", aborted); resolve(); }, response.retry + backoff(k, this.random));
                 signal.addEventListener("abort", aborted, { once: true });
                 if (signal.aborted)
                     aborted();
