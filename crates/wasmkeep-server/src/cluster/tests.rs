@@ -6698,7 +6698,7 @@ async fn a_replacement_is_the_recorded_head() {
         )
         .await
         .unwrap();
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
