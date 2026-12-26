@@ -217,6 +217,9 @@ key is for: without it, one of the deaths leaves two orders.
   the actor about 1.3 s after a death here; in production that takes 15 s or more. An
   overdue alarm rings within half a second here, and within 10 s there.
 - **No clock can be moved.** An alarm in an hour is not tested in a second.
+- **It encrypts nothing.** A release that encrypts [an app's state in the bucket](../deploy/encrypted-state.md) does
+  it where you decide it. The kit has a bucket of its own, in memory, and the state is in the clear there, also if you
+  give its node a secrets key. An app does not see the difference; a key that is missing in production shows only there.
 - **What your app calls outside is the real thing,** or a fake of yours. For one on this
   machine: `Project::at(path).serve(&["--allow-outbound", "127.0.0.1"])`, or
   `TestApp.start(path, { serve: ["--allow-outbound", "127.0.0.1"] })`.

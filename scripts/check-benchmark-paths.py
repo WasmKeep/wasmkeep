@@ -144,6 +144,8 @@ REVIEWED_PATHS = {
     },
     # A route of the page as it was before 0.19 (--range reads old commits too).
     "docs/tutorials/first-actor.md": {"/?who=alice"},
+    # The route of the example that the test kit's page tests.
+    "docs/build/testing.md": {"/orders"},
     # The React tutorial's source files: URL paths and a regular expression
     # literal, and the dev server's proxy address, none of them files.
     "docs/build/react.md": {
