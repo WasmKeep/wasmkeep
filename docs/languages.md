@@ -311,8 +311,7 @@ TinyGo is not measured yet.
 
 - **Rust**, **C** or **Zig** for a busy front: what it takes to start cannot be seen.
 - **TypeScript** on QuickJS, or **Go**, for most: some two thousand requests a second
-  for each core, by the CPU alone. TypeScript has a smaller start here, and Go is
-  faster once it computes something.
+  for each core, by the CPU alone.
 - **Python** for a small app whose front and actors you want in one language: a few
   hundred requests a second for each core. Nothing of it comes near the 50 ms of CPU
   that a request may take.
