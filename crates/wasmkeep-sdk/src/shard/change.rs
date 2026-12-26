@@ -1751,7 +1751,7 @@ fn given_back<E: Env>(
         }
         Says::Part(_) | Says::Others(_) => set_aside(env, row),
         // This very change is noted still, and the map gives the range to its target.
-        Says::Pending { lo, hi, mine } if !mine && (lo, hi) == (row.lo, row.hi) => {
+        Says::Pending { lo, hi, mine, .. } if !mine && (lo, hi) == (row.lo, row.hi) => {
             set_aside(env, row)
         }
         Says::Unknown | Says::Pending { .. } => failed(env, row, now),
@@ -1990,7 +1990,7 @@ fn given_away<E: Env>(env: &mut E, row: &mut ChangeRow) -> Result<bool, Error> {
             row.version = Some(shares.version());
             true
         }
-        Says::Pending { lo, hi, mine } => !mine && (lo, hi) == (row.lo, row.hi),
+        Says::Pending { lo, hi, mine, .. } => !mine && (lo, hi) == (row.lo, row.hi),
         Says::Mine(_) | Says::Part(_) | Says::Unknown => false,
     })
 }

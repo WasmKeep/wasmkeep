@@ -4114,6 +4114,131 @@ fn a_commit_that_lands_after_a_repair_cancelled_it_changes_nothing() {
     eprintln!("{met} cancelled by the repair, {silent} not");
     assert!(met > 20, "{met}");
 }
+/// The same where a repair has the source forget the change, and the directory does not
+/// answer in that moment: the source stays in it, closed. And one that is in no change any
+/// more, its range closed by such a repair of 0.20.1, has the change shut out before it
+/// serves.
+#[test]
+fn a_source_that_forgets_its_change_serves_only_once_its_commit_is_shut_out() {
+    use crate::shard::repair::{Adopt, encode_step};
+    WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
+    let film = film(700, Second::None);
+    let key = &film.keys[0];
+    let point = directory::point(key);
+    let mut met = 0;
+    for f in &film.frames {
+        let row = live(f).change_row("kv/m.0");
+        let row = row.filter(|c| c.step == Step::Sealed);
+        let report = live(f).report(Some(SHARDS - 1));
+        let granted = report.keeper.and_then(|k| k.current);
+        if row.is_none() || granted.is_none_or(|g| g.state != "granted") {
+            continue;
+        }
+        for silent in 0..3 {
+            met += 1;
+            let w = live(f);
+            let late = {
+                let q = "SELECT change FROM wasmkeep_shard_grants WHERE state = 'granted'";
+                let rows = w.ctx(KEEPER, true).query(q, &[]).unwrap();
+                let bytes = node::blob(rows[0].first()).unwrap();
+                crate::shard::keeper::decode_change(&bytes).unwrap()
+            };
+            w.set_hold(Some("m"));
+            if silent == 0 {
+                let q = "DELETE FROM wasmkeep_shard_change";
+                w.ctx("kv/m.0", true).exec(q, &[]).unwrap();
+            } else {
+                let step = RepairStep::Adopt {
+                    shard: 0,
+                    op: row.as_ref().unwrap().op.unwrap(),
+                    how: Adopt::Forget,
+                    version: w.map().version,
+                };
+                // At the question itself, or before it, where the keeper reads the map.
+                if silent == 1 {
+                    w.fence_fails.set(1);
+                } else {
+                    NO_ANSWER.with(|n| n.set(1));
+                }
+                let body = encode_step(&step).unwrap();
+                let (status, _) = w.deliver(DRIVER, "kv/m.0", "repair", &body).unwrap();
+                assert_eq!(status, 503);
+                assert!(w.change_row("kv/m.0").is_some() && !serves_point(&w, "kv/m.0", point));
+                let (status, _) = w.deliver(DRIVER, "kv/m.0", "repair", &body).unwrap();
+                assert_eq!(status, 200);
+            }
+            w.set_hold(None);
+            assert_eq!(put_at(&w, "kv/m.0", key, b"after"), 200, "{silent}");
+            w.late_dir(&late);
+            assert_eq!(w.map().entries.len(), 1, "the late call changed the map");
+        }
+    }
+    assert!(met > 1, "{met}");
+}
+/// The same, and the commit lands at any moment of the repair, not only at its end; and
+/// the directory is slow at any one of its answers. The range has a server in the end, with
+/// the rows of all.
+#[test]
+fn a_commit_that_lands_in_the_middle_of_a_repair_leaves_the_range_served() {
+    use super::repairs::{drops_aside, repair_once};
+    WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
+    let film = film(700, Second::None);
+    let point = directory::point(&film.keys[0]);
+    let (parts, part) = part_of(400);
+    let (mut n, mut landed, mut made, mut waited) = (0, 0, 0, 0);
+    for (at, f) in film.frames.iter().enumerate() {
+        let sealed = live(f)
+            .change_row("kv/m.0")
+            .is_some_and(|c| c.step == Step::Sealed);
+        let report = live(f).report(Some(SHARDS - 1));
+        let granted = report.keeper.and_then(|k| k.current);
+        if !sealed || granted.is_none_or(|g| g.state != "granted") {
+            continue;
+        }
+        for back in &film.frames[..at] {
+            for (lands, slow) in (1..60).flat_map(|l| (0..4).map(move |s| (l, s))) {
+                n += 1;
+                if n % parts != part {
+                    continue;
+                }
+                let w = live(f);
+                let late = {
+                    let q = "SELECT change FROM wasmkeep_shard_grants WHERE state = 'granted'";
+                    let rows = w.ctx(KEEPER, true).query(q, &[]).unwrap();
+                    let bytes = node::blob(rows[0].first()).unwrap();
+                    crate::shard::keeper::decode_change(&bytes).unwrap()
+                };
+                w.put_back("kv/m.1", &back.buckets["kv/m.1"]);
+                let before = w.rows();
+                w.fence_fails.set(slow);
+                w.dir_late.borrow_mut().push(late);
+                w.lands_after.set(lands);
+                let _ = repair_once(&w);
+                let landed_now = w.map().entries.len() > 1;
+                w.fence_fails.set(0);
+                w.lands_after.set(1);
+                let mut end = repair_and_lift(&w);
+                // Made before the plan: it waits for the target's older rows, as `check`
+                // says, and the source has all of the range behind its fence.
+                if end.contains("blocked") {
+                    waited += 1;
+                    let lo = w.change_row("kv/m.0").unwrap().lo;
+                    drops_aside(&w, 1, lo);
+                    end = repair_and_lift(&w);
+                }
+                runs_all(&w, 200);
+                landed += 1;
+                made += u64::from(landed_now);
+                let context = format!("lands after {lands}, slow {slow}: {end}");
+                assert!(all_served(&w), "nobody serves {point:x}: {context}");
+                let gone = super::repairs::gone(&w, &before);
+                assert!(gone.is_empty(), "{gone:?}: {context}");
+            }
+        }
+    }
+    eprintln!("{landed} histories, in {made} the change was made, {waited} waited");
+    assert!(landed > 20 && made > 0, "{landed} {made}");
+}
 /// A target put back to the middle of its copy, once its change is long over: the
 /// map names it for the range, and it has a part of the rows. It serves none.
 #[test]
