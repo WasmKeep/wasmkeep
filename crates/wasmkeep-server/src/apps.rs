@@ -622,7 +622,8 @@ impl AppRef {
             self.prefix.clone(),
         );
         let floor = floor::relative_key(&self.tenant, &self.app);
-        floor::raise(&keys, &floor, floor::OLDEST)
+        let lowest = wasmkeep_cluster::upgrade::lowest_floor().map_err(DeployError::Refused)?;
+        floor::raise(&keys, &floor, lowest)
             .await
             .map_err(|e| DeployError::Refused(format!("{}: {e}", self.name())))?;
         // The tombstone the wait was timed from is still the one there:
