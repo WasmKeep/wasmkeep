@@ -459,6 +459,14 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             v.change.as_ref().is_some_and(waits)
         });
         let how = match c.step.as_str() {
+            // The directory was put back, and the map gives the range to this source
+            // again. Its target takes no copy, so it would not hear that; and it need not
+            // wait for those rows. A shard before 0.20 cancels no change that late.
+            "closed" | "sealed" | "committed"
+                if blocked && !ended && v.sdk > 0 && all_named(span, &me) =>
+            {
+                Some(Adopt::Cancel)
+            }
             // Taken on by a repair before, and waiting for the rows aside: there is no
             // step for it, and the operator has one.
             "closed" | "sealed" | "committed" if blocked && named && !ended && c.kind == "move" => {
@@ -1382,6 +1390,12 @@ mod node_side {
                     Phase::Committed | Phase::Cleaning | Phase::Finishing | Phase::Cancelling
                 );
                 match how {
+                    // It has deleted nothing yet. On the map's word alone, asked now.
+                    Adopt::Cancel if c.step == Phase::Committed => match ask(env, c.lo, c.hi)? {
+                        Says::Mine(_) => cancel_closed(env, &mut c, now, "repair")?,
+                        Says::Unknown | Says::Pending { .. } => return reply(503, NO_KEEPER),
+                        Says::Part(_) | Says::Others(_) => {}
+                    },
                     _ if after => {}
                     Adopt::Commit if matches!(c.step, Phase::Closed | Phase::Sealed) => {
                         // Fenced, the map names the target: on from the

@@ -505,10 +505,13 @@ impl World {
     /// then each range of the map answers a read, or a line of the report over that range
     /// says that it does not, and the advice what to do.
     ///
-    /// Asked of every repair that ends, but for three kinds of worlds: one whose hosts do
-    /// not count a restore, one with shards of an older SDK, and one in which a part was
-    /// put back while the repair ran. `WASMKEEP_SHARD_KINDS=1` prints what it met.
+    /// Asked of every repair that ends, but for four kinds of worlds: one whose hosts do
+    /// not count a restore, one with shards of an older SDK, one in which a part was put
+    /// back while the repair ran, and one in which the hold was lifted meanwhile. `WASMKEEP_SHARD_KINDS=1` prints what it met.
     fn has_a_server(&self, report: &Report, context: &str) {
+        if report.lines.iter().any(|l| matches!(l, Line::NotHeld(_))) {
+            return;
+        }
         // At its number or above, the target would call the change that waits ended, and
         // its source would set the only good rows aside.
         for l in &report.lines {

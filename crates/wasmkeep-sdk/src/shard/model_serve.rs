@@ -3250,6 +3250,45 @@ fn a_change_waits_for_the_rows_that_its_target_kept() {
         "{met:?}"
     );
 }
+/// While a change waits for rows aside, the directory is put back to before it: the map
+/// gives the range to the source again. Nothing has to be cleared then: the source has
+/// every row, and serves.
+#[test]
+fn a_change_that_waits_ends_if_the_map_gives_the_range_back() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = three_entries();
+    let live = |f: &Frame| restored_with(small(), 7, f, &[]);
+    let names = |f: &Frame, n: u64| live(f).map().lookup(PART).unwrap().target == shard(n);
+    let fenced = |f: &&Frame| {
+        let row = live(f).change_row(&shard(3));
+        let step = row.filter(|c| c.op == Some(4)).map(|c| c.step);
+        matches!(step, Some(Step::Closed | Step::Sealed)) && names(f, 1)
+    };
+    let now = frames.iter().position(|f| fenced(&f)).unwrap();
+    let before = &frames[..now];
+    let had = |f: &&Frame| serves_point(&live(f), &shard(1), PART);
+    let then = before.iter().find(had).unwrap();
+    let map = before.iter().rfind(|f| names(f, 3)).unwrap();
+    for keeper in [false, true] {
+        let mut back = vec![("kv/m.1", then)];
+        back.extend(keeper.then_some((KEEPER, then)));
+        let w = restored_with(small(), 7, &frames[now], &back);
+        let r = super::repairs::repair_once(&w).unwrap();
+        assert!(r.lines.iter().any(|l| l.to_string() == "blocked 1 4"));
+        let waits = w.frame();
+        let w = restored_with(small(), 7, &waits, &[("directory", map)]);
+        let rows = w.held_by("kv/m.3");
+        let r = super::repairs::repair_once(&w).unwrap();
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+        let context = format!("keeper back {keeper}: {lines:?} after {steps:?}");
+        assert!(r.clean(), "{context}");
+        w.set_hold(None);
+        runs_all(&w, 60);
+        assert!(serves_point(&w, &shard(3), PART), "{context}");
+        assert_eq!(w.held_by("kv/m.3"), rows, "{context}");
+    }
+}
 /// Three entries, of shards 0, 2 and 1. The last of them has given its upper part away in
 /// a split, and gets it back in a merge.
 fn three_entries() -> Vec<Frame> {

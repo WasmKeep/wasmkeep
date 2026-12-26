@@ -341,8 +341,14 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         let how: Adopt | undefined;
         // Taken on by a repair before, and waiting for the rows aside: there is no step
         // for it, and the operator has one.
-        const waits = blocked && named && !ended && c.kind === 'move' && ['closed', 'sealed', 'committed'].includes(c.step);
-        switch (waits ? '' : c.step) {
+        const fenced = ['closed', 'sealed', 'committed'].includes(c.step), waits = fenced && blocked && named && !ended && c.kind === 'move';
+        // The directory was put back, and the map gives the range to this source again. Its
+        // target takes no copy, so it would not hear that; and it need not wait for those
+        // rows. A shard before 0.20 cancels no change that late.
+        const back = fenced && blocked && !ended && !!v.sdk && allNamed(s, names.shard(n));
+        if (back)
+            how = 'cancel';
+        switch (back || waits ? '' : c.step) {
             // Past its commit, but the keeper or the map put back: it ends
             // under the hold, its target holding the range.
             case 'committed':

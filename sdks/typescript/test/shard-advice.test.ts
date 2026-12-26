@@ -312,5 +312,5 @@ test('shared accepted vectors: which rows an operator has accepted', () => {
             assert.deepEqual(notAccepted(first, ranges(p[2]), ranges(p[3])), ranges(p[4]), line);
         seen++;
     }
-    assert.equal(seen, 46);
+    assert.equal(seen, 48);
 });
