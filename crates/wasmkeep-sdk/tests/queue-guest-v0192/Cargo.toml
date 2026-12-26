@@ -1,0 +1,19 @@
+# The queue class of the jobs example built from the published 0.19.2 SDK, which gives
+# an id again after a restore: what a backup from before 0.19.3 was made with
+# (crates/wasmkeep-cli/tests/numbers_restored). The example's own source: a change there
+# must still build against 0.19.2 (or give this crate a copy of the source as it was).
+# `cargo update` keeps the pinned SDK.
+[package]
+name = "queue-guest-v0192"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[workspace]
+[lib]
+path = "../../../../examples/jobs/queue/src/lib.rs"
+crate-type = ["cdylib"]
+[dependencies]
+wasmkeep-sdk = "=0.19.2"
+[profile.release]
+opt-level = "s"
+strip = true

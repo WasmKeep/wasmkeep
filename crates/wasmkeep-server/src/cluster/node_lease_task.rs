@@ -342,6 +342,11 @@ impl Cluster {
                 self.identity.send_replace(Identity::MarkersLeft(why));
                 return None;
             }
+            if let Err(why) = self.read_restored_to().await {
+                tracing::error!("{why}");
+                self.identity.send_replace(Identity::Refused(why));
+                return None;
+            }
             Some(floor)
         };
         let floor = tokio::select! {

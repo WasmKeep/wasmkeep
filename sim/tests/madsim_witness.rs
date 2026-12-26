@@ -1828,6 +1828,12 @@ enum Mutant {
     /// A sweep takes a tenure as over once a later one is in the record,
     /// whatever tail it carries.
     OverByGeneration,
+    /// What the owner kept lacks its last acknowledged segment.
+    KeptShort,
+    /// What the owner kept has its unacknowledged writes too.
+    KeptWhole,
+    /// What the owner kept in an earlier life of the app is taken.
+    OtherLife,
 }
 impl Mutant {
     fn over(self, record: &OwnerRecord, generation: u64) -> bool {
@@ -2015,6 +2021,17 @@ struct TakeState {
     lag: u64,
     last_visible: u64,
     mutant: Mutant,
+    /// What the process that owned the tenure kept, while that process is the
+    /// one that takes over.
+    kept: Option<Kept>,
+    /// The life of the app that this is.
+    life: String,
+    /// The record, for a read before what was kept is uploaded.
+    records: Option<Mem>,
+    /// The operator accepts the loss right after the taker's next listing.
+    accept_at_listing: bool,
+    /// The next resolution's first listing is of this earlier moment.
+    listing_of: Option<u64>,
 }
 impl TakeState {
     /// When a listing first shows a takeover's upload made now.
@@ -2104,6 +2121,11 @@ fn the_model_listing_can_be_behind_an_owners_upload() {
             lag: 500,
             last_visible: now_ms() + 200,
             mutant: Mutant::None,
+            kept: None,
+            life: String::new(),
+            records: None,
+            accept_at_listing: false,
+            listing_of: None,
         };
         let first = seg(1, 1, Position::default(), 9);
         state.upload(&first);
@@ -2137,7 +2159,35 @@ impl Calls<'_> {
 impl TailCalls for Calls<'_> {
     async fn listing(&mut self) -> Result<Listing, String> {
         self.pause().await;
-        Ok(self.state.lock().unwrap().history.listing_at(now_ms()))
+        let listing = {
+            let mut s = self.state.lock().unwrap();
+            let at = s.listing_of.take().unwrap_or_else(now_ms);
+            s.history.listing_at(at)
+        };
+        let records = {
+            let mut s = self.state.lock().unwrap();
+            let accept = std::mem::take(&mut s.accept_at_listing);
+            s.records.clone().filter(|_| accept)
+        };
+        if let Some(records) = records {
+            // The evidence says that the holder is gone; it believes itself
+            // valid (its clock went back).
+            let given = takeover::accept_loss(&records, KEY, |_| true, async |_, _| Ok(true)).await;
+            assert!(matches!(given, Ok(Loss::Accepted(_))), "{given:?}");
+            self.out.lock().unwrap().losses_accepted += 1;
+        }
+        Ok(listing)
+    }
+    fn kept(&mut self, tail: &rh::Tail, head: cw::Position) -> Option<takeover::Sealed> {
+        let s = self.state.lock().unwrap();
+        let life = |k: &Kept| s.mutant == Mutant::OtherLife || k.is_of(tail, &s.life);
+        s.kept.as_ref().filter(|k| life(k)).map(|k| k.above(head))
+    }
+    async fn carried(&mut self, tail: &rh::Tail) -> Result<bool, String> {
+        self.pause().await;
+        let records = self.state.lock().unwrap().records.clone();
+        let record = records.and_then(|r| r.record());
+        Ok(record.is_some_and(|r| r.tail() == Some(tail)))
     }
     async fn seal(
         &mut self,
@@ -2443,6 +2493,11 @@ fn take_simulate(seed: u64, mutant: Mutant) -> TakeOutcome {
             lag,
             last_visible: 0,
             mutant,
+            kept: None,
+            life: "first".into(),
+            records: None,
+            accept_at_listing: false,
+            listing_of: None,
         }));
         let mut x = Take {
             mem: mem.clone(),
@@ -5239,4 +5294,430 @@ fn a_snapshot_sent_at_the_acknowledged_head_is_caught() {
         .count();
     println!("SnapshotAtAcknowledged: caught on {caught} seeds");
     assert!(caught * 2 >= seeds() as usize, "caught on {caught} seeds");
+}
+
+// ---------------------------------------------------------------------
+// The owner lives and its witness is dead: what it kept of the tenure.
+// ---------------------------------------------------------------------
+
+use wasmkeep_cluster::owner_tail::Kept;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TailCase {
+    /// The witness is dead; the owner takes its own actor again.
+    OwnerAgain,
+    /// Another node tries first, more than once, and waits for the witness:
+    /// the record goes up a generation at each try and keeps the tail.
+    OthersFirst,
+    /// Another node resolved the tail from the witness, wrote strictly and
+    /// died with the tail still in its record; then the witness died.
+    ServedSince,
+    /// As before, and the owner's first listing is of a moment before that
+    /// node had the actor; the witness alive or dead.
+    ServedSinceUnlisted,
+    /// Another node stopped half-way through its uploads; then the witness
+    /// died.
+    StoppedMidUpload,
+    /// The operator accepts the loss while the owner resolves.
+    LossAcceptedMeanwhile,
+    /// The operator accepted the loss before the owner tries.
+    LossAcceptedBefore,
+    /// The app was deleted and created again: the same actor, generation,
+    /// store and positions, other bytes.
+    NextLife,
+}
+const TAIL_CASES: [TailCase; 8] = [
+    TailCase::OwnerAgain,
+    TailCase::OthersFirst,
+    TailCase::ServedSince,
+    TailCase::ServedSinceUnlisted,
+    TailCase::StoppedMidUpload,
+    TailCase::LossAcceptedMeanwhile,
+    TailCase::LossAcceptedBefore,
+    TailCase::NextLife,
+];
+
+#[derive(Debug, Default)]
+struct TailOutcome {
+    violation: Option<&'static str>,
+    from_kept: usize,
+    covered: usize,
+    waits: usize,
+    cut: usize,
+    nothing_kept: usize,
+    late_landed: usize,
+    moved: usize,
+}
+const SURFACED: &str = "a write answered with an error came back from what was kept";
+const GIVEN_UP_BACK: &str = "a write whose loss was accepted came back";
+const OTHER_BYTES: &str = "the bytes of another life of the app are in the history";
+const DOWN: &str = "the actor waits though its owner has every write";
+
+fn tail_simulate(seed: u64, mutant: Mutant) -> TailOutcome {
+    Runtime::with_seed_and_config(seed, Default::default()).block_on(async move {
+        START.with(|s| s.set(Some(madsim::time::Instant::now())));
+        let case = TAIL_CASES[seed as usize % TAIL_CASES.len()];
+        let mut rng = Rng::new(seed ^ 0x9146);
+        let lag = if rng.chance(75) { rng.below(60) } else { 0 };
+        let mem = Mem::new(seed);
+        let disk = MemoryDisk::default();
+        let state = Arc::new(Mutex::new(TakeState {
+            store: open_store(disk.clone(), ID, mutant),
+            disk,
+            store_up: true,
+            history: History::default(),
+            rng: Rng::new(seed ^ 0xa146),
+            lag,
+            last_visible: 0,
+            mutant,
+            kept: None,
+            life: "first".into(),
+            records: Some(mem.clone()),
+            accept_at_listing: false,
+            listing_of: None,
+        }));
+        let mut out = TailOutcome::default();
+        let mut x = Take {
+            mem: mem.clone(),
+            state: Arc::clone(&state),
+            out: Arc::new(Mutex::new(TakeOutcome::default())),
+            acknowledged: BTreeSet::new(),
+            loss_accepted: Arc::new(AtomicBool::new(false)),
+        };
+
+        // The owner's tenure, on the real backlog rules.
+        let a = owners(&mem, "a", "i1", OwnersFault::None);
+        let naming = || Naming {
+            witness: chosen_witness("a"),
+            drained_own: None,
+        };
+        let hold = a
+            .acquire_naming(KEY, || true, async || Ok(1), |_, _| Ok(None), naming())
+            .await
+            .unwrap();
+        let cell = Mutex::new(Some(hold));
+        hold_cell::verify(&cell, || true, rh::Position::Empty).unwrap();
+        let fault = match mutant {
+            Mutant::KeptWhole => Fault::FreezeWhole,
+            _ => Fault::None,
+        };
+        let mut queue: Queue<cw::Append> = Queue::new().with_fault(fault);
+        let count = 2 + rng.below(6);
+        let mut segs = BTreeMap::new();
+        for n in 1..=count {
+            sleep(Duration::from_millis(1 + rng.below(3))).await;
+            let s = seg(1, n, position(n - 1), 8);
+            segs.insert(n, s.clone());
+            queue.push(n, known(n), 8, now_ms(), to_cw(&s));
+            let held = state.lock().unwrap().store.append(ID, s);
+            assert_eq!(held, Ok(Answer::Held));
+            let reply = cw::WitnessReply::Held;
+            let answered = queue.answered(&cell, || true, n, reply, Duration::ZERO, now_ms());
+            assert_eq!(answered, cw::Decision::PeerHeld);
+            x.acknowledged.insert((1, n));
+        }
+        // The bucket takes some, the owner told of all but, on some seeds,
+        // the last; then it answers no more.
+        let landed = rng.below(count + 1);
+        for n in 1..=landed {
+            state.lock().unwrap().upload(&segs[&n]);
+            if n < landed || rng.chance(50) {
+                assert!(queue.landed(&cell, || true, n).unwrap().is_ok());
+                let mut s = state.lock().unwrap();
+                s.store.landed(ID, ACTOR, 1, position(n)).unwrap();
+            }
+        }
+        // A last write that nobody acknowledged: not asked for, asked with no
+        // answer, or held by the witness and its answer lost.
+        let mut unacknowledged = None;
+        if rng.chance(70) {
+            let n = count + 1;
+            let s = seg(1, n, position(n - 1), 8);
+            segs.insert(n, s.clone());
+            queue.push(n, known(n), 8, now_ms(), to_cw(&s));
+            if rng.chance(50) {
+                let _ = state.lock().unwrap().store.append(ID, s);
+            }
+            let reply = cw::WitnessReply::Pending;
+            queue.answered(&cell, || true, n, reply, Duration::from_secs(1), now_ms());
+            unacknowledged = Some(n);
+        }
+        // Given up: the hold ends, then its queue is taken, then its release.
+
+        let ended = hold_cell::end(&cell).unwrap();
+        let (told, mut entries) = queue.freeze("given up");
+        let nothing = entries.is_empty() || mutant == Mutant::KeptWhole;
+        out.cut += usize::from(unacknowledged.is_some());
+        if mutant == Mutant::KeptShort {
+            entries.pop();
+        }
+        assert_eq!(fresh(&a).release(&ended).await, Released::Released);
+        x.check_record();
+        let Some(tail) = mem.record().unwrap().tail().copied() else {
+            assert!(nothing, "acknowledged writes kept, and no tail");
+            out.nothing_kept += 1;
+            return out;
+        };
+        let kept = Kept::new(tail, "first".into(), told, entries);
+        // The upload under way when it was given up, landing later or never.
+        let front = told.unwrap_or(0) + 1;
+        let late = (rng.chance(40) && front <= count).then(|| {
+            let (state, late, wait) = (Arc::clone(&state), segs[&front].clone(), rng.below(40));
+            madsim::task::spawn(async move {
+                sleep(Duration::from_millis(wait)).await;
+                state.lock().unwrap().upload(&late);
+            })
+        });
+
+        let taker = |node: &str, instance: &str| owners(&mem, node, instance, OwnersFault::None);
+        let down = |s: &Mutex<TakeState>| s.lock().unwrap().store_up = false;
+        match case {
+            TailCase::OwnerAgain | TailCase::LossAcceptedMeanwhile => down(&state),
+            TailCase::OthersFirst => {
+                down(&state);
+                for _ in 0..1 + rng.below(3) {
+                    let t = taker("b", "j1");
+                    let cell = Mutex::new(Some(take(&t).await));
+                    let valid = Arc::new(AtomicBool::new(true));
+                    let (acknowledged, loss) = (&x.acknowledged, &x.loss_accepted);
+                    let waited =
+                        resolve_and_serve(&state, &cell, &valid, None, &x.out, acknowledged, loss)
+                            .await;
+                    assert!(matches!(waited, Err(Unresolved::Silent(_))), "{waited:?}");
+                    let held = hold_cell::end(&cell).unwrap();
+                    assert_eq!(fresh(&t).release(&held).await, Released::Released);
+                    out.waits += 1;
+                }
+            }
+            TailCase::ServedSince | TailCase::ServedSinceUnlisted => {
+                let before = now_ms();
+                sleep(Duration::from_millis(1)).await;
+                let (generation, t, cell) = x.settle("b", "j1", false).await.unwrap();
+                {
+                    let mut s = state.lock().unwrap();
+                    let chain = History::chain(&s.history.listing_at(u64::MAX)).unwrap();
+                    let &(g, txid) = chain.last().unwrap();
+                    let parent = Position {
+                        generation: g,
+                        txid,
+                    };
+                    let written = seg(generation, txid + 1, parent, 8);
+                    s.upload(&written);
+                    x.acknowledged.insert((generation, txid + 1));
+                }
+                // It dies as it is: its record still carries the tail.
+                drop(hold_cell::end(&cell));
+                drop(t);
+                mem.restarted("b", "j1-again");
+                assert_eq!(mem.record().unwrap().tail(), Some(&tail));
+                if case == TailCase::ServedSince || rng.chance(50) {
+                    down(&state);
+                }
+                if case == TailCase::ServedSinceUnlisted {
+                    state.lock().unwrap().listing_of = Some(before);
+                }
+            }
+            TailCase::StoppedMidUpload => {
+                let t = taker("b", "j1");
+                let cell = Mutex::new(Some(take(&t).await));
+                let valid = Arc::new(AtomicBool::new(true));
+                let stop = Some(rng.below(3) as usize);
+                let (acknowledged, loss) = (&x.acknowledged, &x.loss_accepted);
+                let _ = resolve_and_serve(&state, &cell, &valid, stop, &x.out, acknowledged, loss)
+                    .await;
+                drop(hold_cell::end(&cell));
+                mem.restarted("b", "j1-again");
+                down(&state);
+            }
+            TailCase::LossAcceptedBefore => {
+                down(&state);
+                let given = takeover::accept_loss(&mem, KEY, |_| true, async |_, _| Ok(true)).await;
+                assert!(matches!(given, Ok(Loss::Accepted(_))), "{given:?}");
+                x.loss_accepted.store(true, Ordering::SeqCst);
+            }
+            TailCase::NextLife => {
+                // The same numbers again, other bytes: the tail in the record is
+                // one of the second life, whose store died too.
+                if let Some(late) = late {
+                    late.await.unwrap();
+                }
+                {
+                    let mut s = state.lock().unwrap();
+                    s.life = "second".into();
+                    s.history = History::default();
+                    for n in 1..=landed {
+                        let other = seg(1, n, position(n - 1), 16);
+                        s.upload(&other);
+                    }
+                    s.store_up = false;
+                    s.kept = Some(kept);
+                }
+                let t = taker("a", "i1");
+                let cell = Mutex::new(Some(take(&t).await));
+                let valid = Arc::new(AtomicBool::new(true));
+                x.loss_accepted.store(true, Ordering::SeqCst);
+                let none = BTreeSet::new();
+                let loss = &x.loss_accepted;
+                let waited =
+                    resolve_and_serve(&state, &cell, &valid, None, &x.out, &none, loss).await;
+                let s = state.lock().unwrap();
+                if s.history
+                    .objects
+                    .values()
+                    .any(|(_, bytes, _)| bytes.len() < 16)
+                {
+                    out.violation = Some(OTHER_BYTES);
+                } else if mutant == Mutant::None {
+                    assert!(matches!(waited, Err(Unresolved::Silent(_))), "{waited:?}");
+                }
+                out.waits += 1;
+                return out;
+            }
+        }
+
+        // The owner takes its actor again, as often as it needs.
+        {
+            let mut s = state.lock().unwrap();
+            s.kept = Some(kept);
+            s.accept_at_listing = case == TailCase::LossAcceptedMeanwhile;
+        }
+        let uploaded = x.out.lock().unwrap().uploaded;
+        let covered = x.out.lock().unwrap().covered;
+        let known_to_bucket = |x: &Take| {
+            let s = x.state.lock().unwrap();
+            s.history.objects.keys().copied().collect::<BTreeSet<_>>()
+        };
+        if case == TailCase::LossAcceptedMeanwhile {
+            let before = known_to_bucket(&x);
+            let t = taker("a", "i1");
+            let cell = Mutex::new(Some(take(&t).await));
+            let valid = Arc::new(AtomicBool::new(true));
+            x.loss_accepted.store(true, Ordering::SeqCst);
+            let (acknowledged, loss) = (&x.acknowledged, &x.loss_accepted);
+            let resolved =
+                resolve_and_serve(&state, &cell, &valid, None, &x.out, acknowledged, loss).await;
+            if mutant == Mutant::None {
+                assert!(matches!(resolved, Err(Unresolved::Moved)), "{resolved:?}");
+                out.moved += 1;
+            }
+            // Its own upload of before may land; no other may appear.
+            let front = (1, front);
+            if known_to_bucket(&x)
+                .difference(&before)
+                .any(|at| *at != front)
+            {
+                out.violation = Some(GIVEN_UP_BACK);
+            }
+            return out;
+        }
+        let served = x.settle("a", "i1", true).await;
+        if let Some(late) = late {
+            late.await.unwrap();
+            out.late_landed += 1;
+        }
+        let took = x.out.lock().unwrap();
+        out.violation = out.violation.or(took.violation);
+        out.from_kept += took.uploaded - uploaded;
+        out.covered += took.covered - covered;
+        drop(took);
+        if served.is_err() {
+            assert!(mutant != Mutant::None, "{case:?}: {:?}", served.err());
+            out.violation.get_or_insert(DOWN);
+            return out;
+        }
+        if case == TailCase::LossAcceptedBefore {
+            return out;
+        }
+        x.check_record();
+        // Only from the witness, or by its own late upload, may a write come
+        // back that was not acknowledged.
+        let from_witness = matches!(
+            case,
+            TailCase::ServedSince | TailCase::ServedSinceUnlisted | TailCase::StoppedMidUpload
+        );
+        if let Some(n) = unacknowledged
+            && !from_witness
+            && front <= count
+            && known_to_bucket(&x).contains(&(1, n))
+        {
+            out.violation.get_or_insert(SURFACED);
+        }
+        out.violation = out.violation.or(x.out.lock().unwrap().violation);
+        out
+    })
+}
+
+#[test]
+fn an_owner_that_lives_serves_without_its_witness_and_nothing_given_up() {
+    let count = seeds();
+    let mut total = TailOutcome::default();
+    for seed in 0..count {
+        let out = tail_simulate(seed, Mutant::None);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        total.from_kept += out.from_kept;
+        total.covered += out.covered;
+        total.waits += out.waits;
+        total.cut += out.cut;
+        total.nothing_kept += out.nothing_kept;
+        total.late_landed += out.late_landed;
+        total.moved += out.moved;
+    }
+    assert!(
+        total.from_kept > 0
+            && total.covered > 0
+            && total.waits > 0
+            && total.cut > 0
+            && total.nothing_kept > 0
+            && total.late_landed > 0
+            && total.moved > 0,
+        "{total:?}"
+    );
+    eprintln!("owner tails: {count} seeds, {total:?}");
+}
+
+fn tail_caught(mutant: Mutant, expected: &'static str) {
+    let caught: Vec<u64> = (0..seeds())
+        .filter(|seed| tail_simulate(*seed, mutant).violation == Some(expected))
+        .collect();
+    assert!(!caught.is_empty(), "{mutant:?} was never caught");
+    eprintln!(
+        "{mutant:?}: {}/{} seeds caught, first seed {}: {expected}",
+        caught.len(),
+        seeds(),
+        caught[0]
+    );
+}
+
+/// Kept without its last acknowledged segment, the actor is served short.
+#[test]
+fn a_queue_that_is_not_whole_is_caught() {
+    tail_caught(Mutant::KeptShort, SERVED_SHORT);
+}
+
+/// Kept with what was not acknowledged, a write answered with an error comes
+/// back.
+#[test]
+fn a_queue_that_is_not_cut_is_caught() {
+    tail_caught(Mutant::KeptWhole, SURFACED);
+}
+
+/// Looked at before rule 6: the owner cannot serve what a later owner wrote.
+#[test]
+fn a_queue_looked_at_before_rule_6_is_caught() {
+    tail_caught(Mutant::Takeover(TakeoverFault::KeptBeforeCovered), DOWN);
+}
+
+/// Uploaded without a second look at the record: writes given up come back.
+#[test]
+fn a_queue_used_after_the_loss_was_accepted_is_caught() {
+    tail_caught(
+        Mutant::Takeover(TakeoverFault::KeptUnchecked),
+        GIVEN_UP_BACK,
+    );
+}
+
+/// Taken in the app's next life, where the same numbers mean other bytes.
+#[test]
+fn a_queue_of_another_life_is_caught() {
+    tail_caught(Mutant::OtherLife, OTHER_BYTES);
 }

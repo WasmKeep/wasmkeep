@@ -1479,7 +1479,9 @@ pub(crate) trait RepairIo {
     }
 }
 /// Whether shard `n` cancels a change whose target has opened the range and serves it,
-/// though the map gives all of it to `n`.
+/// though the map gives all of it to `n`. Or keeps it aside, and is of an SDK before
+/// 0.20: that one refuses the cancel for good, since it does not say that it serves none
+/// of it.
 fn keeps_open(names: &Names, report: &Report, n: u64, map: &Map) -> bool {
     let view = |n: u64| report.shards.get(n as usize).and_then(Option::as_ref);
     let change = view(n).and_then(|v| v.change.as_ref());
@@ -1493,8 +1495,11 @@ fn keeps_open(names: &Names, report: &Report, n: u64, map: &Map) -> bool {
         && target.is_some_and(|t| {
             let row = t.change.as_ref();
             let open = |t: &ChangeView| !t.source && t.op == c.op && t.step == "open";
-            let serves = |r: &RangeView| r.state == State::Serving && overlaps((r.lo, r.hi), span);
-            row.is_some_and(open) && t.ranges.iter().any(serves)
+            let refuses = |r: &RangeView| {
+                let aside = r.state == State::Aside && t.sdk == 0;
+                (r.state == State::Serving || aside) && overlaps((r.lo, r.hi), span)
+            };
+            row.is_some_and(open) && t.ranges.iter().any(refuses)
         })
 }
 /// Whether a change the repair started or took over is still running: a

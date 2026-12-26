@@ -301,9 +301,9 @@ traffic to the actor before the restore, for longer than your clients wait.
 **Numbers that the actor gave.** A counter in the actor's own tables goes back with
 the rows, so it gives numbers again that somebody holds already. The SDK's patterns
 count on from the clock after a restore (from 0.19.3: the key-value store, queues,
-rooms, aggregation trees). One case they do not notice: the whole app restored from a
-backup that was taken before such an SDK ran in the actor. Restore that actor once more,
-by itself, to now. In your own tables that is yours to do: compare the
+rooms, aggregation trees). Before 0.20 they do not notice one case: the whole app restored
+from a backup that was taken before such an SDK ran in the actor. Restore that actor once
+more, by itself, to now. In your own tables that is yours to do: compare the
 [incarnation](concepts.md#incarnations) with one that you stored, or give random ids.
 
 An actor can also [tell that it was restored](concepts.md#incarnations).

@@ -287,6 +287,10 @@ When the selected app version imports `blobs` but the run has no file manifest, 
 prints a warning to stderr and continues. An empty file manifest is valid
 and does not warn.
 
+**A big room may come back with parts that do not agree,** if it was adding or removing an edge while
+the backup ran. If some of its clients cannot join after a restore, or hear nothing, [set its group up
+anew](../designing-for-hot-actors.md#when-some-clients-cannot-join-or-hear-nothing). Its history stays.
+
 ### An app that is encrypted in the bucket
 
 No release encrypts actor state in the bucket yet
@@ -896,7 +900,8 @@ way. An alarm a request on that node sets is also left pending.
 
 A sharded map (`kv::Client::on_map`, preview) is several actors: its shards, its keeper and its
 directory. A restore puts each back at its own moment, and a split or a merge moves rows between them.
-So after a restore, of one of them or of the whole app, an operator brings them together again. **What to do
+So after a restore, of one of them or of the whole app, an operator brings them together again. After a restore of the whole
+app every map needs it, also if no change was under way (one of the Rust classes says `unconfirmed`), and from 0.20 `backup restore` names the maps at its end. **What to do
 depends on the classes that the map's shards and directory are built with:**
 
 | The map's classes | |
@@ -1386,6 +1391,7 @@ app's actor state is under its own root, `state/<tenant>/<app>/` (written
 | `R blobs/...`, `R blob-usage` | The app's [files](../files.md), and their hourly count | When the app writes a file |
 | `R ended/...` | The index of ended actors, whose records are removed ([ADR 0054](../adr/0054-ownership-records-that-are-removed.md)) | When an actor ends |
 | `R generation-floor` | The generation that the app's new actors start above ([ADR 0045](../adr/0045-the-generation-floor-of-a-restored-app.md)) | By a restore, a removal, and an app's first actor |
+| `R restored-to` | What the last `backup restore` brought back, so that each actor it put back counts it ([ADR 0058](../adr/0058-a-restore-brings-back-rows-not-rights.md#amendment-of-2026-12-26-a-restore-of-the-whole-app-counts)) | By a restore of the whole app |
 | `formats/<tenant>/<app>/` | The app's [upgrade floor](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize), its recorded-head setting and its data keys | By the operator's commands; the floor of a new app by its first node |
 | `cluster/migration`, `cluster/migrated/<tenant>`, `cluster/removed/<tenant>` | Left by the one-time move of the bucket's data to 0.4.0 ([how](upgrading-before-0.15.md)) | By `cluster migrate` of 0.4 to 0.8; read only since |
 | `R leases/<class>/<name>` | One small marker per actor, left by nodes up to 0.9 | No longer; nodes ignore them |

@@ -22,6 +22,9 @@ run on 0.18.2, are in
 - `pairs.py` is another test on the same nodes: it kills an actor's node and its
   witness together, round after round, and `pairs_check.py` judges the rounds
   ([gates](../results/2026-12-24-v0.18.3-two-nodes-lost/gates.md)).
+  Its rounds `hung` need `uploads.py` before each node's bucket: a relay that reads the
+  requests, signs them again and holds only the uploads of segments
+  ([gates](PLAN.md#uploads-that-hang-the-gates)).
 - `tenures.sh` runs the cells in which nodes hold their actors for long, and the one
   about starts: `tenures.py` makes the load, the deaths, the clean stops and the
   starts, and `tenures_check.py` judges. `pairs.sh` runs the rounds of `pairs.py` as
@@ -35,7 +38,7 @@ run on 0.18.2, are in
   ([plan](../results/2026-12-24-v0.18.3-restore-reads/gates.md)).
 - `relay.py` is a TCP relay to put before a test node's cluster port, or before
   the bucket: it can stall, reset or delay what one address sends, without a
-  firewall rule. No test uses it yet.
+  firewall rule. It sees no request, only bytes. `leftover.py` uses it.
 
 ## Run
 

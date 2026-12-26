@@ -200,6 +200,21 @@
   as it did in Go. The node never sends one, so no request is answered otherwise today.
 - `scheme` in TypeScript took a byte order mark or a no-break space before `https` away, and Rust the latter; both
   leave only spaces and tabs out now, and answer `http`.
+- **An actor can tell that the whole app was restored, also from an old backup.** This concerns apps that you put back
+  with `wasmkeep backup restore`, and whose actors count something that others keep (`WASMKEEP_HOST_INCARNATION`, the
+  SDK's queues, stores, rooms and trees). The value changed, but its count stayed at `.0`, which reads as "never
+  restored" to code that had stored nothing before the backup. Now each actor that was put back starts at `.1`, once.
+  It costs one write to the bucket for each actor, at its first event after the restore. What to do: use 0.20 for `backup restore`
+  and the nodes. The second `actor restore`, to now, that the notes of 0.19.3 ask for is then not needed.
+  Still not noticed: an actor that was created, or deleted and used again, after the backup was taken. It starts anew
+  after the restore, and gives its first numbers again.
+  - **If the app has sharded maps** and the backup is from before their classes ran 0.19: each such map now serves
+    nothing until it is repaired, where before it served at once, right or not. A map of a later backup waited for the
+    repair already. Hold it, start the nodes, and repair
+    ([the steps](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+- **`backup restore` names the sharded maps of the app at its end,** says which of them serve nothing until they are
+  repaired (those of the Rust classes; one in TypeScript serves at once, unprotected), and links to the steps. It finds
+  them in the restored actors themselves. Before, nothing told you.
 - **With several apps in one process, a restart answers no visitor with `503` while the second app still
   starts:** the public port opens once every app has started, or failed to, and until then a balancer
   tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not
@@ -230,3 +245,8 @@
   and that you have to act only if that one ends the same way. The reason in `/_wasmkeep/ready`, in
   `wasmkeep_not_ready` and in the exit line is new for this case: `another process wrote this node's lease while it started`
   ([node not ready](../troubleshooting.md#node-not-ready)).
+- **An actor of a `peer-held` class is no longer down while its own node lives.** If uploads to the bucket
+  failed for some 20 s, the node gave the actor up, and with its witness dead no node could take it, not even
+  the one that had every write: `503` until the witness was back. That node now keeps the acknowledged writes
+  in memory, for an hour and 64 MiB at most, and serves the actor again soon after the bucket answers
+  ([how](../protocols/witnesses.md#when-the-owner-lives-and-the-witness-does-not)).

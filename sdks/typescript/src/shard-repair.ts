@@ -817,13 +817,14 @@ export interface RepairIo<R extends Checked> {
     accept?(list: Newer[]): void;
 }
 /** Whether shard `n` cancels a change whose target has opened the range and serves it,
- * though the map gives all of it to `n`. */
+ * though the map gives all of it to `n`. Or keeps it aside, and is of an SDK before 0.20:
+ * that one refuses the cancel for good, since it does not say that it serves none of it. */
 function keepsOpen(names: Names, report: Checked, n: bigint, map: Map): boolean {
     const c = report.shards[Number(n)]?.change, t = c && names.shardNumber(c.peer), v = t === undefined ? undefined : report.shards[Number(t)], row = v?.change;
     if (!c?.source || c.step !== 'cancelling' || !row || row.source || row.op !== c.op || row.step !== 'open')
         return false;
     return map.entries.every(e => !overlaps([e.lo, e.hi], [c.lo, c.hi]) || e.target === names.shard(n))
-        && v!.ranges.some(r => r.state === 'serving' && overlaps([r.lo, r.hi], [c.lo, c.hi]));
+        && v!.ranges.some(r => (r.state === 'serving' || r.state === 'aside' && !v!.sdk) && overlaps([r.lo, r.hi], [c.lo, c.hi]));
 }
 /** Whether a change the repair started or took over is still running: a
  * source's change of the kind `move`. */

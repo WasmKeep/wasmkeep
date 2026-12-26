@@ -251,7 +251,8 @@ fn a_resolution_seals_uploads_in_order_tells_and_marks_last() {
         Ok(Resolved::Uploaded {
             count: 2,
             top: p(4, 2),
-            landed: true
+            landed: true,
+            kept: false
         })
     );
     assert!(marked);
@@ -381,7 +382,8 @@ fn a_tail_on_a_base_below_a_late_segment_of_an_earlier_generation() {
         Ok(Resolved::Uploaded {
             count: 2,
             top: p(2, 10),
-            landed: true
+            landed: true,
+            kept: false
         })
     );
     assert_eq!(
@@ -635,4 +637,117 @@ fn a_removed_actors_tenure_is_over_under_the_floor() {
     assert!(removed_over(7, 6));
     assert!(!removed_over(5, 6));
     assert!(!removed_over(0, 1), "no floor");
+}
+
+/// [`Script`], in the process that owned the tenure and kept its writes.
+struct Owner {
+    script: Script,
+    kept: Vec<Sealed>,
+    carried: Result<bool, String>,
+}
+impl TailCalls for Owner {
+    async fn listing(&mut self) -> Result<Listing, String> {
+        self.script.listing().await
+    }
+    async fn seal(&mut self, tail: &Tail, head: Position) -> Result<Sealed, Silence> {
+        self.script.seal(tail, head).await
+    }
+    async fn upload(&mut self, a: &Append) -> Result<(), String> {
+        self.script.upload(a).await
+    }
+    async fn landed(&mut self, tail: &Tail, at: Position) -> Result<(), Silence> {
+        self.script.landed(tail, at).await
+    }
+    fn kept(&mut self, _: &Tail, head: Position) -> Option<Sealed> {
+        self.script.log.push(format!("kept {}", head.txid));
+        (!self.kept.is_empty()).then(|| self.kept.remove(0))
+    }
+    async fn carried(&mut self, _: &Tail) -> Result<bool, String> {
+        self.script.log.push("record".into());
+        self.carried.clone()
+    }
+    fn started(&mut self, tail: &Tail, head: Position, entries: usize) {
+        self.script.started(tail, head, entries);
+    }
+}
+
+/// What the owner kept stands in for a silent witness only: never for one
+/// that says the head is behind, never where a later generation covers the
+/// tail, and not once the record carries the tail no more.
+#[test]
+fn what_the_owner_kept_stands_in_for_a_silent_witness_only() {
+    let head = p(3, 7);
+    let silent = || Err(Silence::NoAnswer("dead".into()));
+    let owner = |heads: Vec<Position>, seal, kept, carried| Owner {
+        script: Script {
+            head: heads.into_iter().map(l).collect(),
+            seal,
+            fail_upload: None,
+            log: vec![],
+        },
+        kept,
+        carried,
+    };
+    let entries = || Sealed::Tail(vec![append(1, head), append(2, p(4, 1))]);
+    let run = |o: &mut Owner| block(resolve(&tail(4), "counter/a", o, || Ok(())));
+
+    let kept = vec![Sealed::Behind, entries()];
+    let mut o = owner(vec![head, head], vec![silent(), silent()], kept, Ok(true));
+    assert_eq!(
+        run(&mut o),
+        Ok(Resolved::Uploaded {
+            count: 2,
+            top: p(4, 2),
+            landed: false,
+            kept: true
+        })
+    );
+    assert_eq!(
+        o.script.log,
+        [
+            "head",
+            "seal 3:7",
+            "kept 7",
+            "head",
+            "seal 3:7",
+            "kept 7",
+            "record",
+            "started 3:7 2",
+            "upload 1",
+            "upload 2"
+        ]
+    );
+
+    // Nothing kept: as before.
+    let mut o = owner(vec![head], vec![silent()], vec![], Ok(true));
+    assert!(matches!(run(&mut o), Err(Unresolved::Silent(_))));
+    // The witness answers.
+    let behind = || Ok(Sealed::Behind);
+    let mut o = owner(
+        vec![head; 3],
+        vec![behind(), behind(), behind()],
+        vec![entries()],
+        Ok(true),
+    );
+    assert_eq!(run(&mut o), Err(Unresolved::Behind));
+    assert!(!o.script.log.iter().any(|l| l.starts_with("kept")));
+    // Covered.
+    let mut o = owner(vec![p(5, 1)], vec![], vec![entries()], Ok(true));
+    assert_eq!(run(&mut o), Ok(Resolved::Covered { head: p(5, 1) }));
+    // The loss was accepted since, or nobody knows: nothing is sent.
+    for (carried, expected) in [
+        (Ok(false), Unresolved::Moved),
+        (
+            Err("no answer".to_owned()),
+            Unresolved::Bucket("no answer".into()),
+        ),
+    ] {
+        let mut o = owner(vec![head], vec![silent()], vec![entries()], carried);
+        assert_eq!(run(&mut o), Err(expected));
+        assert!(!o.script.log.iter().any(|l| l.starts_with("upload")));
+    }
+    // Not one chain on the bucket's head.
+    let gap = Sealed::Tail(vec![append(1, head), append(3, p(4, 2))]);
+    let mut o = owner(vec![head], vec![silent()], vec![gap], Ok(true));
+    assert!(matches!(run(&mut o), Err(Unresolved::NotAChain(_))));
 }

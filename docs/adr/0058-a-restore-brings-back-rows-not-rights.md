@@ -5,6 +5,8 @@
   [Sharded maps](../protocols/sharded-maps.md)**: the rules, the messages, and each failure case with its test.
   This record keeps why it was decided, and what was tried and withdrawn.
 - Issue: [#940](https://github.com/WasmKeep/wasmkeep/issues/940) for the host's part
+- Amended 2026-12-26: [a restore of the whole app counts](#amendment-of-2026-12-26-a-restore-of-the-whole-app-counts)
+  (0.20)
 - Amends: [ADR 0049](0049-sharding-on-the-directory.md): what happens after a restore, and that a range that
   opens again asks the map first
 
@@ -123,3 +125,41 @@ After each change of what members say to each other, run the mixes beside a rele
 - This is searched, not proven. What the model cannot see is in
   [Known limits](../protocols/sharded-maps.md#known-limits).
 - Classes written in TypeScript do not follow these rules, and are protected only by the older procedure.
+
+## Amendment of 2026-12-26: a restore of the whole app counts
+
+`backup restore` copies histories as they are, and renews the app's epoch. An actor of the restored app then had a
+new scope, and the count of the backup, mostly `.0`. Whoever had stored the old value saw the difference. Whoever had
+stored nothing, since the backup is older than the code that stores it, read `.0` as "never restored", and gave
+numbers again or served ranges that it no longer had.
+
+**The restore says what it brought back,** in one object, `state/<tenant>/<app>/restored-to`: its id, its time by the
+bucket's clock, and G, the highest generation in the histories that it copied. It is written right after the
+generation floor, on every run of the restore, since a resumed one can clear the app's state again. A node reads it
+once, when it starts: no restore ends while a node of the app runs.
+
+**An actor whose history ends at or below G was put back and has written nothing since.** That is exact: every holder
+after the restore starts above G. Its next holder begins a new life with the count 1, and writes the restore as the
+actor's last (`operator_restore`, `restore_counted`), as an `actor restore` does. That is in the hold's first upload,
+also if the host writes without running the actor, and in the bucket (or on the witness) before the actor runs. From
+then on its history ends above G. Lost with the node, it is done again.
+
+- **Nothing is uploaded before the count.** A hold that comes to an upload first, by whatever way, is refused and given
+  up: an error that is seen, and not a restore that nobody notices any more.
+- **Why every holder starts above G.** The restore leaves no ownership record. An actor's first one after it is above
+  the generation floor, which is at least G + 1 and is written before this object; each later one is above the last.
+- **A node that starts during a restore** can read the object of before, or none. It serves no actor with that: it takes
+  none until a check under its valid lease finds no fence, and the same `restored` as when it prepared its files. A
+  node that prepared them before the restore finds another one and stops; one that would prepare them during it is
+  refused.
+- **No wait of 31 s:** the restore has waited for the app's nodes already.
+- **An actor that had ended before the backup counts nothing.** It has no life that anybody could hold numbers of.
+- **Not seen,** and as before: an actor created after the backup, or deleted and used again after it, and used once
+  more after the restore. It is a new one, at `.0`, and gives its first numbers again. So does a restore by an older
+  `wasmkeep`, and an actor that a node of 0.19 runs first.
+- **The generation floor does not serve for this:** removing ended actors raises it past living ones.
+- **Not chosen: the app's epoch in every database.** It would also find the actor that a 0.19 node ran first, if it had
+  recorded an epoch before. That needs one more value in every database, and does not help with old backups.
+- **It goes with the app's state:** `app delete` removes it, and `deploy --recreate` is refused while it is there.
+- **Every sharded map of the Rust classes waits for its repair,** also from a backup from before 0.19, where a shard with nothing
+  stored served at once.

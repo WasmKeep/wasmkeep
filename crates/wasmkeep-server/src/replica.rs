@@ -43,8 +43,8 @@ mod early;
 mod peer;
 pub(crate) use early::EarlyReads;
 pub(crate) use peer::{
-    FirstStep, Outcome, PeerLevel, Rewrite, Standing, TenureMark, Unopened, Why, WitnessCalls,
-    backlog_gauges, tenure_gauges,
+    FirstStep, Frozen, Outcome, PeerLevel, Rewrite, Standing, TenureMark, Unopened, Why,
+    WitnessCalls, backlog_gauges, tenure_gauges,
 };
 mod restore;
 mod snapshots;
@@ -155,6 +155,10 @@ pub(crate) struct Replica {
     /// Set when the bucket holds nothing yet: the first upload is a
     /// snapshot of the local database.
     needs_snapshot: bool,
+    /// The restore of the whole app that put this actor back, by its mark, until
+    /// the database counts it: no segment is sent before. The head shows it only
+    /// until the first one ([`wasmkeep_cluster::restored_to`]).
+    put_back: Option<String>,
     /// Database checksum at `head`.
     checksum: DbChecksum,
     /// The size cap: a restore that would build a larger database (or
@@ -263,6 +267,16 @@ impl Replica {
     /// knows it: the restored head until this owner uploads.
     pub(crate) fn head_generation(&self) -> u64 {
         self.head.generation
+    }
+
+    /// The restore of the whole app that this hold's database does not count yet.
+    pub(crate) fn put_back(&self) -> Option<&str> {
+        self.put_back.as_deref()
+    }
+
+    /// The database counts it, or has no life that could.
+    pub(crate) fn put_back_counted(&mut self) {
+        self.put_back = None;
     }
 
     /// The position the bucket and the local database agree on.

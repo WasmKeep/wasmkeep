@@ -168,7 +168,7 @@ async fn restore_fence_stops_nodes_and_invalidates_offline_files() {
     follow.abort();
 }
 
-async fn archive_command(
+pub(super) async fn archive_command(
     args: &[&str],
     source: &Arc<dyn ObjectStore>,
     target: &Arc<dyn ObjectStore>,

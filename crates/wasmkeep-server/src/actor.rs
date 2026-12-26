@@ -1018,6 +1018,32 @@ impl ActorService {
         matches!(self.take_here(&address).await, moving::Taken::Held)
     }
 
+    /// Tests: this node gave up actor `class/name` of the default tenant at
+    /// `generation`, its witness `node`'s store `store`, and keeps that nothing it
+    /// had acknowledged was missing from the bucket (`cluster::owner_tails`).
+    #[cfg(feature = "test-hooks")]
+    #[allow(clippy::missing_panics_doc, clippy::unwrap_used)]
+    pub fn give_up_for_tests(
+        &self,
+        class: &str,
+        name: &str,
+        node: &str,
+        store: [u8; 16],
+        generation: u64,
+    ) {
+        use wasmkeep_cluster::recorded_head::{NodeName, StoreId, Tail};
+        let cluster = self.inner.cluster.as_ref().unwrap();
+        let tail = Tail {
+            node: NodeName::new(node).unwrap(),
+            store: StoreId(store),
+            generation,
+        };
+        let address = ActorAddress::new("default", class, name).unwrap();
+        let life = cluster.life().to_owned();
+        let kept = || wasmkeep_cluster::owner_tail::Kept::new(tail, life, None, Vec::new());
+        assert!(cluster.owner_tails.keep(&address, 0, kept));
+    }
+
     /// Tests: how many requests this node keeps now for a takeover.
     #[cfg(feature = "test-hooks")]
     pub fn kept_requests_for_tests(&self) -> usize {

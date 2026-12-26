@@ -1111,6 +1111,18 @@ impl ActorState {
         let Some(slot) = self.replica().cloned() else {
             return false;
         };
+        // An instance's database counted it before it was made.
+        let mark = match self.live {
+            Some(_) => None,
+            None => self.put_back().await,
+        };
+        let counted = mark.is_some();
+        let write = move |db: &mut ActorDb| {
+            if let Some(mark) = &mark {
+                super::incarnation::count_whole_app(db, mark)?;
+            }
+            db.set_meta(key, &value).map_err(|e| e.to_string())
+        };
         // A batched hold writes through its uploader, in both paths (ADR
         // 0034, section 9): the row written, then flushed to its barrier,
         // acknowledged when this returns.
@@ -1120,15 +1132,17 @@ impl ActorState {
                 return false;
             }
             let wrote = match (self.live.as_mut(), self.db.as_mut()) {
-                (Some(live), _) => matches!(
-                    with_db(&mut live.store, move |db| db.set_meta(key, &value)).await,
-                    Ok(Ok(()))
-                ),
-                (None, Some(db)) => db.set_meta(key, &value).is_ok(),
+                (Some(live), _) => {
+                    matches!(with_db(&mut live.store, write).await, Ok(Ok(())))
+                }
+                (None, Some(db)) => write(db).is_ok(),
                 (None, None) => false,
             };
             if !wrote {
                 return false;
+            }
+            if counted {
+                self.put_back_counted().await;
             }
             let deadline = self.upload_deadline().await;
             match self.flush_to_acknowledged_head(Some(deadline)).await {
@@ -1140,7 +1154,7 @@ impl ActorState {
                 None => return false,
             }
         } else if let Some(live) = self.live.as_mut() {
-            let wrote = with_db(&mut live.store, move |db| db.set_meta(key, &value)).await;
+            let wrote = with_db(&mut live.store, write).await;
             if !matches!(wrote, Ok(Ok(()))) {
                 return false;
             }
@@ -1154,7 +1168,7 @@ impl ActorState {
                     if db.captured_checksum().is_none() {
                         db.start_capture().map_err(|e| e.to_string())?;
                     }
-                    db.set_meta(key, &value).map_err(|e| e.to_string())?;
+                    write(&mut db)?;
                     let changes = db.take_changes().map_err(|e| e.to_string())?;
                     Ok::<_, String>((changes, db.captured_checksum()))
                 })();
@@ -1165,6 +1179,9 @@ impl ActorState {
                 return false;
             };
             self.db = Some(db);
+            if counted && changes.is_ok() {
+                self.put_back_counted().await;
+            }
             let shipped = match changes {
                 Ok((changes, at)) => slot
                     .lock()
@@ -1180,6 +1197,10 @@ impl ActorState {
             }
         } else {
             return false;
+        }
+        if counted {
+            // What was read before is of the life that ended.
+            self.incarnation = None;
         }
         true
     }

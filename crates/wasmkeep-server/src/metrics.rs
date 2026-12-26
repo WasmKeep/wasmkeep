@@ -485,8 +485,13 @@ pub(crate) struct Metrics {
     /// none should write: the tenure falls back to counting that record as
     /// its "no witness" (ADR 0046, #684).
     pub(crate) witness_acquired_not_set_below: AtomicU64,
-    /// Tails resolved, by how (`covered`, `uploaded`), and the segments a
-    /// takeover uploaded from a witness (ADR 0046).
+    /// Backlogs of holds given up here, by what became of them
+    /// (`cluster::owner_tails`): `kept`, `no_room` (one not kept, or dropped
+    /// for a later one), `expired`.
+    pub(crate) owner_tails: Family<AtomicU64>,
+    /// Tails resolved, by how (`covered`, `uploaded`, or `kept`: from what this
+    /// node kept, its witness silent), and the segments a takeover uploaded
+    /// from a witness (ADR 0046).
     pub(crate) witness_tails: Family<AtomicU64>,
     pub(crate) witness_tail_segments: AtomicU64,
     /// Takeovers that sealed a tail's store and start uploading what it
@@ -1989,7 +1994,12 @@ impl Metrics {
                 }
             }
         }
-        one(&m.witness_tails, "outcome", &["covered", "uploaded"]);
+        one(
+            &m.witness_tails,
+            "outcome",
+            &["covered", "uploaded", "kept"],
+        );
+        one(&m.owner_tails, "outcome", &["kept", "no_room", "expired"]);
         one(&m.witness_sweeps, "outcome", &WITNESS_SWEEP_OUTCOMES);
         one(&m.witness_owed, "outcome", &["home", "failed"]);
         one(&m.forwards, "kind", &FORWARD_KINDS);
@@ -2127,6 +2137,12 @@ pub(crate) fn witness_owed_oldest() -> u64 {
 /// A takeover sealed a tail's store and starts uploading what it returned.
 pub(crate) fn witness_tail_started() {
     inc(&METRICS.witness_tails_started);
+}
+
+/// What became of a backlog that this node had when it gave an actor up:
+/// [`Metrics::owner_tails`].
+pub(crate) fn owner_tail(outcome: &'static str) {
+    inc(&METRICS.owner_tails.get(&[("outcome", outcome)]));
 }
 
 /// A takeover resolved a tail (ADR 0046): `outcome` `covered` (by a later

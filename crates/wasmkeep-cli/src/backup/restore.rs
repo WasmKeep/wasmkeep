@@ -765,7 +765,7 @@ async fn verify_restored(
     opener: &history::Opener,
     state: &str,
     lanes: &Lanes,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<bool>> {
     let _room = lanes
         .room(lanes::archived_bytes(actor, plan_of(actor)?))
         .await?;
@@ -817,9 +817,84 @@ async fn verify_restored(
         "restored actor {name} checksum differs"
     );
     lanes.did(1, 0);
-    Ok(())
+    let database = tmp.path().join("verify.db");
+    // Only for what is said at the end: the actor is whole, so the restore goes on.
+    let keeps = tokio::task::spawn_blocking(move || keeps_a_map(&database)).await;
+    Ok(keeps.ok().and_then(Result::ok))
 }
 
+/// Whether the actor is the keeper of a sharded map: by its own table, as an SDK of
+/// any language makes it, and never by its name or its class.
+fn keeps_a_map(database: &std::path::Path) -> anyhow::Result<bool> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = rusqlite::Connection::open_with_flags(database, flags)?;
+    let there = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'wasmkeep_shard_keeper')";
+    if !db.query_row(there, [], |row| row.get::<_, bool>(0))? {
+        return Ok(false);
+    }
+    let set_up = "SELECT EXISTS(SELECT 1 FROM wasmkeep_shard_keeper)";
+    Ok(db.query_row(set_up, [], |row| row.get(0))?)
+}
+
+/// The keepers of sharded maps among the restored actors, and the actors of which that
+/// could not be told: `CLASS/NAME`, as in the bucket's keys.
+#[derive(Debug, Default)]
+struct Keepers {
+    /// With the highest number of a shard of the map, which its repair is told.
+    found: BTreeMap<String, Option<u64>>,
+    unread: BTreeSet<String>,
+}
+
+/// The highest `n` of the actors `KEEPER.<n>`, written without a leading zero.
+fn highest_shard(actors: &BTreeSet<String>, keeper: &str) -> Option<u64> {
+    let numbers = actors.iter().filter_map(|actor| {
+        let written = actor.strip_prefix(keeper)?.strip_prefix('.')?;
+        let number: u64 = written.parse().ok()?;
+        (number.to_string() == written).then_some(number)
+    });
+    numbers.max()
+}
+
+/// What the operator is told of the restored sharded maps.
+fn maps_say(keepers: &Keepers) -> Vec<String> {
+    let named = |actor: &String| {
+        let name = actor.split_once('/').and_then(|(class, name)| {
+            let name = wasmkeep_storage::decode_segment(&object_segment(name).ok()?)?;
+            Some(format!("{class}/{name}"))
+        });
+        // One too long for a key: a digest stands there.
+        name.unwrap_or_else(|| format!("{actor} (a digest of its name)"))
+    };
+    let unread = keepers.unread.iter().map(|actor| {
+        let actor = named(actor);
+        format!("Could not tell for {actor} whether it is the keeper of a sharded map.")
+    });
+    let mut says: Vec<String> = unread.collect();
+    if keepers.found.is_empty() {
+        return says;
+    }
+    says.push(
+        "Sharded maps in it. A map built with the Rust classes of 0.19 or later serves nothing \
+         until it is repaired. One in TypeScript, or of an older SDK, serves at once and \
+         protects nothing by itself:"
+            .to_owned(),
+    );
+    says.extend(keepers.found.iter().map(|(keeper, highest)| {
+        let highest = highest.map_or_else(
+            || "no shard".to_owned(),
+            |n| format!("highest shard number {n}"),
+        );
+        format!("  {}, {highest}", named(keeper))
+    }));
+    says.push(
+        "Hold them before you start a node, then check and repair each: \
+         https://github.com/wasmkeep/wasmkeep/blob/main/docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check"
+            .to_owned(),
+    );
+    says
+}
+
+/// Reads every restored actor back. The keepers of sharded maps among them.
 async fn verify_target(
     run: &Run,
     source_root: &str,
@@ -827,7 +902,9 @@ async fn verify_target(
     opener: &history::Opener,
     state: &str,
     lanes: &Lanes,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Keepers> {
+    let keepers = std::sync::Mutex::new(Keepers::default());
+    let found = &keepers;
     let mut expected = BTreeSet::new();
     for path in &run.actors {
         if let Some((name, _)) = app_actor(disk_actor(path)?, source_root)? {
@@ -840,7 +917,14 @@ async fn verify_target(
             let Some((name, actor)) = app_actor(actor, source_root)? else {
                 return Ok(());
             };
-            verify_restored(&name, &actor, target, opener, state, lanes).await
+            let keeps = verify_restored(&name, &actor, target, opener, state, lanes).await?;
+            let mut keepers = found.lock().unwrap_or_else(|p| p.into_inner());
+            match keeps {
+                Some(true) => drop(keepers.found.insert(name, None)),
+                Some(false) => {}
+                None => drop(keepers.unread.insert(name)),
+            }
+            Ok(())
         })
         .await?;
     let root = format!("{}/", key(state, "actors"));
@@ -851,7 +935,11 @@ async fn verify_target(
             "unexpected restored actor: {prefix}"
         );
     }
-    Ok(())
+    let mut keepers = keepers.into_inner().unwrap_or_else(|p| p.into_inner());
+    for (keeper, highest) in &mut keepers.found {
+        *highest = highest_shard(&expected, keeper);
+    }
+    Ok(keepers)
 }
 
 pub(super) async fn execute(
@@ -1628,10 +1716,22 @@ async fn execute_in(
             Markers::Kept
         };
         let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(target), tp);
-        let floor_key = gf::key(&wasmkeep_cluster::state_root::StateRoot::new("", &args.app.0, &args.app.1));
+        let root = wasmkeep_cluster::state_root::StateRoot::new("", &args.app.0, &args.app.1);
+        let floor_key = gf::key(&root);
         gf::raise(&keys, &floor_key, GenerationFloor { generation: collected, markers })
             .await
             .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        // After the floor, below which no holder starts from here on: what was
+        // brought back, so that each actor counts this restore (ADR 0058). On
+        // every run: a resume in clear removed it with the app's state.
+        let restored = wasmkeep_cluster::restored_to::RestoredTo {
+            generation: collected.saturating_sub(1),
+            at_ms: probe.saturating_add(u64::try_from(probed.elapsed().as_millis())?),
+            id: text(&journal, "nonce")?.to_owned(),
+        };
+        wasmkeep_cluster::restored_to::write(&keys, &wasmkeep_cluster::restored_to::key(&root), &restored)
+            .await
+            .map_err(|e| anyhow::anyhow!("{name}: what was restored: {e}"))?;
         // Then the alarm index derived from the verified committed databases.
         lanes.step("writing the actors' alarms", actors, 0);
         let nonce = text(&journal, "nonce")?;
@@ -1723,7 +1823,8 @@ async fn execute_in(
         }
         nodes(args, target, tp).await?;
         lanes.step("checking the restored actors", actors, objects);
-        verify_target(&run, &source_root, target, &settled.opener, &state, lanes).await?;
+        let keepers =
+            verify_target(&run, &source_root, target, &settled.opener, &state, lanes).await?;
         // How the app stands, once all of it was read back and before a node may.
         let says = settled.finish(args.in_place).await?;
         // Once the fence is gone a node may write: nothing of this restore
@@ -1736,6 +1837,7 @@ async fn execute_in(
         announce_done(target, tp, &args.app).await;
         println!("Restored {name} from {id}; each actor at its own moment. Due alarms may fire again; no ownership or intents restored.");
         for line in says { println!("{line}"); }
+        for line in maps_say(&keepers) { println!("{line}"); }
         println!("Start: wasmkeep serve --app {name} --bucket {}", args.bucket);
         Ok(())
     }.await;
@@ -1907,5 +2009,62 @@ mod tests {
                 .unwrap()["phase"],
             "copy"
         );
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+
+    /// A map is named by the actor that has a row in the keeper's table, and nothing
+    /// else is: not one of its shards, nor an actor that is only called like one.
+    #[test]
+    fn a_restored_map_is_known_by_its_keepers_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE wasmkeep_shard_meta (id INTEGER); INSERT INTO wasmkeep_shard_meta VALUES (1)").unwrap();
+        assert!(!keeps_a_map(&path).unwrap());
+        db.execute_batch("CREATE TABLE wasmkeep_shard_keeper (id INTEGER)")
+            .unwrap();
+        assert!(!keeps_a_map(&path).unwrap(), "never set up");
+        db.execute_batch("INSERT INTO wasmkeep_shard_keeper VALUES (1)")
+            .unwrap();
+        assert!(keeps_a_map(&path).unwrap());
+
+        // What cannot be read is named, and the restore goes on.
+        std::fs::write(dir.path().join("no.db"), b"no database").unwrap();
+        assert!(keeps_a_map(&dir.path().join("no.db")).is_err());
+        let unread = Keepers {
+            unread: ["kv/odd".to_owned()].into(),
+            ..Keepers::default()
+        };
+        let says = maps_say(&unread);
+        assert!(says.len() == 1 && says[0].contains("kv/odd"), "{says:?}");
+
+        assert_eq!(maps_say(&Keepers::default()), [""; 0]);
+        let segment = |name| wasmkeep_storage::encode_segment(name);
+        let two = [segment("users"), segment("Lang/ß")]
+            .map(|name| Key::from(format!("kv/{name}")).to_string());
+        let says = maps_say(&Keepers {
+            found: two.into_iter().map(|name| (name, Some(3))).collect(),
+            ..Keepers::default()
+        });
+        assert_eq!(says.len(), 4, "{says:?}");
+        for name in ["kv/users", "kv/Lang/ß"] {
+            let line = format!("  {name}, highest shard number 3");
+            assert!(says.contains(&line), "{says:?}");
+        }
+        let actors = [
+            "kv/users",
+            "kv/users.0",
+            "kv/users.10",
+            "kv/users.9",
+            "kv/users.011",
+            "kv/users2.77",
+        ];
+        let actors = actors.map(str::to_owned).into();
+        assert_eq!(highest_shard(&actors, "kv/users"), Some(10));
+        assert_eq!(highest_shard(&actors, "kv/orders"), None);
     }
 }

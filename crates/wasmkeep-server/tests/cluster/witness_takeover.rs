@@ -391,6 +391,88 @@ async fn the_owner_killed_under_writes_loses_nothing_acknowledged() {
     );
 }
 
+/// A restore of the whole app that the owner counted (ADR 0058), with that count held by
+/// the witness alone when the owner dies: the taker brings the tail to the bucket before
+/// it looks at the head, so it finds the count, refuses none of the owed writes, and
+/// counts nothing again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_held_by_the_witness_alone_is_found_by_the_next_owner() {
+    use object_store::ObjectStoreExt as _;
+    if !over_tls() {
+        return;
+    }
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let first = node_with("first", dir.path(), &shared, idle, "t", test_actor_wasm()).await;
+    for n in ["1", "2"] {
+        let r = send_reachable(first.addr, "POST", PATH, "").await;
+        assert_eq!((r.status, r.body.trim()), (200, n), "{}", r.body);
+    }
+    stop_listening(first).await;
+    // What `backup restore` writes, of a history that ends in this generation.
+    let generation = record(&shared).await.unwrap().generation;
+    let restored = wasmkeep_cluster::restored_to::RestoredTo {
+        generation,
+        at_ms: 5,
+        id: "a".into(),
+    };
+    let root = StateRoot::new("", "default", "default");
+    let key = StorePath::from(wasmkeep_cluster::restored_to::key(&root));
+    shared.put(&key, restored.encode().into()).await.unwrap();
+
+    let t = trio_on(shared, None, None, &|_| {}).await;
+    // Taken by a move, which runs nothing of the actor and writes nothing, so that the
+    // level is on before the first write: the count.
+    request_move(&t.shared, "x", "a").await;
+    let owned = test_key(Family::Owners, "t/x");
+    eventually("a takes x", async || {
+        let holder = record(&t.shared).await.and_then(|r| r.holder);
+        holder.is_some_and(|(node, _)| node.as_str() == "a")
+    })
+    .await;
+    let witness = named_at(&t.shared, &owned).await;
+    let witness = witness.witness().unwrap().node.as_str().to_owned();
+    level_started("default").await;
+    t.flaky[0].hold_wal_puts.send_replace(true);
+
+    let env = "/actor/t/x/env?name=WASMKEEP_HOST_INCARNATION";
+    let told = send(t.node("a").addr, "GET", env, "").await;
+    assert_eq!(
+        (told.status, told.node.as_deref()),
+        (200, Some("a")),
+        "{}",
+        told.body
+    );
+    assert!(told.body.trim().ends_with(".1 wasi=unset"), "{}", told.body);
+    assert!(
+        t.flaky[0].held_wal_puts.load(Ordering::SeqCst) > 0,
+        "not in the bucket"
+    );
+    let r = send(t.node("a").addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
+    t.kill("a");
+
+    let other = if witness == "b" { "c" } else { "b" };
+    let r = served_by(&t, other, Duration::from_secs(15)).await;
+    assert_eq!(r.body.trim(), "3", "every acknowledged write survived");
+    let again = send(t.node(other).addr, "GET", env, "").await;
+    assert_eq!(
+        (again.status, &again.body),
+        (200, &told.body),
+        "counted once"
+    );
+    let r = send(t.node(other).addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "4"), "{}", r.body);
+    assert_eq!(
+        logged(&[TAIL_STARTED, "actor=t/x"]).len(),
+        1,
+        "no tail taken home"
+    );
+    let refused = logged(&["before the restore of the app is counted"]);
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_witness_killed_leaves_writes_strict_and_whole() {
     if !over_tls() {

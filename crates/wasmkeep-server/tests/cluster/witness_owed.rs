@@ -4,6 +4,7 @@
 //! like them it runs in the copy of the suite over TLS only.
 
 use super::*;
+use object_store::ObjectStoreExt as _;
 
 /// How long a tenure is quiet before its witness looks, on these nodes.
 const OWED: Duration = Duration::from_secs(1);
@@ -380,4 +381,227 @@ async fn no_write_is_on_a_witness_before_the_bucket_has_the_actor() {
     t.flaky[0].hold_snapshot_puts.store(false, Ordering::SeqCst);
     let r = write.await.unwrap();
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+}
+
+/// The round of the kill test in small: `a` has acknowledged writes on its
+/// witness, its uploads hang, the witness dies, and `a` gives the actor up. How
+/// many writes were acknowledged.
+async fn given_up_by_a_its_witness_dead(t: &mut Trio, witness: &str) -> u32 {
+    let acknowledged = 4;
+    backlog_on_a(t, acknowledged).await;
+    t.cut_and_stop(&[witness]).await;
+    // Not acknowledged: its witness is silent, and the bucket.
+    let r = send(t.at("a").addr, "POST", PATH, "").await;
+    assert_ne!(r.status, 200, "{}", r.body);
+    let started = std::time::Instant::now();
+    loop {
+        let rec = record(&t.shared).await.unwrap();
+        if rec.holder.is_none() {
+            let tail = rec.tail().map(|t| t.node.as_str().to_owned());
+            assert_eq!(tail.as_deref(), Some(witness));
+            return acknowledged;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "never given up"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn owner_tails(page: &str, outcome: &str) -> u64 {
+    value(
+        page,
+        &format!("wasmkeep_owner_tails_total{{outcome=\"{outcome}\"}}"),
+    )
+}
+
+/// The owner lives and its witness is dead: once the bucket answers again the
+/// owner brings its acknowledged writes home itself, though nobody calls the
+/// actor, and the actor is served while the witness is still dead. The write
+/// that was answered with an error does not come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_that_lives_needs_no_witness_for_its_own_writes() {
+    if !over_tls() {
+        return;
+    }
+    let mut t = soon_trio().await;
+    let (witness, other) = owned_by_a(&t).await;
+    let acknowledged = given_up_by_a_its_witness_dead(&mut t, witness).await;
+    // A request to another node waits for the witness: it has nothing.
+    let r = poll_get(t.at(other).addr, PATH).await;
+    assert!(
+        r.status == 503 || r.node.as_deref() == Some("a"),
+        "{} {}",
+        r.status,
+        r.body
+    );
+    t.flaky[0].hold_wal_puts.send_replace(false);
+    home(&t).await;
+    let r = served(&t, other).await;
+    assert_eq!(r.body.trim(), acknowledged.to_string());
+    let page = metrics_page().await;
+    assert_eq!(owner_tails(&page, "kept"), 1, "{page}");
+    assert!(value(&page, "wasmkeep_witness_tails_total{outcome=\"kept\"}") >= 1);
+    assert_eq!(value(&page, "wasmkeep_owner_tails_bytes"), 0, "still kept");
+}
+
+/// The operator accepts the loss while the owner still has the writes: they are
+/// given up, and it does not bring them back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_brings_nothing_back_whose_loss_was_accepted() {
+    if !over_tls() {
+        return;
+    }
+    let mut t = soon_trio().await;
+    let (witness, other) = owned_by_a(&t).await;
+    given_up_by_a_its_witness_dead(&mut t, witness).await;
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&t.shared), "");
+    let key = test_key(Family::Owners, "t/x");
+    // A taker, or the owner itself, may hold it for a moment while it tries.
+    let started = std::time::Instant::now();
+    loop {
+        let loss = wasmkeep_cluster::takeover::accept_loss(
+            &bucket,
+            &key,
+            |_| true,
+            async |_, _| Ok(false),
+        )
+        .await
+        .unwrap();
+        if matches!(loss, wasmkeep_cluster::takeover::Loss::Accepted(_)) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{loss:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    t.flaky[0].hold_wal_puts.send_replace(false);
+    // The upload under way when the actor was given up may land after all.
+    let r = served(&t, other).await;
+    assert!(["1", "2"].contains(&r.body.trim()), "{}", r.body);
+    tokio::time::sleep(OWED * 4).await;
+    let again = served(&t, other).await;
+    assert_eq!(again.body, r.body);
+    let page = metrics_page().await;
+    assert_eq!(value(&page, "wasmkeep_owner_tails_bytes"), 0, "still kept");
+}
+
+async fn undrain(store: &Arc<dyn ObjectStore>, id: &str) {
+    use object_store::ObjectStoreExt as _;
+    store
+        .delete(&object_store::path::Path::from(format!(
+            "control/drain/{id}"
+        )))
+        .await
+        .unwrap();
+    announce_intent(store).await;
+}
+
+/// The owner drains while its witness is dead: it asks no peer, which has no
+/// copy, says that copies are left once it is drained, and brings the writes home
+/// when it serves again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draining_owner_keeps_its_copies_and_says_so() {
+    if !over_tls() {
+        return;
+    }
+    let mut t = soon_trio().await;
+    let (witness, _) = owned_by_a(&t).await;
+    let acknowledged = given_up_by_a_its_witness_dead(&mut t, witness).await;
+    // Before the bucket answers, so that the owner cannot be quicker.
+    drain(&t.shared, "a").await;
+    let started = std::time::Instant::now();
+    while logged(&["this node is drained", "actors=1", "first=t/x"]).is_empty() {
+        assert!(started.elapsed() < HOME * 2, "drained without a word");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    t.flaky[0].hold_wal_puts.send_replace(false);
+    tokio::time::sleep(OWED * 4).await;
+    assert!(record(&t.shared).await.unwrap().carries());
+    assert!(value(&metrics_page().await, "wasmkeep_owner_tails_bytes") > 0);
+    undrain(&t.shared, "a").await;
+    home(&t).await;
+    let r = served(&t, "a").await;
+    assert_eq!(r.body.trim(), acknowledged.to_string());
+}
+
+/// After an outage a node may have given up hundreds of actors, their witness
+/// dead, and other nodes have most of them by now. The few that it can bring home
+/// are not held up by those: what a try waits before the next, it waits for all of
+/// them at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn actors_that_others_have_hold_up_none_that_can_come_home() {
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    const ELSEWHERE: usize = 400;
+    const FREE: usize = 8;
+    if !over_tls() {
+        return;
+    }
+    let t = soon_trio().await;
+    // One write of a real actor: the history of all of them.
+    let r = send_reachable(t.at("a").addr, "POST", PATH, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let of = |name: &str| test_key(Family::History, &format!("t/{name}"));
+    let mut history = Vec::new();
+    {
+        use futures_util::TryStreamExt as _;
+        let listed: Vec<_> = t
+            .shared
+            .list(Some(&StorePath::from(of("x"))))
+            .try_collect()
+            .await
+            .unwrap();
+        for meta in listed {
+            let key = meta.location.as_ref().strip_prefix(&of("x")).unwrap();
+            let body = t.shared.get(&meta.location).await.unwrap();
+            history.push((key.to_owned(), body.bytes().await.unwrap()));
+        }
+    }
+    assert!(!history.is_empty());
+    // As node b has them now.
+    let lease = t.shared.get(&StorePath::from("nodes/b")).await.unwrap();
+    let lease =
+        wasmkeep_cluster::node_lease::NodeLeaseObject::decode(&lease.bytes().await.unwrap());
+    let b = ("b".to_owned(), lease.unwrap().instance.unwrap());
+    let store = [9; 16];
+    let tail = Tail {
+        node: NodeName::new("gone").unwrap(),
+        store: StoreId(store),
+        generation: 1,
+    };
+    let recorded = RecordedHead {
+        tail: Some(tail),
+        ..RecordedHead::UNKNOWN
+    };
+    let free = |n: usize| format!("free-{n}");
+    let names = (0..FREE).map(|n| (free(n), None));
+    let names = names.chain((0..ELSEWHERE).map(|n| (format!("had-{n}"), Some(b.clone()))));
+    for (name, holder) in names {
+        if holder.is_none() {
+            for (key, body) in &history {
+                let key = StorePath::from(format!("{}{key}", of(&name)));
+                t.shared.put(&key, body.clone().into()).await.unwrap();
+            }
+        }
+        let record = OwnerRecord {
+            generation: 1 + u64::from(holder.is_some()),
+            holder,
+            recorded: Some(recorded),
+        };
+        let key = StorePath::from(test_key(Family::Owners, &format!("t/{name}")));
+        t.shared.put(&key, record.encode().into()).await.unwrap();
+        let service = &t.at("a").service;
+        service.give_up_for_tests("t", &name, "gone", store, 1);
+    }
+
+    let started = std::time::Instant::now();
+    for n in 0..FREE {
+        let key = test_key(Family::Owners, &format!("t/{}", free(n)));
+        while record_at(&t.shared, &key).await.unwrap().carries() {
+            // One after the other, each pause its own: over 100 s.
+            assert!(started.elapsed() < HOME, "{} waits still", free(n));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    println!("the last of {FREE} came home after {:?}", started.elapsed());
 }

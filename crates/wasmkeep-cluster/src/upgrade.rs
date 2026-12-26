@@ -283,6 +283,15 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[crate::generation_floor::WORD]),
         "the_generation_floor_is_absent_exact_or_refused",
     ),
+    // What a restore of the whole app brought back (ADR 0058). An object of its
+    // own that an older version does not look at: it then counts no such
+    // restore, as before.
+    row(
+        crate::restored_to::HEADER,
+        m(0, 20),
+        Rule::Extend,
+        "what_a_restore_brought_back_is_absent_exact_or_refused",
+    ),
     // The per-actor lease from before node leases (ADR 0020, section 6)
     // is no longer decoded (0.15): no node wrote one from 0.11, and its
     // last reader, `cluster markers clean`, is 0.14's. A restore in place

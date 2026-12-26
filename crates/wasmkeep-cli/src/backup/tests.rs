@@ -1944,6 +1944,17 @@ async fn a_restore_resumes_at_each_mutation_with_the_generation_floor() {
             Some((43, wasmkeep_cluster::generation_floor::Markers::None)),
             "failure {fail}"
         );
+        // And what tells each actor that it was put back: also after a resume in
+        // clear, which removes all of the app's state.
+        let restored = optional(&f.source, "state/acme/shop/restored-to").await;
+        let restored = restored.unwrap().expect("written with the floor");
+        let restored = wasmkeep_cluster::restored_to::decode(&restored).unwrap();
+        let marker = optional(&f.source, "apps/acme/shop/restored").await;
+        assert_eq!(
+            (restored.generation, Some(restored.id.into_bytes())),
+            (42, marker.unwrap()),
+            "failure {fail}"
+        );
         assert!(
             list_bounded(&f.source, "state/acme/shop/leases/")
                 .await
@@ -2495,6 +2506,14 @@ async fn review3_abort_prepare_without_archive_access() {
     )
     .await
     .unwrap();
+    // Of an earlier restore, whose actors may have written nothing since.
+    let earlier = wasmkeep_cluster::restored_to::RestoredTo {
+        generation: 7,
+        at_ms: 5,
+        id: "a".into(),
+    };
+    let object = "state/acme/shop/restored-to";
+    put(&target, object, earlier.encode(), false).await.unwrap();
     restore::execute(
         &cli.unwrap().args,
         &archive,
@@ -2505,6 +2524,8 @@ async fn review3_abort_prepare_without_archive_access() {
     )
     .await
     .unwrap();
+    let kept = optional(&target, object).await.unwrap();
+    assert_eq!(kept, Some(earlier.encode()), "nothing was replaced");
     assert!(
         optional(&target, "apps/acme/shop/restoring")
             .await

@@ -3389,6 +3389,38 @@ fn a_change_that_waits_ends_if_the_map_gives_the_range_back() {
         assert_eq!(w.held_by("kv/m.3"), rows, "{context}");
     }
 }
+/// A repair takes back a range that a target has opened. That target served the part
+/// before it already, in one range with it by now, and goes on with that.
+#[test]
+fn a_range_that_a_repair_takes_back_leaves_the_rest_serving() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = three_entries();
+    let live = |f: &Frame| restored_with(small(), 7, f, &[]);
+    let opened = |f: &&Frame| {
+        let row = live(f).change_row(&shard(1));
+        row.is_some_and(|c| c.op == Some(4) && c.step == Step::Open)
+    };
+    let w = live(frames.iter().find(opened).unwrap());
+    let one = node::ranges_in(&mut w.ctx(&shard(1), true)).unwrap().0;
+    assert!(one.len() == 1 && one[0].lo == HALF, "{one:?}");
+    let rows = w.held_by(&shard(1));
+    w.set_hold(Some("m"));
+    let step = crate::shard::repair::RepairStep::Aside {
+        shard: 1,
+        lo: PART,
+        hi: None,
+        op: 4,
+    };
+    let body = crate::shard::repair::encode_step(&step).unwrap();
+    assert_eq!(
+        w.deliver(DRIVER, &shard(1), "repair", &body).unwrap().0,
+        200
+    );
+    let serves = [HALF, PART - 1, PART, u64::MAX].map(|p| serves_point(&w, &shard(1), p));
+    assert_eq!(serves, [true, true, false, false]);
+    assert!(w.change_row(&shard(1)).is_none());
+    assert_eq!(w.held_by(&shard(1)), rows);
+}
 /// Three entries, of shards 0, 2 and 1. The last of them has given its upper part away in
 /// a split, and gets it back in a merge.
 fn three_entries() -> Vec<Frame> {

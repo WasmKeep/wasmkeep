@@ -71,6 +71,7 @@ pub(super) fn state(
         address,
         epoch: "6e340b9cffb37a98".into(),
         incarnation: None,
+        uncounted_here: None,
         class,
         runtime,
         storage,
@@ -288,6 +289,160 @@ async fn a_flush_to_the_barrier_ends_by_its_deadline_whatever_it_waits_on() {
     assert_eq!(took.0, None);
     assert!(took.1 < Duration::from_secs(2), "{:?}", took.1);
     f.mailboxes.hibernate(&address);
+}
+
+/// A write of the host in a database that no instance has open (a fence, an alarm
+/// entry cleared) ends in a head that no longer shows that a restore of the whole app
+/// put the actor back. So the count is in the same upload, and the actor finds it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosts_own_write_counts_a_restore_of_the_whole_app_too() {
+    use wasmkeep_cluster::incarnation::{COUNTED_KEY, LIFE_KEY, RESTORES_KEY};
+    for writes in [crate::apps::Writes::Strict, crate::apps::Writes::Batched] {
+        let f = fixture().await;
+        let address = ActorAddress::new("t", "c", "back").unwrap();
+        let open = async move |s: &mut ActorState| {
+            Arc::get_mut(&mut s.class).unwrap().writes = writes;
+            s.ensure_owner().await.unwrap();
+            let db = s.storage.open(s.address.class(), s.address.name()).unwrap();
+            let db = s.residency.retain(db);
+            s.start_replication(db).await.unwrap()
+        };
+        let life = "00112233445566778899aabbccddeeff";
+        f.mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    s.db = Some(open(s).await);
+                    assert!(s.fence().await);
+                    for (key, value) in [(INIT_VERSION_KEY, "v"), (LIFE_KEY, life)] {
+                        assert!(s.write_host_meta(key, value.into(), "a test").await);
+                    }
+                })
+            })
+            .await
+            .unwrap();
+        f.mailboxes.hibernate(&address);
+        let started = std::time::Instant::now();
+        while f.cluster.holds_here(&address) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never dropped");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // What the backup had, by its generation.
+        let restored = wasmkeep_cluster::restored_to::RestoredTo {
+            generation: 1,
+            at_ms: 5,
+            id: "a".into(),
+        };
+        f.cluster.restored_to.set(restored).unwrap();
+        let (counted, metas, value) = f
+            .mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    s.db = Some(open(s).await);
+                    assert_eq!(s.put_back().await.as_deref(), Some("5 a"));
+                    assert!(s.fence().await);
+                    let counted = s.put_back().await.is_none();
+                    let mut metas = Vec::new();
+                    for key in [OPERATOR_RESTORE_KEY, COUNTED_KEY, RESTORES_KEY, LIFE_KEY] {
+                        metas.push(s.restore_meta(key).await.unwrap().unwrap());
+                    }
+                    let mut db = s.db.take().unwrap();
+                    s.learn_incarnation(&mut db).unwrap();
+                    s.db = Some(db);
+                    (counted, metas, s.incarnation().unwrap())
+                })
+            })
+            .await
+            .unwrap();
+        assert!(counted, "{writes:?}: the head moved");
+        assert_eq!(metas[..3], ["5 a", "5 a", "1"], "{writes:?}");
+        assert!(metas[3].len() == 32 && metas[3] != life, "{writes:?}");
+        assert!(value.ends_with(".1"), "{writes:?}: {value}");
+        f.mailboxes.hibernate(&address);
+    }
+}
+
+/// A hold that opened the database another way and uploads anything before the restore
+/// of the app is counted sends nothing, and is given up: the head still shows that the
+/// actor was put back, and the next hold counts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_uploaded_before_a_restore_of_the_whole_app_is_counted() {
+    for writes in [crate::apps::Writes::Strict, crate::apps::Writes::Batched] {
+        let f = fixture().await;
+        let address = ActorAddress::new("t", "c", "early").unwrap();
+        let owned = async move |s: &mut ActorState| {
+            Arc::get_mut(&mut s.class).unwrap().writes = writes;
+            s.ensure_owner().await.unwrap();
+        };
+        f.mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    owned(s).await;
+                    let db = s.storage.open(s.address.class(), s.address.name()).unwrap();
+                    let db = s.residency.retain(db);
+                    s.db = Some(s.start_replication(db).await.unwrap());
+                    let life = "00112233445566778899aabbccddeeff".to_owned();
+                    let key = wasmkeep_cluster::incarnation::LIFE_KEY;
+                    assert!(s.write_host_meta(key, life, "a test").await);
+                })
+            })
+            .await
+            .unwrap();
+        f.mailboxes.hibernate(&address);
+        let gone = async || {
+            let started = std::time::Instant::now();
+            while f.cluster.holds_here(&address) {
+                assert!(started.elapsed() < Duration::from_secs(5), "never dropped");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        gone().await;
+        let restored = wasmkeep_cluster::restored_to::RestoredTo {
+            generation: 1,
+            at_ms: 5,
+            id: "a".into(),
+        };
+        f.cluster.restored_to.set(restored).unwrap();
+        let refused = f
+            .mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    owned(s).await;
+                    // As the alarm's read opens it, for a reader.
+                    let _ = s.without_state().await;
+                    let slot = s.replica().cloned().unwrap();
+                    let mut replica = slot.lock().await;
+                    let head = replica.head();
+                    let db = s.db.as_mut().unwrap();
+                    db.start_capture().unwrap();
+                    db.set_meta("another", "write").unwrap();
+                    let changes = db.take_changes().unwrap().unwrap();
+                    let sent = replica.ship(&changes).await;
+                    assert_eq!(replica.head(), head);
+                    (sent.unwrap_err().to_string(), replica.failed().is_some())
+                })
+            })
+            .await
+            .unwrap();
+        assert!(
+            refused.0.contains("before the restore of the app"),
+            "{refused:?}"
+        );
+        assert!(refused.1, "{writes:?}: the hold goes on");
+        f.mailboxes.hibernate(&address);
+        gone().await;
+        let next = f
+            .mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    owned(s).await;
+                    s.put_back().await
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.as_deref(), Some("5 a"), "{writes:?}: still seen");
+        f.mailboxes.hibernate(&address);
+    }
 }
 
 #[tokio::test]

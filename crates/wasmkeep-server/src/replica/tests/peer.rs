@@ -2,6 +2,7 @@
 //! as the bucket, the real witness store (over a disk in memory) behind a
 //! test double of the calls.
 
+use crate::replica::Frozen;
 use std::collections::BTreeMap;
 use std::sync::Mutex as SyncMutex;
 use std::sync::atomic::Ordering::SeqCst;
@@ -87,6 +88,8 @@ struct Witness {
     other_store: std::sync::atomic::AtomicBool,
     /// The rewrites the owner asked its node for.
     rewrites: SyncMutex<Vec<Why>>,
+    /// What holds that ended left to the owner's node.
+    kept: SyncMutex<Vec<Frozen>>,
 }
 
 impl std::fmt::Debug for Witness {
@@ -125,6 +128,9 @@ impl WitnessCalls for Arc<Witness> {
     fn may_resume(&self) -> BoxFuture<'static, bool> {
         let tends = self.tends.load(SeqCst);
         Box::pin(async move { tends })
+    }
+    fn keep(&self, frozen: Frozen) {
+        self.kept.lock().unwrap().push(frozen);
     }
     fn standing(&self, _: rh::Witness) -> Standing {
         if self.other_store.load(SeqCst) {
@@ -459,8 +465,41 @@ async fn a_failed_upload_after_an_acknowledgement_keeps_the_witness() {
     assert!(r.ship(&step(1, 1)).await.is_err());
     let peers = r.lease.peers().unwrap();
     assert!(!peers.drained, "the backlog is on the witness only");
-    assert!(peers.released_tail(1).unwrap().is_some());
+    let tail = peers.released_tail(1).unwrap().unwrap();
     assert!(w.held_bytes() > 0);
+    // The hold ends: its node keeps what a takeover will need, the very bytes
+    // that the witness has.
+    drop(r);
+    let mut left = w.kept.lock().unwrap();
+    assert_eq!(left.len(), 1);
+    let kept = left.remove(0).kept("r1".into());
+    assert!(kept.is_of(&tail, "r1"));
+    let mut store = w.store.lock().unwrap();
+    let store = store.as_mut().unwrap();
+    let base = wire::Position::default();
+    let held = store.seal(STORE, &kept_actor(&kept), 1, base).unwrap();
+    assert_eq!(
+        kept.above(base),
+        wasmkeep_cluster::takeover::Sealed::Tail(held)
+    );
+}
+
+fn kept_actor(kept: &wasmkeep_cluster::owner_tail::Kept) -> String {
+    match kept.above(wire::Position::default()) {
+        wasmkeep_cluster::takeover::Sealed::Tail(t) => t[0].actor.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A hold that ends with everything in the bucket leaves nothing to keep.
+#[tokio::test]
+async fn a_drained_hold_leaves_nothing_to_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    r.ship(&step(0, 1)).await.unwrap();
+    assert!(r.drain_backlog(None).await.unwrap());
+    drop(r);
+    assert!(w.kept.lock().unwrap().is_empty());
 }
 
 /// The sidecar says the bucket has its position only when the bucket

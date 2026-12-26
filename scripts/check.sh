@@ -162,7 +162,7 @@ for path in "${changed[@]}"; do
     sdks/test/*) sdk_d=true; sdk_moonbit=true ;;
   esac
   case "$path" in bench/*.sh) preflight=true ;; esac
-  case "$path" in bench/ledger_check.py|bench/test_ledger_check.py|bench/kill/pairs.py|bench/kill/pairs_check.py|bench/kill/collect.py|bench/test_pairs_check.py|bench/kill/check.py|bench/kill/tenures_check.py|bench/test_tenures_check.py|bench/kill/relay.py|bench/test_relay.py) ledger_check=true ;; esac
+  case "$path" in bench/ledger_check.py|bench/test_ledger_check.py|bench/kill/pairs.py|bench/kill/pairs_check.py|bench/kill/collect.py|bench/test_pairs_check.py|bench/kill/check.py|bench/kill/tenures_check.py|bench/test_tenures_check.py|bench/kill/relay.py|bench/test_relay.py|bench/kill/uploads.py|bench/test_uploads.py) ledger_check=true ;; esac
   case "$path" in bench/channels_check.py|bench/test_channels_check.py) channels_check=true ;; esac
   case "$path" in bench/shardcheck.py|bench/test_shardcheck.py|bench/shardwindow.py|bench/test_shardwindow.py) shard_check=true ;; esac
   case "$path" in bench/metrics_delta.py|bench/test_metrics_delta.py) metrics_delta=true ;; esac
@@ -195,13 +195,14 @@ if $full || $scripts; then
 fi
 # The ledger checker's own test, on synthetic logs, and those of the test that
 # kills a node and its witness together, of the one with old tenures and starts,
-# and of the relay that cuts a network.
+# and of the relays: the one that cuts a network, and the one that holds uploads.
 if $full || $ledger_check; then
   step 'ledger checker test'
   python3 -I bench/test_ledger_check.py
   python3 -I bench/test_pairs_check.py
   python3 -I bench/test_tenures_check.py
   python3 -I bench/test_relay.py
+  python3 -I bench/test_uploads.py
 fi
 # The sharded store's checker test, on synthetic logs and a fake node.
 if $full || $shard_check; then

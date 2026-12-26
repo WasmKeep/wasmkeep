@@ -3,30 +3,34 @@
 use super::*;
 
 /// The jobs example: its queue `inbox`.
-struct Jobs(App);
+pub(super) struct Jobs(pub(super) App);
 
 impl Jobs {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
+        Self(App::start(&Self::classes(), None).await)
+    }
+
+    pub(super) fn classes() -> [(&'static str, PathBuf); 3] {
         let class = |class: &'static str| {
             let wasm = prebuilt::guest(&format!("examples/jobs/{class}"), &format!("jobs_{class}"));
             (class, wasm)
         };
-        Self(App::start(&["app", "kv", "queue"].map(class), None).await)
+        ["app", "kv", "queue"].map(class)
     }
 
-    fn ask(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+    pub(super) fn ask(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         self.0.ask(method, &format!("/actor/app/main/{path}"), body)
     }
 
     /// Sends one message, and says its number.
-    fn push(&self, body: &str) -> u64 {
+    pub(super) fn push(&self, body: &str) -> u64 {
         let (status, id) = self.ask("POST", "inbox", body);
         assert_eq!(status, 200, "{id}");
         id.parse().unwrap()
     }
 
     /// Leases everything, for an hour: `(number, attempt, body)`.
-    fn lease(&self) -> Vec<(u64, u32, String)> {
+    pub(super) fn lease(&self) -> Vec<(u64, u32, String)> {
         let path = "inbox/lease?max=100&visibility_ms=3600000";
         let (status, lines) = self.ask("POST", path, "");
         assert_eq!(status, 200, "{lines}");

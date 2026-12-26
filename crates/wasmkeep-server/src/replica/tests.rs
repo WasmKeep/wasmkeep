@@ -110,6 +110,7 @@ async fn replica(dir: &Path) -> Replica {
         snapshot_retry_min: SNAPSHOT_RETRY_MIN,
         db_path: dir.join("a.db"),
         needs_snapshot: false,
+        put_back: None,
         checksum: DbChecksum::from_value(7),
         max_db_bytes: 1 << 30,
         failed: None,

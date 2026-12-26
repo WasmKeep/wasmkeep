@@ -215,6 +215,8 @@ mod upgrade;
 mod verify;
 #[path = "websockets.rs"]
 mod websockets;
+#[path = "whole_app_restore.rs"]
+mod whole_app_restore;
 #[path = "witness_takeover.rs"]
 mod witness_takeover;
 #[path = "writes_deploys.rs"]

@@ -1001,9 +1001,17 @@ impl Replica {
     ) -> Result<Self, ReplicaError> {
         let started = std::time::Instant::now();
         log_restore_start(cluster.serves(), address, generation, &lease);
-        let restored =
+        let mut restored =
             Self::restore_activation(cluster, address, lease, generation, db_path, max_db_bytes)
                 .await;
+        // By the head as the bucket has it, before this hold writes.
+        if let Ok(replica) = &mut restored
+            && let Some(app) = cluster.restored_to.get()
+            && !replica.needs_snapshot
+            && app.left(replica.head.generation)
+        {
+            replica.put_back = Some(app.mark());
+        }
         log_restore_end(
             cluster.serves(),
             address,
@@ -1101,6 +1109,7 @@ impl Replica {
                     .lease
                     .tail_resolved()
                     .map_err(|_| ReplicaError::Late)?;
+                cluster.owner_tails.forget(address);
             }
             Ok(replica)
         });
@@ -1209,6 +1218,7 @@ impl Replica {
             snapshot_retry_min: cluster.snapshot_retry_min,
             db_path,
             needs_snapshot: plan.head() == EMPTY,
+            put_back: None,
             checksum: DbChecksum::default(),
             max_db_bytes,
             failed: None,

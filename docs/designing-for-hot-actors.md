@@ -358,7 +358,7 @@ for a duplicate. The same holds for a room that was put back with `wasmkeep
 actor restore`: its next epoch is taken from the clock (from 0.19.3), so open
 pages drop what the room no longer has and get everything written since, with
 no reload. Restore the room alone, and leave its pusher, edges, relays and
-directory as they are. With `confirm: false` (default), a broadcast can precede
+directory as they are ([if it is done already](#when-some-clients-cannot-join-or-hear-nothing)). With `confirm: false` (default), a broadcast can precede
 upload; the loss bound is about the last one or two bucket round trips.
 With `confirm: true`, the room flushes before pushing, so it never broadcasts
 a number that is later lost, at the cost of waiting for upload. This is not
@@ -390,3 +390,30 @@ real-bucket run, at 3,000 to 6,000 clients with stalled readers, is on
 [0.10.0](benchmarks.md#a-big-room-on-three-nodes-0100). A big room that loses a
 node, and 10,000 clients, are not measured. The older single-actor room trial above is a
 separate workload, not evidence for this pattern's capacity.
+
+### When some clients cannot join, or hear nothing
+
+The pusher, the edges and the directory must agree on who serves whom. They may not after you
+put one of them back or deleted it, and rarely after you restored a whole app: a backup copies
+each actor at its own moment, and a room can add or remove an edge in between. Then some
+clients are refused each time, or are connected and get nothing new, and the others notice
+nothing. The messages are not lost: the room keeps them in its history, as always.
+
+Set the group up anew, and leave the room as it is. **In this order,** also while clients try to
+connect:
+
+```bash
+wasmkeep actor list acme/shop edge --bucket s3://live/prod    # the room's edges: lobby.e1, lobby.e3, ...
+wasmkeep actor delete edge/lobby.e1 --app acme/shop --bucket s3://live/prod    # and each other one
+wasmkeep actor delete directory/bg:lobby --accept-orphans --app acme/shop --bucket s3://live/prod
+wasmkeep actor delete pusher/lobby --app acme/shop --bucket s3://live/prod
+```
+
+The next client that joins sets it up again, with one edge that splits as it fills. Clients that
+were connected lose the connection, and `RoomClient` joins again by itself. With the pusher first
+it does not work: it starts again from the old directory. `--accept-orphans` is needed because a
+client that tries in between makes its edge again, empty.
+
+**An idle limit** (`expire-after-idle`) does not apply to a room's directory, pusher and edges from
+0.18.4 on. Before, it deleted them one by one, with the same result: set none there while an
+older node runs.

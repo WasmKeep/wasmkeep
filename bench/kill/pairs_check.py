@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Judges the rounds of pairs.py by the gates of
-bench/results/2026-12-24-v0.18.3-two-nodes-lost/gates.md.
+bench/results/2026-12-24-v0.18.3-two-nodes-lost/gates.md, and the rounds `hung` by
+those of PLAN.md, "Uploads that hang".
 
-    pairs_check.py DIR [--back 10 --gone 10 --late 10]
+    pairs_check.py DIR [--back 10 --gone 10 --late 10 --hung 0]
 
 Prints each round, its failed lines (numbered as in the gates) and the totals.
 Exit 0: passed; 1: a gate failed; 3: none failed, but the test is void. Standard
@@ -16,14 +17,91 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from pairs import HELD, both_lost  # noqa: E402
+from pairs import HELD, both_lost, given_up  # noqa: E402
 
 AFTER = "after the loss was accepted"
 HELD_THEN = "bucket after the kills"
+# A `hung` round: by when an actor answers once the bucket takes uploads again, and the
+# lease writes that a node may miss without its lease running out.
+SOON, MISSED = 60, 1
+
+
+def judge_hung(out):
+    """A round in which a node's uploads hung and the witness alone was killed."""
+    problems = []
+    ops = collections.defaultdict(dict)
+    for op in out["ops"]:
+        ops[op["actor"]][op["id"]] = op
+    acked = {a: {i: o for i, o in by.items() if o["acked"]} for a, by in ops.items()}
+    let_go, then = out["let go"], out["readings"]["bucket while it hung"]["rows"]
+    # The actors that this is about: given up with acknowledged writes the bucket lacked.
+    lacked = {a: {i for i, o in acked[a].items() if o["acked"] < let_go} - {i for _, i in then.get(a, [])} for a in given_up(out) if a in then}
+    about = {a: ids for a, ids in lacked.items() if ids}
+    refused = {a: {i for i, o in ops[a].items() if not o["acked"] and o["why"].startswith("http-") and o["sent"] < let_go} for a in about}
+    took = {}
+
+    # 1. Each answers soon, its witness dead, and with everything.
+    for actor in about:
+        at, node, _, _, held = out["answers"].get(actor, [None, "?", None, 0, []])
+        if at is None or at - let_go > SOON:
+            problems.append((1, f"{actor}, asked through {node}: " + ("never answered" if at is None else f"answered after {at - let_go:.1f} s")))
+        else:
+            took[actor] = at - let_go
+        if at is not None and (missing := {i for i, o in acked[actor].items() if o["acked"] < let_go} - {i for _, i in held}):
+            problems.append((2, f"{actor}: the first answer lacks {len(missing)} acknowledged writes: {sorted(missing)[:5]}"))
+    for label, reading in out["readings"].items():
+        for error in reading["errors"]:
+            problems.append((6, f"{label}: {error.strip()}"))
+        for actor in out["actors"]:
+            held = reading["rows"].get(actor)
+            if held is None:
+                continue
+            ids, seqs = [i for _, i in held], [s for s, _ in held]
+            # 4. Once, and nothing else.
+            if len(set(ids)) != len(ids) or seqs != list(range(1, len(seqs) + 1)):
+                problems.append((4, f"{label}, {actor}: an id or a number twice, or a hole"))
+            if strange := [i for i in ids if i not in ops[actor]]:
+                problems.append((4, f"{label}, {actor}: never sent: {strange[:5]}"))
+            # 3. What was refused stays away.
+            if back := refused.get(actor, set()) & set(ids):
+                problems.append((3, f"{label}, {actor}: answered with an error, and there: {sorted(back)[:5]}"))
+            if label == "bucket while it hung":
+                continue
+            # 2. and 5. Every acknowledged write, of every actor.
+            due = {i for i, o in acked[actor].items() if o["acked"] < reading["at"]}
+            if missing := due - set(ids):
+                line = 2 if actor in about else 5
+                problems.append((line, f"{label}, {actor}: {len(missing)} acknowledged and missing: {sorted(missing)[:5]}"))
+            if wrong := [i for s, i in held if i in due and acked[actor][i]["seq"] != s]:
+                problems.append((4, f"{label}, {actor}: another number than was acknowledged: {wrong[:5]}"))
+    # 6. Every actor takes writes again, before the witness is back.
+    for actor in out["actors"]:
+        if not any(o["acked"] and o["acked"] < out["started"] for i, o in ops[actor].items() if "-more-" in i):
+            problems.append((6, f"{actor}: no write accepted while the witness was dead"))
+    # 7. `verify` with everything stopped.
+    if not out["operator"] or out["operator"][-1]["exit"]:
+        problems.append((7, "cluster verify at the end"))
+
+    void = None
+    missed = out["counters"][-1].get("wasmkeep_node_lease_failures_total", 0) - out["counters"][0].get("wasmkeep_node_lease_failures_total", 0)
+    if out["ready"] or missed > MISSED:
+        void = f"the lease of {out['owner']} may have run out: not ready {len(out['ready'])} times, {missed} lease writes failed"
+    elif not out["relay"]["total"]:
+        void = "no upload was held"
+    elif not about:
+        void = "no actor was given up with an acknowledged write that the bucket lacked"
+    elif not any(refused.values()):
+        void = "no write of such an actor was answered with an error"
+    numbers = {"given_up": len(about), "of_the_third": sum(1 for a in took if out["answers"][a][1] != out["owner"]),
+               "only_kept": sum(map(len, about.values())), "refused_writes": sum(map(len, refused.values())),
+               "slowest_answer_ms": round(1000 * max(took.values(), default=0))}
+    return problems, void, numbers
 
 
 def judge(out):
     """One round: (problems as (line, text), why it is void or None, numbers)."""
+    if out["ending"] == "hung":
+        return judge_hung(out)
     problems, void = [], None
     first = min(k["before"] for k in out["kills"])
     first_sure = min(k["after"] for k in out["kills"])
@@ -145,6 +223,7 @@ def main():
     parser.add_argument("dir", type=pathlib.Path)
     for ending in ("back", "gone", "late"):
         parser.add_argument(f"--{ending}", type=int, default=10)
+    parser.add_argument("--hung", type=int, default=0)
     args = parser.parse_args()
     valid, hard, failed, total = collections.Counter(), 0, 0, collections.Counter()
     print("round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice")
@@ -155,13 +234,16 @@ def main():
             continue
         problems, void, n = judge(out)
         verdict = "FAIL" if problems else f"VOID: {void}" if void else "PASS"
-        print(f"{out['round']},{out['ending']},{out['pair']},{verdict},{n['both']},{n['actors_that_lost']},{n['lost']},{n['oldest_lost_ms']},{n['widest_loss_ms']},{n['numbers_given_twice']}")
+        if out["ending"] == "hung":
+            print(f"{out['round']},hung-{out['how']},{out['pair']},{verdict}: " + ", ".join(f"{k} {v}" for k, v in n.items()))
+        else:
+            print(f"{out['round']},{out['ending']},{out['pair']},{verdict},{n['both']},{n['actors_that_lost']},{n['lost']},{n['oldest_lost_ms']},{n['widest_loss_ms']},{n['numbers_given_twice']}")
         for line, text in problems[:12]:
             print(f"  gate {line}: {text}")
         failed += bool(problems)
         if not void:
             valid[out["ending"]] += 1
-            hard += bool(n["lost"])
+            hard += bool(n.get("lost"))
         total.update({k: v for k, v in n.items() if not k.endswith("_ms")})
         total["acknowledged"] += sum(1 for o in out["ops"] if o["acked"])
     print("totals:", ", ".join(f"{k} {v}" for k, v in total.items()))
@@ -175,7 +257,7 @@ def main():
     if (args.dir / "stopped").exists():
         print(f"RESULT VOID: {(args.dir / 'stopped').read_text(encoding='utf-8').strip()}")
         return 3
-    short = [e for e in ("back", "gone", "late") if valid[e] < getattr(args, e)]
+    short = [e for e in ("back", "gone", "late", "hung") if valid[e] < getattr(args, e)]
     wanted = (args.gone + args.late) * 3 // 4
     if not valid or short or hard < wanted:
         print(f"RESULT VOID: valid rounds {dict(valid)}, {hard} lost an acknowledged write, {wanted} wanted")

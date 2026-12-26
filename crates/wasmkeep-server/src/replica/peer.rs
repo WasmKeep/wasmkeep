@@ -38,6 +38,9 @@
 //! - A failed upload stops the uploads for good: replication has failed,
 //!   the actor is given up, and the backlog stays on the witness for the
 //!   takeover to carry to the bucket.
+//! - A hold that ends with acknowledged writes in its backlog leaves them to
+//!   the node ([`WitnessCalls::keep`]): its own takeover uploads them if the
+//!   witness is dead by then (`cluster::owner_tails`).
 //! - `storage.flush`, a reset, the snapshot after it, an idle one and
 //!   `delete-self-durable` wait for an empty backlog first
 //!   ([`Replica::drain_backlog`]): their meaning does not change. A periodic
@@ -111,6 +114,11 @@ pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
         generation: u64,
         at: wire::Position,
     ) -> BoxFuture<'static, Result<(), String>>;
+    /// Keeps what a hold that ended had acknowledged on its witness and not
+    /// landed (`cluster::owner_tails`). Nothing by default.
+    fn keep(&self, frozen: Frozen) {
+        let _ = frozen;
+    }
     /// Whether this node tends its tenures at all (ADR 0046, the holder's
     /// second write): the app's upgrade floor was read at the release
     /// that adds it. Below it a tenure keeps the level it started with,
@@ -294,7 +302,51 @@ pub(crate) struct PeerLevel {
 /// witness was asked to hold, and its charge on the node's upload budget.
 struct Queued {
     object: HistoryObject,
+    segment: Segment,
     _permit: BudgetPermit,
+}
+
+/// The backlog of a hold that ended, cut after its last acknowledged write.
+#[derive(Debug)]
+pub(crate) struct Frozen {
+    pub(crate) address: ActorAddress,
+    /// The actor as the witness names it.
+    actor: String,
+    witness: Witness,
+    generation: u64,
+    /// The last segment of the tenure that the bucket is known to hold.
+    landed: Option<u64>,
+    segments: Vec<(Segment, HistoryObject)>,
+}
+
+impl Frozen {
+    pub(crate) fn bytes(&self) -> usize {
+        self.segments.iter().map(|(_, object)| object.len()).sum()
+    }
+
+    /// The same, as a takeover takes it, in the runtime `life`.
+    pub(crate) fn kept(self, life: String) -> wasmkeep_cluster::owner_tail::Kept {
+        let tail = wasmkeep_cluster::recorded_head::Tail {
+            node: self.witness.node,
+            store: self.witness.store,
+            generation: self.generation,
+        };
+        let entries = self.segments.iter().map(|(segment, object)| {
+            let (at, parent) = positions(segment);
+            object.append(self.actor.clone(), at, parent).into_wire()
+        });
+        let entries = entries.collect();
+        wasmkeep_cluster::owner_tail::Kept::new(tail, life, self.landed, entries)
+    }
+}
+
+/// Where `segment` stands, and what it follows, as a witness is told.
+fn positions(segment: &Segment) -> (wire::Position, wire::Position) {
+    let parent = wire::Position {
+        generation: segment.parent_generation,
+        txid: segment.id.txid.saturating_sub(1),
+    };
+    (wire_position(segment.id), parent)
 }
 
 impl std::fmt::Debug for Queued {
@@ -557,6 +609,7 @@ pub(crate) fn tenure_gauges() -> Vec<(String, u64)> {
 pub(super) struct Peer {
     /// How the owner reaches a witness.
     calls: Arc<dyn WitnessCalls>,
+    address: ActorAddress,
     /// The actor as the witness names it: its history prefix.
     actor: String,
     /// The tenure's generation.
@@ -573,6 +626,7 @@ impl Drop for Peer {
         if let Some(tender) = &self.tender {
             tender.abort();
         }
+        self.freeze();
         // The end of the hold: the last landing told once more. A `landed`
         // is best effort, and one that was lost left bytes on the witness
         // that nothing else of this tenure will drop.
@@ -704,12 +758,32 @@ impl Peer {
         ));
         Self {
             calls,
+            address: address.clone(),
             actor,
             generation,
             shared,
             uploader,
             tender,
         }
+    }
+
+    /// The hold ended (its lease goes first): what it acknowledged on its
+    /// witness and the bucket was not known to have is kept, and the rest of
+    /// the backlog goes, with its share of the upload budget.
+    fn freeze(&self) {
+        let (landed, queued) = self.shared.queue().freeze("the hold ended");
+        self.shared.bump();
+        let Some(witness) = self.shared.witness().filter(|_| !queued.is_empty()) else {
+            return;
+        };
+        self.calls.keep(Frozen {
+            address: self.address.clone(),
+            actor: self.actor.clone(),
+            witness,
+            generation: self.generation,
+            landed,
+            segments: queued.into_iter().map(|q| (q.segment, q.object)).collect(),
+        });
     }
 
     /// Why the uploads stopped, if they did.
@@ -738,14 +812,8 @@ impl Peer {
         permit: BudgetPermit,
     ) -> Result<AckedBy, ReplicaError> {
         let txid = segment.id.txid;
-        let append = object.append(
-            self.actor.clone(),
-            wire_position(segment.id),
-            wire::Position {
-                generation: segment.parent_generation,
-                txid: txid.saturating_sub(1),
-            },
-        );
+        let (at, parent) = positions(&segment);
+        let append = object.append(self.actor.clone(), at, parent);
         // Subscribed before anything can change: no landing is missed.
         let mut changes = self.shared.changed.subscribe();
         // A segment the witness could never hold within the level is not
@@ -765,6 +833,7 @@ impl Peer {
                 now,
                 Queued {
                     object,
+                    segment,
                     _permit: permit,
                 },
             );
