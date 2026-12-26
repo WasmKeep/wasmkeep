@@ -11,3 +11,5 @@ big_room.wasm
 big_room-starlingmonkey.wasm
 database.wasm
 database-starlingmonkey.wasm
+front.wasm
+front-starlingmonkey.wasm
