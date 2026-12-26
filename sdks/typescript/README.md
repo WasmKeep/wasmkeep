@@ -90,7 +90,7 @@ after `npm ci` in `sdks/typescript`).
 | `new db.Client(address, { migrations })` | a database kept by one actor: the client of a release's `db.wasm` (`query`, `exec`, `batch`, `read`) ([below](#a-database-kept-by-one-actor)) |
 | `workflow.define(fn, config)`, `new workflow.Client(class)` | durable workflows: `wf.step`, `wf.sleep`, `wf.waitForEvent` ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/workflows.md#typescript)) |
 
-**`kv.defineMapped()`, the server side of `shard` and `directory.define()` are deprecated, and go in 0.21.** Deploy
+**`kv.defineMapped()`, the server side of `shard` and `directory.define()` are deprecated, and go in 0.22.** Deploy
 `sharded-kv.wasm` and `directory.wasm` of a release as classes of the same names, both in one deploy: they keep the map
 and its rows, and `kv.Client` and `shard.Admin` stay as they are
 ([how](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/kv-and-queues.md#from-the-typescript-classes-to-the-components)).
@@ -100,7 +100,7 @@ of its parts, two shards can serve one range. Use the Rust shard and directory c
 and `shard.Admin` work with them as they are. After a restore, `new shard.Operator("kv", "users")` checks and repairs the
 map through `map-operator.wasm` of the release: `check(5n)` says in words what to do next, and `repair(5n)` stops with
 `newer` when shards have rows that the map leaves behind: export them, then call it again with `accept`. The `check`,
-`repair`, `advice` and `clearAside` of `shard.Admin` are deprecated, and go in 0.21.
+`repair`, `advice` and `clearAside` of `shard.Admin` are deprecated, and go in 0.22.
 
 SQL errors throw `SqlError` (with `kind`), failed calls throw `CallError`.
 A `fetch` handler returns a string, bytes, or `{ status, headers, body }`;

@@ -711,7 +711,7 @@ keep no pattern tables of their own.
 sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) have node classes. Those of a map
 (shard, keeper, directory) are Rust, and a release carries them [as
 components](kv-and-queues.md#the-map-without-a-rust-toolchain): no language needs a class of its own.
-TypeScript has them too, deprecated in 0.20 and gone in 0.21. A tree's (leaf, sum) are [a component
+TypeScript has them too, deprecated in 0.20 and gone in 0.22. A tree's (leaf, sum) are [a component
 too](designing-for-hot-actors.md#add-into-an-aggregation-tree) from 0.21; TypeScript's go in 0.22.
 The Go and Python SDKs also have their callers: `directory` (a
 map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client

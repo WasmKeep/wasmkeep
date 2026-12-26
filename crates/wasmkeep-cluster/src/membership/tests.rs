@@ -535,7 +535,7 @@ fn payload_line_10_carries_the_load_and_older_readers_ignore_it() {
 /// What a node says on line 11, word for word. **The words of the first list are
 /// read by the nodes and commands of 0.19 that this version runs beside**, and by
 /// none of this version: without one of them, a 0.19 refuses a deploy, a second
-/// app in a process, or an `actor restore` (its last five). They go in 0.21 at the
+/// app in a process, or an `actor restore` (its last five). They go in 0.22 at the
 /// earliest, whatever nothing here reads. No setting of the node withholds one: the
 /// same with the witness, placement and everything else off.
 #[test]

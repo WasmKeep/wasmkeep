@@ -72,7 +72,7 @@ func SelfAddress() Address {
 
 // Self is SelfAddress.
 //
-// Deprecated: it is [SelfAddress], as in every SDK; this name goes in 0.21.
+// Deprecated: it is [SelfAddress], as in every SDK; this name goes in 0.22.
 func Self() Address { return SelfAddress() }
 
 // Call sends req to the actor at address (`class/name`, same tenant) and

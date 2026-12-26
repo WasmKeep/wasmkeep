@@ -158,7 +158,7 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
 - **TypeScript** calls a map: `kv.Client.onMap("kv", "users")` and `new
   shard.Admin("kv", "users")`, with versions and hash points as `bigint`
   ([the TypeScript SDK](../sdks/typescript/README.md)). Its own class of the
-  store, `kv.defineMapped()`, is deprecated in 0.20 and goes in 0.21:
+  store, `kv.defineMapped()`, is deprecated in 0.20 and goes in 0.22:
   [use the components](#from-the-typescript-classes-to-the-components).
 - **Go** calls a map: `kv.NewMap("kv", "users", ...)` and
   `shard.NewAdmin("kv", "users", ...)` ([Go](#go)).
@@ -351,7 +351,7 @@ The advice names Rust's calls: `Admin::repair(7)` is `operator.repair(7, ...)`.
   class's `access`. `OPERATOR_CALLERS=admin` in its configuration allows those classes only.
   **Add `_command` to it for `wasmkeep map check` and `map repair`** (`OPERATOR_CALLERS=admin,_command`): by that name a
   command calls. `_front` is the app's front.
-  From 0.21 the shards take the steps of a repair from the operator alone.
+  From 0.22 the shards take the steps of a repair from the operator alone.
 - **The class is named `operator`,** and its `access` is `internal`: `wasmkeep deploy` warns
   otherwise. An outside request is refused in any case, but would create an actor.
 - **One or the other, never both on one map:** the operator, or `repair` from the app's own

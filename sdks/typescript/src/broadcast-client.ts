@@ -158,7 +158,7 @@ function named(client: string) {
         throw Error('a client needs a name to join');
 }
 /** @deprecated It is `new Client(room).join(directory, client, after)`, as in every
- * SDK; this name goes in 0.21. */
+ * SDK; this name goes in 0.22. */
 export function join(room: string, directory: string, client: string, after?: Position, pusher = pusherOf(room)) {
     return new Client(room, pusher).join(directory, client, after);
 }

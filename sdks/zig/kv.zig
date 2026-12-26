@@ -267,7 +267,7 @@ pub const MapClient = struct {
     }
 
     /// Deprecated: it is `directoryClass`, as in every SDK; this name goes in
-    /// 0.21.
+    /// 0.22.
     pub const withDirectoryClass = directoryClass;
 
     /// Guess the shard setup(n) gave the key, with no call.
@@ -307,7 +307,7 @@ pub const MapClient = struct {
     }
 
     /// Deprecated: it is `lastAnswered`, as in every SDK, which has the map's
-    /// version too; this name goes in 0.21.
+    /// version too; this name goes in 0.22.
     pub fn answered(self: *const MapClient) []const u8 {
         return if (self.lastAnswered()) |a| a.shard else "";
     }

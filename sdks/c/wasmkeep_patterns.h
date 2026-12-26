@@ -479,7 +479,7 @@ typedef struct wk_kv_map {
   uint64_t retry_for_ms;
   const wk_shard_io *io;        /* NULL: live */
   /* Read them through wk_kv_map_last_answered: `answered` is deprecated as a
-   * public field, and goes in 0.21. */
+   * public field, and goes in 0.22. */
   char answered[WK_SHARD_ADDRESS_LEN];
   bool has_answered_version;
   uint64_t answered_version;

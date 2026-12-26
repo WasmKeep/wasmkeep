@@ -66,7 +66,7 @@ export const actors = {
     return { tenant: a.tenant, class: a.class, name: a.name };
   },
 
-  /** @deprecated It is `selfAddress`, as in every SDK; this name goes in 0.21. */
+  /** @deprecated It is `selfAddress`, as in every SDK; this name goes in 0.22. */
   self(): ActorAddress {
     return actors.selfAddress();
   },
