@@ -1269,7 +1269,7 @@ jobs:
         run: |
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
             crates/wasmkeep-server/tests/{typescript_to_rust_maps,big_room,aggregate}.rs \
-            crates/wasmkeep-cli/tests/{todo_front,shard_restored}.rs crates/wasmkeep-cli/tests/numbers_restored/rooms.rs
+            crates/wasmkeep-cli/tests/{todo_front,shard_restored}.rs crates/wasmkeep-cli/tests/numbers_restored/{rooms,groups}.rs
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: The SDK as a package, installed outside the checkout
         run: |
@@ -1309,7 +1309,7 @@ jobs:
       - name: a sharded map whose shards are TypeScript, repaired with the Rust SDK, then with the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
       - name: an open page of a big room that is put back, whose room is TypeScript, then Rust
-        run: cargo nextest run -p wasmkeep-cli --test numbers_restored --locked -E 'test(/^rooms::/)'
+        run: cargo nextest run -p wasmkeep-cli --test numbers_restored --locked -E 'test(/^(rooms|groups)::/)'
       - name: Keep the list
         if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
