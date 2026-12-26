@@ -255,6 +255,9 @@ wk_response script(wk_request *req, const char *route, const char *url) {
     wk_address a = wk_self_address();
     return wk_reply(200, "%s/%s/%s", a.tenant, a.class_name, a.name);
   }
+  /* What the language draws from: another instance draws others. (`rand()` is
+   * the same in every program that does not call `srand`.) */
+  if (is(route, "random")) return wk_reply(200, "%u-%u", arc4random(), arc4random());
   if (is(route, "env")) return wk_reply(200, "%s", wk_env("NOT_SET") ? wk_env("NOT_SET") : "none");
   if (is(route, "many")) return many();
   if (is(route, "alarm")) {

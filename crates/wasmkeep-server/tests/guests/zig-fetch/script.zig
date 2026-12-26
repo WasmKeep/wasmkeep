@@ -5,6 +5,7 @@ const std = @import("std");
 const wk = @import("wasmkeep");
 
 const Response = wk.Response;
+extern "c" fn arc4random() u32;
 
 /// Why the last send failed.
 fn why() []const u8 {
@@ -159,7 +160,7 @@ fn zero(url: [*:0]const u8) Response {
 /// Answers `route` (the path after /sdk/); `url` is the query's.
 pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response {
     const Route = enum {
-        values, syntax, durable, tx, int, keep, delete, flush, @"delete-durable", who, env, many, alarm, fired,
+        values, syntax, durable, tx, int, keep, delete, flush, @"delete-durable", who, random, env, many, alarm, fired,
         caller, called, unavailable,
         fails, ttl, @"many-calls", texts, gone, why, zero, first, twice, type, @"bad-header", echo,
     };
@@ -196,6 +197,8 @@ pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response 
             const a = wk.selfAddress();
             return wk.reply(200, "{s}/{s}/{s}", .{ a.tenant, a.class, a.name });
         },
+        // Another instance draws others (`rand` of C is the same everywhere).
+        .random => return wk.reply(200, "{d}-{d}", .{ arc4random(), arc4random() }),
         .env => return wk.reply(200, "{s}", .{wk.env("NOT_SET") orelse "none"}),
         .many => {
             const kilobyte: [1000]u8 = @splat(1);

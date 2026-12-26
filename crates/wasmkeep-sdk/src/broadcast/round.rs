@@ -23,6 +23,11 @@ pub struct Round {
     /// Children that left the group since the last round, whose kept
     /// windows are to be deleted.
     windows_gone: Vec<String>,
+    /// Edges that refused a client as outside their range, or this pusher as unknown, in
+    /// the last run.
+    told: Vec<String>,
+    /// When the group was last looked at, and a pass over it.
+    pub(super) agreeing: super::scaling::Agreeing,
 }
 #[derive(Debug)]
 struct Child {
@@ -103,6 +108,16 @@ impl LagRetry {
 }
 
 impl Round {
+    /// The edges to give their range again: those that refused somebody in the last run,
+    /// and those that keep failing. A relay does not say why one behind it failed.
+    pub(super) fn told(&mut self) -> Vec<String> {
+        let failing = self.children.iter().filter(|c| c.suspect.failures > 2);
+        let mut told = std::mem::take(&mut self.told);
+        told.extend(failing.map(|c| c.address.clone()));
+        told.sort();
+        told.dedup();
+        told
+    }
     pub fn sync(&mut self, children: &[ScaleChild]) {
         self.children
             .retain(|c| children.iter().any(|n| n.name == c.address));
@@ -235,6 +250,8 @@ impl Round {
             windows_read: false,
             windows_kept: None,
             windows_gone: Vec::new(),
+            told: Vec::new(),
+            agreeing: Default::default(),
             children: addresses
                 .iter()
                 .map(|address| Child {
@@ -608,6 +625,9 @@ impl Round {
                 continue;
             }
             let child = &mut self.children[index];
+            if result.as_ref().is_some_and(refuses) {
+                self.told.push(child.address.clone());
+            }
             let ok = result.filter(|r| r.status == 200).and_then(|r| {
                 if !child.initialized {
                     child.initialized = true;
@@ -678,6 +698,18 @@ impl Round {
             settled,
         })
     }
+}
+
+/// Whether an edge says in its answer to a push that it does not know this pusher, or
+/// that it refused a client as outside its range.
+fn refuses(r: &crate::actors::Response) -> bool {
+    if r.status != 200 {
+        return matches!(r.status, 400 | 403 | 404 | 409);
+    }
+    let body = std::str::from_utf8(&r.body).ok();
+    let answer = body.and_then(crate::json::parse_unique);
+    let refusals = answer.as_ref().and_then(|a| a.get("refusals"));
+    refusals.is_some_and(|r| super::edge::number(r, "moved").is_ok_and(|n| n > 0))
 }
 
 /// What a round reads from (ADR 0040, section 13): the room's pull, over

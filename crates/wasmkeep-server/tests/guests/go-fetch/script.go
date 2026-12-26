@@ -5,8 +5,11 @@ package main
 // guests of the other languages have the same routes.
 
 import (
+	crypto "crypto/rand"
 	"errors"
 	"fmt"
+	"math/rand"
+	randv2 "math/rand/v2"
 	"strconv"
 	"strings"
 
@@ -217,6 +220,9 @@ func script(req *wasmkeep.Request, route, url string) wasmkeep.Response {
 	case "who":
 		a := wasmkeep.SelfAddress()
 		return ok(a.Tenant + "/" + a.Class + "/" + a.Name)
+	// What the language draws from, one a word: another instance draws others.
+	case "random":
+		return ok(fmt.Sprint(rand.Int63(), " ", randv2.Uint64(), " ", crypto.Text()))
 	case "env":
 		if v, set := wasmkeep.Env("NOT_SET"); set {
 			return ok(v)

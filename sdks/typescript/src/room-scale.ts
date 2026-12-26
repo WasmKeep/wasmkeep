@@ -1,3 +1,5 @@
+import { AT_ONCE, forward, plan, relaysFor, type Agreeing, type Listed, type Pass } from "./room-agree";
+import type { Change } from "./directory-state";
 /** ADR 0040 R4/R5: deterministic scaling and a durable, replayable operation. */
 export interface Child {
     name: string;
@@ -172,12 +174,25 @@ export type Command = {
 } | {
     kind: 'split' | 'merge';
     op: Operation;
+} | {
+    kind: 'change';
+    change: Change;
 };
 export interface ScaleIO {
     load(): ScaleState | undefined;
     /** Atomically persist metadata and the operation row, durably. */
     save(state: ScaleState): void;
     execute(command: Command): void;
+    /** The directory's map; undefined: it has none. */
+    map?(): Listed | undefined;
+    /** The group was made to agree in this life of the pusher. */
+    settled?(): void;
+    /** What the pusher counts goes on from `next`: an edge ignores a range that was
+     * given under a lower number, by a pusher that has moved since. */
+    countsFrom?(next: number): void;
+    /** The highest number that an edge answered since the last time, instead of taking what
+     * it was given under a lower one. */
+    later?(): number | undefined;
 }
 export class Scaling {
     /** The highest count of each child over the window, by name, as the
@@ -280,26 +295,138 @@ export class Scaling {
         const b: Child = d?.kind === 'split' ? { name: `${this.prefix}.e${s.next++}`, lo: a.lo + ((a.hi ?? (1n << 64n)) - a.lo) / 2n, hi: a.hi } : d ? { ...s.children[d.b!] } : a;
         a.sockets = undefined;
         b.sockets = undefined;
-        let relays = structuredRelays(s.relays ?? []);
         const names = d?.kind === 'split' ? [...s.children.map(c => c.name), b.name] : d?.kind === 'merge' ? s.children.filter(c => c.name !== a.name).map(c => c.name) : [a.name];
-        if (names.length <= 12)
-            relays = [];
-        else if (names.length > 16 || relays.length) {
-            relays = relays.map(r => ({ ...r, edges: r.edges.filter(n => names.includes(n)) })).filter(r => r.edges.length);
-            for (const name of names) {
-                if (relays.some(r => r.edges.includes(name)))
-                    continue;
-                let r = [...relays].sort((a, b) => a.edges.length - b.edges.length)[0];
-                if (!r || r.edges.length === 16) {
-                    r = { name: `${this.relayPrefix}.r${s.next++}`, edges: [] };
-                    relays.push(r);
-                }
-                r.edges.push(name);
-            }
-        }
+        const relays = relaysFor(names, s.relays ?? [], this.relayPrefix, s);
         s.op = { relays, id, kind: d?.kind ?? 'boot', step: 0, a, b, expect: s.version, started: now };
         this.io.save(s);
         return true;
     }
+    /** One piece of a pass that makes the group agree (ADR 0040, amendment of
+     * 2026-12-26), begun if none is under way: false if there is nothing to do. The edges
+     * get their range, those that nobody names are ended, a directory that is behind is
+     * brought forward, and only then the outcome is stored. `told`: the edges that
+     * refused somebody. */
+    agree(a: Agreeing, s: ScaleState, now: number, told: string[] = []): boolean {
+        let failed: { with: unknown } | undefined, did = false;
+        try {
+            did = this.agreeOnce(a, s, now, told);
+        }
+        catch (e) {
+            failed = { with: e };
+        }
+        // Asked in any case: a pass over a group that agrees goes on without an edge.
+        if (this.goesAbove(s, now)) {
+            a.pass = undefined;
+            a.due = true;
+            return true;
+        }
+        if (failed)
+            throw failed.with;
+        return did;
+    }
+    /** An edge has a range from a later number than this pusher counts: the counter goes on
+     * from above that, and from the clock, and is stored. False if none said so. */
+    goesAbove(s: ScaleState, now: number): boolean {
+        const has = this.io.later?.();
+        if (has === undefined)
+            return false;
+        const stored = this.state(), next = Math.max(has + 1, Math.floor(now) * 1000);
+        s.next = stored.next = Math.max(stored.next, next);
+        this.io.save(stored);
+        console.error(`room group: an edge has number ${has}, the pusher goes on from ${next}`);
+        return true;
+    }
+    private agreeOnce(a: Agreeing, s: ScaleState, now: number, told: string[]): boolean {
+        let pass = a.pass;
+        // Whatever fails, the next try reads the directory again.
+        a.pass = undefined;
+        a.due = true;
+        const did = !!(pass ??= this.pass(a.back, s, now, told));
+        if (pass && this.goOn(pass, s, now)) {
+            a.pass = pass;
+            return true;
+        }
+        if (a.back)
+            this.io.settled?.();
+        a.due = a.back = false;
+        return did;
+    }
+    private pass(back: boolean, s: ScaleState, now: number, told: string[]): Pass | undefined {
+        if (!this.io.map)
+            throw Error("this group's directory cannot be read");
+        const map = this.io.map();
+        const p = plan(s, map);
+        // Nothing yet: the group boots.
+        if (!p.children.length)
+            return;
+        const version = map?.version ?? 0n;
+        const same = p.rule === "same" && !s.op && !back;
+        if (same && !told.length) {
+            if (s.version !== version) {
+                s.version = version;
+                this.io.save(s);
+            }
+            return;
+        }
+        // A counter that was put back would give names and numbers again: the clock, in
+        // microseconds, which no counter reaches by counting.
+        const next = { next: same ? s.next : Math.max(s.next, Math.floor(now) * 1000) };
+        const relays = relaysFor(p.children.map(c => c.name), s.relays ?? [], this.relayPrefix, next);
+        const known = new Set((s.relays ?? []).map(r => r.name));
+        const commands: Command[] = [
+            ...relays.filter(r => !known.has(r.name)).map(r => ({ kind: "relay-init" as const, name: r.name })),
+            ...p.children.filter(c => !same || told.includes(c.name)).map(child => ({ kind: "range" as const, child })),
+            ...p.end.flatMap(child => [{ kind: "drain" as const, child }, { kind: "end" as const, child, force: true }]),
+        ];
+        console.error(`room group: ${p.rule} decides, ${p.children.length} edges, ${p.end.length} to end`);
+        return { plan: p, relays, next: next.next, version, commands, done: 0, again: same };
+    }
+    /** False once the outcome is stored. */
+    private goOn(pass: Pass, s: ScaleState, now: number): boolean {
+        this.io.countsFrom?.(pass.next);
+        const some = pass.commands.slice(pass.done, pass.done + AT_ONCE);
+        for (const command of some) {
+            try {
+                this.io.execute(command);
+            }
+            catch (e) {
+                if (!pass.again)
+                    throw e;
+                // The lists agree: this edge is asked again after its next refusal.
+                console.error(`room group: an edge has no range yet: ${e instanceof Error ? e.message : String(e)}`);
+            }
+        }
+        pass.done += some.length;
+        if (pass.done < pass.commands.length)
+            return true;
+        if (pass.plan.rule === "pusher") {
+            if (some.length)
+                return true;
+            const map = this.io.map!();
+            if (!map) {
+                this.io.execute({ kind: "create", child: pass.plan.children[0] });
+                return true;
+            }
+            const change = forward(map, pass.plan.children, `${this.prefix}.agree${Math.floor(now)}.${map.version}`);
+            if (change) {
+                this.io.execute({ kind: "change", change });
+                return true;
+            }
+            pass.version = map.version;
+        }
+        const old = s.relays ?? [];
+        s.relays = pass.relays;
+        s.children = pass.plan.children.map(c => ({ ...c }));
+        s.next = pass.next;
+        s.version = pass.version;
+        s.op = undefined;
+        this.io.save(s);
+        for (const r of old)
+            if (!pass.relays.some(n => n.name === r.name))
+                try {
+                    this.io.execute({ kind: "relay-end", name: r.name });
+                }
+                catch { /* A relay keeps nothing: one that stays does no harm. */ }
+        return false;
+    }
 }
-function structuredRelays(rs: Relay[]): Relay[] { return rs.map(r => ({ ...r, edges: [...r.edges] })); }

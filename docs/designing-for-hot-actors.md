@@ -399,8 +399,12 @@ each actor at its own moment, and a room can add or remove an edge in between. T
 clients are refused each time, or are connected and get nothing new, and the others notice
 nothing. The messages are not lost: the room keeps them in its history, as always.
 
-Set the group up anew, and leave the room as it is. **In this order,** also while clients try to
-connect:
+**From 0.20.1 a room mends this by itself,** once its classes are built with the SDK of that version
+and deployed: within seconds after the pusher or the whole app was put back, within about a minute
+and a half otherwise. A new server alone does not do it.
+
+With an older SDK, set the group up anew, and leave the room as it is. **In this order,** also while
+clients try to connect:
 
 ```bash
 wasmkeep actor list acme/shop edge --bucket s3://live/prod    # the room's edges: lobby.e1, lobby.e3, ...

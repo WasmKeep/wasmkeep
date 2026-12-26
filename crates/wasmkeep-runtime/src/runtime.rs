@@ -147,7 +147,9 @@ impl Runtime {
     /// Compiles a component in memory, without the cache.
     pub fn compile(&self, wasm: &[u8]) -> Result<Component, Error> {
         self.check_world(wasm)?;
-        Component::new(&self.engine, wasm).map_err(Error::compile)
+        let component = Component::new(&self.engine, wasm).map_err(Error::compile);
+        crate::memory::trim_after_compile();
+        component
     }
 
     /// Ahead-of-time compiles a component to bytes loadable by this engine.

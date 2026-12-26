@@ -151,7 +151,8 @@ impl AppRef {
     /// names (`requires`: use [`Self::deploy_changes`]). Rules and
     /// configuration must name classes of the version; a class with no
     /// values has no configuration. [`Self::deploy_changes`] is what
-    /// `wasmkeep deploy` uses.
+    /// `wasmkeep deploy` uses: this one, for tests and embedders, lifts every hold of a
+    /// sharded map that it does not name, without a word.
     pub async fn deploy_version(
         &self,
         runtime: &Runtime,
@@ -274,6 +275,7 @@ impl AppRef {
         // What a version that lost an object is replaced by: what to say of
         // it, and the version before it, which the new one follows.
         let mut lost_notes = Vec::new();
+        let mut lost_holds = None;
         let mut follows = None;
         let base = match &read {
             Some((current, _)) => {
@@ -308,10 +310,13 @@ impl AppRef {
                                 self.check_replaces_lost(current, &changes, without).await?;
                                 self.still_lost(current, &e, &lost).await?;
                                 lost_notes = self.lost_notes(&changes).await?;
+                                lost_holds = self.lost_holds(current, &changes, None).await;
                                 None
                             }
                             Lost::Configs(manifest, classes) => {
                                 self.check_replaces_configs(classes, &changes, without)?;
+                                lost_holds =
+                                    self.lost_holds(current, &changes, Some(classes)).await;
                                 self.still_lost(current, &e, &lost).await?;
                                 let mut left = (**manifest).clone();
                                 left.config.retain(|class, _| !classes.contains(class));
@@ -516,9 +521,12 @@ impl AppRef {
                 .map_err(|e| DeployError::Invalid(class.clone(), e))?;
         }
         // Of what is kept: configuration that is given says for itself.
-        for class in &changes.lift_hold {
+        for lift in &changes.lift_hold {
+            let class = lift
+                .split_once('/')
+                .map_or(lift.as_str(), |(class, _)| class);
             if !changes.config.iter().any(|(c, _)| c == class) {
-                super::hold::lift(&mut set.config, class);
+                super::hold::lift(&mut set.config, lift);
             }
         }
         let front_config = front_config.map(|v| (FRONT.to_owned(), v));
@@ -785,6 +793,7 @@ impl AppRef {
             .then(|| read.as_ref().map(|(current, _)| current.version.clone()))
             .flatten();
         diff.lost = lost_notes;
+        diff.lost.extend(lost_holds);
         let unchanged = base
             .as_ref()
             .is_some_and(|(_, m, _)| m.identity() == manifest.identity());
@@ -1197,8 +1206,8 @@ impl AppRef {
             .await
     }
 
-    /// [`Self::rollback`], also to a version without the hold of sharded maps that
-    /// these classes have now ([`Changes::lift_hold`]).
+    /// [`Self::rollback`], also to a version without a hold of sharded maps that these
+    /// classes have now ([`Changes::lift_hold`]).
     ///
     /// # Errors
     /// As [`Self::rollback`].

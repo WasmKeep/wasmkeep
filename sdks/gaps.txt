@@ -25,6 +25,7 @@ gap typed-clients if-asked Python and Go: clients made from a contract, whose re
 gap typed-clients-c not-planned C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig
 
 vectors map-repair go,python,c shard/accepted shard/advice shard/aside shard/older-map shard/repair shard/repair-019 shard/report
-vectors pattern-classes go,python,c broadcast/history broadcast/pull broadcast/push broadcast/wake
+vectors pattern-classes go,python,c broadcast/agree broadcast/history broadcast/pull broadcast/push broadcast/wake
 vectors pattern-classes go,python,c aggregate/apply aggregate/flush aggregate/send directory/note shard/incarnation shard/page shard/policy shard/step
 vectors pattern-classes typescript directory/note shard/incarnation
+vectors db-client python,c real

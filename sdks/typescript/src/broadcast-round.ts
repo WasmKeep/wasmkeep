@@ -1,5 +1,6 @@
 import { packRelay } from "./room-relay";
 import { ScaleWindow, Suspect, type Relay } from "./room-scale";
+import { Agreeing } from "./room-agree";
 import * as calls from "wasmkeep:actor/calls@0.2.0";
 import * as actors from "wasmkeep:actor/actors@0.2.0";
 import * as alarms from "wasmkeep:actor/alarms@0.2.0";
@@ -101,6 +102,21 @@ export class Round {
     private wake?: Position;
     /** The position the first run gave, until a pull refuses it. */
     private seeded?: Position;
+    /** When the group was last looked at, and a pass over it. */
+    readonly agreeing = new Agreeing();
+    /** Edges that refused a client as outside their range, or this pusher as unknown, in
+     * the last run. */
+    private refused = new Set<string>();
+    /** The edges to give their range again: those, and the ones that keep failing. A relay
+     * does not say why one behind it failed. */
+    told(): string[] {
+        for (const c of this.children)
+            if (c.suspect.failures > 2)
+                this.refused.add(c.address);
+        const told = [...this.refused].sort();
+        this.refused.clear();
+        return told;
+    }
     constructor(addresses: string[]) {
         if (addresses.length > 16)
             throw Error("at most 16 fixed edges");
@@ -427,6 +443,8 @@ export class Round {
                 return; // Relay failure belongs to the relay, not its edges.
             try {
                 const r = results[i];
+                if (r.tag === "ok" && [400, 403, 404, 409].includes(r.val.status))
+                    this.refused.add(c.address);
                 if (r.tag !== "ok" || r.val.status !== 200)
                     throw Error("failed push");
                 if (!c.initialized) {
@@ -437,6 +455,8 @@ export class Round {
                     // Each child's answer is checked against its own pull's header.
                     const { e: epoch, head } = heads[i];
                     const a = JSON.parse(new TextDecoder().decode(r.val.body));
+                    if (a.refusals?.moved > 0)
+                        this.refused.add(c.address);
                     if (![a.e, a.n, a.lagging].every(n => Number.isSafeInteger(n) && n >= 0) || BigInt(a.e) > epoch || (BigInt(a.e) === epoch && BigInt(a.n) > head))
                         throw Error("invalid acknowledgment");
                     const position = { e: BigInt(a.e), n: BigInt(a.n) };

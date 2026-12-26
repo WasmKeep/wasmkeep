@@ -288,7 +288,8 @@ prints a warning to stderr and continues. An empty file manifest is valid
 and does not warn.
 
 **A big room may come back with parts that do not agree,** if it was adding or removing an edge while
-the backup ran. If some of its clients cannot join after a restore, or hear nothing, [set its group up
+the backup ran. With classes built with the SDK of 0.20.1 or later the room mends that by itself. With older ones,
+if some of its clients cannot join after a restore, or hear nothing, [set its group up
 anew](../designing-for-hot-actors.md#when-some-clients-cannot-join-or-hear-nothing). Its history stays.
 
 ### An app that is encrypted in the bucket
@@ -926,7 +927,8 @@ keeper says: its `check` can be clean although a part was put back, and its `rep
    served.
 
    **If the app has a project file, set the hold there:** `config = "hold.env"` under `[classes.kv]`. A deploy that
-   does not name the hold is refused from 0.20, and changes nothing. **Before 0.20 it lifts the hold:** a deploy from
+   does not name the hold is refused from 0.20, and changes nothing. **0.20.0 did not look at each map:** with two held, a
+   file that names one lifted the other. **Before 0.20 it lifts the hold:** a deploy from
    `wasmkeep.toml` takes away what the file does not name, also a hold that was set with `--no-project --config`, and
    the shards then take writes in the middle of a repair. So set it in the file, or stop every automatic deploy until
    the map is clean and the hold is lifted.
@@ -959,8 +961,8 @@ keeper says: its `check` can be clean although a part was put back, and its `rep
    Mostly that is one `operator.repair(7)` (the example's `POST admin/repair?highest=7`), or nothing at all.
    The operator must be deployed:
    with the map, in the deploy that sets the hold, or once the restore says that it is done; never between.
-6. **Lift the hold:** take the value out of the configuration, and deploy with `--lift-hold kv` (before 0.20, without
-   that flag). Run `check` once more, and turn the policy on again
+6. **Lift the hold:** take the map out of the value, and deploy with `--lift-hold kv/users` (0.20.0: `--lift-hold kv`;
+   before 0.20, without a flag). With several maps held, only those that are clean: the others stay in the value. Run `check` once more, and turn the policy on again
    (`Admin::auto`), if there is one: it stays stopped until you do.
 
 `check` says what is still open after a restore. **If it asks you for the same step again and again, and nothing changes,

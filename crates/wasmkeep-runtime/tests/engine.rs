@@ -395,3 +395,48 @@ fn cache_misses_prune_without_invalidating_loaded_components() {
         42
     );
 }
+
+/// A compile takes many times the memory of the component, in pieces that glibc keeps
+/// for itself: 559 MB for one of 19 MB, for as long as the node ran.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn a_compile_gives_its_memory_back(deploy: bool) {
+    let resident = || -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("RssAnon:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    // Thousands of functions of some size, so that the compiler works on many at once.
+    let body = "local.get 0 i32.const 7 i32.mul i32.const 3 i32.add local.set 0 ".repeat(60);
+    let functions = format!("(func (param i32) (result i32) {body} local.get 0)").repeat(6000);
+    let wasm = wat::parse_str(format!("(component (core module {functions}))")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // One process for each way: what one leaves would be there for the other. A start
+    // goes by the cache, a deploy without it.
+    let runtime = small_runtime();
+    let cache = ComponentCache::new(runtime.clone(), dir.path()).unwrap();
+    let before = resident();
+    let component = if deploy {
+        runtime.compile(&wasm).unwrap()
+    } else {
+        cache.get_or_compile(&wasm).unwrap()
+    };
+    let kept = resident().saturating_sub(before);
+    drop(component);
+    let artifact = runtime.precompile(&wasm).unwrap().len() as u64 / 1024;
+    assert!(
+        kept < 2 * artifact + 20 * 1024,
+        "{kept} KB kept after a compile whose result has {artifact} KB"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_start_gives_the_memory_of_its_compile_back() {
+    a_compile_gives_its_memory_back(false);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_deploy_gives_the_memory_of_its_compile_back() {
+    a_compile_gives_its_memory_back(true);
+}

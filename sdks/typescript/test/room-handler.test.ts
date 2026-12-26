@@ -113,3 +113,40 @@ test("an edge woken with sockets and a stored head still announces where its fir
         db.close();
     }
 });
+test("an edge ignores a range from before the one it has", () => {
+    db.install(":memory:");
+    try {
+        const edge = defineEdge(), all = { room: "tenant/pusher/r", lo: "0000000000000000", state: "active" };
+        const has = () => JSON.parse((db.query("SELECT config FROM wasmkeep_edge", []).values[0][0] as { val: string }).val).hi;
+        let said: { sockets?: number; later?: number } = {};
+        const fetch = (e: ReturnType<typeof defineEdge>, path: string, body: string) => {
+            const r = e.fetch!({ method: "POST", path, headers: { "x-wasmkeep-caller": "tenant/pusher/r" }, text: () => body, bytes: () => new TextEncoder().encode(body), json: <T>() => JSON.parse(body) as T });
+            assert(typeof r === "object" && !(r instanceof Uint8Array));
+            said = typeof r.body === "string" && r.body.startsWith("{") ? JSON.parse(r.body) : {};
+            return r.status;
+        };        edge.init!();
+        const give = (what: object) => fetch(edge, "/wasmkeep-edge/v1/range", JSON.stringify({ ...all, ...what }));
+        assert.equal(fetch(edge, "/wasmkeep-edge/v1/init", JSON.stringify({ ...all, by: 5 })), 200);
+        assert.equal(give({ hi: "8000000000000000", by: 9 }), 200);
+        assert.deepEqual(said, { sockets: 0 });
+        assert.equal(give({ by: 8 }), 200, "answered, and nothing done");
+        assert.deepEqual(said, { sockets: 0, later: 9 }, "which it says; a pusher before this reads the status only");
+        assert.equal(has(), "8000000000000000");
+        assert.equal(give({ hi: "4000000000000000", by: 9 }), 200, "the same change again");
+        assert.equal(has(), "4000000000000000");
+        assert.equal(give({}), 200, "from an SDK that sends none");
+        assert.equal(has(), undefined);
+        assert.equal(give({ by: -1 }), 400);
+        // An `init`: repeated, it changes nothing; from a pusher made anew it is a range.
+        const init = (what: object) => fetch(edge, "/wasmkeep-edge/v1/init", JSON.stringify({ ...all, ...what }));
+        assert.equal(give({ hi: "4000000000000000", by: 20 }), 200);
+        assert.equal(init({ by: 20 }), 200);
+        assert.equal(init({}), 200);
+        assert.equal(has(), "4000000000000000");
+        assert.equal(init({ by: 30 }), 200);
+        assert.equal(has(), undefined);
+    }
+    finally {
+        db.close();
+    }
+});

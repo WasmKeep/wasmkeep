@@ -424,6 +424,24 @@ async fn behaviour(sdk: &Sdk, wasm: &[u8]) {
             asked.check(route, &got, &(200, (*want).to_owned()));
         }
     }
+    // Two actors do not draw the same, from any source of the language: a component
+    // that is a snapshot of its runtime has the generator's state in it.
+    let mut drawn = Vec::new();
+    let actors: &[_] = if sdk.small { &[] } else { &["a", "b", "c"] };
+    for actor in actors {
+        let path = format!("/actor/counter/{actor}{prefix}/random");
+        let (status, body) = send(addr, "GET", &path).await;
+        assert_eq!(status, 200, "{lang}: random: {body}");
+        drawn.extend(body.split(' ').map(str::to_owned));
+    }
+    let all = drawn.len();
+    drawn.sort();
+    drawn.dedup();
+    assert_eq!(
+        drawn.len(),
+        all,
+        "{lang}: instances drew the same: {drawn:?}"
+    );
     // A failure the app does not catch is logged, not sent to the caller,
     // and the statement that failed left nothing.
     let got = send(addr, "GET", &at("fails")).await;

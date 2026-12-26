@@ -364,8 +364,10 @@ file. A rollback that would make a class more open (from a file's
 
 **The hold of a sharded map is lifted on purpose only** (from 0.20). While the current
 version has `WASMKEEP_SHARD_HOLD` in a class's configuration, a deploy or a rollback to a
-version that does not name it is refused, and changes nothing. Name it in the file that
-`config` gives, or pass `--lift-hold CLASS`
+version that does not name it is refused, and changes nothing. From 0.20.1 it must name every
+map that is held; 0.20.0 let one through that named another map, or fewer. Name them in the file that
+`config` gives, or pass `--lift-hold CLASS/MAP` for each that is to be lifted, or
+`--lift-hold CLASS` for all that the file does not name
 ([after a restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
 **Builds run commands from the file**, as yourself, as `make` or `npm

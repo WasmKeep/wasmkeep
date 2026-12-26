@@ -196,6 +196,44 @@ impl AppRef {
         Ok(notes)
     }
 
+    /// What a deploy says of the holds of sharded maps that were in lost configuration:
+    /// of the classes `lost`, or of all that it gives (`None`: the whole version is
+    /// lost).
+    pub(super) async fn lost_holds(
+        &self,
+        current: &Current,
+        changes: &Changes,
+        lost: Option<&[String]>,
+    ) -> Option<String> {
+        let given = || changes.classes.iter().flatten();
+        let mut with_shards = Vec::new();
+        match lost {
+            None => {
+                let of_maps = given().filter(|(_, wasm)| super::hold::has_shards(wasm));
+                with_shards.extend(of_maps.map(|(class, _)| class.as_str()));
+            }
+            Some(lost) => {
+                for class in lost.iter().filter(|c| *c != FRONT) {
+                    let of_map = match given().find(|(c, _)| c == class) {
+                        Some((_, wasm)) => super::hold::has_shards(wasm),
+                        // Gone with its class.
+                        None if changes.classes.is_some() => false,
+                        // Kept. One that cannot be read is told too.
+                        None => {
+                            let kept = format!("{}/{class}.wasm", current.version);
+                            let kept = self.get(&kept).await.ok().flatten();
+                            kept.is_none_or(|(wasm, _)| super::hold::has_shards(&wasm))
+                        }
+                    };
+                    if of_map {
+                        with_shards.push(class);
+                    }
+                }
+            }
+        }
+        super::hold::unknown(&with_shards)
+    }
+
     /// Whether `changes`, given to replace the version `current` names,
     /// whose manifest is lost, say enough to be a whole version (the
     /// module's list).

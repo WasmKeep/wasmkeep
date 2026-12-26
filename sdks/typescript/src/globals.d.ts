@@ -1,7 +1,13 @@
 // Web APIs actors can use on either engine: StarlingMonkey provides them,
 // src/text.ts installs UTF-8 versions where QuickJS lacks them, and
 // src/console.ts a `console` writing to stdout and stderr (WasmKeep logs
-// both, see --guest-log-rate).
+// both, see --guest-log-rate), and src/random.ts these two of `crypto`, from the
+// host. The names are the DOM's own, so that its types and these merge.
+interface Crypto {
+  getRandomValues<T extends ArrayBufferView>(array: T): T;
+  randomUUID(): `${string}-${string}-${string}-${string}-${string}`;
+}
+declare var crypto: Crypto;
 declare class TextEncoder {
   encode(input?: string): Uint8Array;
 }

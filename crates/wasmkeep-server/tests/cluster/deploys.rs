@@ -1832,7 +1832,25 @@ async fn a_lost_version_is_known_from_its_actors_alone() {
         .await;
     assert!(matches!(stopped, Err(DeployError::Stopped)), "{stopped:?}");
     assert!(said[1].contains("--assets"), "{said:?}");
+    // A class with the shards of a map: whether one was held is lost too.
+    let mut changes = give("d", &["c"]);
+    changes.classes = Some(vec![("d".into(), with_shards(counter_wasm()))]);
+    let stopped = app
+        .deploy_changes_with(&rt, changes, |diff| {
+            said = diff.lost.clone();
+            false
+        })
+        .await;
+    assert!(matches!(stopped, Err(DeployError::Stopped)), "{stopped:?}");
+    assert!(said[2].contains("sharded maps of d were held"), "{said:?}");
     assert_eq!(app.current().await.unwrap(), Some(first));
+}
+
+/// The component, with what one that has the shards of a map has in it.
+fn with_shards(wasm: &[u8]) -> Vec<u8> {
+    let name = b"wasmkeep_shard_ranges";
+    let len = u8::try_from(name.len()).unwrap();
+    [wasm, &[0, len + 1, len], name].concat()
 }
 
 /// Only a configuration of the current version is gone, and its manifest
@@ -1843,7 +1861,7 @@ async fn a_lost_version_is_known_from_its_actors_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_configuration_is_given_again_and_the_rest_kept() {
     use object_store::ObjectStoreExt as _;
-    use wasmkeep_server::apps::Changes;
+    use wasmkeep_server::apps::{Changes, DeployError};
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
     let rt = deploy_runtime();
@@ -1899,6 +1917,24 @@ async fn a_lost_configuration_is_given_again_and_the_rest_kept() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("the configuration of c is lost"), "{e}");
+    // Whether maps of the class were held is lost with it, if it can have any (the
+    // class that is kept below has none, and nothing is said of it).
+    let mut said = Vec::new();
+    let given = Changes {
+        classes: Some(vec![("c".into(), with_shards(counter_wasm()))]),
+        ..replace(vec![("c".into(), vars("A=1"))], &[])
+    };
+    let stopped = app
+        .deploy_changes_with(&rt, given, |diff| {
+            said = diff.lost.clone();
+            false
+        })
+        .await;
+    assert!(matches!(stopped, Err(DeployError::Stopped)), "{stopped:?}");
+    assert!(
+        matches!(&said[..], [line] if line.contains("sharded maps of c were held")),
+        "{said:?}"
+    );
     // The same again: the version is repaired, and stays.
     let same = app
         .deploy_changes(&rt, replace(vec![("c".into(), vars("A=1"))], &[]))

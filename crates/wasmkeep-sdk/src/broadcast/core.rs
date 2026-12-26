@@ -573,4 +573,4 @@ fn int(n: u64) -> Result<Value, String> {
 
 #[cfg(test)]
 #[path = "tests.rs"]
-mod tests;
+pub(super) mod tests;

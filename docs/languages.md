@@ -257,6 +257,30 @@ in another and is not in that list. It does not compare the functions inside a m
 those in the [tables of the clients](reference/api.md#the-clients). D and MoonBit have less:
 their rows in [the table](#which-language-to-use) say what.
 
+### Random numbers, and what a build freezes
+
+TypeScript and Python components are a snapshot: the build runs the code at the top of your modules,
+and every instance (each actor, each request of a front) starts from what it left. A number that is
+drawn there, the time, or an identifier made there is the same in all of them until the next build.
+**Draw and read the clock inside a handler.** The other languages take no snapshot: the top of a
+program runs when an instance starts.
+
+| Language | For ids, tokens and secrets | Two instances draw the same from |
+| --- | --- | --- |
+| Rust | `getrandom`, `rand::rng()`, `uuid` | - |
+| TypeScript | `crypto.randomUUID()`, `crypto.getRandomValues()` (on QuickJS from 0.20.1) | `Math.random()` on QuickJS before 0.20.1: **all of it, everywhere**. From 0.20.1 only what the top of a module drew |
+| Python | `secrets`, `uuid.uuid4()`, `os.urandom()` | A `random.Random()` made at the top of a module. `random.random()` and the like are right. `hash()` of a text is the same in every instance too |
+| Go, both compilers | `crypto/rand` | - |
+| C | `arc4random()`, `getentropy()` | `rand()` without `srand()`: C defines it so |
+| Zig | C's `arc4random()` | A generator to which you give a fixed seed |
+| D | C's `arc4random()` | `rand()`, as in C |
+| MoonBit | `wasi:random` (`@random.get_random_u64()`) | `Rand::chacha8()` of the core library, whose seed is fixed |
+
+`Math.random()` and Python's `random` are for sampling, spreading and waiting, never for a secret, in
+any engine. A test asks two instances of each of these languages for numbers from the sources in the
+second column (in Rust from the seeds of the standard hash maps), and from `Math.random()`, Python's `random` and Go's `math/rand`. Not tried: C#, Blood
+and Goose.
+
 ## Component sizes
 
 The same counter, as built by each example's `build.sh` (sizes on disk; see
@@ -305,8 +329,7 @@ Web APIs below, or spends milliseconds computing in JavaScript per event.
 
 What does not work, or works differently, on QuickJS:
 
-- **Fewer Web APIs.** QuickJS has no `URL`, `URLSearchParams`, `crypto`
-  (`getRandomValues`, `randomUUID`), `fetch`, `Headers`, `Request`,
+- **Fewer Web APIs.** QuickJS has no `URL`, `URLSearchParams`, `fetch`, `Headers`, `Request`,
   `Response`, streams, `Blob`, `AbortController`, `setTimeout` or
   `structuredClone`; StarlingMonkey has all of these. Neither has `Intl`.
   Code or npm packages that use them fail at build time (during
@@ -322,6 +345,10 @@ What does not work, or works differently, on QuickJS:
   (`log`, `info`, `debug`) or stderr (`warn`, `error`), as StarlingMonkey's
   does; objects are shown as JSON. WasmKeep logs both
   ([what actors print](monitoring.md#what-actors-print)).
+- **`crypto` is two functions, from the SDK,** `getRandomValues` and `randomUUID`, with the host's
+  randomness; there is no `crypto.subtle`. `Math.random` is the SDK's too, seeded by the host in each
+  instance ([why](#random-numbers-and-what-a-build-freezes)). It takes about 0.5 µs, the engine's own
+  0.05.
 - **`TextEncoder` and `TextDecoder` come from the SDK**, UTF-8 only and
   without streaming `decode`. The SDK installs them when the engine lacks
   them, so the same code runs on both engines.

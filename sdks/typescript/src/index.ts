@@ -26,6 +26,7 @@
 // First: installs TextEncoder/TextDecoder on engines without them (QuickJS).
 import "./text";
 import "./console";
+import { wake } from "./random";
 import { explainMissing } from "./engines";
 import { describeError } from "./errors";
 import * as wkAlarms from "wasmkeep:actor/alarms@0.2.0";
@@ -169,6 +170,7 @@ export function exportsFor(definition: ActorDefinition) {
   return {
     // A thrown string is the WIT `result` error (shown in the host's logs).
     onInit(): void {
+      wake();
       try {
         definition.init?.();
       } catch (e) {
@@ -176,6 +178,7 @@ export function exportsFor(definition: ActorDefinition) {
       }
     },
     onAlarm(): void {
+      wake();
       try {
         definition.alarm?.();
       } catch (e) {
@@ -183,6 +186,7 @@ export function exportsFor(definition: ActorDefinition) {
       }
     },
     onWebsocketOpen(conn: bigint, path: string): void {
+      wake();
       const { open, message } = definition.websocket ?? {};
       if (!open && !message) throw "this actor takes no WebSockets";
       let accepted: boolean | void = true;
@@ -194,6 +198,7 @@ export function exportsFor(definition: ActorDefinition) {
       if (accepted === false) throw "refused";
     },
     onWebsocketMessage(conn: bigint, msg: { tag: "text"; val: string } | { tag: "binary"; val: Uint8Array }): void {
+      wake();
       try {
         definition.websocket?.message?.(conn, msg.tag === "text" ? msg.val : own(msg.val));
       } catch (e) {
@@ -201,6 +206,7 @@ export function exportsFor(definition: ActorDefinition) {
       }
     },
     onWebsocketClose(conn: bigint, code: number, reason: string): void {
+      wake();
       try {
         definition.websocket?.close?.(conn, code, reason);
       } catch (e) {
@@ -209,6 +215,7 @@ export function exportsFor(definition: ActorDefinition) {
     },
     incomingHandler: {
       handle(request: IncomingRequest, out: ResponseOutparam): void {
+        wake();
         const req = toRequest(request);
         let response: ActorResponse;
         try {

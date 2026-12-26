@@ -65,6 +65,10 @@ what it imports in. Pure-Python packages installed in the same environment
 are bundled too. The last line of `app.py` is what the component exports:
 keep it at module level.
 
+The code at the top of your modules runs once, at the build, and every actor and request starts from
+what it left. **Make ids, tokens, times and a `random.Random()` of your own in a handler:** made at the
+top, they are the same everywhere. For a secret use `secrets`.
+
 The other hooks, all optional:
 
 ```python

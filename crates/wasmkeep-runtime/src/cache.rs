@@ -143,7 +143,10 @@ impl ComponentCache {
             self.prune(&dir);
         }
         // What was just compiled, not the file: nothing to check again.
-        self.deserialize(&artifact)
+        let component = self.deserialize(&artifact);
+        drop(artifact);
+        crate::memory::trim_after_compile();
+        component
     }
 
     fn prune(&self, dir: &checked::Dir) {

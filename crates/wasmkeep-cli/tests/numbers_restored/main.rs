@@ -12,6 +12,7 @@ mod skips;
 #[path = "../support/mod.rs"]
 mod support;
 
+mod groups;
 mod queues;
 mod rooms;
 mod trees;
@@ -69,7 +70,7 @@ impl App {
         let dir = tempfile::tempdir().unwrap();
         Self::deploy(&live, classes, front);
         let addr = support::picked_port();
-        let node = Self::node(&live, dir.path(), addr);
+        let node = Self::node(&live, dir.path(), addr, BUCKET[1]);
         Self {
             live,
             dir,
@@ -90,16 +91,16 @@ impl App {
         done(&deploy.output().unwrap());
     }
 
-    fn node(live: &S3, dir: &std::path::Path, addr: std::net::SocketAddr) -> Child {
+    fn node(live: &S3, dir: &std::path::Path, addr: std::net::SocketAddr, bucket: &str) -> Child {
         let log = dir.join("node.log");
+        let data = dir.join(bucket.rsplit('/').next().unwrap());
         let mut node = command(live)
-            .args(["serve", "--app", "acme/shop"])
-            .args(BUCKET)
+            .args(["serve", "--app", "acme/shop", "--bucket", bucket])
             .args(["--listen", &addr.to_string(), "--node-id", "a"])
             .args(["--advertise", &format!("http://{addr}")])
             .args(["--cluster-plaintext", "accept", "--blob-links", "node"])
             .arg("--data-dir")
-            .arg(dir.join("a"))
+            .arg(data)
             .stderr(std::fs::File::create(&log).unwrap())
             .stdout(Stdio::null())
             .env("RUST_LOG", "info")
@@ -125,7 +126,13 @@ impl App {
     /// The node dies and comes back: every actor starts again.
     fn restart(&mut self) {
         self.kill();
-        self.node = Self::node(&self.live, self.dir.path(), self.addr);
+        self.node = Self::node(&self.live, self.dir.path(), self.addr, BUCKET[1]);
+    }
+
+    /// Another node serves the app that is in `bucket`.
+    fn serve_from(&mut self, bucket: &str) {
+        self.kill();
+        self.node = Self::node(&self.live, self.dir.path(), self.addr, bucket);
     }
 
     /// The status and the body, asked again while the answer is `502`, `503` or none.
@@ -158,6 +165,18 @@ impl App {
             .output()
             .unwrap();
         done(&output);
+    }
+
+    fn delete(&self, actor: &str) {
+        let mut delete = command(&self.live);
+        delete.args(["actor", "delete", actor, "--app", "acme/shop"]);
+        // The actors that it names stay.
+        delete.args(
+            actor
+                .starts_with("directory/")
+                .then_some("--accept-orphans"),
+        );
+        done(&delete.args(BUCKET).output().unwrap());
     }
 }
 

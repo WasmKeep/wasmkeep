@@ -61,15 +61,24 @@ pub(crate) fn counts_on<S: Sql>(
     raise: impl FnOnce(&mut S, i64) -> Result<(), String>,
 ) -> Result<(), String> {
     let Some(own) = own else { return Ok(()) };
-    let q = "SELECT own FROM wasmkeep_life WHERE pattern = ?1";
-    let rows = db.query(q, &[Value::from(pattern)])?;
-    let stored = rows.first().and_then(|r| r.first()).and_then(Value::as_str);
-    if stored == Some(own) {
+    let stored = stored(db, pattern)?;
+    if stored.as_deref() == Some(own) {
         return Ok(());
     }
-    if put_back(stored, own) {
+    if put_back(stored.as_deref(), own) {
         raise(db, i64::try_from(clock(now_ms)).unwrap_or(i64::MAX))?;
     }
+    is(db, pattern, own)
+}
+/// Whose `pattern`'s rows are.
+pub(crate) fn stored(db: &mut impl Sql, pattern: &str) -> Result<Option<String>, String> {
+    let q = "SELECT own FROM wasmkeep_life WHERE pattern = ?1";
+    let rows = db.query(q, &[Value::from(pattern)])?;
+    let own = rows.first().and_then(|r| r.first()).and_then(Value::as_str);
+    Ok(own.map(str::to_owned))
+}
+/// They are `own`'s from now on.
+pub(crate) fn is(db: &mut impl Sql, pattern: &str, own: &str) -> Result<(), String> {
     db.exec(
         "INSERT OR REPLACE INTO wasmkeep_life (pattern, own) VALUES (?1, ?2)",
         &[Value::from(pattern), Value::from(own)],

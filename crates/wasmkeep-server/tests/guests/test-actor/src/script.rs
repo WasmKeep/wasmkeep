@@ -208,6 +208,11 @@ pub fn serve(request: &IncomingRequest, out: ResponseOutparam, route: &str, url:
             let a = actors::self_address();
             format!("{}/{}/{}", a.tenant, a.class, a.name)
         }
+        // What the language draws from: another instance draws others.
+        "random" => {
+            use std::hash::{BuildHasher, RandomState};
+            RandomState::new().hash_one(1).to_string()
+        }
         "env" => env::get("NOT_SET").unwrap_or_else(|| "none".into()),
         "many" => {
             let kilobyte = params![vec![1_u8; 1000]];

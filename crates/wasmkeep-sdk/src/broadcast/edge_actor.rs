@@ -23,6 +23,15 @@ struct Config {
     drain: bool,
     cap: u64,
     head: Option<Position>,
+    /// The pusher's counter when it gave this; 0 from an SDK before 0.20.1.
+    by: u64,
+}
+impl Config {
+    /// Sent before the pusher moved, or by one that did not know yet that it was put
+    /// back: a later one gave another range since.
+    fn is_before(&self, has: &Config) -> bool {
+        self.by > 0 && self.by < has.by
+    }
 }
 fn config(body: &str) -> Result<Config, String> {
     let j = crate::json::parse_unique(body).ok_or("invalid config")?;
@@ -75,6 +84,11 @@ fn config(body: &str) -> Result<Config, String> {
         drain,
         cap,
         head,
+        by: if j.get("by").is_some() {
+            super::edge::number(&j, "by")?
+        } else {
+            0
+        },
     })
 }
 fn load() -> Result<Option<Config>, String> {
@@ -253,7 +267,18 @@ impl http::Guest for EdgeActor {
                                 (Some(_), None) => false,
                             }
                     });
-                let active = if !init || old.is_none() {
+                if let Some(old) = old.as_ref().filter(|old| next.is_before(old)) {
+                    // Nothing done: the pusher goes on from above that number.
+                    return Ok(format!(
+                        "{{\"sockets\":{},\"later\":{}}}",
+                        crate::websockets::connections().len(),
+                        old.by
+                    ));
+                }
+                // An `init` that is repeated changes nothing. One from a later number is
+                // from a pusher that knows nothing of this edge.
+                let takes = !init || old.as_ref().is_none_or(|old| old.by < next.by);
+                let active = if takes {
                     storage::exec_durable("INSERT INTO wasmkeep_edge(id,config) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET config=excluded.config",&[body.into()]).map_err(|e|e.to_string())?;
                     next
                 } else {
@@ -263,14 +288,14 @@ impl http::Guest for EdgeActor {
                     if let Some(h) = active.head {
                         e.stored(h);
                     }
-                    if !init && widened {
+                    if takes && widened {
                         e.widen(
                             active.lo,
                             active.hi,
                             &crate::websockets::connections(),
                             &mut HostSockets,
                         );
-                    } else if !init {
+                    } else if takes {
                         e.range(
                             active.lo,
                             active.hi,
@@ -313,5 +338,21 @@ impl http::Guest for EdgeActor {
                 e.as_bytes(),
             ),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // test code
+
+    /// The counter of the pusher that gave a range orders them; an older SDK sends none.
+    #[test]
+    fn a_range_from_before_the_one_an_edge_has_is_told() {
+        let given = |by: &str| {
+            let rest = r#""room":"t/pusher/r","lo":"0000000000000000","state":"active"}"#;
+            super::config(&format!("{{{by}{rest}")).unwrap()
+        };
+        let (five, nine, none) = (given(r#""by":5,"#), given(r#""by":9,"#), given(""));
+        assert!(five.is_before(&nine) && !nine.is_before(&five) && !nine.is_before(&nine));
+        assert!(!none.is_before(&nine) && !five.is_before(&none));
     }
 }

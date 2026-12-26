@@ -63,6 +63,7 @@ reduce allocator retention at the cost of contention.
 sessions and trims at half the peak since the previous trim, or at zero.
 Calls are serialized, run on a blocking worker, and are separated by at
 least 60 seconds after completion. `0` disables trimming. Steady busy
-activity does not trigger trimming on a timer. See [socket limits](reference/socket-limits.md#room-memory-after-clients-leave)
+activity does not trigger trimming on a timer. After it has compiled a component, at a start
+without its cache or at a deploy, a node trims at once, whatever this says. See [socket limits](reference/socket-limits.md#room-memory-after-clients-leave)
 and [allocator metrics](monitoring.md). These controls have no RSS target;
 patched workstation runs paged and fleet measurement remains pending.

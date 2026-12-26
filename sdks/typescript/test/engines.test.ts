@@ -7,7 +7,7 @@ import { engineHint, explainMissing, missingOnQuickjs } from "../src/engines";
 
 test("a ReferenceError for a global QuickJS lacks names the engine that has it", () => {
   assert.equal(missingOnQuickjs("URL is not defined"), "URL");
-  assert.equal(missingOnQuickjs("Error: crypto is not defined\n    at <anonymous>"), "crypto");
+  assert.equal(missingOnQuickjs("Error: structuredClone is not defined\n    at <anonymous>"), "structuredClone");
   assert.equal(
     explainMissing("fetch is not defined"),
     `fetch is not defined (${engineHint("fetch")})`,
