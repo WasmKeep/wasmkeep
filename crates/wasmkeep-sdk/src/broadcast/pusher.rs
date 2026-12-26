@@ -382,7 +382,8 @@ pub mod handler {
             body: name.into_bytes(),
         };
         let mut answers = vec![];
-        for some in edges.chunks(32) {
+        // As many as one batch of calls takes.
+        for some in edges.chunks(16) {
             let calls: Vec<_> = some.iter().map(|e| (e.clone(), request.clone())).collect();
             let answered = crate::calls::call_many(&calls);
             answers.extend(some.iter().zip(answered).map(|(edge, answer)| {

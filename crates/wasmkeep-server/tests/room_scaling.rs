@@ -501,6 +501,39 @@ async fn room_relays_grow_deliver_and_retire() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // An edge that a relay feeds takes orders from the pusher still: one client is
+    // disconnected (#1119), and the others read on.
+    let url = format!("ws://{addr}/r5/join?c=leaver&e=1&n={head}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut leaver = loop {
+        if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await
+            && let Some(Ok(Message::Text(t))) = ws.next().await
+            && t.contains("ready")
+        {
+            break ws;
+        }
+        assert!(Instant::now() < deadline, "the leaver does not get in");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let relays = relay_state(addr).await[1];
+    assert!(relays > 0, "the edges are fed by relays");
+    let (status, said) = through_front(addr, "/r5/disconnect?c=leaver").await;
+    assert_eq!((status, said.as_str()), (200, "1,0"));
+    let code = loop {
+        if let Message::Close(Some(close)) = frame(&mut leaver).await {
+            break u16::from(close.code);
+        }
+    };
+    assert_eq!(code, 4403);
+    head = relay_publish(addr).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while clients
+        .iter()
+        .any(|(n, _, _)| n.load(Ordering::SeqCst) < head)
+    {
+        assert!(Instant::now() < deadline, "the others read on");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     while clients.len() > 1 {
         let (_, stop, task) = clients.pop().unwrap();
         let _ = stop.send(());

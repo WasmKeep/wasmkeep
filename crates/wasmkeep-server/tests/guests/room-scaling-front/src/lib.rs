@@ -78,6 +78,13 @@ impl http::Guest for Front {
             http::respond_with(out, &r);
             return;
         }
+        if let Some(client) = path.strip_prefix("/disconnect?c=") {
+            let done = room.disconnect(client);
+            return match done.map(|d| format!("{},{}", d.closed, d.moved)) {
+                Ok(s) => http::respond(out, 200, "text/plain", s.as_bytes()),
+                Err(e) => http::respond(out, 503, "text/plain", e.as_bytes()),
+            };
+        }
         let result: Result<String, String> = match path.as_str() {
             "/publish" => room
                 .publish(&[Publish {

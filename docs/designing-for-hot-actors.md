@@ -471,8 +471,9 @@ separate workload, not evidence for this pattern's capacity.
 
 1. **First let your front refuse the client:** at the join, at the history and at the publish. Whoever is closed
    joins again, and an edge asks nobody.
-2. Then call `disconnect` with the name that the client joined under, from the front or an actor. Every SDK has it
-   ([the names](reference/api.md#big-rooms)):
+2. Then call `disconnect` with the name that your front gave to `join`, from the front or an actor. Every SDK has it
+   ([the names](reference/api.md#big-rooms)). A front that joins by the id of a session, or writes the edge's path
+   itself, must give the same name here: another one is answered `closed: 0`, which is no error.
 
 ```rust
 let done = room::Client::new("room/lobby").disconnect("ann")?;   // closed: 2, moved: 0
@@ -491,7 +492,9 @@ For 30 s the edge also refuses the client, for a join that your front had allowe
 memory: **an edge that moves, restarts or dies in those seconds forgets it, so where it matters, call `disconnect`
 again after 30 s.** Somebody whom you let in again at once waits that long at most.
 
-From outside there is no way to this call. Only the app's front and actors can make it, as they can publish.
+From outside there is no way to this call. Only the app's front and actors can make it, as they can publish. If a
+button of your page leads to it ("sign out everywhere"), limit how often: each call can send a whole edge through
+your front again.
 
 ### From TypeScript's own classes
 

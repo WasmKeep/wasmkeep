@@ -206,13 +206,18 @@ impl http::Guest for EdgeActor {
                 return Ok("{}".into());
             }
             if path == "/wasmkeep-edge/v1/disconnect" {
+                let ids = crate::websockets::connections();
                 let Some(old) = old else {
-                    return Err("unknown edge".into());
+                    // Without a range it lets nobody in: there is nobody to close.
+                    return if ids.is_empty() {
+                        Ok("{\"closed\":0,\"moved\":0}".into())
+                    } else {
+                        Err("unknown edge".into())
+                    };
                 };
                 if old.room != caller {
                     return Err("forbidden".into());
                 }
-                let ids = crate::websockets::connections();
                 let (closed, moved) = EDGE.with_borrow_mut(|e| {
                     e.disconnect(body, crate::now_ms(), &ids, &mut HostSockets)
                 });

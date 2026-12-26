@@ -33,6 +33,15 @@ fn guest() -> Vec<u8> {
 }
 impl Node {
     async fn start(data: &Path, group: &[u8], idle: Duration, access: Access) -> Self {
+        Self::configured(data, group, idle, access, "").await
+    }
+    async fn configured(
+        data: &Path,
+        group: &[u8],
+        idle: Duration,
+        access: Access,
+        config: &str,
+    ) -> Self {
         let directory = guests::build_guest(
             "../../examples/sharded-kv/directory",
             "sharded_kv_directory",
@@ -44,6 +53,8 @@ impl Node {
         let mut classes = vec![];
         for class in ["room", "pusher", "edge", "relay", "directory"] {
             cfg.access.set(class, access);
+            let vars = wasmkeep_server::env::parse(config).unwrap();
+            cfg.config.insert(class.into(), vars);
             let wasm = if class == "directory" {
                 &directory[..]
             } else {
@@ -311,6 +322,21 @@ async fn a_pusher_that_knows_no_edge_asks_where_the_directory_sends_the_client()
     node.ask("/r6/forget-edges?room=quiet").await;
     assert_eq!(node.disconnect("ann").await.unwrap(), "1,0");
     assert_eq!(ann.closed().await, 4403);
+    node.stop().await;
+}
+
+/// A room with a fixed list of edges asks each of them: no map says who is where.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_edge_of_a_fixed_list_is_asked() {
+    let data = tempfile::tempdir().unwrap();
+    let list: Vec<_> = (0..16).map(|i| format!("edge/{{name}}-{i}")).collect();
+    let config = format!("EDGES={}", list.join(","));
+    let node = Node::configured(data.path(), &released(), LONG, Access::Internal, &config).await;
+    // Before the pusher's round made them, and after.
+    assert_eq!(node.disconnect("ann").await.unwrap(), "0,0");
+    node.publish().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(node.disconnect("ann").await.unwrap(), "0,0");
     node.stop().await;
 }
 
