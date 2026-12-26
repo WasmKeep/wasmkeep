@@ -49,12 +49,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::json::{self, Json};
 
 /// The form of the lines that `wasmkeep test-kit` speaks.
 const FORM: u64 = 1;
+const MISFIT: &str =
+    "this SDK and the wasmkeep command do not fit each other: use the same version";
+const ENDED: &str = "the test kit ended: its log is above";
+/// How long a request may take, whatever comes of it, and how long the same is sent again.
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// The node dies before the write is in the bucket: nothing is left of it.
 #[derive(Debug, Clone, Copy)]
@@ -143,7 +148,7 @@ impl Kit {
         let read = self.said.read_line(&mut line);
         json::parse(line.trim())
             .filter(|_| read.is_ok())
-            .unwrap_or_else(|| panic!("the test kit ended: its log is above"))
+            .unwrap_or_else(|| panic!("{ENDED}"))
     }
 
     /// The answer to one request.
@@ -181,9 +186,12 @@ impl TestApp {
     /// The app does not build or start, or there is no `wasmkeep` command: this is for tests.
     #[must_use]
     pub fn start(project: impl Into<Project>) -> Self {
-        let project = project.into();
-        let program = std::env::var_os("WASMKEEP_BIN").unwrap_or_else(|| "wasmkeep".into());
-        let mut process = Command::new(&program)
+        let named = std::env::var_os("WASMKEEP_BIN").filter(|named| !named.is_empty());
+        Self::of(&named.unwrap_or_else(|| "wasmkeep".into()), &project.into())
+    }
+
+    fn of(program: &std::ffi::OsStr, project: &Project) -> Self {
+        let mut process = Command::new(program)
             .args(["test-kit", "--project"])
             .arg(&project.path)
             .args(
@@ -216,10 +224,7 @@ impl TestApp {
         let first = kit.line();
         let ready = first.get("ready");
         let form = ready.and_then(|r| r.get("form")).and_then(Json::as_count);
-        assert!(
-            form == Some(FORM),
-            "this SDK and the wasmkeep command do not fit each other: use the same version"
-        );
+        assert!(form == Some(FORM), "{MISFIT}");
         let url = ready.and_then(|r| r.get("url")).and_then(Json::as_str);
         Self {
             url: url.unwrap_or_default().to_owned(),
@@ -267,7 +272,7 @@ impl TestApp {
         deaths.map_or(0, <[Json]>::len)
     }
 
-    /// A GET of this path.
+    /// A GET of this path, sent as its [`Request`] says: once, or until it is answered.
     pub fn get(&self, path: &str) -> Request<'_> {
         self.request("GET", path)
     }
@@ -325,33 +330,20 @@ impl Drop for Quiet {
 
 impl Drop for TestApp {
     fn drop(&mut self) {
-        let failing = std::thread::panicking();
-        let status = (!IN_A_CASE.get()).then(|| self.status()).flatten();
-        let armed = status
-            .as_ref()
-            .and_then(|s| s.get("armed")?.get("actor")?.as_str());
-        let armed = armed.filter(|_| !failing).map(str::to_owned);
-        if failing {
-            let stalls = status
-                .and_then(|s| s.get("stalls")?.as_count())
-                .unwrap_or(0);
-            if stalls > 0 {
-                eprintln!(
-                    "note: this machine stood still, or was too busy, {stalls} times during this \
-                     test, for longer than a node's lease. The failure may come from that alone: run \
-                     it again"
-                );
-            }
-        }
+        // A test that would pass: whether it tested what it was to.
+        let asked = !IN_A_CASE.get() && !std::thread::panicking();
+        let status = asked.then(|| self.status());
         let kit = self.kit.get_mut().unwrap_or_else(PoisonError::into_inner);
         // The end of its input ends the kit, and its node.
         drop(kit.input.take());
         let _ = kit.process.wait();
-        assert!(
-            armed.is_none(),
-            "the node was to die at a write of {}, and that actor saved nothing since",
-            armed.unwrap_or_default()
-        );
+        let Some(status) = status else { return };
+        let Some(status) = status else {
+            panic!("{ENDED}")
+        };
+        if let Some(actor) = status.get("armed").and_then(|a| a.get("actor")?.as_str()) {
+            panic!("the node was to die at a write of {actor}, and that actor saved nothing since");
+        }
     }
 }
 
@@ -369,31 +361,40 @@ impl Drop for TestApp {
 /// same in each run, or nothing. If the machine stood still, or was too busy, meanwhile, the
 /// run is made again; the third time it says so, and nothing of the app.
 pub fn every_death(project: impl Into<Project>, test: impl Fn(&TestApp)) {
-    let app = TestApp::start(project);
+    every_death_of(TestApp::start(project), test);
+}
+
+fn every_death_of(app: TestApp, test: impl Fn(&TestApp)) {
     // The last case can end without its death.
     let _quiet = Quiet::new();
     let mut said = app.told(r#"{"do":"case"}"#);
     while said.get("case").is_some_and(|case| *case != Json::Null) {
         let ran = catch_unwind(AssertUnwindSafe(|| test(&app)));
-        said = match ran {
-            Ok(()) => app.told(r#"{"do":"case"}"#),
-            Err(why) => {
-                let said = app.told(r#"{"do":"case","failed":true}"#);
-                if let Some(place) = said.get("failed").and_then(Json::as_str) {
-                    eprintln!("every_death: {place}");
-                    drop(app);
-                    resume_unwind(why);
-                }
-                said
-            }
-        };
+        said = app.told(match ran {
+            Ok(()) => r#"{"do":"case"}"#,
+            Err(_) => r#"{"do":"case","failed":true}"#,
+        });
         if let Some(why) = said.get("says").and_then(Json::as_str) {
-            panic!("every_death: {why}");
+            panic!("{why}");
         }
+        let Err(wrong) = ran else { continue };
+        if let Some(place) = said.get("failed").and_then(Json::as_str) {
+            eprintln!("test kit: {place}");
+            drop(app);
+            resume_unwind(wrong);
+        }
+        // It is made again, or the kit has no word for it.
+        assert!(
+            said.get("case").is_some_and(|case| *case != Json::Null),
+            "{MISFIT}"
+        );
     }
+    let Some(deaths) = said.get("deaths").and_then(Json::as_count) else {
+        panic!("{MISFIT}");
+    };
     assert!(
-        said.get("deaths").and_then(Json::as_count) > Some(0),
-        "every_death: the app saved nothing in this test, so no node died"
+        deaths > 0,
+        "the app saved nothing in this test, so no node died"
     );
 }
 
@@ -425,12 +426,13 @@ impl Request<'_> {
     /// # Panics
     /// None came in a minute.
     pub fn send_until_answered(self) -> Response {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         loop {
             match self.clone().send() {
                 Ok(answer) => return answer,
-                Err(e) => assert!(started.elapsed() < Duration::from_secs(60), "{e}"),
+                Err(e) => assert!(started.elapsed() < MINUTE, "{e}"),
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -442,8 +444,9 @@ impl Request<'_> {
     pub fn send(self) -> Result<Response, NoAnswer> {
         let host = self.app.url.trim_start_matches("http://");
         let ask = || -> std::io::Result<Vec<u8>> {
+            let end = Instant::now() + MINUTE;
             let mut stream = TcpStream::connect(host)?;
-            stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+            stream.set_write_timeout(Some(MINUTE))?;
             let head = format!(
                 "{} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n{}\r\n",
                 self.line,
@@ -453,8 +456,18 @@ impl Request<'_> {
             stream.write_all(head.as_bytes())?;
             stream.write_all(&self.body)?;
             let mut raw = Vec::new();
-            stream.read_to_end(&mut raw)?;
-            Ok(raw)
+            let mut some = [0; 8192];
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                stream.set_read_timeout(Some(left))?;
+                match stream.read(&mut some)? {
+                    0 => return Ok(raw),
+                    n => raw.extend_from_slice(some.get(..n).unwrap_or_default()),
+                }
+            }
         };
         let raw = ask().map_err(|e| NoAnswer(e.to_string()))?;
         Response::read(&raw).ok_or_else(|| NoAnswer("the connection ended before it".into()))
@@ -574,5 +587,77 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n";
         assert_eq!(Response::read(chunks).unwrap().text(), "hello");
         assert_eq!(Response::read(&chunks[..chunks.len() - 6]), None);
+    }
+
+    /// What every SDK's kit is asked, where a real node cannot be brought to it
+    /// (sdks/test-kit-story.txt; the rest is in examples/orders/tests/story.rs).
+    #[cfg(unix)]
+    mod story {
+        use super::*;
+
+        fn sdks() -> PathBuf {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdks")
+        }
+
+        fn fake(project: &str) -> TestApp {
+            let program = sdks().join("test-kit-fake.py");
+            TestApp::of(program.as_os_str(), &Project::at(project).value("A", "x=y"))
+        }
+
+        /// What is said by a test that fails.
+        fn fails(test: impl FnOnce()) -> String {
+            let wrong = catch_unwind(AssertUnwindSafe(test)).unwrap_err();
+            let text = wrong.downcast_ref::<String>().cloned();
+            let text = text.or_else(|| wrong.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+            format!("fails: {}", text.unwrap())
+        }
+
+        fn is(told: &[String], name: &str) {
+            let story = std::fs::read_to_string(sdks().join("test-kit-story.txt")).unwrap();
+            let part = story.split_once(&format!("\n[{name}]\n")).unwrap().1;
+            let part: Vec<&str> = part.lines().take_while(|l| !l.is_empty()).collect();
+            assert_eq!(told, part, "{name}");
+        }
+
+        #[test]
+        fn without_the_command() {
+            let app = || drop(TestApp::of("/nowhere/wasmkeep".as_ref(), &Project::at("p")));
+            let said = fails(app);
+            is(
+                &[said.split(" (here").next().unwrap().to_owned()],
+                "without the command",
+            );
+        }
+
+        #[test]
+        fn an_answer_that_does_not_come_whole() {
+            let app = fake("plain");
+            let mut told = Vec::new();
+            for path in ["refused", "cut"] {
+                let get = app.get(&format!("/{path}"));
+                let once = get.clone().send();
+                let once = once.map_or("no answer".to_owned(), |r| r.text());
+                told.push(format!("{path}, once: {once}"));
+                let text = get.send_until_answered().text();
+                told.push(format!("{path}, until answered: {}", text.trim_end()));
+            }
+            let echo = app.post("/echo").body([0, 0xff, 0x41]).send().unwrap();
+            let hex: String = echo.body().iter().map(|b| format!("{b:02x}")).collect();
+            told.push(format!("echo: {hex}"));
+            told.push(format!("deaths: {}", app.deaths()));
+            is(&told, "an answer that does not come whole (plain)");
+        }
+
+        #[test]
+        fn a_test_that_would_pass() {
+            let said = fails(|| fake("plain").node_dies(After::Save("orders/main")));
+            is(&[said], "a forgotten last step (plain)");
+            let said = fails(|| drop(fake("gone")));
+            is(&[said], "a kit that cannot be asked (gone)");
+            let said = fails(|| every_death_of(fake("no-count"), |_| {}));
+            is(&[said], "every death, without a count (no-count)");
+            let said = fails(|| every_death_of(fake("plain"), |_| panic!("the test")));
+            is(&[said], "every death, no word on a failure (plain)");
+        }
     }
 }

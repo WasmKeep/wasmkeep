@@ -230,7 +230,7 @@ Examples: [counter](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-
 ## Tests in which a node dies
 
 [`test_kit.zig`](test_kit.zig) runs your project on a real node, in `zig test`, and kills the node
-before or after a save of an actor that you name: `App.start`, `nodeDies`, `sendUntilAnswered`,
+before or after a save of an actor that you name: `withApp`, `nodeDies`, `sendUntilAnswered`,
 and `everyDeath`, which tries each. It is for your machine, not for a component, and a module of
 its own: `zig test --dep test_kit -Mroot=deaths.zig -Mtest_kit=PATH/test_kit.zig`. See
 [test what a death leaves](../../docs/build/testing.md).

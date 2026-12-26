@@ -40,6 +40,9 @@ __all__ = ["NoAnswer", "Response", "TestApp", "every_death"]
 
 # The form of the lines that `wasmkeep test-kit` speaks.
 _FORM = 1
+_MISFIT = "this SDK and the wasmkeep command do not fit each other: use the same version"
+# How long a request may take, whatever comes of it, and how long the same is sent again.
+_MINUTE = 60
 
 
 class NoAnswer(Exception):
@@ -97,12 +100,11 @@ class TestApp:
                 f"the test kit needs the wasmkeep command, on PATH or named by WASMKEEP_BIN (here {program}): {e}"
             ) from e
         self._asking = threading.Lock()
+        self._closed = False
         try:
             ready = self._line().get("ready", {})
             if ready.get("form") != _FORM:
-                raise RuntimeError(
-                    "this SDK and the wasmkeep command do not fit each other: use the same version"
-                )
+                raise RuntimeError(_MISFIT)
         except BaseException:
             self._end()
             raise
@@ -130,6 +132,7 @@ class TestApp:
 
     def _end(self) -> None:
         # The end of its input ends the kit, and its node.
+        self._closed = True
         try:
             self._kit.stdin.close()
         except OSError:
@@ -141,32 +144,30 @@ class TestApp:
         return self
 
     def __exit__(self, kind, error, trace) -> None:
-        try:
-            status = self._ask(do="status")
-        except Exception:
-            status = {}
-        self._end()
-        if kind is not None:
-            if status.get("stalls"):
-                print(
-                    f"note: this machine stood still, or was too busy, {status['stalls']} times during this test, "
-                    "for longer than a node's lease. The failure may come from that alone: run it again",
-                    file=sys.stderr,
-                )
-        elif status.get("armed"):
-            raise AssertionError(
-                f"the node was to die at a write of {status['armed']['actor']}, and that actor saved nothing since"
-            )
+        if kind is None:
+            self.close()
+        else:
+            self._end()
 
     def close(self) -> None:
-        """Ends the app, without a look at a death that did not come: `with` has one."""
-        self._end()
+        """Ends the app, as `with` does. Raises `AssertionError` if a death that was asked for
+        has not come: the test would have tested nothing."""
+        if self._closed:
+            return
+        try:
+            armed = self._ask(do="status").get("armed")
+        finally:
+            self._end()
+        if armed:
+            raise AssertionError(
+                f"the node was to die at a write of {armed['actor']}, and that actor saved nothing since"
+            )
 
     def node_dies(self, *, before: Optional[str] = None, after: Optional[str] = None, actor: str) -> None:
         """Kills the node at the next durable write of `actor` (`orders/main`), once: with
         `before="save"` nothing of it is left, and with `after="save"` it is kept, and nobody
         hears of it. The next node starts by itself, with an empty disk. A death that has not
-        come when `with` ends the app fails the test: it would have tested nothing."""
+        come when the app ends, by `with` or `close`, fails the test: it would have tested nothing."""
         if (before == "save") == (after == "save"):
             raise TypeError('node_dies takes before="save" or after="save"')
         self._ask(do="die", at="before-save" if before else "after-save", actor=actor)
@@ -190,15 +191,31 @@ class TestApp:
     def send(
         self, method: str, path: str, body: Union[bytes, str] = b"", headers: Optional[Mapping[str, str]] = None
     ) -> Response:
-        """Any request, once: raises `NoAnswer` when the node dies. What was asked for may have
-        happened."""
-        connection = http.client.HTTPConnection(self.url[len("http://") :], timeout=60)
+        """Any request, once: raises `NoAnswer` when the node dies, and after a minute. What was
+        asked for may have happened."""
+        end = time.monotonic() + _MINUTE
+        connection = http.client.HTTPConnection(self.url[len("http://") :], timeout=_MINUTE)
         try:
             connection.request(
                 method, path, body.encode() if isinstance(body, str) else body, {"Connection": "close", **(headers or {})}
             )
+            # Kept: the connection lets go of it once the answer begins.
+            wire = connection.sock
             answer = connection.getresponse()
-            return Response(answer.status, answer.headers, answer.read())
+            whole = bytearray()
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("a minute went by")
+                if not answer.isclosed():
+                    wire.settimeout(left)
+                some = answer.read1(65536)
+                if not some:
+                    break
+                whole += some
+            if answer.length:
+                raise http.client.IncompleteRead(bytes(whole), answer.length)
+            return Response(answer.status, answer.headers, bytes(whole))
         except (OSError, http.client.HTTPException) as e:
             raise NoAnswer(f"no answer ({e!r}): it may have happened") from e
         finally:
@@ -209,13 +226,14 @@ class TestApp:
     ) -> Response:
         """The same until an answer comes, a minute at most: as a client does that may send it
         again."""
-        end = time.monotonic() + 60
+        end = time.monotonic() + _MINUTE
         while True:
             try:
                 return self.send(method, path, body, headers)
             except NoAnswer:
                 if time.monotonic() > end:
                     raise
+            time.sleep(0.01)
 
 
 def every_death(
@@ -241,18 +259,23 @@ def every_death(
     try:
         said = app._ask(do="case")
         while said.get("case"):
+            wrong = None
             try:
                 test(app)
-            except Exception as wrong:
-                said = app._ask(do="case", failed=True)
-                if "failed" in said:
-                    print(f"every_death: {said['failed']}", file=sys.stderr)
-                    raise wrong
-            else:
-                said = app._ask(do="case")
-        if "says" in said:
-            raise AssertionError(f"every_death: {said['says']}")
-        if not said.get("deaths"):
-            raise AssertionError("every_death: the app saved nothing in this test, so no node died")
+            except Exception as e:
+                wrong = e
+            said = app._ask(do="case", failed=wrong is not None)
+            if "says" in said:
+                raise AssertionError(said["says"])
+            if wrong and "failed" in said:
+                print(f"test kit: {said['failed']}", file=sys.stderr)
+                raise wrong
+            # It is made again, or the kit has no word for it.
+            if wrong and not said.get("case"):
+                raise RuntimeError(_MISFIT)
+        if "deaths" not in said:
+            raise RuntimeError(_MISFIT)
+        if not said["deaths"]:
+            raise AssertionError("the app saved nothing in this test, so no node died")
     finally:
-        app.close()
+        app._end()

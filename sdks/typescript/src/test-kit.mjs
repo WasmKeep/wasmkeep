@@ -9,6 +9,9 @@ import { createInterface } from "node:readline";
 
 /** The form of the lines that `wasmkeep test-kit` speaks. */
 const FORM = 1;
+const MISFIT = "this SDK and the wasmkeep command do not fit each other: use the same version";
+/** How long a request may take, whatever comes of it, and how long the same is sent again. */
+const MINUTE = 60_000;
 
 /** The kit's process, asked one line at a time. */
 class Kit {
@@ -74,6 +77,7 @@ class Kit {
 
 export class TestApp {
   #kit;
+  #closed = false;
   /** Where the app answers, the same through every death. */
   url;
 
@@ -87,13 +91,18 @@ export class TestApp {
     const { ready } = await kit.line();
     if (ready?.form !== FORM) {
       await kit.close();
-      throw new Error("this SDK and the wasmkeep command do not fit each other: use the same version");
+      throw new Error(MISFIT);
     }
     return new TestApp(kit, ready.url);
   }
 
-  fetch(path, init) {
-    return fetch(new URL(path, this.url), init);
+  async fetch(path, init = {}) {
+    const limit = AbortSignal.timeout(MINUTE);
+    const signal = init.signal ? AbortSignal.any([init.signal, limit]) : limit;
+    const answer = await fetch(new URL(path, this.url), { ...init, signal });
+    // A body that is cut is no answer.
+    const body = await answer.arrayBuffer();
+    return new Response([204, 205, 304].includes(answer.status) ? null : body, answer);
   }
 
   async fetchUntilAnswered(path, init) {
@@ -103,8 +112,9 @@ export class TestApp {
         return await this.fetch(path, init);
       } catch (e) {
         // What is wrong with the request itself is so each time.
-        if (Date.now() - started > 60_000 || e?.cause === undefined) throw e;
+        if (Date.now() - started > MINUTE || e?.cause === undefined) throw e;
       }
+      await new Promise((done) => setTimeout(done, 10));
     }
   }
 
@@ -123,31 +133,33 @@ export class TestApp {
     return (await this.#kit.ask({ do: "status" })).deaths.length;
   }
 
-  async stalls() {
-    return (await this.#kit.ask({ do: "status" })).stalls;
-  }
-
   async close() {
-    await this.#kit.close();
-  }
-
-  async [Symbol.asyncDispose]() {
-    const { armed, stalls } = await this.#kit.ask({ do: "status" }).catch(() => ({}));
-    if (stalls > 0) {
-      console.error(
-        `note: this machine stood still, or was too busy, ${stalls} times during this test, for longer than a node's lease. ` +
-          "If it failed, that may be why: run it again",
-      );
+    if (this.#closed) return;
+    this.#closed = true;
+    let armed;
+    try {
+      ({ armed } = await this.#kit.ask({ do: "status" }));
+    } finally {
+      await this.#kit.close();
     }
-    await this.close();
     if (armed) {
       throw new Error(`the node was to die at a write of ${armed.actor}, and that actor saved nothing since`);
     }
   }
 
+  [Symbol.asyncDispose]() {
+    return this.close();
+  }
+
   /** A step of everyDeath. */
   static case(app, failed) {
     return app.#kit.ask({ do: "case", failed });
+  }
+
+  /** Its end: the last case can end without its death. */
+  static end(app) {
+    app.#closed = true;
+    return app.#kit.close();
   }
 }
 
@@ -163,16 +175,17 @@ export async function everyDeath(project, test, options) {
         failed = { e };
       }
       said = await TestApp.case(app, failed !== undefined);
-      if (said.says) throw new Error(`everyDeath: ${said.says}`);
-      if (said.failed) {
-        console.error(`everyDeath: ${said.failed}`);
+      if (said.says) throw new Error(said.says);
+      if (failed && said.failed) {
+        console.error(`test kit: ${said.failed}`);
         throw failed.e;
       }
+      // It is made again, or the kit has no word for it.
+      if (failed && !said.case) throw new Error(MISFIT);
     }
-    if (said.deaths === 0) {
-      throw new Error("everyDeath: the app saved nothing in this test, so no node died");
-    }
+    if (typeof said.deaths !== "number") throw new Error(MISFIT);
+    if (said.deaths === 0) throw new Error("the app saved nothing in this test, so no node died");
   } finally {
-    await app.close();
+    await TestApp.end(app);
   }
 }

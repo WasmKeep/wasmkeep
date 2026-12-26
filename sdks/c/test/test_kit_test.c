@@ -49,7 +49,7 @@ static void is(const char *name) {
 static const char *orders(wk_test_app *app) {
   static char all[256];
   wk_test_response r;
-  if (wk_test_send_until_answered(app, "GET", ORDERS, NULL, NULL, &r) != 0) return "no answer";
+  if (wk_test_get_until_answered(app, ORDERS, &r) != 0) return "no answer";
   snprintf(all, sizeof all, "%s", r.body);
   wk_test_response_free(&r);
   for (char *c = all; *c; c++) {
@@ -61,7 +61,7 @@ static const char *orders(wk_test_app *app) {
 /* The status of a POST, 0 without an answer. */
 static int post(wk_test_app *app, const char *headers, const char *body) {
   wk_test_response r;
-  if (wk_test_send(app, "POST", ORDERS, headers, body, &r) != 0) return 0;
+  if (wk_test_send(app, &(wk_test_request){"POST", ORDERS, headers, body, 0}, &r) != 0) return 0;
   int status = r.status;
   wk_test_response_free(&r);
   return status;
@@ -69,7 +69,7 @@ static int post(wk_test_app *app, const char *headers, const char *body) {
 
 static int post_until_answered(wk_test_app *app, const char *headers) {
   wk_test_response r;
-  if (wk_test_send_until_answered(app, "POST", ORDERS, headers, "tea", &r) != 0) return 0;
+  if (wk_test_send_until_answered(app, &(wk_test_request){"POST", ORDERS, headers, "tea", 0}, &r) != 0) return 0;
   size_t n = 0;
   const char *type = wk_test_header(&r, "Content-Type", &n);
   if (!type || n < 10 || strncmp(type, "text/plain", 10) != 0) failures++;
@@ -78,12 +78,8 @@ static int post_until_answered(wk_test_app *app, const char *headers) {
   return status;
 }
 
-static void an_order_sent_again(void) {
-  wk_test_app *app = wk_test_start(PROJECT, NULL);
-  if (!app) {
-    failures++;
-    return;
-  }
+static int an_order_sent_again(wk_test_app *app, void *data) {
+  (void)data;
   wk_test_node_dies(app, WK_AFTER_SAVE, "orders/main");
   note("after-save: %s", post(app, KEY, "tea") ? "an answer" : "no answer");
   note("orders: %s", orders(app));
@@ -94,25 +90,48 @@ static void an_order_sent_again(void) {
   note("orders: %s", orders(app));
   wk_test_node_dies_now(app);
   note("deaths: %d", wk_test_deaths(app));
-  if (wk_test_end(app) != 0) failures++;
-  is("an order sent again");
+  return 0;
 }
 
-static void a_death_that_does_not_come(void) {
-  const char *values[] = {"A=x=y", NULL}, *serve[] = {"--no-alarms", NULL};
-  wk_test_app *app = wk_test_start(PROJECT, &(wk_test_options){.values = values, .serve = serve});
-  if (!app) {
-    failures++;
-    return;
-  }
+static int a_death_that_does_not_come(wk_test_app *app, void *data) {
+  (void)data;
   if (wk_test_node_dies(app, WK_AFTER_SAVE, "x/y") != 0) {
     const char *in = strstr(wk_test_error(), " in ");
     note("refused: %.*s", in ? (int)(in - wk_test_error()) : 0, wk_test_error());
   }
   wk_test_node_dies(app, WK_AFTER_SAVE, "orders/other");
   note("sent: %d", post_until_answered(app, NULL));
-  if (wk_test_end(app) != 0) note("fails: %s", wk_test_error());
-  is("a death that does not come");
+  return 0;
+}
+
+static int answers_that_are_not_whole(wk_test_app *app, void *data) {
+  (void)data;
+  wk_test_response r;
+  const char *paths[] = {"/refused", "/cut"};
+  for (int i = 0; i < 2; i++) {
+    int once = wk_test_get(app, paths[i], &r);
+    note("%s, once: %s", paths[i] + 1, once ? "no answer" : r.body);
+    if (!once) wk_test_response_free(&r);
+    if (wk_test_get_until_answered(app, paths[i], &r) != 0) return 1;
+    note("%s, until answered: %.*s", paths[i] + 1, (int)strcspn(r.body, "\n"), r.body);
+    wk_test_response_free(&r);
+  }
+  if (wk_test_send(app, &(wk_test_request){"POST", "/echo", NULL, "\0\xff" "A", 3}, &r) != 0) return 1;
+  if (r.len != 3) return 1;
+  note("echo: %02x%02x%02x", r.body[0] & 255, r.body[1] & 255, r.body[2] & 255);
+  wk_test_response_free(&r);
+  note("deaths: %d", wk_test_deaths(app));
+  return 0;
+}
+
+static int a_forgotten_step(wk_test_app *app, void *data) {
+  (void)data;
+  return wk_test_node_dies(app, WK_AFTER_SAVE, "orders/main");
+}
+
+static int one_that_fails(wk_test_app *app, void *data) {
+  (void)app, (void)data;
+  return 1;
 }
 
 typedef struct {
@@ -150,14 +169,31 @@ int main(void) {
     note("fails: %.*s", here ? (int)(here - wk_test_error()) : 0, wk_test_error());
   }
   is("without the command");
+
+  setenv("WASMKEEP_BIN", "../../test-kit-fake.py", 1);
+  const char *values[] = {"A=x=y", "B=", NULL}, *serve[] = {"--no-alarms", NULL};
+  const wk_test_options given = {.values = values, .serve = serve};
+  if (wk_with_app("plain", &given, answers_that_are_not_whole, NULL) != 0) failures++;
+  is("an answer that does not come whole (plain)");
+  if (wk_with_app("plain", NULL, a_forgotten_step, NULL) != 0) note("fails: %s", wk_test_error());
+  is("a forgotten last step (plain)");
+  if (wk_with_app("gone", NULL, nothing, NULL) != 0) note("fails: %s", wk_test_error());
+  is("a kit that cannot be asked (gone)");
+  if (wk_every_death("no-count", NULL, nothing, NULL) != 0) note("fails: %s", wk_test_error());
+  is("every death, without a count (no-count)");
+  if (wk_every_death("plain", NULL, one_that_fails, NULL) != 0) note("fails: %s", wk_test_error());
+  is("every death, no word on a failure (plain)");
   if (!before[0]) {
     printf("test kit: WASMKEEP_BIN names no wasmkeep: the rest is skipped\n");
     return failures != 0;
   }
   setenv("WASMKEEP_BIN", before, 1);
 
-  an_order_sent_again();
-  a_death_that_does_not_come();
+  if (wk_with_app(PROJECT, NULL, an_order_sent_again, NULL) != 0) failures++;
+  is("an order sent again");
+  values[1] = NULL;
+  if (wk_with_app(PROJECT, &given, a_death_that_does_not_come, NULL) != 0) note("fails: %s", wk_test_error());
+  is("a death that does not come");
   note(wk_every_death(PROJECT, NULL, one_order, &(order){.key = KEY}) == 0 ? "passes" : "fails");
   is("every death, with a key");
   note(wk_every_death(PROJECT, NULL, one_order, &(order){0}) == 0 ? "passes" : "fails");

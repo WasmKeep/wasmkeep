@@ -51,7 +51,41 @@ fails: the app saved nothing in this test, so no node died
 [every death, otherwise each time]
 fails: this test does not save the same each time it runs: [orders/main], and then [orders/main, orders/main]
 
-# WASMKEEP_BIN names no program (up to the bracket). Not in Rust: a test cannot safely set a
-# variable.
+# WASMKEEP_BIN names no program (up to the bracket).
 [without the command]
 fails: the test kit needs the wasmkeep command, on PATH or named by WASMKEEP_BIN
+
+# From here on WASMKEEP_BIN names sdks/test-kit-fake.py, and the project is the word in the
+# name's brackets: what a real node cannot be brought to.
+#
+# GET /refused once, and until it is answered: two connections in three end without an
+# answer. GET /cut in the same way: two in three end within the body, one that has its length
+# and one in chunks. The bytes 00 ff 41 to /echo. How many died, where the words of a death
+# are in other places too.
+[an answer that does not come whole (plain)]
+refused, once: no answer
+refused, until answered: tea
+cut, once: no answer
+cut, until answered: tea
+echo: 00ff41
+deaths: 2
+
+# A death is asked for, and the test ends without a look at it, in the form that the page
+# shows first: a scope, or a function that the test is handed to.
+[a forgotten last step (plain)]
+fails: the node was to die at a write of orders/main, and that actor saved nothing since
+
+# The same test, and nothing asked for; but the kit ends when it is asked how it went.
+[a kit that cannot be asked (gone)]
+fails: the test kit ended: its log is above
+
+# Every death of a test that passes; the end comes without the count of deaths.
+[every death, without a count (no-count)]
+fails: this SDK and the wasmkeep command do not fit each other: use the same version
+
+# Every death of a test that fails; the kit says neither where, nor why not, nor once more.
+[every death, no word on a failure (plain)]
+fails: this SDK and the wasmkeep command do not fit each other: use the same version
+
+# What this file cannot see: that a request ends after a minute, whatever comes of it, and
+# that there are 10 ms between two tries.

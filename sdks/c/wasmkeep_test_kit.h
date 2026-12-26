@@ -2,19 +2,26 @@
  * choose. For this machine (Linux, macOS), not for a component: compile wasmkeep_test_kit.c
  * with your tests, and no other file of this SDK.
  *
- *   static int an_order_is_kept_once(wk_test_app *app, void *data) {
+ *   static int an_order_sent_again_is_kept_once(wk_test_app *app, void *data) {
  *     (void)data;
+ *     wk_test_request order = {.method = "POST", .path = "/orders",
+ *                              .headers = "idempotency-key: k1\r\n", .body = "tea"};
  *     wk_test_response r;
- *     const char *key = "idempotency-key: k1\r\n";
- *     if (wk_test_send_until_answered(app, "POST", "/orders", key, "tea", &r) != 0) return 1;
+ *     wk_test_node_dies(app, WK_AFTER_SAVE, "orders/main"); // at its next durable write, once
+ *     if (wk_test_send(app, &order, &r) == 0) return 1;     // no answer: it may have happened
+ *     if (wk_test_send_until_answered(app, &order, &r) != 0) return 1; // on a new node
  *     wk_test_response_free(&r);
- *     if (wk_test_send_until_answered(app, "GET", "/orders", NULL, NULL, &r) != 0) return 1;
+ *     if (wk_test_get_until_answered(app, "/orders", &r) != 0) return 1;
  *     int wrong = strcmp(r.body, "tea\n") != 0;
  *     wk_test_response_free(&r);
  *     return wrong;
  *   }
  *
- *   int main(void) { return wk_every_death("wasmkeep.toml", NULL, an_order_is_kept_once, NULL) != 0; }
+ *   int main(void) {
+ *     return wk_with_app("wasmkeep.toml", NULL, an_order_sent_again_is_kept_once, NULL) != 0;
+ *   }
+ *
+ * wk_every_death takes such a test too, one that asks for no death: it tries each.
  *
  * It builds the project and runs it on a real node, with a bucket in memory, and needs the
  * `wasmkeep` command of this version: on PATH, or named by WASMKEEP_BIN. The app's language
@@ -40,12 +47,18 @@ typedef struct {
   const char *const *serve;
 } wk_test_options;
 
-/* Builds the project (a wasmkeep.toml, or its directory) and starts it; `options` may be
- * NULL. NULL if that fails. */
+/* Builds the project (a wasmkeep.toml, or its directory), starts it, hands it to `test` with
+ * `data`, and ends it; `options` may be NULL. 0 if `test` returned 0 and each death that it
+ * asked for came: one that did not has tested nothing. */
+int wk_with_app(const char *project, const wk_test_options *options,
+                int (*test)(wk_test_app *app, void *data), void *data);
+
+/* The same in two steps, for a runner that needs them: NULL if it does not start. Look at what
+ * wk_test_end returns. */
 wk_test_app *wk_test_start(const char *project, const wk_test_options *options);
 
-/* Ends the app and frees it. Not 0 if a death that was asked for has not come: the test then
- * tested nothing, and has to fail. */
+/* Ends the app and frees it. Not 0 if a death that was asked for has not come, or if the kit
+ * cannot say: the test then has to fail. */
 int wk_test_end(wk_test_app *app);
 
 /* Where the app answers, the same through every death. A request that comes while a node is
@@ -75,15 +88,24 @@ typedef struct {
   char *head; /* its headers, a line for each */
 } wk_test_response;
 
-/* Sends a request once. `headers` are lines that end with "\r\n", `body` is text; both may be
- * NULL. Not 0 is no answer: the node died, or a minute went by, and what was asked for may
- * have happened. `out` is set, and to be freed, only at 0. */
-int wk_test_send(wk_test_app *app, const char *method, const char *path, const char *headers,
-                 const char *body, wk_test_response *out);
+typedef struct {
+  const char *method;  /* NULL is GET */
+  const char *path;
+  const char *headers; /* lines that end with "\r\n", or NULL */
+  const void *body;    /* or NULL */
+  size_t len;          /* the body's length; at 0 it is text, up to its 0 */
+} wk_test_request;
+
+/* Sends a request once. Not 0 is no answer: the node died, or a minute went by, and what was
+ * asked for may have happened. `out` is set, and to be freed, only at 0. */
+int wk_test_send(wk_test_app *app, const wk_test_request *request, wk_test_response *out);
 
 /* The same until an answer comes, a minute at most: as a client does that may send it again. */
-int wk_test_send_until_answered(wk_test_app *app, const char *method, const char *path,
-                                const char *headers, const char *body, wk_test_response *out);
+int wk_test_send_until_answered(wk_test_app *app, const wk_test_request *request, wk_test_response *out);
+
+/* Both for a GET without headers. */
+int wk_test_get(wk_test_app *app, const char *path, wk_test_response *out);
+int wk_test_get_until_answered(wk_test_app *app, const char *path, wk_test_response *out);
 
 /* The value of a header, its name in any case, and its length; NULL without one. */
 const char *wk_test_header(const wk_test_response *r, const char *name, size_t *len);

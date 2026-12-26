@@ -83,6 +83,15 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
             let mut kit = Kit::start(project, args.values, args.serve).await?;
             let ended = kit.serve_lines().await;
             kit.kill().await;
+            // Of a case that was made again it was said then.
+            let stalls = kit.heard.stalls.load(Ordering::Relaxed);
+            if stalls > 0 && !kit.by_cases {
+                eprintln!(
+                    "test kit: this machine stood still, or was too busy, {stalls} times during \
+                     this test, for longer than a node's lease. If it failed, that may be why: run \
+                     it again"
+                );
+            }
             ended
         })
 }
@@ -239,6 +248,8 @@ struct Kit {
     /// The bucket right after the deploy.
     deployed: Contents,
     cases: Option<Cases>,
+    /// Whether this is a test of every death.
+    by_cases: bool,
     heard: Arc<Heard>,
 }
 
@@ -298,6 +309,7 @@ impl Kit {
             deaths: Vec::new(),
             deployed,
             cases: None,
+            by_cases: false,
             heard,
         })
     }
@@ -423,7 +435,11 @@ impl Kit {
     }
 
     /// The outer error ends the kit; the inner one is the test's.
+    ///
+    /// To a run that failed the answer is where the node had died, a case (the same once
+    /// more), or why it says nothing of the app: a client that gets none of the three fails.
     async fn case(&mut self, failed: bool) -> anyhow::Result<Result<Value, String>> {
+        self.by_cases = true;
         let Some(mut cases) = self.cases.take() else {
             if failed {
                 return Ok(Err("no case runs".into()));
@@ -476,7 +492,7 @@ impl Kit {
                     "{still}, in each of {TRIES} tries ({place}): this says nothing of the app"
                 )})));
             }
-            eprintln!("every death: {still} ({place}): the same once more");
+            eprintln!("test kit: {still} ({place}): the same once more");
             // The second count is made again, not the first.
             if wrong.is_some() && cases.number == 0 {
                 cases.counted = false;
@@ -485,7 +501,7 @@ impl Kit {
             return self.run_case(cases, true).await.map(Ok);
         }
         if cases.tries > 1 {
-            eprintln!("every death: it passed at try {} ({place})", cases.tries);
+            eprintln!("test kit: it passed at try {} ({place})", cases.tries);
         }
         cases.tries = 1;
         cases.number += usize::from(cases.counted);

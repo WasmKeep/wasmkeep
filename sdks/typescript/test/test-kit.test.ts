@@ -103,7 +103,7 @@ test("each death is a run; a stall is not the app's fault", async () => {
   assert.equal(asked()[1], '{"do":"case","failed":true}');
 
   fake(ready, [one({}), { ok: { says: "this machine stood still, or was too busy" } }]);
-  await assert.rejects(everyDeath("p", async () => assert.fail("the app")), /^Error: everyDeath: this machine stood still/);
+  await assert.rejects(everyDeath("p", async () => assert.fail("the app")), /^Error: this machine stood still/);
   // A test that passes, and saves otherwise each time.
   fake(ready, [one({}), { ok: { says: "this test does not save the same" } }]);
   await assert.rejects(everyDeath("p", async () => {}), /does not save the same/);
@@ -137,8 +137,7 @@ const list = async (app: TestApp) => (await (await app.fetchUntilAnswered(orders
 const answered = (sent: Promise<unknown>) => sent.then(() => "an answer", () => "no answer");
 /** What a promise says as it fails. */
 const failure = async (failing: Promise<unknown>) => {
-  const said = await failing.then(() => "nothing: it passed", (e: Error) => e.message);
-  return said.replace(/^everyDeath: /, "");
+  return failing.then(() => "nothing: it passed", (e: Error) => e.message);
 };
 
 test("without the command", async () => {
@@ -198,7 +197,7 @@ test("every death, with a key and without", onARealNode, async () => {
 
   const plain = console.error;
   let where = "";
-  console.error = (line: string) => void (where = line.replace(/^everyDeath: /, ""));
+  console.error = (line: string) => void (where = line.replace(/^test kit: /, ""));
   try {
     await assert.rejects(everyDeath(project, oneOrder()), /tea,tea/);
   } finally {
@@ -222,4 +221,47 @@ test("every death of a test that proves nothing", onARealNode, async () => {
   });
   told.note(`fails: ${await failure(more)}`);
   told.is("every death, otherwise each time");
+});
+
+// ---- where a real node cannot be brought to it
+
+const fakeKit = join(process.cwd(), "../test-kit-fake.py");
+
+test("an answer that does not come whole", async () => {
+  process.env.WASMKEEP_BIN = fakeKit;
+  const told = new Told();
+  await using app = await TestApp.start("plain", { values: { A: "x=y" } });
+  for (const path of ["refused", "cut"]) {
+    const once = await app.fetch(`/${path}`).then((r) => r.text(), () => "no answer");
+    told.note(`${path}, once: ${once}`);
+    told.note(`${path}, until answered: ${(await (await app.fetchUntilAnswered(`/${path}`)).text()).trimEnd()}`);
+  }
+  const echo = await app.fetch("/echo", { method: "POST", body: new Uint8Array([0, 0xff, 0x41]) });
+  told.note(`echo: ${[...new Uint8Array(await echo.arrayBuffer())].map((b) => b.toString(16).padStart(2, "0")).join("")}`);
+  told.note(`deaths: ${await app.deaths()}`);
+  told.is("an answer that does not come whole (plain)");
+});
+
+test("a test that would pass", async () => {
+  process.env.WASMKEEP_BIN = fakeKit;
+  const told = new Told();
+  const scope = async (project: string, death: boolean) => {
+    await using app = await TestApp.start(project);
+    if (death) await app.nodeDies({ after: "save", actor: "orders/main" });
+  };
+  told.note(`fails: ${await failure(scope("plain", true))}`);
+  told.is("a forgotten last step (plain)");
+  const closed = async () => {
+    const app = await TestApp.start("plain");
+    await app.nodeDies({ after: "save", actor: "orders/main" });
+    await app.close();
+  };
+  told.note(`fails: ${await failure(closed())}`);
+  told.is("a forgotten last step (plain)");
+  told.note(`fails: ${await failure(scope("gone", false))}`);
+  told.is("a kit that cannot be asked (gone)");
+  told.note(`fails: ${await failure(everyDeath("no-count", async () => {}))}`);
+  told.is("every death, without a count (no-count)");
+  told.note(`fails: ${await failure(everyDeath("plain", async () => assert.fail("the test")))}`);
+  told.is("every death, no word on a failure (plain)");
 });

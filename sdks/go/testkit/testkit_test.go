@@ -3,6 +3,7 @@ package testkit
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -87,7 +88,7 @@ func before(text, end string) string {
 }
 
 func listed(app *App) string {
-	return strings.ReplaceAll(strings.TrimSpace(app.Get(orders).Text()), "\n", ",")
+	return strings.ReplaceAll(strings.TrimSpace(app.SendUntilAnswered(Request{Path: orders}).Text()), "\n", ",")
 }
 
 func answered(app *App, r Request) string {
@@ -166,7 +167,7 @@ func TestEveryDeath(t *testing.T) {
 	l.note("fails")
 	l.is(t, "every death, without a key")
 	where, own, _ := strings.Cut(said, "\n")
-	l.note("%s", where)
+	l.note("%s", strings.TrimPrefix(where, "test kit: "))
 	l.is(t, "where it was")
 	if own != "not one tea" {
 		t.Errorf("%q", own)
@@ -194,4 +195,48 @@ func TestEveryDeathOfATestThatProvesNothing(t *testing.T) {
 		})
 	}))
 	l.is(t, "every death, otherwise each time")
+}
+
+func fake(t *testing.T) {
+	path, err := filepath.Abs("../../test-kit-fake.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WASMKEEP_BIN", path)
+}
+
+func TestAnAnswerThatDoesNotComeWhole(t *testing.T) {
+	fake(t)
+	var l told
+	app := Start(t, "plain", Value("A", "x=y"))
+	for _, path := range []string{"refused", "cut"} {
+		once := "no answer"
+		if r, err := app.Get("/" + path); err == nil {
+			once = r.Text()
+		}
+		l.note("%s, once: %s", path, once)
+		l.note("%s, until answered: %s", path, strings.TrimSpace(app.SendUntilAnswered(Request{Path: "/" + path}).Text()))
+	}
+	echo, err := app.Send(Request{Method: "POST", Path: "/echo", Body: "\x00\xffA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.note("echo: %x", echo.Body)
+	l.note("deaths: %d", app.Deaths())
+	l.is(t, "an answer that does not come whole (plain)")
+}
+
+func TestATestThatWouldPass(t *testing.T) {
+	fake(t)
+	var l told
+	l.note("fails: %s", fails(t, func(t testing.TB) { Start(t, "plain").NodeDies(AfterSave, "orders/main") }))
+	l.is(t, "a forgotten last step (plain)")
+	l.note("fails: %s", fails(t, func(t testing.TB) { Start(t, "gone") }))
+	l.is(t, "a kit that cannot be asked (gone)")
+	l.note("fails: %s", fails(t, func(t testing.TB) { EveryDeath(t, "no-count", func(testing.TB, *App) {}) }))
+	l.is(t, "every death, without a count (no-count)")
+	l.note("fails: %s", fails(t, func(t testing.TB) {
+		EveryDeath(t, "plain", func(t testing.TB, _ *App) { t.Fatal("the test") })
+	}))
+	l.is(t, "every death, no word on a failure (plain)")
 }

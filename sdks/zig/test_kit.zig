@@ -5,24 +5,19 @@
 //!     const kit = @import("test_kit");
 //!
 //!     test "an order sent again is kept once" {
-//!         const app = try kit.App.start("wasmkeep.toml", .{});
-//!         defer app.deinit();
-//!         const order: kit.Request = .{ .method = .POST, .path = "/orders", .body = "tea", .headers = &key };
-//!         try app.nodeDies(.after_save, "orders/main"); // at its next durable write, once
-//!         try std.testing.expectError(error.NoAnswer, app.send(order)); // it may have happened
-//!         _ = try app.sendUntilAnswered(order); // on a new node, with an empty disk
-//!         try std.testing.expectEqualStrings("tea\n", (try app.get("/orders")).body);
-//!         try app.finish();
-//!     }
-//!
-//!     test "an order is kept once wherever the node dies" {
-//!         try kit.everyDeath("wasmkeep.toml", .{}, {}, struct {
+//!         try kit.withApp("wasmkeep.toml", .{}, {}, struct {
 //!             fn run(_: void, app: *kit.App) !void {
-//!                 _ = try app.sendUntilAnswered(order);
-//!                 try std.testing.expectEqualStrings("tea\n", (try app.get("/orders")).body);
+//!                 const order: kit.Request = .{ .method = .POST, .path = "/orders", .body = "tea", .headers = &key };
+//!                 try app.nodeDies(.after_save, "orders/main"); // at its next durable write, once
+//!                 try std.testing.expectError(error.NoAnswer, app.send(order)); // it may have happened
+//!                 _ = try app.sendUntilAnswered(order); // on a new node, with an empty disk
+//!                 const all = try app.sendUntilAnswered(.{ .path = "/orders" });
+//!                 try std.testing.expectEqualStrings("tea\n", all.body);
 //!             }
 //!         }.run);
 //!     }
+//!
+//! `everyDeath` takes such a test too, one that asks for no death: it tries each.
 //!
 //! It builds the project and runs it on a real node, with a bucket in memory, and needs the
 //! `wasmkeep` command of this version: on PATH, or named by WASMKEEP_BIN. The app's language
@@ -34,6 +29,9 @@ const gpa = std.testing.allocator;
 
 /// The form of the lines that `wasmkeep test-kit` speaks.
 const form = 1;
+const misfit = "this SDK and the wasmkeep command do not fit each other: use the same version";
+/// How long a request may take, whatever comes of it, and how long the same is sent again.
+const minute: std.Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake };
 
 /// `NoAnswer`: the node died, and what was asked for may have happened. `TestKit`: what is
 /// wrong is on stderr, and in `why()`.
@@ -93,7 +91,6 @@ const Said = struct {
         says: ?[]const u8 = null,
         /// A list in a status, a number at the end of the cases.
         deaths: std.json.Value = .null,
-        stalls: usize = 0,
         armed: ?Armed = null,
     };
     ready: ?struct { url: []const u8 = "", form: u32 } = null,
@@ -114,8 +111,9 @@ pub const App = struct {
     whole: std.heap.ArenaAllocator,
     run: std.heap.ArenaAllocator,
 
-    /// Builds the project (a wasmkeep.toml, or its directory) and starts it. `defer
-    /// app.deinit()` ends it, and `try app.finish()` is a test's last line.
+    /// Builds the project (a wasmkeep.toml, or its directory) and starts it: for a test that
+    /// `withApp` does not suit. `defer app.deinit()` ends it, and `try app.finish()` has to be
+    /// the test's last line, or a death that never came passes.
     pub fn start(project: []const u8, options: Options) Error!*App {
         const app = try gpa.create(App);
         errdefer gpa.destroy(app);
@@ -131,7 +129,7 @@ pub const App = struct {
     fn startOf(app: *App, program: []const u8, arena: std.mem.Allocator, project: []const u8, options: Options) Error!*App {
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(arena, &.{ program, "test-kit", "--project", project });
-        for (options.values) |value| try argv.appendSlice(arena, &.{ "--value", value });
+        for (options.values) |value| try argv.append(arena, try std.mem.concat(arena, u8, &.{ "--value=", value }));
         try argv.append(arena, "--");
         try argv.appendSlice(arena, options.serve);
         app.process = std.process.spawn(io, .{ .argv = argv.items, .stdin = .pipe, .stdout = .pipe }) catch |e|
@@ -140,7 +138,7 @@ pub const App = struct {
         app.said = app.process.stdout.?.readerStreaming(io, &app.buffer);
         const ready = (try app.line(arena)).ready;
         if (ready == null or ready.?.form != form) {
-            return fail("this SDK and the wasmkeep command do not fit each other: use the same version", .{});
+            return fail(misfit, .{});
         }
         app.url = ready.?.url;
         return app;
@@ -207,22 +205,45 @@ pub const App = struct {
         return if (status.deaths == .array) status.deaths.array.items.len else 0;
     }
 
-    /// Sends it once.
+    /// Sends it once. A request that has no body by its method cannot carry one.
     pub fn send(app: *App, request: Request) Error!Response {
         const arena = app.run.allocator();
+        if (request.body.len > 0 and !request.method.requestHasBody()) {
+            return fail("a {t} carries no body here", .{request.method});
+        }
+        const url = try std.mem.concat(arena, u8, &.{ app.url, request.path });
+        // It runs beside this, which ends it when its time is over.
+        var over: std.Io.Event = .unset;
+        var sent = io.concurrent(sendTo, .{ arena, url, request, &over }) catch return error.OutOfMemory;
+        over.waitTimeout(io, .{ .duration = minute }) catch {};
+        return sent.cancel(io) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else error.NoAnswer;
+    }
+
+    fn sendTo(arena: std.mem.Allocator, url: []const u8, request: Request, over: *std.Io.Event) !Response {
+        defer over.set(io);
         var client: std.http.Client = .{ .allocator = gpa, .io = io };
         defer client.deinit();
-        var body: std.Io.Writer.Allocating = .init(arena);
-        const answer = client.fetch(.{
-            .location = .{ .url = try std.mem.concat(arena, u8, &.{ app.url, request.path }) },
-            .method = request.method,
-            .payload = if (request.method.requestHasBody()) request.body else null,
+        var sending = try client.request(request.method, try .parse(url), .{
             .extra_headers = request.headers,
-            .response_writer = &body.writer,
+            .headers = .{ .accept_encoding = .omit },
             .redirect_behavior = .unhandled,
             .keep_alive = false,
-        }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.NoAnswer;
-        return .{ .status = @backingInt(answer.status), .body = body.written() };
+        });
+        defer sending.deinit();
+        if (request.method.requestHasBody()) {
+            sending.transfer_encoding = .{ .content_length = request.body.len };
+            var body = try sending.sendBodyUnflushed(&.{});
+            try body.writer.writeAll(request.body);
+            try body.end();
+            try sending.connection.?.flush();
+        } else try sending.sendBodiless();
+        var answer = try sending.receiveHead(&.{});
+        const status = @backingInt(answer.head.status);
+        const length = answer.head.content_length;
+        const body = try answer.reader(&.{}).allocRemaining(arena, .unlimited);
+        // std.http takes one that was cut for a whole one.
+        if (length) |whole| if (request.method != .HEAD and body.len != whole) return error.Cut;
+        return .{ .status = status, .body = body };
     }
 
     /// Sends it until an answer comes, a minute at most: as a client does that may send the
@@ -231,18 +252,33 @@ pub const App = struct {
         const began = std.Io.Clock.awake.now(io);
         while (true) {
             return app.send(request) catch |e| {
-                if (e != error.NoAnswer or began.untilNow(io, .awake).toSeconds() > 60) return e;
+                if (e != error.NoAnswer or began.untilNow(io, .awake).toSeconds() >= minute.raw.toSeconds()) return e;
                 io.sleep(.fromMilliseconds(10), .awake) catch {};
                 continue;
             };
         }
     }
 
-    /// `sendUntilAnswered` of a GET.
+    /// `send` of a GET: once.
     pub fn get(app: *App, path: []const u8) Error!Response {
-        return app.sendUntilAnswered(.{ .path = path });
+        return app.send(.{ .path = path });
     }
 };
+
+/// Starts the project, hands it to `run` with `context`, and ends it. It returns the error of
+/// `run`; and `error.TestKit` if a death that was asked for has not come, or if the kit cannot
+/// say: the test would have tested nothing.
+pub fn withApp(
+    project: []const u8,
+    options: Options,
+    context: anytype,
+    comptime run: fn (@TypeOf(context), *App) anyerror!void,
+) anyerror!void {
+    const app = try App.start(project, options);
+    defer app.deinit();
+    try run(context, app);
+    try app.finish();
+}
 
 /// Runs `run` twice without a death, and then once for each death that can come: before each
 /// write that the app saved in the first run, and after it. Each run has the app as it was
@@ -269,12 +305,16 @@ pub fn everyDeath(
         const wrong: ?anyerror = if (run(context, app)) null else |e| e;
         said = try app.ask(.{ .do = "case", .failed = wrong != null });
         if (said.says) |text| return fail("{s}", .{text});
+        const e = wrong orelse continue;
         if (said.failed) |text| {
             fail("{s}", .{text}) catch {};
-            return wrong.?;
+            return e;
         }
+        // It is made again, or the kit has no word for it.
+        if (said.case == null) return fail(misfit, .{});
     }
-    if (said.deaths == .integer and said.deaths.integer == 0) {
+    if (said.deaths != .integer) return fail(misfit, .{});
+    if (said.deaths.integer == 0) {
         return fail("the app saved nothing in this test, so no node died", .{});
     }
 }

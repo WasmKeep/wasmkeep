@@ -31,7 +31,7 @@ impl Told {
         let text = wrong.downcast_ref::<String>().cloned();
         let text = text.or_else(|| wrong.downcast_ref::<&str>().map(|s| (*s).to_owned()));
         let text = text.unwrap();
-        Some(text.trim_start_matches("every_death: ").to_owned())
+        Some(text)
     }
 
     fn is(&self, name: &str) {

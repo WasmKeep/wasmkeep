@@ -45,7 +45,7 @@ class Story(unittest.TestCase):
     def fails(self, test, error=AssertionError):
         with self.assertRaises(error) as raised:
             test()
-        return str(raised.exception).removeprefix("every_death: ")
+        return str(raised.exception)
 
 
 class WithoutTheCommand(Story):
@@ -54,6 +54,48 @@ class WithoutTheCommand(Story):
             said = self.fails(lambda: TestApp(PROJECT), RuntimeError)
         self.note(f"fails: {said.split(' (here')[0]}")
         self.told_is("without the command")
+
+
+class WhereARealNodeCannotBeBroughtTo(Story):
+    def setUp(self):
+        super().setUp()
+        fake = mock.patch.dict(os.environ, WASMKEEP_BIN=str(ROOT / "sdks/test-kit-fake.py"))
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def test_an_answer_that_does_not_come_whole(self):
+        with TestApp("plain", values={"A": "x=y"}) as app:
+            for path in ["refused", "cut"]:
+                self.note(f"{path}, once: {answered(app.get, '/' + path)}")
+                there = app.send_until_answered("GET", f"/{path}").text().rstrip()
+                self.note(f"{path}, until answered: {there}")
+            self.note(f"echo: {app.post('/echo', bytes([0, 0xFF, 0x41])).body.hex()}")
+            self.note(f"deaths: {app.deaths()}")
+        self.told_is("an answer that does not come whole (plain)")
+
+    def test_a_test_that_would_pass(self):
+        def scope(project, death):
+            with TestApp(project) as app:
+                if death:
+                    app.node_dies(after="save", actor="orders/main")
+
+        def closed():
+            app = TestApp("plain")
+            app.node_dies(after="save", actor="orders/main")
+            app.close()
+
+        def failing(app):
+            raise ValueError("the test")
+
+        for test in [lambda: scope("plain", True), closed]:
+            self.note(f"fails: {self.fails(test)}")
+            self.told_is("a forgotten last step (plain)")
+        self.note(f"fails: {self.fails(lambda: scope('gone', False), RuntimeError)}")
+        self.told_is("a kit that cannot be asked (gone)")
+        self.note(f"fails: {self.fails(lambda: every_death('no-count', lambda app: None), RuntimeError)}")
+        self.told_is("every death, without a count (no-count)")
+        self.note(f"fails: {self.fails(lambda: every_death('plain', failing), RuntimeError)}")
+        self.told_is("every death, no word on a failure (plain)")
 
 
 @unittest.skipUnless(os.environ.get("WASMKEEP_BIN"), "WASMKEEP_BIN names no wasmkeep")
@@ -106,7 +148,7 @@ class OnARealNode(Story):
             self.fails(lambda: every_death(PROJECT, self.one_order({})))
         self.note("fails")
         self.told_is("every death, without a key")
-        self.note(said.getvalue().strip().removeprefix("every_death: "))
+        self.note(said.getvalue().strip().removeprefix("test kit: "))
         self.told_is("where it was")
 
     def test_every_death_of_a_test_that_proves_nothing(self):

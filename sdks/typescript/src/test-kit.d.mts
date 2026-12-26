@@ -51,24 +51,24 @@ export class TestApp implements AsyncDisposable {
   static start(project: string, options?: StartOptions): Promise<TestApp>;
   /**
    * The app's answer to a request for this path. It rejects when the node dies: what was
-   * asked for may have happened. One that comes while a node is dead waits for the next.
+   * asked for may have happened. One that comes while a node is dead waits for the next. It
+   * rejects after a minute, too, and when the body is cut: the whole answer is read first. For
+   * a stream, give the global `fetch` a path under `url`.
    */
   fetch(path: string, init?: RequestInit): Promise<Response>;
   /** The same until an answer comes, a minute at most: as a client does that may send it again. */
   fetchUntilAnswered(path: string, init?: RequestInit): Promise<Response>;
   /**
    * Kills the node at this moment, once. The next one starts by itself, with an empty disk. A
-   * death that has not come when `await using` ends the app fails the test: it would have
-   * tested nothing.
+   * death that has not come when the app ends, by `await using` or `close`, fails the test: it
+   * would have tested nothing.
    */
   nodeDies(moment: Moment): Promise<void>;
   /** Kills the node now, and resolves when the next one is there. */
   nodeDiesNow(): Promise<void>;
   /** How many nodes have died. */
   deaths(): Promise<number>;
-  /** How often this machine stood still for longer than a node's lease: a failure may come from that alone. */
-  stalls(): Promise<number>;
-  /** Ends the app. `await using` does it too. */
+  /** Ends the app, as `await using` does. It rejects if a death that was asked for has not come. */
   close(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }

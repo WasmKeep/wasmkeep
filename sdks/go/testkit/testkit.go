@@ -10,7 +10,8 @@
 //			t.Fatal("an answer")
 //		}
 //		app.SendUntilAnswered(order) // on a new node, with an empty disk
-//		if all := app.Get("/orders").Text(); all != "tea\n" {
+//		all := app.SendUntilAnswered(testkit.Request{Path: "/orders"}).Text()
+//		if all != "tea\n" {
 //			t.Fatal(all)
 //		}
 //	}
@@ -18,7 +19,8 @@
 //	func TestAnOrderIsKeptOnceWhereverTheNodeDies(t *testing.T) {
 //		testkit.EveryDeath(t, "wasmkeep.toml", func(t testing.TB, app *testkit.App) {
 //			app.SendUntilAnswered(order)
-//			if all := app.Get("/orders").Text(); all != "tea\n" {
+//			all := app.SendUntilAnswered(testkit.Request{Path: "/orders"}).Text()
+//			if all != "tea\n" {
 //				t.Fatal(all)
 //			}
 //		})
@@ -46,6 +48,8 @@ import (
 
 // form is that of the lines which `wasmkeep test-kit` speaks.
 const form = 1
+
+const misfit = "this SDK and the wasmkeep command do not fit each other: use the same version"
 
 // Moment is when the node dies, at a durable write of an actor.
 type Moment string
@@ -96,7 +100,6 @@ type said struct {
 	OK struct {
 		Case   *struct{ Number int } `json:"case"`
 		Deaths json.RawMessage       `json:"deaths"`
-		Stalls int                   `json:"stalls"`
 		Armed  *struct{ Actor string }
 		Failed string `json:"failed"`
 		Says   string `json:"says"`
@@ -114,11 +117,10 @@ func Start(t testing.TB, project string, given ...Option) *App {
 		status, err := a.ask(map[string]any{"do": "status"})
 		a.end()
 		switch {
+		case t.Failed():
 		case err != nil:
-		case t.Failed() && status.OK.Stalls > 0:
-			t.Logf("note: this machine stood still, or was too busy, %d times during this test, for longer "+
-				"than a node's lease. The failure may come from that alone: run it again", status.OK.Stalls)
-		case !t.Failed() && status.OK.Armed != nil:
+			t.Error(err)
+		case status.OK.Armed != nil:
 			t.Errorf("the node was to die at a write of %s, and that actor saved nothing since", status.OK.Armed.Actor)
 		}
 	})
@@ -158,7 +160,7 @@ func start(t testing.TB, project string, given []Option) *App {
 	}
 	if first.Ready == nil || first.Ready.Form != form {
 		a.end()
-		t.Fatal("this SDK and the wasmkeep command do not fit each other: use the same version")
+		t.Fatal(misfit)
 	}
 	a.URL = first.Ready.URL
 	return a
@@ -229,7 +231,7 @@ func (a *App) Deaths() int {
 	return len(all)
 }
 
-// Request is one to the app: its front, or `/actor/CLASS/NAME`.
+// Request is one to the app: its front, or `/actor/CLASS/NAME`. Without a Method it is a GET.
 type Request struct {
 	Method, Path string
 	Header       map[string]string
@@ -282,13 +284,14 @@ func (a *App) SendUntilAnswered(r Request) Response {
 		if time.Now().After(end) {
 			a.t.Fatal(err)
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-// Get is SendUntilAnswered of a GET.
-func (a *App) Get(path string) Response {
+// Get is Send of a GET: once.
+func (a *App) Get(path string) (Response, error) {
 	a.t.Helper()
-	return a.SendUntilAnswered(Request{Method: "GET", Path: path})
+	return a.Send(Request{Path: path})
 }
 
 // run is the t of one run of EveryDeath: its failure is told once it is known what it means.
@@ -344,14 +347,22 @@ func EveryDeath(t testing.TB, project string, test func(t testing.TB, app *App),
 		}
 		a.t = t
 		s = a.told(map[string]any{"do": "case", "failed": one.Failed()})
-		if s.OK.Failed != "" {
-			t.Fatalf("%s\n%s", s.OK.Failed, strings.Join(one.said, "\n"))
+		if s.OK.Says != "" {
+			t.Fatal(s.OK.Says)
+		}
+		if one.Failed() && s.OK.Failed != "" {
+			t.Fatalf("test kit: %s\n%s", s.OK.Failed, strings.Join(one.said, "\n"))
+		}
+		// It is made again, or the kit has no word for it.
+		if one.Failed() && s.OK.Case == nil {
+			t.Fatal(misfit)
 		}
 	}
-	if s.OK.Says != "" {
-		t.Fatal(s.OK.Says)
+	var deaths *int
+	if err := json.Unmarshal(s.OK.Deaths, &deaths); err != nil || deaths == nil {
+		t.Fatal(misfit)
 	}
-	if string(s.OK.Deaths) == "0" {
+	if *deaths == 0 {
 		t.Fatal("the app saved nothing in this test, so no node died")
 	}
 }

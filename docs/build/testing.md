@@ -72,7 +72,7 @@ func TestAnOrderSentAgainIsKeptOnce(t *testing.T) {
 		t.Fatal("an answer")
 	}
 	app.SendUntilAnswered(order)
-	if all := app.Get("/orders").Text(); all != "tea\n" {
+	if all := app.SendUntilAnswered(testkit.Request{Path: "/orders"}).Text(); all != "tea\n" {
 		t.Fatal(all)
 	}
 }
@@ -86,36 +86,43 @@ const kit = @import("test_kit");
 const key = [_]std.http.Header{.{ .name = "idempotency-key", .value = "k1" }};
 
 test "an order sent again is kept once" {
-    const app = try kit.App.start("wasmkeep.toml", .{});
-    defer app.deinit();
-    const order: kit.Request = .{ .method = .POST, .path = "/orders", .headers = &key, .body = "tea" };
-    try app.nodeDies(.after_save, "orders/main");
-    try std.testing.expectError(error.NoAnswer, app.send(order));
-    _ = try app.sendUntilAnswered(order);
-    try std.testing.expectEqualStrings("tea\n", (try app.get("/orders")).body);
-    try app.finish(); // fails if the death never came
+    try kit.withApp("wasmkeep.toml", .{}, {}, struct {
+        fn run(_: void, app: *kit.App) !void {
+            const order: kit.Request = .{ .method = .POST, .path = "/orders", .headers = &key, .body = "tea" };
+            try app.nodeDies(.after_save, "orders/main");
+            try std.testing.expectError(error.NoAnswer, app.send(order));
+            _ = try app.sendUntilAnswered(order);
+            const all = try app.sendUntilAnswered(.{ .path = "/orders" });
+            try std.testing.expectEqualStrings("tea\n", all.body);
+        }
+    }.run);
 }
 ```
 
 In C, on Linux and macOS, with any test runner or none: compile `wasmkeep_test_kit.c` with your
-test. A failed `assert` ends the process, so give `wk_every_death` a function that returns 0 when
-all is well, and something else when not.
+test. A failed `assert` ends the process, so a test is a function that returns 0 when all is
+well, and something else when not.
 
 ```c
 #include "wasmkeep_test_kit.h"
 
-int main(void) {
-  const char *key = "idempotency-key: k1\r\n";
+static int an_order_sent_again_is_kept_once(wk_test_app *app, void *data) {
+  (void)data;
+  wk_test_request order = {
+      .method = "POST", .path = "/orders", .headers = "idempotency-key: k1\r\n", .body = "tea"};
   wk_test_response r;
-  wk_test_app *app = wk_test_start("wasmkeep.toml", NULL);
-  if (!app || wk_test_node_dies(app, WK_AFTER_SAVE, "orders/main") != 0) return 1;
-  if (wk_test_send(app, "POST", "/orders", key, "tea", &r) == 0) return 1; /* no answer */
-  if (wk_test_send_until_answered(app, "POST", "/orders", key, "tea", &r) != 0) return 1;
+  wk_test_node_dies(app, WK_AFTER_SAVE, "orders/main");
+  if (wk_test_send(app, &order, &r) == 0) return 1; /* no answer: it may have happened */
+  if (wk_test_send_until_answered(app, &order, &r) != 0) return 1;
   wk_test_response_free(&r);
-  if (wk_test_send_until_answered(app, "GET", "/orders", NULL, NULL, &r) != 0) return 1;
+  if (wk_test_get_until_answered(app, "/orders", &r) != 0) return 1;
   int wrong = strcmp(r.body, "tea\n") != 0;
   wk_test_response_free(&r);
-  return wk_test_end(app) != 0 || wrong; /* not 0 if the death never came */
+  return wrong;
+}
+
+int main(void) {
+  return wk_with_app("wasmkeep.toml", NULL, an_order_sent_again_is_kept_once, NULL) != 0;
 }
 ```
 
@@ -130,7 +137,8 @@ each beside those of the other languages.
 cannot tell them apart. That is what your app has to bear.
 
 A death that never comes fails the test: the actor's name was wrong, say, and nothing was
-tested.
+tested. A request ends after a minute at most, with or without a node; one that is sent until it
+is answered counts an answer that was cut as none.
 
 **An answer can come before the save.** A plain write is saved after the event, so a client
 can be told `201` for what is lost with the node
