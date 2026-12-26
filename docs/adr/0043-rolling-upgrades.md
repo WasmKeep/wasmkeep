@@ -1581,7 +1581,7 @@ a node that forwards, moves, sweeps or tells a witness where the bucket is.
   hold a heartbeat without the word, and leave the caller's incarnation out of a call.
   No heartbeat of a node that can serve the app lacks it. The 30 s within which a call may start, and
   the 31 s that a restored actor waits, stay: they are about calls on their way.
-- **The lease of a stopped node from before 0.18 holds no restore up.** It cannot start again.
+- **The lease of a stopped node from before 0.19 holds no restore up.** It cannot start again.
 
 ## Not settled
 
