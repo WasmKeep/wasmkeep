@@ -64,7 +64,7 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
 - **Versions** change on every write and are never reused within a shard,
   even after a delete, or after `wasmkeep actor restore`: a store that was
   put back goes on from the clock, so its versions jump to about
-  1,770,000,000,000,000. Compare them, and do not count with them. A write
+  1,798,000,000,000,000. Compare them, and do not count with them. A write
   with `durable: false` that a node's death loses takes its version with it,
   and that one can come again.
 - **Expiry**: an expired key reads as absent; the shard's alarm deletes it.
@@ -870,6 +870,14 @@ The differences from Rust:
 - **Stale acks are ignored.** An ack or retry names its lease
   (`id`, `attempt`); once the message is leased again, the old one does
   nothing.
+- **A message id is never used again,** not after `wasmkeep actor restore`
+  either (from 0.19.3): a queue that was put back goes on from the clock, so
+  its ids jump once, to about 1,798,000,000,000,000. A worker's ack for a
+  message that the restore took back then does nothing, and a new message is
+  no duplicate of one that a consumer recorded. A queue class built with an
+  SDK before 0.19.3 gives the ids again: stop its workers before the restore,
+  and drop from what its consumers recorded the ids above the highest one that
+  the queue had at that moment.
 - **Ordering**: oldest visible first; FIFO only with one consumer, batches
   of one and no retries.
 - **Failover**: a shard or queue is one actor, unavailable while another

@@ -33,6 +33,10 @@ const SEALS_PER_ALARM: usize = 1;
 /// what the parent holds.
 #[cfg(any(feature = "actor", test))]
 const MAX_CALLS: usize = OUTBOX_SIZE + 1;
+/// A child whose numbers skip this many or more was put back and goes on from the
+/// clock, in microseconds: a restore takes at least 31 s.
+#[cfg(any(feature = "actor", test))]
+const PUT_BACK: u64 = 1 << 20;
 /// Flush intervals without a confirmation after which a sender with
 /// batches waiting is stalled.
 #[cfg(any(feature = "actor", test))]
@@ -893,8 +897,13 @@ mod core {
                 }
                 if seq > ack.have + 1 {
                     next.stats.gaps = next.stats.gaps.saturating_add(1);
-                    next.stats.batches_missed =
-                        next.stats.batches_missed.saturating_add(seq - ack.have - 1);
+                    // A child that was put back goes on from the clock, and nobody
+                    // knows how many of its batches are missing.
+                    let missed = seq - ack.have - 1;
+                    if missed < PUT_BACK {
+                        next.stats.batches_missed =
+                            next.stats.batches_missed.saturating_add(missed);
+                    }
                 }
                 let rows = if root {
                     &mut next.totals
@@ -1183,7 +1192,22 @@ pub mod node {
         for t in PATTERN.tables {
             storage::exec(t.ddl, &[])?;
         }
-        Ok(())
+        crate::life::init(&mut crate::schema::Host).map_err(Error::Storage)
+    }
+    /// Before a batch is numbered: a node that was put back goes on from the clock. Its
+    /// parent has batches under the numbers that it gave since, and would skip new ones
+    /// under the same numbers as repeats.
+    pub(crate) fn counts_on(
+        db: &mut impl crate::schema::Sql,
+        own: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        crate::life::counts_on(db, PATTERN.name, own, now_ms, |db, clock| {
+            db.exec(
+                "INSERT INTO wasmkeep_aggregate_meta (id,next_seq,confirm_wait,stats) VALUES (1,?1,0,?2) ON CONFLICT(id) DO UPDATE SET next_seq=max(next_seq,excluded.next_seq)",
+                &params![clock, encode_meta(&Stats::default(), &Progress::default())],
+            )
+        })
     }
     fn corrupt() -> Error {
         Error::Storage("invalid aggregation state".into())
@@ -1641,6 +1665,11 @@ pub mod node {
         let a = crate::actors::self_address();
         let (tree, role) = Role::parse(c, &a.class, &a.name)?;
         let parent = role.parent(c, &tree);
+        if parent.is_some() {
+            let own = crate::life::own();
+            counts_on(&mut crate::schema::Host, own.as_deref(), crate::now_ms())
+                .map_err(Error::Storage)?;
+        }
         let before = load(Pending::Seal, true, true)?;
         let mut s = before.clone();
         let plan = flush_plan(&s, parent.is_some(), Durable::Ready, crate::now_ms());

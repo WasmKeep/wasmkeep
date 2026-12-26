@@ -1332,6 +1332,12 @@ struct Faulty {
     fail_record_rewrites: AtomicBool,
     fail_leases: AtomicBool,
     fail_setting: AtomicBool,
+    /// Deletes of files fail, each counted.
+    fail_removals: AtomicBool,
+    removals: std::sync::atomic::AtomicUsize,
+    /// A read of the ownership record of `ghost` waits, each counted.
+    hold_ghost: AtomicBool,
+    ghost_reads: std::sync::atomic::AtomicUsize,
     setting_reads: std::sync::atomic::AtomicUsize,
     passes: std::sync::atomic::AtomicUsize,
 }
@@ -1386,6 +1392,12 @@ impl ObjectStore for Faulty {
                 });
             }
         }
+        if location.as_ref().ends_with("/owners/blob/ghost") {
+            self.ghost_reads.fetch_add(1, Ordering::SeqCst);
+            while self.hold_ghost.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         self.inner.get_opts(location, options).await
     }
     fn delete_stream(
@@ -1396,7 +1408,20 @@ impl ObjectStore for Faulty {
         >,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
     {
-        self.inner.delete_stream(locations)
+        use futures_util::StreamExt as _;
+        if !self.fail_removals.load(Ordering::SeqCst) {
+            return self.inner.delete_stream(locations);
+        }
+        // Only files are deleted while this is on, in the tests that use it.
+        self.removals.fetch_add(1, Ordering::SeqCst);
+        locations
+            .map(|_| {
+                Err(object_store::Error::Generic {
+                    store: "Faulty",
+                    source: "refused".into(),
+                })
+            })
+            .boxed()
     }
     fn list(
         &self,
@@ -1845,10 +1870,10 @@ async fn a_swept_record_of_the_live_incarnation_never_removes_its_files() {
 }
 
 /// Without the recorded-head format, judging would rewrite an idle
-/// actor's record (its idle age): such an actor is not acquired to judge,
-/// and its record ages out, touching no file (decision 8).
+/// actor's record (its idle age): such an actor is not acquired to judge
+/// while no file is at stake, and its record ages out (decision 8).
 #[tokio::test(flavor = "multi_thread")]
-async fn without_the_recorded_head_an_idle_actor_is_not_acquired_and_its_record_ages_out() {
+async fn without_the_recorded_head_an_idle_actor_with_no_file_there_is_not_acquired() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let d = tempfile::tempdir().unwrap();
     let a = class_node_with(
@@ -1872,7 +1897,6 @@ async fn without_the_recorded_head_an_idle_actor_is_not_acquired_and_its_record_
     .await;
     settle().await;
     let n = "/actor/blob/idle";
-    call(a.addr, "PUT", &format!("{n}/b/k"), "", b"mine").await;
     assert_eq!(
         call(a.addr, "POST", &format!("{n}/touch"), "", b"")
             .await
@@ -1893,7 +1917,8 @@ async fn without_the_recorded_head_an_idle_actor_is_not_acquired_and_its_record_
     let owner = object_store::path::Path::from("state/default/default/owners/blob/idle");
     let before = store.head(&owner).await.unwrap().last_modified;
     let id = sha256_hex(b"idle");
-    let live = incarnations(&store, "idle").await.remove(0);
+    let live = super::restore::actor_meta(&store, "blob", "idle", "blob_incarnation").await;
+    let live = live.unwrap();
     assert_ne!(live, "0");
     let record = wasmkeep_cluster::blob_sweep::Record {
         state: wasmkeep_cluster::blob_sweep::State::Pending,
@@ -1918,7 +1943,6 @@ async fn without_the_recorded_head_an_idle_actor_is_not_acquired_and_its_record_
         before,
         "never acquired"
     );
-    assert_eq!(file_keys(&store).await.0.len(), 1, "no file touched");
 }
 
 /// A node of a bucket's cluster whose app may store `limit` bytes; with
@@ -2409,51 +2433,6 @@ async fn no_idle_actor_is_judged_beside_a_node_without_recorded_heads() {
     nothing_is_judged_while(Unknown::OlderNode).await;
 }
 
-/// The setting is read once in a lease epoch, and only with a record due.
-/// Enabled under a running sweep (`app format --enable` refuses to, while a
-/// node runs), it is not seen before the next epoch: nothing is judged
-/// until then. The next node to start judges.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_format_enabled_while_the_sweep_runs_is_judged_by_from_the_next_epoch() {
-    let faulty = Arc::new(Faulty::default());
-    let store: Arc<dyn ObjectStore> = faulty.clone();
-    // No lapse on a loaded machine: that would begin an epoch.
-    let steady = |cluster: &mut wasmkeep_server::ClusterConfig| {
-        cluster.lease = LeaseConfig::new(5_000, 200, 200, 100).unwrap();
-    };
-    let idle = Duration::from_millis(200);
-    let node = async |id: &'static str, data: &Path| {
-        idle_sweeping_node_with(id, data, &store, idle, 60_000, 100, steady).await
-    };
-    let d = tempfile::tempdir().unwrap();
-    let empty = node("b", d.path()).await;
-    more_passes(&faulty, 5).await;
-    assert_eq!(faulty.setting_reads.load(Ordering::SeqCst), 0, "none due");
-    stop_listening(empty).await;
-
-    left_to_sweep(&faulty, async || {}).await;
-    let before = owners_left(&store).await;
-    let d = tempfile::tempdir().unwrap();
-    let already = faulty.setting_reads.load(Ordering::SeqCst);
-    let running = node("c", d.path()).await;
-    eventually(
-        "the records are due, and the format asked for",
-        async || faulty.setting_reads.load(Ordering::SeqCst) > already,
-    )
-    .await;
-    enable_recorded_heads(&store).await;
-    more_passes(&faulty, 10).await;
-    assert_eq!(faulty.setting_reads.load(Ordering::SeqCst), already + 1);
-    assert_eq!(owners_left(&store).await, before, "an actor taken");
-    let (files, records) = file_keys(&store).await;
-    assert_eq!((files.len(), records.len()), (3, 3));
-    stop_listening(running).await;
-
-    let d = tempfile::tempdir().unwrap();
-    let _next = node("d", d.path()).await;
-    all_swept(&store).await;
-}
-
 /// An ended actor's record and history are removed after a day, and an
 /// actor a node before 0.17.6 created at the address after that is at the
 /// first incarnation again. A record an earlier life left there, whatever
@@ -2496,9 +2475,11 @@ async fn a_record_of_an_earlier_life_at_the_same_incarnation_keeps_an_idle_actor
 
 /// The record of an actor another node holds is not judged: its ownership
 /// record names that node, nothing is taken from it and no file is touched,
-/// until the record ages out.
+/// however long. The record stays as long as files are there, since nothing
+/// else names them, and is judged once the actor is free.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_record_of_an_actor_another_node_holds_ages_out_untouched() {
+async fn a_record_of_an_actor_another_node_holds_waits_for_it() {
+    let log = logged();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     // a, the lowest id, sweeps; b holds the actor throughout.
@@ -2522,12 +2503,19 @@ async fn a_record_of_an_actor_another_node_holds_ages_out_untouched() {
     put_record(&store, &name, wasmkeep_cluster::blob_sweep::State::Pending).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(file_keys(&store).await.1.len(), 1, "due, and not judged");
-    eventually("the record ages out", async || {
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (now, records) = file_keys(&store).await;
+    assert_eq!((now.len(), records.len()), (files, 1), "past its age");
+    assert_eq!(owner_record(&store, &name).await, before);
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    let told = log.lines().filter(|l| l.contains("still there after 25"));
+    assert_eq!(told.count(), 1, "told once: {log}");
+    stop_listening(b).await;
+    eventually("judged once nobody holds it", async || {
         file_keys(&store).await.1.is_empty()
     })
     .await;
-    assert_eq!(owner_record(&store, &name).await, before);
-    assert_eq!(file_keys(&store).await.0.len(), files);
+    assert_eq!(file_keys(&store).await.0.len(), files, "its own files");
 }
 
 /// A bucket with everything `store` has and `keep` takes.
@@ -2943,4 +2931,254 @@ async fn a_record_that_waits_leaves_its_place_in_the_pass() {
     .await;
     let records = file_keys(&store).await.1;
     assert!(records.iter().any(|k| k.contains(&key(waits))), "it waits");
+}
+
+/// What the log says from here on, in a process with one test.
+fn logged() -> tempfile::NamedTempFile {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let to = log.reopen().unwrap();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || to.try_clone().unwrap())
+        .init();
+    log
+}
+
+/// The three ways an actor is deleted while it runs or sleeps.
+const DELETES: [&str; 3] = ["self", "durable", "operator"];
+
+/// Puts a file `k` for each of [`DELETES`] and deletes the actor that way,
+/// in a bucket with `records` sweep records before.
+async fn delete_each_way(addr: SocketAddr, store: &Arc<dyn ObjectStore>, records: usize) {
+    for how in DELETES {
+        let n = format!("/actor/blob/{how}");
+        let r = call(addr, "PUT", &format!("{n}/b/k"), "", b"old").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        call(addr, "POST", &format!("{n}/touch"), "", b"").await;
+        match how {
+            "self" => {
+                call(addr, "POST", &format!("{n}/delete"), "", b"").await;
+            }
+            "durable" => {
+                call(addr, "POST", &format!("{n}/delete-durable"), "", b"").await;
+            }
+            _ => {
+                request_delete_of(store, "blob", how).await;
+            }
+        }
+    }
+    eventually("each delete left its record", async || {
+        file_keys(store).await.1.len() == records + DELETES.len()
+    })
+    .await;
+}
+
+/// The files a delete could not remove itself (the bucket refused, or the
+/// node stopped) go with the first listing in an app without the
+/// recorded-head format, as an app is unless its operator enabled it: an
+/// actor nobody holds is taken to judge it when it left files. Before 0.19.3
+/// it never was, and the record was dropped after 25 hours, the files
+/// left with nothing naming them.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_delete_left_goes_in_an_app_without_recorded_heads() {
+    let faulty = Arc::new(Faulty::default());
+    let store: Arc<dyn ObjectStore> = faulty.clone();
+    let d = tempfile::tempdir().unwrap();
+    let idle = Duration::from_millis(200);
+    let a = idle_sweeping_node_with("a", d.path(), &store, idle, 6_000, 100, |_| {}).await;
+    settle().await;
+    let kept = "/actor/blob/kept";
+    call(a.addr, "PUT", &format!("{kept}/b/k"), "", b"mine").await;
+    call(a.addr, "POST", &format!("{kept}/touch"), "", b"").await;
+    put_record(&store, "kept", wasmkeep_cluster::blob_sweep::State::Pending).await;
+    faulty.fail_record_rewrites.store(true, Ordering::SeqCst);
+    let left = async || {
+        file_keys(&store)
+            .await
+            .0
+            .iter()
+            .filter(|k| !k.contains(&sha256_hex(b"kept")))
+            .count()
+    };
+    delete_each_way(a.addr, &store, 1).await;
+    assert_eq!(left().await, DELETES.len(), "no delete removed its file");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    faulty.fail_record_rewrites.store(false, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !file_keys(&store).await.1.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(30), "records stay");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(left().await, 0, "files stay with no record naming them");
+    let r = call(a.addr, "GET", &format!("{kept}/b/k"), "", b"").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "mine"));
+}
+
+/// A deleted actor's record and history are removed (ADR 0054) before the
+/// last listing of its files: what an upload link landed meanwhile goes
+/// all the same. Nobody is at any earlier incarnation there: the next
+/// actor at the address draws its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_file_of_an_actor_removed_since_goes() {
+    use object_store::ObjectStoreExt as _;
+    for heads in [false, true] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        if heads {
+            enable_recorded_heads(&store).await;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let idle = Duration::from_millis(200);
+        let a = class_node_with(
+            Some(("a", &store)),
+            d.path(),
+            "blob",
+            blob_actor_wasm(),
+            |c| {
+                c.mailbox.idle_timeout = idle;
+                let cluster = c.cluster.as_mut().unwrap();
+                cluster.expiry_every = Duration::from_millis(300);
+                cluster.late_landing = Duration::from_millis(500);
+                cluster.ended_record_age = Duration::from_secs(1);
+                cluster.blob_sweep_every = Duration::from_millis(100);
+                cluster.blob_sweep_ages = wasmkeep_cluster::blob_sweep::Ages {
+                    judge_after: 8_000,
+                    relist_after: 8_000,
+                    last_after: 1_000,
+                    age_out: 9_000,
+                    quiet: 100,
+                };
+            },
+        )
+        .await;
+        settle().await;
+        let n = "/actor/blob/gone";
+        call(a.addr, "PUT", &format!("{n}/b/k"), "", b"old").await;
+        let old = incarnations(&store, "gone").await.remove(0);
+        call(a.addr, "POST", &format!("{n}/delete"), "", b"").await;
+        let owner = object_store::path::Path::from("state/default/default/owners/blob/gone");
+        eventually("the ended actor is removed", async || {
+            store.head(&owner).await.is_err()
+        })
+        .await;
+        let (files, records) = file_keys(&store).await;
+        assert_eq!((files.len(), records.len()), (0, 1), "removed before due");
+        put_file(&store, "gone", &old, "late").await;
+        let started = std::time::Instant::now();
+        while !file_keys(&store).await.1.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(30), "it stays");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(file_keys(&store).await.0.is_empty(), "heads {heads}: left");
+        assert!(store.head(&owner).await.is_err(), "nothing was taken");
+    }
+}
+
+/// A delete that removed its files itself leaves nothing to judge: the two
+/// listings find the folder empty, take no actor and say nothing, whether
+/// the app records heads or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_that_left_nothing_is_checked_without_taking_the_actor() {
+    let log = logged();
+    for heads in [false, true] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        if heads {
+            enable_recorded_heads(&store).await;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let idle = Duration::from_millis(200);
+        let a = idle_sweeping_node_with("a", d.path(), &store, idle, 6_000, 100, |_| {}).await;
+        settle().await;
+        delete_each_way(a.addr, &store, 0).await;
+        eventually("the deletes removed the files", async || {
+            file_keys(&store).await.0.is_empty()
+        })
+        .await;
+        for how in DELETES {
+            eventually("nobody holds it", async || {
+                super::holder(&store, "blob", how).await.is_none()
+            })
+            .await;
+        }
+        let mut before = Vec::new();
+        for how in DELETES {
+            before.push(owner_record(&store, how).await);
+        }
+        let started = std::time::Instant::now();
+        while !file_keys(&store).await.1.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(30), "records stay");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for (how, before) in DELETES.into_iter().zip(before) {
+            let after = owner_record(&store, how).await;
+            assert_eq!(after, before, "heads {heads}: {how} was taken");
+        }
+        stop_listening(a).await;
+    }
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    let told: Vec<_> = log.lines().filter(|l| l.contains("blob sweep")).collect();
+    assert!(told.is_empty(), "{told:#?}");
+}
+
+/// An actor with no ownership record and no history is judged deleted by a
+/// node whose lease is valid, and by no other: here it runs out while the
+/// record is read. `ghost` is such an actor, removed since it ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_whose_lease_ran_out_judges_no_removed_actor() {
+    leases_run_out();
+    let faulty = Arc::new(Faulty::default());
+    let store: Arc<dyn ObjectStore> = faulty.clone();
+    let d = tempfile::tempdir().unwrap();
+    let idle = Duration::from_millis(200);
+    let _a = idle_sweeping_node("a", d.path(), &store, idle, 60_000).await;
+    settle().await;
+    let old = "0123456789abcdef";
+    faulty.hold_ghost.store(true, Ordering::SeqCst);
+    put_file(&store, "ghost", old, "late").await;
+    let swept = wasmkeep_cluster::blob_sweep::State::Swept;
+    put_record_at(&store, "ghost", old, swept).await;
+    eventually("the sweep reads its ownership record", async || {
+        faulty.ghost_reads.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // Longer than its lease, of a second.
+    faulty.fail_leases.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    faulty.hold_ghost.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (files, records) = file_keys(&store).await;
+    assert_eq!((files.len(), records.len()), (1, 1), "without a lease");
+    faulty.fail_leases.store(false, Ordering::SeqCst);
+    eventually("the file goes", async || {
+        file_keys(&store).await.0.is_empty()
+    })
+    .await;
+}
+
+/// A removal the bucket refuses is tried again after the quiet time (half an
+/// hour), not at each pass. An idle actor that was taken waits that long in
+/// any case, for its last hold (`blob_sweep::settled`); one removed since,
+/// as here, or held on this node, has nothing else to wait for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_that_failed_is_not_tried_again_at_once() {
+    let faulty = Arc::new(Faulty::default());
+    let store: Arc<dyn ObjectStore> = faulty.clone();
+    let d = tempfile::tempdir().unwrap();
+    let idle = Duration::from_millis(200);
+    let _a = idle_sweeping_node_quiet("a", d.path(), &store, idle, 60_000, 4_000).await;
+    settle().await;
+    let old = "0123456789abcdef";
+    faulty.fail_removals.store(true, Ordering::SeqCst);
+    put_file(&store, "ghost", old, "late").await;
+    let swept = wasmkeep_cluster::blob_sweep::State::Swept;
+    put_record_at(&store, "ghost", old, swept).await;
+    let tries = || faulty.removals.load(Ordering::SeqCst);
+    eventually("the sweep tries", async || tries() > 0).await;
+    more_passes(&faulty, 15).await;
+    assert_eq!(tries(), 1, "tried again at once");
+    assert_eq!(file_keys(&store).await.0.len(), 1);
+    faulty.fail_removals.store(false, Ordering::SeqCst);
+    eventually("the file goes once it is tried again", async || {
+        file_keys(&store).await.0.is_empty()
+    })
+    .await;
 }

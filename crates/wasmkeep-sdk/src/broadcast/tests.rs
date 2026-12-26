@@ -85,6 +85,9 @@ struct Db {
     /// Queries run and rows they returned.
     read: std::cell::Cell<usize>,
     rows: std::cell::Cell<usize>,
+    /// The incarnation, and the clock.
+    own: Option<String>,
+    now: u64,
 }
 impl Db {
     fn new() -> Self {
@@ -94,6 +97,8 @@ impl Db {
             flush_error: None,
             read: Default::default(),
             rows: Default::default(),
+            own: None,
+            now: 0,
         }
     }
 }
@@ -131,6 +136,12 @@ impl Store for Db {
     fn flush(&mut self) -> Result<(), String> {
         self.flushes += 1;
         self.flush_error.clone().map_or(Ok(()), Err)
+    }
+    fn own(&self) -> Option<String> {
+        self.own.clone()
+    }
+    fn now_ms(&self) -> u64 {
+        self.now
     }
 }
 fn param(v: &Value) -> rusqlite::types::Value {
@@ -582,7 +593,11 @@ fn shared_pull_vectors() {
                         .unwrap();
                 }
                 "restart" => core = Core::new(core.db, false),
-                "clock" => now = int(a[1]),
+                "own" => core.db.own = Some(a[1].into()),
+                "clock" => {
+                    now = int(a[1]);
+                    core.db.now = now;
+                }
                 "poke" => assert_eq!(u64::from(core.poke(now)), int(a[1]), "{line}"),
                 "pull" => {
                     let after = (a[1] != "-").then(|| Position {
@@ -614,6 +629,42 @@ fn shared_pull_vectors() {
             }
         }
     }
+}
+/// A browser that comes back to a room that was put back is told what of it is void,
+/// and gets every message since (TypeScript has the same test).
+#[test]
+fn a_room_that_was_put_back_leaves_no_position_of_before_valid() {
+    let mut room = Core::new(Db::new(), false);
+    room.db.own = Some("aa.0".into());
+    room.init().unwrap();
+    for body in ["1", "2", "3"] {
+        room.publish(&[message(body, None)], 0).unwrap();
+    }
+    // The moment it is put back to; then another node, and two messages.
+    let mut room = Core::new(room.db, false);
+    let held = room.publish(&[message("4", None), message("5", None)], 0);
+    let held = held.unwrap()[1];
+    assert_eq!(held, Position { e: 2, n: 5 });
+
+    for sql in [
+        "DELETE FROM wasmkeep_room_history WHERE n > 3",
+        "DELETE FROM wasmkeep_room_epochs WHERE e > 1",
+    ] {
+        room.db.exec(sql, &[], false).unwrap();
+    }
+    (room.db.own, room.db.now) = (Some("aa.1".into()), 1_770_000_000_000);
+    let mut room = Core::new(room.db, false);
+    for body in ["new 4", "new 5", "new 6"] {
+        room.publish(&[message(body, None)], 0).unwrap();
+    }
+    let page = room.history(Some(held), 100, None).unwrap();
+    let e = 1_770_000_000_000_000;
+    assert_eq!(page.lost, Some(Epoch { e, base: 3 }));
+    let bodies: Vec<_> = page.messages.iter().map(|m| &*m.body).collect();
+    assert_eq!(bodies, ["new 4", "new 5", "new 6"]);
+    // A browser reads that number exactly.
+    let json = room.history_json(Some(held), 100).unwrap();
+    assert!(String::from_utf8(json).unwrap().contains(&e.to_string()));
 }
 /// A pull reads what it answers, never the window (TypeScript has the same test).
 #[test]

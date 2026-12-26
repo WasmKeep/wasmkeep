@@ -5,6 +5,7 @@
 #   trim N            delete rows up to N (the window moved on)
 #   restart           a new Core over the same database (a cold start)
 #   epochdrop E       delete epoch E's row (it left the 64 kept)
+#   own X             the room runs as incarnation X from the next restart
 #   clock T           the time of the following pulls and pokes (ms)
 #   poke P            a publish now would answer poke = P
 #   pull E N BUDGET IDLE -> e b first head recover count lastE lastB
@@ -65,3 +66,25 @@ clock 60000
 poke 0
 clock 60001
 poke 1
+
+# A room that was put back opens an epoch past the clock (in microseconds), once:
+# epoch 2, which it no longer knows of, was given to somebody. What is written now
+# reaches whoever held 5 messages, also those with the numbers of the lost ones, and
+# whoever held 2 goes on from there.
+own aa.0
+publish 3
+restart
+publish 2
+pull 2 5 1048576 0 -> 2 3 6 5 0 0 0 0
+lose 3
+epochdrop 2
+own aa.1
+clock 1000
+restart
+publish 3
+pull 2 5 1048576 0 -> 1000000 3 4 6 0 3 1000000 3
+pull 1 2 1048576 0 -> 1000000 3 3 6 0 4 1000000 3
+clock 2000
+restart
+publish 1
+pull 1000000 6 1048576 0 -> 1000001 6 7 7 0 1 1000001 6

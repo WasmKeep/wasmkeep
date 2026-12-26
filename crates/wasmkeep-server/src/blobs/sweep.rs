@@ -208,6 +208,23 @@ impl Blobs {
         }
     }
 
+    /// The folder of one incarnation's files under this runtime's epoch,
+    /// relative to the bucket, if anything is there (its first key read).
+    pub(crate) async fn left_at(&self, l: &Listed) -> Result<Option<String>, String> {
+        let b = self.bucket().ok_or("no bucket")?;
+        let folder = blob_sweep::namespace_folder(&b.epoch, &l.class, &l.name_id, &l.incarnation)
+            .ok_or("not a namespace")?;
+        let folder = format!("{}blobs/{folder}", b.root);
+        let prefix = Path::parse(folder.trim_end_matches('/')).map_err(err)?;
+        let mut listing = b.store.list(Some(&prefix));
+        Ok(listing
+            .next()
+            .await
+            .transpose()
+            .map_err(err)?
+            .map(|_| folder))
+    }
+
     /// Removes the files of one incarnation, under this runtime's epoch.
     pub(crate) async fn remove_incarnation(
         &self,

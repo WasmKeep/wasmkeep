@@ -32,8 +32,13 @@ function vectors(mode: Mode) {
     const scenarios = text.split(/\n\s*\n/).map(s => s.split("\n").filter(l => l.trim() && !l.startsWith("#"))).filter(s => s.length);
     assert(scenarios.length >= 5);
     for (const lines of scenarios) {
+        // Through the wire the room's handler has its own clock.
+        if (mode === "wire" && lines.some(l => l.startsWith("own ")))
+            continue;
         db.install(":memory:");
-        let core = new Core(db), now = 0, serve = handler();
+        let now = 0, own: string | undefined, serve = handler();
+        const room = () => new Core(db, false, () => own, () => now);
+        let core = room();
         core.init();
         const pulled = new Pulled("room/r");
         install((_a, r) => serve(r.path, r.body));
@@ -50,9 +55,11 @@ function vectors(mode: Mode) {
             else if (cmd === "epochdrop")
                 db.exec("DELETE FROM wasmkeep_room_epochs WHERE e=?1", [{ tag: "integer", val: BigInt(a[0]) }]);
             else if (cmd === "restart") {
-                core = new Core(db);
+                core = room();
                 serve = handler();
             }
+            else if (cmd === "own")
+                own = a[0];
             else if (cmd === "clock")
                 now = Number(a[0]);
             else if (cmd === "poke") {

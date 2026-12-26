@@ -7,6 +7,13 @@ pub trait Store {
     fn exec(&mut self, sql: &str, params: &[Value], durable: bool) -> Result<(), String>;
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String>;
     fn flush(&mut self) -> Result<(), String>;
+    /// The incarnation that the room runs as, where the node says it.
+    fn own(&self) -> Option<String> {
+        None
+    }
+    fn now_ms(&self) -> u64 {
+        0
+    }
 }
 #[derive(Debug)]
 pub struct Host;
@@ -27,6 +34,12 @@ impl Store for Host {
     }
     fn flush(&mut self) -> Result<(), String> {
         storage::flush().map_err(|e| e.to_string())
+    }
+    fn own(&self) -> Option<String> {
+        crate::life::own()
+    }
+    fn now_ms(&self) -> u64 {
+        crate::now_ms()
     }
 }
 /// A [`Store`] as the schema check reads and writes it.
@@ -112,7 +125,7 @@ impl<S: Store> Core<S> {
         for t in PATTERN.tables {
             self.db.exec(t.ddl, &[], false)?;
         }
-        Ok(())
+        crate::life::init(&mut Schema(&mut self.db))
     }
     /// The whole window, oldest first: tests only, never a per-event path.
     #[cfg(test)]
@@ -163,32 +176,47 @@ impl<S: Store> Core<S> {
             return Ok(e);
         }
         let epochs = self.epochs()?;
-        let e = epochs
+        let next = epochs
             .last()
             .map_or(0, |e| e.e)
             .checked_add(1)
             .filter(|e| *e <= i64::MAX as u64)
             .ok_or("epoch exhausted")?;
         let base = self.last()?.unwrap_or(0);
+        let (own, now) = (self.db.own(), self.db.now_ms());
         self.db.exec("BEGIN", &[], false)?;
         let result = (|| {
+            // A room that was put back opened epochs since that it no longer knows of,
+            // and browsers and edges hold positions in them. One past the clock is none
+            // of those, so what they have after its base is void.
+            let mut e = next;
+            crate::life::counts_on(
+                &mut Schema(&mut self.db),
+                PATTERN.name,
+                own.as_deref(),
+                now,
+                |_, clock| {
+                    e = e.max(u64::try_from(clock).unwrap_or(0));
+                    Ok(())
+                },
+            )?;
             self.db.exec(
                 "INSERT INTO wasmkeep_room_epochs(e,base) VALUES(?1,?2)",
                 &[int(e)?, int(base)?],
                 false,
             )?;
             self.db.exec(
-                "DELETE FROM wasmkeep_room_epochs WHERE e <= ?1",
-                &[int(e.saturating_sub(64))?],
+                "DELETE FROM wasmkeep_room_epochs WHERE e <= (SELECT e FROM wasmkeep_room_epochs ORDER BY e DESC LIMIT 1 OFFSET 64)",
+                &[],
                 false,
             )?;
-            self.db.exec("COMMIT", &[], true)
+            self.db.exec("COMMIT", &[], true)?;
+            Ok::<u64, String>(e)
         })();
         if result.is_err() {
             let _ = self.db.exec("ROLLBACK", &[], false);
         }
-        result?;
-        let epoch = Epoch { e, base };
+        let epoch = Epoch { e: result?, base };
         self.epoch = Some(epoch);
         Ok(epoch)
     }

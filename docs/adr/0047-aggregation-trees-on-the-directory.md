@@ -239,8 +239,8 @@ which puts actors back to different moments. The parent
 then applies the batch, sets `have`, and counts the gap and the batches
 missed in `stats`: a tree that is restored keeps running and says by
 how much it is off. The opposite case, a child restored behind its
-parent, repeats numbers the parent skips; it is not detected in this
-version ([Not settled](#not-settled), 3).
+parent, repeated numbers that the parent skips, until 0.19.3
+([amendment of 2026-12-26](#amendment-of-2026-12-26-a-node-that-was-put-back)).
 
 **Not chosen: the parent applies with `exec-durable` and the child
 deletes on `ok`.** Simpler, and exact. But the parent then runs one
@@ -701,9 +701,9 @@ T4.
    it (from 0.18.4; before, a leaf that expired lost all later adds, each
    answered `204`).
 3. **A restore of the app to an earlier point** leaves parents and
-   children at different moments. A gap is counted; a child behind its
-   parent is not seen. The same life id, renewed by the restore, would
-   show it.
+   children at different moments. A gap is counted. A child behind its
+   parent goes on from the clock since 0.19.3
+   ([amendment of 2026-12-26](#amendment-of-2026-12-26-a-node-that-was-put-back)).
 4. **Removing or expiring a series.** `totals` grows with the names the
    app invents.
 5. **Other aggregates** (minimum, maximum, distinct counts by sketch),
@@ -1001,3 +1001,25 @@ and `typescript_root_applies_a_capped_batch_within_budget`. The model
 tests of both SDKs send through the same loop as the node, lose a
 parent's applies between two calls of one alarm, and check that every
 series ships under steady adds to 1,001 series.
+
+## Amendment of 2026-12-26: a node that was put back
+
+A child put back by a restore numbered its next batches as others it had sent
+since, and the parent skipped them as repeats: adds answered `204` were lost
+([Not settled](#not-settled), 3). A node now goes on from the clock, in
+microseconds, when it finds itself in another incarnation than the one that it
+stored, before it numbers a batch. The parent sees a gap, counts one in `gaps`,
+and applies the batch. The wire does not change: `apply-vectors.txt` has one line
+more.
+
+- `batches_missed` does not count a jump of 2^20 or more, since nobody knows how
+  many batches that is. A parent of an older SDK adds the whole jump to it: that
+  figure is then of no use, and its totals are right.
+- **Adds that were pending at the restored moment are counted twice**, once from
+  before the restore and once after: at most one flush interval of one node. A
+  node cannot know whether they had been sent.
+- **A middle that was put back** has forgotten what its children sent since.
+  What they still keep, up to an outbox each, they send again, and it is counted
+  twice. What the middle had confirmed to them and not yet sent up is lost.
+- An older child under a new parent loses adds as before. The parent cannot tell a
+  child that was put back from one that repeats itself.
