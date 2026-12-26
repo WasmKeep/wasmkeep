@@ -10,7 +10,9 @@ use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 use wasmkeep_server::secrets::SecretsKey;
-use wasmkeep_server::state_keys::{Finish, Finished, Lost, Operator, StateKeys, Use, Wait};
+use wasmkeep_server::state_keys::{
+    Finish, Finished, Lost, Operator, StateKeyError, StateKeys, Tried, Use, Wait,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum StateCommand {
@@ -31,6 +33,11 @@ pub(crate) enum StateCommand {
     // Not in the help before it does anything (a test holds it).
     #[command(hide = !STATE_SEALING_BUILT)]
     Seal(SealArgs),
+    /// Try a copy of the secrets key, brought back from where it is kept: whether it alone
+    /// opens the app's data keys. It leaves the date beside them, which `state status`
+    /// shows. Do it after each change of the key, and with each trial of a backup.
+    #[command(hide = !STATE_SEALING_BUILT)]
+    TryCopy(CopyArgs),
     /// Refused by this version, as `state seal` is. With the release that
     /// encrypts state, draws a new data key for an app: new state is encrypted
     /// under it, and what is there stays under the keys before. It waits until every
@@ -94,19 +101,14 @@ pub(crate) struct SealArgs {
     /// hold, during a change of secrets key.
     #[arg(long = "secrets-key", value_name = "FILE", required = true)]
     secrets_keys: Vec<PathBuf>,
-    /// Say that the secrets key file is backed up, away from the nodes and
-    /// from the bucket. Required: whoever loses that file loses the state of
-    /// every encrypted app, and every backup of it, for good. With FILE, a copy
-    /// of it: checks that it holds the same key. That proves that this copy is
-    /// good now, not that it is elsewhere or will last.
-    #[arg(
-        long,
-        value_name = "FILE",
-        num_args = 0..=1,
-        conflicts_with = "rewrite_current"
-    )]
-    #[allow(clippy::option_option)] // absent, alone, with a file
-    key_is_backed_up: Option<Option<PathBuf>>,
+    /// A copy of the secrets key file, brought back from where it is kept, away from the
+    /// nodes and from the bucket. Required: whoever loses that key loses the state of every
+    /// encrypted app, and every backup of it, for good. It is checked that this copy holds
+    /// the same key, and opens the app's data key, before anything is encrypted. That proves
+    /// that it is good now, not that it will last: try it again from time to time with
+    /// `state try-copy`.
+    #[arg(long, value_name = "COPY", conflicts_with = "rewrite_current")]
+    key_is_backed_up: Option<PathBuf>,
     /// Say that every machine that runs `wasmkeep backup` for this bucket is at 0.19
     /// or later and has the app's secrets key. Required: another one refuses an app
     /// that is encrypted, and then completes no backup of any app it covers. This
@@ -154,6 +156,15 @@ pub(crate) struct SealArgs {
     /// while the history holds a plain object.
     #[arg(long, requires = "oldest")]
     sealed_only: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CopyArgs {
+    #[command(flatten)]
+    of: Of,
+    /// The copy of the secrets key file: not the file that the nodes have.
+    #[arg(value_name = "COPY")]
+    copy: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -206,6 +217,7 @@ pub(crate) fn run(command: StateCommand) -> anyhow::Result<()> {
         StateCommand::Status(args) => status(&args),
         StateCommand::Seal(args) => seal(&args),
         StateCommand::RotateKey(args) => rotate(&args),
+        StateCommand::TryCopy(args) => try_copy(&args),
     }
 }
 
@@ -256,16 +268,14 @@ fn seal(args: &SealArgs) -> anyhow::Result<()> {
         let what = Finish::Conversion;
         return finish(&args.of, &operator, &secrets, &args.again, what);
     }
-    let backed_up = args.key_is_backed_up.as_ref().map(Option::as_deref);
-    println!(
-        "{}",
-        key_is_backed_up(&secrets, &args.secrets_keys, backed_up)?
-    );
+    let backed_up = args.key_is_backed_up.as_deref();
+    let (copy, says) = key_is_backed_up(&secrets, &args.secrets_keys, backed_up)?;
+    println!("{says}");
     backups_are_upgraded(&args.of.bucket, args.backups_are_upgraded)?;
     let rt = runtime()?;
     files_stay_plain(rt.block_on(operator.uses_files())?, args.files_stay_plain)?;
     before(&rt, &operator, &args.again, false)?;
-    let done = rt.block_on(operator.seal(&secrets, waiting(&args.again)))?;
+    let done = rt.block_on(operator.seal(&secrets, &copy, waiting(&args.again)))?;
     if done.already {
         println!("{tenant}/{app}: already sealed; nothing changed.");
     } else {
@@ -389,6 +399,44 @@ fn rotate(args: &RotateArgs) -> anyhow::Result<()> {
     follow(&done.waiting, done.to)
 }
 
+fn try_copy(args: &CopyArgs) -> anyhow::Result<()> {
+    let copy = SecretsKey::load(&args.copy)?;
+    let (store, prefix) = crate::open_bucket(&args.of.bucket)?;
+    let (tenant, app) = &args.of.app;
+    let keys = StateKeys::new(store, &prefix, tenant, app);
+    let tried = runtime()?.block_on(keys.try_copy(&copy));
+    let tried = tried.map_err(|e| match e {
+        StateKeyError::Missing(0) => {
+            anyhow::anyhow!("{tenant}/{app} has no data key: it is not encrypted")
+        }
+        e => anyhow::anyhow!("THIS COPY WOULD NOT SAVE {tenant}/{app}: {e}"),
+    })?;
+    print!("{}", copy_opens(&args.of.app, &tried));
+    Ok(())
+}
+
+/// What a copy that is good opens, and what it does not.
+fn copy_opens((tenant, app): &(String, String), tried: &Tried) -> String {
+    let numbers = |all: &[u64]| {
+        let all: Vec<String> = all.iter().map(u64::to_string).collect();
+        all.join(", ")
+    };
+    let mut out = format!(
+        "{tenant}/{app}: this copy holds secrets key {}, and opens data key {} with nothing else. \
+         `wasmkeep state status` shows the date.\n",
+        tried.id,
+        numbers(&tried.opens)
+    );
+    if !tried.other.is_empty() {
+        out.push_str(&format!(
+            "Data key {} is wrapped under another secrets key: keep a copy of that one for as \
+             long as you keep a backup from then.\n",
+            numbers(&tried.other)
+        ));
+    }
+    out
+}
+
 /// The `--finish` of either command.
 fn finish(
     of: &Of,
@@ -458,30 +506,24 @@ fn finished((tenant, app): &(String, String), what: Finish, done: &Finished) -> 
     out
 }
 
-/// What `--key-is-backed-up` says, checked as far as it can be: refused
-/// without it (`said` is `None`), and with a file, unless that is another file
-/// than those given that holds one of their keys. `paths` are the files of
-/// `keys`.
+/// The copy of the secrets key that `--key-is-backed-up` names, and what to say of it:
+/// refused without one, and unless that is another file than those given that holds one of
+/// their keys. `paths` are the files of `keys`.
 fn key_is_backed_up(
     keys: &[SecretsKey],
     paths: &[PathBuf],
-    said: Option<Option<&Path>>,
-) -> anyhow::Result<String> {
+    copy: Option<&Path>,
+) -> anyhow::Result<(SecretsKey, String)> {
     let ids = keys.iter().map(SecretsKey::id).collect::<Vec<_>>();
     let ids = ids.join(", ");
-    let Some(copy) = said else {
+    let Some(copy) = copy else {
         anyhow::bail!(
             "the app's data key is wrapped under secrets key {ids}. Whoever loses that key file \
              loses the state of EVERY app sealed with it, AND every backup of them, for good: \
              nothing else opens them, and nobody can help. Keep a copy away from the nodes and \
-             from the bucket, then pass --key-is-backed-up (with the path of the copy, to check \
-             that it holds the same key). Nothing written"
+             from the bucket, bring it back from there to this machine, and pass it as \
+             --key-is-backed-up COPY. Nothing written"
         );
-    };
-    let Some(copy) = copy else {
-        return Ok(format!(
-            "Secrets key {ids}: backed up, as you say. This was not checked."
-        ));
     };
     let held = SecretsKey::load(copy).context("the backed up secrets key")?;
     for path in paths {
@@ -499,8 +541,9 @@ fn key_is_backed_up(
         held.id()
     );
     let mut said = format!(
-        "{} holds secrets key {}. That proves that this copy is good now, and no more: not that \
-         it is on another machine, nor that it will last.",
+        "{} holds secrets key {}, and is tried on the app's data key before anything is \
+         encrypted. That proves that this copy is good now, and no more: not that it is on \
+         another machine, nor that it will last.",
         copy.display(),
         held.id()
     );
@@ -510,7 +553,7 @@ fn key_is_backed_up(
             other.id()
         ));
     }
-    Ok(said)
+    Ok((held, said))
 }
 
 /// What `--backups-are-upgraded` says: refused without it, before anything is
@@ -574,6 +617,7 @@ mod tests {
                 "--secrets-key",
                 "/nonexistent",
                 "--key-is-backed-up",
+                "/nonexistent",
             ],
             &["seal", "--secrets-key", "/nonexistent", "--rewrite-current"],
             &["rotate-key", "--secrets-key", "/nonexistent"],
@@ -594,20 +638,23 @@ mod tests {
         let state = cli.find_subcommand("state").unwrap();
         let shown = state.get_subcommands().filter(|c| !c.is_hide_set());
         let shown: Vec<_> = shown.map(clap::Command::get_name).collect();
-        let all = ["status", "seal", "rotate-key"];
-        assert_eq!(shown, all[..if STATE_SEALING_BUILT { 3 } else { 1 }]);
+        let all = ["status", "seal", "try-copy", "rotate-key"];
+        assert_eq!(shown, all[..if STATE_SEALING_BUILT { 4 } else { 1 }]);
     }
 
     #[test]
     fn flags_that_mean_nothing_together_are_refused() {
         let key = ["seal", "--secrets-key", "k"];
         for (more, allowed) in [
-            (&["--key-is-backed-up"][..], true),
+            (&["--key-is-backed-up"][..], false),
             (&["--key-is-backed-up", "copy"], true),
             (&["--rewrite-current"], true),
             (&["--rewrite-current", "--oldest", "2"], true),
-            (&["--rewrite-current", "--key-is-backed-up"], false),
-            (&["--key-is-backed-up", "--backups-are-upgraded"], true),
+            (&["--rewrite-current", "--key-is-backed-up", "copy"], false),
+            (
+                &["--key-is-backed-up", "copy", "--backups-are-upgraded"],
+                true,
+            ),
             (&["--rewrite-current", "--backups-are-upgraded"], false),
             (&["--rewrite-current", "--files-stay-plain"], false),
             (&["--files-stay-plain", "--yes", "--wait", "5"], true),
@@ -672,6 +719,20 @@ mod tests {
         assert!(said.contains("takes encrypted objects only") && said.contains("before"));
     }
 
+    #[test]
+    fn a_copy_that_opens_says_what_it_does_not() {
+        let app = ("acme".to_owned(), "shop".to_owned());
+        let mut tried = Tried {
+            id: "00112233445566aa".into(),
+            opens: vec![1, 2],
+            other: Vec::new(),
+        };
+        let said = copy_opens(&app, &tried);
+        assert!(said.contains("opens data key 1, 2") && said.lines().count() == 1);
+        tried.other.push(0);
+        assert!(copy_opens(&app, &tried).contains("Data key 0 is wrapped under another"));
+    }
+
     /// The operator says that files stay as they are, unless it is seen that the app
     /// has none.
     #[test]
@@ -727,27 +788,29 @@ mod tests {
         one.write_new(&at("copy")).unwrap();
         two.write_new(&at("two")).unwrap();
         let (keys, paths) = (std::slice::from_ref(&one), [at("one")]);
-        let say = |said: Option<Option<&str>>| {
-            let path = said.map(|name| name.map(at));
-            key_is_backed_up(keys, &paths, path.as_ref().map(Option::as_deref))
+        let say = |name: Option<&str>| {
+            let said = key_is_backed_up(keys, &paths, name.map(at).as_deref());
+            said.map(|(copy, said)| {
+                assert!(copy.is_same(&one));
+                said
+            })
         };
 
         let refused = say(None).unwrap_err().to_string();
         for part in ["EVERY app", "every backup", "for good", one.id()] {
             assert!(refused.contains(part), "{part}: {refused}");
         }
-        assert!(say(Some(None)).unwrap().contains("not checked"));
-        let good = say(Some(Some("copy"))).unwrap();
+        let good = say(Some("copy")).unwrap();
         assert!(
             good.contains(one.id()) && good.contains("and no more"),
             "{good}"
         );
-        let other = say(Some(Some("two"))).unwrap_err().to_string();
+        let other = say(Some("two")).unwrap_err().to_string();
         assert!(
             other.contains("another key") && other.contains(two.id()),
             "{other}"
         );
-        assert!(say(Some(Some("absent"))).is_err());
+        assert!(say(Some("absent")).is_err());
 
         // The file itself is no copy, whatever its name.
         std::fs::hard_link(at("one"), at("hard")).unwrap();
@@ -758,14 +821,14 @@ mod tests {
             same.push("soft");
         }
         for name in same {
-            let refused = say(Some(Some(name))).unwrap_err().to_string();
+            let refused = say(Some(name)).unwrap_err().to_string();
             assert!(refused.contains("not a copy"), "{name}: {refused}");
         }
 
         // During a change of key, the one that was not looked at is named.
         let both = [one.clone(), two.clone()];
         let paths = [at("one"), at("two")];
-        let half = key_is_backed_up(&both, &paths, Some(Some(&at("copy")))).unwrap();
+        let (_, half) = key_is_backed_up(&both, &paths, Some(&at("copy"))).unwrap();
         assert!(
             half.contains(&format!("{} was not checked", two.id())),
             "{half}"

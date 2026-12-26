@@ -73,6 +73,9 @@ pub struct Report {
     pub standing: Standing,
     /// Every number there is something of.
     pub numbers: BTreeMap<u64, Number>,
+    /// When a copy of each secrets key that opens the data key in use was last tried
+    /// ([`StateKeys::try_copy`]), by its id; `None`: never.
+    pub tried: BTreeMap<String, Option<u64>>,
     /// Ids of the secrets keys that were given.
     pub given: Vec<String>,
     /// What the history is sealed under, if it was read.
@@ -106,6 +109,7 @@ impl StateKeys {
             app: format!("{}/{}", self.tenant, self.app),
             standing: self.standing(keys).await?,
             numbers: BTreeMap::new(),
+            tried: BTreeMap::new(),
             given: keys.iter().map(|key| key.id().to_owned()).collect(),
             history,
             now_ms,
@@ -161,6 +165,19 @@ impl StateKeys {
                 .map(|id| id.to_string());
             one.created_ms = opened.as_ref().map(created_ms);
             report.numbers.insert(number, one);
+        }
+        let current = report.line().map(|line| line.number);
+        let current = current.and_then(|number| report.numbers.get(&number));
+        let ids: Vec<String> =
+            current.map_or_else(Vec::new, |one| one.copies.keys().cloned().collect());
+        for id in ids {
+            match answered(self.last_tried(&id).await) {
+                Ok(tried) => drop(report.tried.insert(id, tried.unwrap_or_default())),
+                // Its right is another than that on the data keys.
+                Err(e) => report.not_checked.push(format!(
+                    "when a copy of secrets key {id} was last tried: {e}"
+                )),
+            }
         }
         report.judge();
         Ok(report)
@@ -275,6 +292,14 @@ impl Report {
                  names and sizes are not"
                     .into(),
             );
+        }
+        let sealed = self.sealed() == Some(true);
+        for (id, _) in self.tried.iter().filter(|(_, at)| sealed && at.is_none()) {
+            self.to_do.push(format!(
+                "no copy of secrets key {id} was ever tried here. Whoever loses that key loses \
+                 the app's state and every backup of it, for good: bring your copy back from \
+                 where you keep it, and run `wasmkeep state try-copy`"
+            ));
         }
         self.judge_gaps(current);
         // Of the current one only: a rotation is what gives a new age, and
@@ -531,6 +556,15 @@ impl Report {
                 let _ = writeln!(out, "    no wrapped copy");
             }
         }
+        for (id, tried) in &self.tried {
+            let Some(at) = tried else { continue };
+            let ago = Duration::from_millis(self.now_ms.saturating_sub(*at));
+            let _ = writeln!(
+                out,
+                "  a copy of secrets key {id} was last tried {} ago, and opened them",
+                days(ago)
+            );
+        }
         if let Some(history) = &self.history {
             let _ = writeln!(
                 out,
@@ -633,6 +667,7 @@ impl Report {
             "state": state,
             "current": current,
             "data_keys": keys,
+            "key_copies_tried_ms": self.tried,
             "history": history,
             "problems": self.problems,
             "to_do": self.to_do,

@@ -178,6 +178,7 @@ pub struct DataKey {
     number: u64,
     id: DataKeyId,
     bytes: Box<Zeroizing<[u8; KEY_LEN]>>,
+    drawn_ms: u64,
 }
 
 impl DataKey {
@@ -191,7 +192,20 @@ impl DataKey {
             number,
             id,
             bytes: held,
+            drawn_ms: 0,
         }
+    }
+
+    /// The same, drawn at `ms` (Unix ms, by the clock of the machine that did).
+    #[must_use]
+    pub(crate) fn drawn_at(mut self, ms: u64) -> Self {
+        self.drawn_ms = ms;
+        self
+    }
+
+    /// When it was drawn; 0: not known.
+    pub(crate) const fn drawn_ms(&self) -> u64 {
+        self.drawn_ms
     }
 
     /// Its number, counted from 0 in each app.

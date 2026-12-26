@@ -71,7 +71,7 @@ use wasmkeep_cluster::replication::{
     Listing, SegmentId, collectable, holder_collectable, idle_collectable, segment_key,
     snapshot_key,
 };
-use wasmkeep_cluster::sealed_state::Quiet;
+use wasmkeep_cluster::sealed_state::{Pass as Says, Quiet};
 use wasmkeep_cluster::state_root::Family;
 
 use super::compaction::Entry as Collection;
@@ -1191,10 +1191,21 @@ impl Pass {
             self.stuck.max(self.round.stuck.len())
         };
         let collecting = self.later.len() + cluster.idle_passes.reseals();
+        let waiting = self.waiting + self.round.again.len();
+        let left = (waiting + collecting) as u64;
+        let pass = if !self.begun {
+            Says::Waits
+        } else if self.next.is_some() && self.round.found == 0 && left == 0 {
+            Says::Clean
+        } else {
+            Says::Runs
+        };
+        let stuck = stuck + self.stuck_here;
+        cluster.sealing().pass_is(Some((pass, left, stuck as u64)));
         for (state, n) in [
-            ("waiting", self.waiting + self.round.again.len()),
+            ("waiting", waiting),
             ("collecting", collecting),
-            ("stuck", stuck + self.stuck_here),
+            ("stuck", stuck),
         ] {
             crate::metrics::reseal_actors(labels, state, n as u64);
         }
@@ -1543,6 +1554,7 @@ pub(super) async fn resealing_loop(
             // Refused for now, it goes on from where it is once the app is served.
             if !cluster.sealing().blocked() && pass.take().is_some() {
                 cluster.resealing.set(None);
+                cluster.sealing().pass_is(None);
                 let labels = cluster.sealing().labels();
                 crate::metrics::resealing(labels, false);
                 for state in ["waiting", "collecting", "stuck"] {

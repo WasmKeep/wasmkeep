@@ -10,6 +10,7 @@ use futures_util::TryStreamExt as _;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as StorePath;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
+use wasmkeep_cluster::sealed_state::Pass;
 use wasmkeep_server::sealed::{Accept, ObjectName, Opened, open};
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{
@@ -135,6 +136,16 @@ async fn the_history_of_actors_that_nobody_holds_is_sealed_again() {
     };
     let (a, c) = (start("a", &dirs[0]).await, start("c", &dirs[1]).await);
     until(&keys, "sealed", all_under(0)).await;
+    // The one that looks at the whole history says so, for whoever asks how far it is.
+    eventually("said to be done", async || {
+        let mut said = [said(&store, "a").await, said(&store, "c").await];
+        let mut said = said.iter_mut().flatten();
+        said.any(|said| {
+            let nothing = (said.left, said.stuck) == (Some(0), Some(0));
+            said.pass == Some(Pass::Clean) && nothing && said.drawn > Some(0)
+        })
+    })
+    .await;
     for name in ["x", "y"] {
         eventually("given back", async || {
             holder(&store, "t", name).await.is_none()
@@ -488,7 +499,9 @@ async fn a_node_that_is_told_to_leaves_it_to_another() {
     };
     let _a = start("a", &dirs[0], false).await;
     eventually("a says it", async || {
-        said(&store, "a").await.is_some_and(|said| said.pass_off)
+        said(&store, "a")
+            .await
+            .is_some_and(|said| said.pass == Some(Pass::Off))
     })
     .await;
     tokio::time::sleep(Duration::from_secs(2)).await;

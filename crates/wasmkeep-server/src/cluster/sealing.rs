@@ -43,7 +43,7 @@ use tokio::time::Instant;
 use wasmkeep_cluster::sealed_state::standing::{
     Answer, Found, KeyFault, Node, Reason, Standing, Told, Verdict,
 };
-use wasmkeep_cluster::sealed_state::{SealedState, Seen, Writing};
+use wasmkeep_cluster::sealed_state::{Pass, SealedState, Seen, Writing};
 use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 
 use super::*;
@@ -183,6 +183,9 @@ struct Known {
     whole: bool,
     /// When the last read without an answer ended, and what is known of why.
     failed: Option<(Instant, String)>,
+    /// Where the pass over old history is here, the actors left to it, and those that it
+    /// cannot do.
+    pass: Option<(Pass, u64, u64)>,
     /// What history is written under, and what is not sent yet.
     writing: Writing,
     /// Objects not made for a refused app since a line of the log said so, and
@@ -215,6 +218,17 @@ impl Known {
 
 /// What [`Sealing::ask`] found: the answer, and the key that the line names, if it opens.
 type Answers = (Answer<String>, Option<DataKey>);
+
+/// See [`Sealing::goal`].
+fn goal(standing: &Standing<String>) -> Option<Goal> {
+    let line = standing.line().filter(|_| standing.reason().is_none())?;
+    let goal = Current {
+        oldest: line.number,
+        used: Use::SealedOnly,
+        ..line
+    };
+    (goal != line).then_some(Goal(goal))
+}
 
 /// Why an object of the history was not opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +400,7 @@ impl Sealing {
                 began: None,
                 whole: false,
                 failed: None,
+                pass: None,
                 writing: Writing::default(),
                 refused: 0,
                 refused_said: None,
@@ -650,6 +665,11 @@ impl Sealing {
         // sealed.
         let reads = standing.epoch().is_some() && standing.denied().is_none();
         let refusal = standing.reason().map(|reason| self.words(reason));
+        let pass = known.pass.or_else(|| {
+            // Of an app that has nothing to do, it says nothing.
+            let off = !self.config.reseals && goal(standing).is_some();
+            off.then_some((Pass::Off, 0, 0))
+        });
         let word = self.config.on && self.config.serves && !self.config.secrets.is_empty() && reads;
         let line = SealedState {
             secrets: self.ids(),
@@ -666,7 +686,13 @@ impl Sealing {
             unread: standing.denied().map(|_| "denied".into()),
             window: self.keeps.get().map(|(window, _)| window.as_secs()),
             keeps_idle: self.keeps.get().is_some_and(|(_, idle)| *idle),
-            pass_off: !self.config.reseals,
+            pass: pass.map(|(pass, ..)| pass),
+            left: pass.map(|(_, left, _)| left),
+            stuck: pass.map(|(.., stuck)| stuck),
+            drawn: standing
+                .furthest()
+                .and_then(|line| known.held.get(&line.number))
+                .map(|key| key.drawn_ms()),
         };
         (word, Some(line))
     }
@@ -1166,16 +1192,12 @@ impl Sealing {
     ///
     /// [ADR 0051]: ../../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
     pub(crate) fn goal(&self) -> Option<Goal> {
-        if self.blocked() {
-            return None;
-        }
-        let line = self.current()?;
-        let goal = Current {
-            oldest: line.number,
-            used: Use::SealedOnly,
-            ..line
-        };
-        (goal != line).then_some(Goal(goal))
+        goal(&self.known().standing)
+    }
+
+    /// Where that pass is on this node, for its heartbeat; `None`: there is nothing to do.
+    pub(crate) fn pass_is(&self, pass: Option<(Pass, u64, u64)>) {
+        self.known().pass = pass;
     }
 
     /// How this node takes part in that pass.

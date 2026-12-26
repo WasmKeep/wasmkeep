@@ -419,7 +419,9 @@ async fn an_app_whose_key_is_not_here_is_refused_by_the_name_of_that_key() {
     // With it, what it holds is said, by numbers and ids.
     let node = app.node();
     node.gate(1).await.unwrap();
-    let said = node.said().1.unwrap().line();
+    let mut said = node.said().1.unwrap();
+    assert!(said.drawn.take().is_some_and(|ms| ms > 0));
+    let said = said.line();
     let id = app.secret.id();
     assert_eq!(
         said,

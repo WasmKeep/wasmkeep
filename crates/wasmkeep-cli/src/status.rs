@@ -15,6 +15,7 @@ use wasmkeep_cluster::membership::{self, DrainState, Load, NodeInfo};
 use wasmkeep_cluster::node_lease::NodeState;
 #[cfg(test)]
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
+use wasmkeep_cluster::sealed_state::{self, Pass, SealedState, Use};
 use wasmkeep_server::apps::Current;
 
 /// Concurrent reads for CLI status views.
@@ -840,6 +841,14 @@ impl Report {
                 n.info.id, n.info.app
             ));
         }
+        for app in self.encrypted().iter().filter(|app| app.stuck > 0) {
+            out.push(format!(
+                "{}: {} actor(s) whose old history the nodes cannot encrypt again: the log of a \
+                 node says why, and `wasmkeep state seal --finish` (or `rotate-key --finish`) \
+                 names each with what to do",
+                app.name, app.stuck
+            ));
+        }
         for id in &self.unfinished_forgets {
             out.push(format!(
                 "{id}: forget did not finish; run `wasmkeep cluster forget {id}` (no node \
@@ -1033,10 +1042,12 @@ impl Report {
                         "refused": s.refused,
                         "unread": s.unread,
                         "lacks_secrets_key": s.lacks,
+                        "seals_under": s.seals,
                     })),
                 })
             })
             .collect();
+        let encrypted = self.encrypted();
         let apps: Vec<Value> = self
             .apps
             .iter()
@@ -1073,6 +1084,10 @@ impl Report {
                         })
                         .collect::<Vec<_>>()
                 );
+                // ADR 0051: only of an app that is encrypted.
+                if let Some(encrypted) = encrypted.iter().find(|e| e.name == a.name) {
+                    app["encrypted"] = encrypted.to_json();
+                }
                 app
             })
             .collect();
@@ -1250,6 +1265,25 @@ impl Report {
             ];
             table(&mut out, head, &rows);
         }
+        let encrypted = self.encrypted();
+        if !encrypted.is_empty() {
+            out.push('\n');
+            let rows: Vec<[String; 5]> = encrypted
+                .iter()
+                .map(|app| {
+                    let drawn = app.drawn.filter(|ms| *ms > 0 && *ms <= self.read_at_ms);
+                    [
+                        app.name.clone(),
+                        app.stage.to_owned(),
+                        app.number.to_string(),
+                        drawn.map_or_else(|| "-".into(), |ms| age(self.read_at_ms - ms)),
+                        app.old.clone(),
+                    ]
+                })
+                .collect();
+            let head = ["ENCRYPTED APP", "NOW", "DATA KEY", "AGE", "OLD HISTORY"];
+            table(&mut out, head, &rows);
+        }
         out.push('\n');
         if self.apps.is_empty() {
             out.push_str("No deployed apps.\n");
@@ -1325,6 +1359,114 @@ impl Report {
             let _ = writeln!(out, "warning: {w}");
         }
         out
+    }
+}
+
+/// How one encrypted app stands, by what its live nodes say (ADR 0051).
+struct Encrypted {
+    name: String,
+    /// `converting`, `encrypted only`, `rotating`.
+    stage: &'static str,
+    number: u64,
+    /// When that data key was drawn, if a node opened it.
+    drawn: Option<u64>,
+    /// What there is still to do, in words.
+    old: String,
+    /// Actors that the nodes know of and have not done yet, and those they cannot do.
+    left: u64,
+    stuck: u64,
+    /// `--finish` would find nothing in its way, as far as the nodes know.
+    can_finish: bool,
+}
+
+impl Report {
+    /// The apps that a live node says are encrypted, by name.
+    fn encrypted(&self) -> Vec<Encrypted> {
+        let mut apps: std::collections::BTreeMap<&str, Vec<(&str, &SealedState)>> =
+            std::collections::BTreeMap::new();
+        for node in self.live() {
+            if let Some(said) = &node.info.sealed_state {
+                let nodes = apps.entry(node.info.app.as_str()).or_default();
+                nodes.push((node.info.id.as_str(), said));
+            }
+        }
+        apps.iter()
+            .filter_map(|(app, nodes)| Encrypted::of(app, nodes))
+            .collect()
+    }
+}
+
+impl Encrypted {
+    fn of(app: &str, nodes: &[(&str, &SealedState)]) -> Option<Self> {
+        let lines = nodes.iter().filter_map(|(_, said)| {
+            Some((
+                sealed_state::Current::seen(said.seen.as_ref()?)?,
+                said.drawn,
+            ))
+        });
+        // Each field only goes up, so the furthest node has the line as it is.
+        let further = |a: (sealed_state::Current, _), b: (sealed_state::Current, _)| {
+            if a.0.is_behind(&b.0) { b } else { a }
+        };
+        let (line, drawn) = lines.reduce(further)?;
+        let stage = match (line.used, line.oldest == line.number) {
+            (Use::Unused, _) => return None,
+            (Use::Sealed, true) => "converting",
+            (Use::Sealed, false) => "converting, rotating",
+            (Use::SealedOnly, true) => "encrypted only",
+            (Use::SealedOnly, false) => "rotating",
+        };
+        let sum = |of: fn(&SealedState) -> Option<u64>| -> u64 {
+            nodes.iter().filter_map(|(_, said)| of(said)).sum()
+        };
+        let (left, stuck) = (sum(|said| said.left), sum(|said| said.stuck));
+        let behind = nodes
+            .iter()
+            .filter(|(_, said)| said.seals.is_none_or(|seals| seals < line.number));
+        let behind: Vec<&str> = behind.map(|(node, _)| *node).collect();
+        let is = |pass| nodes.iter().any(|(_, said)| said.pass == Some(pass));
+        let done = stage == "encrypted only";
+        let clean = is(Pass::Clean) && !is(Pass::Waits) && left + stuck == 0;
+        let old = if done {
+            "none".to_owned()
+        } else if !behind.is_empty() {
+            format!(
+                "waits: {} not under data key {}",
+                behind.join(", "),
+                line.number
+            )
+        } else if clean {
+            "none found: `--finish` can run".to_owned()
+        } else if nodes.iter().all(|(_, said)| said.pass == Some(Pass::Off)) {
+            "nobody works on it (--no-resealing)".to_owned()
+        } else if is(Pass::Waits) && !is(Pass::Runs) {
+            "waits for what nodes may still send".to_owned()
+        } else if stuck > 0 {
+            format!("{left} actor(s) known to be left, {stuck} stuck")
+        } else {
+            format!("{left} actor(s) known to be left")
+        };
+        Some(Self {
+            name: app.to_owned(),
+            stage,
+            number: line.number,
+            drawn,
+            old,
+            left,
+            stuck,
+            can_finish: !done && clean && behind.is_empty(),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "stage": self.stage,
+            "data_key": self.number,
+            "data_key_drawn_ms": self.drawn.filter(|ms| *ms > 0),
+            "actors_left": self.left,
+            "actors_stuck": self.stuck,
+            "finish_can_run": self.can_finish,
+        })
     }
 }
 
@@ -2271,6 +2413,76 @@ mod tests {
                 .unwrap()
                 .contains("lacks secrets key 00112233445566aa")
         );
+    }
+
+    /// ADR 0051: one line for each encrypted app says where it is, by what its live nodes
+    /// say, and whether `--finish` can run.
+    #[test]
+    fn an_encrypted_app_is_one_line() {
+        let said = |line: &str| SealedState::parse(&format!("sealed-state {line}")).unwrap();
+        let of = |lines: &[&str]| {
+            let nodes: Vec<SealedState> = lines.iter().map(|line| said(line)).collect();
+            let nodes: Vec<(&str, &SealedState)> = ["a", "b"].into_iter().zip(&nodes).collect();
+            let app = Encrypted::of("acme/shop", &nodes)?;
+            Some((app.stage, app.number, app.old.clone(), app.can_finish))
+        };
+        let sealed = "seen=0:0:sealed seals=0";
+        for (lines, stage, old, can) in [
+            (
+                ["seen=0:0:sealed seals=0 pass=clean left=0 stuck=0", sealed],
+                "converting",
+                "none found: `--finish` can run",
+                true,
+            ),
+            (
+                [
+                    "seen=0:0:sealed seals=0 pass=clean",
+                    "seen=0:0:sealed pass=runs left=2",
+                ],
+                "converting",
+                "waits: b not under data key 0",
+                false,
+            ),
+            (
+                [
+                    "seen=0:0:sealed seals=0 pass=clean",
+                    "seals=0 pass=runs left=2 stuck=1",
+                ],
+                "converting",
+                "2 actor(s) known to be left, 1 stuck",
+                false,
+            ),
+            (
+                ["seen=0:0:sealed seals=0 pass=waits", sealed],
+                "converting",
+                "waits for what nodes may still send",
+                false,
+            ),
+            (
+                ["seen=2:1:sealed-only seals=2 pass=off", "seals=2 pass=off"],
+                "rotating",
+                "nobody works on it (--no-resealing)",
+                false,
+            ),
+            (
+                [
+                    "seen=2:2:sealed-only seals=2",
+                    "seen=2:1:sealed-only seals=2",
+                ],
+                "encrypted only",
+                "none",
+                false,
+            ),
+        ] {
+            let found = of(&lines).unwrap();
+            assert_eq!(
+                (found.0, found.2.as_str(), found.3),
+                (stage, old, can),
+                "{lines:?}"
+            );
+        }
+        assert_eq!(of(&["seen=0:0:unused"]), None);
+        assert_eq!(of(&["secrets=00112233445566aa"]), None);
     }
 
     /// Payload line 10: a live node's load per node, summed per app. A node

@@ -35,7 +35,7 @@ use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::object_store::{AppLeases, ObjectStoreBucket};
 use wasmkeep_cluster::replication::Listing;
 use wasmkeep_cluster::restored_to::{self, RestoredTo};
-use wasmkeep_cluster::sealed_state::Quiet;
+use wasmkeep_cluster::sealed_state::{Pass, Quiet};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 
 use super::estimate::span;
@@ -458,7 +458,7 @@ impl Operator {
         let said = |node: &wasmkeep_cluster::membership::NodeInfo| {
             let said = node.sealed_state.as_ref();
             (
-                said.is_some_and(|said| said.pass_off),
+                said.is_some_and(|said| said.pass == Some(Pass::Off)),
                 said.and_then(|s| s.window),
             )
         };

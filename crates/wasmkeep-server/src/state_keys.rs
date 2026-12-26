@@ -59,6 +59,7 @@ pub use wasmkeep_cluster::sealed_state::{Current, Use};
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
 
 mod carry;
+mod copies;
 mod history;
 pub(crate) use history::form_of;
 mod operate;
@@ -67,6 +68,7 @@ mod retire;
 mod rights;
 
 pub use carry::{Adoption, Bring, Carried};
+pub use copies::Tried;
 pub use history::{History, Under};
 pub use operate::{
     Estimate, Finish, Finished, Left, Lost, OperateError, Operator, Rewrite, Rotated, Sealed, Wait,
@@ -401,7 +403,7 @@ pub fn age(created_ms: u64, now_ms: u64) -> Option<Duration> {
 fn data_key(number: u64, plain: &Plain) -> DataKey {
     let mut bytes = Zeroizing::new([0; KEY_LEN]);
     bytes.copy_from_slice(&plain[..KEY_LEN]);
-    DataKey::new(number, id_of(plain), &bytes)
+    DataKey::new(number, id_of(plain), &bytes).drawn_at(created_ms(plain))
 }
 
 fn probe_key() -> String {

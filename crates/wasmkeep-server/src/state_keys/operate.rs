@@ -23,7 +23,7 @@ use wasmkeep_cluster::upgrade::{self, Blocked, STATE_SEALING_BUILT, this_minor};
 
 use super::{
     CURRENT, Current, History, Line, NONE, PAUSE, Proven as _, Report, SENDS, Standing,
-    StateKeyError, StateKeys, Use, answered,
+    StateKeyError, StateKeys, Tried, Use, answered,
 };
 use crate::apps::{AppRef, DeployError, Readers};
 use crate::sealed::DataKey;
@@ -190,6 +190,12 @@ pub enum OperateError {
         .0.number, .0.oldest, .0.used.word()
     )]
     LineIsRight(Current),
+    /// The copy of the secrets key would not save the app.
+    #[error(
+        "the copy of the secrets key that was given does not open the app's data key: {0}. The \
+         app is as it was; give a copy that does"
+    )]
+    CopyDoesNotOpen(StateKeyError),
     /// A first key is being drawn, or its command died.
     #[error(
         "state-keys/current is `none` and no object is sealed: the app never was. Run `wasmkeep \
@@ -495,7 +501,8 @@ impl Operator {
     /// Between, it waits until every live node opened the first data key, and at
     /// the end until everything they write is sealed, for as long as `wait` says.
     ///
-    /// Whether the secrets key is backed up, whether an older version makes the
+    /// `copy` is a copy of one of `secrets` that is kept elsewhere: it must open the app's
+    /// data key before anything is sealed under that. Whether an older version makes the
     /// backups, and what [`Self::uses_files`] and [`Self::estimate`] say, are the
     /// caller's to ask.
     ///
@@ -505,6 +512,7 @@ impl Operator {
     pub async fn seal(
         &self,
         secrets: &[SecretsKey],
+        copy: &SecretsKey,
         wait: Wait<'_>,
     ) -> Result<Sealed, OperateError> {
         self.check_built()?;
@@ -515,6 +523,7 @@ impl Operator {
         if let Ok(Some((current, _))) = self.keys.read_current(secrets).await
             && current.used > Use::Unused
         {
+            self.try_copy(copy).await?;
             self.keys.mark().await?;
             self.keys.announce().await?;
             return Ok(Sealed {
@@ -538,6 +547,8 @@ impl Operator {
             .read_current(secrets)
             .await?
             .ok_or(StateKeyError::Moved(None))?;
+        // Before anything depends on it.
+        self.try_copy(copy).await?;
         // One that cannot would refuse the app from the moment it is sealed.
         let opened = |said: &SealedState| said.keys.contains(&from.number);
         let what = "these nodes opened the first data key";
@@ -571,6 +582,14 @@ impl Operator {
             current,
             already: false,
             waiting: self.wait_sealing(current.number, wait).await?,
+        })
+    }
+
+    async fn try_copy(&self, copy: &SecretsKey) -> Result<Tried, OperateError> {
+        let tried = self.keys.try_copy(copy).await;
+        tried.map_err(|e| match e.is_no_answer() {
+            true => e.into(),
+            false => OperateError::CopyDoesNotOpen(e),
         })
     }
 

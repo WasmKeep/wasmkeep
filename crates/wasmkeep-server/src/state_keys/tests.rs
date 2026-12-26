@@ -154,7 +154,11 @@ impl ObjectStore for Bucket {
                     || at.as_ref() == format!("{FOLDER}/current")
                     || at.as_ref() == FLOOR
             }
-            PutMode::Overwrite => at.as_ref() == "prod/apps/acme/shop/changed",
+            PutMode::Overwrite => {
+                // Its date is all that it says.
+                let tried = format!("{FOLDER}-tried/");
+                at.as_ref() == "prod/apps/acme/shop/changed" || at.as_ref().starts_with(&tried)
+            }
         };
         if !allowed {
             self.note(format!("{:?} of {at}", options.mode));

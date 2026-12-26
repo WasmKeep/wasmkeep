@@ -6,7 +6,7 @@ use wasmkeep_cluster::lease::LeaseConfig;
 use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
 use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
-use wasmkeep_cluster::sealed_state::SealedState;
+use wasmkeep_cluster::sealed_state::{Pass, SealedState};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 
 use super::commands::{
@@ -29,7 +29,7 @@ const SEALED: Current = current(0, 0, Use::Sealed);
 async fn sealed() -> App {
     let (_, app, operator) = next_release().await;
     let keys = two_keys();
-    operator.seal(&keys, Wait::none()).await.unwrap();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
     let first = app.read(&keys, 0).await.unwrap();
     let lease = LeaseConfig::new(300, 100, 50, 20).unwrap();
     let (late, every) = (Duration::from_millis(200), Duration::from_millis(20));
@@ -167,7 +167,7 @@ async fn a_rotation_ends_with_plain_objects_left() {
 async fn what_is_in_the_way_is_named_with_its_remedy() {
     let app = sealed().await;
     let off = SealedState {
-        pass_off: true,
+        pass: Some(Pass::Off),
         window: Some(7_200),
         ..serving(&app.keys, Some(SEALED))
     };
@@ -478,4 +478,44 @@ async fn a_whole_app_restore_that_ends_meanwhile_is_seen() {
         .await;
     assert!(matches!(ended, Err(OperateError::Left(_))), "{ended:?}");
     assert_eq!(app.line().await, SEALED);
+}
+
+/// A copy of the secrets key opens the app's data key before anything is sealed under it,
+/// leaves the date, and says so in the status; one that does not would not save the app.
+#[tokio::test]
+async fn a_copy_of_the_secrets_key_is_tried() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    let now = crate::alarm::now_ms();
+    let none = app.try_copy(&keys[0]).await;
+    assert_eq!(none, Err(StateKeyError::Missing(0)));
+    let given = &keys[..1];
+    let refused = operator.seal(given, &keys[1], Wait::none()).await;
+    assert!(
+        matches!(refused, Err(OperateError::CopyDoesNotOpen(_))),
+        "{refused:?}"
+    );
+    let line = app.current().await.unwrap().unwrap();
+    assert_eq!(line.used, Use::Unused, "nothing is sealed");
+    operator.seal(given, &keys[0], Wait::none()).await.unwrap();
+    assert!(app.last_tried(keys[0].id()).await.unwrap().is_some());
+    let report = app.report(&keys, None, now + 60_000).await.unwrap();
+    assert!(report.to_do.is_empty(), "{:?}", report.to_do);
+    assert!(report.to_text().contains("was last tried"));
+
+    // The key is changed: nobody tried a copy of the new one.
+    app.wrap_again(&keys, &keys[1]).await.unwrap();
+    let report = app.report(&keys, None, now + 60_000).await.unwrap();
+    let to_do = report.to_do.join("\n");
+    assert!(
+        to_do.contains(keys[1].id()) && to_do.contains("try-copy"),
+        "{to_do}"
+    );
+    assert_eq!(report.to_do.len(), 1);
+    // The next data key is under the new one alone: an old copy does not open it.
+    app.retire_other_keys(&keys[1], &keys[..1]).await.unwrap();
+    app.rotate(&keys[1..], 0).await.unwrap();
+    assert!(app.try_copy(&keys[0]).await.is_err());
+    let tried = app.try_copy(&keys[1]).await.unwrap();
+    assert_eq!((tried.opens, tried.other), (vec![0, 1], vec![]));
 }

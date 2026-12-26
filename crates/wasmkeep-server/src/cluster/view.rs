@@ -1075,7 +1075,7 @@ impl Cluster {
                 peer.sealed_state.as_ref().is_some_and(|said| {
                     said.seals.is_some_and(|seals| seals >= number)
                         && said.refused.is_none()
-                        && !said.pass_off
+                        && said.pass != Some(wasmkeep_cluster::sealed_state::Pass::Off)
                 })
             })
     }
