@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -53,7 +53,6 @@ const connects = (got: string[]) => got.some((i) => i.startsWith(CONNECT));
 for (const engine of ["quickjs", "starlingmonkey"]) {
   for (const [fixture, world] of [
     ["plain-actor.js", "actor"],
-    ["mapped-shard.ts", "actor"],
     ["plain-front.js", "front"],
     ["main-entry-actor.js", "actor"],
     ["main-entry-front.js", "front"],
@@ -119,18 +118,38 @@ for (const engine of ["quickjs", "starlingmonkey"]) {
   });
 }
 
-test("a front that uses storage is not built, and the build says why", () => {
+/** What a build that fails says, of this source or fixture. */
+function refused(source: { code: string } | string, ...more: string[]): string {
   const dir = mkdtempSync(join(tmpdir(), "wasmkeep-build-"));
   try {
-    const args = [join(sdk, "bin", "wasmkeep-ts.mjs"), "build", join(fixtures, "storage-front.js"), "-o", join(dir, "out.wasm"), "--world", "front"];
-    let said = "";
+    const from = typeof source === "string" ? join(fixtures, source) : join(dir, "actor.js");
+    if (typeof source !== "string") writeFileSync(from, source.code);
+    const args = [join(sdk, "bin", "wasmkeep-ts.mjs"), "build", from, "-o", join(dir, "out.wasm"), ...more];
     try {
       execFileSync(process.execPath, args, { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8" });
     } catch (e) {
-      said = (e as { stderr: string }).stderr;
+      return (e as { stderr: string }).stderr;
     }
-    assert(said.includes("a front has no storage, alarms or WebSockets of its own"), said);
+    return "";
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test("a front that uses storage is not built, and the build says why", () => {
+  const said = refused("storage-front.js", "--world", "front");
+  assert(said.includes("a front has no storage, alarms or WebSockets of its own"), said);
 });
+
+// A build without a type check would say "not a function" and a line of the bundle.
+for (const [code, name, component, engine] of [
+  ["kv.defineMapped()", "kv.defineMapped", "sharded-kv.wasm", "quickjs"],
+  ["kv.defineMapped()", "kv.defineMapped", "sharded-kv.wasm", "starlingmonkey"],
+  ["class extends kv.KvStore {}, new kv.KvStore()", "`kv.KvStore`", "sharded-kv.wasm", "quickjs"],
+  ["{ alarm: shard.onAlarm() }", "`shard.onAlarm`", "sharded-kv.wasm", "quickjs"],
+] as const) {
+  test(`${code} on ${engine}: the build says what to deploy instead`, () => {
+    const said = refused({ code: `import { kv, shard } from ${JSON.stringify(join(sdk, "src", "index.ts"))};\nexport default (${code});\n` }, "--engine", engine);
+    for (const word of [name, " went in 0.22: ", component]) assert(said.includes(word), said);
+  });
+}

@@ -3,25 +3,15 @@ import { Reader, Writer, toBytes, toU64 } from './wire';
 import { MAX_ENTRIES, type Map, type Keep } from './directory-state';
 export const PREFIX = '/wasmkeep-shard/v1/';
 export const MAX_SHAPE = MAX_ENTRIES, CLOSED_DELAY_MS = 50n, RETRY_FOR_MS = 10000;
-export const PAGE_ROWS = 4096, PAGE_BYTES = 1 << 20, CLEAN_ROWS = 4096;
-export const WALKED = new Uint8Array([2]);
 export const U64_MAX = (1n << 64n) - 1n;
-export type ErrorKind = 'closed' | 'not-built' | 'busy' | 'refused' | 'forbidden' | 'conflict' | 'invalid' | 'storage' | 'call' | 'newer';
+export type ErrorKind = 'closed' | 'not-built' | 'busy' | 'refused' | 'forbidden' | 'conflict' | 'invalid' | 'storage' | 'call';
 export class ShardError extends Error {
     constructor(readonly kind: ErrorKind, message = kind as string) { super(message); this.name = 'ShardError'; }
 }
 export function invalid(): never { throw new ShardError('invalid', 'invalid shard request or reply'); }
-export function corrupt(): never { throw new ShardError('storage', 'invalid shard state'); }
 export const eq = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
 export const sat = (n: bigint): bigint => n > U64_MAX ? U64_MAX : n < 0n ? 0n : n;
 export type State = 'serving' | 'closed' | 'incoming' | 'aside';
-export interface Range {
-    lo: bigint;
-    hi?: bigint;
-    state: State;
-    version: bigint;
-    held: boolean;
-}
 export type Bounds = [
     bigint,
     bigint | undefined
@@ -37,15 +27,6 @@ export type Answer = {
     kind: 'closed';
     delayMs: bigint;
 };
-export function contains(lo: bigint, hi: bigint | undefined, p: bigint): boolean { return lo <= p && (hi === undefined || p < hi); }
-export function check(ranges: Range[], version: bigint, p: bigint): Answer {
-    const rs = ranges.filter(r => contains(r.lo, r.hi, p));
-    if (!rs.length || (rs.length === 1 && rs[0].state === 'aside'))
-        return { kind: 'moved', version };
-    if (rs.length === 1 && rs[0].state === 'serving' && !rs[0].held)
-        return { kind: 'serve' };
-    return { kind: 'closed', delayMs: CLOSED_DELAY_MS };
-}
 export function coversOnce(ranges: Bounds[]): boolean {
     let next: bigint | undefined = 0n;
     for (const [lo, hi] of ranges.slice().sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) {
@@ -54,10 +35,6 @@ export function coversOnce(ranges: Bounds[]): boolean {
         next = hi;
     }
     return next === undefined;
-}
-export interface Reply {
-    status: number;
-    body: Uint8Array;
 }
 /** The request header with which a caller asks a shard to name, in a
  * `409 moved`, the shard the range went to (the hint). Without it a shard
@@ -70,16 +47,6 @@ export const HINT_HEADER = 'x-wasmkeep-shard-hint';
  * `v1` body: a caller of any release ignores it; a shard before 0.16.1 sends
  * none. Outside the host's `x-wasmkeep-` range, which a call's answer drops. */
 export const VERSION_HEADER = 'wasmkeep-shard-version';
-/** The refusal a shard sends for an answer other than `serve`; a `moved`
- * names `hint`, the shard the range went to, when given. */
-export function refusal(a: Answer, hint?: string): Reply | undefined {
-    if (a.kind === 'serve')
-        return undefined;
-    const w = new Writer().bytes(toBytes(a.kind)).u64(a.kind === 'moved' ? a.version : a.delayMs);
-    if (a.kind === 'moved' && hint !== undefined)
-        w.bytes(toBytes(hint));
-    return { status: a.kind === 'moved' ? 409 : 503, body: w.finish() };
-}
 /** Reads a refusal from a shard's answer, with the hint of a `409 moved`
  * when it carries one. A `409` or `503` without the shard's tag (a key-value
  * conflict, a host's own `503`) is not one. Bytes after the fields this
@@ -126,27 +93,6 @@ export function shapeShard(n: bigint | number, p: bigint): bigint {
     }
     return owner;
 }
-export interface Cut {
-    lo: bigint;
-    at: bigint;
-    shard: bigint;
-}
-export function shapeCuts(n: bigint | number): Cut[] {
-    const count = checkShape(n), ranges: [
-        bigint,
-        bigint
-    ][] = [[0n, 1n << 64n]], cuts: Cut[] = [];
-    for (let shard = 1n; shard < count; shard++) {
-        let i = 0;
-        for (let k = 1; k < ranges.length; k++)
-            if (ranges[k][1] - ranges[k][0] > ranges[i][1] - ranges[i][0])
-                i = k;
-        const [lo, hi] = ranges[i], at = (lo + hi) / 2n;
-        ranges.splice(i, 1, [lo, at], [at, hi]);
-        cuts.push({ lo, at, shard });
-    }
-    return cuts;
-}
 export function widestCut(map: Map): [
     bigint,
     bigint
@@ -171,25 +117,6 @@ export class Names {
     operator(): string { return `operator/${this.map}`; }
     shardNumber(address: string): bigint | undefined { const prefix = `${this.keeper()}.`; return address.startsWith(prefix) ? parseNumber(address.slice(prefix.length)) : undefined; }
 }
-export type Role = {
-    kind: 'shard';
-    map: string;
-    number: bigint;
-} | {
-    kind: 'keeper';
-    map: string;
-};
-export function parseRole(name: string): Role {
-    const [map, ...rest] = name.split('.');
-    if (!mapOk(map))
-        invalid();
-    if (!rest.length)
-        return { kind: 'keeper', map };
-    const n = parseNumber(rest.join('.'));
-    if (n === undefined)
-        invalid();
-    return { kind: 'shard', map, number: n };
-}
 export type Route = {
     kind: 'shape';
     count: number | bigint;
@@ -199,19 +126,6 @@ export type Route = {
 } | {
     kind: 'directory';
 };
-export interface Config {
-    closeBudgetMs: bigint;
-    stallAfterMs: bigint;
-    /** After this long past the end of the walk (while it runs, past its last
-     * page) the source cancels; 0 is never. The next page waits up to three
-     * times the page's event (at most 5 s): a value at or below about four
-     * times a page's event cancels every walk. */
-    giveUpAfterMs: bigint;
-    pageRows: number;
-    pageBytes: number;
-    cleanRows: number;
-}
-export const defaultConfig: Config = { closeBudgetMs: 5000n, stallAfterMs: 300000n, giveUpAfterMs: 3600000n, pageRows: PAGE_ROWS, pageBytes: PAGE_BYTES, cleanRows: CLEAN_ROWS };
 /** A split moves `[at, hi)` of an entry to a new shard; a merge moves a
  * whole entry to its neighbour. A move, which only a repair starts or takes
  * over (ADR 0049, section 9), gives `[lo, hi)` to the shard the map already
@@ -226,115 +140,6 @@ export type Kind = {
 } | {
     kind: 'move';
 };
-export type Step = 'asked' | 'copying' | 'closed' | 'sealed' | 'committed' | 'cleaning' | 'finishing' | 'cancelling' | 'incoming' | 'open';
-export interface ChangeRow {
-    side: 'source' | 'target';
-    op?: bigint;
-    request: Uint8Array;
-    kind?: Kind;
-    entry: bigint;
-    lo: bigint;
-    hi?: bigint;
-    peer?: string;
-    step: Step;
-    round: bigint;
-    have?: bigint;
-    cursor: Uint8Array;
-    lastId: Uint8Array;
-    sealed: bigint;
-    walked?: bigint;
-    closedAt?: bigint;
-    fenceAfter: bigint;
-    fenceWait: bigint;
-    retryAt: bigint;
-    backoff: bigint;
-    version?: bigint;
-    cancel: boolean;
-    reopenings: bigint;
-    pages: bigint;
-    started: bigint;
-    closedMs: bigint;
-}
-export function newChange(side: ChangeRow['side'], step: Step, lo: bigint, hi: bigint | undefined, now: bigint): ChangeRow {
-    return { side, step, lo, hi, entry: lo, request: new Uint8Array(), round: 1n, cursor: new Uint8Array(), lastId: new Uint8Array(), sealed: 0n, fenceAfter: 0n, fenceWait: 0n, retryAt: 0n, backoff: 0n, cancel: false, reopenings: 0n, pages: 0n, started: now, closedMs: 0n };
-}
-export type Action = 'begin' | 'progress' | 'walk' | 'delta' | 'fence' | 'last' | 'reopen' | 'commit' | 'open' | 'clean' | 'finish' | 'cancel' | 'drop' | {
-    wait: bigint;
-};
-export function nextAction(r: ChangeRow, now: bigint, c: Config, fits: boolean, empty: boolean): Action {
-    if (now < r.retryAt)
-        return { wait: r.retryAt };
-    const giveUp = c.giveUpAfterMs > 0n ? sat((r.walked ?? r.started) + c.giveUpAfterMs) : undefined;
-    switch (r.step) {
-        case 'asked': return 'begin';
-        case 'copying':
-            if (r.cancel || (giveUp !== undefined && now >= giveUp))
-                return 'cancel';
-            if (r.have === undefined)
-                return 'progress';
-            if (!eq(r.cursor, WALKED))
-                return 'walk';
-            if (fits && now >= r.fenceAfter)
-                return 'fence';
-            if (empty)
-                return { wait: giveUp !== undefined && giveUp < r.fenceAfter ? giveUp : r.fenceAfter };
-            return 'delta';
-        case 'closed': {
-            // A seal of this round already seen (a target put back behind
-            // it, section 9's guard): the copy is sent again, never
-            // reopened, since the map may name the target.
-            const sealedBefore = r.sealed === r.round;
-            if (r.cancel && !sealedBefore)
-                return 'cancel';
-            if (!sealedBefore && r.closedAt !== undefined && now >= sat(r.closedAt + c.closeBudgetMs))
-                return 'reopen';
-            if (r.have === undefined)
-                return 'progress';
-            return eq(r.cursor, WALKED) ? 'last' : 'walk';
-        }
-        case 'sealed': return 'commit';
-        case 'committed': return 'open';
-        case 'cleaning': return 'clean';
-        case 'finishing': return 'finish';
-        case 'cancelling': return 'drop';
-        default: return { wait: U64_MAX };
-    }
-}
-export function retry(r: ChangeRow, now: bigint): [
-    bigint,
-    bigint
-] {
-    const inside = ['closed', 'sealed', 'committed'].includes(r.step), max = inside ? 5000n : 60000n;
-    const b = r.backoff === 0n ? (inside ? 250n : 1000n) : r.backoff * 2n < max ? r.backoff * 2n : max;
-    return [sat(now + b), b];
-}
-/** After a page of the walk, or a page of `delta` that took every key, sent
- * while the moving range still serves (`copying`), the source waits this
- * many times what the page's event took before it sends the next (ADR 0049,
- * section 6): those pages take at most a quarter of the source's time, and
- * the requests queued for the ranges it keeps run between two of them. A
- * `delta` that does not fit one page is sent without the wait. */
-export const PAGE_GAP_FACTOR = 3n, PAGE_GAP_MIN_MS = 1n, PAGE_GAP_MAX_MS = 5000n;
-/** The earliest time of the next page after a paced page of `copying` whose
- * event began at `started` and sent it by `ended` (the flush before the
- * page included), kept in the row's `retryAt` so that an earlier wake of the
- * same instance waits too. */
-export function pageGap(started: bigint, ended: bigint): bigint {
-    const spent = ended > started ? ended - started : 0n, gap = spent * PAGE_GAP_FACTOR;
-    return sat(ended + (gap < PAGE_GAP_MIN_MS ? PAGE_GAP_MIN_MS : gap > PAGE_GAP_MAX_MS ? PAGE_GAP_MAX_MS : gap));
-}
-export type PageDecision = 'apply' | 'skip' | 'refuse';
-export function pageDecision(have: bigint, cursor: Uint8Array, open: boolean, seq: bigint, after: Uint8Array): PageDecision {
-    return seq <= have ? 'skip' : !open && seq === have + 1n && eq(after, cursor) ? 'apply' : 'refuse';
-}
-/** Whether a target that keeps round `kept` refuses a page or an `open` of
- * round `round` (#686): a round older than one it already took is from a
- * source put back by a restore, and nothing of it is applied, whatever its
- * sequence. A page with no round (from a source before 0.17) is not
- * compared. */
-export function olderRound(kept: bigint, round: bigint | undefined): boolean {
-    return round !== undefined && round < kept;
-}
 export const num = (r: Reader): bigint => r.u64() ?? invalid();
 export const bytes = (r: Reader): Uint8Array => r.bytes() ?? invalid();
 export function text(r: Reader): string { try {
@@ -352,121 +157,12 @@ export function putHi(w: Writer, hi?: bigint): Writer { return w.u64(hi === unde
 export function getHi(r: Reader, lo: bigint): bigint | undefined { const has = num(r), hi = num(r); if (has === 0n && hi === 0n)
     return; if (has === 1n && hi > lo)
     return hi; return invalid(); }
-export function u64s(...ns: bigint[]): Uint8Array { const w = new Writer(); for (const n of ns)
-    w.u64(n); return w.finish(); }
-export function one(body: Uint8Array, n = 1): bigint[] { const r = new Reader(body), ns = Array.from({ length: n }, () => num(r)); end(r); return ns; }
 export interface Ask {
     lo: bigint;
     hi?: bigint;
     kind: Kind;
 }
 export function encodeAsk(a: Ask, w = new Writer()): Writer { putHi(w.u64(a.lo), a.hi); return a.kind.kind === 'split' ? w.u64(0).u64(a.kind.at) : a.kind.kind === 'merge' ? w.u64(1).u64(a.kind.keep === 'right' ? 1 : 0) : w.u64(2).u64(0); }
-/** The range an ask moves: a split's upper part, a merge's or a move's whole range. */
-export function askMoving(a: Ask): [
-    bigint,
-    bigint | undefined
-] { return a.kind.kind === 'split' ? [a.kind.at, a.hi] : [a.lo, a.hi]; }
-export function decodeAsk(r: Reader): Ask {
-    const lo = num(r), hi = getHi(r, lo), kind = num(r), x = num(r);
-    if (kind === 0n && x > lo && (hi === undefined || x < hi))
-        return { lo, hi, kind: { kind: 'split', at: x } };
-    if (kind === 1n && x <= 1n)
-        return { lo, hi, kind: { kind: 'merge', keep: x === 0n ? 'left' : 'right' } };
-    if (kind === 2n && x === 0n)
-        return { lo, hi, kind: { kind: 'move' } };
-    return invalid();
-}
-export interface Row {
-    point: bigint;
-    key: Uint8Array;
-    data: Uint8Array;
-}
-export interface Page {
-    op: bigint;
-    lo: bigint;
-    hi?: bigint;
-    seq: bigint;
-    id: Uint8Array;
-    after: Uint8Array;
-    end: Uint8Array;
-    last: bigint;
-    seal: Uint8Array;
-    rows: Row[];
-    absent: Uint8Array[];
-    /** The source's round when it sent the page, after the fields of 0.16
-     * (undefined: a source before 0.17 sent none). */
-    round?: bigint;
-}
-export function encodePage(p: Page): Uint8Array {
-    const w = putHi(new Writer().u64(p.op).u64(p.lo), p.hi).u64(p.seq).bytes(p.id).bytes(p.after).bytes(p.end).u64(p.last).bytes(p.seal).u64(p.rows.length);
-    for (const r of p.rows)
-        w.u64(r.point).bytes(r.key).bytes(r.data);
-    w.u64(p.absent.length);
-    for (const k of p.absent)
-        w.bytes(k);
-    if (p.round !== undefined)
-        w.u64(p.round);
-    return w.finish();
-}
-export function decodePage(body: Uint8Array): Page {
-    const r = new Reader(body), op = num(r), lo = num(r), hi = getHi(r, lo), seq = num(r), id = bytes(r), after = bytes(r), e = bytes(r), last = num(r), seal = bytes(r);
-    const n = num(r);
-    if (n > BigInt(PAGE_ROWS))
-        invalid();
-    const rows: Row[] = [];
-    for (let i = 0n; i < n; i++)
-        rows.push({ point: num(r), key: bytes(r), data: bytes(r) });
-    const m = num(r);
-    if (m > BigInt(PAGE_ROWS))
-        invalid();
-    const absent: Uint8Array[] = [];
-    for (let i = 0n; i < m; i++)
-        absent.push(bytes(r));
-    // A trailing field: a body that ends here is a 0.16 source's (fewer than
-    // its 8 bytes left are trailing bytes too).
-    const round = r.u64();
-    if (round !== undefined && (round === 0n || (last > 0n && last !== round)))
-        invalid();
-    end(r);
-    const page: Page = { op, lo, hi, seq, id, after, end: e, last, seal, rows, absent };
-    if (round !== undefined)
-        page.round = round;
-    return page;
-}
-export interface Progress {
-    decision: PageDecision;
-    have: bigint;
-    cursor: Uint8Array;
-    lastId: Uint8Array;
-    sealed: bigint;
-    /** The highest round the target took a page of, after the fields of
-     * 0.16 (undefined: a target before 0.17, or a source that sent none). */
-    round?: bigint;
-}
-export function encodeProgress(p: Progress): Uint8Array {
-    const w = new Writer().u64(p.decision === 'apply' ? 0 : p.decision === 'skip' ? 1 : 2).u64(p.have).bytes(p.cursor).bytes(p.lastId).u64(p.sealed);
-    if (p.round !== undefined)
-        w.u64(p.round);
-    return w.finish();
-}
-export function decodeProgress(body: Uint8Array): Progress {
-    const r = new Reader(body), d = num(r);
-    if (d > 2n)
-        invalid();
-    const p: Progress = { decision: d === 0n ? 'apply' : d === 1n ? 'skip' : 'refuse', have: num(r), cursor: bytes(r), lastId: bytes(r), sealed: num(r) };
-    const round = r.u64();
-    if (round !== undefined)
-        p.round = round;
-    end(r);
-    return p;
-}
-export function walkCursor(point: bigint, key: Uint8Array): Uint8Array { const b = new Uint8Array(9 + key.length); b[0] = 1; b.set(u64s(point), 1); b.set(key, 9); return b; }
-export function parseCursor(c: Uint8Array): [
-    bigint,
-    Uint8Array
-] | undefined { if (!c.length)
-    return; if (c[0] !== 1 || c.length < 9)
-    invalid(); return [num(new Reader(c.slice(1, 9))), c.slice(9)]; }
 export interface ChangeStatus {
     source: boolean;
     op?: bigint;
@@ -491,16 +187,6 @@ export interface ShardStatus {
     ][];
 }
 const opt = (n: bigint): bigint | undefined => n === 0n ? undefined : n - 1n;
-export function encodeShardStatus(s: ShardStatus): Uint8Array {
-    const w = new Writer().u64(s.change ? 1 : 0), c = s.change;
-    if (c) {
-        putHi(w.u64(c.source ? 1 : 0).u64(c.op === undefined ? 0n : c.op + 1n).bytes(c.request).bytes(toBytes(c.step)).u64(c.round).u64(c.lo), c.hi).bytes(toBytes(c.peer)).u64(c.delta).u64(c.stalled ? 1 : 0).u64(c.closedMs).u64(c.reopenings).u64(c.pages);
-    }
-    w.u64(s.outcomes.length);
-    for (const [r, o, result] of s.outcomes)
-        w.bytes(r).u64(o === undefined ? 0n : o + 1n).bytes(toBytes(result));
-    return w.finish();
-}
 export function decodeShardStatus(body: Uint8Array): ShardStatus {
     const r = new Reader(body), has = num(r);
     let change: ChangeStatus | undefined;
@@ -547,7 +233,6 @@ export type Note = {
 } | {
     kind: 'older';
 };
-export function putOpen(w: Writer, o: OpenChange): Writer { return w.u64(o.op).u64(o.lo).u64(o.hi ?? 0n).bytes(toBytes(o.source)).bytes(toBytes(o.target)); }
 function getOpen(r: Reader): OpenChange { const op = num(r), lo = num(r), hi = num(r); return { op, lo, hi: hi > 0n ? hi : undefined, source: text(r), target: text(r) }; }
 /** Rows of a shard that an operator has accepted to leave behind: which
  * shard, beside which, the incarnation of both, and exactly which rows. */
@@ -599,11 +284,7 @@ export interface KeeperStatus {
     /** The release of its SDK: 20 for 0.20. Absent before that. */
     sdk?: bigint;
 }
-function putGranted(w: Writer, g: Granted): void { w.u64(g.op).bytes(toBytes(g.source)).bytes(toBytes(g.target)).bytes(toBytes(g.state)).u64(g.begun).u64(g.ended === undefined ? 0n : g.ended + 1n); }
 function getGranted(r: Reader): Granted { return { op: num(r), source: text(r), target: text(r), state: text(r), begun: num(r), ended: opt(num(r)) }; }
-export function encodeKeeperStatus(s: KeeperStatus): Uint8Array { const w = new Writer().u64(s.current ? 1 : 0); if (s.current)
-    putGranted(w, s.current); w.u64(s.lastEnded).u64(s.changes.length); for (const g of s.changes)
-    putGranted(w, g); return w.finish(); }
 export function decodeKeeperStatus(body: Uint8Array): KeeperStatus {
     const r = new Reader(body), current = num(r) === 0n ? undefined : getGranted(r), lastEnded = num(r), n = num(r), changes: Granted[] = [];
     // At most the 64 a keeper lists are read; any after them are trailing bytes.

@@ -1458,13 +1458,13 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `shard::Admin::source` | `shard.Admin.source` | `shard.Admin.source` | `shard.Admin.Source` | `wk_shard_admin_source` | `wk.shard.Admin.source` |
 | `shard::Admin::sizes` | `shard.Admin.sizes` | `shard.Admin.sizes` | `shard.Admin.Sizes` | `wk_shard_admin_sizes` | `wk.shard.Admin.sizes` |
 | `shard::Admin::status` | `shard.Admin.status` | `shard.Admin.status` | `shard.Admin.Status` | `wk_shard_admin_get_status` | `wk.shard.Admin.status` |
-| `shard::Admin::check` | `shard.Admin.check` | not planned | not planned | not planned | not planned |
-| `shard::Admin::repair` | `shard.Admin.repair` | not planned | not planned | not planned | not planned |
+| `shard::Admin::check` | not planned | not planned | not planned | not planned | not planned |
+| `shard::Admin::repair` | not planned | not planned | not planned | not planned | not planned |
 | `shard::Admin::policy` | `shard.Admin.policy` | `shard.Admin.policy` | `shard.Admin.Policy` | `wk_shard_admin_policy` | `wk.shard.Admin.policy` |
 | `shard::Admin::auto` | `shard.Admin.auto` | `shard.Admin.auto` | `shard.Admin.Auto` | `wk_shard_admin_auto` | `wk.shard.Admin.auto` |
 | `shard::Admin::auto_off` | `shard.Admin.autoOff` | `shard.Admin.auto_off` | `shard.Admin.AutoOff` | `wk_shard_admin_auto_off` | `wk.shard.Admin.autoOff` |
-| `shard::Admin::advice` | `shard.Admin.advice` | not planned | not planned | not planned | not planned |
-| `shard::Admin::clear_aside` | `shard.Admin.clearAside` | not planned | not planned | not planned | not planned |
+| `shard::Admin::advice` | not planned | not planned | not planned | not planned | not planned |
+| `shard::Admin::clear_aside` | not planned | not planned | not planned | not planned | not planned |
 
 ### Sharded maps: the operator
 
@@ -1568,7 +1568,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `kv::MappedShard` | `kv.defineMapped` | not planned | not planned | not planned | not planned |
+| `kv::MappedShard` | not planned | not planned | not planned | not planned | not planned |
 | `directory::Directory` | `directory.define` | not planned | not planned | not planned | not planned |
 | `aggregate::Node` | `aggregate.define` | not planned | not planned | not planned | not planned |
 | `broadcast::Room` | `broadcast.define` | not planned | not planned | not planned | not planned |

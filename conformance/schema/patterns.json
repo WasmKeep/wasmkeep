@@ -83,7 +83,7 @@
       ]
     },
     {
-      "pattern": "shard", "version": 1, "sdks": ["rust", "typescript"],
+      "pattern": "shard", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_shard_ranges", "columns": [["lo", "BLOB"], ["hi", "BLOB"], ["state", "TEXT"], ["version", "INTEGER"], ["held", "INTEGER"]] },
         { "table": "wasmkeep_shard_change", "columns": [["id", "INTEGER"], ["role", "TEXT"], ["op", "INTEGER"], ["request", "BLOB"], ["kind", "TEXT"], ["entry", "BLOB"], ["at", "BLOB"], ["keep", "TEXT"], ["lo", "BLOB"], ["hi", "BLOB"], ["peer", "TEXT"], ["step", "TEXT"], ["round", "INTEGER"], ["have", "INTEGER"], ["cursor", "BLOB"], ["last_id", "BLOB"], ["sealed", "INTEGER"], ["walked", "INTEGER"], ["closed_at", "INTEGER"], ["fence_after", "INTEGER"], ["fence_wait", "INTEGER"], ["retry_at", "INTEGER"], ["backoff", "INTEGER"], ["version", "INTEGER"], ["cancel", "INTEGER"], ["reopenings", "INTEGER"], ["pages", "INTEGER"], ["started", "INTEGER"], ["closed_ms", "INTEGER"]] },
@@ -93,7 +93,7 @@
       ]
     },
     {
-      "pattern": "shard.keeper", "version": 1, "sdks": ["rust", "typescript"],
+      "pattern": "shard.keeper", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_shard_keeper", "columns": [["id", "INTEGER"], ["directory", "TEXT"], ["next_shard", "INTEGER"], ["next_op", "INTEGER"], ["current", "INTEGER"], ["last_ended", "INTEGER"]] },
         { "table": "wasmkeep_shard_grants", "columns": [["seq", "INTEGER"], ["request", "INTEGER"], ["caller", "TEXT"], ["args", "BLOB"], ["status", "INTEGER"], ["answer", "BLOB"], ["op", "INTEGER"], ["state", "TEXT"], ["change", "BLOB"], ["target", "TEXT"], ["version", "INTEGER"], ["begun", "INTEGER"], ["ended", "INTEGER"]] },
@@ -117,7 +117,7 @@
       ]
     },
     {
-      "pattern": "shard.kv", "version": 1, "sdks": ["rust", "typescript"],
+      "pattern": "shard.kv", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_shard_kv", "columns": [["key", "BLOB"], ["point", "BLOB"], ["value", "BLOB"], ["version", "INTEGER"], ["expires_at", "INTEGER"]] },
         { "table": "wasmkeep_shard_kv_meta", "columns": [["id", "INTEGER"], ["seq", "INTEGER"]] }

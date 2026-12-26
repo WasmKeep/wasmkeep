@@ -6,11 +6,8 @@ import { lookup, type Map, type Entry, type Keep } from './directory-state';
 import { call, callKnown } from './call';
 import { dispose } from './stream-error';
 import { Reader, Writer, toBytes } from './wire';
-import { analyze, decodeShardView, reportClean, shardViewSize, type Line, type ShardView } from './shard-restore';
-import { repairRun, encodeStep, encodeRaise, stepShard } from './shard-repair';
-import { encodeAccepted, between, newerList, type Newer } from './shard-newer';
-import { asideDecision, encodeAside, type AsideHow } from './shard-aside';
-import { advice } from './shard-advice';
+import { decodeShardView, shardViewSize, type ShardView } from './shard-view';
+import { gone } from './gone';
 import { autoOff, checkPolicy, decodeAutoStatus, encodeAuto, type AutoStatus, type Policy } from './shard-auto';
 import { putHi, Names, ShardError, invalid, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, followsHint, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
 export interface Io {
@@ -133,21 +130,6 @@ export interface ShardSize {
     rows: bigint | undefined;
     bytes: bigint | undefined;
 }
-/** What `Admin.check()` found (ADR 0049, section 9). `clean` is computed
- * (`reportClean`): never true without `highest`, or with a shard, the
- * keeper or the directory silent. */
-export interface Report {
-    highest: bigint | undefined;
-    lines: Line[];
-    /** What was read: each shard of `0..=highest` (`undefined`: silent),
-     * the keeper's status and the map. */
-    shards: (ShardView | undefined)[];
-    keeper: KeeperStatus | undefined;
-    map: Map | undefined;
-    clean: boolean;
-}
-/** The most shards `Admin.check()` visits. */
-export const MAX_CHECKED = 65535n;
 /** How long one `moveBoundary` call works before it answers `not-built`. */
 const SETUP_FOR_MS = 20000;
 /** The next step of `Admin.moveBoundary()`. */
@@ -234,17 +216,6 @@ export class Admin {
             throw answerError(r.status, r.body);
         return r.body;
     }
-    /** The same, asked again while it answers `503`, until `deadline`. */
-    private callUntil(deadline: number, address: string, op: string, body: Uint8Array): Uint8Array {
-        for (;;) {
-            const r = this.ask(address, op, body, true);
-            if (r.status === 200)
-                return r.body;
-            if (r.status !== 503 || Date.now() >= deadline)
-                throw answerError(r.status, r.body);
-            pause(50);
-        }
-    }
     entries(): Map { this.names.validate(); return directoryCall(() => new Directory(this.names.directory()).entries()); }
     /** The body asks a keeper of 0.19 for all that it says, which reads the first
      * number alone, and one of 0.20 for what it says besides. */
@@ -280,7 +251,7 @@ export class Admin {
      * time, as an operator would. It stops, and `summary()` says why, rather
      * than insist; only this call starts it again. Refused out of its bounds,
      * when a shard reports no size, or by a keeper without a policy (a class
-     * on an SDK before 0.17, or on this SDK, whose keeper has none yet). */
+     * on an SDK before 0.17). */
     auto(policy: Policy): AutoStatus {
         this.names.validate();
         checkPolicy(policy);
@@ -339,109 +310,6 @@ export class Admin {
     status(): Status {
         const s = this.source();
         return { keeper: s.keeper, source: s.source, shards: this.sizesOf(s.map) };
-    }
-    /** After a restore (ADR 0049, section 9): reads shards `0` to `highest`
-     * (the highest shard number the bucket holds, from a listing of the
-     * shard class's actors: `wasmkeep actor list`), the keeper and the
-     * directory, and reports each range served by two shards, by none, held
-     * `incoming`, or held by a shard the directory does not name. The
-     * report is never clean without `highest`, or with a shard, the keeper
-     * or the directory silent. Reads only; a shard number above the real
-     * highest is created as an empty actor.
-     * @deprecated Goes in 0.22: `new shard.Operator(cls, map).check(highest)`, which calls the map's operator. */
-    check(highest?: bigint): Report {
-        this.names.validate();
-        if (highest !== undefined && highest > MAX_CHECKED)
-            throw new ShardError('invalid', `check visits at most ${MAX_CHECKED} shards`);
-        const keeper = quiet(() => this.keeperStatus()), map = quiet(() => this.entries());
-        // Without the number, the shards the map names are read, and the
-        // report says the inventory is unknown.
-        let visit = highest;
-        if (visit === undefined && map) {
-            let most: bigint | undefined;
-            for (const e of map.entries) {
-                const n = this.names.shardNumber(e.target);
-                if (n !== undefined && (most === undefined || n > most))
-                    most = n;
-            }
-            visit = most !== undefined && most <= MAX_CHECKED ? most : undefined;
-        }
-        const shards: (ShardView | undefined)[] = [];
-        if (visit !== undefined)
-            for (let n = 0n; n <= visit; n++)
-                shards.push(quiet(() => this.inspect(this.names.shard(n))));
-        const lines = analyze(this.names, highest, shards, keeper, map);
-        return { highest, lines, shards, keeper, map, clean: reportClean({ highest, lines }) };
-    }
-    /** After a restore, with the map held (ADR 0049, section 9): `check`
-     * with `highest`, then the record's one rule, until the report is clean,
-     * with no change left to end (#835), or nothing more can be done by it. The directory decides who serves,
-     * rows travel only by the protocol (a move, the one change a held shard
-     * steps), and nothing is deleted outside it: of two copies it sets aside
-     * the one the directory does not name, and keeps an `incoming` range it
-     * cannot open. Returns the last report: what is left in it is the
-     * operator's. Refused without a complete report or with a shard not
-     * held; `not-built` when a move outlasts this call's time (run it
-     * again).
-     *
-     * If shards have rows that the map leaves behind, it throws a `NewerError`
-     * before its first step (ADR 0058, section 5): export those shards, compare,
-     * and call it again with that error's `list` as `accepted`. It then goes on,
-     * and leaves those rows aside.
-     * @deprecated Goes in 0.22: `shard.Operator`, as `check`. */
-    repair(highest: bigint, accepted: Newer[] = []): Report {
-        this.names.validate();
-        const deadline = Date.now() + SETUP_FOR_MS, names = this.names;
-        return repairRun(names, {
-            report: () => this.check(highest),
-            apply: (step, of) => {
-                if (step.kind === 'raise')
-                    this.call(names.keeper(), 'raise', encodeRaise(step.op, step.shard, step.read));
-                else if (step.kind === 'abandon')
-                    this.call(names.keeper(), 'abandon', new Writer().u64(step.op).finish());
-                else
-                    this.call(names.shard(stepShard(step) ?? invalid()), 'repair', encodeStep(step, of) ?? invalid());
-            },
-            wait: () => { pause(50); return Date.now() < deadline; },
-            newer: (report, steps, known) => newerList(names, report, steps, known, BigInt(Date.now()), (to, op, body) => this.callUntil(deadline, to, op, body)),
-            between: (report, shard, named, range) => between(names, report, shard, named, range, BigInt(Date.now()), (to, op, body) => this.callUntil(deadline, to, op, body)),
-            accept: list => {
-                const r = this.ask(names.keeper(), 'accept-exactly', encodeAccepted(list));
-                // A keeper before 0.20 keeps no list: the next repair shows it again.
-                if (r.status !== 200 && r.status !== 404)
-                    throw answerError(r.status, r.body);
-            },
-        }, accepted);
-    }
-    /** What to do about a report of `check` or `repair`, in words: what its
-     * lines do not say of the rows at stake, then one instruction. Empty when
-     * there is nothing to add.
-     * @deprecated Goes in 0.22: an answer of `shard.Operator` has it. */
-    advice(report: Report): string[] { return advice(this.names, report); }
-    /** Clears the `aside` range of shard `shard` that starts at `lo` (#686), for
-     * a held map only: serves it again there, if no complete copy is elsewhere,
-     * or deletes its rows, if the map's shards serve all of it. Runs `check`
-     * first, with the highest shard number, as `repair`. Deleting is refused,
-     * with nothing deleted, when the range holds more rows than you say you have
-     * looked at, or its shard was put back since. If it stops before the end,
-     * make the same call again. `advice` writes these calls out.
-     * @deprecated Goes in 0.22: `shard.Operator`, as `check`. */
-    clearAside(highest: bigint, shard: bigint, lo: bigint, how: AsideHow): void {
-        const report = this.check(highest), [hi, call] = asideDecision(this.names, report, shard, lo, how);
-        const body = encodeAside(report, shard, lo, hi, call, highest), deadline = Date.now() + SETUP_FOR_MS;
-        for (;;) {
-            const r = this.ask(this.names.shard(shard), 'aside', body, true);
-            if (r.status === 200 && new Reader(r.body).u64() === 1n)
-                return;
-            if (r.status === 404)
-                throw new ShardError('refused', `${this.names.shard(shard)} cannot clear a range: its class is written in TypeScript, or built with an older Rust SDK`);
-            if (r.status === 503)
-                pause(50);
-            else if (r.status !== 200)
-                throw answerError(r.status, r.body);
-            if (Date.now() >= deadline)
-                throw new ShardError('not-built', 'the range still holds rows; run it again');
-        }
     }
     private waitUntil(op: bigint, deadline: number): void {
         for (;;) {
@@ -552,3 +420,8 @@ export class Admin {
         return have;
     }
 }
+// Not in the type: the compiler says that they are not there, and this says why.
+for (const name of ['check', 'repair', 'advice', 'clearAside'])
+    Object.defineProperty(Admin.prototype, name, {
+        value: gone(`shard.Admin.${name}`, '0.22', "deploy the release's `map-operator.wasm` and call `new shard.Operator(class, map)`, whose answer has the advice too"),
+    });

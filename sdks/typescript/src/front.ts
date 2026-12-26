@@ -108,7 +108,7 @@ export * as db from "./db-front";
 export * as directory from "./directory-front";
 /** An operator's calls to a sharded map (`new shard.Admin("kv", "users")`); see
  * ./shard-client.ts. */
-export * as shard from "./shard-front";
+export * as shard from "./shard";
 /** HTTP publish and history helpers for internal rooms. */
 export * as broadcast from "./broadcast-client";
 export * as room from "./room";

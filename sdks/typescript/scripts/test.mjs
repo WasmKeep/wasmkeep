@@ -90,9 +90,9 @@ try {
           b.onResolve({ filter: /^wasmkeep:connect\/postgres-transactions@/ }, () => ({
             path: join(root, "test", "pg-transactions-stub.ts"),
           }));
-          b.onResolve({ filter: /^wasi:random\/random@/ }, () => ({ path: join(root, "test", "shard-time-stub.ts") }));
+          b.onResolve({ filter: /^wasi:random\/random@/ }, () => ({ path: join(root, "test", "time-stub.ts") }));
           b.onResolve({ filter: /^wasi:(http\/(types|outgoing-handler)|io\/poll)@/ }, () => ({ path: join(root, "test", "http-stub.ts") }));
-          b.onResolve({ filter: /^wasi:clocks\/monotonic-clock@/ }, () => ({ path: join(root, "test", "shard-time-stub.ts") }));
+          b.onResolve({ filter: /^wasi:clocks\/monotonic-clock@/ }, () => ({ path: join(root, "test", "time-stub.ts") }));
           b.onResolve({ filter: /^(wasmkeep|wasi):/ }, (a) => ({
             errors: [{ text: `${a.path} is not available under node: test a module that does not import it` }],
           }));
