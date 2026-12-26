@@ -56,7 +56,7 @@ use std::time::Duration;
 use crate::hold_cell::{self, Late};
 use crate::node_lease::Hold;
 use crate::recorded_head::Position;
-use crate::witness::{Backlog, Decision, Owner, WitnessReply};
+use crate::witness::{Backlog, Decision, Owner, Patience, WitnessReply};
 
 /// A deliberately broken variant of the rules, for the simulation's
 /// mutation tests only (simulation builds).
@@ -177,6 +177,13 @@ impl<T> Queue<T> {
             #[cfg(madsim)]
             fault: Fault::None,
         }
+    }
+
+    /// As patient as `patience` with the witness and the bucket.
+    #[must_use]
+    pub fn with_patience(mut self, patience: Patience) -> Self {
+        self.owner = Owner::new(patience);
+        self
     }
 
     /// The broken variant `fault` (simulation builds).
@@ -427,7 +434,7 @@ impl<T> Queue<T> {
                 return Err(NotNow::Late);
             }
         }
-        self.owner = Owner::default();
+        self.owner.restart();
         // The store was told where the bucket is: nothing is owed.
         self.owed = None;
         self.naming += 1;

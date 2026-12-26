@@ -80,14 +80,14 @@ use futures_util::future::BoxFuture;
 use wasmkeep_cluster::backlog::Queue;
 use wasmkeep_cluster::hold_cell::{Attempt, NoRewrite};
 use wasmkeep_cluster::recorded_head::Witness;
-use wasmkeep_cluster::witness::{self as wire, ANSWER_WAIT, Answer, Decision, WitnessReply};
+use wasmkeep_cluster::witness::{self as wire, Answer, Decision, Patience, WitnessReply};
 
 use super::*;
 
 /// The witness's two calls the owner makes (ADR 0046): `append` a segment,
 /// and tell it a position `landed` in the bucket. An `Err` is an error
 /// answer or no answer at all; the caller bounds each call by
-/// [`ANSWER_WAIT`].
+/// [`Patience::answer`].
 pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
     /// Whether `witness` takes a landing told outside the level (after the
     /// level ended, at the end of the hold): its node announces
@@ -114,6 +114,10 @@ pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
         generation: u64,
         at: wire::Position,
     ) -> BoxFuture<'static, Result<(), String>>;
+    /// How patient this node is with a witness, and with the bucket behind it.
+    fn patience(&self) -> Patience {
+        Patience::default()
+    }
     /// Keeps what a hold that ended had acknowledged on its witness and not
     /// landed (`cluster::owner_tails`). Nothing by default.
     fn keep(&self, frozen: Frozen) {
@@ -686,8 +690,9 @@ fn tell_landed(
         generation,
         wire::Position { generation, txid },
     );
+    let wait = calls.patience().answer;
     tokio::spawn(async move {
-        if let Ok(Err(e)) | Err(e) = tokio::time::timeout(ANSWER_WAIT, told)
+        if let Ok(Err(e)) | Err(e) = tokio::time::timeout(wait, told)
             .await
             .map_err(|_| "no answer".to_owned())
         {
@@ -716,7 +721,7 @@ impl Peer {
         address: &ActorAddress,
     ) -> Self {
         let (changed, _) = watch::channel(0);
-        let mut queue = Queue::new();
+        let mut queue = Queue::new().with_patience(calls.patience());
         if witness.is_none() {
             queue.end_level();
         }
@@ -871,7 +876,7 @@ impl Peer {
                 .last_asked
                 .store(txid, std::sync::atomic::Ordering::Relaxed);
             let asked = tokio::time::Instant::now();
-            let answer = tokio::time::timeout(ANSWER_WAIT, async {
+            let answer = tokio::time::timeout(self.calls.patience().answer, async {
                 // A segment that reached the bucket without the witness
                 // first: its head must be this append's parent.
                 if let Some(at) = owed {
@@ -1185,7 +1190,7 @@ impl Tended {
             let opened = self
                 .calls
                 .open(witness, self.actor.clone(), self.generation, at);
-            match tokio::time::timeout(ANSWER_WAIT, opened).await {
+            match tokio::time::timeout(self.calls.patience().answer, opened).await {
                 Ok(Ok(())) => {}
                 Ok(Err(why)) => return Err(why),
                 Err(_) => return Err(Unopened::Silent),

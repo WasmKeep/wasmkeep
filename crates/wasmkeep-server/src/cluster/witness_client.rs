@@ -328,6 +328,11 @@ impl Cluster {
 }
 
 impl crate::replica::WitnessCalls for NodeWitness {
+    fn patience(&self) -> wasmkeep_cluster::witness::Patience {
+        let cluster = self.0.upgrade();
+        cluster.map_or_else(Default::default, |c| c.witness_patience)
+    }
+
     fn keep(&self, frozen: crate::replica::Frozen) {
         let Some(cluster) = self.0.upgrade() else {
             return;
@@ -384,7 +389,7 @@ impl crate::replica::WitnessCalls for NodeWitness {
                     &actor,
                     generation,
                     at,
-                    wasmkeep_cluster::witness::ANSWER_WAIT,
+                    cluster.witness_patience.answer,
                 )
                 .await
                 .map_err(|why| match why {
@@ -437,7 +442,7 @@ impl crate::replica::WitnessCalls for NodeWitness {
                 .witness_call(
                     witness.node.as_str(),
                     Message::Append { store, append },
-                    wasmkeep_cluster::witness::ANSWER_WAIT,
+                    cluster.witness_patience.answer,
                 )
                 .await?;
             match answer {
@@ -468,7 +473,7 @@ impl crate::replica::WitnessCalls for NodeWitness {
                     &actor,
                     generation,
                     at,
-                    wasmkeep_cluster::witness::ANSWER_WAIT,
+                    cluster.witness_patience.answer,
                 )
                 .await
                 .map_err(|e| e.to_string())

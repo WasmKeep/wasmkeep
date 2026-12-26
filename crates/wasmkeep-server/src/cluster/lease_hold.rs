@@ -1881,7 +1881,7 @@ impl Cluster {
             &actor,
             generation,
             at,
-            wasmkeep_cluster::witness::ANSWER_WAIT,
+            self.witness_patience.answer,
         )
         .await
         .map(|()| Opened::Answered)

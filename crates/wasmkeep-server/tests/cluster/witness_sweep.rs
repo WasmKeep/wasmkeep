@@ -41,6 +41,7 @@ impl Trio {
             |config| {
                 no_placement(config);
                 config.peer_held.insert("t".into());
+                patient(config);
                 config.cluster.as_mut().unwrap().witness_sweep_age = AGE;
             },
         )

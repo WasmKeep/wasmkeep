@@ -325,6 +325,10 @@ pub struct ClusterConfig {
     /// it: it leaves an owner that comes back, and a request for the actor,
     /// the time to do it first.
     pub witness_owed_after: Duration,
+    /// How long an owner waits for its witness, and how far the bucket may be
+    /// behind it (ADR 0046). No command sets another than the default: for tests.
+    #[doc(hidden)]
+    pub witness_patience: wasmkeep_cluster::witness::Patience,
     /// Whether the collecting node runs the removal pass over the ended
     /// index (ADR 0054, section 5): always, but in tests of idle expiry's
     /// inline removal.
@@ -480,6 +484,7 @@ impl ClusterConfig {
             ended_record_age: Duration::from_millis(wasmkeep_cluster::removal::DEFAULT_AGE_MS),
             witness_sweep_age: crate::cluster::witness::SWEEP_AGE,
             witness_owed_after: Duration::from_secs(15),
+            witness_patience: Default::default(),
             removal_pass: true,
             blob_sweep_every: Duration::from_millis(wasmkeep_cluster::blob_sweep::PASS_EVERY_MS),
             blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages::default(),
@@ -895,6 +900,8 @@ pub(crate) struct Cluster {
     pub(crate) witness_sweep_age: Duration,
     /// [`ClusterConfig::witness_owed_after`].
     pub(crate) witness_owed_after: Duration,
+    /// [`ClusterConfig::witness_patience`].
+    pub(crate) witness_patience: wasmkeep_cluster::witness::Patience,
     /// What is kept of holds given up with a backlog on their witness.
     pub(crate) owner_tails: owner_tails::OwnerTails,
     /// [`ClusterConfig::removal_pass`].
@@ -1482,6 +1489,7 @@ impl Cluster {
             ended_record_age: config.ended_record_age,
             witness_sweep_age: config.witness_sweep_age,
             witness_owed_after: config.witness_owed_after,
+            witness_patience: config.witness_patience,
             owner_tails: owner_tails::OwnerTails::default(),
             removal_pass: config.removal_pass,
             removals: removing::Removals::default(),
