@@ -6,9 +6,13 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.21.1 (2026-12-26)
+
 - An alarm of an actor that cannot start (its `on-init` fails after a deploy) was tried thousands of times a second, and then waited up to five minutes, even once a deploy had mended it. It keeps its pauses now, and runs within about a second of the next deploy or change of a secret.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.21.1.md)
 
 ## 0.21.0 (2026-12-26)
 
@@ -171,14 +175,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.17.4.md)
 
-## 0.17.3 (2026-12-22)
-
-- A secret set just before a deploy that needs it is ready when the deploy is. Before, the app could answer 503 for a short time.
-
-[Full notes](docs/changelog/0.17.3.md)
-
 ## Older versions
 
+- [0.17.3](docs/changelog/0.17.3.md) (2026-12-22): A secret set just before a deploy that needs it is ready when the deploy is. Before, the app could answer 503 for a short time.
 - [0.17.2](docs/changelog/0.17.2.md) (2026-12-21, breaking): `wasmkeep inspect` writes its one-time link to a private file, no longer to the terminal. Fixes to moves of actors that are cancelled, and to what a node remembers of nodes that left.
 - [0.17.1](docs/changelog/0.17.1.md) (2026-12-20, breaking): `serve --node-file` refuses the three trace flags. Move them to `[process]` in the node file before you upgrade. A move no longer leaves an actor on no node when its target starts to drain.
 - [0.17.0](docs/changelog/0.17.0.md) (2026-12-20, breaking): An app no longer sees the error text of a SQL or Redis server, which goes to the node's log. Match the error's code, or the first word of a Redis error. Repairing a sharded map after a restore no longer drops newer writes in several cases.
