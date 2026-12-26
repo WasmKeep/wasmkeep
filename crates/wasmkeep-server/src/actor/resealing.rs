@@ -47,10 +47,15 @@
 //!   it would count as living, and never be removed (ADR 0054). Its removal counts from
 //!   then on.
 //!
-//! **What it cannot do** is counted as `stuck`: an actor that does not restore, and what a
-//! removed actor left, which no actor may take. Such a one is remembered, and not taken
-//! again for a day while its history is what it was ([`Resealing::stuck`]): each time
-//! costs a rewrite of its record.
+//! **An actor without an ownership record** is taken as any wake takes it: after a restore
+//! of the whole app none has one. But a few objects that no database can be made of, below
+//! the app's generation floor, are what landed late of an actor that was removed (ADR
+//! 0054). Nobody can ever read them, and whoever uses that name again could not begin
+//! beside them: they are deleted a day later ([`remove_left_over`]).
+//!
+//! **What it cannot do** is counted as `stuck`: an actor that does not restore. Such a one
+//! is remembered, and not taken again for a day while its history is what it was
+//! ([`Resealing::stuck`]): each time costs a rewrite of its record.
 //!
 //! [`SnapshotKind::Large`]: crate::replica::SnapshotKind::Large
 //!
@@ -82,6 +87,9 @@ const TAKEN: usize = 1_000;
 const PAGES: usize = 50;
 /// How often an actor that could not be done is tried again before the next round.
 const TRIES: u32 = 3;
+/// How long a large database waits for the room of its copy, off the mailbox: longer than
+/// an ordinary snapshot has for its upload.
+const ROOM_WAIT: Duration = Duration::from_secs(120);
 /// The longest a job is waited for.
 const JOB_WAIT: Duration = Duration::from_secs(120);
 /// The next round, once one found nothing.
@@ -102,10 +110,14 @@ pub(super) enum Resealed {
     Written,
     /// That was done before; the older objects go from then on (this node's clock).
     Collecting(u64),
+    /// It was what landed late of a removed actor, and is gone.
+    Removed,
     /// Its record changed since it was read, or another node holds it.
     Elsewhere,
     /// In use, or asked for by somebody: later.
     Busy(&'static str),
+    /// Its database is large, and the copies of others have the room.
+    NoRoom,
     /// The pass cannot do it.
     Stuck(String),
     /// Not this time.
@@ -119,8 +131,9 @@ impl Resealed {
             Self::Clean => "clean",
             Self::Written => "written",
             Self::Collecting(_) => "collecting",
+            Self::Removed => "removed",
             Self::Elsewhere => "elsewhere",
-            Self::Busy(_) => "busy",
+            Self::Busy(_) | Self::NoRoom => "busy",
             Self::Stuck(_) => "stuck",
             Self::Failed(_) => "failed",
         }
@@ -256,6 +269,41 @@ async fn is_old(
     Ok(form.map(|form| goal.refuses(form.as_ref().map_err(String::as_str))))
 }
 
+/// Whether no database can be made of any of it: there is no snapshot, and no segment of an
+/// empty database.
+fn no_beginning(listing: &Listing) -> bool {
+    listing.snapshots.is_empty() && listing.segments.iter().all(|s| s.parent().txid > 0)
+}
+
+/// Deletes `objects`, all there is of an actor without an ownership record, of which no
+/// database can be made and which is below the app's generation floor. No later holder
+/// starts at or below that, so none writes one of these keys again. Not before they are as
+/// old as an ended actor's record must be to be removed: what they were part of would have
+/// landed by then.
+async fn remove_left_over(
+    cluster: &Cluster,
+    address: &ActorAddress,
+    objects: &[Object],
+) -> Resealed {
+    let age = u64::try_from(cluster.ended_record_age().as_millis()).unwrap_or(u64::MAX);
+    let newest_ms = objects.iter().map(|o| o.modified_ms).max();
+    let due = newest_ms.unwrap_or_default().saturating_add(age);
+    let due = due.saturating_add(cluster.lease_config.max_skew_ms());
+    if now_ms() <= due {
+        return Resealed::Collecting(due);
+    }
+    let epoch = cluster.lease_epoch();
+    let folder = cluster.history_key(address);
+    for object in objects {
+        let at = object_store::path::Path::from(format!("{folder}/{}", object.key));
+        if let Err(why) = cluster.delete_object(epoch, &at).await {
+            return Resealed::Failed(format!("{at}: {why}"));
+        }
+    }
+    tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), objects = objects.len(), "deleted what had landed late of an actor that was removed: nothing could be read from it");
+    Resealed::Removed
+}
+
 /// When objects last written at `newest_ms` may go, by this node's clock.
 fn due_ms(cluster: &Cluster, newest_ms: u64) -> u64 {
     let window = u64::try_from(cluster.history_retention.as_millis()).unwrap_or(u64::MAX);
@@ -368,12 +416,14 @@ impl Cluster {
 
 impl ActorState {
     /// Seals what is old of the actor's history again, or finds that it need not.
-    /// `arms`: this node's timer may have the actor's alarm.
+    /// `arms`: this node's timer may have the actor's alarm. `copy`: the room for the copy
+    /// of a large database, if it was waited for.
     pub(super) async fn reseal(
         &mut self,
         goal: Goal,
         take: Take,
         arms: bool,
+        copy: Option<CopyRoom>,
         waiting: Waiting,
     ) -> Resealed {
         let Some(cluster) = self.cluster.clone() else {
@@ -399,7 +449,7 @@ impl ActorState {
                 }
             }
         }
-        let done = self.reseal_held(&cluster, goal, arms, &waiting).await;
+        let done = self.reseal_held(&cluster, goal, arms, copy, &waiting).await;
         // Last, after the restore's verification and the write: neither is a use of
         // the actor.
         let origin = match take {
@@ -419,6 +469,7 @@ impl ActorState {
         cluster: &Arc<Cluster>,
         goal: Goal,
         arms: bool,
+        copy: Option<CopyRoom>,
         waiting: &Waiting,
     ) -> Resealed {
         let Some(slot) = self.replica().cloned() else {
@@ -446,9 +497,10 @@ impl ActorState {
         // The room of a large copy before the history is read, and before the write: both
         // would be for nothing.
         let large = bytes > IDLE_SNAPSHOT_MAX_BYTES;
-        let copy = if large { COPIES.take(bytes) } else { None };
+        let copy = copy.filter(|_| large);
+        let copy = copy.or_else(|| COPIES.take(bytes).filter(|_| large));
         if large && copy.is_none() {
-            return Resealed::Busy("another large snapshot");
+            return Resealed::NoRoom;
         }
         let objects = match look(cluster, goal, &self.address).await {
             Ok(objects) => objects,
@@ -870,14 +922,14 @@ impl Pass {
             note(cluster, &address, &outcome);
             cluster.resealing.note(goal, &address, &outcome, None);
             match outcome {
-                Resealed::Clean | Resealed::Elsewhere => {}
+                Resealed::Clean | Resealed::Removed | Resealed::Elsewhere => {}
                 Resealed::Written => {
                     self.later.insert(address, due_ms(cluster, now_ms()));
                 }
                 Resealed::Collecting(due) => {
                     self.later.insert(address, due);
                 }
-                Resealed::Busy(_) | Resealed::Failed(_) => self.waiting += 1,
+                Resealed::Busy(_) | Resealed::NoRoom | Resealed::Failed(_) => self.waiting += 1,
                 Resealed::Stuck(_) => self.stuck_here += 1,
             }
         }
@@ -1014,7 +1066,7 @@ impl Pass {
         for (address, tries, outcome) in done {
             note(cluster, &address, &outcome);
             let why = match outcome {
-                Resealed::Busy(_) | Resealed::Failed(_) if tries < TRIES => {
+                Resealed::Busy(_) | Resealed::NoRoom | Resealed::Failed(_) if tries < TRIES => {
                     self.round.again.push((address, tries + 1));
                     continue;
                 }
@@ -1184,9 +1236,10 @@ async fn one(
         None => {
             let listing = Listing::from_keys(objects.iter().map(|o| o.key.as_str()));
             match cluster.reclaim_floor().await {
-                // Of a removed actor: this must not bring it back.
-                Ok((_, floor)) if listing.highest_generation() <= floor => {
-                    return Resealed::Stuck("it was removed, and this is left of it".into());
+                Ok((_, floor))
+                    if no_beginning(&listing) && listing.highest_generation() <= floor =>
+                {
+                    return remove_left_over(cluster, address, &objects).await;
                 }
                 Ok(_) => Take::Woken {
                     idle_since_ms: None,
@@ -1259,13 +1312,39 @@ async fn one(
     done
 }
 
-/// The job in the actor's mailbox.
+/// The job in the actor's mailbox. One that finds no room for the copy of a large database
+/// is run once more when it has it: the mailbox is free meanwhile, and no smaller copy goes
+/// before it, or on a slow bucket it would never have its turn.
 async fn run(
     inner: &Arc<ServiceInner>,
     goal: Goal,
     address: &ActorAddress,
     take: Take,
     arms: bool,
+) -> Resealed {
+    let done = job(inner, goal, address, take.clone(), arms, None).await;
+    if done != Resealed::NoRoom {
+        return done;
+    }
+    let Some(copy) = COPIES.take_all(ROOM_WAIT).await else {
+        return done;
+    };
+    // The actor is held since the first time, or was let go.
+    let held = inner
+        .cluster
+        .as_ref()
+        .is_some_and(|c| c.holds_here(address));
+    let take = if held { Take::Held } else { take };
+    job(inner, goal, address, take, arms, Some(copy)).await
+}
+
+async fn job(
+    inner: &Arc<ServiceInner>,
+    goal: Goal,
+    address: &ActorAddress,
+    take: Take,
+    arms: bool,
+    copy: Option<CopyRoom>,
 ) -> Resealed {
     let waiting: Waiting = {
         let (weak, address) = (Arc::downgrade(inner), address.clone());
@@ -1277,12 +1356,15 @@ async fn run(
     // No state is made for an actor whose class is not deployed, but for this.
     let deployed = read(&inner.classes).contains_key(address.class());
     let _codeless = (!deployed).then(|| inner.codeless.admit(address));
+    // Nor is its alarm this node's to ring: one that is overdue would be here at once,
+    // have this job give way to it each time, and find no class to run.
+    let arms = arms && deployed;
     let held = matches!(take, Take::Held);
     let done = if held {
         let job = inner
             .mailboxes
             .submit_if_resident(address, move |state: &mut ActorState| {
-                Box::pin(state.reseal(goal, take, arms, waiting))
+                Box::pin(state.reseal(goal, take, arms, copy, waiting))
             });
         tokio::time::timeout(JOB_WAIT, job).await
     } else {
@@ -1290,7 +1372,7 @@ async fn run(
             inner
                 .mailboxes
                 .submit_wait(address, ADMISSION_WAIT, move |state: &mut ActorState| {
-                    Box::pin(state.reseal(goal, take, arms, waiting))
+                    Box::pin(state.reseal(goal, take, arms, copy, waiting))
                 });
         tokio::time::timeout(JOB_WAIT, job).await
     };

@@ -782,21 +782,24 @@ hand; what is stored has what that needs (section 2).
    writer of it.
 
    **The idle clock** of an actor goes on in its ownership record, which has a place for
-   it since version 2. In an app that never took the recorded-head setting, whose
-   records are version 1, each write of the record begins it anew: the pass delays an
-   idle expiry by its one or two writes per actor, and by a day at most for one that it
-   cannot do.
+   it since version 2. In an app without the recorded-head format (ADR 0035), whose
+   records are version 1, each write of the record begins it anew: an actor that the pass
+   cannot do, and tries once a day, would never reach an idle limit of more than a day.
+   `state seal` therefore refuses an app without that format.
 
    **Four kinds of actor** would not get to the end that way:
    - **Deleted.** One line more would move its head past the delete, so that it counts as
      living and is never removed (ADR 0054). It is deleted once more instead, as it is: a
      new reset and snapshot, and the history before goes at once. Unlike any other
-     delete, it keeps the namespace of its files, and no file is swept. Its removal
+     delete, it keeps the namespace of its files, also where that is the first one, which
+     a database of before there were several does not name; and no file is swept. Its removal
      counts from then on. One with an alarm has something to come, and goes the
      ordinary way.
    - **Larger than an idle snapshot may be** (64 MiB). It gets one that is sent as a
      segment is, for up to a second per megabyte, off the mailbox, one at a time on a
-     node, in the room that the node has for such copies. Whatever would wait for it (a
+     node, in the room that the node has for such copies. It waits for that room with the
+     mailbox free, and what others give back is kept for it, so on a slow bucket it has its
+     turn before smaller ones. Whatever would wait for its upload (a
      delete, a move, a drain, a node that needs the room) ends it, and it is made again
      later.
    - **With a long name**, which its keys give as a hash. The name is in its database: it
@@ -804,10 +807,17 @@ hand; what is stored has what that needs (section 2).
      is made of it.
    - **Of a class that is not deployed any more.** No mailbox makes a state for it. This
      job gets a class without code; an event that comes meanwhile is told what it is told
-     of any class that went, and an alarm stays where it is.
+     of any class that went, and an alarm stays where it is: this node does not ring it.
 
-   **What it cannot do** is counted as `stuck`: an actor that does not restore, and what a
-   removed actor left, which is below the generation floor and no actor may take. Such an
+   **An actor without an ownership record** is taken as any wake takes it: a restore of the
+   whole app leaves none a record, and raises the app's generation floor above all that it
+   brought back. What an actor that was removed (ADR 0054) can have left is less than that:
+   an object that landed late, of which no database can be made, since there is no
+   snapshot and no first segment. Nobody can read it, and whoever used that name again
+   could not begin beside it. If it is below the generation floor, it is deleted once it is
+   as old as an ended actor's record must be, a day by default.
+
+   **What it cannot do** is counted as `stuck`: an actor that does not restore. Such an
    actor is remembered, and tried again after a day or when its history has changed: each
    time writes its ownership record.
 

@@ -250,7 +250,7 @@ impl App {
             idle_since_ms: 7,
         };
         let job = self.service.inner.mailboxes.submit(&self.x, move |state| {
-            Box::pin(state.reseal(goal, take, true, Arc::new(move || waiting)))
+            Box::pin(state.reseal(goal, take, true, None, Arc::new(move || waiting)))
         });
         let done = job.await.unwrap();
         self.rests().await;
@@ -398,9 +398,23 @@ async fn an_actor_is_not_written_again_for_a_hold_that_only_read() {
 /// one that ended, and its files keep their namespace.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_actor_is_deleted_once_more_and_nothing_else_of_it_changes() {
-    let app = App::sealed_after(true, WINDOW, |state| {
+    deleted_once_more(false).await;
+    // Of before the files had namespaces: it names none, and none is drawn for it.
+    deleted_once_more(true).await;
+}
+
+async fn deleted_once_more(first: bool) {
+    let app = App::sealed_after(true, WINDOW, move |state| {
         Box::pin(async move {
             let marker = Some("5 1234567890abcdef".to_owned());
+            if first {
+                state.db = None;
+                let files = wasmkeep_cluster::blob_sweep::FIRST.to_owned();
+                let files = (files.clone(), files);
+                return state
+                    .replicate_delete(false, marker, None, true, files)
+                    .await;
+            }
             state.delete_recorded(None, marker, true).await
         })
     })
@@ -427,7 +441,7 @@ async fn a_deleted_actor_is_deleted_once_more_and_nothing_else_of_it_changes() {
         told
     };
     let before = told().await;
-    assert!(before.3 && before.1.is_some());
+    assert!(before.3 && before.1.is_none() == first);
     let find = async || one(&app.service.inner, &app.cluster, app.goal, &app.x, true).await;
     assert_eq!(find().await, Resealed::Written);
     app.rests().await;
@@ -499,7 +513,7 @@ async fn a_large_database_is_sent_off_the_mailbox_one_at_a_time() {
     let before = app.history().await;
     let another = COPIES.take(1).unwrap();
     let busy = app.job(app.version().await, false).await;
-    assert_eq!(busy, Resealed::Busy("another large snapshot"));
+    assert_eq!(busy, Resealed::NoRoom);
     assert_eq!(app.history().await, before, "written for nothing");
     drop(another);
     tokio::time::sleep(window + Duration::from_millis(1_500)).await;
@@ -514,6 +528,32 @@ async fn a_large_database_is_sent_off_the_mailbox_one_at_a_time() {
     let left = app.history().await;
     assert_eq!(left.len(), 2, "{left:?}");
     assert_eq!(find().await, Resealed::Clean);
+}
+
+/// A large one that found no room waits for it with the mailbox free, and no smaller copy
+/// goes before it: on a slow bucket, where there is always another, it has its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_database_has_its_turn_before_smaller_ones() {
+    let app = App::sealed(true, WINDOW).await;
+    app.grows().await;
+    let smaller = COPIES.take(1 << 20).unwrap();
+    let find = one(&app.service.inner, &app.cluster, app.goal, &app.x, true);
+    let asks = async {
+        let started = std::time::Instant::now();
+        while let Some(another) = COPIES.take(1) {
+            drop(another);
+            assert!(started.elapsed() < Duration::from_secs(20), "never asked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The mailbox is free.
+        let mailboxes = &app.service.inner.mailboxes;
+        let job = mailboxes.submit(&app.x, |_: &mut ActorState| Box::pin(async {}));
+        let job = tokio::time::timeout(Duration::from_secs(5), job).await;
+        job.unwrap().unwrap();
+        drop(smaller);
+    };
+    let (done, ()) = tokio::join!(find, asks);
+    assert_eq!(done, Resealed::Written);
 }
 
 /// Whatever would wait for the snapshot of a large database ends it, and it is made again
@@ -537,7 +577,7 @@ async fn a_large_snapshot_gives_way() {
         idle_since_ms: 7,
     };
     let job = app.service.inner.mailboxes.submit(&app.x, move |state| {
-        Box::pin(state.reseal(goal, take, true, Arc::new(|| false)))
+        Box::pin(state.reseal(goal, take, true, None, Arc::new(|| false)))
     });
     assert_eq!(job.await.unwrap(), Resealed::Written);
     let until = async |what: &str, done: &dyn Fn() -> bool| {

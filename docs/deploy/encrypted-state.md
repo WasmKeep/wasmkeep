@@ -144,6 +144,11 @@ provider opens it.
 - **Every node of the app at the release that encrypts, and the upgrade
   [finalized](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize).** The
   command refuses until then. There is no way back below that release afterwards.
+- **The app has the
+  [recorded-head format](../cluster-upgrades.md#the-recorded-head-ownership-format).**
+  `state seal` refuses without it. It is a one-way switch, made with the app's nodes
+  stopped, so do it at a time of your choice: `wasmkeep app format --app acme/shop
+  --enable`.
 - **0.19 does not serve an encrypted app**, whatever key it has: its nodes do not start
   on one, and its commands write nothing into one. They read one, and its backups, with
   the secrets key.

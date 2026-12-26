@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
+use wasmkeep_cluster::app_format::AppFormat;
 use wasmkeep_cluster::app_format::floor::{self, Minor};
 use wasmkeep_cluster::membership::NodeInfo;
 use wasmkeep_cluster::sealed_state::SealedState;
@@ -54,6 +55,14 @@ pub enum OperateError {
     /// The app's floor or a live node does not read what would be written.
     #[error("{0}; nothing written")]
     Gate(#[from] Blocked),
+    /// Its ownership records do not say where a hold's acknowledged writes ended, nor
+    /// how long an actor was idle.
+    #[error(
+        "the app does not have the recorded-head format, which an encrypted app needs: stop the \
+         app's nodes, run `wasmkeep app format --app {0} --enable`, start them again, and run \
+         this once more. Nothing written"
+    )]
+    NoRecordedHead(String),
     /// Live nodes that could not serve the app then, each with why.
     #[error(
         "live nodes of the app could not serve it encrypted: {}. Put each right, or stop it; what \
@@ -375,6 +384,24 @@ impl Operator {
         Ok(readers)
     }
 
+    /// Whether the app has the recorded-head format (ADR 0035). An encrypted one needs it.
+    /// A restore tells by it whether an object that the app takes no more may hold an
+    /// acknowledged write. And without it each write of a record begins the actor's idle
+    /// time anew, so an actor that the pass over old history tries once a day would never
+    /// reach an idle limit of more than a day.
+    async fn check_recorded_head(&self) -> Result<(), OperateError> {
+        let store = Arc::clone(&self.store);
+        let app = AppRef::new(store, &self.prefix, &self.tenant, &self.app);
+        match app.ownership_format().await? {
+            Ok(AppFormat::RecordedHead) => Ok(()),
+            Ok(AppFormat::Version1) => {
+                let app = format!("{}/{}", self.tenant, self.app);
+                Err(OperateError::NoRecordedHead(app))
+            }
+            Err(e) => Err(OperateError::App(e.to_string())),
+        }
+    }
+
     /// Whether the deployed version of the app uses files, which are not
     /// encrypted; `None`: the app has no deployed version to look at.
     ///
@@ -434,6 +461,7 @@ impl Operator {
         }
         let line = self.keys.current().await?;
         self.check_nodes(secrets, line).await?;
+        self.check_recorded_head().await?;
         if line.is_none() {
             let history = self.keys.history(Some(SAMPLE)).await?;
             if let Some(under) = history.sealed.into_values().next() {
