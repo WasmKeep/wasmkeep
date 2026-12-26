@@ -347,6 +347,11 @@ for the next minor version, every phase counting in the exit status:
   and in the bucket. Then one tail is given up for good, and the check must miss
   exactly those writes. `MIXED_VERSION_ONLY=peer-held` runs this phase alone, in
   about five minutes; that is no pass of the check.
+- **A restore of the whole app counts** (0.20 after 0.19), on an app and a node of its own: the old
+  CLI's backup, restored in place by the new one. An actor that the old release runs first is as
+  before, one that the new one runs first starts at `.1` once and keeps it on the old release, and
+  both versions' `cluster verify` find the restored app whole. `MIXED_VERSION_ONLY=restore-counts`
+  runs it alone.
 - **Back and forward.** One node returns to the old release and goes up
   again, with the same checks, before anything is finalized.
 - **The gate**, on each format or key that the new minor version brings, if

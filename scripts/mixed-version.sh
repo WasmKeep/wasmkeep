@@ -55,6 +55,12 @@
 #   naming the node, and a `wasmkeep-restore 3` request that reaches the
 #   old node as the owner is refused by it and replaces nothing. With every
 #   node new the restored actor answers 503 with a retry time, then runs;
+# - a restore of the whole app counts (ADR 0058, amendment of 2026-12-26, from a
+#   new side of 0.20 beside 0.19): an app of its own on node d, backed up by the
+#   old CLI and restored in place by the new one. An actor that the old release
+#   runs first keeps its count, one that a new node runs first gets `.1` once and
+#   keeps it on a node of the old release, and both versions' `cluster verify`
+#   find the restored app whole;
 # - CLI skew: the old CLI against the finalized cluster (`deploy`,
 #   `secrets set`, `cluster status`, `cluster drain`, `backup create`):
 #   each works and is read rightly, or is refused and changes nothing;
@@ -117,8 +123,8 @@
 #   BASE+70 for the trace collector and BASE+81..89 for the peer-held nodes.
 #   MIXED_VERSION_IDLE_SECS (default 15): the nodes' --idle-timeout-secs,
 #   short so that a room and its pusher leave memory within a minute.
-#   MIXED_VERSION_ONLY=peer-held: that phase alone, about five minutes. It is
-#   no pass of the check.
+#   MIXED_VERSION_ONLY=peer-held or restore-counts: that phase alone, about five
+#   minutes. It is no pass of the check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -189,7 +195,8 @@ moto_port=$((base + 50))
 sink_port=$((base + 70))
 held_base=$((base + 80))
 only=${MIXED_VERSION_ONLY:-}
-case $only in ''|peer-held) ;; *) echo "MIXED_VERSION_ONLY is peer-held or unset, not '$only'" >&2; exit 2 ;; esac
+case $only in ''|peer-held|restore-counts) ;;
+  *) echo "MIXED_VERSION_ONLY is peer-held, restore-counts or unset, not '$only'" >&2; exit 2 ;; esac
 for p in "${port[@]}" "${cport[@]}" "${mport[@]}" "$moto_port" $((base + 60)) "$sink_port" \
   $(seq $((held_base + 1)) $((held_base + 9))); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
@@ -304,6 +311,13 @@ if [ $gated = 1 ] && minor_ge "$new_minor" 0.19 && ! minor_ge "$old_minor" 0.19;
 # 0049, amendment of 2026-12-22): a capability word, from 0.18.
 gate_incarnations=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.18 && ! minor_ge "$old_minor" 0.18; then gate_incarnations=1; fi
+# A restore of the whole app that each actor counts (ADR 0058): one more object,
+# which an older version does not look at, from 0.20. The old side must give an actor
+# its incarnation, as 0.19 does.
+gate_restore_counts=0
+if [ $gated = 1 ] && minor_ge "$new_minor" 0.20 && ! minor_ge "$old_minor" 0.20 && minor_ge "$old_minor" 0.19; then gate_restore_counts=1; fi
+if [ "$only" = restore-counts ] && [ $gate_restore_counts = 0 ]; then
+  echo "restore-counts is checked from 0.19 to 0.20, not from $old_minor to $new_minor" >&2; exit 2; fi
 # A node of this checkout starts beside the minor version before its own
 # (ADR 0043, section 5), and serves an app finalized there: 0.17 at least.
 minor_ge "$old_minor" 0.17 || {
@@ -1581,11 +1595,87 @@ side_state() {
     | jq -r '.apps[0] | "\(.state)|\(.floor_in_force)"' 2>/dev/null
 }
 
+# ---------------------------------------------------------------- a restore of the whole app counts
+# ADR 0058, amendment of 2026-12-26, with real binaries, one node at a time.
+counted() { # counted ACTOR: its incarnation on node d in RI, empty if it gave none
+  req_retry 40 GET d "/actor/t/$1/env?name=WASMKEEP_HOST_INCARNATION"
+  RI=; if [ "$RS" = 200 ] && [[ $RB =~ ^([0-9a-f]{16}\.[0-9]+)\ wasi=unset$ ]]; then RI=${BASH_REMATCH[1]}
+  else fail "the incarnation of t/$1 on node d ($(label "${bin[d]}")): $RS '$RB'"; fi
+}
+wrote() { # wrote ACTOR: one durable write through node d
+  req_retry 40 POST d "/actor/t/$1/durable"
+  [ "$RS" = 200 ] || fail "a write of t/$1 on node d ($(label "${bin[d]}")): $RS $RB"
+}
+verified() { # verified WHEN: both CLIs find the side app whole
+  local cli who
+  for cli in old new; do
+    who=$( [ "$cli" = new ] && echo new || echo "$old_short" )
+    run_cli "counts-verify-$cli-$1" "$cli" cluster verify --bucket "$BUCKET" --app "$SIDE_APP"
+    if [ "$RC" = 0 ]; then pass "$who CLI cluster verify of $SIDE_APP $1: $(tail -n 1 "$run/counts-verify-$cli-$1.txt")"
+    else fail "$who CLI cluster verify of $SIDE_APP $1: exit $RC: $OUT"; fi
+  done
+}
+restore_counts() {
+  local before first second kept
+  SIDE_APP=mv/counted
+  run_cli counts-deploy old deploy --no-project --app "$SIDE_APP" --bucket "$BUCKET" --actor "t=$test_actor"
+  [ "$RC" = 0 ] || { fail "$old_short CLI deploy of $SIDE_APP: exit $RC: $OUT"; return; }
+  start_side "$old_bin"; wait_ready d 90 || return
+  wrote x; wrote y
+  counted x; before=$RI
+  run_cli counts-backup old backup create --bucket "$BUCKET" --to "$BACKUP/counted" --app "$SIDE_APP"
+  [ "$RC" = 0 ] || fail "$old_short CLI backup create of $SIDE_APP: exit $RC: $OUT"
+  wrote x
+  stop_node d
+  run_cli counts-restore new backup restore --from "$BACKUP/counted" --app "$SIDE_APP" --bucket "$BUCKET" --in-place --deploy keep
+  if [ "$RC" = 0 ] && [ "$(s3obj "state/$SIDE_APP/restored-to" | head -1)" = 'wasmkeep-restored-to 1' ]; then
+    pass "new CLI restores $SIDE_APP in place from the $old_short CLI's backup, and says what it brought back"
+  else fail "new CLI backup restore --in-place of $SIDE_APP: exit $RC, '$(s3obj "state/$SIDE_APP/restored-to" | head -1)': $OUT"; fi
+  verified restored
+  # The old release first: it starts, serves, and counts nothing.
+  start_side "$old_bin"; wait_ready d 90 || return
+  counted y; first=$RI
+  if [[ $first == *.0 ]]; then pass "node d ($old_short) serves the restored app; t/y, which it runs first, is $first"
+  else fail "t/y on node d ($old_short) after the restore: '$first' (want .0)"; fi
+  wrote y
+  stop_node d
+  # A new node: the actor that nobody ran since counts one, the other stays.
+  start_side "$new_bin"; wait_ready d 90 || return
+  counted x; second=$RI
+  if [[ $second == *.1 ]] && [ "${second%.*}" != "${before%.*}" ]; then pass "t/x, which node d (new) runs first, was $before and is $second"
+  else fail "t/x on node d (new) after the restore: '$second', before it '$before' (want .1 of another scope)"; fi
+  counted y
+  if [ "$RI" = "$first" ]; then pass "t/y is still $first there"; else fail "t/y was $first on $old_short and is '$RI' on the new node"; fi
+  wrote x
+  stop_node d
+  start_side "$old_bin"; wait_ready d 90 || return
+  counted x; kept=$RI
+  if [ "$kept" = "$second" ]; then pass "t/x is still $second back on node d ($old_short)"
+  else fail "t/x was $second on the new node and is '$kept' on $old_short"; fi
+  stop_node d
+  verified used
+  sleep 42
+  run_cli counts-forget new cluster forget d --bucket "$BUCKET"
+  [ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
+}
+restore_counts_step() {
+  phase=restore
+  begin restore-counts
+  restore_counts
+  [ -z "${pid[d]:-}" ] || stop_node d
+  SIDE_APP=mv/side
+}
+
 # ---------------------------------------------------------------- 0. all old
 # From here on a failed command is a check's to report, not a reason to stop.
 set +e
 begin mode
 note "mode: $mode"
+only_ends() {
+  log "$OLD_VERSION -> $new_label, $only alone: $fails checks failed. This is no pass of the check."
+  [ "$fails" -eq 0 ]; exit
+}
+if [ "$only" = restore-counts ]; then restore_counts_step; only_ends; fi
 
 # ---------------------------------------------------------------- writes held by a peer
 # Its lines are counted here; one that ends without `END` was cut short.
@@ -1611,10 +1701,7 @@ while IFS= read -r line; do
 done < <(tail -n +1 -f --pid="$held_pid" "$run/held.txt")
 wait "$held_pid"; held_rc=$?; held_pid=
 [ $held_ended = 1 ] || fail "peer-held.py ended before its end (exit $held_rc)"
-if [ -n "$only" ]; then
-  log "$OLD_VERSION -> $new_label, $only alone: $fails checks failed. This is no pass of the check."
-  [ "$fails" -eq 0 ]; exit
-fi
+if [ -n "$only" ]; then only_ends; fi
 
 phase=upgrade
 upgrade_t0=$SECONDS
@@ -2357,6 +2444,7 @@ sleep 42
 run_cli marks-forget new cluster forget d --bucket "$BUCKET"
 [ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
 SIDE_APP=mv/side
+[ $gate_restore_counts = 0 ] || restore_counts_step
 check_status
 
 phase=end
