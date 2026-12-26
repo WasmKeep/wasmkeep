@@ -141,7 +141,7 @@ pub const CHANNELS_KEEP_HEADER: &str = "x-wasmkeep-channels-keep";
 /// upgrade, which the front may [`hand_off`] to an actor. The host says so;
 /// the client's own `Upgrade` header does not reach the front.
 pub fn is_websocket(request: &IncomingRequest) -> bool {
-    first_value(request, UPGRADE_HEADER).as_deref() == Some("websocket")
+    mark(request).as_deref() == Some("websocket")
 }
 
 /// The front's answer that hands the client's WebSocket to actor
@@ -175,13 +175,18 @@ pub fn hand_off(class: &str, name: &str, path: &str) -> Response {
 /// [`is_websocket`] is false for it: hand a `sub` off only where you mean
 /// to.
 pub fn is_channel(request: &IncomingRequest) -> bool {
-    first_value(request, UPGRADE_HEADER).as_deref() == Some("channel")
+    mark(request).as_deref() == Some("channel")
 }
 
 /// Whether `request` is a client's handshake for a channel socket (ADR
 /// 0050), which the front may accept with [`accept_channels`].
 pub fn is_channel_handshake(request: &IncomingRequest) -> bool {
-    first_value(request, UPGRADE_HEADER).as_deref() == Some("channels")
+    mark(request).as_deref() == Some("channels")
+}
+
+/// What the host says that the request opens.
+fn mark(request: &IncomingRequest) -> Option<String> {
+    first_value(request, UPGRADE_HEADER)
 }
 
 /// The front's answer accepting a channel socket (ADR 0050): its `sub`s
@@ -197,7 +202,11 @@ pub fn is_channel_handshake(request: &IncomingRequest) -> bool {
 ///
 /// With no path, or more than eight paths or kept names.
 pub fn accept_channels(request: &IncomingRequest, paths: &[&str], keep: &[&str]) -> Response {
-    if !is_channel_handshake(request) {
+    accept(mark(request).as_deref(), paths, keep)
+}
+
+fn accept(mark: Option<&str>, paths: &[&str], keep: &[&str]) -> Response {
+    if mark != Some("channels") {
         return Response {
             status: 400,
             headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
@@ -448,6 +457,84 @@ mod tests {
             read += 1;
         }
         assert!(read > 50, "{read}");
+    }
+
+    /// What every SDK that writes fronts asks of an upgrade, and answers.
+    #[test]
+    fn an_upgrade_is_answered_as_in_every_sdk() {
+        let words = |list: &'static str| list.split(' ').filter(|w| !w.is_empty());
+        let mut faults = Vec::new();
+        let mut read = 0;
+        for line in include_str!("front-vectors.txt").lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<_> = line.split('|').collect();
+            let headers = |list: &str| -> crate::headers::Headers {
+                list.split(" ;; ")
+                    .filter_map(|h| h.split_once(": "))
+                    .collect()
+            };
+            let said = |r: &Response| {
+                let ours = r
+                    .headers
+                    .iter()
+                    .filter(|(n, _)| n.starts_with("x-wasmkeep-"));
+                let ours: Vec<_> = ours.map(|(n, v)| format!("{n}: {v}")).collect();
+                let body = String::from_utf8_lossy(&r.body);
+                format!(
+                    "{}|{}|{}",
+                    r.status,
+                    ours.join(" ;; "),
+                    body.trim_end_matches('\n')
+                )
+            };
+            let (got, want) = match fields[..] {
+                ["upgrade", given, want] => {
+                    let given = headers(given);
+                    let mark = given.get(UPGRADE_HEADER);
+                    let known = ["websocket", "channels", "channel"];
+                    let got = known.into_iter().find(|k| mark == Some(k));
+                    (got.unwrap_or("-").to_owned(), want.to_owned())
+                }
+                ["hand-off", class, name, path, ref want @ ..] => {
+                    (said(&hand_off(class, name, path)), want.join("|"))
+                }
+                ["accept", given, paths, keep, ref want @ ..] => {
+                    let given = headers(given);
+                    let (paths, keep): (Vec<_>, Vec<_>) =
+                        (words(paths).collect(), words(keep).collect());
+                    let got = std::panic::catch_unwind(|| {
+                        accept(given.get(UPGRADE_HEADER), &paths, &keep)
+                    });
+                    (got.map_or("an error".into(), |r| said(&r)), want.join("|"))
+                }
+                ["join", client, target, at, want] => {
+                    let at = at.split_once(' ').map(|(e, n)| crate::broadcast::Position {
+                        e: e.parse().unwrap(),
+                        n: n.parse().unwrap(),
+                    });
+                    let got = crate::broadcast::joined(client, target, at);
+                    let got = got.map(|r| {
+                        let of = |n| r.headers.iter().find(|(k, _)| k == n).unwrap().1.clone();
+                        let all = [
+                            HANDOFF_CLASS_HEADER,
+                            HANDOFF_NAME_HEADER,
+                            HANDOFF_PATH_HEADER,
+                        ];
+                        all.map(of).join(" ")
+                    });
+                    (got.unwrap_or_else(|_| "an error".into()), want.to_owned())
+                }
+                _ => panic!("{line}"),
+            };
+            if got != want {
+                faults.push(format!("{line}\n  got {got}"));
+            }
+            read += 1;
+        }
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+        assert!(read > 30, "{read}");
     }
 
     #[test]

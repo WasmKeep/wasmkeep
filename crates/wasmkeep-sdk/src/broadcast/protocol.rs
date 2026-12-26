@@ -245,6 +245,29 @@ pub(super) fn serve<S: Store>(
     }
     Ok(w.finish())
 }
+/// An edge takes a client without a name for one that has moved, and it would join
+/// again for ever.
+const NAMELESS: &str = "a client needs a name to join";
+/// The answer that hands `client`'s socket to `target`, the edge of its point.
+pub(crate) fn joined(
+    client: &str,
+    target: &str,
+    position: Option<Position>,
+) -> Result<crate::actors::Response, String> {
+    if client.is_empty() {
+        return Err(NAMELESS.into());
+    }
+    let point = crate::directory::point(client.as_bytes());
+    let (class, name) = target.split_once('/').ok_or_else(bad)?;
+    let mut path = format!("/?c={}&p={point:016x}", encode_client(client));
+    if let Some(p) = position {
+        if p.e > 9007199254740991 || p.n > 9007199254740991 {
+            return Err("invalid browser position".into());
+        }
+        path.push_str(&format!("&e={}&n={}", p.e, p.n));
+    }
+    Ok(crate::front::hand_off(class, name, &path))
+}
 fn encode_client(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -291,7 +314,8 @@ impl Client {
         }
         Ok(r.body)
     }
-    /// Authorize the client first. Directory lookup and the pusher's
+    /// Authorize the client first, and give it a name: without one it is an error.
+    /// Directory lookup and the pusher's
     /// alarm-only poke share one batch; a cold directory is retried once
     /// after that batch.
     pub fn join(
@@ -300,6 +324,9 @@ impl Client {
         client: &str,
         position: Option<Position>,
     ) -> Result<crate::actors::Response, String> {
+        if client.is_empty() {
+            return Err(NAMELESS.into());
+        }
         let point = crate::directory::point(client.as_bytes());
         let mut w = Writer::default();
         w.u64(point);
@@ -336,20 +363,7 @@ impl Client {
         number(&mut r)?;
         let entry = crate::directory::decode_entry(&mut r).ok_or_else(bad)?;
         end(&r)?;
-        let (class, name) = entry.target.split_once('/').ok_or_else(bad)?;
-        let mut path = format!("/?c={}&p={point:016x}", encode_client(client));
-        if let Some(p) = position {
-            if p.e > 9007199254740991 || p.n > 9007199254740991 {
-                return Err("invalid browser position".into());
-            }
-            path.push_str(&format!("&e={}&n={}", p.e, p.n));
-        }
-        let r = crate::front::hand_off(class, name, &path);
-        Ok(crate::actors::Response {
-            status: r.status,
-            headers: r.headers,
-            body: r.body,
-        })
+        joined(client, &entry.target, position)
     }
     pub fn publish(&self, messages: &[Publish]) -> Result<Vec<Position>, String> {
         let mut w = Writer::default();

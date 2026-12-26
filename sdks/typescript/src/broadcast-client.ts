@@ -124,10 +124,17 @@ export { historyJSON } from "./room-history";
 import * as calls from 'wasmkeep:actor/calls@0.2.0';
 import * as actors from 'wasmkeep:actor/actors@0.2.0';
 import { point, readEntry, number as directoryNumber, end as directoryEnd } from './directory-state';
-import { handOff } from './request';
-/** Authorize first. An empty room is created on its alarm, so a first join
+import { encodeName, handOff } from './request';
+/** An edge takes a client without a name for one that has moved, and it would
+ * join again for ever. */
+function named(client: string) {
+    if (client === '')
+        throw Error('a client needs a name to join');
+}
+/** Authorize first, and give the client a name: without one it throws. An empty room is created on its alarm, so a first join
  * can be unavailable until that alarm runs; the reconnecting client retries. */
 export function join(room: string, directory: string, client: string, after?: Position, pusher = pusherOf(room)) {
+    named(client);
     const p = point(client), lookup = { method: 'POST', path: '/wasmkeep-directory/v1/lookup', headers: [] as [
             string,
             string
@@ -146,11 +153,16 @@ export function join(room: string, directory: string, client: string, after?: Po
     directoryNumber(r);
     const entry = readEntry(r);
     directoryEnd(r);
-    const slash = entry.target.indexOf('/');
+    return joined(client, entry.target, after);
+}
+/** The answer that hands `client`'s socket to `target`, the edge of its point. */
+export function joined(client: string, target: string, after?: Position) {
+    named(client);
+    const slash = target.indexOf('/');
     if (slash < 1)
         throw Error('invalid join target');
     if (after && (after.e > 9007199254740991n || after.n > 9007199254740991n || after.e < 0n || after.n < 0n))
         throw Error('invalid browser position');
-    const path = `/?c=${encodeURIComponent(client)}&p=${p.toString(16).padStart(16, '0')}` + (after ? `&e=${after.e}&n=${after.n}` : '');
-    return handOff(entry.target.slice(0, slash), entry.target.slice(slash + 1), path);
+    const path = `/?c=${encodeName(client)}&p=${point(client).toString(16).padStart(16, '0')}` + (after ? `&e=${after.e}&n=${after.n}` : '');
+    return handOff(target.slice(0, slash), target.slice(slash + 1), path);
 }

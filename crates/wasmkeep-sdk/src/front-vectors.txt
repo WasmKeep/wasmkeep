@@ -1,0 +1,61 @@
+# What a front asks of a request that opens a socket, and what it answers. Read by
+# the unit tests of each SDK that writes fronts.
+#
+# upgrade|<headers>|websocket, channels, channel or -: the one of the three questions
+#   (is_websocket, is_channel_handshake, is_channel) that says yes
+# hand-off|<class>|<name>|<path>|<status>|<headers>|<body, less its last newline>
+# accept|<headers>|<paths>|<kept headers>|<status>|<headers>|<body, less its last newline>
+#   or, for a list that the SDK does not take, accept|...|an error
+# join|<client>|<the entry's target>|<epoch and number, or ->|<class> <name, encoded> <path>
+#   or join|...|an error
+#
+# <headers>: `name: value`, separated by ` ;; `; none if empty. Of an answer, those
+# that start with `x-wasmkeep-`, in order. Paths, and kept headers, are separated by
+# spaces.
+
+# Only the node sets the mark. A client's own words say nothing.
+upgrade||-
+upgrade|x-wasmkeep-upgrade: websocket|websocket
+upgrade|X-WasmKeep-Upgrade: websocket|websocket
+upgrade|x-wasmkeep-upgrade: channels|channels
+upgrade|x-wasmkeep-upgrade: channel|channel
+upgrade|x-wasmkeep-upgrade: WebSocket|-
+upgrade|x-wasmkeep-upgrade:  websocket|-
+upgrade|x-wasmkeep-upgrade: websockets|-
+upgrade|x-wasmkeep-upgrade: |-
+upgrade|x-wasmkeep-upgrade: channel ;; x-wasmkeep-upgrade: websocket|channel
+upgrade|upgrade: websocket ;; connection: upgrade|-
+upgrade|sec-websocket-protocol: wasmkeep.channels.v1|-
+
+# The name is percent-encoded, as the node decodes it; the class and the path are as given.
+hand-off|room|lobby|/|426|x-wasmkeep-handoff-class: room ;; x-wasmkeep-handoff-name: lobby ;; x-wasmkeep-handoff-path: /|websocket upgrade required
+hand-off|room|lobby 1/a%é|/ws?user=alice|426|x-wasmkeep-handoff-class: room ;; x-wasmkeep-handoff-name: lobby%201%2Fa%25%C3%A9 ;; x-wasmkeep-handoff-path: /ws?user=alice|websocket upgrade required
+hand-off|kv-2|Az09-._~!*'()+|/a%20b|426|x-wasmkeep-handoff-class: kv-2 ;; x-wasmkeep-handoff-name: Az09-._~%21%2A%27%28%29%2B ;; x-wasmkeep-handoff-path: /a%20b|websocket upgrade required
+
+accept|x-wasmkeep-upgrade: channels|/rooms/*||200|x-wasmkeep-channels: v1 ;; x-wasmkeep-channels-path: /rooms/*|
+accept|x-wasmkeep-upgrade: channels|/rooms/* /inbox|cookie x-tenant|200|x-wasmkeep-channels: v1 ;; x-wasmkeep-channels-path: /rooms/* ;; x-wasmkeep-channels-path: /inbox ;; x-wasmkeep-channels-keep: cookie, x-tenant|
+accept|x-wasmkeep-upgrade: channels|/1 /2 /3 /4 /5 /6 /7 /8|a b c d e f g h|200|x-wasmkeep-channels: v1 ;; x-wasmkeep-channels-path: /1 ;; x-wasmkeep-channels-path: /2 ;; x-wasmkeep-channels-path: /3 ;; x-wasmkeep-channels-path: /4 ;; x-wasmkeep-channels-path: /5 ;; x-wasmkeep-channels-path: /6 ;; x-wasmkeep-channels-path: /7 ;; x-wasmkeep-channels-path: /8 ;; x-wasmkeep-channels-keep: a, b, c, d, e, f, g, h|
+# Refused where the request is no handshake, whatever the lists are.
+accept|x-wasmkeep-upgrade: websocket|/rooms/*||400||not a channel handshake
+accept|x-wasmkeep-upgrade: channel|/rooms/*||400||not a channel handshake
+accept||||400||not a channel handshake
+# No path, or more than eight of either.
+accept|x-wasmkeep-upgrade: channels|||an error
+accept|x-wasmkeep-upgrade: channels|/1 /2 /3 /4 /5 /6 /7 /8 /9||an error
+accept|x-wasmkeep-upgrade: channels|/1|a b c d e f g h i|an error
+
+# The edge that has the client's point, the client's name, encoded as a name is, and
+# its point as 16 hex digits.
+join|alice|edge/lobby.e1|-|edge lobby.e1 /?c=alice&p=3507d047a67c08f4
+join|alice|edge/lobby.e1|3 41|edge lobby.e1 /?c=alice&p=3507d047a67c08f4&e=3&n=41
+join|alice|edge/lobby.e1|0 0|edge lobby.e1 /?c=alice&p=3507d047a67c08f4&e=0&n=0
+join|a b&c=d/é|edge/lobby.e1|-|edge lobby.e1 /?c=a%20b%26c%3Dd%2F%C3%A9&p=f27105b87c6225fe
+join|it's (me)!*|edge/lobby.e1|-|edge lobby.e1 /?c=it%27s%20%28me%29%21%2A&p=5c1df2ea12d2baf8
+join|alice|relay/a b/c|-|relay a%20b%2Fc /?c=alice&p=3507d047a67c08f4
+# A browser's numbers end at 2^53 - 1.
+join|alice|edge/lobby.e1|9007199254740991 9007199254740991|edge lobby.e1 /?c=alice&p=3507d047a67c08f4&e=9007199254740991&n=9007199254740991
+join|alice|edge/lobby.e1|9007199254740992 1|an error
+join|alice|edge/lobby.e1|1 9007199254740992|an error
+# A client needs a name: an edge would ask one without it to join again, for ever.
+join||edge/lobby.e1|-|an error
+join||edge/lobby.e1|3 41|an error
