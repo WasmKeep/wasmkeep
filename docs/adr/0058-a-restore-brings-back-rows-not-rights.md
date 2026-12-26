@@ -124,7 +124,37 @@ After each change of what members say to each other, run the mixes beside a rele
   one needs its line in [the list](../protocols/sharded-maps.md#whom-a-member-believes).
 - This is searched, not proven. What the model cannot see is in
   [Known limits](../protocols/sharded-maps.md#known-limits).
-- Classes written in TypeScript do not follow these rules, and are protected only by the older procedure.
+- Classes written in TypeScript do not follow these rules, and are protected only by the older procedure. From 0.22 the
+  TypeScript SDK has none, so every map that is built with 0.22 follows them. Those that are deployed run on as they are:
+  the way out is [one deploy](../kv-and-queues.md#from-the-typescript-classes-to-the-components).
+
+## The known ways to lose writes, case by case
+
+[#835](https://github.com/WasmKeep/wasmkeep/issues/835) collected them. **Rust** is a class built with the Rust SDK of 0.19 or
+later, a release's components included. **TypeScript** is one built with an SDK from 0.19.1 to 0.21, the last that has them;
+what is open there stays open, and only the
+[older procedure](../deploy/backup-and-restore.md#with-classes-in-typescript-or-an-sdk-before-019) avoids it. Rust classes
+from before 0.19 do not follow these rules either.
+
+| Case | Rust, since 0.19.0 | Test | TypeScript |
+| --- | --- | --- | --- |
+| #835: a source empties its target's copy that is ahead of it, after the lift | Closed: a source that was put back is in no change, and `repair` sets the copy aside | `a_source_behind_a_target_of_a_later_round_is_cancelled_not_committed` | Open without the procedure |
+| #836: the same with no hold, by a reset or a cancel | Closed: the same, and a `reset` or `drop` from before the restore is refused | `restores_with_no_hold_cost_no_row_and_end`, `histories_with_any_restores_lose_no_row`; under a hold `a_reset_on_its_way_across_a_restore_deletes_nothing_under_the_hold`, `a_drop_on_its_way_across_a_restore_deletes_nothing_under_the_hold` | Open |
+| #919: a source put back beside a target that has opened; both serve | Closed: it serves nothing until the map names it, and its change ends | `one_restore_at_each_step_ends_without_an_operator`, `a_source_does_not_serve_beside_a_target_that_does_not_know_of_its_restore` | Open: both serve |
+| #920: a target put back during the copy misses a page whose answer was lost | Closed: it is in no copy any more, and pages are counted by their number | `a_target_put_back_behind_the_copy_is_copied_again` | Closed in 0.19.1 |
+| #922: a late reset empties a target that was put back | Closed: a target that was put back obeys no call of the old change | `a_late_reset_and_its_pages_take_nothing_from_a_target_put_back` | Open |
+| #930: a restored source deletes the only copy of a range that it once gave away | Closed: "ended" proves nothing; its rows go aside | `a_source_put_back_into_its_cleaning_deletes_nothing_on_an_end` | Closed in 0.19.1, between shards that both have it |
+| #932: a page is put on another copy of the same length, and `check` is clean | Closed: a page names the one before it | `a_page_is_never_put_on_another_copy_of_the_same_length` | Open |
+| #943: `repair` after several parts were put back deletes the newest copy | Closed: the source keeps it until its target has it, and `repair` lists what the map leaves behind | `a_repair_deletes_no_copy_that_its_target_does_not_hold`, `several_actors_put_back_under_one_hold_lose_nothing` | Open: one part at a time |
+| #929: `check` in Go, Python, C and Zig names less than Rust's | Gone: since 0.20 they have no `check` of their own, and call the map's operator | | The operator too |
+
+Later releases mended the operator's part: 0.19.2 a `repair` that kept an older map without showing the rows it left behind
+first, and 0.20.2 one whose cancelled change could reach the map late. So use the operator, or `wasmkeep map repair`, of the
+release that you run.
+
+**What a restore still does,** and is not in this list: it takes back what the restored part had written since that moment.
+If a target is put back to before it opened, after its source began to clean, some rows are only in its history: `check` says
+`lost` or `stale`, `repair` refuses, and the advice says how to put it forward again.
 
 ## Amendment of 2026-12-26: a restore of the whole app counts
 

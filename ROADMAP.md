@@ -43,7 +43,7 @@ WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, 
 | Step | What it tells you | What has to be true first |
 | --- | --- | --- |
 | **Alpha** | Side projects and internal tools are a good fit | Servers killed under load on the current release, no acknowledged durable write lost, and the result published: **reached with 0.18.2** ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)), tried again [on 0.19.0](bench/results/2026-12-25-v0.19.0-kill-test/README.md), and in part [on 0.20.1](bench/results/2026-12-26-v0.20.1-kill-test/README.md) |
-| **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed (0.19: with classes in Rust); SQL limits hold inside one row and one sort (0.19); the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
+| **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed: **they are, for every app built with 0.22** (since 0.19 in the Rust classes, and 0.22 has no others; shards in TypeScript that are deployed have to move to them); SQL limits hold inside one row and one sort (0.19); the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
 **Also before 1.0,** decided on 2026-12-24, after the work under [Next](#next). It is
@@ -73,9 +73,6 @@ Tell us [what you miss](https://github.com/WasmKeep/wasmkeep/issues).
 
 In no fixed order, and with no date:
 
-- **Restoring a part of a sharded map whose classes are in TypeScript.** Those in Rust
-  notice a restore since 0.19. [#835](https://github.com/WasmKeep/wasmkeep/issues/835)
-  lists every known case.
 - **Actor state encrypted in the bucket**, per app and opt-in
   ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
   It comes after 0.21. Backups,
@@ -105,7 +102,6 @@ not all gate the same patch:
 
 | Track | Remaining work | Completion evidence |
 | --- | --- | --- |
-| Shard restores | Keep the newest copy of a range in the cases listed in [#835](https://github.com/WasmKeep/wasmkeep/issues/835) | A reviewed compatibility contract and restore/cancellation coverage in both implementing SDKs |
 | Moves by load | Keep the feature off by default while [#799](https://github.com/WasmKeep/wasmkeep/issues/799) remains open | Cumulative socket-budget coverage across live moves, plus ADR 0057's L1 and L4 cells passing on two releases |
 | Durable formats and upgrades | Complete the outstanding actor-local and SDK compatibility work in [#480](https://github.com/WasmKeep/wasmkeep/issues/480) | Documented migration and rollback behavior, with cross-version and cross-language tests where applicable |
 | Scaling patterns | Keep preview limits visible and validate improvements against the workloads in [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md) and [ADR 0049](docs/adr/0049-sharding-on-the-directory.md) | Published measurements meeting each pattern's acceptance criteria |

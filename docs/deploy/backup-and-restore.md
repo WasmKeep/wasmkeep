@@ -1079,7 +1079,7 @@ says `unnamed`, hold the map again, wait 31 s and run `repair`. Nothing is lost.
 Such a shard goes on as it was at that moment, and serves what another shard serves too. So `actor restore`
 asks for `--accept-old-rows` each time. **Follow all of this, in this order.** Otherwise the map can lose
 acknowledged writes, or a range's only copy, and `check` does not see every case
-([#835](https://github.com/WasmKeep/wasmkeep/issues/835)):
+([each known case](../adr/0058-a-restore-brings-back-rows-not-rights.md#the-known-ways-to-lose-writes-case-by-case)):
 
 The keeper of such a map takes no running change over: with the keeper put back too, `repair` cancels a change that waits
 for rows aside, both copies are aside then, and you choose one.
