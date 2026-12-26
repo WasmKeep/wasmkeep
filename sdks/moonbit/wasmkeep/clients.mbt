@@ -497,7 +497,7 @@ pub fn is_delivery(req : Request) -> Bool {
 /// whole batch with its backoff. Record handled ids in this actor's
 /// database, in the same event, when a duplicate delivery would matter.
 pub fn handle_delivery(req : Request, handle : (String, QueueMessage) -> Outcome raise) -> Response raise {
-  guard req.header(caller_header) is Some(caller) else {
+  guard req.header(caller_header) is Some(caller) && caller != "" else {
     return reply(403, "deliveries come from queue actors\n")
   }
   guard @wire.decode_messages(req.body()) is Some(messages) else { return reply(400, "malformed delivery\n") }

@@ -199,6 +199,7 @@ class Http(unittest.TestCase):
         fields.entries = Mock(return_value=[])
         request.method = Mock(return_value=type("Method_Post", (), {})())
         request.path_with_query = Mock(return_value="/")
+        request.authority = Mock(return_value=None)
         request.headers = Mock(return_value=fields)
         _, handler = Reads.exports()
         with patch.object(wasmkeep, "_respond") as respond, redirect_stderr(io.StringIO()):
@@ -213,6 +214,7 @@ class Http(unittest.TestCase):
         fields.entries = Mock(side_effect=Err("headers failed"))
         request.method = Mock(return_value=type("Method_Get", (), {})())
         request.path_with_query = Mock(return_value="/")
+        request.authority = Mock(return_value=None)
         request.headers = Mock(return_value=fields)
         _, handler = wasmkeep.Actor.exports()
         with patch.object(wasmkeep, "_respond") as respond, redirect_stderr(io.StringIO()):

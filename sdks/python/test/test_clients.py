@@ -411,6 +411,8 @@ class Delivery(unittest.TestCase):
             (outside.status, outside.headers, outside.body),
             (403, {"content-type": "text/plain"}, "deliveries come from queue actors\n"),
         )
+        empty = FakeRequest("POST", queue.DELIVER_PATH, {"x-wasmkeep-caller": ""}, encode_messages(batch))
+        self.assertEqual(queue.handle_delivery(empty, handle).status, 403)
         garbage = FakeRequest("POST", queue.DELIVER_PATH, {"x-wasmkeep-caller": "q"}, bytes([1, 2, 3]))
         bad = queue.handle_delivery(garbage, handle)
         self.assertEqual(

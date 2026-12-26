@@ -358,7 +358,9 @@ actor of the same tenant and waits for the answer.
   with what it got.
 - The callee sees `x-wasmkeep-caller: tenant/class/name` (the name
   percent-encoded: `room 1` arrives as `room%201`), which outside
-  clients cannot forge, so it can trust who is calling. A request
+  clients cannot forge, so it can trust who is calling. Every SDK reads it
+  with [one call](reference/api.md#who-called), `caller`: the app's front,
+  an actor by its address, or outside. A request
   without it comes from an outside client and should get only what any
   client may do. In a cluster that includes calls from a node still
   talking plain HTTP to one that refuses it (a rollout done in the wrong

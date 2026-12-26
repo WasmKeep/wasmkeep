@@ -1,0 +1,89 @@
+# What every SDK reads of a request: who sent it, and over what; and what it
+# answers when a call failed. Read by the unit tests of each.
+#
+# caller|<headers>|front
+# caller|<headers>|outside
+# caller|<headers>|actor <tenant> <class> <the name's bytes, in hex>
+# scheme|<headers>|http or https
+# unavailable|<the kind of the failed call>|<status> <retry-after, or -> <body, less its last newline>
+#
+# <headers>: `name: value`, as they came, separated by ` ;; `; none if empty. A
+# value is all after `: `.
+#
+# The node takes away every `x-wasmkeep-` header that a client or an actor sends,
+# and sets one caller, never empty, on a call from an actor or the front. So most
+# of these never come: what the node does not send is `outside`, so that nothing
+# passes for the front or for an actor.
+
+caller||outside
+caller|host: t|outside
+caller|x-wasmkeep-caller: default/_front/main|front
+caller|x-wasmkeep-caller: acme/_front/main|front
+caller|X-WasmKeep-Caller: default/_front/main|front
+caller|x-wasmkeep-caller: default/room/lobby|actor default room 6c6f626279
+# A name is percent-encoded, and every byte counts.
+caller|x-wasmkeep-caller: acme/kv/a%2Fb%20c|actor acme kv 612f622063
+caller|x-wasmkeep-caller: acme/kv/%C3%A9|actor acme kv c3a9
+caller|x-wasmkeep-caller: acme/kv/a%2fb|actor acme kv 612f62
+caller|x-wasmkeep-caller: acme/kv/a/b|actor acme kv 612f62
+caller|x-wasmkeep-caller: acme/kv/_front|actor acme kv 5f66726f6e74
+caller|x-wasmkeep-caller: acme/kv-2/x+y|actor acme kv-2 782b79
+# The first of two: a repeated header reads as its first value everywhere.
+caller|x-wasmkeep-caller: default/room/a ;; x-wasmkeep-caller: default/_front/main|actor default room 61
+caller|x-wasmkeep-caller:  ;; x-wasmkeep-caller: default/_front/main|outside
+# Another header is not this one.
+caller|x-wasmkeep-caller-incarnation: default/_front/main|outside
+caller|x-caller: default/_front/main|outside
+# Not the front, though close to it.
+caller|x-wasmkeep-caller: default/_front/other|outside
+caller|x-wasmkeep-caller: default/_front/main/x|outside
+caller|x-wasmkeep-caller: default/_front/main%20|outside
+caller|x-wasmkeep-caller: default/_front/%6Dain|outside
+caller|x-wasmkeep-caller: default/_front/|outside
+caller|x-wasmkeep-caller: default/_front|outside
+caller|x-wasmkeep-caller: default/_Front/main|outside
+caller|x-wasmkeep-caller: /_front/main|outside
+caller|x-wasmkeep-caller: _front/main|outside
+caller|x-wasmkeep-caller: front|outside
+# Not an address.
+caller|x-wasmkeep-caller: |outside
+caller|x-wasmkeep-caller: default|outside
+caller|x-wasmkeep-caller: default/room|outside
+caller|x-wasmkeep-caller: default/room/|outside
+caller|x-wasmkeep-caller: /room/lobby|outside
+caller|x-wasmkeep-caller: default//lobby|outside
+caller|x-wasmkeep-caller: default/Room/lobby|outside
+caller|x-wasmkeep-caller: default/9room/lobby|outside
+# Not a name: a broken escape, bytes that are not UTF-8, a NUL.
+caller|x-wasmkeep-caller: default/room/bad%zz|outside
+caller|x-wasmkeep-caller: default/room/bad%2|outside
+caller|x-wasmkeep-caller: default/room/bad%|outside
+caller|x-wasmkeep-caller: default/room/bad%+4|outside
+caller|x-wasmkeep-caller: default/room/%FF|outside
+caller|x-wasmkeep-caller: default/room/%C0%AF|outside
+caller|x-wasmkeep-caller: default/room/%ED%A0%80|outside
+caller|x-wasmkeep-caller: default/room/root%00x|outside
+
+scheme||http
+scheme|x-forwarded-proto: https|https
+scheme|X-Forwarded-Proto: HTTPS|https
+scheme|x-forwarded-proto: http|http
+scheme|x-forwarded-proto:  https , http|https
+scheme|x-forwarded-proto: http, https|http
+scheme|x-forwarded-proto: http ;; x-forwarded-proto: https|http
+scheme|x-forwarded-proto: https ;; x-forwarded-proto: http|https
+scheme|x-forwarded-proto: |http
+scheme|x-forwarded-proto: , https|http
+scheme|x-forwarded-proto: httpsx|http
+scheme|x-forwarded-proto: wss|http
+# Spaces and tabs around a value are no part of it. A byte order mark (the first
+# of these) and a no-break space (the second) are.
+scheme|x-forwarded-proto: ﻿https|http
+scheme|x-forwarded-proto:  https|http
+scheme|x-forwarded-proto: 	https	|https
+
+unavailable|failed|503 1 unavailable, retry
+unavailable|timeout|503 1 unavailable, retry
+unavailable|invalid-address|500 - internal error
+unavailable|reentrant|500 - internal error
+unavailable|too-large|500 - internal error

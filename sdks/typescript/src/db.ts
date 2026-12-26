@@ -176,7 +176,7 @@ function run(limits: Limits, write: boolean, statements: Decoded[]): ActorRespon
 export function handle(req: ActorRequest, options: HandlerOptions = {}): ActorResponse {
   const limits = limitsOf(options.limits);
   const caller = header(req.headers, "x-wasmkeep-caller");
-  if (caller === undefined || (options.allow !== undefined && !options.allow(caller))) {
+  if (!caller || (options.allow !== undefined && !options.allow(caller))) {
     return answer(403, errorBody("forbidden", "only the app's actors and its front may use this database"));
   }
   let write: boolean;

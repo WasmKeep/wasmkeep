@@ -84,6 +84,8 @@ same with 64 KiB and with 1 MiB.
 | `wk_send`, `wk_send_n`, `wk_send_binary`, `wk_broadcast`, `wk_broadcast_n`, `wk_close`, `wk_connections` | WebSockets; a send that returns false has its reason in `wk_error_kind()`: `unknown-connection` (gone) or `backpressure` (the client reads too slowly) |
 | `wk_request_body_read(req, &body)`, `wk_request_header(req, "name")` | The request (`req->method`, `req->path`); body reads return false on failure (`wk_error()`, kind `body`) |
 | `wk_reply(status, fmt, ...)`, `wk_reply_copy`, `wk_reply_static` | Responses |
+| `wk_get_caller(req)` | Who sent the request, a `wk_caller`: `from` is `WK_FROM_FRONT` (the app's front), `WK_FROM_ACTOR` (another actor: `address`) or `WK_FROM_OUTSIDE` (a client). A client cannot forge it: `if (wk_get_caller(req).from != WK_FROM_FRONT) return wk_reply(403, "forbidden\n");` |
+| `wk_host(req)`, `wk_scheme(req)`, `wk_unavailable()` | The request's authority, or `NULL`; `"https"` or `"http"`; and the answer to the call that failed just now: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
 | `wk_response_header(&r, name, value)` | Adds a header to a response (copied) |
 | `wk_fail(msg)` | Fails the current `init` or `alarm` event (an alarm is retried) |
 | `wk_env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](../../docs/reference/api.md#interface-env)), or `NULL`; kept for the instance's life |

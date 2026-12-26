@@ -22,7 +22,7 @@
 
 use serde::Deserialize;
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
-use wasmkeep_sdk::{Actor, Value, actors, alarms, env, now_ms, params, storage};
+use wasmkeep_sdk::{Actor, Caller, Value, actors, alarms, caller, env, now_ms, params, storage};
 
 const MONITOR_CLASS: &str = "monitor";
 
@@ -466,21 +466,11 @@ impl http::Guest for Hub {
                 }
             }
             (Method::Post, "/alert") => {
-                // Only monitors may raise alerts: the host sets this header on
-                // calls between actors and strips it from outside requests.
-                // "<tenant>/<class>/<name>", set by the host: a monitor
-                // reports on itself only. Monitor ids need no decoding.
-                let caller = request.headers().get("x-wasmkeep-caller");
-                let caller = caller
-                    .first()
-                    .map(|v| String::from_utf8_lossy(v).into_owned());
-                let monitor = caller.as_deref().and_then(|c| {
-                    let mut parts = c.splitn(3, '/');
-                    let (_, class, name) = (parts.next()?, parts.next()?, parts.next()?);
-                    (class == MONITOR_CLASS && valid_id(name)).then(|| name.to_owned())
-                });
-                let Some(monitor) = monitor else {
-                    return http::respond(out, 403, "text/plain", b"monitors only\n");
+                // Only monitors may raise alerts, each on itself: the host says
+                // who called, and a client cannot forge it.
+                let monitor = match caller(&request) {
+                    Caller::Actor(a) if a.class == MONITOR_CLASS && valid_id(&a.name) => a.name,
+                    _ => return http::respond(out, 403, "text/plain", b"monitors only\n"),
                 };
                 let body = http::read_body(&request, 16 * 1024).unwrap_or_default();
                 match serde_json::from_slice::<Alert>(&body)

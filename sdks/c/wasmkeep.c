@@ -1,6 +1,7 @@
 /* The WasmKeep C SDK, on top of the bindings `wit-bindgen c` generates for
  * the `actor` world (actor.h). See wasmkeep.h. */
 #include "wasmkeep.h"
+#include "wasmkeep_wire.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -916,6 +917,8 @@ typedef struct request_state {
   size_t body_len;
   wasi_http_types_list_tuple2_field_name_field_value_t headers;
   char *header_value; /* the last value wk_request_header returned */
+  char *caller;       /* what wk_get_caller's address points to */
+  char *host;
 } request_state;
 
 /* Whether a request body whose stream ended is complete: its trailers came
@@ -1027,6 +1030,46 @@ const char *wk_request_header(wk_request *req, const char *name) {
     }
   }
   return NULL;
+}
+
+wk_caller wk_get_caller(wk_request *req) {
+  request_state *st = req->raw_;
+  char *mem;
+  wk_caller caller = wk_caller_parse(wk_request_header(req, "x-wasmkeep-caller"), &mem);
+  /* An address given before is the same one, and stays. */
+  if (st->caller && mem) {
+    ptrdiff_t name = caller.address.name - mem, class_name = caller.address.class_name - mem;
+    free(mem);
+    caller.address.tenant = st->caller;
+    caller.address.class_name = st->caller + class_name;
+    caller.address.name = st->caller + name;
+  } else if (mem) {
+    st->caller = mem;
+  }
+  return caller;
+}
+
+const char *wk_host(wk_request *req) {
+  request_state *st = req->raw_;
+  actor_string_t raw;
+  if (!st->host &&
+      wasi_http_types_method_incoming_request_authority(wasi_http_types_borrow_incoming_request(st->handle), &raw)) {
+    st->host = malloc(raw.len + 1);
+    if (!st->host) abort();
+    memcpy(st->host, raw.ptr, raw.len);
+    st->host[raw.len] = 0;
+    actor_string_free(&raw);
+  }
+  return st->host;
+}
+
+const char *wk_scheme(wk_request *req) { return wk_scheme_parse(wk_request_header(req, "x-forwarded-proto")); }
+
+wk_response wk_unavailable(void) {
+  if (!wk_call_may_work_again(wk_error_kind())) return wk_reply(500, "internal error\n");
+  wk_response r = wk_reply(503, "unavailable, retry\n");
+  wk_response_header(&r, "retry-after", "1");
+  return r;
 }
 
 /* wk_response_header's list, owned by the response. */
@@ -1185,6 +1228,8 @@ void exports_wasi_http_incoming_handler_handle(exports_wasi_http_incoming_handle
   free_headers(&r);
   wasi_http_types_list_tuple2_field_name_field_value_free(&st.headers);
   free(st.header_value);
+  free(st.caller);
+  free(st.host);
   free(st.body);
   free(method_name);
   free(path);

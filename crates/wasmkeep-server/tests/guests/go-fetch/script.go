@@ -246,6 +246,21 @@ func script(req *wasmkeep.Request, route, url string) wasmkeep.Response {
 			return ok("nothing")
 		}
 		return ok(r.String(0, 0))
+	case "caller":
+		from, a := req.Caller()
+		who := map[wasmkeep.Origin]string{wasmkeep.FromOutside: "outside", wasmkeep.FromFront: "front"}[from]
+		if from == wasmkeep.FromActor {
+			who = "actor " + a.Tenant + "/" + a.Class + "/" + a.Name
+		}
+		return ok(who + " " + req.Host() + " " + req.Scheme())
+	case "called":
+		// What another actor reads of this one, which gives itself out as the front.
+		forged := [][2]string{{"x-wasmkeep-caller", "default/_front/main"}}
+		r := must(wasmkeep.Call("counter/other", wasmkeep.CallRequest{Path: "/sdk/caller", Headers: forged}))
+		return ok(string(r.Body))
+	case "unavailable":
+		_, err := wasmkeep.Call("nowhere/x", wasmkeep.CallRequest{})
+		return wasmkeep.Unavailable(err)
 	case "zero":
 		return ok(zero(url))
 	case "first":

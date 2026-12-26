@@ -541,7 +541,7 @@ wk_response wk_queue_handle_delivery(wk_request *req, wk_queue_handler handle, v
   static const char malformed[] = "malformed delivery\n";
   static const char failed[] = "the delivery handler failed\n";
   const char *caller = wk_request_header(req, CALLER);
-  if (!caller) return wk_reply_static(403, "text/plain", forbidden, sizeof forbidden - 1);
+  if (!caller || !*caller) return wk_reply_static(403, "text/plain", forbidden, sizeof forbidden - 1);
   /* A copy: the handler may read other headers, which reuses the buffer. */
   wk_bytes queue = wk_bytes_dup(caller, strlen(caller));
   wk_bytes body = wk_request_body(req);

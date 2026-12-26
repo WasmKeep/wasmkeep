@@ -160,6 +160,7 @@ fn zero(url: [*:0]const u8) Response {
 pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response {
     const Route = enum {
         values, syntax, durable, tx, int, keep, delete, flush, @"delete-durable", who, env, many, alarm, fired,
+        caller, called, unavailable,
         fails, ttl, @"many-calls", texts, gone, why, zero, first, twice, type, @"bad-header", echo,
     };
     var ok = wk.reply(200, "ok", .{});
@@ -233,6 +234,26 @@ pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response 
             var r = try wk.query("SELECT v FROM t WHERE k = 'why'", .{});
             defer r.deinit();
             return wk.reply(200, "{s}", .{if (r.len() > 0) r.text(0, 0) else "nothing"});
+        },
+        .caller => {
+            const host = req.host().?;
+            const scheme = req.scheme();
+            return switch (req.caller()) {
+                .actor => |a| wk.reply(200, "actor {s}/{s}/{s} {s} {s}", .{ a.tenant, a.class, a.name, host, scheme }),
+                else => |who| wk.reply(200, "{s} {s} {s}", .{ @tagName(who), host, scheme }),
+            };
+        },
+        // What another actor reads of this one, which gives itself out as the front.
+        .called => {
+            const forged = [_]wk.c.wk_header{.{ .name = "x-wasmkeep-caller", .value = "default/_front/main" }};
+            var r = [_]wk.CallResult{undefined};
+            wk.callMany(&.{.{ .address = "counter/other", .path = "/sdk/caller", .headers = &forged }}, &r);
+            defer r[0].deinit();
+            return wk.reply(200, "{s}", .{r[0].body()});
+        },
+        .unavailable => {
+            if (wk.call("nowhere/x", "GET", "/", "")) |_| return error.Taken else |_| {}
+            return wk.unavailable();
         },
         .zero => return zero(url),
         .first => return first(req, url),

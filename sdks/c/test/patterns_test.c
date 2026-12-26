@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 
 #include "wasmkeep_wire.h"
 
@@ -2714,7 +2715,53 @@ static void test_room(void) {
   lines_free(&l);
 }
 
+/* -------------------------------------------------------- a request */
+
+/* The first value of header `name` (lower case) in a vector's headers, malloc'd;
+ * NULL without one. The host gives names in lower case. */
+static char *vector_header(const char *headers, const char *name) {
+  size_t n = strlen(name);
+  for (const char *h = headers; *h;) {
+    const char *end = strstr(h, " ;; ");
+    size_t len = end ? (size_t)(end - h) : strlen(h);
+    if (len >= n + 2 && strncasecmp(h, name, n) == 0 && h[n] == ':') return strndup(h + n + 2, len - n - 2);
+    h += len + (end ? 4 : 0);
+  }
+  return NULL;
+}
+
+/* What every SDK reads of a request, and answers for a failed call. */
+static void test_request_vectors(void) {
+  lines l = vectors("request-vectors.txt");
+  CHECK(l.count > 50);
+  for (size_t i = 0; i < l.count; i++) {
+    char *f[3], *own, got[256];
+    CHECK(split(l.at[i], '|', f, 3, &own) == 3);
+    if (strcmp(f[0], "caller") == 0) {
+      char *mem, *value = vector_header(f[1], "x-wasmkeep-caller");
+      wk_caller who = wk_caller_parse(value, &mem);
+      if (who.from == WK_FROM_ACTOR)
+        snprintf(got, sizeof got, "actor %s %s %s", who.address.tenant, who.address.class_name,
+                 hex_of(who.address.name, strlen(who.address.name)));
+      else snprintf(got, sizeof got, "%s", who.from == WK_FROM_FRONT ? "front" : "outside");
+      CHECK_LINE((who.from == WK_FROM_ACTOR) == (mem != NULL) && (who.address.name != NULL) == (mem != NULL), l.at[i]);
+      free(mem);
+      free(value);
+    } else if (strcmp(f[0], "scheme") == 0) {
+      char *value = vector_header(f[1], "x-forwarded-proto");
+      snprintf(got, sizeof got, "%s", wk_scheme_parse(value));
+      free(value);
+    } else {
+      snprintf(got, sizeof got, "%s", wk_call_may_work_again(f[1]) ? "503 1 unavailable, retry" : "500 - internal error");
+    }
+    CHECK_STR(got, f[2], l.at[i]);
+    free(own);
+  }
+  lines_free(&l);
+}
+
 int main(void) {
+  test_request_vectors();
   test_room();
   test_mapped_list_failure_and_version();
   test_client_error_vectors();

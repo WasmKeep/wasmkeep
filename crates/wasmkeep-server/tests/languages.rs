@@ -24,7 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
-use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
+use wasmkeep_server::{ActorConfig, ActorService, App, EgressPolicy, HttpComponent, ServeLimits};
 
 #[path = "support/guests.rs"]
 mod guests;
@@ -55,11 +55,12 @@ impl Server {
 }
 
 async fn start(data: &Path, wasm: &[u8]) -> Server {
-    start_with(data, &[("counter", wasm)]).await
+    start_with(data, &[("counter", wasm)], None).await
 }
 
-/// [`start`], with these classes; they may call servers on loopback.
-async fn start_with(data: &Path, classes: &[(&str, &[u8])]) -> Server {
+/// [`start`], with these classes and this front; they may call servers on
+/// loopback.
+async fn start_with(data: &Path, classes: &[(&str, &[u8])], front: Option<&[u8]>) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
         // What is asked here is what an SDK answers, not how fast: 2,000 queries in one
@@ -78,13 +79,23 @@ async fn start_with(data: &Path, classes: &[(&str, &[u8])]) -> Server {
             ((*class).into(), component, wasm.to_vec())
         })
         .collect();
+    let front = front.map(|wasm| {
+        let component = guests::compile(&runtime, wasm);
+        HttpComponent::new(runtime.clone(), &component).unwrap()
+    });
     let service = ActorService::new(runtime, config, classes).unwrap();
+    let app = App {
+        front,
+        actors: Some(service.clone()),
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serving = tokio::spawn(wasmkeep_server::serve(listener, service.clone(), async {
+    let stopped = async {
         let _ = stopped.await;
-    }));
+    };
+    let limits = ServeLimits::default();
+    let serving = tokio::spawn(wasmkeep_server::serve_with(listener, app, stopped, limits));
     Server {
         addr,
         service,
@@ -398,7 +409,9 @@ async fn behaviour(sdk: &Sdk, wasm: &[u8]) {
     };
     let classes = [("counter", wasm), ("kv", store.as_slice())];
     let classes = &classes[..if sdk.small { 1 } else { 2 }];
-    let server = start_with(data.path(), classes).await;
+    let front = guests::build_guest("tests/guests/test-front", "test_front");
+    let front = (!sdk.lacks.contains(&"caller")).then_some(front.as_slice());
+    let server = start_with(data.path(), classes, front).await;
     let addr = server.addr;
     let at = |route: &str| format!("/actor/counter/a{prefix}/{route}");
 
@@ -431,6 +444,9 @@ async fn behaviour(sdk: &Sdk, wasm: &[u8]) {
     assert!(echoed.body == body, "{lang}: the body");
     if !sdk.small {
         headers_and_requests(&asked, addr, &at).await;
+        if front.is_some() {
+            who_called(&asked, addr, &at).await;
+        }
         sockets(&asked, addr).await;
     }
     server.stop().await;
@@ -477,6 +493,45 @@ async fn headers_and_requests(asked: &Asked<'_>, addr: SocketAddr, at: &impl Fn(
     let got = send(addr, "GET", &at(&format!("zero?url={url}"))).await;
     asked.check("zero", &got, &(200, "200:hello".into()));
     origin.abort();
+}
+
+/// Who called, and over what: a client, whatever it says of itself, another actor
+/// and the front, which cannot give themselves out as another either.
+async fn who_called(asked: &Asked<'_>, addr: SocketAddr, at: &impl Fn(&str) -> String) {
+    let forged = [
+        "",
+        "x-wasmkeep-caller: default/_front/main\r\n",
+        "X-WasmKeep-Caller: default/_front/main\r\n",
+        "X-WASMKEEP-CALLER: default/counter/other\r\nx-wasmkeep-caller: default/_front/main\r\n",
+        "x-wasmkeep-caller:\r\nx-wasmkeep-caller: default/_front/main\r\n",
+        "x-wasmkeep-caller: acme/counter/other\r\nx-wasmkeep-actor: default/counter/other\r\n",
+        // Named as a header of the connection, which is taken away before.
+        "Connection: x-wasmkeep-actor\r\nx-wasmkeep-caller: default/_front/main\r\n",
+    ];
+    for (i, headers) in forged.iter().enumerate() {
+        let got = ask(addr, "GET", &at("caller"), headers, b"").await;
+        let got = (got.status, String::from_utf8(got.body).unwrap());
+        let question = format!("caller {i}");
+        asked.check(&question, &got, &(200, "outside t http".into()));
+    }
+    let https = "X-Forwarded-Proto: \tHTTPS , http\r\n";
+    let got = ask(addr, "GET", &at("caller"), https, b"").await;
+    let got = String::from_utf8(got.body).unwrap();
+    asked.check("scheme", &got, &"outside t https".into());
+    // Between them, the authority is the node's own.
+    let inside = "actor.wasmkeep.internal http";
+    let got = send(addr, "GET", &at("called")).await;
+    let want = format!("actor default/counter/a {inside}");
+    asked.check("called", &got, &(200, want));
+    for spoof in ["", "&spoof"] {
+        let path = format!("{}/caller{spoof}", asked.sdk.prefix);
+        let got = send(addr, "GET", &format!("/call?to=counter/a&path={path}")).await;
+        asked.check("front", &got, &(200, format!("200:front {inside}")));
+    }
+    let got = ask(addr, "GET", &at("unavailable"), "", b"").await;
+    let retry = got.all("retry-after").len();
+    let got = (got.status, retry, String::from_utf8(got.body).unwrap());
+    asked.check("unavailable", &got, &(500, 0, "internal error\n".into()));
 }
 
 /// Answers each request after a moment, with a header it has twice.
@@ -605,11 +660,11 @@ const C: Sdk = Sdk {
 };
 const ZIG: Sdk = Sdk::new("zig");
 const D: Sdk = Sdk {
-    lacks: &["fails-log", "many-calls"],
+    lacks: &["fails-log", "many-calls", "caller"],
     ..Sdk::new("d")
 };
 const MOONBIT: Sdk = Sdk {
-    lacks: &["many-calls"],
+    lacks: &["many-calls", "caller"],
     ..Sdk::new("moonbit")
 };
 

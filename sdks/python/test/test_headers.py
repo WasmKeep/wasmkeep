@@ -40,6 +40,9 @@ class FakeIncoming:
     def method(self):
         return FakeMethod()
 
+    def authority(self):
+        return None
+
     def path_with_query(self):
         return "/x"
 

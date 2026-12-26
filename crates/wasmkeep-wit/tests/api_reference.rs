@@ -654,6 +654,12 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["http::fetch", "http.fetch", "http.fetch", "wasmkeep.Fetch", "wk_http_fetch", "wk.fetch"],
         ["http::fetch_all", "http.fetchAll", "http.fetch_all", "wasmkeep.FetchAll", "wk_http_fetch_all", "wk.fetchAll"],
     ]),
+    ("Who called", "concepts.md#calls-between-actors", &[
+        ["front::caller", "caller", "wasmkeep.caller", "wasmkeep.Request.Caller", "wk_get_caller", "wk.Request.caller"],
+        ["front::host", "host", "wasmkeep.host", "wasmkeep.Request.Host", "wk_host", "wk.Request.host"],
+        ["front::scheme", "scheme", "wasmkeep.scheme", "wasmkeep.Request.Scheme", "wk_scheme", "wk.Request.scheme"],
+        ["front::unavailable", "unavailable", "wasmkeep.unavailable", "wasmkeep.Unavailable", "wk_unavailable", "wk.unavailable"],
+    ]),
     ("A database kept by one actor", "database.md", &[
         ["db::Client::new", "new db.Client", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
         ["db::Client::query", "db.Client.query", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],

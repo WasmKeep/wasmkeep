@@ -192,7 +192,7 @@ export function handleDelivery(
   handle: (queue: string, message: Message) => Outcome,
 ): ActorResponse {
   const queue = header(req.headers, "x-wasmkeep-caller");
-  if (queue === undefined) {
+  if (!queue) {
     return { status: 403, headers: { "content-type": "text/plain" }, body: "deliveries come from queue actors\n" };
   }
   const messages = decodeMessages(req.bytes());

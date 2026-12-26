@@ -633,7 +633,7 @@ function serve(config: Settings, req: ActorRequest): ActorResponse {
  * `x-wasmkeep-caller`) get `403`. */
 export function handle(config: Config, req: ActorRequest): ActorResponse {
   let response: ActorResponse;
-  if (header(req.headers, "x-wasmkeep-caller") === undefined) {
+  if (!header(req.headers, "x-wasmkeep-caller")) {
     response = { status: 403, body: "only other actors may use this workflow\n" };
   } else {
     try {

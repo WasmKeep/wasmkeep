@@ -17,6 +17,16 @@
 extern "C" {
 #endif
 
+/* ------------------------------------------- what a request says (wasmkeep.h) */
+
+/* Reads an x-wasmkeep-caller value (NULL: the header is absent). *mem holds what
+ * the address points to: free it. */
+wk_caller wk_caller_parse(const char *value, char **mem);
+/* The scheme for the first X-Forwarded-Proto value (NULL: none). */
+const char *wk_scheme_parse(const char *forwarded_proto);
+/* Whether a failed call of this kind may work if it is tried again. */
+bool wk_call_may_work_again(const char *kind);
+
 /* ------------------------------------------------------------- framing */
 
 /* Appends to a growing buffer; free `ptr` when done. */

@@ -122,6 +122,14 @@
   `wk_call_many`, `wk.callMany`; at most 16), as Rust and TypeScript do. Their listing of a sharded map
   asks 16 shards at once with it, instead of one after the other
   ([#1068](https://github.com/WasmKeep/wasmkeep/issues/1068)).
+- **Python, Go, C and Zig say who called an actor** (`caller(req)`, `req.Caller()`, `wk_get_caller(req)`,
+  `req.caller()`), as Rust and TypeScript do: the app's front, another actor by its address, or outside.
+  With it `host`, `scheme` and `unavailable`, the answer to a call that failed
+  ([who called](../reference/api.md#who-called)). An actor no longer has to read the header by hand to
+  decide who may do what.
+- What Rust, TypeScript, Python, Go, C or Zig lacks although another of them has it is
+  [one list](../reference/api.md#what-an-sdk-does-not-have) now, whole modules included, each with its
+  issue or its reason.
 - The client of a sharded map says under which version of the map a request was answered in Go, C and Zig
   too (`LastAnswered().Version`, `wk_kv_map_last_answered`, `lastAnswered`). In Go, make it with
   `kv.NewMap(class, map, wasmkeep.Actors)`: `kv.NewMapped` still works, asks one shard after the other and
@@ -154,6 +162,10 @@
 
 ### Fixed
 
+- An empty `x-wasmkeep-caller` counts as no caller in every SDK's queue consumer, database, workflow and store,
+  as it did in Go. The node never sends one, so no request is answered otherwise today.
+- `scheme` in TypeScript took a byte order mark or a no-break space before `https` away, and Rust the latter; both
+  leave only spaces and tabs out now, and answer `http`.
 - **With several apps in one process, a restart answers no visitor with `503` while the second app still
   starts:** the public port opens once every app has started, or failed to, and until then a balancer
   tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not

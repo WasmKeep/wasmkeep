@@ -165,6 +165,34 @@ static wk_response first(wk_request *req, const char *url) {
   return out;
 }
 
+static wk_response called_by(wk_request *req) {
+  wk_caller who = wk_get_caller(req);
+  const char *host = wk_host(req), *scheme = wk_scheme(req);
+  /* Asked again, it says the same, and what it said before stays. */
+  wk_caller again = wk_get_caller(req);
+  if (who.from != again.from || who.address.name != again.address.name) abort();
+  if (who.from == WK_FROM_ACTOR)
+    return wk_reply(200, "actor %s/%s/%s %s %s", who.address.tenant, who.address.class_name, who.address.name, host,
+                    scheme);
+  return wk_reply(200, "%s %s %s", who.from == WK_FROM_FRONT ? "front" : "outside", host, scheme);
+}
+
+/* What another actor reads of this one, which gives itself out as the front. */
+static wk_response called(void) {
+  static const wk_header forged = {"x-wasmkeep-caller", "default/_front/main"};
+  wk_call_response r;
+  if (!wk_call_with_headers("counter/other", "GET", "/sdk/caller", &forged, 1, NULL, 0, &r)) abort();
+  wk_response out = wk_reply(200, "%.*s", (int)r.body.len, r.body.ptr);
+  wk_call_response_free(&r);
+  return out;
+}
+
+static wk_response unavailable(void) {
+  wk_call_response r;
+  if (wk_call("nowhere/x", "GET", "/", NULL, 0, &r)) abort();
+  return wk_unavailable();
+}
+
 static wk_response zero(const char *url) {
   wk_http_response got;
   wk_http_fetch(&(wk_http_request){.url = url, .timeout_ms = 0, .limit = 0}, &got);
@@ -248,6 +276,9 @@ wk_response script(wk_request *req, const char *route, const char *url) {
     wk_rows_free(&r);
     return out;
   }
+  if (is(route, "caller")) return called_by(req);
+  if (is(route, "called")) return called();
+  if (is(route, "unavailable")) return unavailable();
   if (is(route, "zero")) return zero(url);
   if (is(route, "first")) return first(req, url);
   if (is(route, "twice")) {

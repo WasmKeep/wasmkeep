@@ -243,6 +243,9 @@ Among them:
 - The client of a [big room](designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
   publishes and reads the history with the same bytes and errors. Not in D and MoonBit; the front that
   lets browsers join is Rust or TypeScript.
+- Who sent a request is the app's front, another actor by its address, or outside. What a client says of
+  itself in the caller's header never counts: the node takes it away, and a value the node would not send
+  is outside. Not in D and MoonBit.
 - An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.

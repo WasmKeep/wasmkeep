@@ -4,6 +4,7 @@ guests of the other languages have the same routes."""
 
 import time
 
+import wasmkeep
 from wasmkeep import CallError, Response, SqlError, actors, alarms, env, http, kv, sockets, storage
 
 
@@ -164,6 +165,26 @@ def why(req, url):
     return rows[0]["v"] if rows else "nothing"
 
 
+def called_by(req, url):
+    who = wasmkeep.caller(req)
+    a = who.address
+    from_ = f"actor {a.tenant}/{a.class_name}/{a.name}" if a else who.kind
+    return f"{from_} {wasmkeep.host(req)} {wasmkeep.scheme(req)}"
+
+
+def called(req, url):
+    """What another actor reads of this one, which gives itself out as the
+    front."""
+    return actors.call("counter/other", path="/sdk/caller", headers={"x-wasmkeep-caller": "default/_front/main"}).text()
+
+
+def unavailable(req, url):
+    try:
+        return actors.call("nowhere/x").text()
+    except CallError as e:
+        return wasmkeep.unavailable(e)
+
+
 def zero(req, url):
     try:
         r = http.fetch(url, timeout_ms=0, limit=0)
@@ -215,6 +236,9 @@ ROUTES = {
     "texts": texts,
     "gone": gone,
     "why": why,
+    "caller": called_by,
+    "called": called,
+    "unavailable": unavailable,
     "zero": zero,
     "first": first,
     "twice": twice,

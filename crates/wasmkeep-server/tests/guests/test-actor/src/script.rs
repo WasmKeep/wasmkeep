@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use wasmkeep_sdk::actors::CallError;
+use wasmkeep_sdk::front::{self, Caller};
 use wasmkeep_sdk::headers::Headers;
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
 use wasmkeep_sdk::websockets::{self, SendError};
@@ -252,6 +253,36 @@ pub fn serve(request: &IncomingRequest, out: ResponseOutparam, route: &str, url:
             let rows = storage::query("SELECT v FROM t WHERE k = 'why'", &[]).unwrap();
             let why = rows.values.first().and_then(|r| r[0].as_str());
             why.unwrap_or("nothing").to_owned()
+        }
+        "caller" => {
+            let from = match front::caller(request) {
+                Caller::Front => "front".to_owned(),
+                Caller::Outside => "outside".to_owned(),
+                Caller::Actor(a) => format!("actor {}/{}/{}", a.tenant, a.class, a.name),
+            };
+            let host = front::host(request).unwrap_or_default();
+            format!("{from} {host} {}", front::scheme(request))
+        }
+        // What another actor reads of this one, which gives itself out as the front.
+        "called" => {
+            let call = actors::Request {
+                method: "GET".into(),
+                path: "/sdk/caller".into(),
+                headers: vec![(front::CALLER_HEADER.into(), "default/_front/main".into())],
+                body: Vec::new(),
+            };
+            let r = actors::call("counter/other", &call).unwrap();
+            String::from_utf8(r.body).unwrap()
+        }
+        "unavailable" => {
+            let call = actors::Request {
+                method: "GET".into(),
+                path: "/".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            let e = actors::call("nowhere/x", &call).unwrap_err();
+            return http::respond_with(out, &front::unavailable(&e));
         }
         "zero" => match http::fetch("GET", url, &[], b"", Duration::ZERO, 0) {
             Ok(r) => format!("{}:{}", r.status, String::from_utf8_lossy(&r.body)),

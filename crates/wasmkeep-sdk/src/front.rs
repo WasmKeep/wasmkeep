@@ -279,7 +279,8 @@ impl Caller {
         if !class.starts_with(|c: char| c.is_ascii_lowercase()) {
             return Self::Outside;
         }
-        match percent_decode(name) {
+        // The host names no actor with a NUL, at which a C string would end.
+        match percent_decode(name).filter(|name| !name.contains('\0')) {
             Some(name) => Self::Actor(ActorAddress {
                 tenant: tenant.to_owned(),
                 class: class.to_owned(),
@@ -319,7 +320,7 @@ pub fn scheme(request: &IncomingRequest) -> &'static str {
 pub fn scheme_of(forwarded_proto: Option<&str>) -> &'static str {
     let first = forwarded_proto
         .and_then(|v| v.split(',').next())
-        .map(str::trim);
+        .map(|v| v.trim_matches([' ', '\t']));
     match first {
         Some(proto) if proto.eq_ignore_ascii_case("https") => "https",
         _ => "http",
@@ -399,6 +400,54 @@ mod tests {
             class: class.into(),
             name: name.into(),
         })
+    }
+
+    /// What every SDK reads of a request, and answers for a failed call.
+    #[test]
+    fn a_request_reads_as_in_every_sdk() {
+        let headers = |list: &str| -> crate::headers::Headers {
+            list.split(" ;; ")
+                .filter_map(|h| h.split_once(": "))
+                .collect()
+        };
+        let mut read = 0;
+        for line in include_str!("request-vectors.txt").lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let [what, given, want] = line.split('|').collect::<Vec<_>>()[..] else {
+                panic!("{line}")
+            };
+            let got = match what {
+                "caller" => match Caller::parse(headers(given).get(CALLER_HEADER)) {
+                    Caller::Front => "front".to_owned(),
+                    Caller::Outside => "outside".to_owned(),
+                    Caller::Actor(a) => {
+                        let name: String = a.name.bytes().map(|b| format!("{b:02x}")).collect();
+                        format!("actor {} {} {name}", a.tenant, a.class)
+                    }
+                },
+                "scheme" => scheme_of(headers(given).get("x-forwarded-proto")).to_owned(),
+                "unavailable" => {
+                    let r = unavailable(&match given {
+                        "failed" => CallError::Failed("why".into()),
+                        "timeout" => CallError::Timeout,
+                        "invalid-address" => CallError::InvalidAddress("why".into()),
+                        "reentrant" => CallError::Reentrant,
+                        "too-large" => CallError::TooLarge,
+                        _ => panic!("{line}"),
+                    });
+                    let retry = r.headers.iter().find(|(n, _)| n == "retry-after");
+                    let body = String::from_utf8(r.body).unwrap();
+                    let retry = retry.map_or("-", |(_, v)| v);
+                    format!("{} {retry} {}", r.status, body.trim_end_matches('\n'))
+                }
+                _ => panic!("{line}"),
+            };
+            assert_eq!(got, want, "{line}");
+            read += 1;
+        }
+        assert!(read > 50, "{read}");
     }
 
     #[test]

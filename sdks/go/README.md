@@ -142,6 +142,8 @@ line at the release's version; it fails while the line still names
 | `HeaderCaller` | The `call.HeaderCaller` the `aggregate` client takes: `Caller` with the answer's headers |
 | `Send`, `SendBinary`, `Broadcast`, `BroadcastBinary`, `Close`, `Connections` | WebSockets; `Send` returns a `*SendError` (`unknown-connection`, `backpressure`) |
 | `Request` | `Method`, `Path` (with the query), `Headers`; `Header(name)`, `LookupHeader`, `Body()`, `Text()`, `ReadBody()` |
+| `req.Caller()` | Who sent the request: `FromFront` (the app's front), `FromActor` (another actor, with its `Address`) or `FromOutside` (a client). A client cannot forge it: `if from, _ := req.Caller(); from != wasmkeep.FromFront { return wasmkeep.Text(403, "forbidden\n") }` |
+| `req.Host()`, `req.Scheme()`, `Unavailable(err)` | The request's authority, or `""`; `"https"` or `"http"`; and the answer to a call that failed: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
 | `Text(status, body)`, `Bytes(status, type, body)`, `JSON(status, json)`, `Response{...}` | Responses; `.WithHeader(name, value)` adds one |
 | `Fetch(url, FetchOptions{...})` | Outbound HTTP, synchronous: `Method`, `Headers`, `Body`, `Timeout`, `Limit`; a `*Fetched` (`Status`, `Headers`, `Body`) |
 | `FetchAll([]FetchRequest{{URL: url, Options: FetchOptions{...}}, ...})` | Several outbound requests at once, waited for together: one `FetchResult` (`Fetched`, `Err`) per request, in input order ([below](#several-outbound-requests-at-once)) |

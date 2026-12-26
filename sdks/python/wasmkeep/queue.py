@@ -206,7 +206,7 @@ def handle_delivery(req, handle: Callable[[str, Message], Outcome]) -> Response:
     in this actor's database, in the same event, when a duplicate delivery
     would matter."""
     queue = header(req.headers, "x-wasmkeep-caller")
-    if queue is None:
+    if not queue:
         return Response("deliveries come from queue actors\n", 403, {"content-type": "text/plain"})
     messages = decode_messages(req.bytes())
     if messages is None:

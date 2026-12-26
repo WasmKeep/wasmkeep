@@ -1486,6 +1486,17 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `http::fetch` | `http.fetch` | `http.fetch` | `wasmkeep.Fetch` | `wk_http_fetch` | `wk.fetch` |
 | `http::fetch_all` | `http.fetchAll` | `http.fetch_all` | `wasmkeep.FetchAll` | `wk_http_fetch_all` | `wk.fetchAll` |
 
+### Who called
+
+[The guide](../concepts.md#calls-between-actors).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `front::caller` | `caller` | `wasmkeep.caller` | `wasmkeep.Request.Caller` | `wk_get_caller` | `wk.Request.caller` |
+| `front::host` | `host` | `wasmkeep.host` | `wasmkeep.Request.Host` | `wk_host` | `wk.Request.host` |
+| `front::scheme` | `scheme` | `wasmkeep.scheme` | `wasmkeep.Request.Scheme` | `wk_scheme` | `wk.Request.scheme` |
+| `front::unavailable` | `unavailable` | `wasmkeep.unavailable` | `wasmkeep.Unavailable` | `wk_unavailable` | `wk.unavailable` |
+
 ### A database kept by one actor
 
 [The guide](../database.md).
