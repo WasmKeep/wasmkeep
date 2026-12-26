@@ -3108,6 +3108,32 @@ fn given_once(w: &World, who: &str, key: &[u8], seen: u64) {
     let end = w.client(who, key, KeyOp::Put { value, options });
     assert!(end.is_err_and(|e| e.contains("conflict")));
 }
+/// A change is past its commit, and the directory is put back to before it: the map gives
+/// the range to the source again, which has every row. It serves it again, and does not
+/// set its rows aside because the map does not name the target.
+#[test]
+fn a_source_that_the_map_names_again_serves() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = committed_unheard();
+    let now = frames.last().unwrap();
+    for keeper in [false, true] {
+        let mut back = vec![("directory", &frames[0])];
+        back.extend(keeper.then_some((KEEPER, &frames[0])));
+        let w = restored_with(small(), 7, now, &back);
+        let rows = w.held_by("kv/m.0");
+        let r = super::repairs::repair_once(&w).unwrap();
+        w.set_hold(None);
+        runs_all(&w, 80);
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+        let context = format!("keeper back {keeper}: {lines:?} after {steps:?}");
+        assert!(all_served(&w), "{context}");
+        assert!(
+            rows.keys().all(|k| w.held_by("kv/m.0").contains_key(k)),
+            "{context}"
+        );
+    }
+}
 /// The mirror of it: the source is put back to a moment before its fence, and the target
 /// has keys that were made since. The newest of each key is on some shard at the end, and
 /// somebody serves the range, or a line says what is in the way.
