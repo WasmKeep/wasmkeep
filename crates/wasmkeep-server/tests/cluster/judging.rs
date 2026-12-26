@@ -124,6 +124,27 @@ async fn records(store: &Arc<dyn ObjectStore>) -> usize {
     store.list(Some(&folder)).count().await
 }
 
+/// A file under the folder of each sweep record there is, as a late upload
+/// leaves one: with none, a listing needs no judgement.
+async fn late_uploads(store: &Arc<dyn ObjectStore>) -> usize {
+    use futures_util::StreamExt as _;
+    let folder = object_store::path::Path::from("state/default/default/blob-sweeps");
+    let listed: Vec<_> = store.list(Some(&folder)).collect().await;
+    let files = format!("/blobs/{}/", wasmkeep_server::blobs::epoch(None, None));
+    for record in &listed {
+        let record = record.as_ref().unwrap().location.as_ref();
+        let key = format!("{}/late", record.replace("/blob-sweeps/", &files));
+        store
+            .put(
+                &object_store::path::Path::from(key),
+                b"late".to_vec().into(),
+            )
+            .await
+            .unwrap();
+    }
+    listed.len()
+}
+
 /// An event that comes while a judgement holds the actor runs on that hold:
 /// it is activity like any other. The release after it carries no older idle
 /// origin, and the actor outlives the limit counted from before it.
@@ -278,7 +299,7 @@ async fn an_ended_actor_judged_is_removed(expires: bool, how: &str) {
     let started = std::time::Instant::now();
     let mut judged = false;
     while store.head(&owner_path("ended")).await.is_ok() {
-        judged |= records(&store).await > 0;
+        judged |= late_uploads(&store).await > 0;
         assert!(
             started.elapsed() < Duration::from_secs(45),
             "never removed: {:?}, sweep records {}",

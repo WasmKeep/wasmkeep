@@ -367,9 +367,17 @@ bucket is the backstop:
   app's stored bytes). From 0.6.0 to 0.17.5, in a bucket with a prefix, files
   whose removal at the delete failed or was cut short were left this way too,
   and up to 0.17.6, in any bucket, when the node that checks ran no actor in the
-  day after:
-  `wasmkeep_blob_sweeps_total{outcome="aged_out"}` counts the deletes whose
-  check was given up, most of which left no file. An
+  day after. Up to 0.19.2 it was so in every app without the
+  [recorded-head format](cluster-upgrades.md#the-recorded-head-ownership-format)
+  (the default) for an actor that was not running, and in any app for an
+  upload that landed more than an hour after the delete:
+  `wasmkeep_blob_sweeps_total{outcome="aged_out"}` counted the deletes whose
+  check was given up, most of which left no file. From 0.19.3 the check is made
+  in each of these cases, and given up only when no file is there; the counter
+  and one line in the log, with the folder, say when files wait for more than
+  25 hours. What an earlier version left is not found again: a folder
+  `blobs/<epoch>/<class>/<id>/` of the app is that of the actor whose name has
+  the SHA-256 `<id>`, and holds only leftovers if there is no such actor. An
   [in-place restore](deploy/backup-and-restore.md#restore-an-online-archive)
   of a fresh backup brings back only the files of actors that exist.
 - **Incomplete multipart uploads**: streamed writes larger than 16 MiB
