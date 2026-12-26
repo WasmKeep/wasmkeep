@@ -1031,3 +1031,51 @@ async fn the_released_node_is_told_by_configuration() {
     until(server.addr, "read/tree", "20,20,0,0").await;
     server.stop().await;
 }
+
+/// The third cut: the root took a batch and stopped before its own durable point, so it
+/// has not told the leaf that the batch may go. And the tree was asked to grow while its
+/// directory could not be reached. The released node ends both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_root_stopped_before_it_confirms_is_taken_over_by_the_released_node() {
+    let Some([leaf, sum, directory]) = typescript_nodes() else {
+        return;
+    };
+    let node = released_node();
+    let driver = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start_classes(data.path(), [&leaf, &sum, &directory, &driver], 16 << 20).await;
+    assert_eq!(command(server.addr, "setup/tree/3").await, "ok");
+    shape(server.addr, 3).await;
+    server.stop().await;
+
+    // The directory's class runs the leaf's code, which refuses.
+    let blind: [&[u8]; 4] = [&leaf, &sum, &leaf, &driver];
+    let server = start_classes(data.path(), blind, 16 << 20).await;
+    assert_eq!(command(server.addr, "setup/tree/8").await, "ok");
+    assert_eq!(command(server.addr, "add/tree/10/1").await, "ok");
+    // Its next flush is 2 s after it took the batch.
+    until(server.addr, "read/tree", "10,10,0,0").await;
+    let stats = command(server.addr, "stats/tree").await;
+    assert_eq!(stats.split(',').next(), Some("3"), "not grown: {stats}");
+    server.stop().await;
+    let root = rusqlite::Connection::open(db(data.path(), "sum/tree")).unwrap();
+    let taken = "SELECT have, durable FROM wasmkeep_aggregate_children";
+    let (have, durable): (i64, i64) = root
+        .query_row(taken, [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert!(
+        have > durable,
+        "stopped too late: {have} taken, {durable} confirmed"
+    );
+    drop(root);
+    assert!(unsent(data.path(), "leaf/tree.0").0 > 0);
+
+    let server = start_classes(data.path(), [&node, &node, &directory, &driver], 16 << 20).await;
+    shape(server.addr, 8).await;
+    assert_eq!(command(server.addr, "add/tree/80/8").await, "ok");
+    until(server.addr, "read/tree", "90,90,0,0").await;
+    assert_eq!(gaps(server.addr).await, "0");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    server.stop().await;
+    assert_eq!(unsent(data.path(), "leaf/tree.0"), (0, 0));
+}
