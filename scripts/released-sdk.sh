@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A sharded map whose actors run two SDKs: the released one of TAG (v0.18.1) and
+# A sharded map whose actors run two SDKs: the released one of TAG (v0.19.1) and
 # this tree's, in the model (crates/wasmkeep-sdk/src/shard/model_released.rs). A
 # deploy reaches one actor after another, so each mix must work. And an app built with
 # the released SDK that calls a map of this tree on a real node, and reads its answers.
@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 tag=${1:-}
 case "$tag" in
   v[0-9]*.[0-9]*.[0-9]*) shift ;;
-  *) echo "usage: $0 TAG [nextest arguments], as v0.18.1" >&2; exit 2 ;;
+  *) echo "usage: $0 TAG [nextest arguments], as v0.19.1" >&2; exit 2 ;;
 esac
 if ! git rev-parse --verify --quiet "refs/tags/$tag^{commit}" >/dev/null; then
   echo "no tag $tag here, so NOTHING WAS TESTED: git fetch origin refs/tags/$tag:refs/tags/$tag" >&2
@@ -70,6 +70,11 @@ PY
 echo "-- this SDK beside the released $tag"
 export CARGO_TARGET_DIR=$PWD/target/released/target-$tag
 export RUSTFLAGS="${RUSTFLAGS:-} --cfg wasmkeep_released"
+# From 0.19 its actors know a restore: they are told who they are, and who calls.
+case "$tag" in
+  v0.[0-9].* | v0.1[0-8].*) ;;
+  *) RUSTFLAGS="$RUSTFLAGS --cfg wasmkeep_released_019" ;;
+esac
 cd "$copy"
 cargo nextest run -p wasmkeep-sdk --all-features --lib --no-fail-fast --profile walks \
   -E 'test(/::beside::/)' "$@"

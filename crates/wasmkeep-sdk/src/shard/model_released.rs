@@ -35,6 +35,13 @@ fn all_take(w: &World, new: bool) {
         takes(w, &name, new);
     }
 }
+/// Whether the released code is from before 0.19: its keeper asks for no note and gives
+/// no word, its directory has neither, and its shards do not know a restore.
+const BEFORE: bool = !cfg!(wasmkeep_released_019);
+/// The directory runs the released code.
+fn old_dir(yes: bool) {
+    OLD_DIR.with(|o| o.set(yes && BEFORE));
+}
 /// Every shard and the keeper, or none.
 pub(super) fn all_released(yes: bool) {
     let all = (0..SHARDS).map(shard).chain([KEEPER.to_owned()]);
@@ -107,6 +114,26 @@ impl old_node::Env for OldCtx<'_, '_> {
     fn var(&mut self, name: &str) -> Option<String> {
         self.0.var(name)
     }
+    #[cfg(wasmkeep_released_019)]
+    fn incarnation(&mut self) -> Option<String> {
+        self.0.incarnation()
+    }
+}
+/// What the host says of a caller, as the released code has it.
+#[cfg(wasmkeep_released_019)]
+fn from_host(from: &Incarnations) -> old::shard::Incarnations {
+    let own = from.caller.as_ref().map(ToString::to_string);
+    old::shard::Incarnations::of_caller(own.as_deref())
+}
+#[cfg(wasmkeep_released_019)]
+fn old_open(o: &node::Open) -> old_node::Open {
+    old_node::Open {
+        op: o.op,
+        lo: o.lo,
+        hi: o.hi,
+        source: o.source.clone(),
+        target: o.target.clone(),
+    }
 }
 struct OldDir<'a, 'w>(&'a mut MDir<'w>);
 fn old_map(m: &Map) -> old::directory::Map {
@@ -175,6 +202,50 @@ impl old_node::Dir for OldDir<'_, '_> {
         };
         self.0.change(d, &c).map(|m| old_map(&m)).map_err(old_error)
     }
+    #[cfg(wasmkeep_released_019)]
+    #[allow(clippy::type_complexity, reason = "the released trait's")]
+    fn named(
+        &mut self,
+        d: &str,
+    ) -> Result<(old::directory::Map, old_node::Note, Option<String>), old::directory::Error> {
+        let note = |n: node::Note| match n {
+            node::Note::Ended => old_node::Note::Ended,
+            node::Note::Open(o) => old_node::Note::Open(old_open(&o)),
+            node::Note::Unknown { op, name } => old_node::Note::Unknown { op, name },
+            node::Note::Older => old_node::Note::Older,
+        };
+        let said = self.0.named(d).map_err(old_error)?;
+        Ok((old_map(&said.0), note(said.1), said.2))
+    }
+    #[cfg(wasmkeep_released_019)]
+    fn note(
+        &mut self,
+        d: &str,
+        op: &str,
+        open: Option<&old_node::Open>,
+    ) -> Result<(), old::directory::Error> {
+        let open = open.map(|o| node::Open {
+            op: o.op,
+            lo: o.lo,
+            hi: o.hi,
+            source: o.source.clone(),
+            target: o.target.clone(),
+        });
+        self.0.note(d, op, open.as_ref()).map_err(old_error)
+    }
+    #[cfg(wasmkeep_released_019)]
+    fn settle(&mut self, d: &str, op: u64) -> Result<(), old::directory::Error> {
+        self.0.settle(d, op).map_err(old_error)
+    }
+    #[cfg(wasmkeep_released_019)]
+    fn fence(
+        &mut self,
+        d: &str,
+        op: u64,
+        expect: u64,
+    ) -> Result<(bool, u64), old::directory::Error> {
+        self.0.fence(d, op, expect).map_err(old_error)
+    }
 }
 fn config(c: &Config) -> old_node::Config {
     old_node::Config {
@@ -192,21 +263,42 @@ pub(super) fn init(ctx: &mut Ctx<'_>) {
 pub(super) fn serve(
     ctx: &mut Ctx<'_>,
     c: &Config,
-    caller: &str,
+    (caller, from): (&str, &Incarnations),
     op: &str,
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
-    let store = old::kv::KvStore;
-    old_node::serve_with(&mut OldCtx(ctx), &store, &config(c), caller, op, body)
+    let (store, c) = (old::kv::KvStore, config(c));
+    #[cfg(wasmkeep_released_019)]
+    return old_node::serve_from(
+        &mut OldCtx(ctx),
+        &store,
+        &c,
+        caller,
+        &from_host(from),
+        op,
+        body,
+    );
+    #[cfg(not(wasmkeep_released_019))]
+    {
+        let _ = from;
+        old_node::serve_with(&mut OldCtx(ctx), &store, &c, caller, op, body)
+    }
 }
 pub(super) fn serve_keeper(
     ctx: &mut Ctx<'_>,
     dir: &mut MDir<'_>,
-    caller: &str,
+    (caller, from): (&str, &Incarnations),
     op: &str,
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
-    old_node::serve_keeper_with(&mut OldCtx(ctx), &mut OldDir(dir), caller, op, body)
+    let (mut ctx, mut dir) = (OldCtx(ctx), OldDir(dir));
+    #[cfg(wasmkeep_released_019)]
+    return old_node::serve_keeper_from(&mut ctx, &mut dir, caller, &from_host(from), op, body);
+    #[cfg(not(wasmkeep_released_019))]
+    {
+        let _ = from;
+        old_node::serve_keeper_with(&mut ctx, &mut dir, caller, op, body)
+    }
 }
 pub(super) fn alarm(ctx: &mut Ctx<'_>, dir: &mut MDir<'_>, c: &Config) -> Result<(), String> {
     old::kv::mapped::on_alarm_with_dir(&mut OldCtx(ctx), &mut OldDir(dir), &config(c))
@@ -317,7 +409,7 @@ fn a_setup_beside_the_released_sdk() {
             let l = w.report(Some(0)).lines;
             l.iter().any(|l| matches!(l, Line::Unconfirmed))
         };
-        let end = if !keeper {
+        let end = if !keeper && BEFORE {
             // The released keeper is asked what it knows, and trusts, as today.
             assert_eq!(
                 (said, calls.len(), there),
@@ -338,7 +430,7 @@ fn a_setup_beside_the_released_sdk() {
                 "{context}: {calls:?}"
             );
             let trusted = !unconfirmed(&r.w);
-            assert_eq!(trusted, first && !lived, "{context}");
+            assert_eq!(trusted, (first || !BEFORE) && !lived, "{context}");
             if trusted {
                 "set up, confirmed"
             } else {
@@ -366,11 +458,11 @@ fn a_setup_beside_the_released_sdk() {
         // The released keeper trusted a map that has lived, and counts from 1: a
         // number that shard 0 has seen. That change ends at once, and the next one,
         // with another number, does not.
-        let again = if !keeper && lived { 2 } else { 1 };
+        let again = if !keeper && lived && BEFORE { 2 } else { 1 };
         assert_eq!((r.w.map().entries.len(), splits), (2, again), "{context}");
     }
     eprintln!("SETUP {ends:#?}");
-    assert_eq!(ends.len(), 4, "{ends:?}");
+    assert_eq!(ends.len(), if BEFORE { 4 } else { 3 }, "{ends:?}");
 }
 
 /// Every actor starts with the released code, in the middle of its map's life.
@@ -390,7 +482,7 @@ fn a_deploy_beside_the_released_sdk() {
         let mut rng = Rng::new(seed ^ 0x0181);
         let mut again = Rng::new(seed ^ 0x5e7);
         RELEASED.with_borrow_mut(|r| r.extend(all()));
-        OLD_DIR.with(|o| o.set(true));
+        old_dir(true);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut r = Run::new(seed, small());
             r.w.faults(true);
@@ -414,7 +506,7 @@ fn a_deploy_beside_the_released_sdk() {
             while i <= last || started < 2 && i < 4_000 {
                 for (_, a, new) in plan.iter().filter(|p| p.0 == i) {
                     if a == "directory" {
-                        OLD_DIR.with(|o| o.set(!new));
+                        old_dir(!new);
                     } else {
                         takes(&r.w, a, *new);
                     }
@@ -474,7 +566,7 @@ fn a_deploy_beside_the_released_sdk() {
             // One in three is rolled back for good.
             let back = rng.chance(0.33);
             all_take(&r.w, !back);
-            OLD_DIR.with(|o| o.set(back));
+            old_dir(back);
             r.finish(if back {
                 "all rolled back"
             } else {
@@ -546,7 +638,7 @@ fn a_change_in_each_mix_beside_the_released_sdk() {
             .flat_map(|m| (0..many).map(move |s| (m, s)))
         {
             all_released(true);
-            OLD_DIR.with(|o| o.set(true));
+            old_dir(true);
             let mut r = Run::new(4_000 + seed, small());
             r.w.faults(false);
             if merge {
@@ -558,7 +650,7 @@ fn a_change_in_each_mix_beside_the_released_sdk() {
             takes(&r.w, &shard(s), source);
             takes(&r.w, &shard(t), target);
             takes(&r.w, KEEPER, keeper);
-            OLD_DIR.with(|o| o.set(!directory));
+            old_dir(!directory);
             r.w.faults(true);
             let (lo, kind) = if merge {
                 let keep = directory::Keep::Left;
@@ -592,7 +684,9 @@ fn a_change_in_each_mix_beside_the_released_sdk() {
                 }
                 other => panic!("{mix}, merge {merge}, seed {seed}: {other:?}, served {served}"),
             };
-            let want = if keeper && !directory {
+            let want = if !BEFORE {
+                "ends"
+            } else if keeper && !directory {
                 "does not begin, served"
             } else if !keeper && target {
                 "committed, not opened, not served"
@@ -614,4 +708,76 @@ fn a_change_in_each_mix_beside_the_released_sdk() {
         }
     }
     eprintln!("MIXES {table:#?}");
+}
+
+/// Parts of a map are put back while a change runs, and the operator repairs it with
+/// this code, held, while each part runs either SDK. The repair stops for what it
+/// leaves behind, ends, and all is served once the hold is lifted and the deploy ends.
+/// The model's rules hold on the way: nothing is shown once the keeper is confirmed,
+/// and at that moment nothing is there that was not shown.
+#[cfg(wasmkeep_released_019)]
+#[test]
+fn a_repair_of_a_map_beside_the_released_sdk() {
+    let mut ends = BTreeMap::<String, (u64, String)>::new();
+    let (parts, part) = part_of(211);
+    let mut n = 0;
+    for merge in [false, true] {
+        let (frames, _) = super::repairs::frames_with(700, merge, 1);
+        let last = frames.len();
+        let who = [
+            shard(0),
+            shard(1),
+            KEEPER.to_owned(),
+            "directory".to_owned(),
+        ];
+        for i in (part..last * last * 15 * 8).step_by(parts) {
+            let (mix, back) = (i % 8, i / 8 % 15 + 1);
+            let (now, then) = (i / 120 % last, i / 120 / last);
+            if then > now {
+                continue;
+            }
+            n += 1;
+            let context =
+                format!("merge {merge} now {now} then {then} back {back:04b} mix {mix:03b}");
+            let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                all_released(false);
+                old_dir(false);
+                let back: Vec<_> = who
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| back & (1 << i) != 0)
+                    .map(|(_, a)| (a.as_str(), &frames[then]))
+                    .collect();
+                let w = super::repairs::restored(700, &frames[now], &back);
+                for (i, a) in who[..3].iter().enumerate() {
+                    takes(&w, a, mix & (1 << i) == 0);
+                }
+                let r = super::repairs::repair_once(&w);
+                let how = match &r {
+                    Ok(r) if r.clean() => "clean".to_owned(),
+                    Ok(r) => {
+                        let blocks = r.lines.iter().filter(|l| l.blocks());
+                        let kinds: BTreeSet<_> = blocks
+                            .map(|l| l.to_string().split(' ').next().unwrap().to_owned())
+                            .collect();
+                        format!("operator {kinds:?}")
+                    }
+                    Err(e) => e.to_string().chars().take(40).collect(),
+                };
+                // The deploy ends, and so does the repair where it had not.
+                all_take(&w, true);
+                let end = super::repairs::repair_and_lift(&w);
+                let end = end.trim_start_matches(|c: char| c != 'o' && c != 'L' && c != 'R');
+                format!("{how}; then {}", end.split(',').next().unwrap())
+            }));
+            all_released(false);
+            let end = end.unwrap_or_else(|e| {
+                let text = e.downcast_ref::<String>().cloned().unwrap_or_default();
+                format!("BAD {}", text.chars().take(90).collect::<String>())
+            });
+            ends.entry(end).or_insert((0, context)).0 += 1;
+        }
+    }
+    eprintln!("REPAIRS {n}: {ends:#?}");
+    assert!(!ends.keys().any(|k| k.contains("BAD") || k.contains("LOST")));
 }

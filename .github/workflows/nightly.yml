@@ -54,7 +54,7 @@ jobs:
           echo "WASMKEEP_SHARD_TIMES=$WASMKEEP_SHARD_TIMES WASMKEEP_SHARD_PART=$WASMKEEP_SHARD_PART WASMKEEP_SHARD_FROM=$WASMKEEP_SHARD_FROM"
           cargo nextest run -p wasmkeep-sdk --all-features --lib --locked --no-fail-fast --profile walks -E 'test(/shard::model::/)'
 
-  # The Rust SDK of this commit beside two released ones, in one sharded map: a
+  # The Rust SDK of this commit beside three released ones, in one sharded map: a
   # deploy reaches one actor after another (ADR 0058, section 7).
   released-sdks:
     name: a sharded map beside the released SDK ${{ matrix.tag }}
@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tag: [v0.18.1, v0.17.6]
+        tag: [v0.19.1, v0.18.1, v0.17.6]
     env:
       WASMKEEP_SHARD_TIMES: "25"
     steps:
