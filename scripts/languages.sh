@@ -221,7 +221,7 @@ python3 -I scripts/check-call-stack.py examples/{c,d,zig}-*/*.wasm crates/wasmke
 
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \
-  --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --test big_room "${threads[@]}"
+  --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --test front_langs --test big_room "${threads[@]}"
 echo '-- what each language was told is saved, on two nodes, and its files'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test cluster -E "(test(/^saved_langs/) | test(/sdk_keeps_files/)) and ($tests)" "${threads[@]}"
 echo '-- the connectors from every language (WASMKEEP_TEST_POSTGRES_URL, _MYSQL_URL, _REDIS_URL, _NATS_URL; nothing without)'
