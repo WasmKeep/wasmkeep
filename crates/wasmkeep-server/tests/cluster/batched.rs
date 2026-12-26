@@ -625,6 +625,10 @@ async fn a_flush_behind_a_slow_alarm_entry_answers_by_its_deadline() {
 async fn a_durable_delete_lists_the_alarm_it_flushes_first() {
     let p = batched_pair(Duration::from_secs(30), |_| {}).await;
     warmed(&p).await;
+    // The delete ends the alarm, so its entry goes as well, right after the answer.
+    p.flaky
+        .delay_alarm_deletes_ms
+        .store(5_000, Ordering::SeqCst);
     let r = send(
         p.a.addr,
         "POST",
