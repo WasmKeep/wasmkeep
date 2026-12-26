@@ -77,6 +77,11 @@ node's actors with `actors.call`:
 - **Its values.** `env.get` reads the files given with `serve --front-env
   FILE` (`NAME=value` lines, as `--env` for a class). `self-address`
   returns `<tenant>/_front/main`.
+- **What the app keeps, it reaches through actors:** a front has the clients of
+  key-value stores, queues, workflows, big rooms and counting trees, and of the
+  connections to a database or a broker. It has no storage, alarms or
+  WebSockets of its own, since each request gets a new instance; a build that
+  uses one says so. A queue delivers to an actor, never to the front.
 - **The host's headers are the host's.** Every `x-wasmkeep-` header or
   trailer a client sends is removed before the front sees the request, and
   every one the front sets on its response is removed before the client

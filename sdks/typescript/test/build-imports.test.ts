@@ -118,3 +118,19 @@ for (const engine of ["quickjs", "starlingmonkey"]) {
     for (const other of [BLOBS, REDIS, MYSQL, NATS]) assert(!got.includes(other), got.join(", "));
   });
 }
+
+test("a front that uses storage is not built, and the build says why", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wasmkeep-build-"));
+  try {
+    const args = [join(sdk, "bin", "wasmkeep-ts.mjs"), "build", join(fixtures, "storage-front.js"), "-o", join(dir, "out.wasm"), "--world", "front"];
+    let said = "";
+    try {
+      execFileSync(process.execPath, args, { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8" });
+    } catch (e) {
+      said = (e as { stderr: string }).stderr;
+    }
+    assert(said.includes("a front has no storage, alarms or WebSockets of its own"), said);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

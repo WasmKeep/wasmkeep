@@ -92,6 +92,14 @@ export function frontExportsFor(definition: FrontDefinition) {
   };
 }
 
+/** The client of a key-value store, over a fixed number of shards or a map
+ * (`new kv.Client("kv", 8)`); see ./kv-client.ts. Its cache lasts one request. */
+export * as kv from "./kv-client";
+/** The client of a queue (`new queue.Client("queue/jobs")`); see ./queue.ts. A queue
+ * delivers to an actor, which `handleDelivery` is for; a front cannot be called. */
+export * as queue from "./queue-client";
+/** The client of workflows (`new workflow.Client("orders")`); see ./workflow-client.ts. */
+export * as workflow from "./workflow-client";
 /** HTTP publish and history helpers for internal rooms. */
 export * as broadcast from "./broadcast-client";
 export * as room from "./room";

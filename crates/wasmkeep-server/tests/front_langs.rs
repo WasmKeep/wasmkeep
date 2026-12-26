@@ -197,6 +197,21 @@ async fn script(lang: &str, front: &[u8]) {
         config.access.set(class, Access::Internal);
     }
     config.access.set("r", Access::Internal);
+    // The stores that the clients of a front reach.
+    let kv = guests::build_guest("../../examples/jobs/kv", "jobs_kv");
+    let queue = guests::build_guest("../../examples/jobs/queue", "jobs_queue");
+    let orders = guests::build_guest("../../examples/workflows/orders", "workflows_orders");
+    let ledger = guests::build_guest("../../examples/workflows/ledger", "workflows_ledger");
+    let stores = [
+        ("kv", kv),
+        ("queue", queue),
+        ("orders", orders),
+        ("ledger", ledger),
+    ];
+    for (class, wasm) in stores {
+        classes.push((class.into(), of(&wasm), wasm));
+        config.access.set(class, Access::Internal);
+    }
     let app = App {
         front: Some(front),
         actors: Some(ActorService::new(runtime, config, classes).unwrap()),
@@ -261,6 +276,14 @@ async fn requests(asked: &mut Asked, log: &Log) {
     asked
         .get(&format!("/fetch?url={url}"), "", 200, "200:hello one")
         .await;
+    // A front has the clients of what the app keeps in actors.
+    let kv = "1 one | conflict: the key changed | 1";
+    asked.get("/kv", "", 200, kv).await;
+    let none = "directory: directory 404: no such map";
+    asked.get("/kv-map", "", 200, none).await;
+    asked.get("/queue", "", 200, "1 hello true false").await;
+    let workflow = "no such workflow instance | false | cancelled";
+    asked.get("/workflow", "", 200, workflow).await;
     let twice = "X-Twice: one\r\nX-Twice: two\r\n";
     asked.get("/twice", twice, 200, "one").await;
     asked.get("/nothing", "", 404, "not found").await;

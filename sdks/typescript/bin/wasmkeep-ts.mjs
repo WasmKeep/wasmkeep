@@ -82,6 +82,8 @@ export const incomingHandler = e.incomingHandler;
 `;
 
 const started = Date.now();
+/** Why a front has no storage, alarms or sockets. */
+const NO_STATE = "a front has no storage, alarms or WebSockets of its own, since each request gets a new one: keep state in an actor, and call it";
 const bundle = await build({
   stdin: { contents: wrapper, resolveDir: dirname(entry), loader: "js", sourcefile: "wasmkeep-entry.js" },
   bundle: true,
@@ -105,6 +107,12 @@ const bundle = await build({
     "@wasmkeep/sdk":join(sdkRoot, "src", "index.ts"),
   },
   logLevel: "warning",
+}).catch((error) => {
+  // esbuild has said it: no such export of src/front.ts. Here is why.
+  if (world === "front" && /src\/front\.ts" for import "(storage|alarms|sockets|SqlError|defineActor)"/.test(String(error))) {
+    console.error(`\nerror: ${NO_STATE}`);
+  }
+  process.exit(1);
 });
 const source = bundle.outputFiles[0].text;
 // The engines import every interface of the world they build for, called
@@ -250,7 +258,7 @@ if (!result.ok) {
   // `@wasmkeep/sdk/front`, or storage, alarms or WebSockets directly).
   if (world === "front" && /wasmkeep:actor\/(storage|alarms|websockets|types)/.test(output + source)) {
     console.error(
-      "\nerror: a front imports only actors and env: import from @wasmkeep/sdk/front, not @wasmkeep/sdk",
+      `\nerror: ${NO_STATE}, and import from @wasmkeep/sdk/front, not @wasmkeep/sdk`,
     );
     await exitBuild(1);
   }

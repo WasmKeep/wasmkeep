@@ -31,7 +31,7 @@ finally {
 } }
 function directoryCall<T>(f: () => T): T {
     try { return f(); }
-    catch (e) { throw new ShardError('call', `directory: ${e}`); }
+    catch (e) { throw new ShardError('call', `directory: ${e instanceof Error ? e.message : e}`); }
 }
 export function liveIo(names: Names): Io { const d = new Directory(names.directory()); return { nowMs: () => Date.now(), sleepMs: pause, random: getRandomU64, lookup: p => directoryCall(() => d.lookup(p)), entries: () => directoryCall(() => d.entries()) }; }
 export function targetOf(names: Names, target: string): string { if (names.shardNumber(target) === undefined)
