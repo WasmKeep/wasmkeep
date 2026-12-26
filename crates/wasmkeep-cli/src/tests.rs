@@ -2994,7 +2994,7 @@ fn no_option_and_no_file_shortens_a_lease() {
             .iter()
             .any(|w| o.contains(w))
     });
-    found.retain(|o| !o.starts_with("test-kit-node"));
+    found.retain(|o| !o.starts_with("test-kit"));
     // Whether released leases are removed, and which file of a key.
     assert_eq!(found, ["serve no_lease_removal"], "{found:?}");
     let of = |name: &str| {

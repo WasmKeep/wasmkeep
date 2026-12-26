@@ -1,4 +1,4 @@
-//! What the test kit stands on: a node with leases of a second on the kit's own bucket, on
+//! `wasmkeep test-kit` as a library of an SDK uses it, and what it stands on: a node with leases of a second on the kit's own bucket, on
 //! no other, and one that is killed at a write, before it lands and after.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
@@ -261,5 +261,184 @@ fn a_node_ends_with_the_kit() {
     while node.process.try_wait().unwrap().is_none() {
         assert!(started.elapsed().as_secs() < 10, "it goes on");
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The kit, spoken to in lines.
+struct App {
+    process: Child,
+    said: std::io::BufReader<std::process::ChildStdout>,
+    addr: SocketAddr,
+    dir: tempfile::TempDir,
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        // The end of its input ends it, and its node.
+        drop(self.process.stdin.take());
+        let _ = self.process.wait();
+    }
+}
+impl App {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = prebuilt::guest(
+            "crates/wasmkeep-server/tests/guests/test-actor",
+            "test_actor",
+        );
+        std::fs::copy(wasm, dir.path().join("app.wasm")).unwrap();
+        let project = "[app]\ntenant = \"acme\"\nname = \"shop\"\n\n[classes.t]\n\
+                       component = \"app.wasm\"\naccess = \"open\"\nrequires = [\"KEY\"]\n";
+        std::fs::write(dir.path().join("wasmkeep.toml"), project).unwrap();
+        let values = dir.path().join(".env.local");
+        std::fs::write(&values, "KEY=local\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let ours = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&values, ours).unwrap();
+        }
+        let mut process = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .args(["test-kit", "--project"])
+            .arg(dir.path())
+            // Another bucket, which nothing of it may use.
+            .env("AWS_ENDPOINT", "http://127.0.0.1:1")
+            .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = std::io::BufReader::new(process.stdout.take().unwrap());
+        let mut app = Self {
+            process,
+            said,
+            addr: ([127, 0, 0, 1], 1).into(),
+            dir,
+        };
+        let ready = app.line();
+        assert_eq!(ready["ready"]["app"], "acme/shop");
+        let url = ready["ready"]["url"].as_str().unwrap();
+        app.addr = url.strip_prefix("http://").unwrap().parse().unwrap();
+        app
+    }
+
+    fn line(&mut self) -> serde_json::Value {
+        use std::io::BufRead as _;
+        let mut line = String::new();
+        self.said.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    }
+
+    fn ask(&mut self, line: &str) -> serde_json::Value {
+        writeln!(self.process.stdin.as_ref().unwrap(), "{line}").unwrap();
+        self.line()
+    }
+
+    fn ok(&mut self, line: &str) -> serde_json::Value {
+        let mut said = self.ask(line);
+        assert!(said["error"].is_null(), "{line}: {said}");
+        said["ok"].take()
+    }
+
+    fn post(&self) -> Option<(u16, String)> {
+        let answer = support::request(self.addr, "POST", PATH, "", "");
+        answer.map(|(status, body)| (status, body.trim().to_owned()))
+    }
+
+    fn has(&self) -> String {
+        let (status, body) = support::request(self.addr, "GET", PATH, "", "").unwrap();
+        assert_eq!(status, 200, "{body}");
+        body.trim().to_owned()
+    }
+}
+
+/// The app of a project file: one address through every death; a request that comes while
+/// a node is dead waits; what was saved is there, and what was not is not.
+#[test]
+fn an_app_goes_on_through_the_deaths_of_its_nodes() {
+    let mut app = App::start();
+    assert_eq!(app.post(), Some((200, "1".into())));
+    let armed = app.ok(r#"{"do":"die","at":"before-save","actor":"t/x"}"#);
+    assert_eq!(armed["armed"]["actor"], "t/x");
+    // Another actor's write does not spring it.
+    let other = support::request(app.addr, "POST", "/actor/t/y/durable", "", "");
+    assert_eq!(other.unwrap().0, 200);
+    assert_eq!(app.post(), None);
+    assert_eq!(
+        app.has(),
+        "1",
+        "at the next node, without a wait of the test's"
+    );
+    app.ok(r#"{"do":"die","at":"after-save","actor":"t/x","disk":"kept"}"#);
+    assert_eq!(app.post(), None);
+    assert_eq!(app.has(), "2");
+    app.ok(r#"{"do":"die","at":"now"}"#);
+    assert_eq!(app.post(), Some((200, "3".into())));
+    app.ok(r#"{"do":"die","at":"after-save","actor":"t/x"}"#);
+    let status = app.ok(r#"{"do":"disarm"}"#);
+    assert!(status["armed"].is_null());
+    assert_eq!(app.post(), Some((200, "4".into())));
+    let status = app.ok(r#"{"do":"status"}"#);
+    let deaths: Vec<_> = status["deaths"].as_array().unwrap().iter().collect();
+    let at = |i: usize| (deaths[i]["at"].as_str(), deaths[i]["disk"].as_str());
+    assert_eq!(deaths.len(), 3, "{status}");
+    assert_eq!(at(0), (Some("before-save"), Some("empty")));
+    assert_eq!(at(1), (Some("after-save"), Some("kept")));
+    assert_eq!(at(2), (Some("now"), Some("empty")));
+    assert!(app.dir.path().join(".wasmkeep/test-kit-cache").is_dir());
+
+    // What is asked wrongly is answered, and the kit goes on.
+    for (asked, why) in [
+        ("x", "not a line of JSON"),
+        ("{}", "no such request"),
+        (r#"{"do":"die","at":"noon","actor":"t/x"}"#, "`at` is"),
+        (
+            r#"{"do":"die","at":"after-save","actor":"t"}"#,
+            "CLASS/NAME",
+        ),
+        (
+            r#"{"do":"die","at":"after-save","actor":"orders/x"}"#,
+            "no class orders in",
+        ),
+        (r#"{"do":"die","at":"now","disk":"full"}"#, "`disk` is"),
+    ] {
+        let said = app.ask(asked);
+        let said = said["error"].as_str().unwrap_or_default();
+        assert!(said.contains(why), "{asked}: {said}");
+    }
+    app.ok(r#"{"do":"die","at":"after-save","actor":"t/x"}"#);
+    let twice = app.ask(r#"{"do":"die","at":"after-save","actor":"t/x"}"#);
+    assert!(twice["error"].as_str().unwrap().contains("one at a time"));
+    assert!(app.ok(r#"{"do":"stop"}"#).is_null());
+    assert!(app.process.wait().unwrap().success());
+}
+
+/// A machine that stands still for longer than a lease is told apart from the app's
+/// faults: the node is stopped for two seconds, as a busy one can be.
+#[cfg(unix)]
+#[test]
+fn a_stall_is_counted() {
+    let mut app = App::start();
+    assert_eq!(app.post(), Some((200, "1".into())));
+    assert_eq!(app.ok(r#"{"do":"status"}"#)["stalls"], 0);
+    let kit = app.process.id().to_string();
+    let node = Command::new("pgrep").args(["-P", &kit]).output().unwrap();
+    let node = String::from_utf8(node.stdout).unwrap();
+    let signal = |name: &str| {
+        let done = Command::new("kill").args([name, node.trim()]).status();
+        assert!(done.unwrap().success(), "{name} {node:?}");
+    };
+    signal("-STOP");
+    std::thread::sleep(Duration::from_secs(2));
+    signal("-CONT");
+    let started = Instant::now();
+    while app.ok(r#"{"do":"status"}"#)["stalls"] == 0 {
+        assert!(started.elapsed().as_secs() < 10, "it was not noticed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // It goes on by itself.
+    while app.post().is_none_or(|(status, _)| status != 200) {
+        assert!(started.elapsed().as_secs() < 20);
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
