@@ -22,8 +22,8 @@ use wasmkeep_cluster::sealed_state::{LATE_MS, SealedState};
 use wasmkeep_cluster::upgrade::{self, Blocked, STATE_SEALING_BUILT, this_minor};
 
 use super::{
-    CURRENT, Current, History, Line, NONE, PAUSE, Report, SENDS, Standing, StateKeyError,
-    StateKeys, Use, answered,
+    CURRENT, Current, History, Line, NONE, PAUSE, Proven as _, Report, SENDS, Standing,
+    StateKeyError, StateKeys, Use, answered,
 };
 use crate::apps::{AppRef, DeployError, Readers};
 use crate::sealed::DataKey;

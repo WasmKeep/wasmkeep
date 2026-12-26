@@ -218,7 +218,7 @@ async fn a_status_names_what_is_missing_or_damaged() {
             Some(
                 format!(
                     "{} {}\n",
-                    current(1, 0, Use::Sealed).text(),
+                    current(1, 0, Use::Sealed).shown(),
                     "00".repeat(32)
                 )
                 .into(),
@@ -583,7 +583,7 @@ async fn a_number_without_a_copy_holds_the_old_key_unless_it_cannot_matter() {
     let line = body_of(&app, CURRENT).await.unwrap();
     let forged = format!(
         "{} {}\n",
-        current(2, 0, Use::Unused).text(),
+        current(2, 0, Use::Unused).shown(),
         "00".repeat(32)
     );
     put_raw(&app, CURRENT, forged.as_bytes()).await;
@@ -1771,7 +1771,7 @@ async fn a_lost_mark_is_put_back_beside_the_node_that_needs_it() {
     put_at(&app, FLOOR, &floor::encode(NEXT)).await;
     let forged = format!(
         "{} {}\n",
-        current(0, 0, Use::Sealed).text(),
+        current(0, 0, Use::Sealed).shown(),
         "00".repeat(32)
     );
     put_raw(&app, CURRENT, forged.as_bytes()).await;
@@ -2001,7 +2001,7 @@ async fn a_forged_line_is_shown_and_not_believed() {
     let (_, app, operator, keys) = worn().await;
     let forged = format!(
         "{} {}\n",
-        current(2, 2, Use::Unused).text(),
+        current(2, 2, Use::Unused).shown(),
         "00".repeat(32)
     );
     put_raw(&app, CURRENT, forged.as_bytes()).await;

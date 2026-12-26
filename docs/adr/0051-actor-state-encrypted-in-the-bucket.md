@@ -1238,6 +1238,18 @@ it seals a run again.
   and does not seal what it writes yet is refused the same way, whatever key it
   has.
 
+  **One type says whether an app is encrypted, and whether the node refuses it**
+  (`sealed_state::standing::Standing` in the cluster crate). It asks nothing and holds no
+  key: the node tells it what each read found and which sealed objects it met, in the order
+  the bucket was asked, and does what it answers. A simulation gives the same type every
+  order of reads, denials, lines put back, lost keys, restarts and lapses
+  (`madsim_sealed_standing`). What must hold: a node that was told that the app is
+  encrypted makes nothing in the clear; it serves nothing beside a line that is behind the
+  furthest that it or a live node checked; and an app that never was encrypted is not
+  refused for a denied read, nor for longer than something is wrong. So a node that runs in
+  the clear, and reads that the app is encrypted under a key that is not there, refuses it
+  at once: only one that seals already goes on for a while under the last key it opened.
+
   A read that the credentials are denied says nothing of what is there: S3
   answers so for an absent object too, to whoever may not list. The node then
   asks the app's upgrade floor, which it can read, whether the app was ever

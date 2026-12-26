@@ -53,6 +53,9 @@ use zeroize::Zeroizing;
 
 use crate::sealed::{DataKey, DataKeyId, KEY_LEN};
 use crate::secret_store::{bucket_description, is_denied_delete};
+pub use wasmkeep_cluster::sealed_state::standing::Marked;
+pub use wasmkeep_cluster::sealed_state::{Current, Use};
+
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
 
 mod carry;
@@ -150,25 +153,12 @@ impl<T: Into<String>> From<T> for NoAnswer {
 /// (`tenant/app`) is encrypted, `why` being the bucket's answer, and the app's
 /// upgrade floor does not say that it ever was: it is served all the same.
 #[must_use]
-pub fn denied_warning(app: &str, why: &NoAnswer) -> String {
+pub fn denied_warning(app: &str, why: &impl std::fmt::Display) -> String {
     format!(
         "this node cannot check whether {app} is encrypted in the bucket: {why}. The app was never \
          encrypted, so it is served as before. It cannot be encrypted while this node runs, and \
          once it is, this node refuses it"
     )
-}
-
-/// What the record of the app's upgrade floor says of its encryption, for a
-/// node that may not read `state-keys/` ([`StateKeys::marked`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Marked {
-    /// The app is encrypted, or a command was about to encrypt it.
-    Sealed,
-    /// It never was.
-    Never,
-    /// That record may not be read either, or is not one that this version
-    /// reads.
-    Unclear,
 }
 
 /// Why a data key could not be drawn, wrapped or read. Never holds a key.
@@ -575,97 +565,20 @@ fn unwrap_copy(
     Ok(plain)
 }
 
-/// What an app's data keys are used for. It only moves forward.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Use {
-    /// Nothing yet: the app is not sealed.
-    Unused,
-    /// New history is sealed; plain history is still read.
-    Sealed,
-    /// Plain history is refused.
-    SealedOnly,
+/// What proves a line: its MAC, made with the data key that it names.
+trait Proven: Sized {
+    fn authenticated(self, place: &Place<'_>) -> Vec<u8>;
+    fn sign(self, key: &DataKey, place: &Place<'_>) -> Result<Line, StateKeyError>;
 }
 
-impl Use {
-    const ALL: [Self; 3] = [Self::Unused, Self::Sealed, Self::SealedOnly];
-
-    pub(crate) const fn word(self) -> &'static str {
-        match self {
-            Self::Unused => "unused",
-            Self::Sealed => "sealed",
-            Self::SealedOnly => "sealed-only",
-        }
-    }
-}
-
-/// What `state-keys/current` says, once the app has a data key:
-/// "<number:016x> <oldest:016x> <use> <mac>\n". One object, so that a reader
-/// never sees a part of a change, and no part can go missing alone.
-///
-/// The MAC is made with the data key it names. It keeps whoever can write to
-/// the bucket from making a line, not from putting an old one back: a node
-/// remembers the furthest it saw, and refuses one that [is behind](Self::is_behind).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Current {
-    /// The data key new objects are sealed under.
-    pub number: u64,
-    /// The oldest data key number a history object may be sealed under: a
-    /// reader of history refuses one below it. Never above `number`, and it
-    /// never goes down. The keys below it stay, and still open here.
-    pub oldest: u64,
-    /// Whether the app is sealed.
-    pub used: Use,
-}
-
-impl Current {
-    /// Whether anything in it is lower than in `seen`: it went back.
-    #[must_use]
-    pub fn is_behind(&self, seen: &Self) -> bool {
-        self.number < seen.number || self.oldest < seen.oldest || self.used < seen.used
-    }
-
-    /// What another node says it checked. `None`: a use that this version does
-    /// not know.
-    pub(crate) fn seen(seen: &wasmkeep_cluster::sealed_state::Seen) -> Option<Self> {
-        Some(Self {
-            number: seen.number,
-            oldest: seen.oldest,
-            used: Use::ALL.into_iter().find(|used| used.word() == seen.used)?,
-        })
-    }
-
-    /// The line without its MAC.
-    pub(crate) fn shown(self) -> String {
-        self.text()
-    }
-
-    /// Reads [`Self::shown`].
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        let mut words = text.split(' ');
-        let current = Self {
-            number: parse_object_name(words.next()?)?,
-            oldest: parse_object_name(words.next()?)?,
-            used: {
-                let word = words.next()?;
-                Use::ALL.into_iter().find(|used| used.word() == word)?
-            },
-        };
-        let whole = words.next().is_none() && current.oldest <= current.number;
-        whole.then_some(current)
-    }
-
-    fn text(self) -> String {
-        let (number, oldest) = (object_name(self.number), object_name(self.oldest));
-        format!("{number} {oldest} {}", self.used.word())
-    }
-
+impl Proven for Current {
     fn authenticated(self, place: &Place<'_>) -> Vec<u8> {
         let mut data = Vec::new();
         push_field(&mut data, CURRENT_MAC.as_bytes());
         for field in place.fields() {
             push_field(&mut data, field.as_bytes());
         }
-        push_field(&mut data, self.text().as_bytes());
+        push_field(&mut data, self.shown().as_bytes());
         data
     }
 
@@ -695,7 +608,7 @@ struct Line {
 
 impl Line {
     fn encode(&self) -> Vec<u8> {
-        format!("{} {}\n", self.current.text(), hex(&self.mac)).into_bytes()
+        format!("{} {}\n", self.current.shown(), hex(&self.mac)).into_bytes()
     }
 
     fn decode(body: &[u8]) -> Option<Self> {

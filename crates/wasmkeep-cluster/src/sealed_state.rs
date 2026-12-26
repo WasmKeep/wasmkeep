@@ -19,7 +19,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+mod line;
 mod quiet;
+pub mod standing;
+pub use line::{Current, Use};
 pub use quiet::{LATE_MS, LeaseSeen, NotQuiet, Quiet};
 
 /// The capability word of a node that opens and seals the history of an

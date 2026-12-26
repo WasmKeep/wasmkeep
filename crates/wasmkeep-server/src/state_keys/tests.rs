@@ -673,13 +673,13 @@ async fn an_altered_current_is_refused() {
             .into_bytes(),
         text.replace("0000000000000000", "0000000000000001")
             .into_bytes(),
-        format!("{} \n", stands.text()).into_bytes(),
+        format!("{} \n", stands.shown()).into_bytes(),
         // Another place's, and one made with the key of another number.
         line(&Place::new("elsewhere", "acme", "shop"), &key),
         line(&Place::new("prod", "acme", "blog"), &key),
         line(&place(), &app.read(&keys, 0).await.unwrap()),
     ];
-    for at in stands.text().len() + 1..now.len() - 1 {
+    for at in stands.shown().len() + 1..now.len() - 1 {
         let mut altered = now.clone();
         altered[at] = if altered[at] == b'0' { b'1' } else { b'0' };
         forged.push(altered);

@@ -698,7 +698,8 @@ async fn a_line_that_was_read_stands_while_the_next_read_is_denied() {
     again(&broken, 2).await;
     assert!(!broken.blocked());
 
-    // Sealed while the node runs, its key not there yet.
+    // Sealed while the node runs, its key not there: it would go on in the clear, so it is
+    // refused at once, and a denied read changes nothing of that.
     let app = App::sealed(Use::Unused).await;
     let node = app.node_as(SealingConfig {
         secrets: Vec::new(),
@@ -715,19 +716,10 @@ async fn a_line_that_was_read_stands_while_the_next_read_is_denied() {
     app.delete(&app.copy(0)).await;
     let object = app.seal_with(&copy, "wal").await;
     again(&node, 1).await;
-    assert!(!node.blocked());
+    assert_eq!(word(&node).as_deref(), Some("key-missing"));
     let opened = app.open(&node, 1, &object).await;
-    let Err(NotOpened::Bucket(why)) = opened else {
-        panic!("{opened:?}");
-    };
-    assert!(
-        !why.contains("denied") && why.contains("data key 0"),
-        "{why}"
-    );
+    assert!(matches!(opened, Err(NotOpened::Refused(_))), "{opened:?}");
     app.fault(Some(Fault::NoRights));
-    again(&node, 1).await;
-    assert!(!node.blocked());
-    tokio::time::sleep(STALE).await;
     again(&node, 1).await;
     assert_eq!(word(&node).as_deref(), Some("key-missing"));
 }
