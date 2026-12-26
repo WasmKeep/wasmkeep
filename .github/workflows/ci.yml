@@ -650,6 +650,9 @@ jobs:
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
+        env:
+          # Twice the cores: these tests wait for leases and buckets more than they compute.
+          WASMKEEP_TEST_THREADS: "8"
       - name: Keep the list
         if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
