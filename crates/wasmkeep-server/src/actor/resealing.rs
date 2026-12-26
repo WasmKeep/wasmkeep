@@ -206,6 +206,22 @@ fn owed(objects: &[Object], from: From) -> Owed {
     }
 }
 
+/// Of an actor's history, each object by its key in the actor's folder, its time and
+/// whether the app takes it no more: when the last such one was written, if only the
+/// collection is left to do.
+pub(crate) fn only_collects(objects: &[(String, u64, bool)]) -> Option<u64> {
+    let of = |(key, modified_ms, old): &(String, u64, bool)| Object {
+        key: key.clone(),
+        modified_ms: *modified_ms,
+        old: *old,
+    };
+    let objects: Vec<Object> = objects.iter().map(of).collect();
+    let listing = Listing::from_keys(objects.iter().map(|o| o.key.as_str()));
+    let old = objects.iter().filter(|o| o.old).map(|o| o.modified_ms);
+    old.max()
+        .filter(|_| lies_below_a_good_one(&objects, &listing))
+}
+
 /// Whether all that is old lies below one snapshot, of whatever hold, that is not, nor is
 /// its segment.
 fn lies_below_a_good_one(objects: &[Object], listing: &Listing) -> bool {
@@ -220,7 +236,7 @@ fn lies_below_a_good_one(objects: &[Object], listing: &Listing) -> bool {
 
 /// Whether `key`, relative to an actor's folder, is one of its history: what a reader
 /// takes for it. Nothing opens anything else that is there.
-fn is_history(key: &str) -> bool {
+pub(crate) fn is_history(key: &str) -> bool {
     let one = Listing::from_keys([key]);
     !(one.segments.is_empty() && one.snapshots.is_empty())
 }
@@ -271,7 +287,7 @@ async fn is_old(
 
 /// Whether no database can be made of any of it: there is no snapshot, and no segment of an
 /// empty database.
-fn no_beginning(listing: &Listing) -> bool {
+pub(crate) fn no_beginning(listing: &Listing) -> bool {
     listing.snapshots.is_empty() && listing.segments.iter().all(|s| s.parent().txid > 0)
 }
 
@@ -1114,6 +1130,16 @@ impl Pass {
         self.next = Some(tokio::time::Instant::now() + wait);
     }
 
+    /// Begins its next round now, with nothing remembered of the ones before.
+    fn look_again(&mut self, cluster: &Cluster) {
+        cluster.resealing.set(None);
+        cluster.resealing.set(Some(self.goal));
+        if self.next.is_some() {
+            self.next = Some(tokio::time::Instant::now());
+        }
+        self.own = tokio::time::Instant::now();
+    }
+
     /// The gauges, as of now.
     fn show(&self, cluster: &Cluster) {
         let labels = cluster.sealing().labels();
@@ -1446,6 +1472,7 @@ pub(super) async fn resealing_loop(
     // Each look at the leases is a read for each node.
     let tick = (every / 20).max(Duration::from_millis(50));
     let mut pass: Option<Pass> = None;
+    let mut looks = None;
     let mut asks = Asks::new(tick, every);
     loop {
         tokio::time::sleep(tick).await;
@@ -1493,6 +1520,12 @@ pub(super) async fn resealing_loop(
             pass = Some(Pass::new(&cluster, &storage, goal));
         }
         let Some(pass) = pass.as_mut() else { continue };
+        // A `--finish` found something, or somebody put right what was stuck.
+        let asked = inner.app_reads.asked_to_look_again();
+        if looks.replace(asked).is_some_and(|before| before != asked) && pass.begun {
+            tracing::info!(app = %crate::logging::named(cluster.serves()), "`--finish` asked for another look at the app's old history");
+            pass.look_again(&cluster);
+        }
         if pass.begun {
             let now = tokio::time::Instant::now();
             let own = now >= pass.own;

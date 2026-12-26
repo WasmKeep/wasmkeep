@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use wasmkeep_server::apps;
+use wasmkeep_server::state_keys::StateKeys;
 
 use crate::AppDeleteArgs;
 
@@ -18,6 +19,12 @@ const SETTLE: Duration = Duration::from_secs(3);
 /// `wasmkeep app delete`.
 pub(crate) fn run(args: &AppDeleteArgs) -> anyhow::Result<()> {
     let (store, prefix) = crate::open_bucket(&args.bucket)?;
+    let keys = StateKeys::new(
+        std::sync::Arc::clone(&store),
+        &prefix,
+        &args.app.0,
+        &args.app.1,
+    );
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -42,5 +49,14 @@ pub(crate) fn run(args: &AppDeleteArgs) -> anyhow::Result<()> {
         ))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("{done}");
+    // Nothing deletes them: a command that did would make every backup of the app
+    // unreadable. Best effort: whoever deletes an app may lack the right to list them.
+    let folder = keys.folder();
+    if rt.block_on(keys.any()).unwrap_or(false) {
+        println!(
+            "Its state was encrypted, and its data keys stay, in {folder}: they open its backups, \
+             and an app deployed again under this name goes on with them."
+        );
+    }
     Ok(())
 }

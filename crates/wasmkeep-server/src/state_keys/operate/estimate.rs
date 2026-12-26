@@ -112,7 +112,7 @@ fn size(bytes: u64) -> String {
     format!("{whole} {}", ["B", "KiB", "MiB", "GiB", "TiB"][unit])
 }
 
-fn span(time: Duration) -> String {
+pub(super) fn span(time: Duration) -> String {
     let seconds = time.as_secs();
     match seconds {
         0 => "no time".into(),

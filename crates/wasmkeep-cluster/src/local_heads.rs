@@ -180,6 +180,28 @@ pub fn prove(
     Proof::Missing
 }
 
+/// Whether an object at one of `left`, which a restore would leave out since the app takes
+/// it no more (ADR 0051, section 7), may hold an acknowledged write, though what else is
+/// there is one whole chain up to `head` and proves `floor`.
+///
+/// One that others lie past cannot: the chain covers it, or it is on another branch, as
+/// for any restore. One past the end can, unless the last holder recorded where its
+/// acknowledged writes ended. After a crash `floor` is that of the hold before, and says
+/// nothing of what was acknowledged since.
+pub fn may_be_needed(
+    left: &[crate::replication::SegmentId],
+    head: crate::replication::SegmentId,
+    floor: Option<&Requirement>,
+) -> bool {
+    let recorded = floor.is_some_and(|floor| {
+        matches!(floor.head, Position::Known { .. }) && floor.completeness == Completeness::Complete
+    });
+    let past = |id: &crate::replication::SegmentId| {
+        (id.generation, id.txid) > (head.generation, head.txid)
+    };
+    !recorded && left.iter().any(past)
+}
+
 /// Proof 1 beyond the planner's snapshot stop (ADR 0035, section 3): the
 /// plan starts from snapshot `base`, above an exact floor the chain does
 /// not show. Proven if the floor's own position is listed (a segment or a

@@ -1106,14 +1106,17 @@ async fn a_restore_opens_what_its_app_may_hold_and_nothing_else() {
     again(&node, 1).await;
     assert_eq!(app.open(&node, 1, &object).await.unwrap(), PLAIN_FILE);
     let opened = app.open(&node, 1, &plain).await;
-    assert!(matches!(opened, Err(NotOpened::Corrupt(_))), "{opened:?}");
+    assert!(
+        matches!(opened, Err(NotOpened::TakenNoMore(_))),
+        "{opened:?}"
+    );
 
     app.keys.rotate(app.secrets(), 0).await.unwrap();
     app.advance(line(1, 0, Use::SealedOnly), line(1, 1, Use::SealedOnly))
         .await;
     again(&node, 1).await;
     let opened = app.open(&node, 1, &object).await;
-    assert!(matches!(&opened, Err(NotOpened::Corrupt(why)) if why.contains("none below 1")));
+    assert!(matches!(&opened, Err(NotOpened::TakenNoMore(why)) if why.contains("none below 1")));
 }
 
 /// A node that starts, or runs, while a key is drawn: an object sealed under
@@ -1355,7 +1358,7 @@ async fn what_a_witness_held_is_opened_and_does_not_count_in_the_bucket() {
         };
         assert!(why.starts_with("the witness's copy of wal: "), "{why}");
         let stored = node.open_stored(|| app.name("wal"), &path, held, LIMIT);
-        assert!(matches!(stored.await, Err(NotOpened::Corrupt(_))));
+        assert!(matches!(stored.await, Err(NotOpened::TakenNoMore(_))));
         assert!(!node.blocked());
     }
     // A node that thinks the app plain learns otherwise from the tail.

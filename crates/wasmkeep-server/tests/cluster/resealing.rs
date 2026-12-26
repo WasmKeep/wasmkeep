@@ -10,8 +10,11 @@ use futures_util::TryStreamExt as _;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as StorePath;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
+use wasmkeep_server::sealed::{Accept, ObjectName, Opened, open};
 use wasmkeep_server::secrets::SecretsKey;
-use wasmkeep_server::state_keys::{Current, History, StateKeys, Use};
+use wasmkeep_server::state_keys::{
+    Current, Finish, Finished, History, OperateError, Operator, StateKeys, Use, Wait,
+};
 use wasmkeep_server::{ClusterConfig, SealingConfig};
 
 const WINDOW: Duration = Duration::from_secs(1);
@@ -592,4 +595,196 @@ async fn actors_of_a_class_that_went_and_of_a_long_name_are_sealed_again() {
         drop(node);
         after_stopped(data.path()).await;
     }
+}
+
+/// Who ends a conversion or a rotation beside such nodes, waiting as little as they do.
+fn operator(store: &Arc<dyn ObjectStore>) -> Operator {
+    let lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    let (late, every) = (Duration::from_millis(300), Duration::from_millis(50));
+    let operator = Operator::new(whole(store), PREFIX, "default", "default");
+    operator.beside_this_version().with_pace(lease, late, every)
+}
+
+/// The node reads how the app stands when the app's change marker moves.
+fn follows(node: &Node, store: &Arc<dyn ObjectStore>) -> tokio::task::JoinHandle<()> {
+    let app = AppRef::new(whole(store), PREFIX, "default", "default");
+    tokio::spawn(app.follow(node.service.clone(), Duration::from_millis(100)))
+}
+
+/// Runs `--finish` until nothing is in its way any more. How often something was.
+async fn ends(store: &Arc<dyn ObjectStore>, key: &SecretsKey, what: Finish) -> (Finished, usize) {
+    let secrets = std::slice::from_ref(key);
+    let operator = operator(store);
+    let started = std::time::Instant::now();
+    let mut refused = 0;
+    loop {
+        let wait = Wait {
+            most: Duration::from_secs(10),
+            say: &|_| {},
+        };
+        match operator.finish(what, secrets, wait).await {
+            Ok(done) => return (done, refused),
+            Err(OperateError::Left(left)) => {
+                refused += 1;
+                let late = started.elapsed() > Duration::from_secs(60);
+                assert!(!late, "{left}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// From the clear to the end of a conversion, then of a rotation, while actors write:
+/// each end is refused until nothing needs what it closes, and nobody notices either. A
+/// node that comes later finds every write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversion_and_a_rotation_end_while_actors_write() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, keys) = sealed_since(&store).await;
+    let data = tempfile::tempdir().unwrap();
+    let start = async |id: &str, data: &tempfile::TempDir| {
+        let adjust = resealing(&key);
+        node(id, data, &store, Duration::from_secs(2), |config| {
+            adjust(config.cluster.as_mut().unwrap());
+        })
+        .await
+    };
+    let a = start("a", &data).await;
+    let follower = follows(&a, &store);
+    let mut wrote = 3;
+    let ends = async {
+        let (done, refused) = ends(&store, &key, Finish::Conversion).await;
+        assert!(refused > 0 && done.history.plain == 0, "{done:?}");
+        let secrets = std::slice::from_ref(&key);
+        keys.rotate(secrets, 0).await.unwrap();
+        let (done, refused) = ends(&store, &key, Finish::Rotation).await;
+        assert!(refused > 0 && done.silent.is_empty(), "{done:?}");
+        done.current
+    };
+    let writes = async {
+        loop {
+            wrote += 1;
+            let now = ask(&a, "POST", "/actor/t/x/durable").await;
+            assert_eq!(now, wrote.to_string());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let line = tokio::select! {
+        line = ends => line,
+        () = writes => unreachable!(),
+    };
+    let ended = Current {
+        number: 1,
+        oldest: 1,
+        used: Use::SealedOnly,
+    };
+    assert_eq!(line, ended);
+    assert!(all_under(1)(&keys.history(None).await.unwrap()));
+    follower.abort();
+    drop(a);
+    after_stopped(data.path()).await;
+    let data = tempfile::tempdir().unwrap();
+    let c = start("c", &data).await;
+    let there: u64 = ask(&c, "GET", "/actor/t/x/durable").await.parse().unwrap();
+    // The last one may have been cut as it was sent.
+    assert!(there == wrote || there + 1 == wrote, "{there} {wrote}");
+    assert_eq!(ask(&c, "GET", "/actor/t/y/durable").await, "3");
+    assert_eq!(ask(&c, "GET", "/actor/b/x/plain").await, "3");
+}
+
+/// The pass looks once a day after a round that found nothing. A `--finish` that finds
+/// something has it look at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_that_is_refused_has_the_nodes_look_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, keys) = sealed_since(&store).await;
+    let old = StorePath::from(bare().bucket_key(Family::History, "t/y/wal"));
+    let old: Vec<_> = store.list(Some(&old)).try_collect().await.unwrap();
+    let body = store.get(&old[0].location).await.unwrap();
+    let body = body.bytes().await.unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let adjust = resealing(&key);
+    let node = node("a", &data, &store, Duration::from_secs(1), |config| {
+        adjust(config.cluster.as_mut().unwrap());
+    })
+    .await;
+    let follower = follows(&node, &store);
+    until(&keys, "sealed", all_under(0)).await;
+    // A round that finds nothing ends; the next is a day later.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    store.put(&old[0].location, body.into()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(keys.history(None).await.unwrap().plain, 1);
+    let (_, refused) = ends(&store, &key, Finish::Conversion).await;
+    assert!(refused > 0);
+    follower.abort();
+}
+
+/// The node that held an actor is gone without a word, so its record says where the hold
+/// before it ended. What it wrote last is one that the app takes no more: it may be, and
+/// here it is, a write that a client was told is kept. The actor stays closed, and is what
+/// it was once the object is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acknowledged_write_that_the_app_takes_no_more_keeps_its_actor_closed() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, keys) = sealed_since(&store).await;
+    let secrets = std::slice::from_ref(&key);
+    let down = Arc::new(AtomicBool::new(false));
+    let flaky: Arc<dyn ObjectStore> = Arc::new(Flaky::new(Arc::clone(&store), Arc::clone(&down)));
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let start = async |id: &str, dir: &tempfile::TempDir, store: &Arc<dyn ObjectStore>| {
+        let adjust = resealing(&key);
+        node(id, dir, store, Duration::from_secs(30), |config| {
+            adjust(config.cluster.as_mut().unwrap());
+        })
+        .await
+    };
+    let a = start("a", &dirs[0], &flaky).await;
+    ends(&store, &key, Finish::Conversion).await;
+    assert_eq!(ask(&a, "POST", "/actor/t/x/durable").await, "4");
+    down.store(true, Ordering::SeqCst);
+    drop(a);
+    after_stopped(dirs[0].path()).await;
+
+    let folder = StorePath::from(bare().bucket_key(Family::History, "t/x/wal"));
+    let mut listed: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
+    listed.sort_by(|a, b| a.location.cmp(&b.location));
+    let last = listed.pop().unwrap().location;
+    let good = store.get(&last).await.unwrap().bytes().await.unwrap();
+    let data_key = keys.read(secrets, 0).await.unwrap();
+    let name = last.as_ref().rsplit_once("/t/x/").unwrap().1;
+    let name = ObjectName::history(&bare(), "t", "x", name);
+    let opened = open(
+        &[data_key],
+        &name,
+        good.to_vec(),
+        u64::MAX,
+        Accept::SealedOnly,
+    );
+    let Ok(Opened::Sealed { ltx, .. }) = opened else {
+        panic!("it does not open");
+    };
+    store.put(&last, ltx.into()).await.unwrap();
+
+    let b = start("b", &dirs[1], &store).await;
+    let asks = async || send(b.addr, "GET", "/actor/t/x/durable", "").await;
+    let started = std::time::Instant::now();
+    loop {
+        let answer = asks().await;
+        assert_ne!(
+            answer.status, 200,
+            "without its last write: {}",
+            answer.body
+        );
+        if answer.status == 500 {
+            break;
+        }
+        let late = started.elapsed() > Duration::from_secs(60);
+        assert!(!late, "{}", answer.body);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    store.head(&last).await.unwrap();
+    store.put(&last, good.into()).await.unwrap();
+    assert_eq!(ask(&b, "GET", "/actor/t/x/durable").await, "4");
 }

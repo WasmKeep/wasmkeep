@@ -830,11 +830,36 @@ hand; what is stored has what that needs (section 2).
    that the actor was restored, so the pass would give every actor a new
    incarnation, with a new namespace for its files, and would label it
    restored for the backup and the feed, when nothing about it changed.
-4. `wasmkeep state rotate-key --finish` repeats the pass's check on every
-   object under the app's `actors/` and `restores/` keys and reports what
-   still needs `n` or older. It refuses, as `state seal --finish` does,
-   while there is any, or while a restore request is pending. Then it raises
-   the oldest number accepted to `n+1` (section 8). From then, a node that
+4. `wasmkeep state rotate-key --finish` and `state seal --finish` are one routine with
+   another line at its end (`state_keys/operate/finish.rs`):
+   1. every live node is asked as by the commands before, and the line is read;
+   2. it waits until nothing older can come from any node any more (step 2). The bucket's
+      time is that of the change marker, which it writes each time it looks;
+   3. it refuses while a restore request of the app is pending, or the whole app is being
+      restored or deleted;
+   4. it reads the first bytes of every object that a reader would take for history, under
+      `actors/`, and of the databases staged under `restores/`. It refuses if the line
+      to be written would refuse one: the readers' own rule. An object that is history by
+      its name and neither plain nor sealed refuses too; one that is none by its name is
+      named, and in nobody's way;
+   5. as that can take hours, it asks 1 and 3 again, and whether a node began since, or
+      took back what it had said. If so it begins again at 2, three times at most;
+   6. the line, on the condition that it is still the one of 1.
+
+   So `rotate-key --finish` can end a rotation while plain objects are left, which need no
+   key; it says how many, and that whoever can write to the bucket needs none either until
+   `state seal --finish`. **What is in the way** is named by actor, with why and what to do:
+   not written again yet; waiting for the retention window, and for how long; held by a
+   node that takes no part; acknowledged writes on a witness that is gone; late objects of
+   a removed actor; a staged database without its request; no history object at all. A
+   `--finish` that refused for one asks the nodes, by a word in the change marker, to look
+   at everything again now and not a day after their last clean round.
+
+   It names the nodes that had ended without a word, and says to run `cluster verify` a
+   day later.
+
+   After `rotate-key --finish` the oldest number accepted is `n+1` (section 8). From then, a
+   node that
    has seen the raised line takes no object sealed under the leaked key `n`.
    One that never saw it can still be given an older line, or one that the
    holder of key `n` made and that names `n`; and a command that finds such a
@@ -846,9 +871,26 @@ hand; what is stored has what that needs (section 2).
    removes data keys would first have to know that no witness of the app holds
    anything below the oldest number, which nothing says today.
 
-**An object that lands below the oldest number all the same** makes its actor
-answer 500, and that object is what the operator moves aside, and keeps, since it
-may hold an acknowledged write: nothing else may go because of it. Collection plans from names. So in a sealed app, a holder that
+**An object that the app takes no more, and is there all the same**, landed late from a
+machine whose clock had stood still, or was put there by somebody. The restore plans once
+more without it, looking at the first bytes of the actor's whole history, and the actor
+opens if no acknowledged write can be in it:
+
+- what is left is one whole chain, and proves the recorded head, as every restore must
+  (ADR 0035);
+- and the object is not past the end of that chain, unless the last holder recorded where its
+  acknowledged writes ended. That the chain reaches the recorded head is not enough: after
+  a crash the recorded head is the one of the hand-over before, and the last object there
+  may be a write that a client was told is kept.
+
+Then a warning names the actor and the object, `wasmkeep_restore_left_out_objects_total`
+counts it, and it stays where it is: only a collection removes it, as any late upload. It is
+not opened and not sealed again. Otherwise the actor stays closed (500), and the log says
+why and what to do. In the simulation, only an actor that had nothing in the bucket when its
+node was paused is closed: every other one was taken over by the pass before the end of the
+rotation. `cluster verify` names every such object.
+
+Collection plans from names. So in a sealed app, a holder that
 relies on a snapshot it did not make itself (an idle pass, or an upload that
 finds its name taken) looks at the snapshot's first bytes, and does not count
 one that the app takes no more.
@@ -1172,7 +1214,8 @@ it seals a run again.
   neither plain nor sealed. The removal never reads the history it
   deletes, so it needs no key.
 
-  Then it moves `current` to `sealed-only`. From then a plain `LTX1` object
+  Its steps are those of `rotate-key --finish` (section 7). Then it moves `current` to
+  `sealed-only`. From then a plain `LTX1` object
   in the app is refused (section 4), for as long as `current` says so
   (section 10).
 - **Turning it off: refused.** No command writes the history back in the
@@ -1556,7 +1599,8 @@ does not add.
 | A sealed object read from a bucket whose LIST and GET report different ETags | Opening it proves what was read; one that does not open is corrupt, never missing (section 4) |
 | The app is deleted, or an interrupted in-place restore is undone | The data keys and `current` stay: they are under `formats/` (section 2) |
 | The secrets key is rotated and a sealed app has no secrets | Its data keys are wrapped again all the same; `--finish` refuses while one is not (section 7) |
-| A plain object written into a sealed-only app | Refused as corrupt |
+| A plain object written into a sealed-only app, or one under a retired key into any | Not opened. The actor opens without it if no acknowledged write can be in it, and otherwise stays closed and says why (section 7) |
+| `--finish` is stopped, or run twice at once | It writes one line, last, and only over the one that it read. Until then nothing has changed |
 | A witness holds bytes sealed under an older data key, or plain bytes, and a takeover uploads them late | The takeover opens them and seals them again under the data key in use (section 5) |
 | A CLI of before the build stages a plain `actor restore` object | Accepted until sealed-only; afterwards the node refuses the request and writes the refusal (ADR 0033's outcome), nothing applied |
 | Two rotations race for one data key number | One creates the reservation; the other waits for it, and finds that `current` moved |

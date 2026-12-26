@@ -171,6 +171,11 @@ impl Block {
 pub(crate) struct Goal(Current);
 
 impl Goal {
+    /// To stand as `line` says.
+    pub(crate) fn of(line: Current) -> Self {
+        Self(line)
+    }
+
     /// The data key number that everything is to be sealed under.
     pub(crate) fn number(self) -> u64 {
         self.0.number
@@ -286,6 +291,9 @@ enum Verdict {
 pub(crate) enum NotOpened {
     /// That object is wrong, whoever reads it.
     Corrupt(String),
+    /// By its first bytes it is one that the app takes no more: in the clear, or under
+    /// a number below the oldest accepted.
+    TakenNoMore(String),
     /// The data key of that object alone does not open: its copies are damaged, or
     /// are under secrets keys that this node was not given.
     NoKey(String),
@@ -301,7 +309,7 @@ impl NotOpened {
     /// how the app stands may have changed since.
     pub(crate) fn for_good(self) -> Option<String> {
         match self {
-            Self::Corrupt(why) | Self::NoKey(why) => Some(why),
+            Self::Corrupt(why) | Self::TakenNoMore(why) | Self::NoKey(why) => Some(why),
             Self::Refused(_) | Self::Bucket(_) => None,
         }
     }
@@ -627,6 +635,24 @@ impl Sealing {
         };
         let line = self.current();
         Ok(line.is_none_or(|line| object::refuses(&line, under).is_none()))
+    }
+
+    /// Whether the object of `size` at `location` says by its first bytes that it is one
+    /// that the app takes no more. Not of one that is no history object at all, nor of one
+    /// that is gone.
+    pub(crate) async fn takes_no_more(
+        &self,
+        store: &dyn ObjectStore,
+        location: &StorePath,
+        size: u64,
+    ) -> object_store::Result<bool> {
+        let under = match crate::state_keys::form_of(store, location, size).await? {
+            Some(Ok(Form::Sealed { number, .. })) => Some(number),
+            Some(Ok(Form::Plain)) => None,
+            Some(Err(_)) | None => return Ok(false),
+        };
+        let line = self.current();
+        Ok(line.is_some_and(|line| object::refuses(&line, under).is_some()))
     }
 
     /// Keeps the furthest line seen in the data directory, `app_folder` being
@@ -1194,7 +1220,8 @@ impl Sealing {
                     })
                 );
                 if only && other == Ok(Form::Plain) {
-                    return Err(corrupt(path, SealedError::NotSealed));
+                    let why = format!("{path}: {}", SealedError::NotSealed);
+                    return Err(NotOpened::TakenNoMore(why));
                 }
                 if object.len() as u64 > limit {
                     let len = object.len() as u64;
@@ -1254,7 +1281,7 @@ impl Sealing {
             return Err(self.met("keys-gone", path, number, why));
         };
         if let Some(why) = object::refuses(&line, Some(number)) {
-            return Err(corrupt(path, format!("it {why}")));
+            return Err(NotOpened::TakenNoMore(format!("{path}: it {why}")));
         }
         Ok(Opening::Sealed {
             name: name(),
