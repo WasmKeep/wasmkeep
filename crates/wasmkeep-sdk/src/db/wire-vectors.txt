@@ -1,0 +1,209 @@
+# The wire of a database kept by one actor (ADR 0029): the bytes of a request
+# and what an answer means, the same in every SDK. Read by the unit tests of
+# each. What a failed call and an answer of unknown outcome are to the client
+# is in client-error-vectors.txt.
+#
+# request|<statements>|<body>
+#     what the client sends for these statements, byte for byte
+# answer|<status>|<asked>|<body>|<result>
+#     what the client makes of an answer to a request of <asked>
+#
+# statements: `<query|exec> <values> <SQL>`, more than one with ` ;; ` between
+# values:     `-` for none, or, with commas between: `null`, `int:<decimal>`,
+#             `real:<the 8 bytes of the double in hex>`, `text:<UTF-8 in hex>`,
+#             `blob:<hex>`
+# asked:      `query` or `exec` for each statement, with commas; `-` for none
+# body:       the text, or `hex:` and its bytes
+# result:     for each statement, with ` ;; ` between: `changes <n>`, or
+#             `rows <columns' names, as hex, with commas; - for none> <row> ...`,
+#             each row its values with commas;
+#             or `error <kind> <SQL error's kind, or -> <statement, or -> <text>`
+# A request: every type of value, one at a time.
+request|query null SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[null],"rows":true}]}
+request|query int:0 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"integer":"0"}],"rows":true}]}
+request|query int:-42 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"integer":"-42"}],"rows":true}]}
+request|query int:9007199254740993 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"integer":"9007199254740993"}],"rows":true}]}
+request|query int:9223372036854775807 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"integer":"9223372036854775807"}],"rows":true}]}
+request|query int:-9223372036854775808 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"integer":"-9223372036854775808"}],"rows":true}]}
+request|query real:0000000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"0"}],"rows":true}]}
+request|query real:8000000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"-0"}],"rows":true}]}
+request|query real:4000000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"2"}],"rows":true}]}
+request|query real:3ff8000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"1.5"}],"rows":true}]}
+request|query real:c002000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"-2.25"}],"rows":true}]}
+request|query real:3fb999999999999a SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"0.1"}],"rows":true}]}
+request|query real:3eb0c6f7a0b5ed8d SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"0.000001"}],"rows":true}]}
+request|query real:3e7ad7f29abcaf48 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"1e-7"}],"rows":true}]}
+request|query real:3e8421f5f40d8376 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"1.5e-7"}],"rows":true}]}
+request|query real:4415af1d78b58c40 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"100000000000000000000"}],"rows":true}]}
+request|query real:444b1ae4d6e2ef50 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"1e+21"}],"rows":true}]}
+request|query real:4454542ba12a337c SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"1.5e+21"}],"rows":true}]}
+request|query real:7e37e43c8800759c SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"1e+300"}],"rows":true}]}
+request|query real:4340000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"9007199254740992"}],"rows":true}]}
+request|query real:0000000000000001 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"5e-324"}],"rows":true}]}
+request|query real:7fefffffffffffff SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"1.7976931348623157e+308"}],"rows":true}]}
+request|query real:3d30000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"5.684341886080802e-14"}],"rows":true}]}
+request|query real:0060000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"7.120236347223045e-307"}],"rows":true}]}
+request|query real:7ff0000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"Infinity"}],"rows":true}]}
+request|query real:fff0000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"-Infinity"}],"rows":true}]}
+request|query real:7ff8000000000000 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"real":"NaN"}],"rows":true}]}
+request|query text: SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[""],"rows":true}]}
+request|query text:61 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":["a"],"rows":true}]}
+request|query text:74616209686572652022c3a922205c20f09f9880 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":["tab\there \"é\" \\ 😀"],"rows":true}]}
+request|query text:0001080b0c0a0d1f7f SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":["\u0000\u0001\b\u000b\f\n\r\u001f"],"rows":true}]}
+request|query text:e280a82f3c3e26efbbbf SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[" /<>&﻿"],"rows":true}]}
+request|query blob: SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"blob":""}],"rows":true}]}
+request|query blob:00ff10 SELECT ?1|{"statements":[{"sql":"SELECT ?1","params":[{"blob":"00ff10"}],"rows":true}]}
+# Several statements, and none.
+request|query int:1,real:4000000000000000,null INSERT INTO t VALUES (?1, ?2, ?3) RETURNING "id" ;; exec - DELETE FROM t|{"statements":[{"sql":"INSERT INTO t VALUES (?1, ?2, ?3) RETURNING \"id\"","params":[{"integer":"1"},{"real":"2"},null],"rows":true},{"sql":"DELETE FROM t","params":[],"rows":false}]}
+request||{"statements":[]}
+# An answer: every type of value.
+answer|200|query|{"results":[{"columns":["x"],"rows":[[null]]}]}|rows 78 null
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"0"}]]}]}|rows 78 int:0
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"-42"}]]}]}|rows 78 int:-42
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"9007199254740993"}]]}]}|rows 78 int:9007199254740993
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"9223372036854775807"}]]}]}|rows 78 int:9223372036854775807
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"-9223372036854775808"}]]}]}|rows 78 int:-9223372036854775808
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"0"}]]}]}|rows 78 real:0000000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"-0"}]]}]}|rows 78 real:8000000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"2"}]]}]}|rows 78 real:4000000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1.5"}]]}]}|rows 78 real:3ff8000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"-2.25"}]]}]}|rows 78 real:c002000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"0.1"}]]}]}|rows 78 real:3fb999999999999a
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"0.000001"}]]}]}|rows 78 real:3eb0c6f7a0b5ed8d
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1e-7"}]]}]}|rows 78 real:3e7ad7f29abcaf48
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1.5e-7"}]]}]}|rows 78 real:3e8421f5f40d8376
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"100000000000000000000"}]]}]}|rows 78 real:4415af1d78b58c40
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1e+21"}]]}]}|rows 78 real:444b1ae4d6e2ef50
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1.5e+21"}]]}]}|rows 78 real:4454542ba12a337c
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1e+300"}]]}]}|rows 78 real:7e37e43c8800759c
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"9007199254740992"}]]}]}|rows 78 real:4340000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"5e-324"}]]}]}|rows 78 real:0000000000000001
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1.7976931348623157e+308"}]]}]}|rows 78 real:7fefffffffffffff
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"5.684341886080802e-14"}]]}]}|rows 78 real:3d30000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"7.120236347223045e-307"}]]}]}|rows 78 real:0060000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"Infinity"}]]}]}|rows 78 real:7ff0000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"-Infinity"}]]}]}|rows 78 real:fff0000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"NaN"}]]}]}|rows 78 real:7ff8000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[""]]}]}|rows 78 text:
+answer|200|query|{"results":[{"columns":["x"],"rows":[["a"]]}]}|rows 78 text:61
+answer|200|query|{"results":[{"columns":["x"],"rows":[["tab\there \"é\" \\ 😀"]]}]}|rows 78 text:74616209686572652022c3a922205c20f09f9880
+answer|200|query|{"results":[{"columns":["x"],"rows":[["\u0000\u0001\b\u000b\f\n\r\u001f"]]}]}|rows 78 text:0001080b0c0a0d1f7f
+answer|200|query|{"results":[{"columns":["x"],"rows":[[" /<>&﻿"]]}]}|rows 78 text:e280a82f3c3e26efbbbf
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"blob":""}]]}]}|rows 78 blob:
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"blob":"00ff10"}]]}]}|rows 78 blob:00ff10
+# Read as well, though no SDK writes it so.
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1.e5"}]]}]}|rows 78 real:40f86a0000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":".5"}]]}]}|rows 78 real:3fe0000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"5."}]]}]}|rows 78 real:4014000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1E2"}]]}]}|rows 78 real:4059000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1e999"}]]}]}|rows 78 real:7ff0000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"007"}]]}]}|rows 78 real:401c000000000000
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"blob":"0F"}]]}]}|rows 78 blob:0f
+answer|200|query|{"results":[{"columns":["x"],"rows":[["\u00e9\/\ud83d\ude00"]]}]}|rows 78 text:c3a92ff09f9880
+answer|200|query|{"results":[{"columns":["x"],"rows":[[ { "integer" : "7" } ]]}]}|rows 78 int:7
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"1","integer":"2"}]]}]}|rows 78 int:2
+# Not a value: the whole answer is malformed.
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"01"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"-0"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"+1"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":" 1"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":""}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"-"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"9223372036854775808"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"-9223372036854775809"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":1}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"inf"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"nan"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"0x10"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":""}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"."}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":" 1"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"+1"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1e"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":"1_0"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"real":1.5}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"blob":"abc"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"blob":"zz"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"blob":null}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"text":"a"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{"integer":"1","real":"1"}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[{}]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[1]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[true]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[[[]]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[["\ud800"]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["x"],"rows":[["\udc00"]]}]}|error refused - - database answered 200: malformed reply from database
+# The answer's shape.
+answer|200|query,exec|{"results":[{"columns":["id","x"],"rows":[[{"integer":"9"},{"real":"-0"}],[null,"\u0001"]]},{"changes":3}]}|rows 6964,78 int:9,real:8000000000000000 null,text:01 ;; changes 3
+answer|200|query|{"results":[{"columns":["a","a"],"rows":[["1","2"]]}]}|rows 61,61 text:31,text:32
+answer|200|query|{"results":[{"columns":["a"],"rows":[]}]}|rows 61
+answer|200|query|{"results":[{"columns":[],"rows":[]}]}|rows -
+answer|200|exec|{"results":[{"changes":0}]}|changes 0
+answer|200|exec|{"results":[{"changes":9007199254740991}]}|changes 9007199254740991
+answer|200|exec| {"results" : [ {"changes":3.0} ] }|changes 3
+answer|200|exec|{"results":[{"changes":1e2}]}|changes 100
+answer|200|-|{"results":[]}|
+answer|200|exec|{"results":[{"changes":1.5}]}|error refused - - database answered 200: malformed reply from database
+answer|200|exec|{"results":[{"changes":-1}]}|error refused - - database answered 200: malformed reply from database
+answer|200|exec|{"results":[{"changes":9007199254740992}]}|error refused - - database answered 200: malformed reply from database
+answer|200|exec|{"results":[{"changes":"3"}]}|error refused - - database answered 200: malformed reply from database
+answer|200|exec|{"results":[{"changes":03}]}|error refused - - database answered 200: malformed reply from database
+answer|200|exec|{"results":[{"changes":3,"x":1}]}|error refused - - database answered 200: malformed reply from database
+answer|200|exec|{"results":[]}|error refused - - database answered 200: malformed reply from database
+answer|200|exec|{"results":[{"changes":1},{"changes":1}]}|error refused - - database answered 200: malformed reply from database
+answer|200|exec|{"results":[{"columns":[],"rows":[]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"changes":1}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["a"],"rows":[[null,null]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["a"],"rows":[[]]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":[1],"rows":[]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["a"]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"rows":[]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|-|{"results":[],"x":1}|error refused - - database answered 200: malformed reply from database
+answer|200|-|{"results":{}}|error refused - - database answered 200: malformed reply from database
+answer|200|-|[]|error refused - - database answered 200: malformed reply from database
+answer|200|-||error refused - - database answered 200: malformed reply from database
+answer|200|-|x|error refused - - database answered 200: malformed reply from database
+answer|200|-|{"results":[]} x|error refused - - database answered 200: malformed reply from database
+answer|200|-|{"results":[],}|error refused - - database answered 200: malformed reply from database
+answer|200|-|hex:ff|error refused - - database answered 200: malformed reply from database
+answer|200|-|hex:efbbbf7b22726573756c7473223a5b5d7d|error refused - - database answered 200: malformed reply from database
+answer|200|exec|{"results":[{"changes":1,"\ud800":1}]}|error refused - - database answered 200: malformed reply from database
+answer|200|query|{"results":[{"columns":["\ud800"],"rows":[]}]}|error refused - - database answered 200: malformed reply from database
+answer|200|-|{"results":[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]}|error refused - - database answered 200: malformed reply from database
+# Errors. A statement that failed, and which: 1 is the second of three.
+answer|400|exec,exec,exec|{"error":"sql","kind":"constraint","statement":1,"message":"UNIQUE constraint failed: t.a"}|error sql constraint 1 statement 1: constraint error: UNIQUE constraint failed: t.a
+answer|400|exec|{"error":"sql","kind":"syntax","statement":0,"message":"why"}|error sql syntax 0 statement 0: syntax error: why
+answer|400|exec|{"error":"sql","kind":"constraint","statement":0,"message":"why"}|error sql constraint 0 statement 0: constraint error: why
+answer|400|exec|{"error":"sql","kind":"bind","statement":0,"message":"why"}|error sql bind 0 statement 0: bind error: why
+answer|400|exec|{"error":"sql","kind":"multiple-statements","statement":0,"message":"why"}|error sql multiple-statements 0 statement 0: multiple-statements error: why
+answer|400|exec|{"error":"sql","kind":"quota-exceeded","statement":0,"message":"why"}|error sql quota-exceeded 0 statement 0: quota-exceeded error: why
+answer|400|exec|{"error":"sql","kind":"not-allowed","statement":0,"message":"why"}|error sql not-allowed 0 statement 0: not-allowed error: why
+answer|500|exec|{"error":"sql","kind":"internal","statement":0,"message":"disk"}|error sql internal 0 statement 0: internal error: disk
+# The commit failed: no statement.
+answer|400|exec|{"error":"sql","kind":"constraint","message":"FOREIGN KEY constraint failed"}|error sql constraint - transaction: constraint error: FOREIGN KEY constraint failed
+# A statement that controls the transaction.
+answer|400|exec,exec|{"error":"not-allowed","statement":1,"message":"no"}|error not-allowed - 1 statement 1: no
+# Too large: the request, and the answer.
+answer|413|query|{"error":"too-large","message":"answer over 8388608 bytes"}|error too-large - - too large: answer over 8388608 bytes
+answer|413|exec|{"error":"too-large","message":"request body over 4194304 bytes"}|error too-large - - too large: request body over 4194304 bytes
+# The commit may have been kept: `call`, whose outcome is not known, never `refused`.
+answer|500|exec|{"error":"unknown-outcome","message":"the commit may have been kept: upload failed"}|error call - - the commit may have been kept: upload failed
+# Anything else is `refused`, with the message, or the whole body where it is not an error of this format.
+answer|400|-|{"error":"bad-request","message":"no statements"}|error refused - - database answered 400: no statements
+answer|403|exec|{"error":"forbidden","message":"only the app's actors and its front may use this database"}|error refused - - database answered 403: only the app's actors and its front may use this database
+answer|404|exec|{"error":"not-found","message":"not a database path"}|error refused - - database answered 404: not a database path
+answer|503|exec|actor is starting|error refused - - database answered 503: actor is starting
+answer|502|exec|hex:20706c61696e20746578740a|error refused - - database answered 502: plain text
+answer|502|exec|hex:61ff62|error refused - - database answered 502: a�b
+answer|500|exec||error refused - - database answered 500: 
+answer|201|-|{"results":[]}|error refused - - database answered 201: {"results":[]}
+answer|400|exec|{"error":"sql","message":"m"}|error refused - - database answered 400: {"error":"sql","message":"m"}
+answer|400|exec|{"error":"sql","kind":"new-kind","message":"m"}|error refused - - database answered 400: {"error":"sql","kind":"new-kind","message":"m"}
+answer|400|exec|{"error":"sql","kind":"syntax","statement":-1,"message":"m"}|error refused - - database answered 400: {"error":"sql","kind":"syntax","statement":-1,"message":"m"}
+answer|400|exec|{"error":"sql","kind":"syntax","statement":null,"message":"m"}|error refused - - database answered 400: {"error":"sql","kind":"syntax","statement":null,"message":"m"}
+answer|400|exec|{"error":"not-allowed","message":"m"}|error refused - - database answered 400: {"error":"not-allowed","message":"m"}
+answer|400|exec|{"error":"too-large","message":1}|error refused - - database answered 400: {"error":"too-large","message":1}
+answer|400|exec|{"message":"m"}|error refused - - database answered 400: {"message":"m"}
+answer|400|exec|{"error":"sql","kind":"syntax","message":"m","x":1}|error refused - - database answered 400: {"error":"sql","kind":"syntax","message":"m","x":1}
+answer|400|exec|{"error":"forbidden","message":"\ud800"}|error refused - - database answered 400: {"error":"forbidden","message":"\ud800"}
+answer|400|exec|{"error":"new","kind":"what","statement":3,"message":"m"}|error refused - - database answered 400: m
