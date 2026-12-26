@@ -744,6 +744,28 @@ fn drop_aside(of: &str) -> Result<(), String> {
     admin.clear_aside(n(0)?, n(1)?, n(2)?, how).map_err(err)?;
     Ok(())
 }
+/// `KEY/VALUE[/VERSION]`: a write to the store of one actor, `fixed/shard-0`, or a
+/// compare-and-set. Its version, or `conflict`.
+fn store_put(of: &str) -> Result<String, String> {
+    let f: Vec<&str> = of.split('/').collect();
+    let store = Client::new("fixed", 1);
+    if f.get(2) == Some(&"rolled-back") {
+        let path = format!("/test/undone/{}/{}", f[0], f[1]);
+        let r = call("fixed/shard-0", "POST", &path)?;
+        let said = String::from_utf8_lossy(&r.body).into_owned();
+        // It waits, just restored.
+        return if r.status == 200 { Ok(said) } else { Err(said) };
+    }
+    let r = match f.get(2) {
+        None => store.put(f[0], f[1]),
+        Some(v) => store.compare_and_set(f[0], Some(v.parse().map_err(err)?), f[1]),
+    };
+    match r {
+        Ok(version) => Ok(version.to_string()),
+        Err(kv::Error::Conflict) => Ok("conflict".into()),
+        Err(e) => Err(err(e)),
+    }
+}
 /// The hold lifted: every key reads its current value, from shard 1.
 fn after_repair() -> Result<(), String> {
     let c = Client::on_map("kv", "back");
@@ -1123,6 +1145,22 @@ impl http::Guest for Guest {
             return api::handle(r, o);
         }
         let result = match (a.class.as_str(), path.strip_prefix("/test/")) {
+            // An app's code around the store: two writes in its own transaction, undone.
+            ("fixed", Some(rest)) if rest.starts_with("undone/") => {
+                let mut f = rest.split('/').skip(1).map(str::to_owned);
+                let (key, value) = (f.next().unwrap_or_default(), f.next().unwrap_or_default());
+                let options = kv::PutOptions {
+                    durable: false,
+                    ..Default::default()
+                };
+                let put = || kv::shard::put(key.as_bytes(), value.as_bytes(), options);
+                let done = storage::exec("BEGIN", &[])
+                    .map_err(err)
+                    .and_then(|_| put().and_then(|_| put()).map_err(err))
+                    .and_then(|_| storage::exec("ROLLBACK", &[]).map_err(err));
+                let said = done.map_or_else(|e| e, |_| "rolled back".to_owned());
+                return http::respond(o, 200, "text/plain", said.as_bytes());
+            }
             ("fixed", _) => return kv::shard::handle(r, o),
             ("kv", Some(rest)) => match rest.strip_prefix("ranges/") {
                 Some(spec) => set_ranges(spec),
@@ -1180,6 +1218,13 @@ impl http::Guest for Guest {
                 "after-repair" => after_repair(),
                 "move-back" => move_back(),
                 cmd if cmd.starts_with("accept/") => accept(&cmd[7..]),
+                cmd if cmd.starts_with("store/") => {
+                    let (status, body) = match store_put(&cmd[6..]) {
+                        Ok(body) => (200, body),
+                        Err(e) => (500, format!("error: {e}")),
+                    };
+                    return http::respond(o, status, "text/plain", body.as_bytes());
+                }
                 cmd if cmd.starts_with("drop/") => drop_aside(&cmd[5..]),
                 cmd if cmd.starts_with("delete/") => Client::on_map("kv", "users")
                     .delete(&cmd[7..])

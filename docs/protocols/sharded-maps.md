@@ -838,9 +838,8 @@ hold that has not reached every node are not in it.
   is for.
 - **One batch of a source's cleaning** can fall between its target's answer and a restore of that
   target. Those rows are in the target's history.
-- **A row's version can come again after a restore,** on another value, where a shard runs an SDK before 0.19.3, in
-  a class whose writes are `batched` (a crash loses the write and its version), or if the map comes back to a shard
-  for keys of which the other has none left.
+- **A row's version can come again after a restore,** on another value, where a shard runs an SDK before 0.19.3.
+  And after a node's death, the version of a write with `durable: false` that was lost with it.
 - **A clock** more than 31 s off could make the number of a change come again
   ([why](#what-the-keeper-checks)). The leases already need clocks within 1 s.
 - **`check` cannot know a shard that nobody names.** Give it the number from the bucket.

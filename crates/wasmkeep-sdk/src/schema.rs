@@ -172,4 +172,4 @@ pub(crate) fn ensure_sql(pattern: &Pattern) -> Result<(), crate::SqlError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

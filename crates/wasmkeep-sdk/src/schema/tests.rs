@@ -9,6 +9,7 @@ fn patterns() -> Vec<&'static Pattern> {
         &crate::directory::handler::PATTERN,
         &crate::directory::handler::NOTE_PATTERN,
         &crate::kv::shard::PATTERN,
+        &crate::life::PATTERN,
         &crate::queue::store::PATTERN,
         &crate::broadcast::ROOM_PATTERN,
         &crate::broadcast::EDGE_PATTERN,
@@ -23,10 +24,10 @@ fn patterns() -> Vec<&'static Pattern> {
 }
 
 /// A database on rusqlite, counting its changes.
-struct Db(rusqlite::Connection);
+pub(crate) struct Db(rusqlite::Connection);
 
 impl Db {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(rusqlite::Connection::open_in_memory().unwrap())
     }
     fn changes(&self) -> u64 {

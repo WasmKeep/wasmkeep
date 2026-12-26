@@ -39,6 +39,12 @@
       ]
     },
     {
+      "pattern": "life", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_life", "columns": [["pattern", "TEXT"], ["own", "TEXT"]] }
+      ]
+    },
+    {
       "pattern": "queue", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_queue", "columns": [["id", "INTEGER"], ["body", "BLOB"], ["enqueued_at", "INTEGER"], ["visible_at", "INTEGER"], ["attempts", "INTEGER"], ["last_error", "TEXT"]] },
