@@ -3,18 +3,26 @@
 //! `--finish` before it reads.
 //!
 //! Every request of an actor's history asks for its node's lease each time it goes
-//! on, also in a process that was frozen meanwhile. So each node lease of the app is
-//! done with a number once, for [`LATE`]:
+//! on, also in a process that was frozen meanwhile. So each process of the app is
+//! done with a number [`LATE_MS`] after:
 //!
-//! - it says that all it still sends is sealed under that number or a later one;
+//! - it said first that all it still sends is sealed under that number or a later one;
 //! - or it was released;
-//! - or it ended without a word: fenced, or not written for longer than it lasts. A
-//!   process that comes back reads how the app stands in its new lease epoch, before
-//!   it writes.
+//! - or the last lease that it can have had was over: one that is not written again, one
+//!   that is fenced (an operator's fence can come while the lease lasts), or one whose
+//!   object is gone or another process's now. A process that comes back reads how the
+//!   app stands in its new lease epoch, before it acquires an actor.
 //!
 //! All times are the bucket's: the last-modified times of the lease objects, and for
-//! "now" the latest time that the bucket has shown. A clock of a machine plays no
-//! part, and a "now" that is late only makes the wait longer.
+//! "now" the bucket's time at which the listing began. A clock of a machine plays no
+//! part.
+//!
+//! **Whoever uses it** looks at a whole listing or not at all: a node that is left out
+//! of one passes for gone. It takes the first empty answer for its number, reads
+//! [`Quiet::silent`] then, and looks no more: that answer is final, and a later look
+//! may name a node again. It is final since no actor is acquired in a lease epoch in
+//! which the line was not read, since what a witness or an owner kept is sealed again
+//! by whoever brings it home, and since the line does not go back.
 //!
 //! **Not covered: a machine whose clock stood still**, a virtual machine paused by its
 //! host. By its own clock its lease is valid for a few seconds after it wakes, and one
@@ -23,7 +31,7 @@
 //!
 //! [ADR 0051]: ../../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::SealedState;
 use crate::lease::LeaseConfig;
@@ -33,7 +41,7 @@ use crate::node_lease::NodeState;
 /// gateway before it, keeps a connection on which nothing comes.
 pub const LATE_MS: u64 = 120_000;
 
-/// One node lease of the app, as a listing shows it.
+/// One node lease of the app: its object's body and time, of one answer.
 #[derive(Debug, Clone, Copy)]
 pub struct LeaseSeen<'a> {
     /// The node's id.
@@ -65,6 +73,8 @@ struct Known {
     modified_ms: u64,
     /// Since when it says that it sends nothing older.
     said_ms: Option<u64>,
+    /// The first look that did not show it.
+    gone_ms: Option<u64>,
 }
 
 /// Follows the node leases of an app until all are done with what is older than a
@@ -77,6 +87,8 @@ pub struct Quiet {
     /// By node and process. One whose lease object is gone, or another process's
     /// now, stays: nothing says that it ended but that time passes.
     known: BTreeMap<(String, String), Known>,
+    /// The latest time at which a listing began.
+    now_ms: u64,
 }
 
 impl Quiet {
@@ -87,35 +99,51 @@ impl Quiet {
             number,
             lasts_ms: lease.ttl_ms().saturating_add(lease.grace_ms()),
             known: BTreeMap::new(),
+            now_ms: 0,
         }
     }
 
-    /// Takes a listing of every node lease of the app in, `now_ms` being the latest
-    /// time that the bucket has shown. The nodes that are not done; none: nothing
-    /// older comes any more, but from a machine whose clock stood still.
+    /// Takes a listing of every node lease of the app in, a whole one. `began_ms`: the
+    /// bucket's time before it was asked for, never one from after it: a node that
+    /// wrote in between would pass for silent. The nodes that are not done; none:
+    /// nothing older comes any more, but from a machine whose clock stood still.
     pub fn look<'a>(
         &mut self,
-        now_ms: u64,
+        began_ms: u64,
         leases: impl IntoIterator<Item = LeaseSeen<'a>>,
     ) -> Vec<NotQuiet> {
+        self.now_ms = self.now_ms.max(began_ms);
+        let mut shown = BTreeSet::new();
         for lease in leases {
             let key = (lease.node.to_owned(), lease.instance.to_owned());
+            shown.insert(key.clone());
+            let before = self.known.get(&key);
+            // An older answer than one that was had: it is there, and says nothing.
+            if before.is_some_and(|known| known.modified_ms > lease.modified_ms) {
+                continue;
+            }
             let says = lease
                 .said
                 .is_some_and(|said| said.seals.is_some_and(|seals| seals >= self.number));
-            let before = self.known.get(&key).and_then(|known| known.said_ms);
+            // Since the write that said it first, as far as was seen.
+            let said_ms = before.and_then(|known| known.said_ms);
             let known = Known {
                 state: lease.state,
                 modified_ms: lease.modified_ms,
-                // Since the write that said it first, as far as was seen.
-                said_ms: says.then(|| before.unwrap_or(lease.modified_ms)),
+                said_ms: says.then(|| said_ms.unwrap_or(lease.modified_ms)),
+                gone_ms: None,
             };
             self.known.insert(key, known);
         }
+        for (key, known) in &mut self.known {
+            if !shown.contains(key) {
+                known.gone_ms.get_or_insert(self.now_ms);
+            }
+        }
         let mut waiting = Vec::new();
         for ((node, _), known) in &self.known {
-            let until_ms = self.done_ms(now_ms, known);
-            if until_ms.is_none_or(|until| until > now_ms) {
+            let until_ms = self.done_ms(known);
+            if until_ms.is_none_or(|until| until > self.now_ms) {
                 let node = node.clone();
                 waiting.push(NotQuiet { node, until_ms });
             }
@@ -123,9 +151,10 @@ impl Quiet {
         waiting
     }
 
-    /// The nodes that ended without a word: done by the time that passed alone.
+    /// The nodes of which a process ended without a word, each once: done by the time
+    /// that passed alone. For whoever just had an empty answer.
     #[must_use]
-    pub fn silent(&self) -> Vec<&str> {
+    pub fn silent(&self) -> BTreeSet<&str> {
         let without =
             |known: &&Known| known.said_ms.is_none() && known.state != NodeState::Released;
         let ended = self.known.iter().filter(|(_, known)| without(known));
@@ -133,19 +162,24 @@ impl Quiet {
     }
 
     /// When `known` is done with all that is older.
-    fn done_ms(&self, now_ms: u64, known: &Known) -> Option<u64> {
-        let ended_ms = match known.state {
-            NodeState::Released | NodeState::Fenced => known.modified_ms,
-            NodeState::Live => {
+    fn done_ms(&self, known: &Known) -> Option<u64> {
+        let ended_ms = match (known.state, known.gone_ms) {
+            (NodeState::Released, _) => known.modified_ms,
+            // It can have written its lease until then.
+            (NodeState::Live, Some(gone)) => gone.saturating_add(self.lasts_ms),
+            (NodeState::Fenced, _) => known.modified_ms.saturating_add(self.lasts_ms),
+            (NodeState::Live, None) => {
                 let ended = known.modified_ms.saturating_add(self.lasts_ms);
                 match known.said_ms {
-                    Some(said) => said.min(ended),
-                    None if ended <= now_ms => ended,
+                    Some(said) => said,
+                    None if ended <= self.now_ms => ended,
                     // It is written again and again: no time is known.
                     None => return None,
                 }
             }
         };
+        // Whatever became of it since, it had said so.
+        let ended_ms = known.said_ms.map_or(ended_ms, |said| said.min(ended_ms));
         Some(ended_ms.saturating_add(LATE_MS))
     }
 }
@@ -205,12 +239,14 @@ mod tests {
             assert_eq!(until(NodeState::Live, said, ended - 1), Some(Some(ended)));
             assert_eq!(until(NodeState::Live, said, ended), None);
         }
-        for (state, said) in [
-            (NodeState::Live, Some(&right)),
-            (NodeState::Released, None),
-            (NodeState::Fenced, Some(&older)),
+        for (state, said, lasts) in [
+            (NodeState::Live, Some(&right), 0),
+            (NodeState::Released, None, 0),
+            // An operator's fence comes while the process may still hold its lease.
+            (NodeState::Fenced, Some(&older), LASTS),
+            (NodeState::Fenced, Some(&right), 0),
         ] {
-            let done = 1_000 + LATE_MS;
+            let done = 1_000 + lasts + LATE_MS;
             assert_eq!(until(state, said, done - 1), Some(Some(done)), "{state:?}");
             assert_eq!(until(state, said, done), None, "{state:?}");
         }
@@ -235,10 +271,13 @@ mod tests {
     }
 
     /// A lease object that goes away, or becomes another process's, says nothing of
-    /// the process before: it is waited for as one that fell silent.
+    /// the process before. With a minute between two looks, that one can have written
+    /// its lease, and history, up to the look that did not show it any more: the time
+    /// counts from there.
     #[test]
-    fn a_process_whose_lease_is_gone_is_waited_for() {
+    fn a_process_that_went_between_two_looks_is_waited_for_from_the_second() {
         let right = seals(Some(2));
+        const MINUTE: u64 = 60_000;
         for replaced in [false, true] {
             let mut quiet = quiet();
             quiet.look(0, [lease("n", NodeState::Live, 0, None)]);
@@ -247,11 +286,50 @@ mod tests {
                 lease.instance = "two";
                 replaced.then_some(lease)
             };
-            assert_eq!(quiet.look(1_000, next(1_000))[0].until_ms, None);
-            let done = LASTS + LATE_MS;
-            assert!(!quiet.look(done - 1, next(done - 1)).is_empty());
+            let done = MINUTE + LASTS + LATE_MS;
+            assert_eq!(quiet.look(MINUTE, next(MINUTE))[0].until_ms, Some(done));
+            for now in [2 * MINUTE, done - 1] {
+                let left = quiet.look(now, next(now));
+                assert_eq!(left[0].until_ms, Some(done), "{now}");
+            }
             assert_eq!(quiet.look(done, next(done)), []);
-            assert_eq!(quiet.silent(), ["n"]);
+            assert_eq!(quiet.silent(), ["n"].into());
+        }
+        // One that had said so, or was released, before it went: nothing is added.
+        for (state, said) in [(NodeState::Live, Some(&right)), (NodeState::Released, None)] {
+            let mut quiet = quiet();
+            quiet.look(0, [lease("n", state, 0, said)]);
+            assert_eq!(quiet.look(LATE_MS, []), []);
+            assert_eq!(quiet.silent(), [].into());
+        }
+    }
+
+    /// Time does not go back, of the bucket or of a lease: an answer that is older than
+    /// one before takes nothing away of what that one said.
+    #[test]
+    fn an_older_answer_changes_nothing() {
+        let (older, right) = (seals(None), seals(Some(2)));
+        let mut quiet = quiet();
+        let live = |at, said| lease("n", NodeState::Live, at, Some(said));
+        quiet.look(10_000, [live(10_000, &older)]);
+        // Of before the node said less again: not taken for its word now.
+        assert_eq!(quiet.look(9_000, [live(5_000, &right)])[0].until_ms, None);
+        // The time that a listing began at stays what it was.
+        let released = [lease("m", NodeState::Released, 0, None)];
+        let mut quiet = Quiet::new(2, &LeaseConfig::default_safe());
+        assert_eq!(quiet.look(LATE_MS, released), []);
+        assert_eq!(quiet.look(0, released), []);
+    }
+
+    /// "Now" is from before the listing. Taken from after it, a node that writes its
+    /// lease all the time looks as if it had fallen silent.
+    #[test]
+    fn a_node_that_writes_all_the_time_is_never_done_by_time_alone() {
+        let older = seals(Some(1));
+        let mut quiet = quiet();
+        for now in (0..10 * LATE_MS).step_by(LASTS as usize - 1) {
+            let left = quiet.look(now, [lease("n", NodeState::Live, now, Some(&older))]);
+            assert_eq!(left[0].until_ms, None);
         }
     }
 
@@ -266,7 +344,7 @@ mod tests {
             lease("silent", NodeState::Live, 0, None),
         ];
         assert_eq!(quiet.look(LASTS + LATE_MS, leases), []);
-        assert_eq!(quiet.silent(), ["fenced", "silent"]);
+        assert_eq!(quiet.silent(), ["fenced", "silent"].into());
         assert!(
             !Quiet::new(2, &LeaseConfig::default_safe())
                 .look(0, leases)
