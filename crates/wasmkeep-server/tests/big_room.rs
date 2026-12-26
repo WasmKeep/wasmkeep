@@ -1,7 +1,15 @@
 //! The actual TypeScript example, on both engines built by the languages job.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use futures_util::StreamExt;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -728,6 +736,198 @@ async fn typescript_big_room_history_page_fuel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typescript_big_room_history_page_fuel_starlingmonkey() {
     history_fuel("-starlingmonkey").await;
+}
+
+/// The point of a client's name on the room's map.
+fn point(key: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for b in key.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
+}
+
+/// A GET through the front, sent again while the front has no room for it.
+async fn page(addr: SocketAddr, path: &str) -> serde_json::Value {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let out = http(addr, "GET", path, "").await;
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        if head.starts_with("HTTP/1.1 200") {
+            return serde_json::from_str(body).unwrap();
+        }
+        assert!(head.starts_with("HTTP/1.1 503"), "{path}: {out}");
+        assert!(Instant::now() < until, "{path}: {out}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A client of the room as a browser is one: it joins again when its edge sends it away,
+/// and fetches what it missed. `at` is its last number; one that is not the next fails.
+async fn member(addr: SocketAddr, name: String, at: Arc<AtomicU64>) {
+    let fetch = async || {
+        loop {
+            let last = at.load(Ordering::SeqCst);
+            let h = page(addr, &format!("/history?name={name}&after=1.{last}")).await;
+            assert!(h["reset"].is_null(), "{name}: {h}");
+            for (i, m) in (last + 1..).zip(h["messages"].as_array().unwrap()) {
+                assert_eq!(m["position"]["n"], i, "{name}: {h}");
+                at.store(i, Ordering::SeqCst);
+            }
+            if h["more"] != true {
+                return;
+            }
+        }
+    };
+    loop {
+        let last = at.load(Ordering::SeqCst);
+        let url = format!("ws://{addr}/join?name={name}&e=1&n={last}");
+        if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(url).await {
+            while let Some(Ok(frame)) = ws.next().await {
+                if let Some(close) = frame.is_close().then(|| frame.to_string()) {
+                    eprintln!("{name} at {last} is sent away: {close}");
+                    break;
+                }
+                let Ok(text) = frame.to_text() else { continue };
+                let f: serde_json::Value = serde_json::from_str(text).unwrap();
+                let last = at.load(Ordering::SeqCst);
+                match f["t"].as_str() {
+                    Some("ready") if f["n"] == last => {}
+                    Some("ready" | "behind") => fetch().await,
+                    Some("m") => {
+                        let first = f["n"].as_u64().unwrap();
+                        if first > last + 1 {
+                            fetch().await;
+                        }
+                        let end = first + f["m"].as_array().unwrap().len() as u64 - 1;
+                        at.fetch_max(end, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// An app may keep its edges in TypeScript, for what a release's edge cannot do yet, under
+/// the room, the pusher and the relays of the release. The group grows until there are
+/// relays between, and shrinks to one edge again; every client gets every message.
+async fn typescript_edge(suffix: &str) {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("wasmkeep=info")
+        .with_test_writer()
+        .try_init();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let front = root.join(format!("../../examples/ts-big-room/front{suffix}.wasm"));
+    let edge = root.join(format!("tests/guests/ts-fetch/big_room{suffix}.wasm"));
+    if ![&front, &edge].iter().all(|p| skips::is_built(p)) {
+        return;
+    }
+    let released = guests::build_guest("../../examples/patterns/big-room", "patterns_big_room");
+    // What takes long on a slow machine is not what this test is about.
+    let budget = Duration::from_secs(10);
+    let rt = Runtime::new(&RuntimeConfig {
+        max_instances: 128,
+        cpu_budget: budget,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let front = guests::compile(&rt, &std::fs::read(front).unwrap());
+    let front = HttpComponent::new(rt.clone(), &front).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut cfg = ActorConfig::new(data.path());
+    // One epoch throughout: an event that traps opens another.
+    cfg.mailbox.idle_timeout = Duration::from_secs(300);
+    let settings = wasmkeep_server::env::parse("CAPACITY=2\nHYSTERESIS_MS=500").unwrap();
+    let mut classes = vec![directory(&rt)];
+    let edge = std::fs::read(edge).unwrap();
+    for class in ["room", "pusher", "edge", "relay"] {
+        let wasm = if class == "edge" { &edge } else { &released };
+        cfg.config.insert(class.into(), settings.clone());
+        classes.push((class.into(), guests::compile(&rt, wasm), wasm.clone()));
+    }
+    for (class, ..) in &classes {
+        cfg.access.set(class, wasmkeep_server::Access::Internal);
+    }
+    let app = App {
+        front: Some(front.with_cpu_budget(budget)),
+        actors: Some(ActorService::new(rt, cfg, classes).unwrap()),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(wasmkeep_server::serve(listener, app, async {
+        let _ = stopped.await;
+    }));
+
+    // A client in each of 20 parts of the map that no edge can hold together with another.
+    let mut names = std::collections::BTreeMap::new();
+    for i in 0..10_000 {
+        let name = format!("client{i}");
+        names.entry(point(&name) >> 58).or_insert(name);
+    }
+    let mut members = vec![];
+    for (_, name) in names.into_iter().take(20) {
+        let at = Arc::new(AtomicU64::new(0));
+        members.push((tokio::spawn(member(addr, name, at.clone())), at));
+    }
+    let mut head = 0;
+    // Publishes until the group is as wanted and everybody has everything.
+    let mut until = async |members: &[(_, Arc<AtomicU64>)], wanted: fn(u64, u64) -> bool| {
+        let limit = Instant::now() + Duration::from_secs(120);
+        loop {
+            let id = format!("m{head}");
+            let (e, n) = publish(addr, &id, "x").await.unwrap();
+            assert_eq!((e, n), (1, head + 1), "an event of the room trapped");
+            head = n;
+            let s = page(addr, "/stats?name=alice").await;
+            let [edges, relays] = ["edges", "relays"].map(|k| s[k].as_u64().unwrap());
+            let ready = wanted(edges, relays) && s["changing"].is_null();
+            let caught = Instant::now() + Duration::from_secs(if ready { 20 } else { 0 });
+            let all = || {
+                members
+                    .iter()
+                    .all(|(_, at)| at.load(Ordering::SeqCst) >= head)
+            };
+            while !all() && Instant::now() < caught {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if ready {
+                assert!(all(), "message {head} did not come to everybody: {s}");
+                return;
+            }
+            for (task, _) in members {
+                let task: &tokio::task::JoinHandle<()> = task;
+                assert!(!task.is_finished(), "a client failed");
+            }
+            assert!(Instant::now() < limit, "at {head}: {s}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    until(&members, |edges, relays| edges > 16 && relays > 0).await;
+    for _ in 0..5 {
+        until(&members, |_, _| true).await;
+    }
+    for (task, _) in members.drain(1..) {
+        task.abort();
+    }
+    until(&members, |edges, relays| edges == 1 && relays == 0).await;
+    until(&members, |_, _| true).await;
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typescript_edge_serves_the_released_room() {
+    typescript_edge("").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typescript_edge_serves_the_released_room_starlingmonkey() {
+    typescript_edge("-starlingmonkey").await;
 }
 
 /// A file that an older checkout left is not taken for a component that the
