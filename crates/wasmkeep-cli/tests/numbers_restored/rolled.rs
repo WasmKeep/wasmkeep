@@ -270,7 +270,9 @@ async fn rolls(at_the_late_one: bool) {
             match ask(addr, "POST", &path("result"), "") {
                 (200, said) if said == "ok" => return Ok(()),
                 (200, said) if said != "pending" => return Err((false, said)),
-                _ => std::thread::sleep(Duration::from_millis(50)),
+                (200, _) => std::thread::sleep(Duration::from_millis(50)),
+                // Its node went meanwhile: nobody knows, and the next one asks the other.
+                (status, said) => return Err((false, format!("{status} {said}"))),
             }
         }
         Err((false, "no result".into()))
