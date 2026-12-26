@@ -519,6 +519,7 @@ fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
         t.pending_releases += c.pending_releases;
         t.continued_after_pending += c.continued_after_pending;
         t.at_rest += c.at_rest;
+        t.above_the_head += c.above_the_head;
     }
     eprintln!(
         "replication {what}: {} seeds x 30 s: {acked} acknowledged writes, all restored; \
@@ -600,8 +601,7 @@ fn idle_compaction_beside_collection_keeps_every_acknowledged_write() {
 
 /// ADR 0051, section 7: a holder that wrote nothing deletes below the snapshot that the
 /// hold right before it left, also when that one ended in a crash, and then goes to sleep
-/// again or writes. That a snapshot above the head it restored is not taken for one is
-/// scripted in `wasmkeep_cluster::replication`'s unit tests: these runs do not get there.
+/// again or writes.
 #[test]
 fn a_holder_that_collects_below_the_snapshot_before_its_own_hold_loses_nothing() {
     for collect in [Collect::Off, Collect::Safe] {
@@ -615,6 +615,24 @@ fn a_holder_that_collects_below_the_snapshot_before_its_own_hold_loses_nothing()
         );
         assert!(c.at_rest > 0, "no holder deleted anything: {c:?}");
     }
+}
+
+/// The same below a snapshot that landed after the restore, which a machine whose clock
+/// stood still sends: what the holder writes next follows a segment that is gone. The
+/// rule leaves it alone in the very run in which that is caught.
+#[test]
+fn a_holder_that_collects_below_a_snapshot_above_its_head_is_caught() {
+    let with = |idle| Rules { idle, ..SAFE_IDLE };
+    // Rare: about one seed in 500.
+    let budget = seeds().max(4_000);
+    let seed = first_seed_within(budget, with(Idle::AtRestPastItsHead), |o| {
+        idle_problem(o, "would not restore")
+    })
+    .unwrap_or_else(|| panic!("not caught within {budget} seeds"));
+    let kept = simulate(seed, with(Idle::AtRest), Duration::from_secs(30));
+    assert!(kept.idle.above_the_head > 0, "seed {seed}: {:?}", kept.idle);
+    assert_eq!(check(&kept).err(), None, "seed {seed}");
+    eprintln!("replication idle: a snapshot above the restored head caught at seed {seed}");
 }
 
 /// The first seed within the budget whose run `fails`, run twice to show
