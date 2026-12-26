@@ -44,7 +44,7 @@ fn serve(request: &IncomingRequest) -> Result<Vec<u8>, Refusal> {
     let caller = wire::caller(request).unwrap_or_default();
     let allowed = crate::env::get(CALLERS_VAR);
     if !may_call(&caller, allowed.as_deref()) {
-        return Err((403, "only actors of the app that may repair".into()));
+        return Err((403, refused(&caller)));
     }
     if !matches!(request.method(), Method::Post) {
         return Err((405, "use POST".into()));
@@ -74,6 +74,17 @@ fn may_call(caller: &str, allowed: Option<&str>) -> bool {
         all.map(str::to_owned).collect::<Vec<_>>()
     };
     allowed.is_none_or(|v| names(v).iter().any(|c| c == class))
+}
+/// What a caller that may not call is told: with [`CALLERS_VAR`] set, the word to add. A
+/// `wasmkeep` command calls as `_command`.
+fn refused(caller: &str) -> String {
+    match caller.split('/').nth(1) {
+        Some(class) => format!(
+            "`{class}` may not call the operator: {CALLERS_VAR}, in the configuration of the \
+             operator's class, names who may. Add `{class}` there, and deploy"
+        ),
+        None => "only actors of the app may call the operator of a map".into(),
+    }
 }
 fn status_of(e: &Error) -> u16 {
     match e {
@@ -559,6 +570,12 @@ mod tests {
         assert!(may("acme/admin/a%2Fb", Some("web, admin")));
         assert!(!may("acme/app/admin", Some("web, admin")));
         assert!(!may("acme/app/main", Some("")), "nobody");
+        // What a command is told, and where to add it.
+        let told = refused("acme/_command/main");
+        assert!(
+            told.contains("Add `_command` there") && told.contains(CALLERS_VAR),
+            "{told}"
+        );
     }
     #[test]
     fn a_list_comes_back_as_it_was_given() {

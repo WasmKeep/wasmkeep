@@ -40,7 +40,7 @@ mod delete;
 mod deploy;
 mod diff;
 mod follow;
-mod hold;
+pub mod hold;
 mod lost;
 mod manifest;
 mod readers;
@@ -919,6 +919,13 @@ impl AppRef {
                 )))?;
         Manifest::parse(&String::from_utf8_lossy(&bytes))
             .ok_or_else(|| DeployError::Corrupt(format!("{version}/manifest")))
+    }
+
+    /// Which holds of sharded maps `version` lifted on purpose, a line for each class.
+    /// `None`: none, or a `wasmkeep` from before 0.21 made it, which does not say.
+    pub async fn lifted_holds(&self, version: &str) -> Result<Option<String>, DeployError> {
+        let said = self.get(&format!("{version}/{}", hold::LIFTED)).await?;
+        Ok(said.map(|(text, _)| String::from_utf8_lossy(&text).into_owned()))
     }
 
     /// The deployed configuration of `class`, without any component: the

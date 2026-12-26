@@ -602,6 +602,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             // Kept: only the project file sets them (ADR 0032, section 3).
             connections: None,
             replace_lost: args.replace_lost_version.then(|| args.without.clone()),
+            only_on: None,
         };
         let operator = map_operator(&changes);
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {

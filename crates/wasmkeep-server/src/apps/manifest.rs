@@ -91,6 +91,9 @@ pub struct Changes {
     /// `CLASS`, for every map that the class's new value leaves out, or `CLASS/MAP`. A
     /// deploy that would lift another is refused.
     pub lift_hold: std::collections::BTreeSet<String>,
+    /// Only on this deploy (its sequence, [`Current::seq`]): refused if another one is
+    /// current, for a caller that has looked at that one.
+    pub only_on: Option<u64>,
     /// `(class, names)`: replaces the names the class requires among its
     /// values (ADR 0016); empty removes them.
     pub requires: Vec<(String, std::collections::BTreeSet<String>)>,
