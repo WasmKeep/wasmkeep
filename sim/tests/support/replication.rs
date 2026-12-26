@@ -112,6 +112,9 @@ enum Idle {
     /// hold before it left (`holder_collectable`, ADR 0051, section 7): one that lets the
     /// actor go again, and one that writes after that.
     AtRest,
+    /// Unsafe: the same below whatever snapshot of that hold there is, one above the
+    /// restored head too.
+    AtRestPastItsHead,
     /// First passes discovered from bucket records by other nodes.
     Swept,
     /// The same with the backup reader's retention window.
@@ -131,6 +134,9 @@ impl Idle {
                 | Self::SweptWrongGeneration
                 | Self::SweptWrongGenerationUnguarded
         )
+    }
+    fn at_rest(self) -> bool {
+        matches!(self, Self::AtRest | Self::AtRestPastItsHead)
     }
     fn windowed(self) -> bool {
         matches!(self, Self::Windowed | Self::SweptWindowed)
@@ -270,6 +276,8 @@ const IDLE_QUIET_AFTER_PASS_MS: u64 = 1_000;
 /// The share of wakes that only read (in percent): restore, then
 /// hibernate at once.
 const READ_ONLY_WAKE_PERCENT: u64 = 10;
+/// How often a holder that only reads looks at the history, at most.
+const AT_REST_LOOKS: u64 = 12;
 
 /// What the idle passes of one run did (ADR 0042): the non-vacuity counts.
 #[derive(Debug, Clone, Copy, Default)]
@@ -319,8 +327,10 @@ struct IdleCounts {
     /// read back.
     continued_after_pending: u64,
     /// Holders that wrote nothing and sent deletes below the snapshot of the hold
-    /// before them.
+    /// before them, and looks of such a holder that found one above the head it
+    /// restored: it landed after.
     at_rest: u64,
+    above_the_head: u64,
 }
 
 thread_local! {
@@ -896,16 +906,49 @@ struct Mailbox {
 
 /// The holder of `o`, which wrote nothing, deletes below the snapshot that the hold
 /// before it left, if it may.
-async fn collect_at_rest(node: &Node, bucket: &EpBucket, deletes: &EpBucket, o: &Owner) {
+async fn collect_at_rest(
+    node: &Node,
+    bucket: &EpBucket,
+    deletes: &EpBucket,
+    rules: Rules,
+    o: &Owner,
+) {
     let Ok(objects) = bucket.list(PREFIX).await else {
         return;
     };
     let listing = read_listing(objects.iter().map(|(k, _)| k.as_str()));
-    let chosen = holder_collectable(&listing, o.held.generation, o.head);
+    let by_name = idle_collectable(&listing, o.head.generation);
+    let before = o.head.generation.checked_add(1) == Some(o.held.generation);
+    let above = before && by_name.as_ref().is_some_and(|(s, _)| s.txid > o.head.txid);
+    count_idle(|c| c.above_the_head += u64::from(above));
+    let chosen = if rules.idle == Idle::AtRestPastItsHead {
+        by_name.filter(|_| before)
+    } else {
+        holder_collectable(&listing, o.held.generation, o.head)
+    };
     let Some((s, gone)) = chosen.filter(|(_, gone)| !gone.is_empty()) else {
         return;
     };
-    IDLE_PROBLEMS.with(|p| p.borrow_mut().extend(pass_violations(&objects, &gone, s)));
+    let mut violations = pass_violations(&objects, &gone, s);
+    // What this hold writes next follows the head that it restored: a restore of that
+    // has to have what it needs.
+    let kept = objects.iter().filter_map(|(k, _)| k.strip_prefix(PREFIX));
+    let kept = kept.filter(|k| !gone.iter().any(|g| g == k));
+    let mut next = Listing::from_keys(kept);
+    next.segments.push(Segment {
+        id: SegmentId {
+            generation: o.held.generation,
+            txid: o.head.txid + 1,
+        },
+        parent_generation: o.head.generation,
+    });
+    if let Err(e) = plan_restore(&next) {
+        violations.push(format!(
+            "at rest: below {s:?}, a write on {:?} would not restore: {e}",
+            o.head
+        ));
+    }
+    IDLE_PROBLEMS.with(|p| p.borrow_mut().extend(violations));
     count_idle(|c| {
         c.at_rest += 1;
     });
@@ -1464,9 +1507,16 @@ async fn run_node(
                     // if enough segments were restored, at the restored
                     // head, whoever wrote it.
                     snapshot_and_collect(node, bucket, deletes, rules, &mut o).await;
-                    if rules.idle == Idle::AtRest && rng.chance(50)
-                    {
-                        collect_at_rest(node, bucket, deletes, &o).await;
+                    if rules.idle.at_rest() && rng.chance(50) {
+                        // Held for a while and only read: what the hold before had on
+                        // its way may land meanwhile.
+                        for _ in 0..rng.below(AT_REST_LOOKS) {
+                            sleep(Duration::from_millis(300)).await;
+                            if node.lost() || !node.may_act(&o.held) {
+                                break;
+                            }
+                            collect_at_rest(node, bucket, deletes, rules, &o).await;
+                        }
                     }
                     // Idle mode: a wake that only reads, then hibernates.
                     if idle && rng.chance(READ_ONLY_WAKE_PERCENT) {
@@ -1635,6 +1685,13 @@ async fn run_node(
         o.head = segment.id;
         o.held_positions.insert(segment.id);
         o.since_snapshot += 1;
+        if rules.idle.at_rest() && !may_ack {
+            // As a machine whose clock stood still: it takes its lease for valid, and
+            // sends the snapshot of what just landed. Another holder has restored
+            // from before that. No node with a running clock sends it.
+            let key = format!("{PREFIX}{}", snapshot_key(o.head));
+            let _ = bucket.create(&key, encode_positions(&o.held_positions)).await;
+        }
         if released {
             owner = None;
             continue;
@@ -2049,7 +2106,14 @@ fn simulate_observed(
                     // past the client's 3 s fails instead). With up to
                     // 2.5 s, as before ADR 0020, every variant is still
                     // caught, later (late uploads at seed 86, not 0).
-                    held.push((i, at + 200 + rng.below(5_800)));
+                    // With holders that only read, mostly for as long as it takes another
+                    // to have the actor, and shorter than the client waits.
+                    let ms = if rules.idle.at_rest() && rng.chance(75) {
+                        1_800 + rng.below(1_200)
+                    } else {
+                        200 + rng.below(5_800)
+                    };
+                    held.push((i, at + ms));
                 }
                 4 if !crashed.iter().any(|(n, _)| *n == i) => {
                     handle.kill(nodes[i]);
