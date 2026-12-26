@@ -237,6 +237,82 @@ test("a room without older messages, or whose history fails, shows what comes", 
     await empty.ready(0);
     other.close();
 });
+test("an edge that knows no head: the client fetches the messages, and none shows twice", async () => {
+    // It has 3 of the last 5 itself: a row before those is still asked for.
+    for (const [recent, from, asked, shown] of [[50, 1, 1, 9], [5, 7, 2, 5], [3, 7, 1, 3]] as const) {
+        const rows = (a: number) => new Response(JSON.stringify({ head: { e: 1, n: 9 }, more: false,
+            messages: Array.from({ length: 10 - a }, (_, i) => ({ position: { e: 1, n: a + i }, at: 3, body: `m${a + i}` })) }));
+        let requests = 0;
+        const w = world(after => { requests++; return rows(after === null ? from : Number(after.split(".")[1]) + 1); });
+        const room = openRoom("/rooms/a", { ...w.options, recent });
+        w.sockets[0].onopen?.();
+        await w.frame({ t: "ready", e: 1, n: null });
+        await w.tick(1);
+        const keys = room.get().messages.map(m => m.key);
+        assert.deepEqual([requests, keys.length, new Set(keys).size, keys[keys.length - 1]], [asked, shown, shown, "1.9"]);
+        room.close();
+    }
+});
+test("close cuts the request for older messages, and a room that is opened again asks anew", async () => {
+    const w = world(), signals: AbortSignal[] = [], errors: unknown[] = [];
+    let answer = false;
+    const room = openRoom("/rooms/a", { ...w.options, onError: e => errors.push(e), fetch: ((_: string, init: RequestInit) => {
+        signals.push(init.signal!);
+        return answer ? Promise.resolve(page(58, 60)) : new Promise((_, fail) => init.signal!.addEventListener("abort", () => fail(Error("cut"))));
+    }) as typeof fetch });
+    await w.ready(60);
+    room.close();
+    await settle();
+    assert.deepEqual([signals[0].aborted, errors.length], [true, 0]);
+    answer = true;
+    room.connect();
+    await w.ready(60);
+    assert.deepEqual(room.get().messages.map(m => m.n), [58, 59, 60]);
+    assert(!signals[1].aborted);
+    room.close();
+});
+test("live loads after each join, though nothing was published", async () => {
+    const w = world(), l = loads();
+    const it = live("/rooms/a", l.load, w.options);
+    await w.ready(4);
+    for (let k = 0; k < 2; k++) { l.ends[k].done(); await settle(); await w.tick(125); }
+    assert.equal(l.ends.length, 2);
+    // The node died: the page joins the next one, and the room is where it was.
+    w.sockets[0].onclose?.({ code: 1006 });
+    await w.tick(250);
+    assert.equal(w.sockets.length, 2);
+    await w.ready(4);
+    await w.tick(124);
+    assert.equal(l.ends.length, 2, "with the spread");
+    await w.tick(1);
+    assert.equal(l.ends.length, 3);
+    it.close();
+});
+test("live goes on after a sign-out with connect", async () => {
+    const w = world(), l = loads(), errors: unknown[] = [];
+    const it = live("/rooms/a", l.load, { ...w.options, onError: e => errors.push(e) });
+    await w.ready(4);
+    w.sockets[0].onclose?.({ code: 4403 });
+    it.connect();
+    await settle();
+    assert.equal(l.ends.length, 1, "never two at once");
+    l.ends[0].fail();
+    await settle();
+    assert.deepEqual([l.ends.length, l.ends[1].signal.aborted, errors.length], [2, false, 0]);
+    l.ends[1].done();
+    await settle();
+    await w.ready(4);
+    await w.message(5, "a");
+    await w.tick(125);
+    assert.equal(l.ends.length, 3);
+    // Where it runs already it changes nothing.
+    l.ends[2].done();
+    await settle();
+    it.connect();
+    await w.tick(20000);
+    assert.equal(l.ends.length, 3);
+    it.close();
+});
 test("older messages that the room lost while they were fetched do not show", async () => {
     for (const [lose, shown] of [[{ t: "ready", e: 2, b: 58, n: 58 }, ["m57", "m58"]], [{ t: "behind", e: 2, n: 1 }, ["new"]]] as const) {
         let answer: ((r: Response) => void) | undefined;

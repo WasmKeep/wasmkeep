@@ -45,6 +45,8 @@ export interface UseLive<T> {
     state: State;
     /** Loads again now. */
     refresh(): void;
+    /** Goes on after `signed-out` or `ended`. */
+    connect(): void;
 }
 /** What `load` gives, loaded again each time that something is published into the room at `url`. The `load` of the last render
  * is the one that is called. */
@@ -67,5 +69,5 @@ export function useLive<T>(url: string | undefined, load: (signal: AbortSignal) 
         return () => l.close();
     }, [whose]);
     const mine = got?.whose === whose ? got : undefined;
-    return { data: mine?.data, error: mine?.error, state: mine?.state ?? "connecting", refresh: () => running.current?.refresh() };
+    return { data: mine?.data, error: mine?.error, state: mine?.state ?? "connecting", refresh: () => running.current?.refresh(), connect: () => running.current?.connect() };
 }

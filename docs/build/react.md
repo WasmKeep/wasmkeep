@@ -480,7 +480,8 @@ EOF
 The page: the list is named by the path, `/l/groceries`, and `/` is the
 list `main`. Every button is a typed call; a failure is shown as the
 message the actor gave. `useLive` loads the list, and again whenever the room says that it changed. It
-finds its way back after a lost connection or a sleeping laptop, and loads once more then if something was missed:
+finds its way back after a lost connection or a sleeping laptop, and then loads the list once more. With users, give it
+the one who is signed in, as `{ user }`: it begins anew when that changes. The page:
 
 <!-- test: app -->
 ```bash

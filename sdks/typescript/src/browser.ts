@@ -30,6 +30,8 @@ export interface Live {
     /** Loads again now. */
     refresh(): void;
     close(): void;
+    /** Goes on after `signed-out` or `ended`, once the user is signed in again. */
+    connect(): void;
 }
 /** Calls `load` at the start and each time that something is published into the room: load what
  * you show again, from where it is kept. Changes that come while it runs are one more run after
@@ -37,12 +39,12 @@ export interface Live {
  * the room keeps them. A `load` that throws is tried again after a pause, which grows and which
  * changes do not cut short; `refresh` does.
  *
- * It runs twice at the start, once more when the room is joined: a change between the two would
- * be missed. It stops when the page is signed out (`onState`). */
+ * It also runs after each join, so twice at the start: a change just before may have been made and
+ * not told, as when the actor's node died between the two. It stops when the page is signed out
+ * (`onState`), until `connect()`. */
 export function live(url: string, load: (signal: AbortSignal) => unknown, options: LiveOptions = {}): Live {
     const { base, spread = 250, onState, ...under } = options, clock = options.clock ?? plain, random = options.random ?? Math.random;
-    const stop = new AbortController();
-    let running = false, again: "" | "changed" | "asked" = "", joined = false, failures = 0, timer: unknown;
+    let stop = new AbortController(), running = false, again: "" | "changed" | "asked" = "", failures = 0, timer: unknown;
     async function run() {
         clock.clear(timer);
         timer = undefined;
@@ -54,12 +56,13 @@ export function live(url: string, load: (signal: AbortSignal) => unknown, option
         }
         running = true;
         again = "";
+        const { signal } = stop;
         try {
-            await load(stop.signal);
+            await load(signal);
             failures = 0;
         }
         catch (e) {
-            if (!stop.signal.aborted) {
+            if (!signal.aborted) {
                 options.onError?.(e);
                 later(backoff(failures++, random), true);
             }
@@ -80,12 +83,7 @@ export function live(url: string, load: (signal: AbortSignal) => unknown, option
     }
     const changed = () => { running ? again ||= "changed" : later(random() * spread); };
     const client = new RoomClient({ ...under, ...addresses(url, base), publish: undefined,
-        onMessage: changed, onLost: changed, onReset: changed,
-        onCaughtUp: () => {
-            if (!joined)
-                changed();
-            joined = true;
-        },
+        onMessage: changed, onLost: changed, onReset: changed, onCaughtUp: changed,
         onState: state => {
             if (state === "signed-out" || state === "ended" || state === "closed")
                 end();
@@ -94,7 +92,15 @@ export function live(url: string, load: (signal: AbortSignal) => unknown, option
     const end = () => { stop.abort(); clock.clear(timer); timer = undefined; };
     void run();
     client.connect();
-    return { refresh: () => { failures = 0; void run(); }, close: () => client.close() };
+    return { refresh: () => { failures = 0; void run(); }, close: () => client.close(),
+        connect: () => {
+            if (stop.signal.aborted) {
+                stop = new AbortController();
+                failures = 0;
+                void run();
+            }
+            client.connect();
+        } };
 }
 
 export interface RoomMessage {
@@ -126,6 +132,7 @@ export class OpenRoom {
     private view: RoomView = { messages: [], state: "connecting" };
     private listeners = new Set<() => void>();
     private joined = false;
+    private stop = new AbortController();
     /** The messages from before the join count up to here, if the room lost some meanwhile. */
     private older = Infinity;
     constructor(url: string, private options: RoomOptions = {}) {
@@ -161,9 +168,16 @@ export class OpenRoom {
     send = (body: string, id?: string) => this.client.send(body, id);
     /** Ends it. What waits to be sent is given up. **Call it when another user signs in,** and
      * open a new one. */
-    close = () => this.client.close();
+    close = () => {
+        this.stop.abort();
+        this.client.close();
+    };
     /** Joins again after `signed-out` or `ended`. */
-    connect = () => this.client.connect();
+    connect = () => {
+        if (this.stop.signal.aborted)
+            this.stop = new AbortController();
+        this.client.connect();
+    };
     private set(change: Partial<RoomView>) {
         this.view = { ...this.view, ...change };
         for (const changed of [...this.listeners])
@@ -175,8 +189,10 @@ export class OpenRoom {
     /** The last messages from before the join. What fails here is told, and the page goes on
      * without them. */
     private async before(history: string, head: Position) {
-        const recent = Math.min(256, this.options.recent ?? 50);
-        if (!recent || head.n === 0)
+        const recent = Math.min(256, this.options.recent ?? 50), { signal } = this.stop;
+        // An edge that knew no head let the client fetch the messages itself: those are shown.
+        const first = this.view.messages[0]?.n ?? Infinity, to = Math.min(head.n, first - 1);
+        if (to <= head.n - recent || to === 0)
             return;
         try {
             const found: RoomMessage[] = [];
@@ -184,15 +200,15 @@ export class OpenRoom {
                 const url = new URL(history);
                 url.searchParams.set("after", `${head.e}.${after}`);
                 url.searchParams.set("limit", String(recent));
-                const answer = await (this.options.fetch ?? fetch)(url.href);
+                const answer = await (this.options.fetch ?? fetch)(url.href, { signal });
                 if (!answer.ok)
                     throw Error(`history answered ${answer.status}`);
                 const page = await answer.json() as History;
                 for (const { position, at, id, body } of page.messages)
-                    if (position.n <= head.n)
+                    if (position.n <= to)
                         found.push({ key: `${position.e}.${position.n}`, ...position, at, id, body });
                 const last = page.messages[page.messages.length - 1];
-                more = page.more && !!last && last.position.n < head.n && last.position.n > after;
+                more = page.more && !!last && last.position.n < to && last.position.n > after;
                 after = last?.position.n ?? after;
             }
             // Those that came since the join are after all of these.
@@ -201,7 +217,10 @@ export class OpenRoom {
                 this.show([...older, ...this.view.messages]);
         }
         catch (e) {
-            this.options.onError?.(e);
+            if (signal.aborted)
+                this.joined = false;
+            else
+                this.options.onError?.(e);
         }
     }
 }

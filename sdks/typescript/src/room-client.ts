@@ -17,6 +17,8 @@ export type Frame = {
     /** Set when an edge woken from hibernation announces where its stream
      * starts to a socket already open: the epoch's base, as in an `m` frame. */
     b?: number;
+    /** `null` from an edge that has had no push yet, as one that has just started in a quiet
+     * room: the client asks the history, a new one from its beginning. */
     n: number | null;
 } | {
     t: "behind";

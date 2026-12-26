@@ -527,8 +527,10 @@ import { live } from "@wasmkeep/sdk/browser";
 const page = live("/rooms/lobby", async () => show(await load()));   // yours; page.close() ends it
 ```
 
-- It loads at the start, after each change, and after an absence in which something may have been missed. Changes that come close together are
-  one load, and two loads never run at once.
+- It loads at the start, after each change, and each time that the page comes back to the room. Changes that come close
+  together are one load, and two loads never run at once.
+- It stops when the user is signed out. After a new sign-in of the same user call `page.connect()`; for another one
+  `page.close()`, and begin anew.
 - Every open page hears of a change at the same moment, and loads within a random 250 ms. For a room with thousands of
   pages give more: `{ spread: 5000 }`.
 - A load that throws is tried again after a pause that grows to 30 s.
@@ -548,15 +550,15 @@ Write a message into the page as text, never as HTML: another user wrote it.
 
 ```tsx
 import { useLive, useRoom } from "@wasmkeep/sdk/react";
-const { data, error, refresh } = useLive("/rooms/lobby", load, { user });
-const { messages, state, send } = useRoom("/rooms/lobby", { user });
+const { data, error, state, refresh, connect } = useLive("/rooms/lobby", load, { user });   // user: who is signed in
+const lobby = useRoom("/rooms/lobby", { user });                     // messages, state, send, connect
 ```
 
 - **Name the `user`.** When it changes, the room is closed and opened anew: nothing of the last user shows, and what
   still waited to be sent does not go out under the new name. Without React, call `close()` yourself when the user
   changes, and open a new one.
 - `state` is `ready` when the page is up to date. At `signed-out` and `ended` the page has stopped: let the user sign in
-  again.
+  again, then call `connect()`.
 - What waits to be sent is lost when the page is closed.
 
 The [React guide](build/react.md) builds a page with `useLive`, and
