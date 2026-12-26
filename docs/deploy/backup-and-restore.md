@@ -933,7 +933,12 @@ keeper says: its `check` can be clean although a part was put back, and its `rep
    the shards then take writes in the middle of a repair. So set it in the file, or stop every automatic deploy until
    the map is clean and the hold is lifted.
 
-   Wait 31 s after the deploy.
+   Wait 31 s after the deploy, also before a `repair` without a restore.
+   With 0.20.1, a `repair` sooner than that can leave a range that clients find nowhere: a change that it
+   cancelled reaches the map late, and the map then names a shard that does not serve the range. **No row is lost:** the
+   shard from before has them all. `check` says `unnamed N RANGE` beside `aside M RANGE`. Hold the map, wait 31 s, run
+   `check` **again under the hold**, and do what it says then: export, clear the rows aside of shard `M`, `repair`. Do not
+   accept a list of rows of shard `N` before that: both copies would be aside.
 2. **Restore,** one part or several, each to a moment after the last split or merge that it was in (the
    keeper's `status` lists the last 64):
 
