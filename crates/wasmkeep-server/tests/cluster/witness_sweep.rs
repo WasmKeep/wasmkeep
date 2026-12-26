@@ -20,8 +20,9 @@
 use super::*;
 
 /// The sweep's age on these nodes: past the 3 s a stop or a drain waits
-/// for a live tenure.
-const AGE: Duration = Duration::from_secs(4);
+/// for a live tenure, and past the start of a node, which waits as long as a lease
+/// lasts (6 s, [`patient`]) with its store open.
+const AGE: Duration = Duration::from_secs(10);
 
 impl Trio {
     /// Starts node `id` again over `data`, its witness store swept at

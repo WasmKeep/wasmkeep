@@ -150,14 +150,16 @@ async fn trio_configured(withheld: Option<&str>, sweep_age: Option<Duration>) ->
     trio_adjusted(withheld, sweep_age, |_| {}).await
 }
 
-/// For nodes that bear a machine that stands still for a second, or a disk that
+/// For nodes that bear a machine that stands still for three seconds, or a disk that
 /// does. A test that holds the uploads and expects a write to be answered is not
 /// about how fast a busy machine is, and with the usual settings of these suites the
 /// write under way then ended in `503`, as it should: after a second without its
 /// witness's answer, or with a bucket 2 s behind, only the bucket may answer; and
 /// after half a second without a heartbeat (three of 100 ms, and the skew) no node
 /// trusts another's certificate. For every node of a test, one started again too: how
-/// long a heartbeat counts is reckoned by who reads it.
+/// long a heartbeat counts is reckoned by who reads it. Written every 1.5 s, it counts
+/// for 4.6 s; and the lease, renewed with it, holds for 5.8 s: with the usual 3 s a stop
+/// of 2 s could end every hold.
 fn patient(config: &mut ActorConfig) {
     let cluster = config.cluster.as_mut().unwrap();
     let wait = Duration::from_secs(20);
@@ -165,7 +167,8 @@ fn patient(config: &mut ActorConfig) {
         answer: wait,
         backlog: wait,
     };
-    cluster.heartbeat = Duration::from_secs(1);
+    cluster.heartbeat = Duration::from_millis(1_500);
+    cluster.lease = LeaseConfig::new(6_000, 200, 200, 100).unwrap();
 }
 
 /// [`trio_configured`], `adjust` applied last to each node's configuration.
@@ -200,7 +203,7 @@ async fn trio_on(
     let mut nodes = Vec::new();
     let mut flaky = Vec::new();
     let mut dirs = Vec::new();
-    for id in ["a", "b", "c"] {
+    let start = async |id: &'static str| {
         let f = Arc::new(Flaky::new(
             Arc::clone(&shared),
             Arc::new(AtomicBool::new(false)),
@@ -229,6 +232,12 @@ async fn trio_on(
             },
         )
         .await;
+        (node, f, dir)
+    };
+    // Each waits as long as a lease lasts: the two later ones together.
+    let first = start("a").await;
+    let (second, third) = tokio::join!(start("b"), start("c"));
+    for (node, f, dir) in [first, second, third] {
         nodes.push(node);
         flaky.push(f);
         dirs.push(dir);
@@ -342,28 +351,101 @@ async fn backlog_on_a(t: &Trio, to: u32) {
         );
     }
     assert!(t.flaky[0].held_wal_puts.load(Ordering::SeqCst) > 0);
+    stand_still();
 }
 
-/// The machine stands still for a second while writes are acknowledged on the
+/// Where a pause of the machine does most harm: writes are on the witness alone, and
+/// nothing was killed yet. With `WASMKEEP_TEST_STILL_MS` the whole process is stopped
+/// there for so long, from outside; without it, as in CI, nothing happens.
+#[cfg(unix)]
+fn stand_still() {
+    let Ok(ms) = std::env::var("WASMKEEP_TEST_STILL_MS") else {
+        return;
+    };
+    let stops = Stops::watch();
+    let (me, ms) = (std::process::id(), ms.parse::<u64>().unwrap());
+    let script = format!(
+        "kill -STOP {me}; sleep {}; kill -CONT {me}",
+        ms as f64 / 1e3
+    );
+    let done = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .status();
+    assert!(done.unwrap().success());
+    assert!(
+        stops.longest_ms() >= ms * 9 / 10,
+        "{} ms",
+        stops.longest_ms()
+    );
+}
+
+#[cfg(not(unix))]
+fn stand_still() {}
+
+/// From now on `node` cannot take `x` over, whatever it is asked and whoever it finds
+/// dead, until [`kill_both`] is done: the bucket refuses its write of the record.
+fn keep_from_taking(t: &Trio, node: &str) {
+    let mut refused = t.flaky[t.index(node)].fail_puts_of.lock().unwrap();
+    *refused = Some(test_key(Family::Owners, "t/x"));
+}
+
+/// Kills `a` and its witness, and returns once `other`, kept from taking `x` over since
+/// before the writes, finds both dead. A witness that is only cut off from the bucket
+/// still answers: whoever finds the owner dead first gets its writes, as it should, and
+/// loses nothing. So the order is held, and is the worst there is: the witness is the
+/// last to be heard of.
+async fn kill_both(t: &Trio, witness: &str, other: &str) {
+    use object_store::ObjectStoreExt as _;
+    let heard = async |node: &str| {
+        let key = StorePath::from(format!("nodes/{node}"));
+        let body = t.shared.get(&key).await.unwrap().bytes().await.unwrap();
+        wasmkeep_cluster::node_lease::NodeLeaseObject::decode(&body)
+            .unwrap()
+            .written_at_ms
+    };
+    t.kill("a");
+    let last = heard("a").await;
+    eventually("the witness is heard of a second after a", async || {
+        heard(witness).await > last + 1_000
+    })
+    .await;
+    t.kill(witness);
+    // By the fence that `other` alone can still write: a node's lease lasts longer than
+    // its heartbeat counts ([`patient`]).
+    eventually("both are found dead", async || {
+        ["a", witness]
+            .iter()
+            .all(|dead| !logged(&["fenced a node", &format!(" node={dead} ")]).is_empty())
+    })
+    .await;
+    let rec = record(&t.shared).await.unwrap();
+    assert_eq!(rec.generation, 1, "taken over meanwhile: {rec:?}");
+    *t.flaky[t.index(other)].fail_puts_of.lock().unwrap() = None;
+}
+
+/// The machine stands still for three seconds while writes are acknowledged on the
 /// witness: with these nodes' patience each is answered all the same, so no test
 /// that holds the uploads blames the node for it. (With the default, the write
 /// under way has no answer after a second, and then only the held bucket has one.)
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_machine_that_stands_still_for_a_second_fails_no_test_of_these() {
+async fn a_machine_that_stands_still_for_seconds_fails_no_test_of_these() {
     if !over_tls() {
         return;
     }
     let t = trio().await;
     owned_by_a(&t).await;
-    backlog_on_a(&t, 2).await;
+    // Not by `backlog_on_a`: this test has its own stop, and one alone.
+    t.flaky[0].hold_wal_puts.send_replace(true);
+    write_on_a(&t, 2).await;
     let stops = Stops::watch();
     // Stopped and continued from outside: nothing here runs meanwhile.
     let me = std::process::id();
     let mut still = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "sleep 0.3; kill -STOP {me}; sleep 1.3; kill -CONT {me}"
+            "sleep 0.3; kill -STOP {me}; sleep 3; kill -CONT {me}"
         ))
         .spawn()
         .unwrap();
@@ -372,7 +454,7 @@ async fn a_machine_that_stands_still_for_a_second_fails_no_test_of_these() {
         n += 1;
         write_on_a(&t, n).await;
     }
-    assert!(stops.longest_ms() >= 1_000, "{} ms", stops.longest_ms());
+    assert!(stops.longest_ms() >= 2_700, "{} ms", stops.longest_ms());
     assert!(t.flaky[0].held_wal_puts.load(Ordering::SeqCst) > 0);
 }
 
@@ -794,20 +876,15 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
     }
     let mut t = trio().await;
     let (witness, other) = owned_by_a(&t).await;
+    keep_from_taking(&t, other);
     backlog_on_a(&t, 3).await;
-    t.kill(witness);
-    t.kill("a");
+    kill_both(&t, witness, other).await;
     // The third node waits: it acquires, cannot reach the witness, and
     // releases keeping the tail (503 meanwhile, never served).
     let started = std::time::Instant::now();
     loop {
         let r = poll_get(t.node(other).addr, PATH).await;
-        // `a` may still serve until its lease runs out; never the taker.
-        assert!(
-            !(r.status == 200 && r.node.as_deref() == Some(other)),
-            "served without the witness: {}",
-            r.body
-        );
+        assert_ne!(r.status, 200, "served without the witness: {}", r.body);
         let rec = record(&t.shared).await.unwrap();
         if r.status == 503 && rec.holder.is_none() && rec.generation >= 2 {
             assert_eq!(

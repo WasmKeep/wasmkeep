@@ -9,7 +9,7 @@ use object_store::ObjectStoreExt as _;
 /// How long a tenure is quiet before its witness looks, on these nodes.
 const OWED: Duration = Duration::from_secs(1);
 /// By when its writes are in the bucket: the look, twice in that time, the
-/// owner's lease run out (3 s and its grace), and tries in between that came
+/// owner's lease run out (6 s and its grace), and tries in between that came
 /// too early, each a wait twice as long as the one before.
 const HOME: Duration = Duration::from_secs(30);
 
