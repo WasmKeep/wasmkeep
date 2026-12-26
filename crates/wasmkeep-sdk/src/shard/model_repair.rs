@@ -496,6 +496,17 @@ impl World {
     /// not count a restore, one with shards of an older SDK, and one in which a part was
     /// put back while the repair ran. `WASMKEEP_SHARD_KINDS=1` prints what it met.
     fn has_a_server(&self, report: &Report, context: &str) {
+        // At its number or above, the target would call the change that waits ended, and
+        // its source would set the only good rows aside.
+        for l in &report.lines {
+            if let Line::Blocked { shard, op } = l {
+                let ended = report.shards[*shard as usize].as_ref().unwrap().ended;
+                assert!(
+                    ended < *op,
+                    "ENDED AT THE TARGET: {l}, ended {ended}: {context}"
+                );
+            }
+        }
         let film = FILM.with_borrow_mut(Option::take);
         let calls = CALLS.with_borrow_mut(Option::take);
         let commits = COMMITS.with_borrow_mut(Option::take);
