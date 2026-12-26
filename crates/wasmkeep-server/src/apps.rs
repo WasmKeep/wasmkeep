@@ -658,6 +658,32 @@ impl AppRef {
         Ok(true)
     }
 
+    /// The nodes whose lease of this app is still there and whose version is below what
+    /// [`Self::recreate`] raised the floor to, each with its version: one that waits for
+    /// the app to come back would be kept out of it, and nothing else says so, since no
+    /// node of a deleted app is live.
+    ///
+    /// # Errors
+    /// The bucket.
+    pub async fn left_below_the_floor(&self) -> Result<Option<String>, DeployError> {
+        use wasmkeep_cluster::upgrade;
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&self.store),
+            self.prefix.clone(),
+        );
+        let lowest = upgrade::lowest_floor().map_err(DeployError::Refused)?;
+        let served = self.name();
+        // Stopped or not, all of them.
+        let older = upgrade::older_nodes(&keys, &served, lowest, "", 0, 0)
+            .await
+            .map_err(bucket)?;
+        let named: Vec<_> = [older.not_stopped, older.stopped]
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok((!named.is_empty()).then(|| named.join(", ")))
+    }
+
     /// The bucket stamps (`Last-Modified`) of the heartbeats of the nodes
     /// that serve `served`, never the times the nodes wrote in them by
     /// their own clocks.

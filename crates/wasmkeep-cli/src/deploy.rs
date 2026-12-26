@@ -466,6 +466,13 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             .map_err(named)?
     {
         println!("{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew");
+        // The app is there again: a bucket that does not answer this stops nothing.
+        if let Ok(Some(older)) = rt.block_on(app_ref.left_below_the_floor()) {
+            eprintln!(
+                "warning: these nodes had the app before and are of an older version than it takes \
+                 now: {older}. One that still runs does not serve it again until it is upgraded"
+            );
+        }
     }
     let deployed = if args.rollback {
         rt.block_on(app_ref.rollback_lifting(args.allow_reopen, &lift_hold))

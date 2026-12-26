@@ -1803,7 +1803,9 @@ pub enum Born {
 
 /// The lowest floor that a node of this version starts on beside other nodes of the
 /// app ([`floor_from_below`]): the minor version before this one, and never below
-/// [`floor::OLDEST`], which stays when a release removes no reader.
+/// [`floor::OLDEST`], which stays when a release removes no reader. A major version has
+/// none before it ([`Minor::previous`]): before 1.0, `floor_from_below` and this have to
+/// say which 0.x comes before.
 ///
 /// # Errors
 /// This build has no minor version ([`this_minor`]).

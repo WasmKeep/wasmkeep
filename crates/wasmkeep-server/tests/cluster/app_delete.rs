@@ -358,6 +358,9 @@ async fn an_app_too_old_to_start_is_deleted_and_created_again() {
             floor::encode(super::floor_before()),
             "{left:?} {leases}"
         );
+        // The nodes that are kept out by it are named.
+        let kept_out = app.left_below_the_floor().await.unwrap();
+        assert_eq!(kept_out.is_some_and(|k| k.contains("gone")), leases);
         // Nobody writes a floor twice, nor lowers one.
         assert!(!app.recreate(Duration::ZERO).await.unwrap());
         deploy(&store).await.unwrap();
