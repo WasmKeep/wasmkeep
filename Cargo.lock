@@ -4057,6 +4057,7 @@ dependencies = [
  "parquet",
  "pin-project-lite",
  "postgres-protocol",
+ "quick-xml",
  "rcgen",
  "reqwest",
  "ring",

@@ -42,6 +42,8 @@ wasmkeep-cluster.workspace = true
 # cloud-base: the `signer` trait presigned links take (ADR 0030); already enabled in the tree by the CLI's aws.
 object_store = { workspace = true, features = ["cloud-base"] }
 sha2.workspace = true
+# The S3 connector's two XML answers (a listing, an error); already in the tree through object_store.
+quick-xml = "=0.41.0"
 ring.workspace = true
 zeroize.workspace = true
 tokio-tungstenite.workspace = true
@@ -81,6 +83,8 @@ socket2.workspace = true
 wasmkeep-server = { path = ".", features = ["test-hooks"] }
 parquet.workspace = true
 wasmkeep-cli = { path = "../wasmkeep-cli" }
+# The S3 connector's signatures against another signer's; already in the tree through the CLI.
+object_store = { workspace = true, features = ["aws"] }
 clap.workspace = true
 tracing-subscriber.workspace = true
 tokio-tungstenite = { workspace = true, features = ["connect"] }

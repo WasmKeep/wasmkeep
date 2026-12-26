@@ -84,6 +84,8 @@ cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-cli --loc
   --test actor_list --test state_keys --test sealed_readers --test sealed_backup --test serve_project
 
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --test cluster --locked -E 'test(::s3_)'
+# The connector's own client, on an app's bucket.
+cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --lib --locked -E 'test(/connect::s3::tests::s3_/)'
 
 # Policies, last and one at a time: moto then checks every request of its
 # server.

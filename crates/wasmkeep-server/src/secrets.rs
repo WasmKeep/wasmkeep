@@ -857,7 +857,7 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
 
 /// The host and port of a URL's authority (after any `user@`): a name or
 /// an IP literal (IPv6 in brackets), and a port of 1 to 65535 if given.
-fn host_and_port<'a>(
+pub(crate) fn host_and_port<'a>(
     host: &'a str,
     refuse: &dyn Fn(&str) -> SecretsError,
 ) -> Result<(&'a str, Option<u16>), SecretsError> {
@@ -1169,7 +1169,7 @@ fn parse_nats_url(binding: &str, rest: &str, plain: bool) -> Result<ConnectionUr
 
 /// `part` percent-decoded, or `None` if an escape is malformed, the result
 /// is not UTF-8, or it holds a NUL or another control character.
-fn decoded(part: &str) -> Option<String> {
+pub(crate) fn decoded(part: &str) -> Option<String> {
     let bytes = part.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

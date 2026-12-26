@@ -1,0 +1,31 @@
+# A key, as JSON, and how it is written in a path; or why it is refused. The prefix is `in/`.
+"a.txt"  in/a.txt
+"a//b"  in/a//b
+"/a"  in//a
+"folder/"  in/folder/
+"//"  in///
+"a?b=c"  in/a%3Fb%3Dc
+"a#b"  in/a%23b
+"100%"  in/100%25
+"a%2Fb"  in/a%252Fb
+"a+b c"  in/a%2Bb%20c
+"a\\b"  in/a%5Cb
+"a&b=c;d,e:f@g$h!i*j'k(l)"  in/a%26b%3Dc%3Bd%2Ce%3Af%40g%24h%21i%2Aj%27k%28l%29
+"-._~"  in/-._~
+"\"<>[]{}|^`"  in/%22%3C%3E%5B%5D%7B%7D%7C%5E%60
+"été/東京"  in/%C3%A9t%C3%A9/%E6%9D%B1%E4%BA%AC
+"é"  in/e%CC%81
+"a\nb"  in/a%0Ab
+"b\tc\u007f"  in/b%09c%7F
+"..."  in/...
+"a..b/.c/d."  in/a..b/.c/d.
+".. "  in/..%20
+"%2e%2e/x"  in/%252e%252e/x
+""  refused: the key is empty
+"."  refused: the key has `.` or `..` between slashes
+".."  refused: the key has `.` or `..` between slashes
+"../other"  refused: the key has `.` or `..` between slashes
+"a/../../other"  refused: the key has `.` or `..` between slashes
+"a/./b"  refused: the key has `.` or `..` between slashes
+"a/.."  refused: the key has `.` or `..` between slashes
+"a\u0000b"  refused: the key has a NUL in it
