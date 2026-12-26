@@ -585,7 +585,7 @@ measurements and the full list.
 
 `@wasmkeep/sdk/test-kit` runs your project on a real node, in Node's test runner or another, and
 kills the node before or after a save of an actor that you name: `TestApp.start`, `nodeDies`,
-`fetchUntilAnswered`, and `everyDeath`, which tries each. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.21.0/docs/build/testing.md).
+`fetchUntilAnswered`, and `everyDeath`, which tries each. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/build/testing.md).
 
 ## Type-checking your actor
 

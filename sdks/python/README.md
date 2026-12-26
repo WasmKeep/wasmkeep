@@ -381,7 +381,7 @@ is a whole one.
 `wasmkeep.test_kit` runs your project on a real node, in unittest, pytest or another, and kills
 the node before or after a save of an actor that you name: `TestApp`, `node_dies`,
 `send_until_answered`, and `every_death`, which tries each. It is for your machine, not for a
-component. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.21.0/docs/build/testing.md).
+component. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/build/testing.md).
 
 ## From a clone
 
