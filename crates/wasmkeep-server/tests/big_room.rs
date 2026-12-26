@@ -729,3 +729,28 @@ async fn typescript_big_room_history_page_fuel() {
 async fn typescript_big_room_history_page_fuel_starlingmonkey() {
     history_fuel("-starlingmonkey").await;
 }
+
+/// A file that an older checkout left is not taken for a component that the
+/// folder's build makes.
+#[test]
+fn an_old_component_is_told_from_a_built_one() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    for (file, made) in [
+        ("ts-big-room/room.wasm", true),
+        ("ts-big-room/room-starlingmonkey.wasm", true),
+        ("ts-big-room/directory.wasm", false),
+        ("ts-sharded-kv/app.wasm", true),
+        ("ts-sharded-kv/kv.wasm", false),
+        ("go-sharded-kv/app.wasm", true),
+        (
+            "../crates/wasmkeep-server/tests/guests/ts-released/mapped-0.19.0.wasm",
+            true,
+        ),
+        (
+            "../crates/wasmkeep-server/tests/guests/go-fetch/go_fetch-std.wasm",
+            true,
+        ),
+    ] {
+        assert_eq!(skips::is_made_there(&root.join(file)), made, "{file}");
+    }
+}

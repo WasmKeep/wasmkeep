@@ -458,6 +458,21 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             let waits = |c: &ChangeView| c.source && c.peer == me;
             v.change.as_ref().is_some_and(waits)
         });
+        // Its cancel goes on once the target has dropped its copy, and one that has opened
+        // refuses. The map gives the range to this source: the target's rows go aside, and
+        // that ends the change there.
+        if keeps_open(names, report, n, map)
+            && let Some(t) = names.shard_number(&c.peer)
+        {
+            let (lo, hi) = span;
+            steps.push(RepairStep::Aside {
+                shard: t,
+                lo,
+                hi,
+                op,
+            });
+            continue;
+        }
         let how = match c.step.as_str() {
             // The directory was put back, and the map gives the range to this source
             // again. Its target takes no copy, so it would not hear that; and it need not
@@ -1394,7 +1409,8 @@ mod node_side {
                     Adopt::Cancel if c.step == Phase::Committed => match ask(env, c.lo, c.hi)? {
                         Says::Mine(_) => cancel_closed(env, &mut c, now, "repair")?,
                         Says::Unknown | Says::Pending { .. } => return reply(503, NO_KEEPER),
-                        Says::Part(_) | Says::Others(_) => {}
+                        // Another's: it goes on as it was.
+                        Says::Part(_) | Says::Others(_) => return flushed(env, "adopted"),
                     },
                     _ if after => {}
                     Adopt::Commit if matches!(c.step, Phase::Closed | Phase::Sealed) => {
@@ -1461,6 +1477,25 @@ pub(crate) trait RepairIo {
     fn plan(&mut self, names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         plan(names, report)
     }
+}
+/// Whether shard `n` cancels a change whose target has opened the range and serves it,
+/// though the map gives all of it to `n`.
+fn keeps_open(names: &Names, report: &Report, n: u64, map: &Map) -> bool {
+    let view = |n: u64| report.shards.get(n as usize).and_then(Option::as_ref);
+    let change = view(n).and_then(|v| v.change.as_ref());
+    let Some(c) = change.filter(|c| c.source && c.step == "cancelling") else {
+        return false;
+    };
+    let target = names.shard_number(&c.peer).and_then(view);
+    let (me, span) = (names.shard(n), (c.lo, c.hi));
+    let mut over = map.entries.iter().filter(|e| overlaps((e.lo, e.hi), span));
+    over.all(|e| e.target == me)
+        && target.is_some_and(|t| {
+            let row = t.change.as_ref();
+            let open = |t: &ChangeView| !t.source && t.op == c.op && t.step == "open";
+            let serves = |r: &RangeView| r.state == State::Serving && overlaps((r.lo, r.hi), span);
+            row.is_some_and(open) && t.ranges.iter().any(serves)
+        })
 }
 /// Whether a change the repair started or took over is still running: a
 /// source's change of the kind `move`.
@@ -1775,7 +1810,13 @@ fn rounds(
                 Err(e) => return Err(e),
             }
         }
-        if confirmed && !hopeless && repairing(&report) && !foreign && !stuck {
+        // Nor on a cancel whose target serves the range still: the plan has a step for that.
+        let refused = report.map.as_ref().is_some_and(|map| {
+            let mut all = 0..report.shards.len() as u64;
+            all.any(|n| keeps_open(names, &report, n, map))
+        });
+        let waits = !foreign && !stuck && !refused;
+        if confirmed && !hopeless && repairing(&report) && waits {
             if !io.wait() {
                 let waits = match super::restore::older(names, &report) {
                     Some(why) => format!("repair is moving a range, and cannot end: {why}"),

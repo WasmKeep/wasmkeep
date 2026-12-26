@@ -1278,7 +1278,7 @@ fn accepted_vectors() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 48);
+    assert_eq!(seen, 49);
 }
 /// Rows aside keep a change out, and no repair brings that on. It takes its other steps
 /// all the same, once, and then ends: here the target has a row left of an older change.

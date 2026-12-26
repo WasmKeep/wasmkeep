@@ -52,6 +52,8 @@ apart|1|held 0.18 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:
 # before 0.20 cancels no change that late
 apart|1|held 0.20 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 committed!:3:8000000000000000-max:1;held 0.20 8000000000000000-max:aside:0:4:39|0-max:0|-|raise op=3 shard=2;adopt 0 3 cancel
 apart|1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 committed!:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39|0-max:0|-|raise op=3 shard=2;adopt 0 3 committed 1
+# a cancel whose target serves the range against the map: its rows go aside, and it ends
+apart|1|held 0.20 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 cancelling:3:8000000000000000-max:1;held 0.18 8000000000000000-max:serving:2:4:39 open:3:8000000000000000-max:0|0-max:0|-|raise op=3 shard=2;aside 1 8000000000000000-max end 3
 # the map's shard brings nothing: the target of a split, put back beside an older map
 left|1|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:serving:2:4:41|0-max:0|unconfirmed|1 8000000000000000-max 0
 # a change that goes on brings its rows

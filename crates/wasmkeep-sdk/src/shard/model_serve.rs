@@ -3178,6 +3178,106 @@ fn a_source_that_the_map_names_again_serves_though_its_target_had_opened() {
         assert_eq!(aside, b"after it had opened", "{context}");
     }
 }
+/// The target is put back too, to when it had opened and taken a write: its range goes
+/// aside once the keeper answers, by itself, and its row says "open" still. It refuses the
+/// source's cancel for that, and the source serves all the same, since the map gives it
+/// the range. The operator has seen that write before.
+#[test]
+fn a_source_that_the_map_names_again_serves_though_its_target_says_open() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = committed(Fate::LostAfter);
+    let live = restored_with(small(), 7, frames.last().unwrap(), &[]);
+    let key = live.held_by("kv/m.1").into_keys().next().unwrap();
+    writes(&live, "kv/m.1", &key, "after it had opened");
+    live.ctx("kv/m.1", true).flush().unwrap();
+    let now = live.frame();
+    for keeper in [false, true] {
+        let mut back = vec![("directory", &frames[0]), ("kv/m.1", &now)];
+        back.extend(keeper.then_some((KEEPER, &frames[0])));
+        let w = restored_with(small(), 7, &now, &back);
+        let rows = w.held_by("kv/m.0");
+        w.set_hold(Some("m"));
+        let list = super::repairs::listed(&w, &[]).expect("a write that the map leaves behind");
+        let seen = |n: &crate::shard::newer::Newer| {
+            n.shard == 1 && n.named == 0 && n.keys.iter().any(|k| k.key == key)
+        };
+        assert!(list.iter().any(seen), "{list:?}");
+        let r = super::repairs::repair_once(&w).unwrap();
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+        let context = format!("keeper back {keeper}: {lines:?} after {steps:?}");
+        w.set_hold(None);
+        runs_all(&w, 80);
+        assert!(all_served(&w), "{context}");
+        let has = w.held_by("kv/m.0");
+        assert!(rows.keys().all(|k| has.contains_key(k)), "{context}");
+        let aside = &w.held_by("kv/m.1")[&key].1;
+        assert_eq!(aside, b"after it had opened", "{context}");
+        // Nothing of the change is left: the next split can come.
+        let left = [0, 1].map(|n| w.change_row(&shard(n)).is_some());
+        assert_eq!((left, w.keeper_busy()), ([false; 2], false), "{context}");
+    }
+}
+/// The same, and then the target is put back once more, on a node that does not tell it
+/// so: it goes on as it was, and serves. Its row says "open" as before. The map names the
+/// source, which asks for its word, and does not serve beside it. (Once the source serves,
+/// nothing keeps such a target from it: no shard asks another then.)
+#[test]
+fn a_source_does_not_serve_beside_a_target_that_does_not_know_of_its_restore() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = committed(Fate::LostAfter);
+    let live = restored_with(small(), 7, frames.last().unwrap(), &[]);
+    let now = live.frame();
+    let copy = now.buckets["kv/m.1"].clone();
+    let swapped = std::rc::Rc::new(Cell::new(0));
+    for after in 0..5 {
+        let back = [("directory", &frames[0]), ("kv/m.1", &now)];
+        let w = restored_with(small(), 7, &now, &back);
+        let (mut n, copy, swapped) = (0, copy.clone(), swapped.clone());
+        MEANWHILE.with_borrow_mut(|m| {
+            *m = Some(Box::new(move |w: &World| {
+                let confirmed = w.report(Some(SHARDS - 1)).keeper.unwrap();
+                n += u32::from(!confirmed.unconfirmed);
+                if n == after + 1 && !serves_point(w, &shard(0), PART) {
+                    swapped.set(swapped.get() + 1);
+                    let own = w.incarnation("kv/m.1").caller.unwrap().to_string();
+                    let mut a = w.actors["kv/m.1"].borrow_mut();
+                    a.conn = restore(&copy);
+                    let q = "UPDATE wasmkeep_shard_life SET own = ?1";
+                    a.conn.execute(q, [own]).unwrap();
+                    a.bucket = snapshot(&a.conn);
+                }
+            }));
+        });
+        w.set_hold(Some("m"));
+        let mut io = super::repairs::io_of(&w);
+        let accepted = super::repairs::listed(&w, &[]).unwrap_or_default();
+        let _ = crate::shard::repair::run(&Names::new("kv", "m"), &mut io, &accepted);
+        MEANWHILE.with_borrow_mut(|m| *m = None);
+        w.set_hold(None);
+        for _ in 0..80 {
+            let Some((at, name)) = w.next_alarm() else {
+                break;
+            };
+            w.now.set(w.now.get().max(at) + 7);
+            w.fire(&name);
+            let both = [0, 1].map(|n| serves_point(&w, &shard(n), PART));
+            assert_ne!(both, [true; 2], "after {after}: {:?}", io.steps);
+        }
+        // `check` says which shard serves what the map gives another, and a repair ends it.
+        let r = w.report(Some(SHARDS - 1));
+        if serves_point(&w, &shard(1), PART) {
+            let told = |l: &Line| matches!(l, Line::Unnamed { shard: 1, .. });
+            assert!(!r.clean() && r.lines.iter().any(told), "{:?}", r.lines);
+            let r = super::repairs::repair_once(&w).unwrap();
+            w.set_hold(None);
+            runs_all(&w, 80);
+            let served = all_served(&w) && !serves_point(&w, &shard(1), PART);
+            assert!(served, "{:?}", r.lines);
+        }
+    }
+    assert!(swapped.get() > 2, "{}", swapped.get());
+}
 /// The mirror of it: the source is put back to a moment before its fence, and the target
 /// has keys that were made since. The newest of each key is on some shard at the end, and
 /// somebody serves the range, or a line says what is in the way.
