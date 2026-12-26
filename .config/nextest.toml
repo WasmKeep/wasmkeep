@@ -233,6 +233,21 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 filter = 'package(wasmkeep-cli) & test(/^backup::tests::(sealed_restore|parallel)::/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+[[profile.default.overrides]]
+# Moves and waits that last as long as the leases and rules they wait for:
+# load_rule_event_after_the_look_ends_the_move_busy took 102 s of its two
+# minutes on a hosted runner. Ended after four if one hangs.
+filter = '(binary(cluster) | binary(cluster_over_tls)) & test(/(^|::)(load_moves|drain_waits|restore_wait)::/)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+# The todo front in each language, started once for each of its parts; the
+# StarlingMonkey one is a component of 13 MB, compiled in a debug build: 111 s
+# on a hosted runner, then past two minutes on another. Ended after four if
+# it hangs.
+filter = 'binary(=todo_front)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 # Pull requests (ci.yml). The cluster suite is compiled twice, plain and
 # over mutual TLS (tests/cluster_over_tls.rs); the TLS copy differs only
 # where nodes talk to each other. A pull request runs it without the

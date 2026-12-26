@@ -53,7 +53,8 @@ fn built(file: &str) -> Option<PathBuf> {
     skips::is_built(&wasm).then_some(wasm)
 }
 
-fn start_front(front: &Path, tokens: Option<&str>) -> Server {
+/// `cache`: the compiled components, for each start of a test.
+fn start_front(front: &Path, tokens: Option<&str>, cache: &Path) -> Server {
     let todos = prebuilt::guest("examples/todo-front/todos", "todo_todos");
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
@@ -64,7 +65,7 @@ fn start_front(front: &Path, tokens: Option<&str>) -> Server {
         .arg("--data-dir")
         .arg(dir.path().join("data"))
         .arg("--cache-dir")
-        .arg(dir.path().join("cache"))
+        .arg(cache)
         // Bound by the server, read from its log: a port picked here could
         // be another test's by then (support/mod.rs).
         .args(["--listen", "127.0.0.1:0"])
@@ -174,10 +175,14 @@ fn bearer(token: &str) -> String {
 
 /// Everything that is asked of a todo front, whatever language it is in.
 fn does_it_all(front: &Path) {
+    // A front that brings an engine takes 20 s to compile on a runner, and is started
+    // six times here.
+    let cache = tempfile::tempdir().unwrap();
+    let cache = cache.path();
     let tokens = format!("alice:{ALICE},bob:{BOB}");
-    signs_in_and_reaches_the_internal_actor(&start_front(front, Some(&tokens)));
-    hands_a_live_socket_to_the_users_list(&start_front(front, Some(&tokens)));
-    without_tokens_nobody_signs_in(front);
+    signs_in_and_reaches_the_internal_actor(&start_front(front, Some(&tokens), cache));
+    hands_a_live_socket_to_the_users_list(&start_front(front, Some(&tokens), cache));
+    without_tokens_nobody_signs_in(front, cache);
 }
 
 #[test]
@@ -377,9 +382,9 @@ fn hands_a_live_socket_to_the_users_list(server: &Server) {
     assert_eq!(text_frame(&mut live), "{\"count\":0}");
 }
 
-fn without_tokens_nobody_signs_in(front: &Path) {
+fn without_tokens_nobody_signs_in(front: &Path, cache: &Path) {
     for tokens in [None, Some(""), Some("alice:short"), Some("alice")] {
-        let server = start_front(front, tokens);
+        let server = start_front(front, tokens, cache);
         let (status, _) = request(server.addr, "GET", "/api/todos", &bearer("short"), "").unwrap();
         assert_eq!(status, 401, "{tokens:?}");
         let (status, _) = request(server.addr, "GET", "/api/todos", &bearer(ALICE), "").unwrap();
