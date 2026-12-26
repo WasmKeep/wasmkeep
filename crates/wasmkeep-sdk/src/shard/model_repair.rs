@@ -810,7 +810,9 @@ impl RepairIo for Io<'_> {
             .w
             .deliver(DRIVER, KEEPER, "accept-exactly", &w.finish())
         {
-            Ok((200, _)) => Ok(()),
+            // As the host's: a keeper before 0.20 keeps no list.
+            Ok((200 | 404, _)) => Ok(()),
+            Err(e) if e == "404" => Ok(()),
             r => Err(Error::Call(format!("accept: {r:?}"))),
         }
     }
@@ -1112,6 +1114,8 @@ pub(super) fn repair_and_lift(w: &World) -> String {
 /// [`repair_and_lift`]; `rows`: every row it takes must be served after it at
 /// a higher version, which holds where clients deleted nothing.
 pub(super) fn repair_checked(w: &World, rows: bool) -> String {
+    // A client took it away, and the source its old copy since.
+    let deleted = |k: &Vec<u8>, v: u64| w.deletes.borrow().get(k).is_some_and(|d| *d >= v);
     for round in 0..4 {
         let before = w.rows();
         for _ in 0..2_000 {
@@ -1127,7 +1131,7 @@ pub(super) fn repair_checked(w: &World, rows: bool) -> String {
         let after = w.rows();
         let gone = before
             .difference(&after)
-            .filter(|(k, _, v)| served.get(k).is_none_or(|s| s < v))
+            .filter(|(k, _, v)| served.get(k).is_none_or(|s| s < v) && !deleted(k, *v))
             .count();
         if rows && gone > 0 {
             return format!("LOST {gone} rows after lift {round}");
@@ -1150,7 +1154,7 @@ pub(super) fn repair_checked(w: &World, rows: bool) -> String {
         let after = w.rows();
         let gone = before
             .difference(&after)
-            .filter(|(k, _, v)| served.get(k).is_none_or(|s| s < v))
+            .filter(|(k, _, v)| served.get(k).is_none_or(|s| s < v) && !deleted(k, *v))
             .count();
         if rows && gone > 0 {
             return format!("LOST {gone} rows in repair {round}");
