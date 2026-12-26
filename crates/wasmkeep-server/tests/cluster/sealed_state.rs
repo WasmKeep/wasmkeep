@@ -1110,7 +1110,6 @@ async fn a_node_that_begins_half_way_is_let_in_by_one_that_serves_the_app() {
     says(&store, "a", None).await;
     write(&a.0, "2").await;
     drop((a, b));
-    // At once: the last heartbeat of `b`, which served the app, is still there.
     let a = start("a", &on_a).await;
     says(&store, "a", Some("half-way")).await;
     stays_shut(&[&a.0]).await;

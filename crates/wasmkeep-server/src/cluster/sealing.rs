@@ -176,6 +176,8 @@ struct Known {
     standing: Standing<String>,
     /// The data keys opened, by number.
     held: BTreeMap<u64, Arc<DataKey>>,
+    /// The floor had a mark, and at the last look none.
+    unmarked_once: bool,
     /// The file that keeps the furthest line was read.
     seen_read: bool,
     /// When the last read that said something began, and whether it was whole.
@@ -405,6 +407,7 @@ impl Sealing {
                     stale_ms: u64::try_from(config.stale_after.as_millis()).unwrap_or(u64::MAX),
                 }),
                 held: BTreeMap::new(),
+                unmarked_once: false,
                 seen_read: false,
                 began: None,
                 whole: false,
@@ -678,7 +681,9 @@ impl Sealing {
     /// This node read in the app's upgrade floor that the app is, or was about
     /// to be, sealed. Also in a build that lets no app be sealed: it then looks.
     pub(super) fn marked_in_floor(&self) {
-        self.known().standing.mark();
+        let mut known = self.known();
+        known.unmarked_once = false;
+        known.standing.mark();
     }
 
     fn marked(&self) -> bool {
@@ -967,10 +972,10 @@ impl Sealing {
         let found = within(self.attempt, 1, self.keys.marked()).await?;
         match found {
             Marked::Sealed => self.marked_in_floor(),
-            Marked::Never => self.known().standing.unmark(),
+            Marked::Never if self.is_unmarked() => {}
             // It says no less than before.
-            Marked::Unclear if self.marked() => return Ok(Some(Marked::Sealed)),
-            Marked::Unclear => {}
+            _ if self.marked() => return Ok(Some(Marked::Sealed)),
+            _ => {}
         }
         Ok(Some(found))
     }
@@ -994,16 +999,31 @@ impl Sealing {
                 }
                 Err(_) => false,
             };
-        if !plain
-            || within(self.attempt, 1, self.keys.marked())
-                .await
-                .map_err(says)?
-                != Marked::Never
-        {
+        if !plain {
             return Ok(floor);
         }
-        self.known().standing.unmark();
-        Ok(None)
+        match within(self.attempt, 1, self.keys.marked()).await {
+            Ok(Marked::Never) if self.is_unmarked() => Ok(None),
+            Ok(Marked::Never) => Ok(floor),
+            Ok(_) => {
+                self.known().unmarked_once = false;
+                Ok(floor)
+            }
+            Err(e) => Err(says(e)),
+        }
+    }
+
+    /// The floor was read just now, and has no mark. That it had one counts until this is so
+    /// twice in a row: `state give-up-sealing` puts the mark back at once if the app was
+    /// encrypted while it ran.
+    fn is_unmarked(&self) -> bool {
+        let mut known = self.known();
+        if known.standing.marked() && !std::mem::replace(&mut known.unmarked_once, true) {
+            return false;
+        }
+        known.unmarked_once = false;
+        known.standing.unmark();
+        true
     }
 
     /// The reason of a read that said nothing.

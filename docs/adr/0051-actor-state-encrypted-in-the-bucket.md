@@ -1624,17 +1624,18 @@ the floor.
   only if the line once said `sealed`.
 - **A node** that finds the mark gone forgets it and serves the app: beside a `current` of
   `none` or `unused`, and where it may not read `current` and the floor alone told it. For
-  that it reads the floor each time it asks. That gives nothing away: whoever takes the line
+  that it reads the floor each time it asks, and it is gone only if two looks in a row find it
+  so. That gives nothing away: whoever takes the line
   off by hand deceives a fresh node already (below).
 - **Beside a `state seal`,** which marks the floor before its line and once more after it: the
   command reads `current` right before it takes the mark off, and again after, whatever came
-  of its write, and puts the mark back unless that says `unused`. If it cannot, its error says
-  that the mark may be off, and `state status` names an encrypted app without one; `state seal`
+  of its write, and puts the mark back unless that says `unused`. If it cannot, or if its write
+  failed and may still land, its error says that the mark may be off, and `state status` names an encrypted app without one; `state seal`
   again puts it back.
 - **What is left:** both at once, and one of them killed between its two steps, or its write on
   its way for longer than it waits. And while the mark is off for a moment, a node that begins
-  just then and may not read `current` serves the app in the clear until it asks again, some
-  seconds later.
+  just then and may not read `current` never saw the mark: it serves the app in the clear until
+  it looks again, for up to a minute.
 
 **A line that is lost is put back** by `state seal` on an app that is sealed
 already, by an authentic `current`. It asks no node first: the one that needs the

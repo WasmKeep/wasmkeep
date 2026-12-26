@@ -1999,6 +1999,48 @@ async fn giving_up_looks_once_more_after_it_read_the_history() {
     assert!(seen >= 4, "{seen}");
 }
 
+/// The write that takes the mark off fails, and may still be on its way: whatever is there
+/// by then, it says so. And a restore that is asked for while the history is read is seen
+/// before that write.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_failed_may_still_take_the_mark_off() {
+    let (app, sealed) = half_way().await;
+    let root = StateRoot::new("prod", "acme", "shop");
+    let request = root.bucket_key(
+        wasmkeep_cluster::state_root::Family::Restores,
+        "cart/78/0123456789abcdef",
+    );
+    let (mut unsure, mut pending) = (0, 0);
+    for nth in 0..40 {
+        for restore in [false, true] {
+            let raced = raced(&app, |plan| {
+                plan.at = nth;
+                plan.objects.push(match restore {
+                    true => (StorePath::from(request.as_str()), b"x".to_vec()),
+                    false => (app.path(CURRENT), sealed.clone()),
+                });
+                plan.forbids = Some(("PUT", "prod/formats/"));
+            })
+            .await;
+            let store = Arc::new(Meanwhile(Arc::clone(&raced)));
+            let operator = Operator::new(store, "prod", "acme", "shop").with_built(NEXT);
+            let said = operator.give_up().await.unwrap_err();
+            if raced.denied.lock().unwrap().is_some() {
+                assert!(
+                    matches!(said, OperateError::MarkMayBeOff(_)),
+                    "{nth}: {said}"
+                );
+                unsure += 1;
+            } else if restore {
+                assert!(matches!(said, OperateError::RestoresPending(_)), "{said}");
+                pending += 1;
+            }
+        }
+    }
+    // Before the history is read, and while it is: its list, and each of its objects.
+    assert!(unsure > 0 && pending >= 8, "{unsure}, {pending}");
+}
+
 /// It cannot say what became of the mark: then it says so, and what to run.
 #[tokio::test(start_paused = true)]
 async fn giving_up_without_an_answer_says_that_the_mark_may_be_gone() {
@@ -2063,6 +2105,9 @@ async fn an_app_is_not_given_up_beside_a_restore_or_what_else_is_encrypted() {
         "control/asks/",
     )
     .await;
+    // Nobody can say what that is.
+    let ask = "prod/control/asks/acme/shop/0123456789abcdef";
+    not(ask, b"{", "cannot be read").await;
     assert!(operator.give_up().await.unwrap());
 }
 

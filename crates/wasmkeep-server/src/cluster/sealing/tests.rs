@@ -827,6 +827,24 @@ async fn a_node_bears_a_line_out_only_while_it_serves_the_app_by_it() {
     assert_eq!(word(&begins).serves_by(), None);
 }
 
+/// The mark goes. That it is gone counts only once it is so twice in a row: the command
+/// that takes it off puts it back at once if the app was encrypted meanwhile.
+async fn given_up(app: &App, node: &Sealing) {
+    for _ in 0..2 {
+        app.unmark().await;
+        again(node, 1).await;
+        refused(node.gate(1).await);
+        app.keys.mark_for_tests().await;
+        again(node, 1).await;
+        refused(node.gate(1).await);
+    }
+    app.unmark().await;
+    for _ in 0..2 {
+        again(node, 1).await;
+    }
+    node.gate(1).await.unwrap();
+}
+
 /// Encrypting the app was given up: a node that refused it for the mark in its floor serves
 /// it again, by itself. One that is told by more than that mark does not.
 #[tokio::test]
@@ -840,9 +858,7 @@ async fn a_node_serves_an_app_again_that_is_encrypted_no_more() {
         node.marked_in_floor();
         app.keys.mark_for_tests().await;
         refused(node.gate(1).await);
-        app.unmark().await;
-        again(&node, 1).await;
-        node.gate(1).await.unwrap();
+        given_up(&app, &node).await;
         assert_eq!(node.encrypts(), Some(false), "none: {none}");
     }
     // One that may not read the line, and refused the app for the mark alone.
@@ -852,9 +868,7 @@ async fn a_node_serves_an_app_again_that_is_encrypted_no_more() {
     let node = app.node();
     node.marked_in_floor();
     refused(node.gate(1).await);
-    app.unmark().await;
-    again(&node, 1).await;
-    node.gate(1).await.unwrap();
+    given_up(&app, &node).await;
     assert_eq!(node.encrypts(), Some(false));
     // All of the keys gone, and the mark with them: it saw the mark, and nothing explains it.
     let app = App::sealed(Use::Sealed).await;

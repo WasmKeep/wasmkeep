@@ -59,8 +59,8 @@ pub(crate) enum StateCommand {
     /// app's upgrade floor, a node that starts may refuse the app. This takes that mark off,
     /// and those nodes serve the app again by themselves. Only while nothing is encrypted: it
     /// reads the first bytes of all of the app's history, and asks what each live node saw. Not
-    /// beside a restore, nor while a `state seal` runs. Backups are not looked at: one is
-    /// encrypted only if the app was.
+    /// beside a restore. Do not run it while a `state seal` runs. Backups are not looked at:
+    /// one is encrypted only if the app was.
     /// An app that is encrypted stays so, for good. Without `--yes` it only looks, and exits
     /// with 2.
     #[command(hide = !STATE_SEALING_BUILT)]

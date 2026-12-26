@@ -700,14 +700,26 @@ impl Operator {
         }
         // The one other place where something is: what its maps were asked, and answered.
         // However old it is.
-        let plain = |under: Option<u64>| under.is_none();
+        let any = std::cell::Cell::new(false);
+        let plain = |under: Option<u64>| {
+            any.set(any.get() || under.is_some());
+            under.is_none()
+        };
         let root = self.full_root();
         let (sealed, _) = crate::asks::refused_by(self.store.as_ref(), &root, plain, 0)
             .await
             .map_err(crate::state_keys::bucket("read", "control/asks/"))?;
         if let Some(at) = sealed.first() {
-            let why = format!("one of its maps was asked something in {at}, not in the clear");
-            return Err(OperateError::Encrypted(why));
+            return Err(match any.get() {
+                true => OperateError::Encrypted(format!(
+                    "what one of its maps was asked is encrypted: {at}"
+                )),
+                false => OperateError::App(format!(
+                    "what a map was asked, or answered, cannot be read, so nobody can say whether \
+                     it is encrypted: {at}. Once no `map check` and no `map repair` runs, delete \
+                     it, and run this again. Nothing written"
+                )),
+            });
         }
         Ok(true)
     }
@@ -724,6 +736,8 @@ impl Operator {
             return Ok(false);
         }
         // The history took its time: a `state seal` may have gone to its end meanwhile.
+        // Or somebody asked for a restore.
+        self.check_none_pending().await?;
         self.check_still_unused().await?;
         let unmarked = self.keys.unmark().await;
         // Whatever came of that, for a write that is told as failed may be done: unless the
@@ -743,9 +757,12 @@ impl Operator {
             tokio::time::sleep(Duration::from_secs(1)).await;
             back = self.keys.mark().await;
         }
-        match back {
-            Ok(()) => Err(why),
-            Err(e) => Err(OperateError::MarkMayBeOff(format!("{why}; and {e}"))),
+        match (back, unmarked) {
+            (Ok(()), Ok(())) => Err(why),
+            // It is there now. What takes it off may still be on its way.
+            (Err(e), _) | (Ok(()), Err(e)) => {
+                Err(OperateError::MarkMayBeOff(format!("{why}; and {e}")))
+            }
         }
     }
 
