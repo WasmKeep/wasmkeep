@@ -111,29 +111,115 @@ test("each death is a run; a stall is not the app's fault", async () => {
   await assert.rejects(everyDeath("p", async () => {}), /saved nothing/);
 });
 
+// ---- what every SDK's kit is asked, with one list of what comes of it (sdks/test-kit-story.txt)
+
 const orders = "/actor/orders/main";
 // The bundle runs in a directory of its own; npm test, in the package's.
 const project = join(process.cwd(), "../../examples/orders");
+const story = readFileSync(join(process.cwd(), "../test-kit-story.txt"), "utf8");
+const onARealNode = { skip: !real && "WASMKEEP_BIN names no wasmkeep" };
 
-test("an order is kept once wherever the node dies", { skip: !real && "WASMKEEP_BIN names no wasmkeep" }, async () => {
-  process.env.WASMKEEP_BIN = real;
-  const headers = { "idempotency-key": "k1" };
-  const order = (app: TestApp, init: RequestInit = { headers }) => app.fetch(orders, { method: "POST", body: "tea", ...init });
-  const list = async (app: TestApp) => (await app.fetch(orders)).text();
-  {
-    await using app = await TestApp.start(project);
-    await app.nodeDies({ after: "save", actor: "orders/main" });
-    await assert.rejects(order(app));
-    assert.equal(await list(app), "tea\n");
-    assert.equal((await order(app)).status, 200);
-    assert.equal(await list(app), "tea\n");
-    assert.equal(await app.deaths(), 1);
+/** What came, line by line; the same again is noted once. */
+class Told {
+  #lines: string[] = [];
+  note(line: string) {
+    if (this.#lines.at(-1) !== line) this.#lines.push(line);
   }
-  const until = async (app: TestApp, init: RequestInit = { headers }) => {
-    await app.fetchUntilAnswered(orders, { method: "POST", body: "tea", ...init });
-    assert.equal(await list(app), "tea\n");
+  is(name: string) {
+    const part = story.split(`\n[${name}]\n`)[1].split("\n\n")[0].trimEnd();
+    assert.equal(this.#lines.join("\n"), part, name);
+    this.#lines = [];
+  }
+}
+
+const post = (body: string, key?: string) => ({ method: "POST", body, headers: key ? { "idempotency-key": key } : undefined });
+const list = async (app: TestApp) => (await (await app.fetchUntilAnswered(orders)).text()).trimEnd().replaceAll("\n", ",");
+const answered = (sent: Promise<unknown>) => sent.then(() => "an answer", () => "no answer");
+/** What a promise says as it fails. */
+const failure = async (failing: Promise<unknown>) => {
+  const said = await failing.then(() => "nothing: it passed", (e: Error) => e.message);
+  return said.replace(/^everyDeath: /, "");
+};
+
+test("without the command", async () => {
+  process.env.WASMKEEP_BIN = "/nowhere/wasmkeep";
+  const told = new Told();
+  told.note(`fails: ${(await failure(TestApp.start(project))).split(" (here")[0]}`);
+  told.is("without the command");
+});
+
+test("an order sent again", onARealNode, async () => {
+  process.env.WASMKEEP_BIN = real;
+  const told = new Told();
+  await using app = await TestApp.start(project);
+  await app.nodeDies({ after: "save", actor: "orders/main" });
+  told.note(`after-save: ${await answered(app.fetch(orders, post("tea", "k1")))}`);
+  told.note(`orders: ${await list(app)}`);
+  told.note(`sent again: ${(await app.fetch(orders, post("tea", "k1"))).status}`);
+  told.note(`orders: ${await list(app)}`);
+  await app.nodeDies({ before: "save", actor: "orders/main" });
+  told.note(`before-save: ${await answered(app.fetch(orders, post("milk")))}`);
+  told.note(`orders: ${await list(app)}`);
+  await app.nodeDiesNow();
+  told.note(`deaths: ${await app.deaths()}`);
+  told.is("an order sent again");
+});
+
+test("a death that does not come", onARealNode, async () => {
+  process.env.WASMKEEP_BIN = real;
+  const told = new Told();
+  const unused = async () => {
+    await using app = await TestApp.start(project, { values: { A: "x=y" }, serve: ["--no-alarms"] });
+    const refused = await failure(app.nodeDies({ after: "save", actor: "x/y" }));
+    told.note(`refused: ${refused.split(" in ")[0]}`);
+    await app.nodeDies({ after: "save", actor: "orders/other" });
+    told.note(`sent: ${(await app.fetchUntilAnswered(orders, post("tea"))).status}`);
   };
-  await everyDeath(project, (app) => until(app));
-  // Without its key, one of the deaths leaves two.
-  await assert.rejects(everyDeath(project, (app) => until(app, {})), /tea\\ntea\\n/);
+  told.note(`fails: ${await failure(unused())}`);
+  told.is("a death that does not come");
+});
+
+test("every death, with a key and without", onARealNode, async () => {
+  process.env.WASMKEEP_BIN = real;
+  const told = new Told();
+  const oneOrder = (key?: string) => {
+    let died = 0;
+    return async (app: TestApp) => {
+      await app.fetchUntilAnswered(orders, post("tea", key));
+      const [all, now] = [await list(app), await app.deaths()];
+      told.note(`${now > died ? "a" : "no"} death: ${all}`);
+      died = now;
+      assert.equal(all, "tea");
+    };
+  };
+  await everyDeath(project, oneOrder("k1"));
+  told.note("passes");
+  told.is("every death, with a key");
+
+  const plain = console.error;
+  let where = "";
+  console.error = (line: string) => void (where = line.replace(/^everyDeath: /, ""));
+  try {
+    await assert.rejects(everyDeath(project, oneOrder()), /tea,tea/);
+  } finally {
+    console.error = plain;
+  }
+  told.note("fails");
+  told.is("every death, without a key");
+  told.note(where);
+  told.is("where it was");
+});
+
+test("every death of a test that proves nothing", onARealNode, async () => {
+  process.env.WASMKEEP_BIN = real;
+  const told = new Told();
+  told.note(`fails: ${await failure(everyDeath(project, async () => {}))}`);
+  told.is("every death, nothing saved");
+  let runs = 0;
+  const more = everyDeath(project, async (app) => {
+    runs++;
+    for (let i = 0; i < runs; i++) await app.fetchUntilAnswered(orders, post("tea"));
+  });
+  told.note(`fails: ${await failure(more)}`);
+  told.is("every death, otherwise each time");
 });
