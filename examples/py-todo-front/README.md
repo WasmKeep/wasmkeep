@@ -26,5 +26,5 @@ curl -H "Authorization: Bearer $token" localhost:8080/api/team                  
 websocat -H "Authorization: Bearer $token" ws://localhost:8080/api/live          # {"count":1}, then each change
 ```
 
-A front runs for every request, and Python is the slowest of the languages at
-it: [which one to take](../../docs/languages.md#which-language-for-a-front).
+A front starts anew for every request, and of the languages Python takes the most
+CPU for it: [which one to take](../../docs/languages.md#which-language-for-a-front).

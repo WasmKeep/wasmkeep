@@ -292,13 +292,26 @@ or Python, and calls actors in any language. Each request gets a new instance of
 so what a language needs to start is paid on **every** request, where an actor pays
 it once and stays:
 
-- **Rust** starts at once: take it for a busy front.
-- **Go** starts its runtime each time, which is little: it is good for a busy front
-  too.
-- **TypeScript** on QuickJS, the default, starts its engine from a snapshot, and
-  is a good choice for most. StarlingMonkey is larger and takes longer.
-- **Python** starts CPython, which costs the most of all: right for a small app,
-  whose front and actors you want in one language.
+| The todo app's front | CPU for each request, answered alone | CPU, signed in, with a call to an actor | Component |
+| --- | --- | --- | --- |
+| Rust | 0.02 ms | 0.02 ms | 0.1 MB |
+| TypeScript (QuickJS, the default) | 0.3 ms | 0.3 ms | 1.8 MB |
+| Go (standard) | 0.5 ms | 0.4 ms | 4.9 MB |
+| TypeScript (StarlingMonkey) | 0.7 ms | 1.1 ms | 13.3 MB |
+| Python | 1.5 ms | 2.2 ms | 18.7 MB |
+
+Means of 3,000 requests, one after another, on an AMD Ryzen 9 7950X that did other
+work too ([the file](../bench/results/2026-12-26-461118d0-fronts.csv),
+[how to run it](../bench/README.md)). A second run was within a third of these.
+TinyGo is not measured yet.
+
+- **Rust** for a busy front: what it takes to start cannot be seen.
+- **TypeScript** on QuickJS, or **Go**, for most: some two thousand requests a second
+  for each core, by the CPU alone. TypeScript has a smaller start here, and Go is
+  faster once it computes something.
+- **Python** for a small app whose front and actors you want in one language: a few
+  hundred requests a second for each core. Nothing of it comes near the 50 ms of CPU
+  that a request may take.
 
 A front mostly routes and checks who asks, so it is short, and it is easy to write
 again in another language: the actors and their data stay. The same todo app's
