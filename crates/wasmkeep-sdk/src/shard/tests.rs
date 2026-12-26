@@ -1250,9 +1250,10 @@ fn accepted_vectors() {
             seen += 1;
             continue;
         }
-        if p[0] == "apart" {
+        if p[0].starts_with("apart") {
             let names = Names::new("kv", "m");
-            let report = report_of(&names, p[1], p[2], p[3]);
+            let mut report = report_of(&names, p[1], p[2], p[3]);
+            report.keeper.as_mut().unwrap().sdk = if p[0] == "apart" { 20 } else { 0 };
             let one = |s: &str| {
                 let (a, b) = s.split_once('>').unwrap();
                 (a.parse().unwrap(), b.parse().unwrap())
@@ -1277,7 +1278,7 @@ fn accepted_vectors() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 44);
+    assert_eq!(seen, 46);
 }
 /// Which shard has something that which other lacks.
 struct Differs(Vec<(u64, u64)>);

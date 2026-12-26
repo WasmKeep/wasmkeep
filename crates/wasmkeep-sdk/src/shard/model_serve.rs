@@ -3110,85 +3110,174 @@ fn a_source_that_only_lacks_rows_loses_none() {
 /// done the source keeps the only good rows behind its fence, `check` says `blocked`, and
 /// nothing opens the range: not when the hold is lifted, nor if the keeper was put back
 /// too and knows nothing of the change. Then the merge ends.
+///
+/// Meanwhile a third shard asks to merge into that target, and the target to split. If one
+/// of them ran, its end would have the target forget the change that waits, and its source
+/// set the only good rows aside.
 #[test]
 fn a_change_waits_for_the_rows_that_its_target_kept() {
     WHOLE.with_borrow_mut(|w| *w = None);
-    let film = film(700, Second::Back);
-    let live = |f: &Frame| restored_with(small(), 7, f, &[]);
-    let fenced = |f: &&Frame| {
-        let row = live(f).change_row("kv/m.1");
-        let peer = |c: &change::ChangeRow| c.peer.as_deref() == Some("kv/m.0");
-        row.is_some_and(|c| peer(&c) && matches!(c.step, Step::Closed | Step::Sealed))
-    };
-    let had = |f: &&Frame| {
-        let ranges = node::ranges_in(&mut live(f).ctx("kv/m.0", true)).unwrap().0;
-        let over = |r: &crate::shard::Range| r.hi.is_none_or(|h| h > HALF);
-        ranges
-            .iter()
-            .any(|r| over(r) && r.state != crate::shard::State::Incoming)
-    };
-    let mut met = 0;
-    for now in film.frames.iter().filter(fenced) {
-        let map = live(now).map();
-        if map.entries.iter().any(|e| e.target != "kv/m.0") {
-            continue;
-        }
-        let before = film.frames.iter().take_while(|f| !std::ptr::eq(*f, now));
-        let then: Vec<_> = before.filter(had).step_by(7).collect();
-        for (then, keeper) in then.iter().flat_map(|f| [(*f, false), (*f, true)]) {
-            let mut back = vec![("kv/m.0", then)];
-            back.extend(keeper.then_some((KEEPER, then)));
-            let w = restored_with(small(), 7, now, &back);
-            let rows = w.held_by("kv/m.1");
-            let r = super::repairs::repair_once(&w).unwrap();
-            let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
-            let steps = super::repairs::STEPS.with_borrow(Clone::clone);
-            let context = format!("keeper back {keeper}: {lines:?} after {steps:?}");
-            if all_served(&w) {
-                continue;
-            }
-            met += 1;
-            assert!(
-                lines.iter().any(|l| l.starts_with("blocked 0")),
-                "{context}"
-            );
-            assert!(!r.clean(), "{context}");
-            w.set_hold(None);
-            runs_all(&w, 80);
-            assert_eq!(w.held_by("kv/m.1"), rows, "{context}");
-            assert!(
-                w.change_row("kv/m.1").is_some() && !all_served(&w),
-                "{context}"
-            );
-            // Nor does its target split: it does not serve what the map gives it.
-            let mut b = Writer::default();
-            let kind = Kind::Split { at: HALF / 2 };
-            change::Ask {
-                lo: 0,
-                hi: None,
-                kind,
-            }
-            .encode(&mut b);
-            let ask = w.deliver(DRIVER, "kv/m.0", "start", &b.finish());
-            runs_all(&w, 80);
-            assert_eq!(ask.unwrap().0, 409, "{context}");
-            assert_eq!(w.held_by("kv/m.1"), rows, "{context}");
-            assert!(
-                w.change_row("kv/m.1").is_some() && !all_served(&w),
-                "{context}"
-            );
-            w.set_hold(Some("m"));
-            super::repairs::drops_aside(&w, 0, HALF);
-            w.set_hold(None);
-            runs_all(&w, 80);
-            assert!(all_served(&w), "{context}");
-            let end = w.held_by("kv/m.0");
-            let kept =
-                |(k, (_, v)): (&Vec<u8>, &(u64, Vec<u8>))| end.get(k).is_some_and(|e| e.1 == *v);
-            assert!(rows.iter().all(kept), "{context}");
+    let mut met = BTreeMap::new();
+    for frames in [film(700, Second::Back).frames, three_entries()] {
+        for (at, now) in frames.iter().enumerate() {
+            waits_for_rows(&frames[..at], now, &mut met);
         }
     }
-    assert!(met > 2, "{met}");
+    eprintln!("WAITED {met:?}");
+    let third = |(entries, _): &&(usize, bool)| *entries > 1;
+    assert!(
+        met.keys().any(|k| third(&k)) && met.values().sum::<u32>() > 4,
+        "{met:?}"
+    );
+}
+/// Three entries, of shards 0, 2 and 1. The last of them has given its upper part away in
+/// a split, and gets it back in a merge.
+fn three_entries() -> Vec<Frame> {
+    let mut r = Run::new(700, small());
+    faults_off_but(&r.w, Box::new(|_, _, _, _| Fate::Deliver));
+    // Each upload is a moment: the map holds a merge before its source hears of it.
+    FILM.with_borrow_mut(|f| *f = Some(Vec::new()));
+    let merge = Kind::Merge {
+        keep: directory::Keep::Left,
+    };
+    for (lo, kind) in [
+        (0, Kind::Split { at: HALF }),
+        (0, Kind::Split { at: HALF / 2 }),
+        (HALF, Kind::Split { at: PART }),
+        (PART, merge),
+        // Of this one only its target is left, further on.
+        (0, Kind::Split { at: HALF / 4 }),
+    ] {
+        r.start(lo, kind).unwrap();
+        assert!(r.go(5_000, 0));
+        r.go(3, 9);
+    }
+    FILM.with_borrow_mut(|f| f.take().unwrap())
+}
+/// A keeper that was put back has granted another change beside the one that waits, as one
+/// without this rule could. The target of that one is left over, with the higher number.
+/// The keeper takes the one that waits all the same.
+#[test]
+fn the_keeper_takes_the_change_that_waits_and_not_a_later_leftover() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = three_entries();
+    let live = |f: &Frame| restored_with(small(), 7, f, &[]);
+    let is = |f: &Frame, n: u64, side: Side, op: u64, steps: &[Step]| {
+        let row = live(f).change_row(&shard(n));
+        row.is_some_and(|c| c.side == side && c.op == Some(op) && steps.contains(&c.step))
+    };
+    let named = |f: &Frame| live(f).map().lookup(PART).unwrap().target == shard(1);
+    let fenced = [Step::Closed, Step::Sealed];
+    let now = |f: &&Frame| is(f, 3, Side::Source, 4, &fenced) && named(f);
+    let now = frames.iter().find(now).unwrap();
+    let later = |f: &&Frame| is(f, 4, Side::Target, 5, &[Step::Incoming]);
+    let later = frames.iter().find(later).unwrap();
+    let mut both = now.clone();
+    both.buckets
+        .insert(shard(4), later.buckets[&shard(4)].clone());
+    // It served all of its range then, and had it whole.
+    let had: Vec<_> = frames.iter().take_while(|f| f.now < now.now).collect();
+    let mut had = had
+        .into_iter()
+        .filter(|f| serves_point(&live(f), &shard(1), PART));
+    for then in [had.next().unwrap(), had.next_back().unwrap()] {
+        let back = [("kv/m.1", then), (KEEPER, then)];
+        let w = restored_with(small(), 7, &both, &back);
+        assert_eq!(w.change_row(&shard(4)).unwrap().op, Some(5));
+        let r = super::repairs::repair_once(&w).unwrap();
+        let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        assert!(
+            lines.iter().any(|l| l == "blocked 1 4"),
+            "{lines:?} after {steps:?}"
+        );
+        let current = r.keeper.as_ref().unwrap().current.as_ref();
+        assert_eq!(current.map(|g| g.op), Some(4), "{lines:?} after {steps:?}");
+    }
+}
+fn waits_for_rows(before: &[Frame], now: &Frame, met: &mut BTreeMap<(usize, bool), u32>) {
+    let live = |f: &Frame| restored_with(small(), 7, f, &[]);
+    let w = live(now);
+    let fenced = |n: u64| {
+        let c = w.change_row(&shard(n))?;
+        let named = w.map().lookup(c.lo).unwrap().target == *c.peer.as_ref()?;
+        let fenced = matches!(c.step, Step::Closed | Step::Sealed | Step::Committed);
+        (c.side == Side::Source && fenced && named).then_some((n, c))
+    };
+    let Some((n, change)) = (0..SHARDS).find_map(fenced) else {
+        return;
+    };
+    let (source, target) = (shard(n), change.peer.unwrap());
+    let to = Names::new("kv", "m").shard_number(&target).unwrap();
+    let had = |f: &&Frame| {
+        let ranges = node::ranges_in(&mut live(f).ctx(&target, true)).unwrap().0;
+        let over = |r: &crate::shard::Range| r.hi.is_none_or(|h| h > change.lo);
+        let mut ranges = ranges.iter().filter(|r| over(r));
+        ranges.any(|r| r.state != crate::shard::State::Incoming)
+    };
+    let then: Vec<_> = before.iter().filter(had).collect();
+    let then: Vec<_> = then.iter().step_by(then.len() / 3 + 1).copied().collect();
+    for (then, keeper) in then.iter().flat_map(|f| [(*f, false), (*f, true)]) {
+        let mut back = vec![(&*target, then)];
+        back.extend(keeper.then_some((KEEPER, then)));
+        let w = restored_with(small(), 7, now, &back);
+        let rows = w.held_by(&source);
+        let r = super::repairs::repair_once(&w).unwrap();
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+        let context = format!("keeper back {keeper}: {lines:?} after {steps:?}");
+        if serves_point(&w, &target, change.lo) {
+            continue;
+        }
+        let blocked = format!("blocked {to}");
+        assert!(lines.iter().any(|l| l.starts_with(&blocked)), "{context}");
+        assert!(!r.clean(), "{context}");
+        // The next step is the operator's: another repair would do nothing.
+        let advice = crate::shard::advice::advice(&Names::new("kv", "m"), &r);
+        let next = advice.last().unwrap();
+        assert!(next.contains("Admin::clear_aside("), "{next}: {context}");
+        w.set_hold(None);
+        runs_all(&w, 80);
+        let whole = |when: &str| {
+            assert_eq!(w.held_by(&source), rows, "{when}: {context}");
+            let served = serves_point(&w, &target, change.lo);
+            assert!(
+                w.change_row(&source).is_some() && !served,
+                "{when}: {context}"
+            );
+        };
+        whole("lifted");
+        let entries = w.map().entries;
+        *met.entry((entries.len(), keeper)).or_default() += 1;
+        for e in &entries {
+            let keep = |keep| Kind::Merge { keep };
+            let at = e.lo + e.hi.map_or(u64::MAX - e.lo, |h| h - e.lo) / 2;
+            let (left, right) = (keep(directory::Keep::Left), keep(directory::Keep::Right));
+            for kind in [left, right, Kind::Split { at }] {
+                let mut b = Writer::default();
+                let (lo, hi) = (e.lo, e.hi);
+                change::Ask { lo, hi, kind }.encode(&mut b);
+                let _ = w.deliver(DRIVER, &e.target, "start", &b.finish());
+                runs_all(&w, 80);
+                whole(&format!("asked by {} from {lo:x}", e.target));
+            }
+        }
+        assert_eq!(w.map().entries, entries, "{context}");
+        w.set_hold(Some("m"));
+        super::repairs::drops_aside(&w, to, change.lo);
+        w.set_hold(None);
+        runs_all(&w, 80);
+        assert!(serves_point(&w, &target, change.lo), "{context}");
+        let end = w.held_by(&target);
+        let moved = |k: &[u8]| {
+            let p = directory::point(k);
+            change.lo <= p && change.hi.is_none_or(|h| p < h)
+        };
+        let kept = |(k, (_, v)): (&Vec<u8>, &(u64, Vec<u8>))| {
+            !moved(k) || end.get(k).is_some_and(|e| e.1 == *v)
+        };
+        assert!(rows.iter().all(kept), "{context}");
+    }
 }
 /// The directory alone is put back to before a split, and both shards have the same rows
 /// yet: no row differs. The repair would take the range from the shard that serves it by
@@ -3827,6 +3916,7 @@ fn a_raise_says_that_the_directory_has_no_map() {
             directory: read.keeper.as_ref().unwrap().directory.clone(),
             keeper: None,
             runs: None,
+            takes: None,
         }),
     };
     *w.dir.borrow_mut() = None;

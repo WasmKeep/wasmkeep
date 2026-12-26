@@ -404,7 +404,13 @@ fn raise<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, 
         k.next_op = k.next_op.max(env.now_ms());
     }
     k.next_shard = k.next_shard.max(raise.shard);
+    let read = raise.read.as_ref();
+    let takes = read.and_then(|r| Some((r.runs.as_ref()?, r.takes.as_deref()?, r.map)));
+    let now = env.now_ms();
     transaction(env, false, |db| {
+        if let Some((open, life, version)) = takes {
+            take(db, &mut k, open, (life, version), now)?;
+        }
         save(db, &k)?;
         confirmed.map_or(Ok(()), |(v, d)| super::life::confirm(db, v, &d))
     })?;
@@ -439,6 +445,58 @@ fn accepted(db: &mut dyn Db) -> Result<Vec<super::newer::Newer>, Error> {
 }
 /// A repair's step: ends the grant whose source has no change (the source
 /// was put back before it), as its `end` would.
+/// The state of a change that a repair had this keeper take over ([`take`]), as its
+/// `status` says it.
+pub(crate) const TAKEN: &str = "taken";
+/// A keeper that was put back takes a change for its own that the map holds and a source
+/// still drives: every other one is `busy` until that ends, as it was before. Not if it
+/// is in another: a repair ends that first, and raises again.
+fn take(
+    db: &mut dyn Db,
+    k: &mut Keeper,
+    open: &Open,
+    (life, version): (&str, u64),
+    now: u64,
+) -> Result<(), Error> {
+    if k.current.is_some() {
+        return Ok(());
+    }
+    if let Some(g) = grant_where(db, "op = ?1", &[i(open.op)])? {
+        // It ended here, by a repair that did not end it at its source.
+        if g.caller == open.source && g.target.as_ref() == Some(&open.target) {
+            db.exec(
+                "UPDATE wasmkeep_shard_grants SET state = 'committed', version = ?1, ended = NULL WHERE seq = ?2",
+                &[i(version), i(g.seq)],
+            )
+            .map_err(sql)?;
+            k.current = Some(g.seq);
+        }
+        return Ok(());
+    }
+    // A request that no shard makes, so that none gets this as its answer. No change of
+    // the map: it is made.
+    let request = i64::try_from(open.op).map_or(i64::MIN, |op| -op);
+    db.exec(
+        "INSERT INTO wasmkeep_shard_grants (request, caller, args, status, answer, op, state, target, version, begun) VALUES (?1, ?2, x'', 409, x'', ?3, 'committed', ?4, ?5, ?6)",
+        &[
+            Value::Integer(request),
+            Value::Text(open.source.clone()),
+            i(open.op),
+            Value::Text(open.target.clone()),
+            i(version),
+            i(now),
+        ],
+    )
+    .map_err(sql)?;
+    let g = grant_where(db, "op = ?1", &[i(open.op)])?.ok_or_else(corrupt)?;
+    k.current = Some(g.seq);
+    if !life.is_empty() {
+        let q = "INSERT OR REPLACE INTO wasmkeep_shard_grant_life (op, life) VALUES (?1, ?2)";
+        let life = Value::Text(life.into());
+        db.exec(q, &[i(open.op), life]).map_err(sql)?;
+    }
+    Ok(())
+}
 fn abandon<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let op = op_body(body)?;
     let Some(mut k) = load(env)? else {
@@ -886,7 +944,13 @@ fn commit<E: Env, D: Dir>(
     if k.current != Some(g.seq) {
         return Ok(reply(409, "stale: not the change in progress"));
     }
-    let change = g.change.ok_or_else(corrupt)?;
+    let Some(change) = g.change else {
+        // Taken over ([`take`]): the map holds it.
+        return match answered {
+            Some(answer) => flushed(env, answer),
+            None => Ok(reply(409, "stale: no change of the map")),
+        };
+    };
     // Answered before: the same, as long as the map holds the change. A
     // directory put back since has forgotten it, and the target would serve
     // what the map gives to the source: made again (0.19).
@@ -1400,7 +1464,8 @@ pub struct Granted {
     pub op: u64,
     pub source: String,
     pub target: String,
-    /// `granted`, `committed`, `failed` or `ended`.
+    /// `granted`, `committed`, `failed` or `ended`; `taken`: a repair had a keeper that
+    /// was put back take over a change that was running.
     pub state: String,
     pub begun: u64,
     pub ended: Option<u64>,
@@ -1618,7 +1683,7 @@ pub(crate) fn status_of(env: &mut dyn Db) -> Result<KeeperStatus, Error> {
     let k = load(env)?;
     let rows = env
         .query(
-            "SELECT op, caller, target, state, begun, ended, seq FROM wasmkeep_shard_grants WHERE op IS NOT NULL ORDER BY op DESC LIMIT ?1",
+            "SELECT op, caller, target, CASE WHEN request < 0 AND ended IS NULL THEN 'taken' ELSE state END, begun, ended, seq FROM wasmkeep_shard_grants WHERE op IS NOT NULL ORDER BY op DESC LIMIT ?1",
             &[i(LISTED)],
         )
         .map_err(sql)?;

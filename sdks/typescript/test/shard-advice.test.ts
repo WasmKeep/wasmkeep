@@ -128,6 +128,9 @@ test('what a repair read goes with raise, and a step names its shard', () => {
     const text = () => new TextDecoder().decode(r.bytes());
     assert.deepEqual([r.u64(), r.u64(), r.u64(), r.u64(), r.u64(), r.u64(), r.u64(), text(), text(), text(), text()], [6n, 2n, 7n, 1n, 4n, 8n, 0n, 'kv/m.0', 'kv/m.1', 'd.1', '']);
     assert(r.isEmpty());
+    // And the change that its source still drives, for the keeper to take over.
+    const read = { map: 7n, directory: 'd.1', keeper: undefined, runs };
+    assert.deepEqual(encodeRaise(6n, 2n, { ...read, takes: 's.0' }), Uint8Array.from([...encodeRaise(6n, 2n, read), ...new Writer().bytes(toBytes('s.0')).finish()]));
     const step: RepairStep = { kind: 'end-target', shard: 1n, op: 4n }, body = encodeStep(step, 's.2')!;
     assert.deepEqual(body, Uint8Array.from([...encodeStep(step)!, ...new Writer().bytes(toBytes('s.2')).finish()]));
     // A shard of before reads the step alone.
@@ -262,9 +265,11 @@ test('shared accepted vectors: which rows an operator has accepted', () => {
     });
     let seen = 0;
     for (const line of lines('accepted')) {
-        const p = line.split('|'), first = ['left', 'first', 'apart'].includes(p[0]) ? [] : ranges(p[1]);
-        if (p[0] === 'apart') {
-            const report = reportOf(p[1], p[2], p[3]), one = ranges('1 a.0 8-max 0 b.0 0 0 0 0 0,0 3 k.0 d.0 900')[0];
+        const p = line.split('|'), first = ['left', 'first', 'apart', 'apart-0.19'].includes(p[0]) ? [] : ranges(p[1]);
+        if (p[0].startsWith('apart')) {
+            const report = reportOf(p[1], p[2], p[3]);
+            report.keeper = { ...report.keeper!, sdk: p[0] === 'apart' ? 20n : undefined };
+            const one = ranges('1 a.0 8-max 0 b.0 0 0 0 0 0,0 3 k.0 d.0 900')[0];
             const io: RepairIo<Checked> = { report: () => report, wait: () => false, apply: () => { }, between: (_, a, b) => ({ ...one, gone: 3n, older: p[4].split(';').includes(`${a}>${b}`) ? 1n : 0n }) };
             assert.equal(keptApart(names, io, report, repairPlan(names, report)).map(stepText).join(';'), p[5], line);
         }
@@ -285,5 +290,5 @@ test('shared accepted vectors: which rows an operator has accepted', () => {
             assert.deepEqual(notAccepted(first, ranges(p[2]), ranges(p[3])), ranges(p[4]), line);
         seen++;
     }
-    assert.equal(seen, 44);
+    assert.equal(seen, 46);
 });

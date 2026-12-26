@@ -372,6 +372,13 @@ impl<'a> Advisor<'a> {
             } else {
                 ""
             };
+            // A keeper that has it for its own grants no other beside it.
+            let current = self.report.keeper.as_ref().and_then(|k| k.current.as_ref());
+            let others = if current.is_some_and(|g| g.op == *op) {
+                "the map makes no other split or merge"
+            } else {
+                "other splits and merges of the map can wait too"
+            };
             let hold = if held {
                 String::new()
             } else {
@@ -379,7 +386,7 @@ impl<'a> Advisor<'a> {
             };
             Some(format!(
                 "Change {op} brings {me} a range over which it keeps rows aside, and waits for \
-                 them to go. Until then {nobody}other splits and merges of the map can wait too. Those rows can hold writes that {source}, which brings the range, \
+                 them to go. Until then {nobody}{others}. Those rows can hold writes that {source}, which brings the range, \
                  does not have, if a restore took them from it. Next: export {me} (wasmkeep actor export), and keep the export. Then \
                  {hold}{}, which deletes them; lift the hold, and run check again. Once the \
                  change has ended, compare, and write again through the map each key that the \

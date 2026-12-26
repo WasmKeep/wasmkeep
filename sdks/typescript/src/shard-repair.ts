@@ -29,6 +29,8 @@ export interface Read {
     directory: string | undefined;
     keeper: string | undefined;
     runs: OpenChange | undefined;
+    /** Its source's life, if the keeper is to take that change for its own (0.20). */
+    takes?: string;
 }
 /** One step of a repair, in the order `repairPlan` gives them (the Rust
  * SDK's `RepairStep`). */
@@ -204,6 +206,16 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         const me = names.shard(BigInt(i));
         runs = { op: c.op, lo: c.lo, hi: c.hi, source: c.source ? me : c.peer, target: c.source ? c.peer : me };
     });
+    // One that the map holds and that its source still drives, with every row behind its
+    // fence: a keeper that was put back takes it for its own again. Else it would grant
+    // others beside it, and the end of one of those ends this one too.
+    let takes: string | undefined;
+    if (runs) {
+        const o: OpenChange = runs, n = names.shardNumber(o.source), v = n === undefined ? undefined : views[Number(n)], c = v?.change;
+        if (v && c?.source && c.op === o.op && ['closed', 'sealed', 'committed'].includes(c.step)
+            && map.entries.every(e => !overlaps([e.lo, e.hi], [o.lo, o.hi]) || e.target === o.target))
+            takes = v.incarnation ?? '';
+    }
     // A highest number that is too low does not show, unless the map names a
     // shard above it. Its note does: both shards of that change must be read.
     if (keeper.note?.kind === 'open') {
@@ -211,7 +223,7 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         if ([o.source, o.target].some(s => { const n = names.shardNumber(s); return n === undefined || n > highest; }))
             refused(`the map's change ${o.op} is between ${o.source} and ${o.target}: read them too`);
     }
-    steps.push({ kind: 'raise', op, shard: highest + 1n, read: { map: map.version, directory: keeper.directory, keeper: keeper.incarnation, runs } });
+    steps.push({ kind: 'raise', op, shard: highest + 1n, read: { map: map.version, directory: keeper.directory, keeper: keeper.incarnation, runs, takes } });
     // The shards that were put back wait for this first. And the keeper speaks
     // for this map only once no shard serves what the map gives another: those
     // that were not put back serve under a later one.
@@ -292,7 +304,9 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         if (!c || !c.source || c.op === undefined)
             return;
         const op = c.op, s: Span = [c.lo, c.hi];
-        const ungranted = report.lines.some(l => l.kind === 'ungranted' && l.shard === n && l.op === op);
+        // One that the keeper has taken over from a repair is the repair's to end still.
+        const ungranted = report.lines.some(l => l.kind === 'ungranted' && l.shard === n && l.op === op)
+            || (keeper.current?.op === op && keeper.current.state === 'taken');
         const behind = report.lines.some(l => l.kind === 'behind' && l.shard === n && l.op === op);
         // What the target holds of it: a change of this op (knows), one it
         // opened or ended (opened), the range served (serves) or any row
@@ -306,8 +320,10 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         // Nothing but rows that it keeps aside, from before the change. They keep the
         // copy out until the operator has cleared them (blocked), and the source stays
         // behind its fence until then: its rows may be the only good ones. One before
-        // 0.19 is cancelled: it would take its target's refusal for an end.
-        const blocked = v.marks && holds && !!tv && tv.ranges.every(r => r.state === 'aside' || !overlaps([r.lo, r.hi], s));
+        // 0.19 is cancelled: it would take its target's refusal for an end. So is one
+        // whose keeper is before 0.20: put back, it does not know the change, and the
+        // next that it grants would end this one.
+        const blocked = v.marks && !!keeper.sdk && holds && !!tv && tv.ranges.every(r => r.state === 'aside' || !overlaps([r.lo, r.hi], s));
         // Ended there is a watermark (a drop sets it too): it shows the
         // target opened this op only while it serves the range.
         const opened = tc?.step === 'open' || (ended && serves);
@@ -323,7 +339,10 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         // The target holds a copy of this op it has not opened (#835).
         const copy = tc?.step === 'incoming';
         let how: Adopt | undefined;
-        switch (c.step) {
+        // Taken on by a repair before, and waiting for the rows aside: there is no step
+        // for it, and the operator has one.
+        const waits = blocked && named && !ended && c.kind === 'move' && ['closed', 'sealed', 'committed'].includes(c.step);
+        switch (waits ? '' : c.step) {
             // Past its commit, but the keeper or the map put back: it ends
             // under the hold, its target holding the range.
             case 'committed':
@@ -606,6 +625,9 @@ export function encodeRaise(op: bigint, shard: bigint, read?: Read): Uint8Array 
         if (read.runs)
             putOpen(w, read.runs);
         w.bytes(toBytes(read.directory ?? '')).bytes(toBytes(read.keeper ?? ''));
+        // Not read by a keeper of 0.19, which does the rest.
+        if (read.takes !== undefined)
+            w.bytes(toBytes(read.takes));
     }
     return w.finish();
 }
@@ -790,8 +812,10 @@ const busyWith = (r: Checked, steps: RepairStep[]): boolean => !!r.keeper?.curre
 /** Whether a repair would do more now than raise the keeper's counters. */
 export function acts(r: Checked, steps: RepairStep[]): boolean {
     const busy = busyWith(r, steps);
-    // `raise` confirms a keeper that was put back, and takes a note out.
-    return steps.some(s => s.kind === 'raise' ? !!r.keeper?.unconfirmed || r.lines.some(l => l.kind === 'noted') : s.kind !== 'move' || !busy);
+    // `raise` confirms a keeper that was put back, has it take a change over that it does
+    // not know, and takes a note out.
+    const foreign = r.lines.some(l => l.kind === 'ungranted');
+    return steps.some(s => s.kind === 'raise' ? (foreign && s.read?.takes !== undefined) || !!r.keeper?.unconfirmed || r.lines.some(l => l.kind === 'noted') : s.kind !== 'move' || !busy);
 }
 /** The repair's loop (ADR 0049, section 9): `check`, the plan, its steps
  * (one move at a time, waited for), then `check` again, until the report
@@ -857,7 +881,10 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
         // a range lost or stale is refused by the plan, which says what mends
         // it; and a keeper that is not confirmed comes first.
         const has = (...kinds: Line['kind'][]) => report.lines.some(l => kinds.includes(l.kind));
-        if (repairing(report) && !report.keeper?.unconfirmed) {
+        // Not yet while the keeper has still to take that change over: it was in an
+        // older one, which this repair has ended since.
+        const foreign = !!report.keeper?.sdk && has('blocked') && has('ungranted');
+        if (repairing(report) && !report.keeper?.unconfirmed && !foreign) {
             if (has('blocked'))
                 return report;
             if (!has('lost', 'stale')) {
@@ -915,8 +942,12 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
         }
         // What `raise` read is a part of the plan: another map, another plan.
         const key = steps.map(s => `${s.kind}|${stepText(s)}|${s.kind === 'raise' && s.read ? encodeRaise(0n, 0n, s.read).join() : ''}`).join(';');
-        if (last === key)
+        if (last === key) {
+            // Another change can still run, whose end the keeper waits for.
+            if (foreign && io.wait())
+                continue;
             return report;
+        }
         const busy = busyWith(report, steps);
         let again = false;
         for (const step of steps) {
