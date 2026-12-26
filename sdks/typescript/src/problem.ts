@@ -177,7 +177,7 @@ export const MAX_JSON_DEPTH = 16;
  * would win and could hide a bad value), or a lone surrogate in a string or
  * key. A scan of the text with an explicit stack: no recursion, one pass.
  * It does not check the syntax; `JSON.parse` does, afterwards. */
-function textFault(text: string): string | undefined {
+export function textFault(text: string): string | undefined {
   const stack: Array<{ object: boolean; keys: Set<string>; expectKey: boolean }> = [];
   const n = text.length;
   for (let i = 0; i < n; i++) {

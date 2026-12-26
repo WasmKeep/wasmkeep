@@ -328,6 +328,19 @@ test("older messages that the room lost while they were fetched do not show", as
         room.close();
     }
 });
+test("the page's cookies go with every request", async () => {
+    const seen: string[] = [], w = world();
+    const fetched = ((url: string, init: RequestInit) => {
+        seen.push(`${init.method ?? "GET"} ${init.credentials}`);
+        return Promise.resolve(init.method ? new Response('{"e":1,"n":61}') : page(58, 60));
+    }) as typeof fetch;
+    const room = openRoom("https://rooms.example/rooms/a", { ...w.options, fetch: fetched });
+    await w.ready(60);
+    void room.send("x");
+    await settle();
+    assert.deepEqual(seen, ["GET include", "POST include"]);
+    room.close();
+});
 test("a reset clears what is shown", async () => {
     const w = world(() => new Response(JSON.stringify({ head: { e: 1, n: 90 }, reset: { e: 1, n: 90 }, more: false, messages: [{ position: { e: 1, n: 90 }, at: 0, body: "m90" }] })));
     const room = openRoom("/rooms/a", { ...w.options, recent: 0 });

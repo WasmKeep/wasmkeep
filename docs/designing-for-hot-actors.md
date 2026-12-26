@@ -482,13 +482,10 @@ them, and you say who may do what:
 ```ts
 import { defineFront, room } from "@wasmkeep/sdk/front";
 export default defineFront({ fetch(req) {
+  const user = session(req);                              // yours
   const answer = room.serve(req, {
     path: "/rooms/",                                      // each room: join, history and publish
-    who: (name, req) => {
-      const user = session(req);                          // yours
-      if (!user) return 401;
-      return name === "lobby" ? { name: user.id, write: true } : 403;
-    },
+    who: name => !user ? 401 : name === "lobby" ? { name: user.id, write: true } : 403,
     message: (text, name) => JSON.stringify({ by: name, text }),
   });
   return answer ?? yours(req);
@@ -496,7 +493,7 @@ export default defineFront({ fetch(req) {
 ```
 
 ```rust
-let rooms = room::Rooms::at("/rooms/").message(|text, name, _| Some(line(name, text)));
+let rooms = room::Rooms::at("/rooms/").message(|text, name, _| Some(line(name, text)));   // the author is yours
 let Some((request, out)) = rooms.serve(request, out, |name, request| match session(request) {
     None => room::Access::SignIn,
     Some(user) if name == "lobby" => room::Access::Write(user),
@@ -509,10 +506,18 @@ let Some((request, out)) = rooms.serve(request, out, |name, request| match sessi
 - **Refuse a room that your app does not have.** A room is made by the first who gets in, so a front that lets every
   name in lets anybody fill your bucket with rooms.
 - **The author comes from you,** in `message`, never from what the page wrote.
-- The name you give is the one that [`disconnect`](#take-a-clients-access-away) takes.
+- **`who` answers 401, 403 or a name.** An empty name, and in TypeScript anything else, is a fault that is logged and
+  answered 500, and the room is not asked. `who` is not `async`, as a front is not: `actors.call` answers at once.
+- The name you give is the one that `disconnect` takes: `room.disconnect("lobby", "ann")`, in Rust
+  `room::Rooms::disconnect`, [closes this client's connections](#take-a-clients-access-away).
 - **Pages of other sites are refused,** as a browser sends your user's cookies with their requests too. `origins` (in
-  Rust `origin`) allows one. The front compares `Origin` with `Host`: if your proxy does not pass `Host` on, name your
-  own site there as well.
+  Rust `origin`) allows one, and tells its browsers so (CORS). Your session cookie must then be `SameSite=None; Secure`,
+  or that site's requests come without it. The front compares `Origin` with `Host`: if your proxy does not pass `Host`
+  on, name your own site there as well. Where the proxy says `X-Forwarded-Proto: https`, a page over `http` is another
+  site.
+- **In a channel** ([`acceptChannels`](concepts.md#channels-several-actors-over-one-socket)) `who` sees no cookie unless the front kept it at the
+  handshake, and then it is as old as the handshake: check that the session still stands, not only that it was signed.
+- A publish is JSON and says so (`content-type: application/json`), which `RoomClient` does.
 
 ### The page's half
 

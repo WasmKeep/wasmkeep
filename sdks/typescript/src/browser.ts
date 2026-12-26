@@ -16,6 +16,9 @@ export function addresses(url: string, base = location.href): Required<Pick<Clie
     join.protocol = join.protocol === "https:" ? "wss:" : join.protocol === "http:" ? "ws:" : join.protocol;
     return { join: join.href, history: at("/history").href, publish: at("/publish").href };
 }
+/** The page's cookies go with each request, also where the front is another site that allows
+ * this one (`origins`). At the front's own they do anyway. */
+const asUser = (own?: typeof fetch) => ((url: string, init?: RequestInit) => (own ?? fetch)(url, { ...init, credentials: "include" })) as typeof fetch;
 type Under = Pick<ClientOptions, "clock" | "random" | "socket" | "fetch" | "wakes" | "onState" | "onError">;
 const plain: Clock = { now: Date.now, set: (fn, ms) => setTimeout(fn, ms), clear: id => clearTimeout(id as ReturnType<typeof setTimeout>) };
 
@@ -82,7 +85,7 @@ export function live(url: string, load: (signal: AbortSignal) => unknown, option
         timer = clock.set(() => void run(), ms);
     }
     const changed = () => { running ? again ||= "changed" : later(random() * spread); };
-    const client = new RoomClient({ ...under, ...addresses(url, base), publish: undefined,
+    const client = new RoomClient({ ...under, ...addresses(url, base), publish: undefined, fetch: asUser(under.fetch),
         onMessage: changed, onLost: changed, onReset: changed, onCaughtUp: changed,
         onState: state => {
             if (state === "signed-out" || state === "ended" || state === "closed")
@@ -137,7 +140,7 @@ export class OpenRoom {
     private older = Infinity;
     constructor(url: string, private options: RoomOptions = {}) {
         const { base, recent, keep, onState, ...under } = options, at = addresses(url, base);
-        this.client = new RoomClient({ ...under, ...at,
+        this.client = new RoomClient({ ...under, ...at, fetch: asUser(under.fetch),
             onMessage: (p, body, id, when = 0) => this.show([...this.view.messages, { key: `${p.e}.${p.n}`, ...p, at: when, id, body }]),
             onLost: (first, last) => {
                 this.older = Math.min(this.older, first - 1);
@@ -200,7 +203,7 @@ export class OpenRoom {
                 const url = new URL(history);
                 url.searchParams.set("after", `${head.e}.${after}`);
                 url.searchParams.set("limit", String(recent));
-                const answer = await (this.options.fetch ?? fetch)(url.href, { signal });
+                const answer = await asUser(this.options.fetch)(url.href, { signal });
                 if (!answer.ok)
                     throw Error(`history answered ${answer.status}`);
                 const page = await answer.json() as History;

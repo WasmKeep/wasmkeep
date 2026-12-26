@@ -1,14 +1,21 @@
 # What a front's room handler makes of a request, the same in every SDK that has one. The
-# handler is at `/rooms/`, and allows the origin https://app.example besides its own.
+# handler is at `/rooms/`, and allows the origin https://app.example besides its own. A test
+# runs the handler's own decision, not one written for the test.
 #
-#   ask|METHOD PATH UPGRADE ORIGIN HOST|WHO|RESULT
-#       UPGRADE: what the host says that the request opens: websocket, channel, or -
-#       ORIGIN, HOST: the headers, or -
+#   ask|METHOD PATH UPGRADE ORIGIN HOST [proto=https] [type=TYPE]|WHO|RESULT
+#       UPGRADE: what the host says that the request opens: websocket, channel, channels, or -
+#       ORIGIN, HOST: the headers; - for none, (empty) for one without a value
+#       proto=https: the front's own scheme is https, else http
+#       type=: the content type, - for none; application/json where it is not given
 #       WHO: what the app says of the room: read:NAME, write:NAME, 401, 403,
 #            or - where it must not be asked
-#       RESULT: none (not the handler's), a status, or what it asks of the room:
-#            join ROOM NAME [E.N] | history ROOM LIMIT [E.N] | publish ROOM NAME
+#       RESULT: none (not the handler's), a status, `preflight METHOD`, or what it asks of the
+#            room: join ROOM NAME [E.N] | history ROOM LIMIT [E.N] | publish ROOM NAME.
+#            ` shared` after it: the answer says that a page of ORIGIN may read it, with
+#            credentials (access-control-allow-origin and the rest)
 #   body|JSON|ID TEXT, or a status
+#
+# The order: not the handler's, 404, 405, 400, the origin, who, 426 or 403 or 415.
 ask|GET /rooms/lobby/join websocket - h|read:ann|join lobby ann
 ask|GET /rooms/lobby/join?e=2&n=7 channel - h|write:ann|join lobby ann 2.7
 ask|GET /rooms/a%2Db_c.9/join websocket - h|read:ann|join a-b_c.9 ann
@@ -60,6 +67,121 @@ ask|GET /rooms/lobby/join websocket https://h:8080 h|-|403
 ask|GET /rooms/lobby/join websocket null h|-|403
 ask|GET /rooms/lobby/history - https://evil.example h|-|403
 ask|POST /rooms/lobby/publish - https://evil.example h|-|403
+# Two faults at once: the first in the order is told.
+ask|GET /rooms/-/settings - https://evil.example h|-|none
+ask|DELETE /rooms/-a/history?limit=x - https://evil.example h|-|404
+ask|DELETE /rooms/lobby/history?limit=x - https://evil.example h|-|405
+ask|GET /rooms/lobby/history?limit=x - https://evil.example h|-|400
+ask|GET /rooms/lobby/join - https://evil.example h|-|403
+ask|GET /rooms/lobby/join - - h|401|401
+ask|GET /rooms/lobby/join - - h|403|403
+ask|POST /rooms/lobby/publish - - h type=text/plain|401|401
+ask|POST /rooms/lobby/publish - - h type=text/plain|read:ann|403
+# A name that is empty is no name: a fault of the app, and the room is not asked.
+ask|GET /rooms/lobby/history - - h|read:|500
+ask|GET /rooms/lobby/join websocket - h|write:|500
+ask|POST /rooms/lobby/publish - - h|write:|500
+# The query: the first of two, nothing decoded, and one without a value is empty.
+ask|GET /rooms/lobby/history?limit=3&limit=x - - h|read:ann|history lobby 3
+ask|GET /rooms/lobby/history?limit=x&limit=3 - - h|-|400
+ask|GET /rooms/lobby/history?after=1.2&after=3.4 - - h|read:ann|history lobby 256 1.2
+ask|GET /rooms/lobby/join?e=1&n=2&e=3 websocket - h|read:ann|join lobby ann 1.2
+ask|GET /rooms/lobby/history?limit - - h|-|400
+ask|GET /rooms/lobby/history?limit&limit=3 - - h|-|400
+ask|GET /rooms/lobby/history?limit= - - h|-|400
+ask|GET /rooms/lobby/history?after= - - h|-|400
+ask|GET /rooms/lobby/history?after - - h|-|400
+ask|GET /rooms/lobby/history?after=. - - h|-|400
+ask|GET /rooms/lobby/history?after=2.7.1 - - h|-|400
+ask|GET /rooms/lobby/join?e=&n= websocket - h|-|400
+ask|GET /rooms/lobby/join?e&n websocket - h|-|400
+ask|GET /rooms/lobby/join?n=7 websocket - h|-|400
+ask|GET /rooms/lobby/join?e=%32&n=7 websocket - h|-|400
+ask|GET /rooms/lobby/join?%65=2&n=7 websocket - h|-|400
+ask|GET /rooms/lobby/join?e=+2&n=7 websocket - h|-|400
+ask|GET /rooms/lobby/history?after=0000000000000002.0000000000000007 - - h|read:ann|history lobby 256 2.7
+ask|GET /rooms/lobby/history?after=00000000000000002.7 - - h|-|400
+ask|GET /rooms/lobby/history?after=1.9007199254740991 - - h|read:ann|history lobby 256 1.9007199254740991
+ask|GET /rooms/lobby/history?after=1.9007199254740992 - - h|-|400
+ask|GET /rooms/lobby/history?after=1.10000000000000000 - - h|-|400
+ask|GET /rooms/lobby/history? - - h|read:ann|history lobby 256
+ask|GET /rooms/lobby/history?&&x=1&name=ann - - h|read:ann|history lobby 256
+ask|GET /rooms/lobby/history?limit=3?after=1.2 - - h|-|400
+# What the other action reads is nothing to this one.
+ask|GET /rooms/lobby/join?after=x websocket - h|read:ann|join lobby ann
+ask|GET /rooms/lobby/history?e=x&n=x - - h|read:ann|history lobby 256
+# The room's name: 1 to 64 of A-Z a-z 0-9 _ . - and not `.` or `-` first, after one decoding.
+ask|GET /rooms/_a/history - - h|read:ann|history _a 256
+ask|GET /rooms/a./history - - h|read:ann|history a. 256
+ask|GET /rooms/a%2db/history - - h|read:ann|history a-b 256
+ask|GET /rooms/%6cobby/history - - h|read:ann|history lobby 256
+ask|GET /rooms/a123456789b123456789c123456789d123456789e123456789f123456789g123/history - - h|read:ann|history a123456789b123456789c123456789d123456789e123456789f123456789g123 256
+ask|GET /rooms/a123456789b123456789c123456789d123456789e123456789f123456789g1234/history - - h|-|404
+ask|GET /rooms/%2d/history - - h|-|404
+ask|GET /rooms/a%252Db/history - - h|-|404
+ask|GET /rooms/a+b/history - - h|-|404
+ask|GET /rooms/a%00/history - - h|-|404
+ask|GET /rooms/a%0A/history - - h|-|404
+ask|GET /rooms/%C3%A9/history - - h|-|404
+ask|GET /rooms/%FF/history - - h|-|404
+ask|GET /rooms/a%/history - - h|-|404
+ask|GET /rooms/a%2/history - - h|-|404
+ask|GET /rooms/lobby/history/ - - h|-|none
+ask|GET /rooms/lobby/%68istory - - h|-|none
+ask|GET /rooms/lobby/History - - h|-|none
+ask|GET /roomsx/lobby/history - - h|-|none
+ask|GET /ROOMS/lobby/history - - h|-|none
+# Where the page comes from.
+ask|GET /rooms/lobby/history - (empty) h|-|403
+ask|GET /rooms/lobby/history - https://h/ h|-|403
+ask|GET /rooms/lobby/history - https://h/x h|-|403
+ask|GET /rooms/lobby/history - https:// h|-|403
+ask|GET /rooms/lobby/history - ftp://h h|-|403
+ask|GET /rooms/lobby/history - https://u@h h|-|403
+ask|GET /rooms/lobby/history - HTTPS://H h|read:ann|history lobby 256
+ask|GET /rooms/lobby/history - https://h H|read:ann|history lobby 256
+ask|GET /rooms/lobby/history - https://K k|-|403
+ask|GET /rooms/lobby/history - https://h -|-|403
+ask|GET /rooms/lobby/history - https:// (empty)|-|403
+ask|GET /rooms/lobby/history - https://app.example -|read:ann|history lobby 256 shared
+ask|GET /rooms/lobby/history - https://APP.example h|-|403
+ask|GET /rooms/lobby/history - https://app.example.evil.example h|-|403
+# Over http nobody knows who wrote the page, if the front itself is behind https.
+ask|GET /rooms/lobby/history - http://h h|read:ann|history lobby 256
+ask|GET /rooms/lobby/history - http://h h proto=https|-|403
+ask|GET /rooms/lobby/history - https://h h proto=https|read:ann|history lobby 256
+# A page of the allowed site: its browser asks first, and is told of every answer.
+ask|OPTIONS /rooms/lobby/publish - https://app.example h|-|preflight POST shared
+ask|OPTIONS /rooms/lobby/history - https://app.example h|-|preflight GET shared
+ask|OPTIONS /rooms/lobby/history?limit=x - https://app.example h|-|preflight GET shared
+ask|OPTIONS /rooms/lobby/join - https://app.example h|-|405
+ask|OPTIONS /rooms/-a/publish - https://app.example h|-|404 shared
+ask|OPTIONS /rooms/lobby/publish - https://evil.example h|-|405
+ask|OPTIONS /rooms/lobby/publish - https://h h|-|405
+ask|OPTIONS /rooms/lobby/publish - - h|-|405
+ask|GET /rooms/lobby/history - https://app.example h|read:ann|history lobby 256 shared
+ask|GET /rooms/lobby/history - https://app.example h|401|401 shared
+ask|GET /rooms/lobby/history - https://app.example h|403|403 shared
+ask|GET /rooms/lobby/history - https://app.example h|read:|500 shared
+ask|GET /rooms/lobby/history?limit=x - https://app.example h|-|400 shared
+ask|POST /rooms/lobby/publish - https://app.example h|write:ann|publish lobby ann shared
+ask|POST /rooms/lobby/publish - https://app.example h type=text/plain|write:ann|415 shared
+# Other methods, and what the request opens.
+ask|HEAD /rooms/lobby/history - - h|-|405
+ask|HEAD /rooms/lobby/join - - h|-|405
+ask|PUT /rooms/lobby/publish - - h|-|405
+ask|get /rooms/lobby/history - - h|-|405
+ask|GET /rooms/lobby/join channels - h|read:ann|426
+ask|GET /rooms/lobby/join WebSocket - h|read:ann|426
+ask|GET /rooms/lobby/history websocket - h|read:ann|history lobby 256
+# A publish is JSON, and says so.
+ask|POST /rooms/lobby/publish - - h type=application/json;charset=utf-8|write:ann|publish lobby ann
+ask|POST /rooms/lobby/publish - - h type=Application/JSON|write:ann|publish lobby ann
+ask|POST /rooms/lobby/publish - - h type=-|write:ann|415
+ask|POST /rooms/lobby/publish - - h type=(empty)|write:ann|415
+ask|POST /rooms/lobby/publish - - h type=text/plain;application/json|write:ann|415
+ask|POST /rooms/lobby/publish - - h type=application/jsonp|write:ann|415
+ask|GET /rooms/lobby/history - - h type=-|read:ann|history lobby 256
 # What is published: an id of 1 to 64 bytes and a text of 1 to 65,536.
 body|{"id":"k1","body":"hello"}|k1 hello
 body|{"body":"é","id":"x","more":1}|x é
@@ -73,3 +195,31 @@ body|{"id":"0123456789012345678901234567890123456789012345678901234567890123","b
 body|{"id":"01234567890123456789012345678901234567890123456789012345678901234","body":"a"}|400
 body|"hello"|400
 body|not json|400
+# The id has its bound in bytes, after its escapes are read.
+body|{"id":"éééééééééééééééééééééééééééééééé","body":"a"}|éééééééééééééééééééééééééééééééé a
+body|{"id":"ééééééééééééééééééééééééééééééééx","body":"a"}|400
+body|{"id":"\u006b\u00e9","body":"\ud83d\ude00"}|ké 😀
+body|{"\u0069d":"k1","body":"hello"}|k1 hello
+# What two readers could take differently is refused: a key twice, half a character, too deep, too
+# many members.
+body|{"id":"k1","id":"k2","body":"hello"}|400
+body|{"id":"k1","\u0069d":"k2","body":"hello"}|400
+body|{"id":"k1","body":"hello","more":{"a":1,"a":2}}|400
+body|{"id":"\ud800","body":"hello"}|400
+body|{"id":"k1","body":"\udc00\ud800"}|400
+body|{"id":"k1","body":"hello","more":"\ud800"}|400
+body|{"id":"k1","body":"hello","more":[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]}|k1 hello
+body|{"id":"k1","body":"hello","more":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]}|400
+body|{"id":"k1","body":"hello","m0":0,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0,"m6":0,"m7":0,"m8":0,"m9":0,"m10":0,"m11":0,"m12":0,"m13":0,"m14":0,"m15":0,"m16":0,"m17":0,"m18":0,"m19":0,"m20":0,"m21":0,"m22":0,"m23":0,"m24":0,"m25":0,"m26":0,"m27":0,"m28":0,"m29":0,"m30":0,"m31":0,"m32":0,"m33":0,"m34":0,"m35":0,"m36":0,"m37":0,"m38":0,"m39":0,"m40":0,"m41":0,"m42":0,"m43":0,"m44":0,"m45":0,"m46":0,"m47":0,"m48":0,"m49":0,"m50":0,"m51":0,"m52":0,"m53":0,"m54":0,"m55":0,"m56":0,"m57":0,"m58":0,"m59":0,"m60":0,"m61":0}|k1 hello
+body|{"id":"k1","body":"hello","m0":0,"m1":0,"m2":0,"m3":0,"m4":0,"m5":0,"m6":0,"m7":0,"m8":0,"m9":0,"m10":0,"m11":0,"m12":0,"m13":0,"m14":0,"m15":0,"m16":0,"m17":0,"m18":0,"m19":0,"m20":0,"m21":0,"m22":0,"m23":0,"m24":0,"m25":0,"m26":0,"m27":0,"m28":0,"m29":0,"m30":0,"m31":0,"m32":0,"m33":0,"m34":0,"m35":0,"m36":0,"m37":0,"m38":0,"m39":0,"m40":0,"m41":0,"m42":0,"m43":0,"m44":0,"m45":0,"m46":0,"m47":0,"m48":0,"m49":0,"m50":0,"m51":0,"m52":0,"m53":0,"m54":0,"m55":0,"m56":0,"m57":0,"m58":0,"m59":0,"m60":0,"m61":0,"m62":0}|400
+body|null|400
+body|[]|400
+body|[{"id":"k1","body":"hello"}]|400
+body|{}|400
+body|{"id":"k1","body":null}|400
+body|{"id":"k1","body":"hello"} x|400
+body|{"id":"k1","body":"hello",}|400
+body|﻿{"id":"k1","body":"hello"}|400
+body| {"id" : "k1" , "body" : "a b"} |k1 a b
+body|{"ID":"k1","body":"hello"}|400
+body||400

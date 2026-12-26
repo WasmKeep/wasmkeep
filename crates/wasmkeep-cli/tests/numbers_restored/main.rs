@@ -65,6 +65,9 @@ impl Drop for App {
     }
 }
 
+/// What a publish into a room says of its body.
+const JSON: &str = "Content-Type: application/json\r\n";
+
 impl App {
     async fn start(classes: &[(&str, PathBuf)], front: Option<PathBuf>) -> Self {
         let live = S3::start("live", "us-east-1").await;
@@ -153,7 +156,7 @@ impl App {
     fn ask(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         let begun = Instant::now();
         loop {
-            let last = support::request(self.addr, method, path, "", body);
+            let last = support::request(self.addr, method, path, JSON, body);
             match last {
                 Some((status, body)) if ![502, 503].contains(&status) => {
                     return (status, body.trim().to_owned());

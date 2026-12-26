@@ -242,7 +242,7 @@ async function hooks() {
   await one.run('unmount()');
   await until('no socket is left', async () => await one.run('return open') === 0);
   const loads = await one.run('return loads.length');
-  await fetch(`${app.url}/rooms/lobby/publish?name=eve`, { method: 'POST', body: '{"id":"e","body":"later"}' }).then(r => assert.equal(r.status, 200));
+  await fetch(`${app.url}/rooms/lobby/publish?name=eve`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"id":"e","body":"later"}' }).then(r => assert.equal(r.status, 200));
   await sleep(1500);
   assert.equal(await one.run('return loads.length'), loads);
   console.log('  ok: a component that goes closes its room');

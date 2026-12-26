@@ -656,6 +656,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["room::Client::disconnect", "room.Client.disconnect", "room.Client.disconnect", "room.Client.Disconnect", "wk_room_disconnect", "wk.room.Client.disconnect"],
         ["room::Client::history", "room.Client.history", "room.Client.history", "room.Client.History", "wk_room_history", "wk.room.Client.history"],
         ["room::Rooms::serve", "room.serve", "gap:room-serve", "gap:room-serve", "gap:room-serve", "gap:room-serve"],
+        ["room::Rooms::disconnect", "room.disconnect", "gap:room-serve", "gap:room-serve", "gap:room-serve", "gap:room-serve"],
         ["room::Client::history_json", "room.Client.historyJSON", "room.Client.history_json", "room.Client.HistoryJSON", "wk_room_history_json", "wk.room.Client.historyJson"],
     ]),
     ("Requests out", "languages.md", &[

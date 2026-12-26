@@ -251,7 +251,7 @@ async fn rolls(at_the_late_one: bool) {
     // Each at both nodes, one after the other.
     let stop = Arc::new(AtomicBool::new(false));
     let ask = |addr, method: &str, path: &str, body: &str| {
-        support::request(addr, method, path, "", body).unwrap_or((0, "no answer".into()))
+        support::request(addr, method, path, JSON, body).unwrap_or((0, "no answer".into()))
     };
     let (room_written, room_thread) = writer(&stop, nodes, move |addr, n| {
         let body = format!(r#"{{"body":"m{n}","id":"m{n}"}}"#);
@@ -411,7 +411,7 @@ async fn rolls(at_the_late_one: bool) {
         b.addr,
         "POST",
         "/rooms/lobby/publish?name=writer",
-        "",
+        JSON,
         r#"{"body":"end","id":"end"}"#,
     )
     .unwrap();

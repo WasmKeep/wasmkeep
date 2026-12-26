@@ -1488,6 +1488,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `room::Client::disconnect` | `room.Client.disconnect` | `room.Client.disconnect` | `room.Client.Disconnect` | `wk_room_disconnect` | `wk.room.Client.disconnect` |
 | `room::Client::history` | `room.Client.history` | `room.Client.history` | `room.Client.History` | `wk_room_history` | `wk.room.Client.history` |
 | `room::Rooms::serve` | `room.serve` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
+| `room::Rooms::disconnect` | `room.disconnect` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
 | `room::Client::history_json` | `room.Client.historyJSON` | `room.Client.history_json` | `room.Client.HistoryJSON` | `wk_room_history_json` | `wk.room.Client.historyJson` |
 
 ### Requests out

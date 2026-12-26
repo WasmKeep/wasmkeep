@@ -16,6 +16,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_server::{ActorConfig, ActorService, App, HttpComponent};
 #[path = "support/fuel.rs"]
@@ -104,7 +105,7 @@ async fn example(suffix: &str) {
     let (addr, stop, server) = node(data.path(), &front, None, "", budget).await;
     let request = |method: &str, path: &str, body: &str| {
         let raw = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         async move {
@@ -146,6 +147,14 @@ async fn example(suffix: &str) {
     };
     let ready = ws.next().await.unwrap().unwrap();
     assert!(ready.to_text().unwrap().contains("ready"));
+    // A page of another site has this user's cookies, and is refused before anybody is asked.
+    let mut foreign = format!("ws://{addr}/rooms/lobby/join?name=alice")
+        .into_client_request()
+        .unwrap();
+    let evil = "https://evil.example".parse().unwrap();
+    foreign.headers_mut().insert("origin", evil);
+    let refused = tokio_tungstenite::connect_async(foreign).await.unwrap_err();
+    assert!(refused.to_string().contains("403"), "{refused}");
     let published = request(
         "POST",
         "/rooms/lobby/publish?name=alice",
@@ -194,7 +203,7 @@ static ANSWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 async fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> String {
     let raw = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let mut s = TcpStream::connect(addr).await.unwrap();
