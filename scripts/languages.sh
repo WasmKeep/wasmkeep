@@ -58,6 +58,7 @@ rust_examples=(
   'sharded-kv/kv|sharded_kv_kv|actor'
   'sharded-kv/directory|sharded_kv_directory|actor'
   'sharded-kv/operator|sharded_kv_operator|actor'
+  'patterns/tree|patterns_tree|actor'
   'sharded-kv/app|sharded_kv_app|actor'
   'workflows/orders|workflows_orders|actor'
   'workflows/ledger|workflows_ledger|actor'

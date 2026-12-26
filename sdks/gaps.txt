@@ -16,7 +16,7 @@
 # closed fails too: take it away with the change that closes it.
 
 gap map-repair not-planned a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it
-gap pattern-classes not-planned the classes that serve a pattern are in Rust and TypeScript: the others have their clients
+gap pattern-classes not-planned the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map and of a counting tree ready to deploy
 gap store-classes not-planned the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`)
 gap db-client #1092 Python, Go, C and Zig: the client of a database kept by one actor
 gap fronts #1093 Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front`

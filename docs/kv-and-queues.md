@@ -373,7 +373,8 @@ and of a merge. Your app's calls do not change.
   (the table above). A class that needs them is written with the Rust SDK.
 - **The way back is not tested.** Take a [backup](deploy/backup-and-restore.md) first.
 - **The directory of an aggregation tree or of a big room** (`directory.define()`) is
-  `directory.wasm` too; the tree's and the room's own classes stay in TypeScript.
+  `directory.wasm` too. The tree's own classes [are `tree.wasm`](designing-for-hot-actors.md#add-into-an-aggregation-tree)
+  from 0.21; the room's stay in TypeScript.
 
 ## Queues
 
@@ -592,8 +593,8 @@ with these differences:
   retries the whole batch with its backoff.
 
 The Python SDK also calls a [store on a map](#a-store-on-a-map-preview)
-and an aggregation tree. Deploy the map's classes [from a release](#the-map-without-a-rust-toolchain)
-and the tree's in Rust or TypeScript, and call them from Python. `kv.MapClient` is the mapped client,
+and an [aggregation tree](designing-for-hot-actors.md#add-into-an-aggregation-tree). Deploy the classes of
+both [from a release](#the-map-without-a-rust-toolchain), and call them from Python. `kv.MapClient` is the mapped client,
 `shard.Admin` the operator's calls, `directory.Client` reads a map, and
 `aggregate.Client` adds to a tree
 ([`examples/py-sharded-kv`](../examples/py-sharded-kv)):
@@ -699,8 +700,8 @@ The names and semantics follow the Rust ones (`GetFresh`,
   with plain `go test`.
 
 The Go SDK also calls a [store on a map](#a-store-on-a-map-preview)
-and an aggregation tree. Deploy the map's classes [from a release](#the-map-without-a-rust-toolchain)
-and the tree's in Rust or TypeScript, and call them from Go. `kv.NewMap` is the mapped client,
+and an [aggregation tree](designing-for-hot-actors.md#add-into-an-aggregation-tree). Deploy the classes of
+both [from a release](#the-map-without-a-rust-toolchain), and call them from Go. `kv.NewMap` is the mapped client,
 `shard.NewAdmin` the operator's calls, `directory.New` reads a map, and
 `aggregate.New` adds to a tree
 ([`examples/go-page-views`](../examples/go-page-views)):
@@ -811,7 +812,7 @@ jobs app's `etag`).
 
 The C SDK also calls a [store on a map](#a-store-on-a-map-preview)
 and an aggregation tree (declared in `wasmkeep_patterns.h`), deployed as
-[a release's components](#the-map-without-a-rust-toolchain) and Rust or TypeScript classes: `wk_kv_map` is the mapped client, `wk_shard_admin`
+[a release's components](#the-map-without-a-rust-toolchain): `wk_kv_map` is the mapped client, `wk_shard_admin`
 the operator's calls, `wk_directory` reads a map, and `wk_aggregate` adds
 to a tree ([`examples/c-sharded-kv`](../examples/c-sharded-kv)):
 
