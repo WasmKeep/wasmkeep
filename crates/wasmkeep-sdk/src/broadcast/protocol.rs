@@ -351,10 +351,12 @@ impl Client {
             .into_iter()
             .next()
             .ok_or("missing lookup")?
-            .map_err(|e| format!("join lookup: {e:?}"))?;
+            .map_err(|e| wire::call_failed(directory, e))
+            .and_then(|r| wire::known(directory, r))?;
         if reply.status == 404 {
             reply = crate::actors::call(directory, &lookup)
-                .map_err(|e| format!("join lookup: {e:?}"))?;
+                .map_err(|e| wire::call_failed(directory, e))
+                .and_then(|r| wire::known(directory, r))?;
         }
         if reply.status != 200 {
             return Err(format!("join lookup answered {}", reply.status));

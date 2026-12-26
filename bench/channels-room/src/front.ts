@@ -5,7 +5,7 @@ export default defineFront({ fetch(req) {
   const upgrade = isChannelHandshake(req) ? 'channels' : isChannel(req) ? 'channel' : isWebSocket(req) ? 'websocket' : null;
   return api({
     accept: paths => acceptChannels(req, paths),
-    join: (room, name, after) => broadcast.join(`room/${room}`, directory(room), name, after),
+    join: (room, name, after) => new broadcast.Client(`room/${room}`).join(directory(room), name, after),
     publish: (room, messages) => new broadcast.Client(`room/${room}`).publish(messages),
     // The room renders the page's JSON; the front forwards it unread.
     history: (room, after, limit) => new broadcast.Client(`room/${room}`).historyJSON(after, limit),
@@ -16,7 +16,7 @@ export default defineFront({ fetch(req) {
     revoke: (room, name) => {
       // The edge a join of `name` reaches now: the directory's answer, as
       // a hand-off. An edge whose range moved closed its sockets (4801).
-      const to = broadcast.join(`room/${room}`, directory(room), name).headers ?? {};
+      const to = new broadcast.Client(`room/${room}`).join(directory(room), name).headers ?? {};
       const cls = to['x-wasmkeep-handoff-class'], edge = to['x-wasmkeep-handoff-name'];
       if (!cls || !edge) throw Error('no edge for this name');
       const r = actors.call(`${cls}/${decodeURIComponent(edge)}`, { method: 'POST', path: '/bench/revoke', body: name });

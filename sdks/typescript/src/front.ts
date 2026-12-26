@@ -82,7 +82,8 @@ export function frontExportsFor(definition: FrontDefinition) {
           response = definition.fetch(toRequest(request));
         } catch (e) {
           console.error(explainMissing(describeError(e)));
-          response = { status: 500, body: "internal error\n" };
+          // The node's own words, as for a front in Rust, which stops at a panic.
+          response = { status: 500, body: "internal server error\n" };
         }
         respond(out, response);
         release(request);

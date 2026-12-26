@@ -133,7 +133,9 @@ impl http::Guest for Front {
                 let room = param(query, "room").unwrap_or("r");
                 let client = param(query, "c").unwrap_or_default();
                 let joined = room::Client::new(format!("room/{room}"));
-                match joined.join(&format!("directory/bg:{room}"), client, at) {
+                let directory = format!("directory/bg:{room}");
+                let directory = param(query, "directory").unwrap_or(&directory);
+                match joined.join(directory, client, at) {
                     Ok(answer) => http::respond_with(out, &answer),
                     Err(e) => http::respond(out, 503, "text/plain", e.as_bytes()),
                 }
