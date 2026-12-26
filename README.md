@@ -210,7 +210,7 @@ We want this comparison measured independently too: see the
   `ghcr.io/wasmkeep/wasmkeep:0.21.0`
   ([running it](deploy/compose/README.md#the-image-on-its-own)). It serves apps;
   it does not build them.
-- **The toolchain image**, `ghcr.io/wasmkeep/toolchain:0.18.7`, with `wasmkeep`
+- **The toolchain image**, `ghcr.io/wasmkeep/toolchain:0.21.0`, with `wasmkeep`
   and the build tools of the languages: for macOS, or to install nothing else
   ([how](docs/deploy/toolchain.md)).
 - **From source**: `git clone https://github.com/wasmkeep/wasmkeep && cd wasmkeep
