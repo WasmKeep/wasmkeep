@@ -2907,7 +2907,8 @@ fn a_commit_without_the_list_deletes_nothing_that_was_on_it() {
     assert!(lost.is_empty(), "{lost:#?}");
 }
 /// A split at each moment up to its commit, which its target has not heard of: its call to
-/// open is lost. Everything is in the bucket at each of them.
+/// open is lost. Clients make a key at each of them, until the fence. Everything is in the
+/// bucket at each of them.
 fn committed_unheard() -> Vec<Frame> {
     let mut r = Run::new(700, small());
     let deaf: Script = Box::new(|_, _, op, _| match op {
@@ -2917,7 +2918,17 @@ fn committed_unheard() -> Vec<Frame> {
     faults_off_but(&r.w, deaf);
     let mut frames = vec![r.w.frame()];
     r.start(0, Kind::Split { at: HALF }).unwrap();
+    let mut fresh = (0..).map(|n| format!("fresh{n}").into_bytes());
     for _ in 0..200 {
+        let key = fresh.find(|k| directory::point(k) >= HALF).unwrap();
+        let step = r.w.change_row(&shard(0)).map(|c| c.step);
+        if !matches!(step, Some(Step::Closed | Step::Sealed | Step::Committed)) {
+            let put = KeyOp::Put {
+                value: b"made meanwhile".to_vec(),
+                options: crate::kv::PutOptions::default(),
+            };
+            assert_eq!(r.w.client(&shard(0), &key, put).unwrap().0, 200);
+        }
         r.go(1, 0);
         for a in [&*shard(0), &*shard(1), KEEPER] {
             r.w.ctx(a, true).flush().unwrap();
@@ -3048,6 +3059,50 @@ fn given_once(w: &World, who: &str, key: &[u8], seen: u64) {
     let value = b"from what was seen".to_vec();
     let end = w.client(who, key, KeyOp::Put { value, options });
     assert!(end.is_err_and(|e| e.contains("conflict")));
+}
+/// The mirror of it: the source is put back to a moment before its fence, and the target
+/// has keys that were made since. The newest of each key is on some shard at the end, and
+/// somebody serves the range, or a line says what is in the way.
+#[test]
+fn a_source_that_only_lacks_rows_loses_none() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = committed_unheard();
+    let newest = |w: &World| {
+        let mut out = BTreeMap::<Vec<u8>, (u64, Vec<u8>)>::new();
+        for (k, row) in (0..SHARDS).flat_map(|n| w.held_by(&shard(n))) {
+            let known = out.entry(k).or_insert_with(|| row.clone());
+            if row.0 > known.0 {
+                *known = row;
+            }
+        }
+        out
+    };
+    let (now, mut ahead) = (frames.last().unwrap(), 0);
+    for (then, keeper) in frames.iter().flat_map(|f| [(f, false), (f, true)]) {
+        let mut back = vec![("kv/m.0", then)];
+        back.extend(keeper.then_some((KEEPER, &frames[0])));
+        let w = restored_with(small(), 7, now, &back);
+        let (source, target) = (w.held_by("kv/m.0"), w.held_by("kv/m.1"));
+        ahead += u32::from(target.keys().any(|k| !source.contains_key(k)));
+        let before = newest(&w);
+        let r = super::repairs::repair_once(&w).unwrap();
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+        w.set_hold(None);
+        runs_all(&w, 60);
+        let context = format!("keeper back {keeper}: {lines:?} after {steps:?}");
+        let after = newest(&w);
+        let lost: Vec<_> = before
+            .iter()
+            .filter(|(k, v)| after.get(*k) != Some(v))
+            .collect();
+        assert!(lost.is_empty(), "{lost:?}, {context}");
+        let told = lines
+            .iter()
+            .any(|l| l.starts_with("blocked") || l.starts_with("aside"));
+        assert!(all_served(&w) || !r.clean() && told, "{context}");
+    }
+    assert!(ahead > 2);
 }
 /// The directory alone is put back to before a split, and both shards have the same rows
 /// yet: no row differs. The repair would take the range from the shard that serves it by

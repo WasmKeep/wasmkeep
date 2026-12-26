@@ -1571,6 +1571,10 @@ fn told(
 /// them, which is what the commit is for, and the source is never set aside here: its
 /// rows may be the only ones. Nor is a target that has opened the change, which no commit
 /// writes over. Two that cannot compare go on, as they always did.
+///
+/// A guard: no history is known that needs it, since the plan ends each such change
+/// earlier. The comparison can find no answer in time (a shard uploads first). Then the
+/// repair ends with that error, before this step, and is called again.
 fn kept_apart(
     names: &Names,
     io: &mut impl RepairIo,

@@ -473,24 +473,26 @@ impl World {
         }
     }
     /// Whether that target has a row that is newer than the source's, or another; or kept
-    /// rows of the range aside already, which no change writes over: the operator's to
-    /// clear, and both copies are in the advice.
+    /// rows of the range from before the change, which a restored shard sets aside once the
+    /// keeper answers, and which no change writes over: the operator's to clear, and both
+    /// copies are in the advice.
     fn is_ahead(&self, (lo, hi, source, target): &(u64, Option<u64>, u64, u64)) -> bool {
         let theirs = self.held_by(&shard(*source));
         let ranges = node::ranges_in(&mut self.ctx(&shard(*target), true))
             .unwrap()
             .0;
-        let aside = ranges.iter().any(|r| {
-            r.state == State::Aside && r.hi.is_none_or(|h| *lo < h) && hi.is_none_or(|h| r.lo < h)
+        let kept = ranges.iter().any(|r| {
+            r.state != State::Incoming
+                && r.hi.is_none_or(|h| *lo < h)
+                && hi.is_none_or(|h| r.lo < h)
         });
-        aside
-            || self.held_by(&shard(*target)).iter().any(|(k, (v, value))| {
-                let p = directory::point(k);
-                let there = theirs.get(k);
-                *lo <= p
-                    && hi.is_none_or(|h| p < h)
-                    && there.is_some_and(|(t, own)| v >= t && own != value)
-            })
+        kept || self.held_by(&shard(*target)).iter().any(|(k, (v, value))| {
+            let p = directory::point(k);
+            let there = theirs.get(k);
+            *lo <= p
+                && hi.is_none_or(|h| p < h)
+                && there.is_some_and(|(t, own)| v >= t && own != value)
+        })
     }
     /// After a repair that ended clean: a row that the map's shard lacks, or has
     /// under a lower number, or the same with another value, is on a shard that a
