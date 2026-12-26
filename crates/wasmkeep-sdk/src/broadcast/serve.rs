@@ -61,7 +61,8 @@ impl Rooms {
         }
     }
     /// Another site whose pages may use the rooms (`https://app.example`), with its user's
-    /// cookies: its browser is told so (CORS). The front's own may always; without `Host` from
+    /// cookies: its browser is told so (CORS). **It then acts as that user in every room that
+    /// `who` allows.** Never `null`, which any page can be. The front's own may always; without `Host` from
     /// your proxy, name it here.
     pub fn origin(mut self, origin: impl Into<String>) -> Self {
         self.origins.push(origin.into());
@@ -124,6 +125,9 @@ impl Rooms {
                 }
             },
         };
+        if !self.origins.is_empty() {
+            response.headers.push(("vary".into(), "origin".into()));
+        }
         if decided.shared {
             share(&mut response, &origin.unwrap_or_default());
         }
@@ -225,7 +229,6 @@ fn share(response: &mut crate::actors::Response, origin: &str) {
         ("access-control-allow-origin", origin),
         ("access-control-allow-credentials", "true"),
         ("access-control-expose-headers", "retry-after"),
-        ("vary", "origin"),
     ] {
         response.headers.push((name.into(), value.into()));
     }
@@ -488,18 +491,25 @@ mod tests {
         };
         said + if decided.shared { " shared" } else { "" }
     }
+    /// What no [`Access`] can say: these lines are for the languages that can.
+    const NO_ACCESS: [&str; 5] = ["nothing", "pending", "other:200", "name:7", "write:ann:yes"];
+
     #[test]
     fn shared_serve_vectors() {
-        let (mut asks, mut bodies) = (0, 0);
+        let (mut asks, mut bodies, mut skipped) = (0, 0, 0);
         for line in include_str!("serve-vectors.txt").lines() {
             if line.starts_with('#') {
                 continue;
             }
             let (got, want) = if let Some(rest) = line.strip_prefix("ask|") {
-                asks += 1;
                 let [request, who, want] = rest.split('|').collect::<Vec<_>>()[..] else {
                     panic!("{line}")
                 };
+                if NO_ACCESS.contains(&who) {
+                    skipped += 1;
+                    continue;
+                }
+                asks += 1;
                 (answered(request, who), want)
             } else {
                 bodies += 1;
@@ -510,7 +520,7 @@ mod tests {
             };
             assert_eq!(got, want, "{line}");
         }
-        assert_eq!((asks, bodies), (152, 37));
+        assert_eq!((asks, bodies, skipped), (152, 39, 12));
     }
     #[test]
     fn only_a_room_that_was_not_reached_is_asked_again() {

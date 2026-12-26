@@ -8,7 +8,11 @@
 #       proto=https: the front's own scheme is https, else http
 #       type=: the content type, - for none; application/json where it is not given
 #       WHO: what the app says of the room: read:NAME, write:NAME, 401, 403,
-#            or - where it must not be asked
+#            or - where it must not be asked. And what a language without fixed types lets an
+#            app say by mistake: nothing (no value), pending (a promise or a coroutine that would
+#            give write:ann), other:200 (a status that is not one of the two), name:7 (a name that
+#            is no text), write:ann:yes (true-like, and not true). A language that cannot say one
+#            of these skips its lines, and its test names the words
 #       RESULT: none (not the handler's), a status, `preflight METHOD`, or what it asks of the
 #            room: join ROOM NAME [E.N] | history ROOM LIMIT [E.N] | publish ROOM NAME.
 #            ` shared` after it: the answer says that a page of ORIGIN may read it, with
@@ -81,6 +85,19 @@ ask|POST /rooms/lobby/publish - - h type=text/plain|read:ann|403
 ask|GET /rooms/lobby/history - - h|read:|500
 ask|GET /rooms/lobby/join websocket - h|write:|500
 ask|POST /rooms/lobby/publish - - h|write:|500
+# So is what is no answer at all.
+ask|GET /rooms/lobby/history - - h|nothing|500
+ask|GET /rooms/lobby/join websocket - h|nothing|500
+ask|POST /rooms/lobby/publish - - h|nothing|500
+ask|GET /rooms/lobby/history - - h|pending|500
+ask|GET /rooms/lobby/join websocket - h|pending|500
+ask|POST /rooms/lobby/publish - - h|pending|500
+ask|GET /rooms/lobby/history - - h|other:200|500
+ask|POST /rooms/lobby/publish - - h|other:200|500
+ask|GET /rooms/lobby/history - - h|name:7|500
+ask|POST /rooms/lobby/publish - - h|name:7|500
+ask|GET /rooms/lobby/history - - h|write:ann:yes|history lobby 256
+ask|POST /rooms/lobby/publish - - h|write:ann:yes|403
 # The query: the first of two, nothing decoded, and one without a value is empty.
 ask|GET /rooms/lobby/history?limit=3&limit=x - - h|read:ann|history lobby 3
 ask|GET /rooms/lobby/history?limit=x&limit=3 - - h|-|400
@@ -207,6 +224,8 @@ body|{"id":"k1","\u0069d":"k2","body":"hello"}|400
 body|{"id":"k1","body":"hello","more":{"a":1,"a":2}}|400
 body|{"id":"\ud800","body":"hello"}|400
 body|{"id":"k1","body":"\udc00\ud800"}|400
+body|{"id":"k1","body":"\ud83d\u0041"}|400
+body|{"id":"k1","body":"\ud83d\ud83d\ude00"}|400
 body|{"id":"k1","body":"hello","more":"\ud800"}|400
 body|{"id":"k1","body":"hello","more":[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]}|k1 hello
 body|{"id":"k1","body":"hello","more":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]}|400

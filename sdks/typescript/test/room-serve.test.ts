@@ -59,8 +59,9 @@ test("what a front makes of a request to a room, shared with Rust", () => {
         const d = decide("/rooms/", ["https://app.example"], { method, target, upgrade: given(upgrade), origin: given(origin), host: given(host),
             https: option("proto=") === "https", content: given(option("type=") ?? "application/json") }, () => {
             assert(who !== "-", `the app is asked: ${line}`);
-            const [may, name] = who.split(":");
-            return name === undefined ? Number(may) : { name, write: may === "write" };
+            const [may, name, write] = who.split(":");
+            const mistakes: Record<string, unknown> = { nothing: undefined, pending: Promise.resolve({ name: "ann", write: true }), other: Number(name), name: { name: Number(name) } };
+            return may in mistakes ? mistakes[may] : name === undefined ? Number(may) : { name, write: write ?? may === "write" };
         });
         let got: string = d.do === "else" ? "none" : d.do === "status" ? String(d.status) : d.do === "preflight" ? `preflight ${d.method}` : "";
         if (d.do === "ask") {
@@ -69,7 +70,7 @@ test("what a front makes of a request to a room, shared with Rust", () => {
         }
         assert.equal(got + (d.shared ? " shared" : ""), want, line);
     }
-    assert.deepEqual([asks, bodies], [152, 37]);
+    assert.deepEqual([asks, bodies], [164, 39]);
     assert.equal(message(new Uint8Array([...enc.encode('{"id":"k","body":"'), 0xff, ...enc.encode('"}')])), undefined, "no UTF-8");
 });
 test("a request goes to the room as it was decided", () => {
@@ -124,7 +125,8 @@ test("a page of an allowed site may read every answer, and no other page", () =>
     assert.deepEqual([status, body, headers["access-control-allow-origin"], headers["access-control-allow-methods"], headers["access-control-allow-headers"]],
         [204, "", site, "POST", "content-type"]);
     for (const ask of ["GET /rooms/a/history - https://h h", "GET /rooms/a/history - - h", "GET /rooms/a/history - https://evil.example h", "OPTIONS /rooms/a/publish - https://evil.example h"])
-        assert.deepEqual(cors(ask).slice(1), [undefined, undefined, undefined], ask);
+        assert.deepEqual(cors(ask).slice(1), [undefined, undefined, "origin"], ask);
+    assert.deepEqual(cors("GET /rooms/a/history - - h", { ...o, origins: [] })[3], undefined);
 });
 test("a publish answers its position, and carries the author that the front knows", () => {
     room();

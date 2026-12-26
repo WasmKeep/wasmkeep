@@ -20,7 +20,8 @@ export interface ServeOptions {
      * of the three. Not `async`, as a front is not: `actors.call` answers at once. */
     who(room: string, req: ActorRequest): Access;
     /** Other sites whose pages may use the rooms (`https://app.example`), with their user's
-     * cookies: their browsers are told so (CORS). The front's own may always; without `Host` from
+     * cookies: their browsers are told so (CORS). **Such a page then acts as that user in every
+     * room that `who` allows.** Never `null`, which any page can be. The front's own may always; without `Host` from
      * your proxy, name it here. */
     origins?: string[];
     /** What is published for a text that the page sent: put the author in here, never trust one
@@ -175,7 +176,19 @@ export function message(sent: Uint8Array): { id: string; body: string } | undefi
     const fits = (s: unknown, most: number) => typeof s === "string" && s !== "" && size(s) <= most;
     return m && fits(m.id, 64) && fits(m.body, TEXT) ? { id: m.id, body: m.body } : undefined;
 }
-const size = (s: string) => new TextEncoder().encode(s).length;
+/** The bytes of `s` in UTF-8, counted by the engine itself: 64 KiB take the encoder 10 ms on
+ * QuickJS, and a front has 50 for all of its request. */
+function size(s: string): number {
+    // Also what is too long whatever it is.
+    if (!/[^\x00-\x7f]/.test(s) || s.length > TEXT)
+        return s.length;
+    try {
+        return unescape(encodeURIComponent(s)).length;
+    }
+    catch {
+        return new TextEncoder().encode(s).length;
+    }
+}
 type Full = { status: number; headers: Record<string, string>; body: string };
 const answer = (status: number, body = "", type = "text/plain; charset=utf-8"): Full =>
     ({ status, headers: { "content-type": type, "cache-control": "no-store", "x-content-type-options": "nosniff", ...(status === 503 ? { "retry-after": "1" } : {}) }, body });
@@ -226,10 +239,12 @@ export function serve(req: ActorRequest, options: ServeOptions): ActorResponse |
             said = why === "room answered 400" ? answer(400, "the room refuses this\n") : answer(503, "room unavailable, retry\n");
         }
     }
+    if (options.origins?.length)
+        Object.assign((said as Full).headers, { vary: "origin" });
     // Never `*`: the request came with the user's cookies.
     if (decided.shared)
         Object.assign((said as Full).headers, { "access-control-allow-origin": origin, "access-control-allow-credentials": "true",
-            "access-control-expose-headers": "retry-after", vary: "origin" });
+            "access-control-expose-headers": "retry-after" });
     return said;
 }
 function run({ room, op, name, after, limit }: Ask, req: ActorRequest, options: ServeOptions): ActorResponse {
