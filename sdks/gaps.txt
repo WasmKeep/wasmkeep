@@ -29,3 +29,4 @@ vectors pattern-classes go,python,c broadcast/agree broadcast/history broadcast/
 vectors pattern-classes go,python,c aggregate/apply aggregate/flush aggregate/send directory/note shard/incarnation shard/page shard/policy shard/step
 vectors pattern-classes typescript directory/note shard/incarnation
 vectors db-client python,c real
+vectors fronts go,python,c front
