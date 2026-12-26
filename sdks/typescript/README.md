@@ -209,7 +209,9 @@ npx wasmkeep-ts build src/index.ts --world front -o front.wasm
 wasmkeep serve front.wasm --actor todos=todos.wasm --front-env front.env
 ```
 
-`@wasmkeep/sdk/front` has `actors`, `env`, `CallError`, `json`, `http`
+`@wasmkeep/sdk/front` has every client that `@wasmkeep/sdk` has (`kv`, `queue`,
+`workflow`, `db`, `directory`, `shard`, `room`, `aggregate`), without the classes
+that serve them. It also has `actors`, `env`, `CallError`, `json`, `http`
 and the request helpers, which `@wasmkeep/sdk` exports too, for actors:
 
 - `caller(req)`: from the `x-wasmkeep-caller` header the host sets. A

@@ -1090,9 +1090,7 @@ fn decode_step_of(body: &[u8], shard: u64) -> Result<(RepairStep, Option<String>
     Ok((step, of))
 }
 
-#[cfg(feature = "actor")]
 pub(crate) use node_side::serve;
-#[cfg(feature = "actor")]
 mod node_side {
     use super::super::change::{
         self, ChangeRow, Kind, Side, Step as Phase, cancel_closed, delete_row, load, save,

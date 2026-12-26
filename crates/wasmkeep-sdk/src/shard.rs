@@ -105,7 +105,6 @@ pub enum Error {
     /// leaves behind. Export them, then run it with this list. The text, if any, is
     /// for the operator to read first: the map is older than the shards, and what
     /// brings it forward again loses nothing.
-    #[cfg(feature = "actor")]
     Newer(Vec<Newer>, Option<String>),
 }
 impl std::fmt::Display for Error {
@@ -121,7 +120,6 @@ impl std::fmt::Display for Error {
             | Self::Invalid(m)
             | Self::Storage(m)
             | Self::Call(m) => f.write_str(m),
-            #[cfg(feature = "actor")]
             Self::Newer(list, first) => {
                 let lines = list.iter().map(ToString::to_string).chain(first.clone());
                 f.write_str(&lines.collect::<Vec<_>>().join("\n"))
@@ -130,7 +128,6 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
-#[cfg(feature = "actor")]
 impl From<crate::SqlError> for Error {
     fn from(e: crate::SqlError) -> Self {
         Self::Storage(e.to_string())
@@ -614,7 +611,6 @@ impl Admin {
         Ok((r.status, r.body))
     }
     /// For a request that is sent again after a `503`, whatever became of it.
-    #[cfg(feature = "actor")]
     fn ask(&self, address: &str, op: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>), Error> {
         let r = wire::call(address, "POST", format!("{PREFIX}{op}"), vec![], body)
             .map_err(Error::Call)?;
@@ -626,7 +622,6 @@ impl Admin {
     /// entry count. The loop is the caller's: a split that does not finish
     /// in this call's time answers [`Error::NotBuilt`], and running `setup`
     /// again reads the map and continues.
-    #[cfg(feature = "actor")]
     pub fn setup(&self, n: u64) -> Result<u64, Error> {
         self.names.validate()?;
         check_shape(n)?;
@@ -662,7 +657,6 @@ impl Admin {
     }
     /// Asks the shard serving the entry at `lo` to give `[at, hi)` to a new
     /// shard; returns the keeper's `op` once the change is granted.
-    #[cfg(feature = "actor")]
     pub fn split(&self, lo: u64, at: u64) -> Result<u64, Error> {
         let map = self.entries()?;
         let e = map
@@ -679,7 +673,6 @@ impl Admin {
     /// Asks the shard serving the entry at `lo` to give its whole range to
     /// its neighbour on `keep`'s side ([`Keep::Left`]: the entry before it);
     /// returns the keeper's `op` once the change is granted.
-    #[cfg(feature = "actor")]
     pub fn merge(&self, lo: u64, keep: directory::Keep) -> Result<u64, Error> {
         let map = self.entries()?;
         let e = map
@@ -690,7 +683,6 @@ impl Admin {
         let (source, hi) = (e.target.clone(), e.hi);
         self.start(&source, lo, hi, change::Kind::Merge { keep })
     }
-    #[cfg(feature = "actor")]
     fn start(
         &self,
         source: &str,
@@ -730,7 +722,6 @@ impl Admin {
         }
     }
     /// Waits until the change `op` has ended at the keeper, or `deadline`.
-    #[cfg(feature = "actor")]
     fn wait_until(&self, op: u64, deadline: u64) -> Result<(), Error> {
         loop {
             let k = self.keeper_status()?;
@@ -743,7 +734,6 @@ impl Admin {
             pause(20);
         }
     }
-    #[cfg(feature = "actor")]
     fn keeper_status(&self) -> Result<KeeperStatus, Error> {
         let (status, body) = self.call(&self.names.keeper(), "status", keeper::asks_all())?;
         if status != 200 {
@@ -751,7 +741,6 @@ impl Admin {
         }
         KeeperStatus::decode(&body)
     }
-    #[cfg(feature = "actor")]
     fn shard_status(&self, shard: &str) -> Result<ShardStatus, Error> {
         let (status, body) = self.call(shard, "status", vec![])?;
         if status != 200 {
@@ -766,7 +755,6 @@ impl Admin {
     /// so around a commit the keeper and the map can each be on either side
     /// of it. [`Admin::source`] adds the source's view of the change,
     /// [`Admin::status`] that and every shard's size.
-    #[cfg(feature = "actor")]
     pub fn summary(&self) -> Result<Summary, Error> {
         self.names.validate()?;
         Ok(Summary {
@@ -777,7 +765,6 @@ impl Admin {
     }
     /// The keeper's policy alone: one call, to the keeper. A keeper before
     /// 0.17 has no `policy` route and is read as off.
-    #[cfg(feature = "actor")]
     pub fn policy(&self) -> Result<auto::AutoStatus, Error> {
         self.names.validate()?;
         let (status, body) = self.call(&self.names.keeper(), "policy", vec![])?;
@@ -797,7 +784,6 @@ impl Admin {
     /// reports no size, or by a keeper before 0.17. A map with a policy is
     /// best reached by `Route::Snapshot` or `Route::Directory`: an automatic
     /// split takes ranges out of the `Shape(n)` family.
-    #[cfg(feature = "actor")]
     pub fn auto(&self, policy: auto::Policy) -> Result<auto::AutoStatus, Error> {
         self.names.validate()?;
         policy.check().map_err(Error::Invalid)?;
@@ -827,12 +813,10 @@ impl Admin {
         self.send_auto(Some(&policy))
     }
     /// Turns the policy off. A change it started finishes, unless cancelled.
-    #[cfg(feature = "actor")]
     pub fn auto_off(&self) -> Result<auto::AutoStatus, Error> {
         self.names.validate()?;
         self.send_auto(None)
     }
-    #[cfg(feature = "actor")]
     fn send_auto(&self, policy: Option<&auto::Policy>) -> Result<auto::AutoStatus, Error> {
         let (status, body) = self.call(&self.names.keeper(), "auto", auto::encode_auto(policy))?;
         match status {
@@ -860,7 +844,6 @@ impl Admin {
     /// deleted, when the range holds more rows than the count you give
     /// ([`auto::AsideHow::Drop`]). If it stops before the end, make the same
     /// call again.
-    #[cfg(feature = "actor")]
     pub fn clear_aside(
         &self,
         highest: u64,
@@ -899,7 +882,6 @@ impl Admin {
     /// a copy a target keeps, a range two shards hold and none serves, and
     /// what to do once the report is clean. Empty when there is nothing to
     /// add to the lines.
-    #[cfg(feature = "actor")]
     pub fn advice(&self, report: &Report) -> Vec<String> {
         advice::advice(&self.names, report)
     }
@@ -907,7 +889,6 @@ impl Admin {
     /// (its step, closed time, reopenings, `delta`, `stalled`, pages): one
     /// call more, to the source, which answers between two events of the
     /// change (so it can wait for one page). No size is counted.
-    #[cfg(feature = "actor")]
     pub fn source(&self) -> Result<SourceSummary, Error> {
         self.names.validate()?;
         let keeper = self.keeper_status()?;
@@ -924,12 +905,10 @@ impl Admin {
     /// The rows and bytes of each shard the map names, in the map's order:
     /// one call per shard, each of which counts its rows (a scan of its
     /// store). For an operator, not for a poller under load.
-    #[cfg(feature = "actor")]
     pub fn sizes(&self) -> Result<Vec<ShardSize>, Error> {
         self.names.validate()?;
         Ok(self.sizes_of(&self.entries()?))
     }
-    #[cfg(feature = "actor")]
     fn sizes_of(&self, map: &Map) -> Vec<ShardSize> {
         let mut shards: Vec<ShardSize> = Vec::new();
         for e in &map.entries {
@@ -951,7 +930,6 @@ impl Admin {
     /// the rows and bytes of each shard the map names: [`Admin::source`]
     /// and [`Admin::sizes`]. Every shard is asked, so a poller under load
     /// should call [`Admin::summary`] or [`Admin::source`].
-    #[cfg(feature = "actor")]
     pub fn status(&self) -> Result<Status, Error> {
         let s = self.source()?;
         Ok(Status {
@@ -960,7 +938,6 @@ impl Admin {
             shards: self.sizes_of(&s.map),
         })
     }
-    #[cfg(feature = "actor")]
     fn inspect(&self, shard: &str) -> Result<ShardView, Error> {
         let (status, body) = self.call(shard, "inspect", vec![])?;
         if status != 200 {
@@ -976,7 +953,6 @@ impl Admin {
     /// [`Report::clean`] is never true without `highest`, or with a shard,
     /// the keeper or the directory silent. Reads only; a shard number above
     /// the real highest is created as an empty actor.
-    #[cfg(feature = "actor")]
     pub fn check(&self, highest: Option<u64>) -> Result<Report, Error> {
         self.names.validate()?;
         if highest.is_some_and(|h| h > MAX_CHECKED) {
@@ -1038,14 +1014,12 @@ impl Admin {
     /// with a shard not held unless the report is clean (then it is
     /// returned and nothing changes); [`Error::NotBuilt`] when a move outlasts this
     /// call's time (run it again).
-    #[cfg(feature = "actor")]
     pub fn repair(&self, highest: u64) -> Result<Report, Error> {
         self.repair_accepting(highest, &[])
     }
     /// [`Admin::repair`], once the rows that [`Error::Newer`] lists have been
     /// exported and compared: it goes on although the map leaves them behind,
     /// aside. A list that no longer speaks of what is there stops it again.
-    #[cfg(feature = "actor")]
     pub fn repair_accepting(&self, highest: u64, accepted: &[Newer]) -> Result<Report, Error> {
         match self.repair_part(highest, accepted, &[])? {
             repair::End::Done(report) => Ok(*report),
@@ -1053,7 +1027,6 @@ impl Admin {
         }
     }
     /// What one call has time for ([`repair::run_on`]).
-    #[cfg(feature = "actor")]
     fn repair_part(
         &self,
         highest: u64,
@@ -1074,7 +1047,6 @@ impl Admin {
     /// `at` and the entry after it starts there. Run again, it reads the map
     /// and the keeper's last change and goes on ([`boundary_step`]);
     /// [`Error::NotBuilt`] if it did not finish in this call's time.
-    #[cfg(feature = "actor")]
     pub fn move_boundary(&self, lo: u64, at: u64) -> Result<(), Error> {
         self.names.validate()?;
         let deadline = crate::now_ms().saturating_add(SETUP_FOR_MS);
@@ -1107,7 +1079,6 @@ impl Admin {
     /// answered, or [`Admin::status`] says), if the source has not seen its seal;
     /// `false` if it is not in progress. After an error it is not known whether
     /// the change is cancelled: call it again.
-    #[cfg(feature = "actor")]
     pub fn cancel(&self, op: u64) -> Result<bool, Error> {
         let Some(g) = self.keeper_status()?.current.filter(|g| g.op == op) else {
             return Ok(false);
@@ -1130,7 +1101,6 @@ impl Admin {
 /// What `Admin::clear_aside` sends for the `aside` range of `shard` at `lo`,
 /// decided from `check`'s report: the range's end and the call, or why it
 /// is refused. A pure function of the report, tested on the model.
-#[cfg(feature = "actor")]
 pub(crate) fn aside_decision(
     names: &Names,
     report: &restore::Report,
@@ -1360,40 +1330,25 @@ pub(crate) fn aside_decision(
     Ok((hi, how))
 }
 
-#[cfg(feature = "actor")]
 mod advice;
-#[cfg(feature = "actor")]
 pub mod auto;
-#[cfg(feature = "actor")]
 mod change;
-#[cfg(feature = "actor")]
 mod incarnation;
-#[cfg(feature = "actor")]
 mod keeper;
-#[cfg(feature = "actor")]
 pub(crate) mod life;
-#[cfg(feature = "actor")]
 mod newer;
-#[cfg(feature = "actor")]
 pub mod node;
-#[cfg(feature = "actor")]
 pub mod operator;
-#[cfg(feature = "actor")]
 mod repair;
-#[cfg(feature = "actor")]
 mod restore;
-#[cfg(feature = "actor")]
 mod serve;
-#[cfg(feature = "actor")]
 pub use repair::{RepairStep, plan as repair_plan};
 /// [`Admin::repair`]'s loop on the host.
-#[cfg(feature = "actor")]
 struct LiveRepair<'a> {
     admin: &'a Admin,
     highest: u64,
     deadline: u64,
 }
-#[cfg(feature = "actor")]
 impl LiveRepair<'_> {
     /// A question to a shard, until it answers or the time is out.
     fn asks(&self, to: &str, op: &str, body: &[u8]) -> Result<Vec<u8>, Error> {
@@ -1406,7 +1361,6 @@ impl LiveRepair<'_> {
         }
     }
 }
-#[cfg(feature = "actor")]
 impl repair::RepairIo for LiveRepair<'_> {
     fn report(&mut self) -> Result<Report, Error> {
         self.admin.check(Some(self.highest))
@@ -1483,36 +1437,26 @@ impl repair::RepairIo for LiveRepair<'_> {
 /// The policy's tables' form, for the schema module's tests.
 #[cfg(all(test, feature = "actor"))]
 pub(crate) use auto::PATTERN as AUTO_PATTERN;
-#[cfg(feature = "actor")]
 pub use auto::{AsideHow, AutoState, AutoStatus, Policy};
-#[cfg(feature = "actor")]
 pub use change::{
     Action, Ask, CLEAN_ROWS, ChangeRow, ChangeStatus, Kind, PAGE_BYTES, PAGE_GAP_FACTOR,
     PAGE_GAP_MAX_MS, PAGE_GAP_MIN_MS, PAGE_ROWS, Page, PageDecision, Progress, ShardStatus, Side,
     Step, WALKED, next_action, older_round, page_decision, page_gap, retry,
 };
-#[cfg(feature = "actor")]
 pub(crate) use incarnation::{CopyMark, Heard};
-#[cfg(feature = "actor")]
 pub use incarnation::{Incarnation, Incarnations};
 /// The keeper's tables' form, for the schema module's tests.
 #[cfg(all(test, feature = "actor"))]
 pub(crate) use keeper::PATTERN as KEEPER_PATTERN;
-#[cfg(feature = "actor")]
 pub use keeper::{Granted, KeeperStatus};
-#[cfg(feature = "actor")]
 pub use newer::{How, KEYS, Key, Newer};
-#[cfg(feature = "actor")]
 pub use restore::{ChangeView, Line, RangeView, Report, ShardView, analyze};
 
 /// How long one `setup` call splits before it answers `NotBuilt`.
-#[cfg(feature = "actor")]
 const SETUP_FOR_MS: u64 = 20_000;
 /// The most shards [`Admin::check`] visits.
-#[cfg(feature = "actor")]
 const MAX_CHECKED: u64 = 65_535;
 /// What [`Admin::status`] reports.
-#[cfg(feature = "actor")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub keeper: KeeperStatus,
@@ -1524,7 +1468,6 @@ pub struct Status {
     pub shards: Vec<ShardSize>,
 }
 /// What [`Admin::summary`] reports.
-#[cfg(feature = "actor")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
     pub keeper: KeeperStatus,
@@ -1536,7 +1479,6 @@ pub struct Summary {
     pub auto: auto::AutoStatus,
 }
 /// What [`Admin::source`] reports.
-#[cfg(feature = "actor")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceSummary {
     pub keeper: KeeperStatus,
@@ -1546,7 +1488,6 @@ pub struct SourceSummary {
     pub source: Option<ShardStatus>,
 }
 /// A shard's size, as [`Admin::sizes`] and [`Admin::status`] report it.
-#[cfg(feature = "actor")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardSize {
     pub shard: String,
@@ -1616,7 +1557,6 @@ pub fn boundary_step(
         BoundaryStep::Split { lo: b, at }
     })
 }
-#[cfg(feature = "actor")]
 fn pause(ms: u64) {
     crate::wasi::clocks::monotonic_clock::subscribe_duration(ms.saturating_mul(1_000_000)).block();
 }
@@ -1624,7 +1564,6 @@ fn pause(ms: u64) {
 /// no map yet, over one that looks new, wants to know from the first shard
 /// whether it has lived (ADR 0058, section 4): asked from here, since the keeper
 /// and that shard would wait for each other.
-#[cfg(feature = "actor")]
 fn set_up(
     names: &Names,
     n: u64,

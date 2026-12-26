@@ -100,6 +100,15 @@ export * as kv from "./kv-client";
 export * as queue from "./queue-client";
 /** The client of workflows (`new workflow.Client("orders")`); see ./workflow-client.ts. */
 export * as workflow from "./workflow-client";
+/** The client of a database that one actor keeps (`new db.Client("db/main")`); see
+ * ./db-client.ts. */
+export * as db from "./db-front";
+/** The client of a map's directory (`new directory.Client("directory/m")`); see
+ * ./directory-client.ts. */
+export * as directory from "./directory-front";
+/** An operator's calls to a sharded map (`new shard.Admin("kv", "users")`); see
+ * ./shard-client.ts. */
+export * as shard from "./shard-front";
 /** HTTP publish and history helpers for internal rooms. */
 export * as broadcast from "./broadcast-client";
 export * as room from "./room";

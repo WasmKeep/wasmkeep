@@ -2,7 +2,7 @@
 // answer alike: crates/wasmkeep-server/tests/front_langs.rs says what each route is
 // asked, and holds the answers. Rust has the same routes (../../sdk-front).
 import {
-  CallError, acceptChannels, actors, caller, defineFront, env, handOff, host, http, isChannel, isWebSocket, kv, queue, room, scheme, unavailable, workflow,
+  CallError, acceptChannels, actors, caller, db, defineFront, directory, env, handOff, host, http, isChannel, isWebSocket, kv, queue, room, scheme, shard, unavailable, workflow,
   type ActorResponse, type CallResponse,
 } from "@wasmkeep/sdk/front";
 
@@ -57,6 +57,23 @@ function stores(): string {
   return `${version} ${got ? text(got.value) : ""} | ${stale} | ${store.list("", undefined, 10).length}`;
 }
 
+/** A database that one actor keeps: values that arrive as they were, and one refused. */
+function database(): string {
+  const main = new db.Client("db/main");
+  main.exec("CREATE TABLE IF NOT EXISTS front (n INTEGER UNIQUE, r REAL, b BLOB)");
+  const add = "INSERT INTO front VALUES (?, ?, ?)";
+  const n = main.exec(add, [9007199254740993n, 0.5, new TextEncoder().encode("ab")]);
+  const again = failure(() => main.exec(add, [9007199254740993n, 0.5, null]));
+  const { rows } = main.query("SELECT CAST(n AS TEXT), r * 2, length(b) FROM front");
+  return `${n} ${rows[0].join(" ")} | ${again}`;
+}
+
+/** What a map's directory and its keeper say of a map that is not there. */
+function noMap(): string {
+  const d = failure(() => new directory.Client("directory/none").entries());
+  return `${d} | ${failure(() => new shard.Admin("kv", "none").summary())}`;
+}
+
 function queues(): string {
   const inbox = new queue.Client("queue/inbox");
   const id = inbox.send("hello");
@@ -108,6 +125,10 @@ export default defineFront({
         return stores();
       case "/kv-map":
         return failure(() => kv.Client.onMap("kv", "nowhere").get("a"));
+      case "/db":
+        return database();
+      case "/no-map":
+        return noMap();
       case "/queue":
         return queues();
       case "/workflow":

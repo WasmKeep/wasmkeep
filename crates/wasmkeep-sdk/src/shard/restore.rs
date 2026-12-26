@@ -986,9 +986,7 @@ fn extend(lines: &mut Vec<Line>, line: Line) {
     lines.push(line);
 }
 
-#[cfg(feature = "actor")]
 pub(crate) use node_side::inspect;
-#[cfg(feature = "actor")]
 mod node_side {
     use super::super::node::{Db, Env, Store, held_in, int, ranges_in, sql};
     use super::*;

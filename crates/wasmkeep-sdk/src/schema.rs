@@ -24,6 +24,9 @@
 //! `conformance/schema/patterns.json`; the TypeScript SDK's
 //! `src/schema.ts` is this module's counterpart.
 
+// The actor's half has no user in a front.
+#![cfg_attr(not(feature = "actor"), allow(dead_code))]
+
 use crate::Value;
 
 /// The record's table.
@@ -53,9 +56,11 @@ pub(crate) trait Sql {
 }
 
 /// The actor's own database.
+#[cfg(feature = "actor")]
 #[derive(Debug)]
 pub(crate) struct Host;
 
+#[cfg(feature = "actor")]
 impl Sql for Host {
     fn exec(&mut self, sql: &str, params: &[Value]) -> Result<(), String> {
         crate::storage::exec(sql, params)
@@ -164,6 +169,7 @@ pub(crate) fn ensure(db: &mut impl Sql, pattern: &Pattern) -> Result<(), String>
 
 /// [`ensure`] on the host, as a [`crate::SqlError`] for the patterns whose
 /// `init` answers one.
+#[cfg(feature = "actor")]
 pub(crate) fn ensure_sql(pattern: &Pattern) -> Result<(), crate::SqlError> {
     ensure(&mut Host, pattern).map_err(|message| crate::SqlError {
         kind: crate::SqlErrorKind::Internal,

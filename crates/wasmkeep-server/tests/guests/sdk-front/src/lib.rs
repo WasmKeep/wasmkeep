@@ -5,7 +5,7 @@
 use wasmkeep_sdk::front::actors::CallError;
 use wasmkeep_sdk::front::{self, Caller, actors, calls, env};
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
-use wasmkeep_sdk::{kv, queue, room, workflow};
+use wasmkeep_sdk::{db, directory, kv, params, queue, room, shard, workflow};
 
 struct Front;
 
@@ -70,6 +70,29 @@ fn workflows() -> Result<String, workflow::Error> {
     let ended = orders.cancel("o-1")?.state;
     let ended = if ended == workflow::State::Cancelled { "cancelled" } else { "goes on" };
     Ok(format!("{none} | {} | {ended}", started.state.is_finished()))
+}
+
+/// A database that one actor keeps: values that arrive as they were, and one refused.
+fn database() -> Result<String, db::Error> {
+    let main = db::Client::new("db/main");
+    main.exec("CREATE TABLE IF NOT EXISTS front (n INTEGER UNIQUE, r REAL, b BLOB)", &[])?;
+    let add = "INSERT INTO front VALUES (?, ?, ?)";
+    let n = main.exec(add, &params![9_007_199_254_740_993_i64, 0.5, b"ab".as_slice()])?;
+    let again = main.exec(add, &params![9_007_199_254_740_993_i64, 0.5, None::<i64>]);
+    let rows = main.query("SELECT CAST(n AS TEXT), r * 2, length(b) FROM front", &[])?;
+    let [big, double, len] = &rows.values[0][..] else {
+        return Ok(format!("{rows:?}"));
+    };
+    let (big, double) = (big.as_str().unwrap_or("?"), double.as_f64());
+    let again = again.map_or_else(|e| e.to_string(), |n| format!("ran: {n}"));
+    Ok(format!("{n} {big} {} {} | {again}", double.unwrap_or(-1.0), len.as_i64().unwrap_or(-1)))
+}
+
+/// What a map's directory and its keeper say of a map that is not there.
+fn no_map() -> String {
+    let d = directory::Client::new("directory/none").entries().unwrap_err();
+    let a = shard::Admin::new("kv", "none").summary().unwrap_err();
+    format!("{d} | {a}")
 }
 
 impl http::Guest for Front {
@@ -143,6 +166,8 @@ impl http::Guest for Front {
                 let e = kv::Client::on_map("kv", "nowhere").get("a").unwrap_err();
                 text(out, &e.to_string());
             }
+            "/db" => text(out, &database().unwrap_or_else(|e| e.to_string())),
+            "/no-map" => text(out, &no_map()),
             "/queue" => text(out, &queues().unwrap_or_else(|e| e.to_string())),
             "/workflow" => text(out, &workflows().unwrap_or_else(|e| e.to_string())),
             "/twice" => text(out, headers.get("x-twice").unwrap_or("none")),

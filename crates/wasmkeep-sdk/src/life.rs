@@ -8,6 +8,9 @@
 //! gives a number. Not in `on-init`, which runs once for a component version, and so not
 //! after a restore.
 
+// The actor's half has no user in a front.
+#![cfg_attr(not(feature = "actor"), allow(dead_code))]
+
 use crate::Value;
 use crate::schema::{Pattern, Sql, Table};
 

@@ -12,6 +12,7 @@
 use super::newer::{self, How, Newer};
 use super::repair::End;
 use super::*;
+#[cfg(feature = "actor")]
 use crate::http::{self, IncomingRequest, Method, ResponseOutparam};
 use crate::wire::{Reader, Writer};
 
@@ -22,9 +23,12 @@ const PREFIX: &str = "/wasmkeep-map-operator/v1/";
 pub const CALLERS_VAR: &str = "OPERATOR_CALLERS";
 
 /// The operator's class: `wasmkeep_sdk::export!(MapOperator)`, deployed as `operator`.
+#[cfg(feature = "actor")]
 #[derive(Debug)]
 pub struct MapOperator;
+#[cfg(feature = "actor")]
 impl crate::Actor for MapOperator {}
+#[cfg(feature = "actor")]
 impl http::Guest for MapOperator {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
         let (status, body) = match serve(&request) {
@@ -40,6 +44,7 @@ impl http::Guest for MapOperator {
     }
 }
 type Refusal = (u16, String);
+#[cfg(feature = "actor")]
 fn serve(request: &IncomingRequest) -> Result<Vec<u8>, Refusal> {
     let caller = wire::caller(request).unwrap_or_default();
     let allowed = crate::env::get(CALLERS_VAR);
