@@ -2531,7 +2531,7 @@ impl Cluster {
                                     }
                                     ReadBack::Unread => {
                                         self.read_back_done(&hold.key);
-                                        tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, tries = READ_BACK_TRIES, "a release came back superseded and the record read back was unreadable: given up as superseded; its ended entry, if any, is written by idle expiry or the backfill");
+                                        tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, tries = READ_BACK_TRIES, "a release came back superseded and the record read back was unreadable: given up as superseded; its ended entry, if any, is written by idle expiry");
                                         self.owners.ended(&hold.key, hold.generation);
                                         self.release_superseded(&hold);
                                         Retried::Ended

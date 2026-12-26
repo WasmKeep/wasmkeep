@@ -187,8 +187,7 @@ checks process liveness only; it is not a readiness substitute.
 Start refuses, before binding a listener or writing a heartbeat: an
 unknown field; a duplicate app, node id or hostname; an invalid name or
 hostname; an app ceiling above the node's; resident floors above the
-process's limit; two apps whose local roots overlap; two apps of one tenant
-over a data directory still in the layout from before 0.4.0; a second app
+process's limit; two apps whose local roots overlap; a second app
 without a cluster listener; several apps with `--cluster-plaintext
 accept`; and, with several apps, any live node of the cluster that does
 not announce `multi-app` (a version too old to run beside). Errors name the file, line

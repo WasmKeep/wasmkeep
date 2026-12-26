@@ -70,21 +70,14 @@ pub(super) enum ClusterCommand {
     /// may still land until then). No ownership record may name the node.
     /// Refuses a recent one (that node may still run), a released lease a
     /// record still names (it is what frees that record), and a live or
-    /// fenced node lease (never deleted: fence a live one instead). Once
-    /// the app's upgrade to 0.9 is finalized, the command never deletes a
-    /// lease a node starting under that id wrote meanwhile; before, it
-    /// may, and says so (that node stops and is started again).
+    /// fenced node lease (never deleted: fence a live one instead). It never
+    /// deletes a lease that a node starting under that id wrote meanwhile.
     Forget(NodeArgs),
     /// Follow and end an upgrade of WasmKeep itself, one node at a time:
     /// `status` shows each node's version, each app's upgrade floor and
     /// what blocks a finalize; `finalize` ends the upgrade.
     #[command(subcommand)]
     Upgrade(crate::upgrade_cmd::UpgradeCommand),
-    /// The ownership records of ended actors (ADR 0054): `backfill` writes
-    /// the ended index for the actors that ended before 0.15, so the nodes
-    /// remove their records and last history.
-    #[command(subcommand)]
-    Records(wasmkeep_cli::records::RecordsCommand),
     /// Check that a bucket does what WasmKeep needs from it: conditional
     /// creates and replaces, reads and listings that follow writes and
     /// deletes, large objects, last-modified times and the clock. Runs
@@ -177,7 +170,7 @@ pub(super) fn cluster_drain(args: &DrainArgs, drain: bool) -> anyhow::Result<()>
     if let Some(node) = &args.node {
         wasmkeep_cluster::control::drain_key(node)?;
     }
-    let (store, prefix) = open_bucket(&args.bucket)?;
+    let (store, prefix) = open_bucket_unchecked(&args.bucket)?;
     let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -486,7 +479,7 @@ pub(super) fn cluster_forget(args: &NodeArgs) -> anyhow::Result<()> {
 }
 
 pub(super) fn cluster_status(args: StatusArgs) -> anyhow::Result<()> {
-    let (store, prefix) = open_bucket_unchecked(&args.bucket)?;
+    let (store, prefix) = open_bucket(&args.bucket)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

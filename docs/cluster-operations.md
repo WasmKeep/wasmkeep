@@ -701,40 +701,21 @@ read access to the bucket is enough. The answer is the bucket's at that
 moment; an actor may move right after. The `x-wasmkeep-node` response
 header names the node that served one request.
 
-## Removing the records of actors that ended before 0.15
+## The records of actors that ended
 
 The nodes remove
 the ownership record and last history of an actor deleted (or acquired
 and never written) a day after its record was last written
 (`--ended-record-age-secs`; [ADR 0054](adr/0054-ownership-records-that-are-removed.md)).
 They find such an actor through the ended index, an empty object the
-release of a delete's hold writes under `state/<tenant>/<app>/ended/`.
-An actor that ended before the finalize has none; write them once:
+release of a delete's hold writes under `state/<tenant>/<app>/ended/`. An
+actor that ended before 0.15 has none, and keeps a few small objects, unless
+`wasmkeep cluster records backfill` was run on a version up to 0.19.
 
-```bash
-wasmkeep cluster records backfill --bucket s3://my-bucket --app acme/shop        # counts, writes nothing
-wasmkeep cluster records backfill --bucket s3://my-bucket --app acme/shop --yes
-```
-
-- It lists `owners/` page by page and, for each record not written for
-  `--age-secs` (a day by default, as the nodes' setting), lists the first
-  page of its actor's history: an empty one, or one segment and the
-  snapshot at it (a delete's two objects, or a compacted idle actor's),
-  gets an entry at the record's generation. It removes nothing: a node
-  takes each such actor under a hold and removes only one whose
-  database is a delete's own (or empty), with nothing written since; a
-  compacted live actor costs one acquisition and one restore, once, and
-  its entry goes.
-- It is refused while the app's upgrade floor is below 0.15 or a live
-  node of the app does not announce `records-removed`. It prints the
-  record it reached at each page; `--after CLASS/NAME` resumes there. It
-  is idempotent, and safe with nodes live. Without `--yes` it prints the
-  counts and exits with 2.
-- The nodes remove up to 1,000 actors per pass (ten minutes) on the
-  collecting node, so a backlog of 100,000 takes about 17 hours;
-  `wasmkeep_records_removed_total` counts them. `wasmkeep cluster verify`
-  notes a removal's mark older than a removal takes (a node stopped
-  during it): the actor's next request, or the next pass, finishes it.
+The nodes remove up to 1,000 actors per pass (ten minutes) on the
+collecting node; `wasmkeep_records_removed_total` counts them. `wasmkeep
+cluster verify` notes a removal's mark older than a removal takes (a node
+stopped during it): the actor's next request, or the next pass, finishes it.
 
 ## Deleting one actor
 
@@ -1288,9 +1269,8 @@ Three kinds of object are not collected, or only in part:
   at a higher generation. The nodes remove the three a day after the record's
   last write, the app's generation floor carrying the generation
   ([ADR 0054](adr/0054-ownership-records-that-are-removed.md)), so an app
-  keeps about a day of endings above its live actors. Actors that
-  ended before 0.15 need `wasmkeep cluster records backfill`
-  ([above](#removing-the-records-of-actors-that-ended-before-015)).
+  keeps about a day of endings above its live actors
+  ([above](#the-records-of-actors-that-ended)).
 - **Versions a deploy left outside the chain of rollbacks**,
   only while they can still be needed or their chain is not known.
   Version collection (after each deploy, and `wasmkeep assets collect`)

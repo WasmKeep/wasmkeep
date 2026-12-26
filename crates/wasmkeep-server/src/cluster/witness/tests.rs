@@ -1865,7 +1865,8 @@ impl Rig {
     /// What the reclaim's first pass does: the marker of this root, written
     /// or found.
     async fn starts(&self) {
-        let floor = wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE);
+        use wasmkeep_cluster::app_format::floor;
+        let floor = floor::encode(floor::OLDEST);
         let key = wasmkeep_cluster::app_format::floor::key_of(self.c.state_root());
         use object_store::ObjectStoreExt as _;
         self.bucket

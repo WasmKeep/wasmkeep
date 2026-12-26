@@ -1658,3 +1658,12 @@ What the build found, and what it changed in the record above.
     Commands that write to the bucket themselves have the same duty. Of `wasmkeep deploy`,
     the collection and the removal of a tombstone (`--recreate`) go through a client that
     repeats nothing (`AppRef::with_collector_store`).
+
+## Amendment of 2026-12-25
+
+35. **There is no backfill any more** (0.20). It wrote the entries of the actors that ended before
+    0.15; who never ran it, up to 0.19, keeps their records and last history, a few small objects
+    each. It also found an actor whose entry was dropped after a minute of failed writes (#718). So
+    every entry is now tried for an hour, as those of a name shortened with a hash were (#702). One that
+    is dropped after that, or because 100,000 wait, leaves its actor's record until idle expiry finds it
+    or the actor is deleted again.

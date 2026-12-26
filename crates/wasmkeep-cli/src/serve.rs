@@ -811,8 +811,6 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             .unwrap_or(wasmkeep_storage::DEFAULT_SQLITE_HEAP_BYTES);
         if let (Some((tenant, name)), Some(bucket)) = (&args.app, &args.bucket) {
             let (store, prefix) = open_bucket(bucket)?;
-            // Before anything reads or writes the app's state (ADR 0022).
-            check_layout(bucket, &store, &prefix, tenant)?;
             let app_store = std::sync::Arc::clone(&store);
             let app_ref = AppRef::new(store, &prefix, tenant, name);
             // A node of a cluster asks as it starts, before its first lease.
@@ -1096,12 +1094,6 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             &config.tenant,
             &config.app,
         ))?;
-        // A cluster node checks the bucket's layout before it writes
-        // anything there, even its heartbeat (ADR 0022).
-        if let (Some(bucket), Some(cluster)) = (&args.bucket, config.cluster.as_mut()) {
-            let (store, prefix) = open_bucket(bucket)?;
-            cluster.migrated = check_layout(bucket, &store, &prefix, &config.tenant)?;
-        }
         // A stop during the compilation: nothing started yet.
         if stop.fired() {
             tracing::info!("shutting down");

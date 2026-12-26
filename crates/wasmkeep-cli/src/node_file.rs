@@ -203,8 +203,8 @@ const APP: &[&str] = &[
 const DEFAULT_NODE_SOCKETS: usize = 50_000;
 
 /// Parses `text` and checks every rule of the file, however many apps it
-/// lists: unknown keys, invalid values, and between entries duplicates,
-/// overlapping local roots and a tenant's layout from before 0.4.0.
+/// lists: unknown keys, invalid values, and between entries duplicates and
+/// overlapping local roots.
 pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
     use crate::project::{Source, get, known_keys, table};
     use toml::de::{DeTable, DeValue};
@@ -808,7 +808,7 @@ impl NodeFile {
                 };
                 let (ra, rb) = (root(a), root(b));
                 // One app's files inside the other's root, or its data
-                // directory (where a delete or the layout move works) there.
+                // directory (where a delete works) there.
                 if ra.starts_with(&rb)
                     || rb.starts_with(&ra)
                     || dir(a).starts_with(&rb)
@@ -823,25 +823,6 @@ impl NodeFile {
                         b.name,
                         rb.display()
                     ));
-                }
-                if a.tenant == b.tenant {
-                    for e in [a, b] {
-                        let old = self
-                            .data_dir_of(e)
-                            .unwrap_or(default_dir)
-                            .join("actors")
-                            .join(&e.tenant);
-                        if old.is_dir() {
-                            return refuse(format!(
-                                "{} still holds {}'s databases in the layout from before \
-                                 0.4.0 ({}): with two of its apps, the one-time move would \
-                                 give them to whichever starts first; run one app first",
-                                self.data_dir_of(e).unwrap_or(default_dir).display(),
-                                e.tenant,
-                                old.display()
-                            ));
-                        }
-                    }
                 }
             }
         }

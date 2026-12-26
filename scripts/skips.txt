@@ -14,7 +14,6 @@ never wasmkeep-cli::soak three_nodes_against_a_real_bucket by hand (bench/soak.s
 never wasmkeep-server::cluster_over_tls suite::saved_langs::* runs in `cluster`: a language's SDK does not see how nodes talk
 never wasmkeep-server::cluster_over_tls suite::blobs::the_*_sdk_keeps_files* runs in `cluster`: a language's SDK does not see how nodes talk
 never wasmkeep-server::cluster_over_tls suite::*::s3_* runs in `cluster`: it talks to the bucket, not to a node
-never wasmkeep-server::cluster_over_tls suite::connect::* runs in `cluster`: it talks to the database
 
 ignored wasmkeep-server::big_room typescript_big_room_full_window_at_default_budget_starlingmonkey depends on the machine's speed: CI's nightly run, and check.sh --full
 ignored wasmkeep-server::big_room typescript_big_room_distinct_positions_at_default_budget* depends on the machine's speed: only check.sh --full, once for a minor release (docs/releasing.md)

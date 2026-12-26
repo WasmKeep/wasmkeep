@@ -13,18 +13,18 @@
 #   its own refusal gives, and still has its own data.
 #
 # Usage: scripts/drills/old-app.sh [vX.Y.Z...]      (default: v0.16.1 v0.17.6 v0.18.7)
-#   DRILL_THROUGH (default v0.19.0): the release in between.
+#   DRILL_THROUGH (default v0.19.2): the release in between.
 #   DRILL_BIN: the wasmkeep to judge, instead of a build of this checkout.
 #   DRILL_PORT_BASE (default 18470): the node's port; moto's is one above.
 #
-# Needs Linux x86_64, cargo with wasm32-wasip2, curl, uv (for uvx) and gh, which
-# fetches a release once into target/mixed-version/cache. Its SHA-256 must be the
+# Needs Linux x86_64, cargo with wasm32-wasip2, curl, moto_server or uv (for uvx), and gh,
+# which fetches a release once into target/mixed-version/cache. Its SHA-256 must be the
 # one pinned in scripts/mixed-version.sh. Exit status: 0 when every check passed.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ "$(uname -sm)" = 'Linux x86_64' ] || { echo 'the releases used here are for Linux x86_64' >&2; exit 2; }
 versions=("$@"); [ $# -gt 0 ] || versions=(v0.16.1 v0.17.6 v0.18.7)
-through=${DRILL_THROUGH:-v0.19.0}
+through=${DRILL_THROUGH:-v0.19.2}
 port=${DRILL_PORT_BASE:-18470}; moto_port=$((port + 1))
 for p in $port $moto_port; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then echo "port $p is in use: set DRILL_PORT_BASE" >&2; exit 2; fi
@@ -91,7 +91,9 @@ release() { # release VERSION: its binary in $bin
   bin=$run/$1/${asset%.tar.gz}/wasmkeep
 }
 
-uvx --quiet --from 'moto[server]==5.2.5' moto_server -H 127.0.0.1 -p "$moto_port" > "$run/moto.log" 2>&1 &
+moto_server=(uvx --quiet --from 'moto[server]==5.2.5' moto_server)
+command -v uvx > /dev/null || moto_server=(moto_server)
+"${moto_server[@]}" -H 127.0.0.1 -p "$moto_port" > "$run/moto.log" 2>&1 &
 moto=$!
 s3=http://127.0.0.1:$moto_port/drill
 for k in $(seq 1 121); do

@@ -58,9 +58,8 @@ pub enum Error {
     Config(String),
 
     /// The data directory's marker names a later or an unreadable layout,
-    /// or it holds databases of the layout before 0.4.0 that cannot be
-    /// moved into this app's root (ADR 0022), or the move failed; or it
-    /// holds data that never was in a bucket, and the start has a cluster
+    /// or it holds databases of the layout before 0.4.0 (ADR 0022), or
+    /// data that never was in a bucket, and the start has a cluster
     /// ([`crate::data_home`]).
     #[error("data directory: {0}")]
     LocalLayout(String),

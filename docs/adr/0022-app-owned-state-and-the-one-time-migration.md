@@ -287,3 +287,17 @@ above. 0.9.0 keeps what a migration leaves in the bucket for good, in
   and bare keys without a commit refuse it. Both refusals now say to use
   the 0.8.1 binary.
 - The `current` token `3` still marks a rooted app.
+
+## Amendment of 2026-12-25: what is left is two refusals (0.20)
+
+No version before 0.19 is taken over any more ([ADR
+0043](0043-rolling-upgrades.md#amendment-of-2026-12-25-the-oldest-floor-020)), and a version up
+to 0.19 started on no tenant that was not migrated. So:
+
+- **In the bucket,** bare keys without the tenant's commit count as state of an app that is not
+  finalized: it is refused, and nothing is written. An app that is finalized is not asked. With the
+  commit they are leftovers, for a new app of that tenant too. The lock of a 0.8.x run is not read any
+  more: such a run ends with the commit.
+- **In a data directory,** a folder `actors/<tenant>/` refuses every start, with a cluster or without.
+  Its databases may be the only copy, and a start that passed them by would begin empty. 0.19 moves
+  them, or puts them aside; the regular file that it leaves there is no folder.

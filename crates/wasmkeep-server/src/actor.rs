@@ -895,8 +895,8 @@ impl ActorService {
             if !cluster.flush_ended_entries(Duration::from_secs(3)).await {
                 ended = false;
                 tracing::warn!(
-                    "shutdown: the queued ended entries were not all written; the removal pass \
-                     or the backfill finds those actors"
+                    "shutdown: the queued ended entries were not all written; an actor \
+                     that the removal pass does not find keeps its record"
                 );
             }
             // A `released` lease no longer counts its pool claims (ADR 0055,

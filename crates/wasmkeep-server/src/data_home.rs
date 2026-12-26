@@ -152,22 +152,6 @@ pub fn before_a_cluster(app_dir: &Path) -> Result<(), String> {
     }
 }
 
-/// [`before_a_cluster`] for the folder of the layout before 0.4.0, `<data-dir>/actors/<tenant>`,
-/// which no version marked: a start whose bucket was not migrated would make it this app's.
-///
-/// # Errors
-/// As [`before_a_cluster`].
-pub(crate) fn bare_before_a_cluster(dir: &Path) -> Result<(), String> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    match any_file(dir, &of_a_cluster).and_then(|joined| Ok(!joined && any_file(dir, &|_| true)?)) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(refusal(dir, Home::Alone)),
-        Err(e) => Err(unread(dir, &e)),
-    }
-}
-
 /// Before `app_dir` is removed because of what a bucket says of the app (`why`).
 ///
 /// # Errors

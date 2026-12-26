@@ -792,10 +792,6 @@ fn main() -> anyhow::Result<()> {
         Command::Cluster(ClusterCommand::Fence(args)) => cluster_fence(&args),
         Command::Cluster(ClusterCommand::Forget(args)) => cluster_forget(&args),
         Command::Cluster(ClusterCommand::Upgrade(command)) => upgrade_cmd::run(command),
-        Command::Cluster(ClusterCommand::Records(command)) => {
-            let (store, prefix) = open_bucket(command.bucket())?;
-            wasmkeep_cli::records::run(command, store, prefix)
-        }
         Command::Cluster(ClusterCommand::Diagnose(args)) => {
             let code = diagnose::command(&args);
             use std::io::Write as _;
@@ -1167,14 +1163,13 @@ fn parse_writes(s: &str) -> Result<(String, wasmkeep_server::apps::Writes), Stri
     ))
 }
 
-/// Opens `s3://BUCKET[/PREFIX]`, configured from the AWS_* environment,
-/// for a command that writes: refused while a 0.8.x `cluster migrate`
-/// holds the prefix (ADR 0022). Only reads.
+/// Opens `s3://BUCKET[/PREFIX]`, configured from the AWS_* environment, once
+/// it is known to answer ([`answers`]).
 pub(crate) fn open_bucket(
     url: &str,
 ) -> anyhow::Result<(std::sync::Arc<dyn object_store::ObjectStore>, String)> {
     let (store, prefix) = open_bucket_unchecked(url)?;
-    refuse_locked(url, &store, &prefix)?;
+    answers(url, &store, &prefix)?;
     Ok((store, prefix))
 }
 
@@ -1182,33 +1177,14 @@ pub(crate) fn open_bucket(
 /// ([`wasmkeep_cli::open_bucket_watched`]).
 pub(crate) fn open_bucket_watched(url: &str) -> anyhow::Result<wasmkeep_cli::WatchedBucket> {
     let bucket = wasmkeep_cli::open_bucket_watched(url)?;
-    refuse_locked(url, &bucket.store, &bucket.prefix)?;
+    answers(url, &bucket.store, &bucket.prefix)?;
     Ok(bucket)
 }
 
-/// Runs `check` on a thread of its own (callers may hold a runtime of
-/// their own), bounded: an unreachable bucket is the command's to report.
-fn on_own_thread<T: Send>(check: impl std::future::Future<Output = T> + Send) -> Option<T> {
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()?;
-            rt.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), check)
-                    .await
-                    .ok()
-            })
-        })
-        .join()
-        .ok()
-        .flatten()
-    })
-}
-
-/// Refuses a bucket prefix that a 0.8.x `cluster migrate` holds.
-fn refuse_locked(
+/// Asks the bucket for one key, there or not, for 10 s at most: a command says
+/// at once that nobody answers, or that it may not read, and names the bucket.
+/// The client's own retries go on for three minutes.
+pub(crate) async fn answers_async(
     url: &str,
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
@@ -1218,59 +1194,31 @@ fn refuse_locked(
         std::sync::Arc::clone(store),
         prefix,
     );
-    let found =
-        on_own_thread(async { bucket.get(wasmkeep_cluster::legacy_layout::LOCK_KEY).await });
-    match found {
-        Some(Ok(None)) => Ok(()),
-        Some(Ok(Some(_))) => anyhow::bail!(
-            "bucket {url}: {}",
-            wasmkeep_cluster::legacy_layout::StartRefusal::InProgress
-        ),
-        // Fail closed, as the layout check does: a migration may hold it.
-        Some(Err(e)) => anyhow::bail!("bucket {url}: checking for a migration in progress: {e}"),
-        None => anyhow::bail!("bucket {url}: no answer while checking for a migration in progress"),
+    let read = bucket.get(wasmkeep_cluster::control::CHANGED);
+    match tokio::time::timeout(std::time::Duration::from_secs(10), read).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => anyhow::bail!("bucket {url}: {e}"),
+        Err(_) => anyhow::bail!("bucket {url}: no answer within 10 s"),
     }
 }
 
-/// What `serve` checks on a bucket before anything writes to it (ADR
-/// 0022): no migration in progress, and `tenant`'s actor state not left in
-/// the layout before 0.4.0. `true` when the tenant was migrated.
-pub(crate) fn check_layout(
+/// [`answers_async`] on a thread and a runtime of its own: the caller may hold a
+/// runtime.
+pub(crate) fn answers(
     url: &str,
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
-    tenant: &str,
-) -> anyhow::Result<bool> {
-    on_own_thread(check_layout_async(url, store, prefix, tenant))
-        .unwrap_or_else(|| anyhow::bail!("bucket {url}: no answer while checking its layout"))
-}
-
-/// [`check_layout`] on the caller's runtime, bounded the same way (see
-/// [`refuse_deleted_async`] for why a command holding a runtime needs it).
-/// It covers [`open_bucket`]'s migration check too.
-pub(crate) async fn check_layout_async(
-    url: &str,
-    store: &std::sync::Arc<dyn object_store::ObjectStore>,
-    prefix: &str,
-    tenant: &str,
-) -> anyhow::Result<bool> {
-    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
-        std::sync::Arc::clone(store),
-        prefix,
-    );
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        wasmkeep_cluster::legacy_layout::start_check(&bucket, tenant),
-    )
-    .await
-    {
-        Err(_) => anyhow::bail!("bucket {url}: no answer while checking its layout"),
-        Ok(Err(e)) => Err(anyhow::anyhow!(
-            "bucket {url}: {}",
-            e.to_string().replace("<this bucket>", url)
-        )),
-        Ok(Ok(migrated)) => Ok(migrated),
-    }
+) -> anyhow::Result<()> {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(answers_async(url, store, prefix))
+        })
+        .join()
+        .unwrap_or_else(|_| anyhow::bail!("bucket {url}: asking it failed"))
+    })
 }
 
 /// Why a listener could not take `addr`, and what to do when another

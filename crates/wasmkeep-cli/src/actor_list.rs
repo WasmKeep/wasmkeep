@@ -86,7 +86,7 @@ pub(crate) fn run(args: &ListArgs) -> anyhow::Result<()> {
     wasmkeep_runtime::ActorAddress::new(tenant, &args.class, "check")
         .map_err(|e| anyhow::anyhow!("invalid class {:?}: {e}", args.class))?;
     let (store, prefix) = wasmkeep_cli::open_bucket_unchecked(&args.bucket)?;
-    crate::check_layout(&args.bucket, &store, &prefix, tenant)?;
+    crate::answers(&args.bucket, &store, &prefix)?;
     let root = StateRoot::new(&prefix, tenant, app);
     let key = Key::from(root.bucket_key(Family::History, &args.class));
     let folder = format!("{key}/");

@@ -1,8 +1,6 @@
 #![allow(clippy::unwrap_used)] // test code
 
-use super::{
-    check_layout, load_env, move_target, move_target_warning, move_warnings, parse_bucket,
-};
+use super::{load_env, move_target, move_target_warning, move_warnings, parse_bucket};
 
 /// The front's slots by default: the whole pool for a node serving
 /// only a component, a tenth beside actors; an actor-only node keeps
@@ -39,50 +37,6 @@ fn a_current_from_before_0_4_is_refused_at_start() {
     assert!(e.contains("acme/shop"), "{e}");
     let rooted = Current::parse(b"v 4 3\n").unwrap();
     super::require_rooted(&rooted, "acme", "shop", "s3://b/p").unwrap();
-}
-
-/// A command of this version refuses a prefix being migrated, and a
-/// tenant whose actor state is still in the layout before 0.4.0;
-/// a migrated tenant and a fresh one start (ADR 0022).
-#[test]
-fn the_layout_check_refuses_an_unmigrated_tenant_and_a_running_migration() {
-    use object_store::{
-        ObjectStore, ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path,
-    };
-    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
-    let put = |k: &str| {
-        let store = std::sync::Arc::clone(&store);
-        let k = k.to_owned();
-        std::thread::spawn(move || {
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(store.put(&Path::from(k.as_str()), PutPayload::from("x")))
-                .unwrap();
-        })
-        .join()
-        .unwrap();
-    };
-    let check = |tenant: &str| check_layout("s3://b/wk", &store, "wk", tenant);
-    check("acme").unwrap();
-    // Keys of another prefix, or a move, do not count.
-    put("other/owners/acme/c/n");
-    put("wk/control/move/acme/c/6e/node-b");
-    check("acme").unwrap();
-    put("wk/owners/acme/c/n");
-    let e = check("acme").unwrap_err().to_string();
-    assert!(e.contains("cluster migrate --bucket s3://b/wk"), "{e}");
-    assert!(e.contains("0.8.1"), "{e}");
-    // The releases to pass through, up to the last before this one.
-    assert!(
-        e.contains("one minor version at a time") && e.contains("0.14"),
-        "{e}"
-    );
-    check("other").unwrap();
-    put("wk/cluster/migrated/acme");
-    check("acme").unwrap();
-    put("wk/cluster/migration");
-    let e = check("other").unwrap_err().to_string();
-    assert!(e.contains("in progress"), "{e}");
 }
 
 /// `cluster markers clean` was removed in 0.15: the command line no
@@ -252,8 +206,7 @@ fn actor_move_refuses_an_unmigrated_tenant() {
     )
     .unwrap_err()
     .to_string();
-    assert!(e.contains("cluster migrate --bucket s3://b/wk"), "{e}");
-    assert!(e.contains("0.8.1"), "{e}");
+    assert!(e.contains("layout from before 0.4.0"), "{e}");
     let listed: Vec<_> = rt.block_on(async {
         use futures_util::TryStreamExt as _;
         store.list(None).try_collect::<Vec<_>>().await.unwrap()

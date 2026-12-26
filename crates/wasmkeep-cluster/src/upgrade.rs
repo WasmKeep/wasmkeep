@@ -1845,7 +1845,8 @@ pub struct Age {
 /// the floor ([`born_finalized`]).
 ///
 /// An object under `nodes/` that does not decode counts as a node of the app:
-/// it cannot be shown to be another's.
+/// it cannot be shown to be another's. So do its tenant's actors in the layout
+/// from before 0.4.0.
 ///
 /// # Errors
 /// The bucket did not answer: nothing is concluded.
@@ -1898,17 +1899,22 @@ async fn holds(
         .collect();
     let what = if !nodes.is_empty() {
         format!(
-            "registered nodes ({}; `wasmkeep cluster forget ID` removes a released one that will \
+            "it has registered nodes ({}; `wasmkeep cluster forget ID` removes a released one that will \
              not come back)",
             nodes.join(", ")
         )
     } else if !unread.is_empty() {
         format!(
-            "maybe a node of a version that this one cannot read ({})",
+            "it has maybe a node of a version that this one cannot read ({})",
             unread.join(", ")
         )
     } else if bucket.any_key(&format!("state/{served}")).await? {
-        "actors in the bucket".to_owned()
+        "it has actors in the bucket".to_owned()
+    } else if let Some(at) = {
+        let tenant = served.split('/').next().unwrap_or(served);
+        crate::legacy_layout::unmigrated(bucket, tenant).await?
+    } {
+        format!("its tenant has actors in the layout from before 0.4.0 ({at})")
     } else {
         return Ok(Age {
             floor: found,
@@ -1951,7 +1957,7 @@ async fn holds(
     };
     let why = format!(
         "this version takes over an app from {oldest} on, and this app's upgrade floor is {} \
-         and it has {what}. {how}",
+         and {what}. {how}",
         found.map_or_else(|| "not set".to_owned(), |f| f.to_string())
     );
     Ok(Age {

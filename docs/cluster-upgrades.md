@@ -6,9 +6,12 @@ safely). Which way a cluster moves between two versions is what the
 upgrading page of the release you move to says
 ([0.15.0](deploy/upgrading-to-0.15.md), [0.16.0](deploy/upgrading-to-0.16.md),
 [0.17](deploy/upgrading-to-0.17.md), [0.18](deploy/upgrading-to-0.18.md),
-[0.19](deploy/upgrading-to-0.19.md)):
+[0.19](deploy/upgrading-to-0.19.md), [0.20](deploy/upgrading-to-0.20.md)):
 it is the rule for that release, and this page does not override it.
 
+- **From 0.19 (0.19.1 or later) to 0.20: one node at a time**, with each app finalized at 0.19 first.
+  [Upgrading to 0.20](deploy/upgrading-to-0.20.md) has the order, how to find an app that 0.20 would
+  refuse before the first node, and what cannot be undone from which moment.
 - **From 0.18.7 to 0.19: one node at a time**, with each app finalized at 0.18 first.
   [Upgrading to 0.19](deploy/upgrading-to-0.19.md) has the order, what to change before the
   first node, and how to go back. Until every node runs 0.19, stopped ones included, restore no

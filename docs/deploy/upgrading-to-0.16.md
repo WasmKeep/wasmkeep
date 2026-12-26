@@ -147,7 +147,7 @@ writes the entry in both cases (ADR 0054, amendment 24), and logs at
 INFO when it does. Actors that ended this way before the upgrade, in a
 class without an idle limit, still have no entry: write them with the
 backfill (see
-[Removing the records of actors that ended before 0.15](../cluster-operations.md#removing-the-records-of-actors-that-ended-before-015)):
+[Removing the records of actors that ended before 0.15](../cluster-operations.md#the-records-of-actors-that-ended)):
 
 ```bash
 wasmkeep cluster records backfill --bucket s3://my-bucket --app acme/shop        # counts, writes nothing

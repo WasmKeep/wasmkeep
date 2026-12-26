@@ -262,7 +262,7 @@ pub(super) fn actor_move_on(
         .build()?;
     let to = &args.to;
     rt.block_on(async {
-        check_layout_async(&args.bucket, &store, &prefix, tenant).await?;
+        crate::answers_async(&args.bucket, &store, &prefix).await?;
         refuse_deleted_async(&store, &prefix, tenant, &app).await?;
         let readers =
             wasmkeep_server::apps::Readers::read(store.clone(), &prefix, tenant, &app).await?;
@@ -371,7 +371,7 @@ pub(super) fn actor_delete_on(
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(check_layout_async(&args.bucket, &store, &prefix, &tenant))?;
+    rt.block_on(crate::answers_async(&args.bucket, &store, &prefix))?;
     if args.resume.is_none() {
         rt.block_on(refuse_deleted_async(&store, &prefix, &tenant, &app))?;
     }
@@ -629,7 +629,6 @@ pub(super) async fn accept_loss_on(
         }
         (None, None) => anyhow::bail!("name an actor, or a node with --node"),
     };
-    check_layout_async(&args.bucket, &store, prefix, &tenant).await?;
     let readers =
         wasmkeep_server::apps::Readers::read(store.clone(), prefix, &tenant, &app).await?;
     wasmkeep_cluster::upgrade::this_minor()
