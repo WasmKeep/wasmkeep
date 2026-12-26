@@ -182,7 +182,8 @@ curl localhost:8080/actor/counter/hello
 ```
 
 The first start compiles each component and caches the result in
-`--cache-dir`; later starts take a fraction of a second. What is cached
+`--cache-dir`, and so does a node that takes a new version over while it
+runs; later starts take a fraction of a second. What is cached
 there runs as native code, so the server loads it only while the directory
 and the file belong to its user and no one else can write to them;
 otherwise it compiles again, and logs at start the command that fixes the

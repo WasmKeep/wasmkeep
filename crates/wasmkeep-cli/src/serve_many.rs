@@ -306,6 +306,7 @@ async fn start_runtime(
     config.limits = deployed.limits;
     config.assets = deployed.assets;
     config.assets_cache = shared.assets_cache.clone();
+    config.component_cache = Some(shared.cache.clone());
     config.expire_after_idle = deployed
         .expire
         .iter()

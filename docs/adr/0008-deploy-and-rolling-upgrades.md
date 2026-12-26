@@ -61,7 +61,8 @@ when it goes back in content.
 `wasmkeep serve --bucket ... --app <tenant>/<app>` replaces `--actor`. The
 node reads `current` at start and with every heartbeat (3 s). When it
 changes, the node:
-1. downloads and compiles all the new classes;
+1. downloads and compiles all the new classes, into its component cache, so
+   that the next start loads them (from 0.21);
 2. swaps them in, and the `seq` with them, at once (`apply_deploy`).
 
 A node that cannot build a version keeps the previous one, whole, and

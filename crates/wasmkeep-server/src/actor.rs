@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use wasmkeep_cluster::alarm_index::{self, Entry, SweepClaim, SweepFound};
 use wasmkeep_runtime::{
-    ActorAddress, BoxError, BoxFuture, CpuMeter, DropCause, MailboxConfig, MailboxError, Mailboxes,
-    Residency, Runtime, StepOutcome,
+    ActorAddress, BoxError, BoxFuture, ComponentCache, CpuMeter, DropCause, MailboxConfig,
+    MailboxError, Mailboxes, Residency, Runtime, StepOutcome,
 };
 use wasmkeep_storage::{ActorDb, Storage, StorageConfig};
 use wasmkeep_wit::wasmkeep::actor::actors::{
@@ -249,6 +249,10 @@ pub struct ActorConfig {
     pub local_assets: Option<Arc<crate::assets::Local>>,
     /// Shared process-wide disk cache budget.
     pub assets_cache: Arc<crate::assets::Cache>,
+    /// Where the node keeps the components it compiled: a version that is
+    /// deployed while it runs goes there too, so that the next start loads
+    /// it. `None`: compiled in memory, and again at the next start.
+    pub component_cache: Option<ComponentCache>,
     /// Join a cluster: actors run only on the node holding their lease, and
     /// requests reaching another node are forwarded. `None` runs alone.
     pub cluster: Option<ClusterConfig>,
@@ -333,6 +337,7 @@ impl std::fmt::Debug for ActorConfig {
             assets,
             local_assets,
             assets_cache,
+            component_cache,
             cluster,
             blob_epoch,
             witness_epoch,
@@ -392,6 +397,7 @@ impl std::fmt::Debug for ActorConfig {
             .field("assets", assets)
             .field("local_assets", local_assets)
             .field("assets_cache", assets_cache)
+            .field("component_cache", component_cache)
             .field("cluster", cluster)
             .field("blob_epoch", blob_epoch)
             .field("witness_epoch", witness_epoch)
@@ -447,6 +453,7 @@ impl ActorConfig {
             assets: None,
             local_assets: None,
             assets_cache: crate::assets::default_cache(),
+            component_cache: None,
             blob_epoch: crate::blobs::epoch(None, None),
             witness_epoch: None,
             blob_links: crate::blobs::links::LinkSettings::default(),
@@ -518,6 +525,7 @@ struct ServiceInner {
     /// Kept so new class versions can be linked (`replace_class`).
     linker: Linker<ActorHost>,
     runtime: Runtime,
+    component_cache: Option<ComponentCache>,
     mailboxes: Mailboxes<ActorState>,
     alarms: AlarmHandle,
     cluster: Option<Arc<Cluster>>,
@@ -748,6 +756,11 @@ impl ActorService {
     /// clone): Wasmtime cannot mix engines.
     pub fn runtime(&self) -> &Runtime {
         &self.inner.runtime
+    }
+
+    /// The node's cache of compiled components ([`ActorConfig::component_cache`]).
+    pub(crate) fn component_cache(&self) -> Option<&ComponentCache> {
+        self.inner.component_cache.as_ref()
     }
 
     /// The rule the front door sees for an actor, to refuse early: the

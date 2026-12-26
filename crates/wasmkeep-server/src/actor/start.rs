@@ -418,6 +418,7 @@ impl ActorService {
                 alarms: alarms.clone(),
                 linker,
                 runtime: factory_runtime,
+                component_cache: config.component_cache,
                 cluster,
                 deploy_seq: std::sync::atomic::AtomicU64::new(config.deploy_seq),
                 deploy_wakeup: Arc::new(tokio::sync::Notify::new()),
