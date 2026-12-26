@@ -1200,6 +1200,9 @@ async fn a_request_that_was_kept_is_not_sent_again_after_a_refusal() {
         !a.service.reaches_node("fake")
     })
     .await;
+    // The listing that dropped it may be the first with its last heartbeat: it
+    // is then taken for late, not dead, and sent to until the next one.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let addr = a.addr;
     let kept = tokio::spawn(async move { send(addr, "GET", "/actor/t/x/plain", "").await });
     tokio::time::sleep(Duration::from_secs(1)).await;
