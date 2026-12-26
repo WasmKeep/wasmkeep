@@ -46,10 +46,10 @@ async fn every_node_answers_a_command_and_one_makes_its_call() {
     let classes = vec![("operator".to_owned(), test_actor_wasm().to_vec())];
     let deploy = app.deploy(&rt, classes).await.unwrap().seq;
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let _a = app_node_following("node-a", dirs[0].path(), &store)
+    let (a, _follow_a) = app_node_following("node-a", dirs[0].path(), &store)
         .await
         .unwrap();
-    let _b = app_node_following("node-b", dirs[1].path(), &store)
+    let (b, _follow_b) = app_node_following("node-b", dirs[1].path(), &store)
         .await
         .unwrap();
 
@@ -68,6 +68,14 @@ async fn every_node_answers_a_command_and_one_makes_its_call() {
             held: Vec::new(),
             call: Some(call),
         };
+        // A node calls no actor before it has looked for its app's tombstone, which it does
+        // after its start, and again once its lease had run out.
+        for node in [&a, &b] {
+            eventually("the node is ready", async || {
+                send(node.addr, "GET", "/_wasmkeep/ready", "").await.status == 200
+            })
+            .await;
+        }
         let answers = answers(&keys, &root, &ask, &["node-a", "node-b"]).await;
         assert!(answers.iter().all(|a| a.deploy == 1 && a.settled.is_none()));
         answers.into_iter().map(|a| a.called).collect()

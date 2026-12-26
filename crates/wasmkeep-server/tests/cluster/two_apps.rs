@@ -785,7 +785,8 @@ async fn one_apps_tombstone_stops_that_runtime_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_apps_tombstone_is_seen_within_a_few_periods_while_its_deploys_fail() {
     use super::app_delete::{
-        A_FEW_PERIODS, BACKOFF_GROWN, break_deploys, outage_of_the_next_manifest,
+        break_deploys, looks_while_it_backs_off, outage_of_the_next_manifest,
+        stops_at_its_next_look,
     };
     if !over_tls() {
         return;
@@ -801,8 +802,11 @@ async fn one_apps_tombstone_is_seen_within_a_few_periods_while_its_deploys_fail(
             .unwrap();
     }
     let d = tempfile::tempdir().unwrap();
+    // It counts the reads of `default/shop`, the app that is deleted below.
+    let (watched, reads, _) =
+        super::change_marker::Watched::over(&outage_of_the_next_manifest(&store));
     let p = process(
-        &outage_of_the_next_manifest(&store),
+        &watched,
         d.path(),
         &[
             Def {
@@ -821,19 +825,11 @@ async fn one_apps_tombstone_is_seen_within_a_few_periods_while_its_deploys_fail(
         assert_eq!((r.status, r.body.trim()), (200, "1"), "{host}: {}", r.body);
     }
     break_deploys(&store, "default", "shop").await;
-    tokio::time::sleep(BACKOFF_GROWN).await;
+    looks_while_it_backs_off(&reads).await;
     let r = to_reachable(p.public, "shop.test", "POST", "/actor/t/x/durable").await;
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
     let shop = p.service("shop-1").expect("shop's runtime");
-    assert!(
-        AppRef::new(Arc::clone(&store), "", "default", "shop")
-            .write_tombstone("test")
-            .await
-            .unwrap()
-    );
-    tokio::time::timeout(A_FEW_PERIODS, shop.app_deleted())
-        .await
-        .expect("shop's runtime did not stop within a few periods of its tombstone");
+    stops_at_its_next_look(&store, &shop, &reads).await;
     eventually("shop's hosts answer 503 without Retry-After", async || {
         let r = to(p.public, "shop.test", "GET", "/actor/t/x/durable", "").await;
         r.status == 503 && r.retry_after.is_none()
