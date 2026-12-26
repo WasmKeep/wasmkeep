@@ -134,6 +134,31 @@ acme/shop: the conversion is over, for good. The app takes encrypted objects onl
 289 objects were looked at.
 ```
 
+### "Actors without an ownership record"
+
+```text
+  - 40 actor(s) without an ownership record, whose history opens (counter/c1, ...): a wasmkeep before 0.20 restored the whole app and they have not run since, or they were removed. [...]
+```
+
+**Was the whole app ever brought back with `wasmkeep backup restore` before 0.20?** Such a
+restore left nothing that tells its actors from those that were removed. The nodes bring no
+removed actor back by themselves, so they leave these alone until you say what they are:
+
+```bash
+wasmkeep state was-restored --bucket s3://live/prod --app acme/shop
+wasmkeep state was-restored --bucket s3://live/prod --app acme/shop --yes
+```
+
+The first names them, and changes nothing. After the second the nodes encrypt them as all
+others, and run none of them. Then run `--finish` again. A removed actor among them comes
+back too, as it was when it was deleted: rare, since a removal deletes the history.
+
+**If the app never was restored,** they were removed, and something of them was left. Do not
+run it. Move their folders away, and keep them until you are sure. One that you want back
+after all needs only a request.
+
+### Afterwards
+
 If a node had ended without a word, it is named, with one more thing to do: run
 `wasmkeep cluster verify` a day later.
 

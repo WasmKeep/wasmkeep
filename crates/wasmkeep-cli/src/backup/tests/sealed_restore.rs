@@ -1453,3 +1453,20 @@ async fn a_target_whose_line_does_not_check_out_is_left_alone() {
     let read = keys_in(&live, "").read_current(app.own()).await;
     assert_eq!(read.map(drop), Err(StateKeyError::Forged));
 }
+
+/// A `--finish` that reads the whole history cannot see a restore by a version that leaves
+/// no word of it. None gets that far: below the floor of an encrypted app it is refused
+/// before it writes, also one that goes on with a restore it began.
+#[tokio::test]
+async fn an_older_version_restores_nothing_over_an_encrypted_app() {
+    let app = App::new(Use::Sealed).await;
+    let source = dynamic(&app.app.source);
+    let before = keys_of(&source).await;
+    for (older, begun) in [(NINETEEN, false), (NINETEEN, true), (TWENTY, false)] {
+        let of = wasmkeep_server::apps::AppRef::new(Arc::clone(&source), "", "acme", "shop");
+        let refused = of.as_version(older).check_restore(None, &[], begun).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("older than the cluster"), "{refused}");
+    }
+    assert_eq!(keys_of(&source).await, before);
+}

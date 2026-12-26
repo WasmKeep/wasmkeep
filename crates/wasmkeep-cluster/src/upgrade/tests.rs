@@ -1434,6 +1434,7 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
             && match row.name {
                 "wasmkeep-sealed 1" | "wasmkeep-state-key 1" => matches!(row.rule, Rule::Gate(_)),
                 "backup run format 3" => row.rule == Rule::CliOnly,
+                "wasmkeep-was-restored 1" => row.rule == Rule::Extend,
                 _ => false,
             };
         assert!(

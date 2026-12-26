@@ -11,7 +11,7 @@ use clap::{Args, Subcommand};
 use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{
-    Finish, Finished, Lost, Operator, StateKeyError, StateKeys, Tried, Use, Wait,
+    Finish, Finished, Lost, Operator, StateKeyError, StateKeys, Tried, Use, Wait, WithoutARecord,
 };
 
 #[derive(Debug, Subcommand)]
@@ -45,6 +45,15 @@ pub(crate) enum StateCommand {
     /// afterwards, and exits with 2. To change the secrets key: `secrets rotate-key`.
     #[command(hide = !STATE_SEALING_BUILT)]
     RotateKey(RotateArgs),
+    /// Refused by this version, as `state seal` is. Say that this app was restored as a
+    /// whole (`backup restore`) by a `wasmkeep` before 0.20, when `--finish` names actors
+    /// without an ownership record. Such a restore left nothing that tells its actors from
+    /// those that were removed, so the nodes leave alone each that has not run since. With
+    /// this they take all that are there now, which also brings back an actor that was
+    /// removed, if its removal left a history that opens. Without `--yes` it names them,
+    /// and exits with 2. It runs no actor.
+    #[command(hide = !STATE_SEALING_BUILT)]
+    WasRestored(WasRestoredArgs),
 }
 
 #[derive(Debug, Args)]
@@ -187,6 +196,15 @@ pub(crate) struct RotateArgs {
     finish: bool,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct WasRestoredArgs {
+    #[command(flatten)]
+    of: Of,
+    /// Go on; without it, name the actors and exit with 2.
+    #[arg(long)]
+    yes: bool,
+}
+
 fn load_keys(paths: &[PathBuf]) -> anyhow::Result<Vec<SecretsKey>> {
     let mut keys: Vec<SecretsKey> = Vec::new();
     for path in paths {
@@ -218,6 +236,7 @@ pub(crate) fn run(command: StateCommand) -> anyhow::Result<()> {
         StateCommand::Seal(args) => seal(&args),
         StateCommand::RotateKey(args) => rotate(&args),
         StateCommand::TryCopy(args) => try_copy(&args),
+        StateCommand::WasRestored(args) => was_restored(&args),
     }
 }
 
@@ -413,6 +432,49 @@ fn try_copy(args: &CopyArgs) -> anyhow::Result<()> {
     })?;
     print!("{}", copy_opens(&args.of.app, &tried));
     Ok(())
+}
+
+fn was_restored(args: &WasRestoredArgs) -> anyhow::Result<()> {
+    let operator = operator(&args.of)?;
+    let rt = runtime()?;
+    let found = rt.block_on(operator.without_a_record())?;
+    print!("{}", without_a_record(&args.of.app, &found));
+    if found.actors == 0 {
+        return Ok(());
+    }
+    if !args.yes {
+        println!("Nothing is written. Run it again with --yes to go on.");
+        std::process::exit(2);
+    }
+    rt.block_on(operator.was_restored())?;
+    println!(
+        "The nodes take them now, as any actor that they seal again: `wasmkeep cluster status` \
+         says how far they are. Then run the --finish again."
+    );
+    Ok(())
+}
+
+/// The actors that `state was-restored` is about.
+fn without_a_record((tenant, app): &(String, String), found: &WithoutARecord) -> String {
+    if found.actors == 0 {
+        return format!(
+            "{tenant}/{app}: every actor whose history opens has an ownership record, or is known \
+             to be restored. There is nothing to say; nothing written.\n"
+        );
+    }
+    let more = if found.actors > found.named.len() as u64 {
+        ", ..."
+    } else {
+        ""
+    };
+    format!(
+        "{tenant}/{app}: {} actor(s) have a history that opens and no ownership record: {}{more}\n\
+         They were restored with the whole app by a `wasmkeep` before 0.20 and have not run \
+         since, or were removed. If the app was restored, go on: each is had back as it is, and \
+         none is run. If it never was, do not: these were removed, and would be back.\n",
+        found.actors,
+        found.named.join(", ")
+    )
 }
 
 /// What a copy that is good opens, and what it does not.
@@ -623,6 +685,8 @@ mod tests {
             &["rotate-key", "--secrets-key", "/nonexistent"],
             &["seal", "--secrets-key", "/nonexistent", "--finish"],
             &["rotate-key", "--secrets-key", "/nonexistent", "--finish"],
+            &["was-restored"],
+            &["was-restored", "--yes"],
         ] {
             let refused = run(parse(args).unwrap()).unwrap_err().to_string();
             let named = refused.contains("arrives with a later release");
@@ -638,7 +702,7 @@ mod tests {
         let state = cli.find_subcommand("state").unwrap();
         let shown = state.get_subcommands().filter(|c| !c.is_hide_set());
         let shown: Vec<_> = shown.map(clap::Command::get_name).collect();
-        let all = ["status", "seal", "try-copy", "rotate-key"];
+        let all = ["status", "seal", "try-copy", "rotate-key", "was-restored"];
         assert_eq!(shown, all[..if STATE_SEALING_BUILT { 4 } else { 1 }]);
     }
 

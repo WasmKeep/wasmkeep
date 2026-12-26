@@ -292,6 +292,14 @@ pub const FORMATS: &[Format] = &[
         Rule::Extend,
         "what_a_restore_brought_back_is_absent_exact_or_refused",
     ),
+    // What an operator says of an earlier such restore, for the pass that seals old
+    // history again (ADR 0051). No version before has that pass, and none looks at it.
+    row(
+        crate::was_restored::HEADER,
+        STATE_SEALING_RELEASE,
+        Rule::Extend,
+        "what_an_operator_said_of_a_restore_is_exact_or_refused",
+    ),
     // The per-actor lease from before node leases (ADR 0020, section 6)
     // is no longer decoded (0.15): no node wrote one from 0.11, and its
     // last reader, `cluster markers clean`, is 0.14's. A restore in place

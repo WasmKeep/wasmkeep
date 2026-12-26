@@ -131,6 +131,24 @@ impl Cluster {
         Ok((!removal::adopts_local(generation), generation))
     }
 
+    /// What an operator said of an earlier restore of the whole app
+    /// ([`wasmkeep_cluster::was_restored`]). `Err`: no answer, or not one that this version
+    /// reads.
+    pub(crate) async fn was_restored(
+        &self,
+    ) -> Result<Option<wasmkeep_cluster::was_restored::WasRestored>, String> {
+        use wasmkeep_cluster::lease::Bucket as _;
+        let key = wasmkeep_cluster::was_restored::key(&self.root);
+        let read = tokio::time::timeout(self.lease_attempt, self.control_keys.get(&key)).await;
+        let read = read.map_err(|_| format!("reading {key}: no answer"))?;
+        let Some((body, _)) = read.map_err(|e| format!("reading {key}: {e}"))? else {
+            return Ok(None);
+        };
+        let said = wasmkeep_cluster::was_restored::decode(&body);
+        said.map(Some)
+            .ok_or_else(|| format!("{key} is not one that this version reads"))
+    }
+
     /// Where a removal of `address` reads and writes.
     pub(crate) fn removal_keys(&self, address: &ActorAddress) -> Keys {
         let record = wasmkeep_storage::encode_segment(address.name());

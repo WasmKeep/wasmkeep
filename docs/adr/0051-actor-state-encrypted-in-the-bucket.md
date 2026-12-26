@@ -817,8 +817,27 @@ hand; what is stored has what that needs (section 2).
    operator moves it away, or asks for the actor to have it back. If not, it landed late:
    nobody can read it, and whoever used that name again could not begin beside it. It is
    deleted once it is as old as an ended actor's record must be, a day by default, after a
-   second listing that shows nothing else. An app restored by a version that wrote no
-   `restored-to` has its untouched actors `stuck` as if removed; a request takes each back.
+   second listing that shows nothing else.
+
+   **An app restored by a version before 0.20** has no `restored-to`, and its actors that have
+   not run since look like removed ones: `stuck`, in the clear, and `--finish` never ends. A
+   request has each back. For all of them there is **`state was-restored`**, by which the
+   operator says what nothing in the bucket does. Without `--yes` it names them. It writes
+   `was-restored` beside `restored-to`: the generation floor of that moment, and the time by
+   the bucket's clock. The pass then takes what has no record, ends at or below that
+   generation **and** has nothing younger than that time. The second condition is for later
+   removals: one deletes all that was there, and what is left of it landed after. `--finish`
+   names the command where it finds such actors, before the advice to move anything away.
+   - It also brings back an actor that was removed, if what its removal left has a beginning.
+     The command says so. Such an actor is as its delete left it.
+   - It does not write a `restored-to` in place of the one that is missing. By that object an
+     actor counts a restore, and begins a new life (ADR 0058): right for what ends at or below
+     what was restored. The floor is higher than that, since each removal raises it, past
+     actors that were never put back. Each of these would begin a new life, and each sharded
+     map wait for a repair that nothing calls for.
+   - An older `backup restore` cannot come while a `--finish` reads, though it would leave
+     nothing to see it by: an encrypted app has its floor at the release that encrypts, and
+     every version that restores a whole app refuses below that floor, before it writes.
 
    **What it cannot do** is counted as `stuck`: an actor that does not restore, and what is
    said above. Such an
@@ -1474,6 +1493,22 @@ moment an app is sealed:
 | may not be read, or is of a later form | as if it knew nothing: refused at a lease epoch |
 | does not answer | knows nothing yet, and asks again |
 
+**Denied in the middle of an epoch,** with a floor that may not be read either, a node that
+knew the app as not sealed goes on as before until its next lease epoch, and that has no
+bound in time: an epoch lasts for as long as the node renews its lease. It is safe:
+- `state seal` moves the line only once every live node has opened the first data key, so
+  such a node was denied after that, or stands in the way of the command.
+- It hears of the seal from any other live node of the app, whose heartbeat says so, and
+  refuses the app at once.
+- Alone, or beside others that are denied too, it writes in the clear into a sealed app. What
+  it writes is read by everybody: plain objects are taken until `--finish`. The pass seals
+  them again.
+- `--finish` does not end beside it. It waits for each node to say under which key it
+  writes, and this one says nothing.
+
+So what it costs is time in the clear, and no write. To refuse at once would stop an app that
+was never sealed, because somebody changed its credentials.
+
 What the node saw itself (rule 2 of section 8) goes before a floor that says
 nothing. So does a line that it read and could not check, for want of its key: the
 app stays refused through reads that are denied after it. A sealed object that it meets is not explained by such a floor: the
@@ -1555,6 +1590,11 @@ To a reader of the bucket or a backup without the key:
   [ADR 0054](0054-ownership-records-that-are-removed.md) is built, its
   index of ended actors and its removal marks (which actors ended, and
   when).
+- **What `map check` and `map repair` ask of a node, and its answer**
+  (`control/asks/`, [ADR 0049](0049-sharding-on-the-directory.md), section 9).
+  `map repair` stops for rows that the map leaves behind, and names some of their
+  keys, with versions and never a value. The command deletes both once it has read
+  them, and a node after ten minutes; a bucket that keeps versions keeps them.
 
 The record says this in the operator docs in these words: sealing hides
 what actors store, not that they exist, how much they write or when.

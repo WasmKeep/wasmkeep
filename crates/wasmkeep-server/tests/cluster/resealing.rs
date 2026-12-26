@@ -402,6 +402,63 @@ async fn a_removed_actor_is_not_brought_back() {
     assert!(store.head(&owner("t/gone")).await.is_err(), "brought back");
 }
 
+/// The whole app was restored by a version that left no word of it. The pass leaves its
+/// actors alone, each as one that may have been removed, until an operator says that they
+/// were restored: it takes them then, counts no restore for any, and the end is reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_restored_by_an_older_version_is_sealed_once_somebody_says_so() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, keys) = sealed_since(&store).await;
+    let of = generation(&store, "default", "t/x").await;
+    raise_floor(&store, of + 1).await;
+    let owners = StorePath::from(bare().bucket_base(Family::Owners));
+    let records: Vec<_> = store.list(Some(&owners)).try_collect().await.unwrap();
+    for record in &records {
+        store.delete(&record.location).await.unwrap();
+    }
+    let was = keys.history(None).await.unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let adjust = resealing(&key);
+    let node = node("a", &data, &store, Duration::from_secs(1), |config| {
+        adjust(config.cluster.as_mut().unwrap());
+    })
+    .await;
+    let _follows = follows(&node, &store);
+    let all = records.len() as u64;
+    eventually("all are stuck", async || {
+        said(&store, "a").await.and_then(|said| said.stuck) == Some(all)
+    })
+    .await;
+    assert_eq!(
+        keys.history(None).await.unwrap(),
+        was,
+        "nothing was touched"
+    );
+
+    let operator = operator(&store);
+    let secrets = [key];
+    let wait = Wait {
+        most: Duration::from_secs(20),
+        say: &|_| {},
+    };
+    let refused = operator.finish(Finish::Conversion, &secrets, wait).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(
+        refused.contains("`wasmkeep state was-restored`"),
+        "{refused}"
+    );
+    let found = operator.without_a_record().await.unwrap();
+    assert_eq!(found.actors, all);
+    operator.was_restored().await.unwrap();
+    until(&keys, "sealed", all_under(0)).await;
+    let done = operator.finish(Finish::Conversion, &secrets, wait).await;
+    assert_eq!(done.unwrap().current.used, Use::SealedOnly);
+    let env = "/actor/t/x/env?name=WASMKEEP_HOST_INCARNATION";
+    let told = ask(&node, "GET", env).await;
+    assert!(told.contains(".0 "), "no restore is counted: {told}");
+    assert_eq!(ask(&node, "GET", "/actor/t/x/durable").await, "3");
+}
+
 /// What landed late of an actor that was removed: nothing can be read from it, and an
 /// actor of that name could not begin beside it. It goes, once it is old enough, and
 /// never while it may be of an actor that is there.

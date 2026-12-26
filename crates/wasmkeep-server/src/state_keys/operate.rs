@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
 use wasmkeep_cluster::app_format::AppFormat;
 use wasmkeep_cluster::app_format::floor::{self, Minor};
@@ -32,10 +33,12 @@ use crate::secrets::SecretsKey;
 mod estimate;
 mod finish;
 mod nodes;
+mod was_restored;
 
 pub use estimate::Estimate;
 pub use finish::{Finish, Finished, Left};
 pub use nodes::Wait;
+pub use was_restored::WithoutARecord;
 
 /// Objects looked at before a first key is drawn: see [`Operator::seal`].
 const SAMPLE: usize = 1000;

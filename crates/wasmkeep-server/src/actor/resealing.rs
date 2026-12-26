@@ -50,7 +50,8 @@
 //! **An actor without an ownership record** ([`unowned`]) is taken as any wake takes it if the
 //! last restore of the whole app brought it, which leaves none a record. Otherwise, at or
 //! below the app's generation floor, it is what an actor that was removed left (ADR 0054),
-//! and this must not bring it back. A few objects that no database can be made of landed
+//! and this must not bring it back; unless a version before 0.20 restored the app, which only
+//! an operator can say ([`wasmkeep_cluster::was_restored`]). A few objects that no database can be made of landed
 //! late: nobody can ever read them, and whoever uses that name again could not begin
 //! beside them. They are deleted a day later ([`remove_left_over`]).
 //!
@@ -295,7 +296,9 @@ pub(crate) enum Unowned {
     /// An actor's, as the last restore of the whole app brought it, or of one that has not
     /// got its first record yet.
     Takes,
-    /// Of an actor that was removed since: a database can still be made of it.
+    /// Of an actor that was removed since, or that a restore of the whole app by a version
+    /// before 0.20 brought: a database can be made of it. Which of the two, only an operator
+    /// knows ([`wasmkeep_cluster::was_restored`]).
     Removed,
     /// Of such a one, objects that landed late: no database can be made of any of them.
     LandedLate,
@@ -368,6 +371,13 @@ fn due_ms(cluster: &Cluster, newest_ms: u64) -> u64 {
         .saturating_add(cluster.lease_config.max_skew_ms())
         .saturating_add(LATER_MS)
 }
+
+/// Of an actor without an ownership record whose history opens, where nothing says whose it
+/// is ([`Unowned::Removed`]): what to do, and first what loses nothing.
+const NO_RECORD: &str = "it has no ownership record, and its history opens: a wasmkeep before \
+                         0.20 restored the whole app, or this actor was removed. To have it \
+                         back, send it a request, or run `wasmkeep state was-restored` for all \
+                         such actors at once. Move its folder away only if it was removed";
 
 /// What a node knows of the pass of one app, for its actors too.
 #[derive(Debug, Default)]
@@ -1321,9 +1331,19 @@ async fn one(
                 Unowned::Nothing => return Resealed::Clean,
                 Unowned::LandedLate => return remove_left_over(cluster, address, &objects).await,
                 Unowned::Removed => {
-                    let why = "it was removed, and a history that opens is left of it: move its \
-                               folder away, or send it a request to have it back";
-                    return Resealed::Stuck(why.into());
+                    let said = match cluster.was_restored().await {
+                        Ok(said) => said,
+                        Err(e) => return Resealed::Failed(e),
+                    };
+                    let newest_ms = objects.iter().map(|o| o.modified_ms).max();
+                    let newest_ms = newest_ms.unwrap_or(u64::MAX);
+                    let highest = listing.highest_generation();
+                    if !said.is_some_and(|said| said.speaks_of(highest, newest_ms)) {
+                        return Resealed::Stuck(NO_RECORD.into());
+                    }
+                    Take::Woken {
+                        idle_since_ms: None,
+                    }
                 }
                 Unowned::Takes => Take::Woken {
                     idle_since_ms: None,

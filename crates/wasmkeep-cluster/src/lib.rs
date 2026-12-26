@@ -87,6 +87,7 @@ pub mod state_root;
 pub mod store;
 pub mod takeover;
 pub mod upgrade;
+pub mod was_restored;
 pub mod witness;
 
 pub mod actor_restore;

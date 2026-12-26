@@ -37,6 +37,7 @@ use wasmkeep_cluster::replication::Listing;
 use wasmkeep_cluster::restored_to::{self, RestoredTo};
 use wasmkeep_cluster::sealed_state::{Pass, Quiet};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
+use wasmkeep_cluster::was_restored::{self, WasRestored};
 
 use super::estimate::span;
 use super::{OperateError, Operator, Wait};
@@ -113,7 +114,8 @@ enum Kind {
     Witness(String),
     /// Of an actor that was removed: what landed late.
     LandedLate,
-    /// Of such a one, or of one that an older `wasmkeep` restored: a history that opens.
+    /// Of such a one, or of one that a `wasmkeep` before 0.20 restored: a history that
+    /// opens. Only an operator knows which.
     Removed,
     /// A staged database.
     Staged,
@@ -188,9 +190,11 @@ impl fmt::Display for Left {
                 ),
                 Kind::Removed => write!(
                     f,
-                    "{count} actor(s) without an ownership record ({names}): removed, with a \
-                     history left that opens, or brought by an older version's restore. To have \
-                     one back, send it a request; otherwise move its folder away"
+                    "{count} actor(s) without an ownership record, whose history opens ({names}): \
+                     a wasmkeep before 0.20 restored the whole app and they have not run since, or \
+                     they were removed. To have one back, send it a request; if the app was \
+                     restored, `wasmkeep state was-restored` has all of them back. Only one that \
+                     was removed: move its folder away"
                 ),
                 Kind::LandedLate => write!(
                     f,
@@ -321,15 +325,50 @@ impl Operator {
         ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone())
     }
 
+    /// With the prefix, as this operator's store has the keys.
+    pub(super) fn full_root(&self) -> StateRoot {
+        StateRoot::new(&self.prefix, &self.tenant, &self.app)
+    }
+
     fn root(&self) -> StateRoot {
         StateRoot::new("", &self.tenant, &self.app)
     }
 
     /// The last restore of the whole app.
-    async fn restored(&self) -> Result<Option<RestoredTo>, OperateError> {
+    pub(super) async fn restored(&self) -> Result<Option<RestoredTo>, OperateError> {
         let key = restored_to::key(&self.root());
         let read = restored_to::read(&self.bucket(), &key).await;
         read.map_err(|e| OperateError::App(e.to_string()))
+    }
+
+    /// What an operator said of an earlier one.
+    async fn said_restored(&self) -> Result<Option<WasRestored>, OperateError> {
+        let key = was_restored::key(&self.root());
+        let read = self.bucket().get(&key).await;
+        let Some((body, _)) = read.map_err(|e| OperateError::App(e.to_string()))? else {
+            return Ok(None);
+        };
+        let said = was_restored::decode(&body);
+        let unknown = || OperateError::App(format!("{key} is not one that this version reads"));
+        said.map(Some).ok_or_else(unknown)
+    }
+
+    pub(super) async fn generation_floor(&self) -> Result<u64, OperateError> {
+        let key = generation_floor::key(&self.root());
+        let floor = generation_floor::read(&self.bucket(), &key).await;
+        let (floor, _) = floor.map_err(|e| OperateError::App(e.to_string()))?;
+        Ok(floor.generation)
+    }
+
+    /// "Now" by the bucket's clock, or a moment before: the time of the app's change marker,
+    /// written for it. And a node that has not read the line yet does now.
+    pub(super) async fn bucket_now(&self) -> Result<u64, OperateError> {
+        self.keys.announce().await?;
+        let marker = app_changed::key("", &self.tenant, &self.app);
+        let at = self.bucket().modified_ms(&marker).await;
+        let gone = || OperateError::App("the app's change marker is gone".into());
+        at.map_err(|e| OperateError::App(e.to_string()))?
+            .ok_or_else(gone)
     }
 
     async fn leases(&self) -> Result<AppLeases, OperateError> {
@@ -340,20 +379,15 @@ impl Operator {
 
     /// Waits until nothing older than data key `number` can come from any node.
     async fn wait_quiet(&self, number: u64, wait: Wait<'_>) -> Result<Quiet, OperateError> {
-        let marker = app_changed::key("", &self.tenant, &self.app);
         let quiet = Quiet::new(number, &self.lease);
         let mut quiet = quiet.with_late_ms(self.late_ms);
         let started = Instant::now();
         let mut said = None;
         loop {
             let look = async {
-                // Its time is the bucket's from before the listing. And a node that has not
-                // read the line yet does now.
-                self.keys.announce().await?;
-                let began = self.bucket().modified_ms(&marker).await;
-                let began = began.map_err(|e| OperateError::App(e.to_string()))?;
-                let gone = || OperateError::App("the app's change marker is gone".into());
-                Ok::<_, OperateError>((began.ok_or_else(gone)?, self.leases().await?))
+                // From before the listing.
+                let began = self.bucket_now().await?;
+                Ok::<_, OperateError>((began, self.leases().await?))
             };
             let looked = look.await.map(|(began_ms, leases)| {
                 let left = quiet.look(began_ms, leases.seen());
@@ -399,7 +433,7 @@ impl Operator {
 
     /// No request of an `actor restore` is pending, and the whole app is neither being
     /// restored nor deleted.
-    async fn check_no_restore(&self) -> Result<(), OperateError> {
+    pub(super) async fn check_no_restore(&self) -> Result<(), OperateError> {
         self.check_app().await?;
         let (bucket, root) = (self.bucket(), self.root());
         let pending = wasmkeep_cluster::control::app_pending_restores(&bucket, &root).await;
@@ -470,18 +504,16 @@ impl Operator {
         read.left.nodes = (live.len(), off);
         let window = readers.live().filter_map(|node| said(node).1).max();
         let window = window.map_or(WINDOW, Duration::from_secs);
-        let key = generation_floor::key(&self.root());
-        let floor = generation_floor::read(&self.bucket(), &key).await;
-        let floor = floor.map_err(|e| OperateError::App(e.to_string()))?;
-        let floor = floor.0.generation;
+        let floor = self.generation_floor().await?;
         let restored = self.restored().await?.map(|to| to.generation);
+        let brought = (floor, restored, self.said_restored().await?);
 
         let goal = Goal::of(to);
         let live = &live;
         let looks: Vec<_> = std::mem::take(&mut read.actors)
             .into_iter()
             .map(|actor| async move {
-                let kind = self.kind_of(goal, &actor, live, (floor, restored)).await?;
+                let kind = self.kind_of(goal, &actor, live, brought).await?;
                 Ok::<_, OperateError>((actor, kind))
             })
             .collect();
@@ -506,7 +538,7 @@ impl Operator {
         goal: Goal,
         actor: &str,
         live: &BTreeMap<String, bool>,
-        (floor, restored): (u64, Option<u64>),
+        (floor, restored, said): (u64, Option<u64>, Option<WasRestored>),
     ) -> Result<(Kind, Option<u64>), OperateError> {
         let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
         let record = self.root().key(Family::Owners, actor);
@@ -551,7 +583,14 @@ impl Operator {
         let names = Listing::from_keys(objects.iter().map(|(key, ..)| key.as_str()));
         if record.is_none() {
             match unowned(&names, floor, restored) {
-                Unowned::Removed => return Ok((Kind::Removed, None)),
+                Unowned::Removed => {
+                    let newest_ms = objects.iter().map(|(_, at, _)| *at).max();
+                    let newest_ms = newest_ms.unwrap_or(u64::MAX);
+                    let highest = names.highest_generation();
+                    if !said.is_some_and(|said| said.speaks_of(highest, newest_ms)) {
+                        return Ok((Kind::Removed, None));
+                    }
+                }
                 Unowned::LandedLate => return Ok((Kind::LandedLate, None)),
                 Unowned::Takes | Unowned::Nothing => {}
             }
@@ -561,7 +600,7 @@ impl Operator {
         Ok((kind, newest_ms))
     }
 
-    async fn ask_to_look_again(&self) -> Result<(), object_store::Error> {
+    pub(super) async fn ask_to_look_again(&self) -> Result<(), object_store::Error> {
         let id = wasmkeep_cluster::control::new_request_id();
         let body = app_changed::body_that_asks_to_look_again(&id);
         let app = (self.tenant.as_str(), self.app.as_str());
@@ -570,7 +609,7 @@ impl Operator {
 }
 
 /// An actor's folder as a person knows the actor: `<class>/<name>`.
-fn shown(folder: &str) -> String {
+pub(super) fn shown(folder: &str) -> String {
     let name = folder.split_once('/').and_then(|(class, name)| {
         let name = wasmkeep_storage::decode_segment(name)?;
         Some(format!("{class}/{name}"))

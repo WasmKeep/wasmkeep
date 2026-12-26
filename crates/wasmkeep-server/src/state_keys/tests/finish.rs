@@ -480,6 +480,105 @@ async fn a_whole_app_restore_that_ends_meanwhile_is_seen() {
     assert_eq!(app.line().await, SEALED);
 }
 
+/// The whole app was restored by a version that left no word of it, and encrypted since.
+/// Nothing tells an actor of it that has not run from one that was removed: the end is
+/// refused and names the command, by which an operator says so. From then on these are
+/// actors like any other, which the nodes have yet to write again, and what a later removal
+/// leaves is not among them.
+#[tokio::test]
+async fn an_app_restored_by_an_older_version_ends_once_somebody_says_so() {
+    let app = sealed().await;
+    node_with(&app.app, "n1", serving(&app.keys, Some(SEALED))).await;
+    let relative = StateRoot::new("", "acme", "shop");
+    let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
+        generation: 4,
+        markers: wasmkeep_cluster::generation_floor::Markers::None,
+    };
+    let at = wasmkeep_cluster::generation_floor::key(&relative);
+    put_at(&app.app, &format!("prod/{at}"), &floor.encode()).await;
+    let nothing = app.operator.without_a_record().await.unwrap();
+    assert_eq!(nothing.actors, 0);
+    // Two that have not run since, one that has, and what landed late of a removed one.
+    let mut brought = vec![app.puts("a", &object(0), None).await];
+    brought.push(app.puts("b", &object(0), None).await);
+    brought.push(app.puts("b", &snapshot(1), None).await);
+    brought.push(app.puts("c", &object(0), None).await);
+    let record = OwnerRecord {
+        holder: None,
+        generation: 5,
+        recorded: None,
+    };
+    app.record("c", &record).await;
+    let late = app.puts("d", &object(4), None).await;
+
+    let parts = [
+        "2 actor(s) without an ownership record",
+        "cart/a, cart/b",
+        "`wasmkeep state was-restored`",
+    ];
+    app.refused(Finish::Conversion, &parts).await;
+    let found = app.operator.without_a_record().await.unwrap();
+    assert_eq!(
+        (found.actors, found.named.join(" ")),
+        (2, "cart/a cart/b".into())
+    );
+
+    // What a restore wrote carries earlier times; here they are of the same second.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let said = app.operator.was_restored().await.unwrap();
+    assert_eq!(said.generation, 4);
+    let at = format!("prod/{}", wasmkeep_cluster::was_restored::key(&relative));
+    let written = all(&app.app).await;
+    assert_eq!(written[&at], said.encode());
+    let marker = &written["prod/apps/acme/shop/changed"];
+    assert!(app_changed::asks_to_look_again(marker));
+
+    // The nodes' work now, as that of `c`: and nobody is told to move anything away.
+    let refused = app.refused(Finish::Conversion, &["3 actor(s) that the nodes"]);
+    let refused = refused.await.to_string();
+    assert!(!refused.contains("was-restored") && refused.contains("landed late"));
+    // Later than what was said, or of a later hold: whose it is, nobody said.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    brought.push(app.puts("e", &object(0), None).await);
+    let parts = ["1 actor(s) without an ownership record", "(cart/e)"];
+    app.refused(Finish::Conversion, &parts).await;
+
+    // They do it.
+    for at in brought.iter().chain([&late]) {
+        app.deletes(at).await;
+    }
+    for name in ["a", "b", "c"] {
+        app.puts(name, &object(1), Some(&app.first)).await;
+    }
+    let done = app.finish(Finish::Conversion).await.unwrap();
+    assert_eq!(
+        (done.current.used, done.history.plain),
+        (Use::SealedOnly, 0)
+    );
+}
+
+/// Nobody says it of an app that is not encrypted, nor beside a restore.
+#[tokio::test]
+async fn what_was_restored_is_said_of_an_encrypted_app_at_rest() {
+    let (_, _, operator) = next_release().await;
+    let not = operator.was_restored().await;
+    assert_eq!(not, Err(OperateError::NotSealed));
+    assert_eq!(
+        operator.without_a_record().await,
+        Err(OperateError::NotSealed)
+    );
+    let app = sealed().await;
+    let asked = root().bucket_key(Family::Restores, "cart/78/0123456789abcdef");
+    put_at(&app.app, &asked, b"a request").await;
+    let before = all(&app.app).await;
+    let not = app.operator.was_restored().await;
+    assert!(
+        matches!(not, Err(OperateError::RestoresPending(_))),
+        "{not:?}"
+    );
+    assert_eq!(all(&app.app).await, before);
+}
+
 /// A copy of the secrets key opens the app's data key before anything is sealed under it,
 /// leaves the date, and says so in the status; one that does not would not save the app.
 #[tokio::test]

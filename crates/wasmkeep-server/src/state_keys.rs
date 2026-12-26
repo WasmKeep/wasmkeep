@@ -72,6 +72,7 @@ pub use copies::Tried;
 pub use history::{History, Under};
 pub use operate::{
     Estimate, Finish, Finished, Left, Lost, OperateError, Operator, Rewrite, Rotated, Sealed, Wait,
+    WithoutARecord,
 };
 pub use report::{Copy, Number, Report, Standing};
 pub use retire::{Kept, Retired, apps_with_data_keys};

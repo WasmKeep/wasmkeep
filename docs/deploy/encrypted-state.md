@@ -70,6 +70,7 @@ each app `T/A` that you want to encrypt:
 | **`backup restore`** into the bucket | GET, LIST and PUT | It brings the app's data keys |
 | **`actor restore`** | GET and LIST on `state-keys/` | It encrypts what it writes if the app is |
 | **Whoever encrypts an app, changes a key, or tries a copy of one** (`state seal`, `state rotate-key`, `state try-copy`, `secrets rotate-key`) | GET, LIST and PUT; DELETE for `secrets rotate-key --finish` | They write the data keys |
+| **Whoever says that the app was restored** (`state was-restored`) | GET and LIST | It writes beside the app's state: PUT of `state/T/A/was-restored` and of `apps/T/A/changed` |
 
 - **LIST is not optional.** On S3 it is `s3:ListBucket` on the *bucket*, with a
   condition on the prefix if you use one. Without it S3 answers "denied" and not "not
@@ -171,5 +172,7 @@ provider opens it.
 ## What encryption will not hide
 
 Names of apps, classes and actors, sizes, times, ownership records, your components,
-static assets and [files](../files.md) stay as they are. The ADR has
+static assets and [files](../files.md) stay as they are. `wasmkeep map repair`, if it stops
+for rows that a sharded map leaves behind, has the keys of some of them in the bucket until
+it has read them. The ADR has
 [the whole list](../adr/0051-actor-state-encrypted-in-the-bucket.md#10-what-stays-visible).
