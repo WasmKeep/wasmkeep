@@ -26,6 +26,8 @@ try {
     logLevel: "warn",
     // The SDK is TypeScript source: bundle it, do not leave it to node.
     ssr: { noExternal: ["@wasmkeep/sdk"] },
+    // The actor's imports of the host are there in a component only.
+    resolve: { alias: [{ find: /^@wasmkeep\/sdk$/, replacement: join(root, "test/sdk-stub.ts") }] },
     build: {
       ssr: true,
       outDir: out,

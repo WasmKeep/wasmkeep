@@ -1,7 +1,8 @@
 // Class `todos`: each actor (`todos/main`, `todos/groceries`, ...) is one
 // shared list, in its own SQLite database. The routes and the answers are
 // the contract in ./contract.ts; failures use the error envelope, so the
-// page can tell "no such item" from "the server is down".
+// page can tell "no such item" from "the server is down". Each change is durable before its
+// answer (`storage.flush`): what the page shows as saved is there on the next node too.
 import { defineActor, json, storage } from "@wasmkeep/sdk";
 import { problem } from "@wasmkeep/sdk/contracts";
 import { MAX_TEXT } from "./contract";
@@ -37,16 +38,19 @@ export default defineActor({
         return problem(400, "todos.invalid_text", `Write 1 to ${MAX_TEXT} characters`, { max: MAX_TEXT });
       }
       const [row] = storage.query("INSERT INTO todos (text) VALUES (?1) RETURNING id, text, done", trimmed);
+      storage.flush();
       return json(item(row), 201);
     }
     const toggle = /^\/([0-9]{1,15})\/toggle$/.exec(path);
     if (toggle && method === "POST") {
       const [row] = storage.query("UPDATE todos SET done = 1 - done WHERE id = ?1 RETURNING id, text, done", Number(toggle[1]));
+      storage.flush();
       return row ? json(item(row)) : notFound();
     }
     const one = /^\/([0-9]{1,15})$/.exec(path);
     if (one && method === "DELETE") {
       const rows = storage.query("DELETE FROM todos WHERE id = ?1 RETURNING id", Number(one[1]));
+      storage.flush();
       return rows.length > 0 ? { status: 204 } : notFound();
     }
     return { status: 404, body: "not found\n" };

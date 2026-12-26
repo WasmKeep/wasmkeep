@@ -16,7 +16,7 @@ runs its commands.
 | `src/contract.ts` | the contract: each operation's path, input, answer and errors, imported by both sides |
 | `src/todos.ts` | class `todos`, the actor |
 | `web/` | the page: `src/api.ts` (the typed client over `fetch`), `src/App.tsx`, `vite.config.ts` |
-| `test/`, `web/test/` | tests of the contract and of the client, against fake servers |
+| `test/`, `web/test/` | tests of the contract and of the client, against fake servers; and that a change is durable before its answer |
 | `wasmkeep.toml` | the project file: the class and the assets |
 
 From this directory, after `npm ci` in `sdks/typescript`:
