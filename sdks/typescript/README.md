@@ -730,6 +730,12 @@ class before the leaves: a 0.16.0 TypeScript root can stop applying under
 
 ### Room core (ADR 0040, R2)
 
+Deploy a release's `big-room.wasm` as the internal classes `room`, `pusher`, `edge` and `relay`, and its
+`directory.wasm`
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
+The same classes in TypeScript, `broadcast.define`, `definePusher`, `defineEdge` and `defineRelay`, are
+deprecated and go in 0.22.
+
 `broadcast.define({ confirm: false })` defines an internal room actor.
 A stateless front imports `broadcast` from `@wasmkeep/sdk/front` and uses
 `new broadcast.Client("room/name")`. It authorizes HTTP publishes and

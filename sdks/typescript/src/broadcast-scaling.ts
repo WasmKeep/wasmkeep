@@ -17,6 +17,7 @@ import * as env from 'wasmkeep:actor/env@0.2.0';
 const KEPT_PER_WRITE = 256;
 const encode = (s: unknown) => JSON.stringify(s, (_k, v) => typeof v === 'bigint' ? { $u64: v.toString() } : v);
 const decode = (s: string) => JSON.parse(s, (_k, v) => v && typeof v === 'object' && '$u64' in v ? BigInt(v.$u64) : v);
+/** @deprecated As `definePusher`. */
 export interface ScaleOptions {
     directory: string;
     edgeClass: string;

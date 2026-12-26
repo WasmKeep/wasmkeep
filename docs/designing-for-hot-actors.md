@@ -349,18 +349,35 @@ CDN.
 Use the SDK broadcast room when one logical stream needs more sockets than
 one actor can hold, with ordered delivery and reconnect recovery. The room
 is still one sequencer; independent streams should use independent rooms.
-Rust exposes `wasmkeep_sdk::directory` and `wasmkeep_sdk::broadcast`;
-TypeScript exposes `directory`, `broadcast` and the browser-only
-`@wasmkeep/sdk/room-client`. See the runnable
+From 0.21 a release carries its classes ready to deploy, `big-room.wasm` and
+`directory.wasm`: the app writes the front, which decides who may join and publish.
+The browser has a client, `@wasmkeep/sdk/room-client`. See the runnable
 [TypeScript room](../examples/ts-big-room/README.md) and
 [ADR 0040](adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md).
 An actor in any of the supported languages publishes into the room and reads its
 history through its SDK's `room` (`wasmkeep_sdk::room`, `room` of `@wasmkeep/sdk`,
 `wasmkeep.room`, `sdks/go/room`, `wk_room` and `wk.room`:
-[the names](reference/api.md#the-clients)); the room's classes, and the front that
-admits browsers, are Rust or TypeScript.
+[the names](reference/api.md#the-clients)); the front that admits browsers is Rust or
+TypeScript.
 
-Deploy an internal directory, room, pusher, edge and relay class. The front
+Name the classes in the app's [`wasmkeep.toml`](project-file.md), all `access = "internal"`: `room`,
+`pusher` (with `writes = "batched"`), `edge` and `relay` with `component = "big-room.wasm"`, and
+`directory` with `directory.wasm`. The four of the room take one `config` file:
+
+| Setting | |
+| --- | --- |
+| `CAPACITY` | Sockets an edge: 1 to 500, 500 if not set |
+| `CONFIRM` | `true`: a message is broadcast only once it is durable. `false` if not set |
+| `HYSTERESIS_MS` | How long an edge stays empty before the room does without it: 60000 if not set |
+| `DIRECTORY` | The room's map, `{name}` for the room's name: `directory/bg:{name}` if not set. The front gives the same one to `join` |
+| `EDGES` | A fixed list, `edge/a,edge/b`, instead of a room that grows |
+| `ROOM_CLASS`, `PUSHER_CLASS`, `EDGE_CLASS`, `RELAY_CLASS` | The classes' names, if they are others |
+
+A value that is wrong is named in the answer of every request (`500`) and in the log. Two rooms with
+different settings need two sets of classes. `GET /stats` of the pusher tells the app's front how many
+edges and relays there are.
+
+The front
 admits clients, looks up their edge through the directory and hands off the
 socket. Publish over HTTP through the front; the socket accepts only
 keepalive pings. The room numbers messages and keeps the history; the pusher
@@ -448,6 +465,21 @@ real-bucket run, at 3,000 to 6,000 clients with stalled readers, is on
 [0.10.0](benchmarks.md#a-big-room-on-three-nodes-0100). A big room that loses a
 node, and 10,000 clients, are not measured. The older single-actor room trial above is a
 separate workload, not evidence for this pattern's capacity.
+
+### From TypeScript's own classes
+
+`broadcast.define`, `definePusher`, `defineEdge` and `defineRelay` are deprecated in 0.21 and go in 0.22.
+Build your classes with 0.20.1 or later first and deploy them, then give the four classes `big-room.wasm`,
+all in one deploy, and move the options to its configuration (`capacity` is `CAPACITY`). Clients stay
+connected, the room keeps its history and its edges, and a split under way goes on where it was.
+
+- **While nodes change over** (each asks for a new version every 3 s), a node that still has the old
+  classes can get the pusher after another one has begun with the new. TypeScript's pusher refuses the
+  rows then. Publishing goes on and is saved, clients stay connected and can join, and they hear
+  nothing new until that node has the new version too: then with the next message, within a
+  minute if none comes. No message is lost.
+- **The way back:** deploy the old classes, then `wasmkeep actor delete pusher/<room name>`. A new pusher
+  goes by the directory. The room and the edges need nothing.
 
 ### When some clients cannot join, or hear nothing
 

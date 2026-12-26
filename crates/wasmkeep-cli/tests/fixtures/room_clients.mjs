@@ -1,6 +1,6 @@
 // Clients of a big room, for numbers_restored/groups.rs: each joins again a second after it was
 // refused or closed. Every half second one line, for each half of the space that a room gives
-// out to its edges: how many clients are connected, how often one was refused, and the last
+// out to its edges: how many clients are connected, how often one was refused, and closed, and the last
 // message that all of the half have.
 //   node room_clients.mjs URL FROM TO     URL: ws://HOST/join?name=   (the name comes after it)
 const [url, from, to] = process.argv.slice(2);
@@ -16,7 +16,7 @@ function point(key) {
     h = (h * 0xc4ceb9fe1a85ec53n) & mask;
     return h ^ (h >> 33n);
 }
-const halves = [0, 1].map(() => ({ refused: 0, clients: [] }));
+const halves = [0, 1].map(() => ({ refused: 0, closed: 0, clients: [] }));
 function join(client, half) {
     const socket = new WebSocket(url + client.name);
     let ready = false;
@@ -30,7 +30,9 @@ function join(client, half) {
     };
     socket.onclose = () => {
         client.open = false;
-        if (!ready)
+        if (ready)
+            half.closed++;
+        else
             half.refused++;
         setTimeout(() => join(client, half), 1000);
     };
@@ -43,5 +45,5 @@ for (let i = Number(from); i < Number(to); i++) {
     setTimeout(() => join(client, half), 10 * i);
 }
 setInterval(() => console.log(halves.map(h => [
-    h.clients.filter(c => c.open).length, h.refused, Math.min(...h.clients.map(c => c.open ? c.last : 0)),
+    h.clients.filter(c => c.open).length, h.refused, h.closed, Math.min(...h.clients.map(c => c.open ? c.last : 0)),
 ].join(" ")).join(" ")), 500);

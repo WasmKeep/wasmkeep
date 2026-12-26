@@ -241,6 +241,7 @@ jobs:
             directory.wasm         sharded-kv/directory  sharded_kv_directory
             map-operator.wasm      sharded-kv/operator   sharded_kv_operator
             tree.wasm              patterns/tree         patterns_tree
+            big-room.wasm          patterns/big-room     patterns_big_room
             workflows-orders.wasm  workflows/orders      workflows_orders
             workflows-ledger.wasm  workflows/ledger      workflows_ledger
           '
@@ -298,7 +299,7 @@ jobs:
           # The runtimes they embed (QuickJS-ng, CPython, TinyGo, wasi-libc,
           # Zig's library, the WASI adapter): their notices, in the same file.
           ./scripts/runtime-notices.sh dist/THIRD_PARTY_NOTICES-components.txt
-          [ "$(ls dist/*.wasm | wc -l)" = 14 ] || { echo "::error::expected fourteen components"; ls dist; exit 1; }
+          [ "$(ls dist/*.wasm | wc -l)" = 15 ] || { echo "::error::expected fifteen components"; ls dist; exit 1; }
           ls -l dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -500,12 +501,12 @@ jobs:
       - name: SHA256SUMS
         working-directory: dist
         run: |
-          # Per target a tarball and its SBOM; the thirteen components and their
+          # Per target a tarball and its SBOM; the fifteen components and their
           # notices; the C and Zig SDK archives: 20 files, then SHA256SUMS,
           # each with a bundle (42 assets in the release). test_release.py holds
           # this number and the count of components in the job above together.
           ls -l
-          [ "$(ls | wc -l)" = 20 ] || { echo "::error::expected 20 files to sign, found $(ls | wc -l)"; exit 1; }
+          [ "$(ls | wc -l)" = 22 ] || { echo "::error::expected 22 files to sign, found $(ls | wc -l)"; exit 1; }
           sha256sum -- * | tee SHA256SUMS
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
       - name: Sign every file (keyless, Sigstore bundle per file)

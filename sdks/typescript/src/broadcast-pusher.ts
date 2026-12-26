@@ -80,6 +80,7 @@ export class Pulled implements Source {
         return this.raw("adopt", w.finish());
     }
 }
+/** @deprecated As `definePusher`. */
 export interface PusherOptions {
     /** The room's class: the pusher `pusher/lobby` pulls from `<room>/lobby`.
      * Default `room`. Nodes keep the classes `room` and `pusher` apart at
@@ -185,6 +186,8 @@ function idle(source: Source, result: RoundResult, now: number, safe: { head?: P
             keep(idleMs);
     }
 }
+/** The pusher's class.
+ * @deprecated Goes in 0.22, as `define`. */
 export function definePusher(options: PusherOptions = {}): ActorDefinition {
     if (options.scaling && options.edges?.length)
         throw Error("invalid fixed and scaling edges");

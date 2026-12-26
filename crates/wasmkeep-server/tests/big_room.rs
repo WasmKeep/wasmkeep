@@ -15,7 +15,7 @@ mod fuel;
 mod guests;
 #[path = "support/skips.rs"]
 mod skips;
-/// A release's directory component, which the example uses.
+/// The directory component of a release.
 fn directory(rt: &Runtime) -> (String, wasmtime::component::Component, Vec<u8>) {
     let wasm = guests::build_guest(
         "../../examples/sharded-kv/directory",
@@ -23,16 +23,20 @@ fn directory(rt: &Runtime) -> (String, wasmtime::component::Component, Vec<u8>) 
     );
     ("directory".into(), guests::compile(rt, &wasm), wasm)
 }
+/// The example's front, then the TypeScript room, pusher, edge and relay, deprecated:
+/// one component for the four.
+fn components(suffix: &str) -> Vec<PathBuf> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let front = root.join(format!("../../examples/ts-big-room/front{suffix}.wasm"));
+    let class = root.join(format!("tests/guests/ts-fetch/big_room{suffix}.wasm"));
+    vec![front, class.clone(), class.clone(), class.clone(), class]
+}
 async fn example(suffix: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep=debug")
         .with_test_writer()
         .try_init();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ts-big-room");
-    let paths: Vec<_> = ["front", "room", "pusher", "edge", "relay"]
-        .iter()
-        .map(|c| root.join(format!("{c}{suffix}.wasm")))
-        .collect();
+    let paths = components(suffix);
     if !paths.iter().all(|p| skips::is_built(p)) {
         return;
     }
@@ -181,11 +185,7 @@ async fn node_with(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), wasmkeep_server::Error>>,
 )> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ts-big-room");
-    let mut paths: Vec<_> = ["front", "room", "pusher", "edge", "relay"]
-        .iter()
-        .map(|c| root.join(format!("{c}{suffix}.wasm")))
-        .collect();
+    let mut paths = components(suffix);
     if let Some(edge) = edge {
         paths[3] = edge;
     }
@@ -736,8 +736,9 @@ async fn typescript_big_room_history_page_fuel_starlingmonkey() {
 fn an_old_component_is_told_from_a_built_one() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     for (file, made) in [
-        ("ts-big-room/room.wasm", true),
-        ("ts-big-room/room-starlingmonkey.wasm", true),
+        ("ts-big-room/front.wasm", true),
+        ("ts-big-room/front-starlingmonkey.wasm", true),
+        ("ts-big-room/room.wasm", false),
         ("ts-big-room/directory.wasm", false),
         ("ts-sharded-kv/app.wasm", true),
         ("ts-sharded-kv/kv.wasm", false),

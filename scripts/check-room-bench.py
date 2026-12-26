@@ -13,8 +13,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 import own_port  # noqa: E402
 
-# Every language's directory class.
+# Every language's classes.
 DIRECTORY = 'examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm'
+ROOM = 'examples/patterns/big-room/target/wasm32-wasip2/release/patterns_big_room.wasm'
 
 
 def main():
@@ -25,7 +26,7 @@ def main():
                        'serve', 'examples/ts-big-room/front.wasm', '--listen', '127.0.0.1:0',
                        '--data-dir', str(Path(scratch) / 'data')]
             for actor in ('room', 'pusher', 'edge', 'relay', 'directory'):
-                wasm = DIRECTORY if actor == 'directory' else f'examples/ts-big-room/{actor}.wasm'
+                wasm = DIRECTORY if actor == 'directory' else ROOM
                 command += ['--actor', f'{actor}={wasm}',
                             '--access', f'{actor}=internal']
             # Deployed as the example says (ADR 0040, section 13).
