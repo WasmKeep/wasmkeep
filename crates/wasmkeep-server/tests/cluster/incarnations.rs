@@ -684,7 +684,8 @@ async fn there_is_no_incarnation_before_the_first_on_init_is_recorded() {
 /// `actor restore` is carried out at once by a node that has just started, with
 /// everything off that a node can switch off, and beside the lease that a node of
 /// before the words left: no node that can serve the app lacks one, whatever a
-/// heartbeat says. The node still says them, for a 0.19 beside it.
+/// heartbeat says. The node says one still, `multi-app`, which
+/// none of its own version reads.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_waits_for_no_word() {
     let store: Store = Arc::new(InMemory::new());
@@ -723,10 +724,8 @@ async fn a_restore_waits_for_no_word() {
     let body = store.get(&Key::from("nodes/b")).await.unwrap();
     let body = String::from_utf8(body.bytes().await.unwrap().to_vec()).unwrap();
     let words: Vec<&str> = body.lines().nth(11).unwrap().split(' ').collect();
-    for word in wasmkeep_cluster::membership::SAID_BY_ALL {
-        assert!(words.contains(&word), "{word}: {words:?}");
-    }
-    for word in ["witness", "witness-landings", "witness-open", "place"] {
+    assert!(words.contains(&"multi-app"), "{words:?}");
+    for word in ["witness", "place", "incarnations", "restore-wait"] {
         assert!(!words.contains(&word), "{word}: {words:?}");
     }
 }

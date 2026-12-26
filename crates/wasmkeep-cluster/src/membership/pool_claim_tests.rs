@@ -23,7 +23,7 @@ fn claims_ride_line_11_and_an_older_reader_skips_them() {
     let text = String::from_utf8(payload.clone()).unwrap();
     let line = text.lines().nth(8).unwrap();
     assert!(
-        line.contains("pool-total") && line.contains("pool:cache=0 pool:main=4"),
+        line.ends_with("multi-app pool:cache=0 pool:main=4"),
         "{line}"
     );
     let body = NodeLeaseObject {

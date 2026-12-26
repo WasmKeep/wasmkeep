@@ -367,9 +367,9 @@ for the restrictions and acceptance work that remain open.
 - **Not yet:** the only copy of data you cannot lose, or code from people you do
   not trust. Before 1.0 a minor version may change the interface or a format;
   each comes with an [upgrade guide](docs/deploy/upgrading-to-0.18.md).
-- **Read first** if you restore a part of a sharded map: outside its documented
-  steps, that can lose acknowledged writes
-  ([current limits](docs/limitations.md)).
+- **Read first** if you restore a part of a sharded map whose shards are written in
+  TypeScript, or built with a Rust SDK before 0.19: that can lose acknowledged writes. Move
+  the map to the release's classes first ([current limits](docs/limitations.md)).
 
 If you run WasmKeep for something real, I would like to hear what worked and
 what did not: [open an issue](https://github.com/WasmKeep/wasmkeep/issues/new).

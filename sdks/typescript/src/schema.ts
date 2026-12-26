@@ -48,21 +48,6 @@ export interface Sql {
 export function fromStorage(db: { exec(sql: string, params: Value[]): unknown; query(sql: string, params: Value[]): Rows }): Sql {
     return { exec: (sql, params) => db.exec(sql, params), query: (sql, params) => db.query(sql, params).values };
 }
-/** A value as the shard module's seams carry it. */
-export type Plain = null | bigint | number | string | Uint8Array;
-const plain = (v: Value): Plain => (v.tag === "null" ? null : v.val);
-const value = (v: Plain): Value =>
-    v === null ? { tag: "null" } :
-        typeof v === "bigint" ? { tag: "integer", val: v } :
-            typeof v === "number" ? { tag: "real", val: v } :
-                typeof v === "string" ? { tag: "text", val: v } : { tag: "blob", val: v };
-/** A seam that carries plain values (the shard module's). */
-export function fromPlain(db: { exec(sql: string, params?: Plain[]): unknown; query(sql: string, params?: Plain[]): Plain[][] }): Sql {
-    return {
-        exec: (sql, params) => db.exec(sql, params.map(plain)),
-        query: (sql, params) => db.query(sql, params.map(plain)).map(r => r.map(value)),
-    };
-}
 /** A pattern's tables are in a form this SDK does not read. */
 export class SchemaError extends Error {
     constructor(message: string) {

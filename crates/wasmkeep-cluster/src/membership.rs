@@ -47,39 +47,15 @@ pub const NODES_PREFIX: &str = "nodes/";
 /// same day).
 pub const FULL_LISTING_EVERY: u32 = 10;
 
-/// The capability words that every node says, whatever its configuration. No
-/// version from 0.20 on reads one: an app is served by no node older than 0.19
-/// ([`crate::upgrade::too_old`]), and each of those says them all. **A node of
-/// 0.19 beside this one still reads them** (it refuses a deploy, an `actor
-/// restore` or a second app in a process beside a node that lacks one), so they
-/// are written until 0.22. `witness-landings` and `witness-open` are said with
-/// `witness`, for the same reader.
-pub const SAID_BY_ALL: [&str; 24] = [
-    "take",
-    "front",
-    "handoff",
-    "ends",
-    "flush",
-    "rate_limits",
-    "restore",
-    "actor-restore",
-    "recorded-head",
-    "multi-app",
-    "assets",
-    "blobs",
-    "apart",
-    "genfloor",
-    "connect",
-    "connect-redis",
-    "connect-mysql",
-    "connect-nats",
-    "connect-postgres-transactions",
-    "records-removed",
-    "pool-total",
-    "incarnations",
-    "restore-wait",
-    "restore-state",
-];
+/// The capability word that every node says, whatever its configuration. No version
+/// from 0.20 on reads it. **It is for a process of 0.19 that serves several apps** and
+/// is left under this prefix for another app: it asks every live node of the prefix
+/// for the word, and reports itself not ready while one lacks it. It goes in a later
+/// version: such a process does not follow this app's. The
+/// 23 others that 0.19 read, before a deploy or an `actor restore` of an app that it
+/// shares, went in 0.22: no node of 0.19 serves an app beside this version
+/// ([`crate::upgrade::too_old`]).
+pub const MULTI_APP: &str = "multi-app";
 
 /// What a node publishes about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,11 +356,8 @@ impl NodeInfo {
     /// invisible to them.
     pub fn payload(&self) -> Vec<u8> {
         let pins: Vec<String> = self.tls_pins.iter().map(hex).collect();
-        let mut words: Vec<String> = SAID_BY_ALL.map(str::to_owned).to_vec();
+        let mut words = vec![MULTI_APP.to_owned()];
         words.extend(self.capabilities().map(str::to_owned));
-        if self.can_witness {
-            words.extend(["witness-landings".to_owned(), "witness-open".to_owned()]);
-        }
         // ADR 0055, section 2: among the capability words, which every
         // reader skips when it does not know them.
         words.extend(
@@ -478,7 +451,7 @@ impl NodeInfo {
 
     /// The capability words that not every node says, of those this node
     /// announces on line 11: a setting, a missing listener or a key withholds
-    /// them. The others are [`SAID_BY_ALL`]. Readers ignore words they do not
+    /// them. [`MULTI_APP`] is not one. Readers ignore words they do not
     /// know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [

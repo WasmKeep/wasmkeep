@@ -315,10 +315,10 @@ in the log.
 - Runnable: [in TypeScript](../examples/ts-page-views), [in Go](../examples/go-page-views). How it works:
   [ADR 0047](adr/0047-aggregation-trees-on-the-directory.md).
 
-**From TypeScript's own classes.** `aggregate.define()` is deprecated in 0.21 and goes in 0.22. Give the
+**From TypeScript's own classes.** `aggregate.define()` went in 0.22; one that is deployed runs on. Give the
 leaf and the sum class `tree.wasm`, both in one deploy, and move `flushEveryMs` to `FLUSH_EVERY_MS`. The
 totals stay, and a batch that is under way arrives once: tested with a leaf stopped before its batches
-went out, and with one that had not heard that they arrived. The way back works too.
+went out, and with one that had not heard that they arrived. The way back is a deploy of the old components.
 
 ## Refuse excess work in the front
 
@@ -498,8 +498,11 @@ your front again.
 
 ### From TypeScript's own classes
 
-`broadcast.define`, `definePusher`, `defineEdge` and `defineRelay` are deprecated in 0.21 and go in 0.22.
-Build your classes with 0.20.1 or later first and deploy them, then give the four classes `big-room.wasm`,
+`broadcast.define`, `definePusher`, `defineEdge` and `defineRelay` went in 0.22; those that are deployed run on, the
+edges also under the released room, pusher and relays.
+
+**Your classes must have been built with 0.20.1 or later.** If they were not, build them with 0.21, the last SDK that has
+them, and deploy them first. Then give the four classes `big-room.wasm`,
 all in one deploy, and move the options to its configuration (`capacity` is `CAPACITY`, `confirm` is
 `CONFIRM`). **A room with a fixed list (`edges`) must name it in `EDGES`:** without it, the pusher starts a group
 that grows, beside your edges. If your `directory` has no room name in it, give the map

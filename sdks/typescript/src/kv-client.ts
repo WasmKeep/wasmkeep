@@ -1,5 +1,5 @@
-// The client of a key-value store, apart from the shards of ./kv-mapped.ts: it needs
-// nothing of an actor's own, so a front has it too (./front.ts).
+// The client of a key-value store. It needs nothing of an actor's own, so a front has it
+// too (./front.ts).
 
 import { callKnown } from "./call";
 import { MapClient } from "./kv-map-client";
@@ -103,7 +103,8 @@ const CACHE = new ReadCache(READ_CACHE_ENTRIES, READ_CACHE_BYTES);
 
 /** Reaches the shards of one class. Cheap to create; keep one per class. */
 export class Client {
-  /** Reshardable map; deploy kv.defineMapped() and a directory class. */
+  /** A map that can be sharded again: deploy the release's `sharded-kv.wasm` and
+   * `directory.wasm`. */
   static onMap(cls: string, map: string): MapClient { return new MapClient(cls, map); }
   readonly class: string;
   readonly shards: number;

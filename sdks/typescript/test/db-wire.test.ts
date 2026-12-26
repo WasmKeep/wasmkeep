@@ -5,14 +5,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  DEFAULT_LIMITS,
   DbError,
   type Outcome,
   type Param,
   type SqlValue,
   type Statement,
   decodeReply,
-  decodeRequest,
   encodeRequest,
 } from "../src/db-wire";
 
@@ -70,10 +68,6 @@ test("the wire is the one of every SDK", () => {
           return { sql: sql.join(" "), params: list(values).map(param), rows: kind === "query" };
         });
         assert.equal(encodeRequest(statements), f[2]);
-        if (statements.length > 0) {
-          const read = decodeRequest(enc.encode(f[2]), DEFAULT_LIMITS);
-          assert.deepEqual(read, statements, "and the class reads it");
-        }
         continue;
       }
       const [, status, asked, body, want] = f;

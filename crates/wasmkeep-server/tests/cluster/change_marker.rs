@@ -6,7 +6,7 @@
 //! changed, and every minute. The "stops serving within" bounds of
 //! `app_delete.rs` are unchanged, and hold on the marker too.
 
-use super::app_delete::{A_FEW_PERIODS, app_node_following, deploy};
+use super::app_delete::{Reads, app_node_following, deploy};
 use super::*;
 use object_store::path::Path as StorePath;
 use wasmkeep_server::apps::DeployError;
@@ -227,9 +227,45 @@ pub(super) fn reads_of(
         .unwrap_or(0)
 }
 
+/// Waits until `until` is so, by the end of the node's look number `most` at the change marker
+/// from now on: what is waited for is written, and its marker. A node follows its app in one
+/// loop, so what a look brings about is done before the next look begins. In looks, not in
+/// seconds: a machine that stands still, or a slow stop, makes no difference.
+async fn within_looks(reads: &Reads, most: usize, what: &str, until: impl Fn() -> bool) {
+    let from = reads_of(reads, "changed");
+    let started = std::time::Instant::now();
+    loop {
+        // Read before the condition: it was not so when look `most + 1` had begun.
+        let looks = reads_of(reads, "changed") - from;
+        if until() {
+            return;
+        }
+        assert!(
+            looks <= most,
+            "not within {most} looks at the marker: {what}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(60), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until the node has looked at the change marker `n` times more.
+async fn looks(reads: &Reads, n: usize) {
+    let to = reads_of(reads, "changed") + n;
+    eventually("the node looks at the marker", async || {
+        reads_of(reads, "changed") >= to
+    })
+    .await;
+}
+
+/// Whether the node has stopped serving its app.
+fn stopped(node: &Node) -> bool {
+    futures_util::FutureExt::now_or_never(node.service.app_deleted()).is_some()
+}
+
 /// On the marker, a node at rest reads the marker each period and the
 /// app's keys not at all within the minute; a deploy and a delete, each
-/// followed by its marker, are seen within a few periods.
+/// followed by its marker, are seen at the next look at it.
 #[tokio::test(flavor = "multi_thread")]
 async fn on_the_marker_a_node_reads_the_apps_keys_only_when_it_changed() {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -238,16 +274,15 @@ async fn on_the_marker_a_node_reads_the_apps_keys_only_when_it_changed() {
     let dir = tempfile::tempdir().unwrap();
     let (a, _follows) = app_node_following("a", dir.path(), &store).await.unwrap();
     settle().await;
-    // A period or two for the first full read on the marker.
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let (tombstone, fence, current, marker) = (
+    // The first full read on the marker is over once the marker is read again.
+    looks(&reads, 2).await;
+    let (tombstone, fence, current) = (
         reads_of(&reads, "deleted"),
         reads_of(&reads, "restoring"),
         reads_of(&reads, "current"),
-        reads_of(&reads, "changed"),
     );
-    // Ten periods of 200 ms at rest.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Ten periods at rest.
+    looks(&reads, 10).await;
     assert_eq!(
         reads_of(&reads, "deleted"),
         tombstone,
@@ -263,14 +298,7 @@ async fn on_the_marker_a_node_reads_the_apps_keys_only_when_it_changed() {
         current,
         "`current` read at rest"
     );
-    assert!(
-        reads_of(&reads, "changed") >= marker + 5,
-        "the marker is read each period: {} then {}",
-        marker,
-        reads_of(&reads, "changed")
-    );
-    // A new version, then its marker: read within a few periods, then run
-    // once this node compiled it, which a loaded machine takes longer for.
+    // A new version, then its marker: read at the next look, and run.
     let seq = a.service.deploy_seq();
     let current = reads_of(&reads, "current");
     app_ref(&bucket)
@@ -280,26 +308,14 @@ async fn on_the_marker_a_node_reads_the_apps_keys_only_when_it_changed() {
         )
         .await
         .unwrap();
-    let started = tokio::time::Instant::now();
-    while reads_of(&reads, "current") == current {
-        assert!(
-            started.elapsed() < A_FEW_PERIODS,
-            "the node did not read the new version within a few periods"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    while a.service.deploy_seq() == seq {
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "the node did not run the new version"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    // The tombstone, then its marker: stopped within a few periods.
+    within_looks(&reads, 1, "the node runs the new version", || {
+        a.service.deploy_seq() != seq
+    })
+    .await;
+    assert!(reads_of(&reads, "current") > current);
+    // The tombstone, then its marker: stopped at the next look.
     assert!(app_ref(&bucket).write_tombstone("test").await.unwrap());
-    tokio::time::timeout(A_FEW_PERIODS, a.service.app_deleted())
-        .await
-        .expect("the node did not stop within a few periods of the tombstone");
+    within_looks(&reads, 1, "the node stops at the tombstone", || stopped(&a)).await;
 }
 
 /// The marker's write failing fails the command, which says its object
@@ -430,17 +446,18 @@ async fn on_the_marker_a_tombstone_with_no_marker_is_seen_by_the_fallback() {
     let _every = wasmkeep_server::apps::change_marker_fallback(&app, fallback);
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&bucket).await.unwrap();
+    let (store, reads, _) = Watched::over(&bucket);
     let dir = tempfile::tempdir().unwrap();
-    let (a, _follows) = app_node_following("a", dir.path(), &bucket).await.unwrap();
+    let (a, _follows) = app_node_following("a", dir.path(), &store).await.unwrap();
     settle().await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    looks(&reads, 2).await;
     let tombstone = StorePath::from(format!("apps/{TENANT}/{APP}/deleted"));
     object_store::ObjectStoreExt::put(&bucket, &tombstone, b"test".to_vec().into())
         .await
         .unwrap();
-    tokio::time::timeout(fallback + A_FEW_PERIODS, a.service.app_deleted())
-        .await
-        .expect("the node did not stop within its fallback of the tombstone");
+    // Its looks are 200 ms apart at least: the eighth one after a full read of the app's keys
+    // is later than the fallback.
+    within_looks(&reads, 8, "the node stops at the tombstone", || stopped(&a)).await;
 }
 
 fn secrets_of(store: &Arc<dyn ObjectStore>) -> wasmkeep_server::secret_store::SecretStore {
@@ -448,8 +465,8 @@ fn secrets_of(store: &Arc<dyn ObjectStore>) -> wasmkeep_server::secret_store::Se
 }
 
 /// On the marker, the secrets follower reads `secrets/current` only
-/// after the deploy follower read the app's keys: not at rest, and within
-/// a few periods of a change (which writes the marker).
+/// after the deploy follower read the app's keys: not at rest, and soon
+/// after a change (which writes the marker).
 #[tokio::test(flavor = "multi_thread")]
 async fn on_the_marker_secrets_are_read_at_a_change_only() {
     use wasmkeep_server::secrets::{SecretSet, SecretsKey};
@@ -473,34 +490,39 @@ async fn on_the_marker_secrets_are_read_at_a_change_only() {
         wasmkeep_server::secret_store::STALE_AFTER,
     ));
     settle().await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    let at_rest = reads_of(&reads, "secrets/current");
-    assert!(at_rest >= 1, "read once at the start");
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        reads_of(&reads, "secrets/current"),
-        at_rest,
-        "`secrets/current` read at rest"
-    );
+    eventually("`secrets/current` is read once at the start", async || {
+        reads_of(&reads, "secrets/current") >= 1
+    })
+    .await;
+    // Five periods at rest without a read. A node that did not look at the marker for two
+    // periods reads the secrets meanwhile, so one stretch without a read is what is asked for.
+    let mut at_rest = 0;
+    eventually("no read of `secrets/current` at rest", async || {
+        at_rest = reads_of(&reads, "secrets/current");
+        looks(&reads, 5).await;
+        reads_of(&reads, "secrets/current") == at_rest
+    })
+    .await;
     secrets_of(&bucket)
         .change(std::slice::from_ref(&key), &key, set("two"))
         .await
         .unwrap()
         .unwrap();
-    let started = std::time::Instant::now();
-    while reads_of(&reads, "secrets/current") == at_rest {
-        assert!(
-            started.elapsed() < A_FEW_PERIODS,
-            "`secrets/current` not read within a few periods of a change"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // The next look wakes the task that reads the secrets, and waits for it 2 s at most, so
+    // some looks more may pass; there are 300 of them in the minute of the fallback.
+    within_looks(
+        &reads,
+        20,
+        "`secrets/current` is read after a change",
+        || reads_of(&reads, "secrets/current") > at_rest,
+    )
+    .await;
 }
 
 /// While the deploy follower is held up (here compiling a new version for
 /// seconds) it reads no marker: the secrets follower then reads
 /// `secrets/current` every period, and a change made meanwhile is read
-/// within a few periods, not after the compile.
+/// before the compile has ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn on_the_marker_secrets_are_read_while_the_deploy_follower_is_held_up() {
     use wasmkeep_server::secrets::{SecretSet, SecretsKey};
@@ -525,7 +547,8 @@ async fn on_the_marker_secrets_are_read_while_the_deploy_follower_is_held_up() {
         wasmkeep_server::secret_store::STALE_AFTER,
     ));
     settle().await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    looks(&reads, 2).await;
+    let current = reads_of(&reads, "current");
     // A new version the follower takes 8 s to compile.
     let _slow = wasmkeep_server::apps::slow_follower_compiles(&app, Duration::from_secs(8));
     app_ref(&bucket)
@@ -535,22 +558,28 @@ async fn on_the_marker_secrets_are_read_while_the_deploy_follower_is_held_up() {
         )
         .await
         .unwrap();
-    // In its compile, past the read of `secrets/current` it allowed.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    // It takes the version over, past the read of `secrets/current` it allowed, and does not
+    // look at the marker again before it has compiled it.
+    within_looks(&reads, 1, "the node reads the new version", || {
+        reads_of(&reads, "current") > current
+    })
+    .await;
+    let look = reads_of(&reads, "changed");
     let before = reads_of(&reads, "secrets/current");
     secrets_of(&bucket)
         .change(std::slice::from_ref(&key), &key, set("two"))
         .await
         .unwrap()
         .unwrap();
-    let started = std::time::Instant::now();
-    while reads_of(&reads, "secrets/current") == before {
-        assert!(
-            started.elapsed() < A_FEW_PERIODS,
-            "`secrets/current` not read while the deploy follower compiled"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    within_looks(&reads, 0, "`secrets/current` is read", || {
+        reads_of(&reads, "secrets/current") > before
+    })
+    .await;
+    assert_eq!(
+        reads_of(&reads, "changed"),
+        look,
+        "`secrets/current` not read while the deploy follower compiled"
+    );
 }
 
 /// `deploy --recreate` is a writer of the tombstone and of `recreated`:
@@ -599,8 +628,9 @@ async fn a_secret_set_before_a_deploy_that_requires_it_is_open_at_the_first_even
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&bucket).await.unwrap();
     let key = SecretsKey::generate().unwrap();
+    let (store, reads, _) = Watched::over(&bucket);
     let dir = tempfile::tempdir().unwrap();
-    let (a, _follows) = app_node_following("a", dir.path(), &bucket).await.unwrap();
+    let (a, _follows) = app_node_following("a", dir.path(), &store).await.unwrap();
     // Its reads of `secrets/current` take longer than the deploy follower
     // needs to apply the version: a wake-up alone is not enough.
     let slow = Watched::slow_secrets(&bucket, Duration::from_millis(1_500));
@@ -630,16 +660,12 @@ async fn a_secret_set_before_a_deploy_that_requires_it_is_open_at_the_first_even
         )
         .await
         .unwrap();
-    let started = std::time::Instant::now();
-    while a.service.deploy_seq() != deployed.current.seq {
-        // The deploy now waits for a secrets pass (bounded at 2 s) whose
-        // read is slowed by 1.5 s here, on top of the follower's period.
-        assert!(
-            started.elapsed() < A_FEW_PERIODS + Duration::from_secs(6),
-            "the node did not run the new version"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    // The look that sees it waits for a secrets pass (2 s at most), whose read is slowed by
+    // 1.5 s here.
+    within_looks(&reads, 1, "the node runs the new version", || {
+        a.service.deploy_seq() == deployed.current.seq
+    })
+    .await;
     let r = send(a.addr, "GET", "/actor/t/x/env?name=TOKEN", "").await;
     assert_eq!(r.status, 200, "{}: {}", r.head, r.body);
     assert!(r.body.starts_with("open"), "{}", r.body);

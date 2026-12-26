@@ -20,5 +20,10 @@
  * @module
  */
 
+import { gone, goneAll } from "./gone";
 export * from "./kv-client";
-export { defineMapped, mapped, KvStore, MAX_MAPPED_VALUE, type MappedOptions, type KeyOp } from "./kv-mapped";
+const instead = "deploy the release's `sharded-kv.wasm` as this class";
+/** Went in 0.22: deploy the release's `sharded-kv.wasm` as this class. */
+export const defineMapped = gone("kv.defineMapped", "0.22", instead);
+/** Went in 0.22, as `defineMapped`. */
+export const [mapped, KvStore] = goneAll("The shards of a map in TypeScript (`kv.mapped`, `kv.KvStore`)", "0.22", instead);

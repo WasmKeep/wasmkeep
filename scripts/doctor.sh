@@ -14,7 +14,7 @@ target_libdir=$(rustc --print target-libdir --target wasm32-wasip2 2>/dev/null |
 if [ -z "$target_libdir" ] || ! compgen -G "$target_libdir/libcore-*.rlib" >/dev/null; then
   need 'wasm32-wasip2 standard library for the active compiler; install that target (rustup target add wasm32-wasip2 with rustup).'
 fi
-# Rust integration tests also build TypeScript guests (notably room_edge).
+# Rust integration tests also bundle the TypeScript SDK (rooms::, in numbers_restored).
 # CHECK_SKIP_LANGS skips the separate language matrix, not these tests.
 # Resolve from the SDK and exercise esbuild's native binary: an existing
 # node_modules directory alone does not establish that it is usable.

@@ -1,26 +1,12 @@
-// The database pattern's wire (ADR 0029) and client against fake actors:
-// the same request and answer bytes as the Rust SDK's `db.rs` tests, the
-// transaction-control check case by case, the limits, and how the client
-// reads answers, errors and failed calls.
+// The database pattern's client (ADR 0029) against fake actors: the same
+// request and answer bytes as the Rust SDK's `db.rs` tests, and how it reads
+// answers, errors and failed calls.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { install, type Request } from "./host-stub";
 import { Client, objects } from "../src/db-client";
-import {
-  DEFAULT_LIMITS,
-  DbError,
-  type Statement,
-  controlsTransaction,
-  decodeReply,
-  decodeRequest,
-  encodeRequest,
-  errorBody,
-  limitsOf,
-  rowsBody,
-  valueFrom,
-  wireValue,
-} from "../src/db-wire";
+import { DbError, type Statement, decodeReply, encodeRequest, valueFrom, wireValue } from "../src/db-wire";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -45,16 +31,6 @@ const STATEMENTS: Statement[] = [
 
 test("requests are written byte for byte as the Rust client writes them", () => {
   assert.equal(encodeRequest(STATEMENTS), REQUEST);
-  const decoded = decodeRequest(enc.encode(REQUEST), DEFAULT_LIMITS);
-  if (!Array.isArray(decoded)) throw new Error(decoded.message);
-  assert.deepEqual(decoded[0].params, [
-    { tag: "integer", val: -(2n ** 63n) },
-    { tag: "real", val: 1.5e21 },
-    { tag: "text", val: 'tab\there "é" 😀' },
-    { tag: "blob", val: new Uint8Array([0, 255, 16]) },
-  ]);
-  assert.equal(decoded[0].rows, true);
-  assert.deepEqual(decoded[1], { sql: "DELETE FROM t WHERE a = ?1", params: [{ tag: "null" }], rows: false });
 });
 
 test("bytes of any typed array bind as a blob", () => {
@@ -82,7 +58,7 @@ test("a safe integer binds as an integer unless tagged real; booleans as 1 or 0"
   assert.throws(() => encodeRequest([{ sql: "\udc00" }]), RangeError);
 });
 
-test("answers are read and written as the Rust SDK does", () => {
+test("answers are read as the Rust SDK does", () => {
   const outcomes = decodeReply(200, enc.encode(RESPONSE), STATEMENTS);
   assert.deepEqual(outcomes, [
     {
@@ -96,42 +72,6 @@ test("answers are read and written as the Rust SDK does", () => {
     { changes: 3 },
   ]);
   assert.equal(Object.is((outcomes[0] as { rows: unknown[][] }).rows[1][1], -0), true);
-  const rows = rowsBody(
-    ["id", "x"],
-    [
-      [
-        { tag: "integer", val: 9223372036854775807n },
-        { tag: "real", val: 2 },
-      ],
-      [
-        { tag: "integer", val: 9007199254740993n },
-        { tag: "real", val: -0 },
-      ],
-      [{ tag: "null" }, { tag: "text", val: "\u0001" }],
-    ],
-    0,
-    Infinity,
-  );
-  assert.equal(`{"results":[${rows},{"changes":3}]}`, RESPONSE);
-  assert.equal(rowsBody(["a"], [[{ tag: "text", val: "x".repeat(100) }]], 0, 50), undefined, "over the cap");
-  // An answer whose least size is over the cap is refused before any of it
-  // is encoded: no byte of these blobs is read.
-  const unread = new Proxy(new Uint8Array(20_000), {
-    get(target, key) {
-      if (key === "length") return target.length;
-      throw new Error(`blob read: ${String(key)}`);
-    },
-  });
-  const blobs = [0, 1, 2].map(() => [{ tag: "blob", val: unread } as const]);
-  assert.equal(rowsBody(["b"], blobs, 0, 64 * 1024), undefined, "refused unread");
-  // The least size never refuses what fits: exactly at the cap is kept.
-  const small = [[{ tag: "blob", val: new Uint8Array([0, 255]) } as const]];
-  const fits = rowsBody(["b"], small, 0, Infinity)!;
-  assert.equal(fits, '{"columns":["b"],"rows":[[{"blob":"00ff"}]]}');
-  const counted = fits.length - "]}".length; // the caller counts the closing
-  assert.equal(rowsBody(["b"], small, 0, counted), fits, "at the cap");
-  assert.equal(rowsBody(["b"], small, 0, counted - 1), undefined, "a byte over");
-
   const malformed = (body: string, statements: Statement[] = STATEMENTS) => {
     assert.throws(
       () => decodeReply(200, enc.encode(body), statements),
@@ -176,9 +116,11 @@ test("values are exact, and anything else is refused", () => {
   assert.deepEqual(valueFrom({ blob: "0F" }), { tag: "blob", val: new Uint8Array([15]) });
 });
 
-test("errors are written and read as the Rust SDK does", () => {
-  const sql = errorBody("sql", "UNIQUE constraint failed: t.a", "constraint", 1);
-  assert.equal(sql, '{"error":"sql","kind":"constraint","statement":1,"message":"UNIQUE constraint failed: t.a"}');
+/** What a database says of a failure. */
+const errorBody = (error: string, message: string, more: object = {}) => JSON.stringify({ error, ...more, message });
+
+test("errors are read as the Rust SDK does", () => {
+  const sql = errorBody("sql", "UNIQUE constraint failed: t.a", { kind: "constraint", statement: 1 });
   assert.throws(
     () => decodeReply(400, enc.encode(sql), []),
     (e: unknown) =>
@@ -188,13 +130,13 @@ test("errors are written and read as the Rust SDK does", () => {
       e.statement === 1 &&
       e.message === "statement 1: constraint error: UNIQUE constraint failed: t.a",
   );
-  const commit = errorBody("sql", "FOREIGN KEY constraint failed", "constraint");
+  const commit = errorBody("sql", "FOREIGN KEY constraint failed", { kind: "constraint" });
   assert.throws(
     () => decodeReply(400, enc.encode(commit), []),
     (e: unknown) => e instanceof DbError && e.statement === undefined && e.message.startsWith("transaction: "),
   );
   assert.throws(
-    () => decodeReply(400, enc.encode(errorBody("not-allowed", "no", undefined, 0)), []),
+    () => decodeReply(400, enc.encode(errorBody("not-allowed", "no", { statement: 0 })), []),
     (e: unknown) => e instanceof DbError && e.kind === "not-allowed" && e.statement === 0,
   );
   assert.throws(
@@ -213,78 +155,6 @@ test("errors are written and read as the Rust SDK does", () => {
     () => decodeReply(502, enc.encode(" plain text\n"), []),
     (e: unknown) => e instanceof DbError && e.kind === "refused" && e.status === 502 && e.detail === "plain text",
   );
-});
-
-test("requests are checked against the limits", () => {
-  const limits = { ...DEFAULT_LIMITS, maxStatements: 1, maxSqlBytes: 10, maxParams: 1 };
-  const req = (s: Statement[]) => enc.encode(encodeRequest(s));
-  const code = (r: ReturnType<typeof decodeRequest>) => (Array.isArray(r) ? "ok" : `${r.status} ${r.code}`);
-  assert.equal(code(decodeRequest(req([{ sql: "SELECT 1" }]), limits)), "ok");
-  assert.equal(code(decodeRequest(req([{ sql: "SELECT 1" }, { sql: "SELECT 1" }]), limits)), "413 too-large");
-  assert.equal(code(decodeRequest(req([{ sql: "SELECT 12345" }]), limits)), "413 too-large");
-  assert.equal(code(decodeRequest(req([{ sql: "SELECT 'éé'" }]), limits)), "413 too-large", "bytes, not chars");
-  assert.equal(code(decodeRequest(req([{ sql: "SELECT ?", params: [null, null] }]), limits)), "413 too-large");
-  for (const bad of [
-    new Uint8Array([0xff]),
-    enc.encode(""),
-    enc.encode("[]"),
-    enc.encode('{"statements":[]}'),
-    enc.encode('{"statements":{}}'),
-    enc.encode('{"statements":[{"sql":1}]}'),
-    enc.encode('{"statements":[{"sql":"x","rows":1}]}'),
-    enc.encode('{"statements":[{"sql":"x","params":[1]}]}'),
-    enc.encode('{"statements":[{"sql":"x","extra":1}]}'),
-    enc.encode('{"statements":[{"sql":"x"}],"mode":"write"}'),
-    enc.encode('{"statements":[{"sql":"\\ud800"}]}'),
-  ]) {
-    assert.equal(code(decodeRequest(bad, DEFAULT_LIMITS)), "400 bad-request", dec.decode(bad));
-  }
-  const bare = decodeRequest(enc.encode('{"statements":[{"sql":"x"}]}'), DEFAULT_LIMITS);
-  assert.deepEqual(bare, [{ sql: "x", params: [], rows: false }], "params and rows may be left out");
-});
-
-test("a limit left undefined keeps its default; a bad one throws", () => {
-  assert.deepEqual(limitsOf(undefined), DEFAULT_LIMITS);
-  assert.deepEqual(limitsOf({ maxStatements: undefined, maxParams: 3 }), { ...DEFAULT_LIMITS, maxParams: 3 });
-  for (const bad of [NaN, -1, "5" as unknown as number]) {
-    assert.throws(() => limitsOf({ maxRequestBytes: bad }), RangeError);
-  }
-});
-
-test("transaction control is spotted however it is written", () => {
-  for (const sql of [
-    "COMMIT",
-    "commit",
-    "  End transaction",
-    "BEGIN IMMEDIATE",
-    "ROLLBACK TO sp",
-    "savepoint sp",
-    "RELEASE sp",
-    "/**/commit",
-    "/* a */ -- b\n COMMIT",
-    ";COMMIT",
-    " ; ;\n\tcommit;",
-    "COMMIT/* x */",
-    "\fBEGIN",
-  ]) {
-    assert.equal(controlsTransaction(sql), true, JSON.stringify(sql));
-  }
-  for (const sql of [
-    "SELECT 1",
-    "INSERT INTO begin_log VALUES (1)",
-    "commits",
-    "COMMITé",
-    '"COMMIT"',
-    "-- COMMIT",
-    "/* COMMIT */ SELECT 1",
-    "/* unterminated COMMIT",
-    "",
-    "EXPLAIN COMMIT",
-    "WITH x AS (SELECT 1) SELECT * FROM x",
-    "COMMİT",
-  ]) {
-    assert.equal(controlsTransaction(sql), false, JSON.stringify(sql));
-  }
 });
 
 test("the client sends POSTs to the database's address and reads the answers", () => {

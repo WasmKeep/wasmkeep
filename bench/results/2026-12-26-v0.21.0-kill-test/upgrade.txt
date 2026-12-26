@@ -1,0 +1,10 @@
+2026-12-26T19:17:22Z versions: a=0.20.2 b=0.20.2 c=0.20.2
+2026-12-26T19:20:42Z versions: a= b=0.20.2 c=0.20.2
+2026-12-26T19:21:59Z versions: a=0.21.0 b=0.20.2 c=0.20.2
+2026-12-26T19:23:42Z versions: a=0.21.0 b= c=0.20.2
+2026-12-26T19:24:58Z versions: a=0.21.0 b=0.21.0 c=0.20.2
+2026-12-26T19:26:42Z versions: a=0.21.0 b=0.21.0 c=
+2026-12-26T19:27:58Z versions: a=0.21.0 b=0.21.0 c=0.21.0
+2026-12-26T19:28:25Z kill/main: kill/main: finalized at 0.21
+2026-12-26T19:28:53Z kill/held: kill/held: finalized at 0.21
+upgraded

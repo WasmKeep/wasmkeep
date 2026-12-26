@@ -2,6 +2,7 @@
 // fronts share (`wasmkeep:actor/actors`, `wasmkeep:actor/calls` and
 // `wasmkeep:actor/env`, all in world `front-core`), re-exported by ./index.ts and ./front.ts.
 
+import { gone } from "./gone";
 import * as wkActors from "wasmkeep:actor/actors@0.2.0";
 import * as wkCalls from "wasmkeep:actor/calls@0.2.0";
 import * as wkEnv from "wasmkeep:actor/env@0.2.0";
@@ -66,11 +67,6 @@ export const actors = {
     return { tenant: a.tenant, class: a.class, name: a.name };
   },
 
-  /** @deprecated It is `selfAddress`, as in every SDK; this name goes in 0.22. */
-  self(): ActorAddress {
-    return actors.selfAddress();
-  },
-
   /** Calls actor `class/name` (same app) and waits for its response.
    * Other events to this actor wait meanwhile. From a front, the call is
    * inside: it reaches `internal` classes. Throws a {@link CallError}. */
@@ -103,6 +99,8 @@ export const actors = {
     return results.map((r) => (r.tag === "ok" ? lift(r.val) : errorOf(r.val)));
   },
 };
+// Not in the type: the compiler says that it is not there, and this says why.
+Object.defineProperty(actors, "self", { value: gone("actors.self", "0.22", "call `actors.selfAddress()`, as in every SDK") });
 
 function lower(request: CallRequest): wkActors.Request {
   const body =

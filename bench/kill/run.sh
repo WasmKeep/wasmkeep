@@ -9,6 +9,8 @@
 # KILL_METRICS and KILL_CTL (their ports: public, metrics, node.py's), KILL_BIN
 # (the wasmkeep under test), KILL_BUCKET (s3://BUCKET/PREFIX), KILL_TOOLS (a
 # directory with ledgerload and soak, the compiled harness) and AWS_*.
+# KILL_UPGRADE is the version of KILL_BIN when the nodes began with an earlier one
+# (node.py --later): upgrade.sh finalizes it once each node has been killed once.
 # KILL_TAMPER names a command run in the middle of the run, to prove that the
 # checks can fail.
 set -uo pipefail
@@ -35,6 +37,7 @@ for c in ledger ledgerb ledgerh; do
 done
 python3 -I "$here/extra.py" rooms "${t[@]}" --host t --rooms 4 --clients 3 --rate 1 \
   --duration "$secs" --log logs/rooms.log & load+=($!)
+[ -z "${KILL_UPGRADE:-}" ] || { bash "$here/upgrade.sh" "$KILL_UPGRADE" $((every * 6)) > upgrade.log 2>&1 & load+=($!); }
 [ -z "${KILL_TAMPER:-}" ] || { bash -c "$KILL_TAMPER" > tamper.log 2>&1 & load+=($!); }
 
 export WASMKEEP_SOAK_SECS=$secs WASMKEEP_SOAK_KILL_EVERY=$every WASMKEEP_SOAK_DIR=$run/soak

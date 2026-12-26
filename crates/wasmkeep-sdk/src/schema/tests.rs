@@ -336,7 +336,7 @@ fn the_typescript_form_of_a_pushers_tables_is_refused() {
     // A pusher class first deployed with the TypeScript SDK, then with this
     // one: its state is text, which this SDK would read as no state.
     let f = fixture();
-    let (_, _, tables) = listed(&f, "typescript")
+    let (_, _, tables) = listed(&f, "typescript-0.21")
         .into_iter()
         .find(|(p, _, _)| p == "room.scale")
         .unwrap();
@@ -370,7 +370,7 @@ fn the_typescript_form_of_a_pushers_tables_is_refused() {
     // Each form opens in its own SDK: the forms differ only in those two
     // columns, and every other pattern's are the same in both.
     let rust = listed(&f, "rust");
-    let ts = listed(&f, "typescript");
+    let ts = [listed(&f, "typescript"), listed(&f, "typescript-0.21")].concat();
     for (p, _, tables) in &ts {
         if let Some((_, _, ours)) = rust.iter().find(|(q, _, _)| q == p) {
             let diff: Vec<_> = tables

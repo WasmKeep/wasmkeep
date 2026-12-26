@@ -81,7 +81,7 @@ after `npm ci` in `sdks/typescript`).
 | `json(value, status?)` | a JSON response |
 | `caller(req)` | who sent the request: `{ kind: "front" }`, `{ kind: "actor", address }` or `{ kind: "outside" }` (see [Writing a front](#writing-a-front)) |
 | `host(req)`, `scheme(req)`, `unavailable(err)` | the request's authority, `"https"` or `"http"`, and the answer to a failed call (see [Writing a front](#writing-a-front)) |
-| `kv.Client.onMap(class, map)` | reshardable KV: exact bigint versions, shape/snapshot/directory routes, and `shard.Admin`; the class is a component of the release, `kv.defineMapped()` is deprecated ([usage](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/adr/0049-sharding-on-the-directory.md#10-the-api)) |
+| `kv.Client.onMap(class, map)` | reshardable KV: exact bigint versions, shape/snapshot/directory routes, and `shard.Admin`; the class is a component of the release ([usage](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/adr/0049-sharding-on-the-directory.md#10-the-api)) |
 | `new kv.Client(class, shards)` | key-value over Rust shard actors: `get`, `getFresh`, `put`, `putWith`, `compareAndSet`, `delete`, `deleteIf`, `list`, `withReadCache` |
 | `new queue.Client("class/name")` | a Rust queue actor: `send`, `sendDelayed`, `sendBatch`, `lease`, `ack`, `retry`, `settle`, `stats`, `deadLetters` |
 | `queue.isDelivery(req)`, `queue.handleDelivery(req, handle)` | answer a queue's push delivery, one outcome per message |
@@ -90,17 +90,14 @@ after `npm ci` in `sdks/typescript`).
 | `new db.Client(address, { migrations })` | a database kept by one actor: the client of a release's `db.wasm` (`query`, `exec`, `batch`, `read`) ([below](#a-database-kept-by-one-actor)) |
 | `workflow.define(fn, config)`, `new workflow.Client(class)` | durable workflows: `wf.step`, `wf.sleep`, `wf.waitForEvent` ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/workflows.md#typescript)) |
 
-**`kv.defineMapped()`, the server side of `shard` and `directory.define()` are deprecated, and go in 0.22.** Deploy
-`sharded-kv.wasm` and `directory.wasm` of a release as classes of the same names, both in one deploy: they keep the map
-and its rows, and `kv.Client` and `shard.Admin` stay as they are
-([how](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/kv-and-queues.md#from-the-typescript-classes-to-the-components)).
+**The classes behind a sharded map, a counting tree, a big room and a database are components of the release,** in Rust:
+`sharded-kv.wasm`, `directory.wasm`, `map-operator.wasm`, `tree.wasm`, `big-room.wasm` and `db.wasm`. This SDK has their
+clients. Its own (`kv.defineMapped`, `directory.define`, `aggregate.define`, `broadcast.define`, `db.define`) went in
+0.22: a build that calls one says what to deploy instead.
 
-**A map whose classes are written in TypeScript does not notice a restore.** After `wasmkeep actor restore` of one
-of its parts, two shards can serve one range. Use the Rust shard and directory classes where that matters: `kv.Client`
-and `shard.Admin` work with them as they are. After a restore, `new shard.Operator("kv", "users")` checks and repairs the
-map through `map-operator.wasm` of the release: `check(5n)` says in words what to do next, and `repair(5n)` stops with
-`newer` when shards have rows that the map leaves behind: export them, then call it again with `accept`. The `check`,
-`repair`, `advice` and `clearAside` of `shard.Admin` are deprecated, and go in 0.22.
+After a restore, `new shard.Operator("kv", "users")` checks and repairs a map through `map-operator.wasm`: `check(5n)`
+says in words what to do next, and `repair(5n)` stops with `newer` when shards have rows that the map leaves behind:
+export them, then call it again with `accept`.
 
 SQL errors throw `SqlError` (with `kind`), failed calls throw `CallError`.
 A `fetch` handler returns a string, bytes, or `{ status, headers, body }`;
@@ -377,7 +374,6 @@ as a real (`{ tag: "real", val: 2 }` for a whole one); integers past 2^53
 come back as `bigint`. The wire format is the Rust SDK's byte for byte:
 either talks to the other
 (`examples/ts-db` in the repository).
-The class in TypeScript, `db.define({ migrations, limits, allow })`, is deprecated and goes in 0.22.
 
 ## PostgreSQL
 
@@ -652,9 +648,7 @@ override in your root `package.json`:
 
 ## Directory (ADR 0040, R1)
 
-Export `directory.define()` from an app-owned internal class, or delegate
-its hooks to `directory.init` and `directory.handle`: deprecated, deploy `directory.wasm` of a
-release as that class instead. Each actor holds one
+Deploy `directory.wasm` of a release as an internal class. Each actor holds one
 map. `new directory.Client("class/name")` provides `create`, `lookup`,
 `entries`, `change` (a `kind: "split"` or `kind: "merge"` request), and
 `delete`. `directory.point(key)` accepts bytes or a UTF-8 string.
@@ -670,7 +664,7 @@ outcome with the same op id **before submitting another change**: only
 the latest operation's result is retained. The Rust SDK speaks the same
 binary protocol and uses the same point hash.
 
-Broadcast groups and rooms are in `broadcast` (below), not in this module.
+Rooms are in `room` and `broadcast` (below), not in this module.
 
 ## Aggregation trees (ADR 0047, preview)
 
@@ -680,7 +674,6 @@ it up every couple of seconds to a **sum** actor, the root, which holds the
 total a little late. Deploy a release's `tree.wasm` as both classes and its
 `directory.wasm` as the directory's
 ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)).
-`aggregate.define()`, the same node in TypeScript, is deprecated and goes in 0.22.
 
 ```ts
 import { aggregate } from "@wasmkeep/sdk";
@@ -707,30 +700,15 @@ with its leaf's node, like any batched write; a sealed batch is applied once.
 A retried add can count twice. The Rust SDK speaks the same wire and passes the
 same vectors. `examples/ts-page-views` in the repository runs it.
 
-A node seals at most 128 series into a batch, taking its series in turn,
-and a parent applies one new batch per call, so a tree of TypeScript nodes
-keeps applying within the default 50 ms CPU budget: on QuickJS a root
-applies 128 new series in about 34 M fuel (about 4 ms on a fast machine),
-and an add costs at most about 10 M fuel with 1,500 series pending (#728).
-A child moves up to 512 series per confirmation cycle (two to four
-seconds at the defaults); with more series pending than that, each waits
-its turn for a cycle or more, and none waits for the adds to stop. A
-TypeScript root answers a `read` of 1,000 names of about 110 bytes in
-about 127 M fuel (about 18 ms on a fast machine, #734). Batches a 0.16.0 node sealed (up to 1,024 series) are
-not cut again: if a tree built with 0.16.0 has stopped applying, raise the
-nodes' `--cpu-budget-ms` to about 1,000 until it drains. Rebuild the sum
-class before the leaves: a 0.16.0 TypeScript root can stop applying under
-0.16.1 leaves. Once 0.16.1 has run, roll the classes back to 0.16.0 only.
+**A tree that a TypeScript node of 0.16.0 stopped** (batches of up to 1,024 series, which it could not apply within the
+CPU budget): give both classes `tree.wasm`. If it does not drain, raise the nodes' `--cpu-budget-ms` to about 1,000 until
+it has.
 
 ### Room core (ADR 0040, R2)
 
 Deploy a release's `big-room.wasm` as the internal classes `room`, `pusher`, `edge` and `relay`, and its
 `directory.wasm`
 ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
-The same classes in TypeScript, `broadcast.define`, `definePusher`, `defineEdge` and `defineRelay`, are
-deprecated and go in 0.22.
-
-`broadcast.define({ confirm: false })` defines an internal room actor.
 A stateless front imports `broadcast` from `@wasmkeep/sdk/front` and uses
 `new broadcast.Client("room/name")`. It authorizes HTTP publishes and
 `GET /history?after=e.n` requests before calling `publish` or `history`.
@@ -751,18 +729,9 @@ browser's `RoomClient` halves it after a 5xx. A room of an earlier release
 has no such operation; the front then converts the binary page itself.
 Numbers above 2^53 - 1 are refused rather than rounded.
 
-Use a batched class. One durable epoch boundary is recorded at the first
-operation after each cold start, including history, so reconnects learn
-losses before the next publish. Plain publishes retain 2,000 messages or
-8 MiB of UTF-8 bodies and set no alarm. History replies, including framing,
-stay within 256 KiB.
-
-Delivery is a fifth class since 0.7.0 (ADR 0040, section 13):
-`broadcast.definePusher({ scaling: { directory, edgeClass, capacity } })`
-(or `{ edges }`), deployed internally as `pusher`. It pulls from the room
-`room/<its name>` and runs the rounds, relays and scaling. With
-`confirm: true` the room's pull flushes first and the pusher retries 50 ms
-later while the upload is pending. `Client.publish` pokes the pusher only
-when the room's answer asks for it; `Client.join` pokes the pusher. A
-room deployed with 0.6.0 moves its group to its pusher by itself (see the
-changelog).
+Deploy the pusher batched. The room records one durable epoch boundary at the
+first operation after each cold start, history included, so reconnects learn
+losses before the next publish. It keeps 2,000 messages or 8 MiB of UTF-8
+bodies. History replies, including framing, stay within 256 KiB. With
+`CONFIRM=true` a message is broadcast only once it is durable. `Client.publish`
+pokes the pusher only when the room's answer asks for it; `Client.join` always.

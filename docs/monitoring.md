@@ -885,8 +885,7 @@ Room tests compare each series' finite fuel bucket with its total count:
 **every event**, including initialization, must fit the ceiling; a small
 average cannot hide one expensive event. They also require zero CPU-budget
 traps. Nextest isolates processes, so the process-wide metrics belong to
-that test. Build `examples/ts-big-room` and
-`crates/wasmkeep-server/tests/guests/ts-fetch` with `npm ci`, `npm run build`
+that test. Build `examples/ts-big-room` with `npm ci`, `npm run build`
 and `npm run build:starlingmonkey` first. Use `WASMKEEP_REQUIRE_LANGS=1`
 when calibrating so missing components fail instead of skipping.
 
@@ -900,38 +899,10 @@ are regression checks for this workload, not universal instruction limits.
 
 | Workload | Observed upper bucket (unpinned) | Ceiling per event |
 | --- | ---: | ---: |
-| QuickJS full window (diagnostic 5 s CPU budget) | 100,000,000 | 500,000,000 |
-| QuickJS distinct positions | 250,000,000 | 500,000,000 |
-| StarlingMonkey full window | 250,000,000 | 500,000,000 |
-| QuickJS 500-socket fanout | 100,000,000 | 250,000,000 |
-| StarlingMonkey 500-socket fanout | 250,000,000 | 500,000,000 |
 | Rust 500-socket fanout | 5,000,000 | 10,000,000 |
 
-Fuel does not remove the original 50 ms CPU limit from these tests. The
-QuickJS full-window workload failed with a front CPU-budget trap both
-unpinned and pinned to core 0; QuickJS distinct positions passed alone but
-timed out at 240 seconds with the same-core burner. Their failures are not
-fuel exhaustion. Successful local runs of the other workloads cannot
-establish that a fixed CPU-time limit will pass on every slower runner.
-The speed-sensitive ignores remain, along with the separate known-limit
-StarlingMonkey distinct-positions ignore. `scripts/check.sh --full` still
-selects the speed-sensitive tests; normal CI runs the deterministic runtime
-fuel/reset/cache checks instead. Returning the room workloads to normal CI
-requires separating their work ceilings from the test-only time limits.
-
-The three fanout variants passed pinned to core 0 both alone and with a
-90%-duty burner on that core; StarlingMonkey full window passed beside a
-continuous burner. The fanout burner was duty-cycled because this local
-workstation schedules Node builders as `SCHED_IDLE`: a continuous burner
-starved the build before the guest ran. That aborted build is not evidence
-of a runtime failure. Both burners were terminated by their recorded PIDs.
-
-QuickJS full-window calibration alone temporarily raised both the front
-and actor CPU budgets to 5 seconds: it completed below 100 million fuel
-per actor event. Its final test source was restored to the default 50 ms.
-The 500-million ceiling shares the full-window test helper with
-StarlingMonkey and provides at least 5x headroom for this diagnostic run.
-This measures work; it is not a successful default-budget test.
+Fuel does not remove the original 50 ms CPU limit from these tests: they run one
+at a time.
 
 ## Traces
 

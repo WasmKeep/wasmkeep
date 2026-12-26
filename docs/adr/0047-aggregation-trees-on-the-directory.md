@@ -1029,8 +1029,8 @@ more.
 A node runs no code of the app, so there is one of it, in Rust, for every language:
 `tree.wasm` (`examples/patterns/tree`), deployed as the leaf class and as the sum
 class. Its settings are configuration, read at each event: a deploy that changes only
-configuration does not run `on-init` again. TypeScript's `aggregate.define` is
-deprecated in 0.21 and goes in 0.22.
+configuration does not run `on-init` again. TypeScript's `aggregate.define` was
+deprecated in 0.21 and went in 0.22.
 
 The tables, the batches and their numbers are the same in both SDKs, so the component
 takes the place of TypeScript's class on its database. `tests/aggregate.rs` does it at

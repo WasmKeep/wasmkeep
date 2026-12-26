@@ -177,7 +177,7 @@ that has it, and `db_langs` runs every client against a real handler.
 | Language | Database handler | Database client |
 | --- | --- | --- |
 | Rust | `db::handle`, `db::migrate` | `db::Client` |
-| TypeScript (both engines) | `db.define`, `db.handle`, `db.migrate`: deprecated, gone in 0.22 | `db.Client` |
+| TypeScript (both engines) | Not planned: `db.wasm` | `db.Client` |
 | Any | `db.wasm` of a release, from 0.21 | |
 | Python | Not planned | `db.Client` |
 | Go (TinyGo and standard) | Not planned | `db.New` |
@@ -711,8 +711,8 @@ keep no pattern tables of their own.
 sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) have node classes. Those of a map
 (shard, keeper, directory) are Rust, and a release carries them [as
 components](kv-and-queues.md#the-map-without-a-rust-toolchain): no language needs a class of its own.
-TypeScript has them too, deprecated in 0.20 and gone in 0.22. A tree's (leaf, sum) are [a component
-too](designing-for-hot-actors.md#add-into-an-aggregation-tree) from 0.21; TypeScript's go in 0.22.
+A tree's (leaf, sum) are [a component
+too](designing-for-hot-actors.md#add-into-an-aggregation-tree). TypeScript had its own until 0.21.
 The Go and Python SDKs also have their callers: `directory` (a
 map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
 (`kv.NewMap` in Go, `kv.MapClient` in Python) and `shard.Admin`

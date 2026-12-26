@@ -131,7 +131,8 @@ impl Node {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-    /// Until `admin/status` holds `text`.
+    /// Until `admin/status` holds `text`. A source whose calls failed for as long as one
+    /// class was there without the other tries again after up to a minute.
     async fn status(&self, text: &str) {
         let begun = Instant::now();
         loop {
@@ -139,7 +140,7 @@ impl Node {
             if last.0 == 200 && last.1.contains(text) {
                 return;
             }
-            assert!(begun.elapsed().as_secs() < 30, "no {text:?}: {last:?}");
+            assert!(begun.elapsed().as_secs() < 90, "no {text:?}: {last:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

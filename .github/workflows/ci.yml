@@ -649,6 +649,8 @@ jobs:
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # As many at once as the runner has cores, four, and not eight: with less of the machine for
+      # each, a pause of a second makes nodes lose sight of each other, and their tests fail.
       - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
       - name: Keep the list
         if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
@@ -1240,7 +1242,7 @@ jobs:
 
   typescript:
     # What takes long and needs no other language: the TypeScript classes of a
-    # sharded map moved to Rust and repaired, the big room, the aggregation tree,
+    # sharded map, a counting tree, a big room and a database moved to Rust,
     # the todo front, the SDK as a package. The rest of TypeScript is in "every
     # language passes the same tests".
     name: TypeScript (maps, big rooms, trees, fronts)
@@ -1293,28 +1295,14 @@ jobs:
           (cd crates/wasmkeep-server/tests/guests/ts-released && npm ci && npm run build)
           # The channels bench app (bench/channels-room): built, not run.
           (cd bench/channels-room && npm ci && npm run build)
-      - name: a sharded map and a database whose classes are those of released TypeScript SDKs, moved to the Rust ones
-        run: cargo nextest run -p wasmkeep-server --test typescript_to_rust_maps --test db_component --locked --no-fail-fast
-      # Alone, after the others: its default-budget tests keep the real 50 ms
-      # CPU budget, which other language suites running beside them on the
-      # runner's few cores push over.
-      - name: the big room against the default CPU budget, alone
+      - name: a sharded map, a counting tree and a database whose classes are those of released TypeScript SDKs, moved to the Rust ones
+        run: cargo nextest run -p wasmkeep-server --test typescript_to_rust_maps --test db_component --test aggregate --locked --no-fail-fast -E 'not binary(aggregate) | test(/^typescript_/)'
+      # Alone, after the others: its fuel tests run events of up to 10 s.
+      - name: the big room of the TypeScript example, and an edge in TypeScript under the released room
         run: cargo nextest run -p wasmkeep-server --test big_room --locked
-      # The same for the TypeScript aggregation tree (#728): a root or a
-      # leaf of tests/guests/ts-fetch on QuickJS, with a fuel ceiling per
-      # event beside the budget; and the released node on their databases.
-      - name: the TypeScript aggregation tree against the default CPU budget, alone
-        run: cargo nextest run -p wasmkeep-server --test aggregate --locked -E 'test(/^typescript_/)'
-      # Nightly and by hand only: its heaviest alarm takes about 20 ms of
-      # the real 50 ms CPU budget on a fast machine, and a shared runner
-      # under load traps it (#689); a failure on a push says nothing of the
-      # commit.
-      - name: the speed-sensitive StarlingMonkey full-window test (ignored in the other jobs)
-        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-        run: cargo nextest run -p wasmkeep-server --test big_room --locked --run-ignored only -E 'test(=typescript_big_room_full_window_at_default_budget_starlingmonkey)'
       - name: the todo front, in Rust and in TypeScript, with its actor
         run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'not test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
-      - name: a sharded map whose shards are TypeScript, repaired with the Rust SDK, then with the Rust class
+      - name: a sharded map whose shards are TypeScript, repaired by the released operator, then moved to the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
       - name: big rooms that are put back, and an app that moves from TypeScript's classes to the released ones
         run: cargo nextest run -p wasmkeep-cli --test numbers_restored --locked -E 'test(/^(rooms|groups|rolled)::/)'

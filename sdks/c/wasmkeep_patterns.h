@@ -493,11 +493,11 @@ typedef struct wk_kv_map {
   bool has_snapshot;
   uint64_t retry_for_ms;
   const wk_shard_io *io;        /* NULL: live */
-  /* Read them through wk_kv_map_last_answered: `answered` is deprecated as a
-   * public field, and goes in 0.22. */
-  char answered[WK_SHARD_ADDRESS_LEN];
-  bool has_answered_version;
-  uint64_t answered_version;
+  struct {
+    char shard[WK_SHARD_ADDRESS_LEN];
+    bool has_version;
+    uint64_t version;
+  } internal;                   /* the SDK's own: wk_kv_map_last_answered reads it */
 } wk_kv_map;
 
 /* Which shard answered a map client's last key request (get, a write or a

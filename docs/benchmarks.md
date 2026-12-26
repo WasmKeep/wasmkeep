@@ -941,6 +941,13 @@ handed out a value twice. Two things they show were not measured again since:
 - **A `batched` class loses more plain writes with a node:** 20 a kill on 0.5.0 and
   14 on 0.6.0, against 2 and 1 in the whole run for `strict` ones.
 
+### Two hours on 0.21.0, one cell of the test, with an upgrade in it
+
+A node killed every three minutes, 39 in all, on 2026-12-26 on the same three servers, which went from 0.20.2 to 0.21.0
+under the load: 603,721 acknowledged durable writes, none lost, none doubled; no actor went without an acknowledgement
+for longer than 24 s. The other four cells of the test were not run on 0.21.0
+([results](../bench/results/2026-12-26-v0.21.0-kill-test/README.md)).
+
 ### Two hours on 0.20.1, one cell of the test
 
 A node killed every three minutes, 39 in all, on 2026-12-26 on the same three servers: 647,561 acknowledged durable writes,

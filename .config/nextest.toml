@@ -17,7 +17,7 @@ path = "junit.xml"
 # timings; run too many at once on a loaded machine, they miss those timings
 # (the flaky multi-node tests seen so far all come from them).
 cluster = { max-threads = 8 }
-# The default-budget room/window and fanout tests retain the real 50 ms
+# The 500-socket tests of a room's edge retain the real 50 ms
 # CPU budget alongside their fuel ceilings. Serialize them to avoid
 # competing with one another; fuel does not remove CPU-budget sensitivity.
 big-room = { max-threads = 1 }
@@ -121,19 +121,6 @@ slow-timeout = { period = "120s", terminate-after = 4 }
 # deadlines catch a stalled step; ended after five minutes if it hangs.
 filter = 'binary(=room_cluster)'
 slow-timeout = { period = "60s", terminate-after = 5 }
-
-[[profile.default.overrides]]
-# This single-client test cold-compiles six StarlingMonkey components
-# (about 13 MB each, the JS engine embedded) before serving requests: about
-# 127 CPU-seconds of compiling, 39 s on four otherwise idle cores and under
-# 5 s once cached. Serving the requests takes under a second. In the
-# languages job the compiling shares four vCPUs with three other tests, so
-# its time follows the runner: 141 to 187 s in most runs, and 171 and 277 s
-# on the same commit in two runs. It then went past five minutes on a
-# slower runner with no change to its compile cost (the same CPU time before
-# and after the 0.8.0 changes). Ended after ten minutes if it hangs.
-filter = 'binary(=big_room) & test(=typescript_big_room_starlingmonkey)'
-slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.default.overrides]]
 # The sharded-kv example test builds its three guests (kv, directory, app)

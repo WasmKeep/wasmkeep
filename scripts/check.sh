@@ -290,19 +290,6 @@ if $full || $rust; then
   step tests
   if $full; then
     cargo nextest run --workspace --locked "${threads[@]}"
-    # The TypeScript room and edge tests at the default CPU budget
-    # assert fuel ceilings too, but keep their real 50 ms CPU budget.
-    # Only variants still sensitive to CPU speed remain ignored:
-    # run them here, on this machine. The QuickJS distinct-positions test
-    # is bounded at half the budget in fuel and runs in every run; its
-    # StarlingMonkey variant still runs here with the others.
-    # The two TypeScript fanout tests also remain ignored because their
-    # in-test node build is load-sensitive. A 500-socket wake on
-    # StarlingMonkey is speed-sensitive; its QuickJS variant runs always.
-    # A component that is not built fails here: these runs count for a release. Build them from
-    # this tree first (sdks/typescript, examples/ts-big-room, tests/guests/ts-fetch).
-    WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --test big_room --test room_edge --locked --run-ignored only \
-      -E '(binary(big_room) & (test(/^typescript_big_room_distinct_positions_at_default_budget(_starlingmonkey)?$/) | test(=typescript_big_room_full_window_at_default_budget_starlingmonkey))) | (binary(room_edge) & (test(/^fanout_500_(quickjs|starlingmonkey)_default_budget$/) | test(=wake_500_starlingmonkey_default_budget)))' "${threads[@]}"
     # The cluster suite and the unit tests again as the next minor release,
     # every format it gates in force (scripts/next-release-suites.sh); the
     # TLS copy runs so in CI.

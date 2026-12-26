@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Value } from "wasmkeep:actor/types@0.2.0";
 import { ensure, RECORD, SchemaError, type Pattern, type Sql } from "../src/schema";
 import * as forms from "../src/forms";
-import { AGGREGATE, DB, DIRECTORY, ROOM, ROOM_EDGE as EDGE, ROOM_SCALE as SCALE, SHARD, SHARD_KEEPER as KEEPER, SHARD_KV, LIFE, WORKFLOW } from "../src/forms";
+import { WORKFLOW } from "../src/forms";
 import { init as workflowInit } from "../src/workflow";
 // The modules the package exports as namespaces (src/index.ts), except
 // `http` and `queue`, which import no form.
@@ -23,7 +23,9 @@ import * as kvNs from "../src/kv";
 import * as workflowNs from "../src/workflow";
 import * as stub from "./directory-storage-stub";
 
-const PATTERNS: Pattern[] = [AGGREGATE, DB, DIRECTORY, ROOM, EDGE, SCALE, SHARD, KEEPER, SHARD_KV, LIFE, WORKFLOW];
+const PATTERNS: Pattern[] = [WORKFLOW];
+/** Another pattern, for what a workflow's does not show. */
+const NOTE: Pattern = { name: "note", version: 1, tables: [{ name: "note", ddl: "CREATE TABLE IF NOT EXISTS note (id INTEGER PRIMARY KEY, said TEXT NOT NULL)", columns: [["id", "INTEGER"], ["said", "TEXT"]] }] };
 
 type Columns = [string, string][];
 interface Form { pattern: string; version: number; sdks: string[]; tables: { table: string; columns: Columns }[] }
@@ -85,7 +87,7 @@ test("a database of 0.14.0 opens with no write", () => {
     const db = new Db();
     for (const p of PATTERNS)
         db.create(p);
-    db.db.exec("INSERT INTO wasmkeep_edge (id, config) VALUES (1, '{}')");
+    db.db.exec("INSERT INTO wasmkeep_wf_event (name, payload, received_at) VALUES ('x', x'00', 1)");
     const before = [db.changes(), db.tables()];
     for (const p of PATTERNS)
         ensure(db, p);
@@ -116,7 +118,7 @@ test("a later form is refused", () => {
         const before = db.changes();
         assert.throws(() => ensure(db, WORKFLOW), e => e instanceof SchemaError && /workflow/.test(e.message) && /form 2/.test(e.message) && /form 1 at most/.test(e.message));
         assert.equal(db.changes(), before);
-        ensure(db, DIRECTORY);
+        ensure(db, NOTE);
     }
 });
 
@@ -125,36 +127,32 @@ test("an unreadable form is refused", () => {
     for (const v of ["0", "-1", "'one'", "1.5", "x'01'"]) {
         const db = new Db();
         db.db.exec(RECORD);
-        db.db.exec(`INSERT INTO wasmkeep_schema (pattern, version) VALUES ('directory', ${v})`);
-        assert.throws(() => ensure(db, DIRECTORY), e => e instanceof SchemaError && /not one this SDK knows/.test(e.message), v);
+        db.db.exec(`INSERT INTO wasmkeep_schema (pattern, version) VALUES ('note', ${v})`);
+        assert.throws(() => ensure(db, NOTE), e => e instanceof SchemaError && /not one this SDK knows/.test(e.message), v);
     }
 });
 
-test("the Rust form of a pusher's tables is refused", () => {
-    // A pusher class first deployed with the Rust SDK, then with this one:
-    // its state is bytes, which this SDK would read as no state and
-    // overwrite.
-    const rust = listed("rust").find(p => p.pattern === "room.scale")!;
-    for (const [recorded, written] of [[false, true], [true, true], [false, false]]) {
+test("a table that another SDK wrote in its own form is refused", () => {
+    // A class deployed with one SDK, then with another: read as this one's, it
+    // would have no state, and be written over.
+    for (const recorded of [false, true]) {
         const db = new Db();
-        for (const t of rust.tables)
-            db.db.exec(`CREATE TABLE ${t.table} (${t.columns.map(([c, ty]) => `${c} ${ty}`).join(",")})`);
-        if (written)
-            db.db.exec("INSERT INTO wasmkeep_room_scale (id, data) VALUES (1, x'00')");
+        db.db.exec("CREATE TABLE note (id INTEGER PRIMARY KEY, said BLOB NOT NULL)");
         if (recorded) {
             db.db.exec(RECORD);
-            db.db.exec("INSERT INTO wasmkeep_schema (pattern, version) VALUES ('room.scale', 1)");
+            db.db.exec("INSERT INTO wasmkeep_schema (pattern, version) VALUES ('note', 1)");
         }
-        assert.throws(() => ensure(db, SCALE), e => e instanceof SchemaError && /written by another SDK/.test(e.message) && /wasmkeep_room_scale\.data is declared BLOB/.test(e.message));
+        assert.throws(() => ensure(db, NOTE), e => e instanceof SchemaError && /written by another SDK/.test(e.message) && /note\.said is declared BLOB/.test(e.message));
     }
 });
 
 test("a table of the same form with more or fewer columns opens", () => {
     const db = new Db();
-    db.db.exec("CREATE TABLE wasmkeep_directory_map (id INTEGER PRIMARY KEY, owner TEXT NOT NULL)");
-    db.db.exec("CREATE TABLE wasmkeep_directory_entries (lo BLOB PRIMARY KEY, target TEXT NOT NULL, version INTEGER NOT NULL, meta BLOB NOT NULL, extra TEXT)");
+    db.db.exec("CREATE TABLE wasmkeep_wf_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)");
+    db.db.exec("CREATE TABLE note (id INTEGER PRIMARY KEY, extra TEXT)");
     const before = db.changes();
-    ensure(db, DIRECTORY);
+    ensure(db, WORKFLOW);
+    ensure(db, NOTE);
     assert.equal(db.changes(), before);
 });
 

@@ -158,7 +158,7 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
 - **TypeScript** calls a map: `kv.Client.onMap("kv", "users")` and `new
   shard.Admin("kv", "users")`, with versions and hash points as `bigint`
   ([the TypeScript SDK](../sdks/typescript/README.md)). Its own class of the
-  store, `kv.defineMapped()`, is deprecated in 0.20 and goes in 0.22:
+  store, `kv.defineMapped()`, went in 0.22:
   [use the components](#from-the-typescript-classes-to-the-components).
 - **Go** calls a map: `kv.NewMap("kv", "users", ...)` and
   `shard.NewAdmin("kv", "users", ...)` ([Go](#go)).
@@ -351,7 +351,7 @@ The advice names Rust's calls: `Admin::repair(7)` is `operator.repair(7, ...)`.
   class's `access`. `OPERATOR_CALLERS=admin` in its configuration allows those classes only.
   **Add `_command` to it for `wasmkeep map check` and `map repair`** (`OPERATOR_CALLERS=admin,_command`): by that name a
   command calls. `_front` is the app's front.
-  From 0.22 the shards take the steps of a repair from the operator alone.
+  In a later version the shards will take the steps of a repair from the operator alone.
 - **The class is named `operator`,** and its `access` is `internal`: `wasmkeep deploy` warns
   otherwise. An outside request is refused in any case, but would create an actor.
 - **One or the other, never both on one map:** the operator, or `repair` from the app's own
@@ -362,8 +362,8 @@ The advice names Rust's calls: `Admin::repair(7)` is `operator.repair(7, ...)`.
 
 #### From the TypeScript classes to the components
 
-A map whose store and directory are the TypeScript SDK's `kv.defineMapped()` and
-`directory.define()` moves by one deploy: give the classes of the same names the
+The TypeScript SDK had both classes until 0.21, as `kv.defineMapped()` and `directory.define()`. Those that are
+deployed run on, and the map moves by one deploy: give the classes of the same names the
 components, both in the same deploy. The rows, their versions, the ranges set aside
 and the map stay as they are, and a split or a merge in progress goes on where it was.
 This is tested with maps written by 0.18.7 and 0.19.0, stopped at each step of a split
@@ -373,6 +373,8 @@ and of a merge. Your app's calls do not change.
   ends, but a new one waits for a directory of 0.19 (`old-directory`).
 - **`allow` and `config` of `kv.defineMapped`** have no counterpart in the component
   (the table above). A class that needs them is written with the Rust SDK.
+- **To check or repair such a map before it moves,** deploy `map-operator.wasm` and call `shard.Operator`: tested with
+  shards of 0.19.0 and 0.20.2, one of them put back. The `check` and `repair` of `shard.Admin` went with the classes.
 - **The way back is not tested.** Take a [backup](deploy/backup-and-restore.md) first.
 - **The directory of an aggregation tree or of a big room** (`directory.define()`) is
   `directory.wasm` too. The tree's own classes [are `tree.wasm`](designing-for-hot-actors.md#add-into-an-aggregation-tree)

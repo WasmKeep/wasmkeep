@@ -79,10 +79,9 @@ export interface Changed {
 
 /** What `exec` did: the rows it matched, and the `AUTO_INCREMENT` value it
  * generated, if any. */
-export interface Executed extends Changed {
+export interface Executed {
   rows: number;
-  /** @deprecated It is `rows`, as in every SDK; this name goes in 0.22. */
-  changed: number;
+  lastInsertId?: bigint;
 }
 
 /** One statement of a `batch`: its SQL, its parameters, and whether it
@@ -292,7 +291,7 @@ export function query(binding: string, sql: string, params: readonly Param[] = [
 export function exec(binding: string, sql: string, params: readonly Param[] = [], options: Options = {}): Executed {
   const values = params.map(toValue);
   const did = changedOf(host("exec", () => wk.exec(binding, sql, values, wireOptions(options))));
-  return { rows: did.changed, ...did };
+  return did.lastInsertId === undefined ? { rows: did.changed } : { rows: did.changed, lastInsertId: did.lastInsertId };
 }
 
 /** Several statements in one transaction, in order, with no code between

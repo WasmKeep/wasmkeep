@@ -1104,7 +1104,7 @@ void wk_kv_map_route_directory(wk_kv_map *m) {
 }
 
 wk_kv_answered wk_kv_map_last_answered(const wk_kv_map *m) {
-  wk_kv_answered out = {m->answered[0] ? m->answered : NULL, m->has_answered_version, m->answered_version};
+  wk_kv_answered out = {m->internal.shard[0] ? m->internal.shard : NULL, m->internal.has_version, m->internal.version};
   return out;
 }
 
@@ -1204,12 +1204,12 @@ static attempt_result kv_attempt(void *ctx, const char *target, refusal_t *refus
     wk_call_response_free(&r);
     return ATTEMPT_REFUSED;
   }
-  snprintf(q->m->answered, sizeof q->m->answered, "%s", target);
+  snprintf(q->m->internal.shard, sizeof q->m->internal.shard, "%s", target);
   wk_bytes name, value;
-  for (size_t i = 0; !q->m->has_answered_version && wk_call_response_header(&r, i, &name, &value); i++)
-    q->m->has_answered_version = name.len == strlen(WK_SHARD_VERSION_HEADER) &&
+  for (size_t i = 0; !q->m->internal.has_version && wk_call_response_header(&r, i, &name, &value); i++)
+    q->m->internal.has_version = name.len == strlen(WK_SHARD_VERSION_HEADER) &&
                                  strncasecmp(name.ptr, WK_SHARD_VERSION_HEADER, name.len) == 0 &&
-                                 decimal(value, &q->m->answered_version);
+                                 decimal(value, &q->m->internal.version);
   bool get = strcmp(q->method, "GET") == 0, del = strcmp(q->method, "DELETE") == 0;
   wk_reader rr = wk_reader_of(r.body.ptr, r.body.len);
   q->result = -1;
@@ -1246,9 +1246,9 @@ static int kv_send(kv_request *q, wk_bytes key) {
   wk_hex(path + sizeof WK_SHARD_PREFIX "kv/k/" - 1, key.ptr, key.len);
   q->path = path;
   q->result = -1;
-  q->m->answered[0] = 0;
-  q->m->has_answered_version = false;
-  q->m->answered_version = 0;
+  q->m->internal.shard[0] = 0;
+  q->m->internal.has_version = false;
+  q->m->internal.version = 0;
   wk_shard_error e;
   routed_result got = routed(q->m, wk_directory_point(key), kv_attempt, q, &e);
   if (got == ROUTED_SHARD_ERROR) {

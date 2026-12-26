@@ -1,6 +1,6 @@
 /** The key-value API on an explicitly reshardable map. */
 import { callKnown, getMany } from './call';
-import { Reader, Writer, toBytes, toU64, toU32, hex, lossy, MAX_KEY_LEN, mergePages } from './wire';
+import { Reader, toBytes, toU64, toU32, hex, lossy, MAX_KEY_LEN, mergePages } from './wire';
 import { point } from './directory-state';
 import { Names, PREFIX, RETRY_FOR_MS, ShardError, HINT_HEADER, VERSION_HEADER, parseRefusal, coversOnce, num, bytes, getHi, end, type Route, type Bounds } from './shard-state';
 import { routed, liveIo, targetOf, type Snapshot } from './shard-client';
@@ -21,17 +21,7 @@ export interface MapPutOptions {
 }
 export const EXPECT = 'x-wasmkeep-kv-expect', TTL = 'x-wasmkeep-kv-ttl-ms', DURABLE = 'x-wasmkeep-kv-durable';
 export function encodeMapExpect(e: MapExpect): string { return typeof e === 'string' ? e : toU64(e.version).toString(); }
-export function encodeMapEntry(e: MapEntry): Uint8Array { return new Writer().u64(e.version).u64(e.expiresAt ?? 0n).bytes(e.value).finish(); }
 export function decodeMapEntry(body: Uint8Array): MapEntry { const r = new Reader(body), version = num(r), expiry = num(r), value = bytes(r); end(r); return { value, version, expiresAt: expiry === 0n ? undefined : expiry }; }
-export function encodeListing(ranges: Bounds[], keys: Uint8Array[]): Uint8Array {
-    const w = new Writer().u64(ranges.length);
-    for (const [lo, hi] of ranges)
-        w.u64(lo).u64(hi === undefined ? 0 : 1).u64(hi ?? 0n);
-    const k = new Writer().u64(keys.length);
-    for (const key of keys)
-        k.bytes(key);
-    return w.bytes(k.finish()).finish();
-}
 export function decodeListing(body: Uint8Array): [
     Bounds[],
     Uint8Array[]

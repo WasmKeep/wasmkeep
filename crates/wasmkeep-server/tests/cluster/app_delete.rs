@@ -978,15 +978,54 @@ pub(super) async fn break_deploys(store: &Arc<dyn ObjectStore>, tenant: &str, ap
         )
         .await
         .unwrap();
+    // Its nodes read `current` again once this has changed.
+    app_ref.announce_change().await.unwrap();
 }
 
-/// How long a broken deploy's backoff is let grow, following every 200 ms:
-/// failed checks near 0.2, 0.4, 0.8, 1.6, 3.2 and 6.4 s, the next one due
-/// near 12.8 s.
-pub(super) const BACKOFF_GROWN: Duration = Duration::from_secs(7);
+/// How often each key of the bucket was read ([`super::change_marker::Watched`]).
+pub(super) type Reads = std::sync::Mutex<std::collections::BTreeMap<String, usize>>;
 
-/// What "a few periods" allows, following every 200 ms.
-pub(super) const A_FEW_PERIODS: Duration = Duration::from_secs(2);
+/// Waits until a node whose deploys fail ([`break_deploys`]) backs off, and looks for the
+/// tombstone meanwhile: five times between two of its full checks, which read `current`, once
+/// two of them have failed. Counted in its reads, not in seconds: a machine that stands still
+/// makes no difference.
+pub(super) async fn looks_while_it_backs_off(reads: &Reads) {
+    use super::change_marker::reads_of;
+    let started = std::time::Instant::now();
+    let failed_twice = reads_of(reads, "current") + 2;
+    let (mut looks, mut checks) = (0, 0);
+    loop {
+        let (looked, checked) = (reads_of(reads, "deleted"), reads_of(reads, "current"));
+        if checked < failed_twice || checked != checks {
+            (looks, checks) = (looked, checked);
+        } else if looked >= looks + 5 {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "no looks for the tombstone between two checks for a new deploy"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Writes the app's tombstone, and waits until the node has stopped serving the app: its next
+/// look finds it, and the stop reads it once more.
+pub(super) async fn stops_at_its_next_look(
+    store: &Arc<dyn ObjectStore>,
+    service: &ActorService,
+    reads: &Reads,
+) {
+    use super::change_marker::reads_of;
+    assert!(app_ref(store).write_tombstone("test").await.unwrap());
+    // Counted from here: it may have looked any number of times before the write was made.
+    let before = reads_of(reads, "deleted");
+    tokio::time::timeout(Duration::from_secs(60), service.app_deleted())
+        .await
+        .expect("the node did not stop at the tombstone");
+    let looks = reads_of(reads, "deleted") - before;
+    assert!(looks <= 3, "seen after {looks} looks only");
+}
 
 /// ADR 0028, section 5: the tombstone is checked every period even while
 /// the node backs off from a deploy it cannot apply (a backoff that grows
@@ -997,19 +1036,16 @@ async fn a_tombstone_is_seen_within_a_few_periods_while_deploys_fail() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&store).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let (a, _follows) = app_node_following("a", dir.path(), &outage_of_the_next_manifest(&store))
-        .await
-        .unwrap();
+    let (watched, reads, _) =
+        super::change_marker::Watched::over(&outage_of_the_next_manifest(&store));
+    let (a, _follows) = app_node_following("a", dir.path(), &watched).await.unwrap();
     settle().await;
     assert_eq!(read(a.addr, "x").await, "0");
     break_deploys(&store, TENANT, APP).await;
-    tokio::time::sleep(BACKOFF_GROWN).await;
+    looks_while_it_backs_off(&reads).await;
     // It keeps serving the version it has.
     assert_eq!(read(a.addr, "x").await, "0");
-    assert!(app_ref(&store).write_tombstone("test").await.unwrap());
-    tokio::time::timeout(A_FEW_PERIODS, a.service.app_deleted())
-        .await
-        .expect("the node did not stop within a few periods of the tombstone");
+    stops_at_its_next_look(&store, &a.service, &reads).await;
     let r = send(a.addr, "GET", "/actor/t/x/durable", "").await;
     assert_eq!(r.status, 503, "{}", r.body);
 }

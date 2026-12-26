@@ -536,8 +536,7 @@ const JSON_BYTES: u64 = 64 * 1024;
 /// row at most `?3` bytes of bodies. Answers the messages as JSON (without
 /// the brackets), the rows kept, the rows read and the largest `at`.
 /// `json_quote` escapes as `JSON.stringify` does (the unicode vectors and
-/// the tests check it). The TypeScript room runs the same statement
-/// (sdks/typescript/src/broadcast-core.ts).
+/// the tests check it).
 const JSON_PAGE: &str = r#"WITH page AS (SELECT n,e,at,id,body,row_number() OVER w AS k,sum(length(CAST(body AS BLOB))) OVER w AS total FROM (SELECT n,e,at,id,body FROM wasmkeep_room_history WHERE n >= ?1 ORDER BY n LIMIT ?2) WINDOW w AS (ORDER BY n ROWS UNBOUNDED PRECEDING)), kept AS (SELECT * FROM page WHERE k < ?2 AND (k = 1 OR total <= ?3)) SELECT CAST(group_concat('{"position":{"e":'||e||',"n":'||n||'},"at":'||at||CASE WHEN id IS NULL THEN '' ELSE ',"id":'||json_quote(id) END||',"body":'||json_quote(body)||'}', ',' ORDER BY n) AS BLOB),(SELECT count(*) FROM kept),(SELECT count(*) FROM page),max(at) FROM kept"#;
 /// A JSON number a browser reads exactly: at most 2^53 - 1.
 fn safe(n: u64) -> Result<u64, String> {

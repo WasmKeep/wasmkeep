@@ -102,13 +102,13 @@ export * as queue from "./queue-client";
 export * as workflow from "./workflow-client";
 /** The client of a database that one actor keeps (`new db.Client("db/main")`); see
  * ./db-client.ts. */
-export * as db from "./db-front";
+export * as db from "./db";
 /** The client of a map's directory (`new directory.Client("directory/m")`); see
  * ./directory-client.ts. */
-export * as directory from "./directory-front";
+export * as directory from "./directory";
 /** An operator's calls to a sharded map (`new shard.Admin("kv", "users")`); see
  * ./shard-client.ts. */
-export * as shard from "./shard-front";
+export * as shard from "./shard";
 /** HTTP publish and history helpers for internal rooms. */
 export * as broadcast from "./broadcast-client";
 export * as room from "./room";

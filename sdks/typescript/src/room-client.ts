@@ -1,6 +1,6 @@
 /** Browser-only room transport: no WASI, actor, or Node imports. */
-import type { Position, Item } from "./room-edge";
-export type { Position } from "./room-edge";
+import type { Position, Item } from "./room-history";
+export type { Position } from "./room-history";
 import type { History } from "./room-history";
 export { historyJSON, type History } from "./room-history";
 export type Frame = {

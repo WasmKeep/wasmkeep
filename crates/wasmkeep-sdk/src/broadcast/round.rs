@@ -64,6 +64,9 @@ impl Child {
         at_head.then_some(self.retry)
     }
 }
+/// The calls of one round, as `calls::call_many` makes them.
+pub(super) type Calls<'a> =
+    dyn FnMut(&[(String, crate::actors::Request)]) -> Vec<Option<crate::actors::Response>> + 'a;
 /// A relayed push: its header, its slice's key and how many of its rows.
 type Part = (Push, Option<(u64, u64)>, usize);
 /// The rows one pull asks for: the work left after it and the requests of
@@ -283,6 +286,23 @@ impl Round {
     /// with the lowest head a pushed child was given, for the pusher's idle
     /// pull (ADR 0040, section 13).
     pub fn run(&mut self, source: &mut impl Source, now: u64) -> Result<RoundResult, String> {
+        let result = self.run_over(source, now, &mut |requests| {
+            let answers = crate::calls::call_many(requests);
+            answers.into_iter().map(Result::ok).collect()
+        })?;
+        if let Some(at) = result.next {
+            crate::alarms::set_alarm(at);
+        }
+        Ok(result)
+    }
+    /// [`Round::run`] without its alarm, and with `call` for the calls: one answer for
+    /// each request, `None` for a call that failed.
+    pub(super) fn run_over(
+        &mut self,
+        source: &mut impl Source,
+        now: u64,
+        call: &mut Calls<'_>,
+    ) -> Result<RoundResult, String> {
         if let Some(p) = self.wake.take() {
             for c in self.children.iter_mut().filter(|c| c.position.is_none()) {
                 c.position = Some(p);
@@ -549,10 +569,7 @@ impl Round {
         }
         let mut skip = std::collections::BTreeSet::new();
         let results = if self.relays.is_empty() {
-            crate::calls::call_many(&requests)
-                .into_iter()
-                .map(Result::ok)
-                .collect::<Vec<_>>()
+            call(&requests)
         } else {
             let groups: Vec<_> = self
                 .relays
@@ -594,13 +611,9 @@ impl Round {
                 ));
             }
             let mut results = vec![None; requests.len()];
-            for ((r, g), reply) in groups
-                .into_iter()
-                .zip(crate::calls::call_many(&relay_requests))
-            {
+            for ((r, g), reply) in groups.into_iter().zip(call(&relay_requests)) {
                 let suspect = self.relay_suspects.entry(r.name.clone()).or_default();
                 if let Some(answers) = reply
-                    .ok()
                     .filter(|r| r.status == 200)
                     .and_then(|r| super::relay::answers(&r.body, g.len()))
                 {
@@ -669,9 +682,6 @@ impl Round {
             if s.due > now {
                 next = Some(next.map_or(s.due, |n| n.min(s.due)));
             }
-        }
-        if let Some(at) = next {
-            crate::alarms::set_alarm(at);
         }
         if refused {
             let seeded = self.seeded.take();
@@ -913,7 +923,7 @@ mod work_tests {
     }
 }
 /// ADR 0040, section 7, amendments of 2026-11-28: the windows the round
-/// keeps, with the TypeScript SDK's same cases (`room-scale.test.ts`).
+/// keeps.
 #[cfg(test)]
 mod window_tests {
     #![allow(clippy::unwrap_used)]

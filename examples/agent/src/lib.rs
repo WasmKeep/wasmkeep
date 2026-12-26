@@ -427,6 +427,8 @@ fn turn(text: &str) -> Result<String, Failure> {
         let reply = call_model(&cfg, left)?;
         if reply.get("tool_calls").is_none() {
             let entry = append("assistant", &reply)?;
+            // What the user is told is kept, a reminder that was promised too.
+            storage::flush()?;
             broadcast(&entry);
             return Ok(reply["content"].as_str().unwrap_or_default().to_owned());
         }
