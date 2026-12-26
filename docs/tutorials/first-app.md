@@ -19,7 +19,7 @@ background, and the variables you set stay set.
 ## 1. Get the code
 
 You need `wasmkeep` ([installed](first-actor.md#1-install-and-verify)),
-[rustup](https://rustup.rs) with the `wasm32-wasip2` target, `curl`,
+[rustup](https://rustup.rs) with the `wasm32-wasip2` target, a C linker (`cc`), `curl`,
 `openssl`, and [uv](https://docs.astral.sh/uv/) or `pip` for the local bucket.
 The app is an example in WasmKeep's repository, so clone it. There is no server
 to build:

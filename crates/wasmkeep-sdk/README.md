@@ -49,6 +49,9 @@ In its `Cargo.toml`, the library is a `cdylib`:
 crate-type = ["cdylib"]
 ```
 
+With [rustup](https://rustup.rs) and a C linker (`cc`: `build-essential` on Debian and Ubuntu,
+`gcc` on Fedora):
+
 ```bash
 rustup target add wasm32-wasip2
 cargo build --release --target wasm32-wasip2

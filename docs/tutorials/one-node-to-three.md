@@ -12,7 +12,7 @@ stay set. Run every command from the clone's directory.
 ## 1. Get the code
 
 You need `wasmkeep` ([installed](first-actor.md#1-install-and-verify)),
-[rustup](https://rustup.rs) with the `wasm32-wasip2` target, `curl`, and
+[rustup](https://rustup.rs) with the `wasm32-wasip2` target, a C linker (`cc`), `curl`, and
 [uv](https://docs.astral.sh/uv/) or `pip` for the local bucket. The counter is
 an example in WasmKeep's repository, so clone it. There is no server to build:
 

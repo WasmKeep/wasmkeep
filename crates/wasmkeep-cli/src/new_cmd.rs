@@ -308,7 +308,7 @@ fn readme(plan: &Plan) -> String {
     let (language, needs, install) = match plan.lang {
         Lang::Rust => (
             "Rust",
-            "`wasmkeep`, and [rustup](https://rustup.rs) with the WebAssembly target",
+            "`wasmkeep`, a C linker (`cc`), and [rustup](https://rustup.rs) with the WebAssembly target",
             "rustup target add wasm32-wasip2",
         ),
         Lang::TypeScript => (
@@ -316,7 +316,11 @@ fn readme(plan: &Plan) -> String {
             "`wasmkeep`, and Node.js 22 or later with npm",
             "npm install",
         ),
-        Lang::Python => ("Python", "`wasmkeep`, and Python 3.10 or later", PY_INSTALL),
+        Lang::Python => (
+            "Python",
+            "`wasmkeep`, and Python 3.10 or later (on Debian and Ubuntu with `python3-venv`)",
+            PY_INSTALL,
+        ),
         Lang::Go => (
             "Go",
             "`wasmkeep`, [Go](https://go.dev/dl/) 1.27.1 or later, and \

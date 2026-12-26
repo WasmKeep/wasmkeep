@@ -11,7 +11,7 @@ component, with
 ## Install
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
+python3 -m venv .venv && . .venv/bin/activate   # Debian, Ubuntu: sudo apt install python3-venv
 pip install wasmkeep
 ```
 
