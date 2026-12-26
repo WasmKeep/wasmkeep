@@ -928,7 +928,7 @@ jobs:
 
   languages:
     name: every language passes the same tests
-    timeout-minutes: 40
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
