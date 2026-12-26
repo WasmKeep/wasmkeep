@@ -8,7 +8,7 @@ import { dispose } from './stream-error';
 import { Reader, Writer, toBytes } from './wire';
 import { analyze, decodeShardView, reportClean, shardViewSize, type Line, type ShardView } from './shard-restore';
 import { repairRun, encodeStep, encodeRaise, stepShard } from './shard-repair';
-import { encodeAccepted, newerList, type Newer } from './shard-newer';
+import { encodeAccepted, between, newerList, type Newer } from './shard-newer';
 import { asideDecision, encodeAside, type AsideHow } from './shard-aside';
 import { advice } from './shard-advice';
 import { autoOff, checkPolicy, decodeAutoStatus, encodeAuto, type AutoStatus, type Policy } from './shard-auto';
@@ -402,6 +402,7 @@ export class Admin {
             },
             wait: () => { pause(50); return Date.now() < deadline; },
             newer: (report, steps, known) => newerList(names, report, steps, known, BigInt(Date.now()), (to, op, body) => this.callUntil(deadline, to, op, body)),
+            between: (report, shard, named, range) => between(names, report, shard, named, range, BigInt(Date.now()), (to, op, body) => this.callUntil(deadline, to, op, body)),
             accept: list => {
                 const r = this.ask(names.keeper(), 'accept-exactly', encodeAccepted(list));
                 // A keeper before 0.20 keeps no list: the next repair shows it again.

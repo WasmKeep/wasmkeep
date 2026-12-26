@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 pub(super) struct Frame {
     /// What clients had deleted by then: a key's highest version.
     pub(super) deletes: BTreeMap<Vec<u8>, u64>,
+    /// The versions that they had been told by then.
+    pub(super) given: Given,
     pub(super) buckets: BTreeMap<String, Snapshot>,
     /// The host's count of each one's restores, and its scope.
     pub(super) incarnations: BTreeMap<String, (u64, u64)>,
@@ -22,9 +24,34 @@ pub(super) struct Frame {
     pub(super) now: u64,
 }
 impl World {
+    /// The versions that clients were told, but for those of a write that has not
+    /// reached the bucket: a restore from it can lose the two together.
+    fn given_in_buckets(&self) -> Given {
+        let counted: BTreeMap<_, _> = self
+            .actors
+            .iter()
+            .map(|(n, a)| {
+                let q = "SELECT seq FROM wasmkeep_shard_kv_meta WHERE id = 1";
+                let bucket = restore(&a.borrow().bucket);
+                let seq = bucket.query_row(q, [], |r| r.get::<_, i64>(0));
+                (n.clone(), seq.unwrap_or(0) as u64)
+            })
+            .collect();
+        let there = |((key, version), t): (&(Vec<u8>, u64), &Told)| {
+            let by = t.lost_with.as_ref();
+            let there = by.is_none_or(|(who, _)| counted[who] >= *version);
+            let told = Told {
+                value: t.value.clone(),
+                lost_with: None,
+            };
+            there.then(|| ((key.clone(), *version), told))
+        };
+        self.given.borrow().iter().filter_map(there).collect()
+    }
     pub(super) fn frame(&self) -> Frame {
         Frame {
             deletes: self.deletes.borrow().clone(),
+            given: self.given_in_buckets(),
             buckets: self
                 .actors
                 .keys()
@@ -223,11 +250,14 @@ fn world_at(
         w.wakes(name);
     }
     *w.deletes.borrow_mut() = last.deletes.clone();
+    *w.given.borrow_mut() = last.given.clone();
     w
 }
 
 thread_local! {
     /// The steps of the last repair, with the one that a cut kept back.
+    /// The keeper is of 0.19: it does not know what an operator has accepted.
+    pub(super) static KEEPS_NOTHING: Cell<bool> = const { Cell::new(false) };
     pub(super) static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 /// The repair's loop over the model: `check` through the handlers, each
@@ -279,6 +309,8 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
         keeper.is_some_and(|k| k.unconfirmed)
     };
     let (first, parts) = (unconfirmed(io.w), io.w.incarnations());
+    let fenced = io.w.fenced_for_the_map();
+    let ahead: Vec<_> = fenced.iter().map(|f| io.w.is_ahead(f)).collect();
     // A part that is put back meanwhile makes another list, for what it is now.
     let (mut left, mut now) = (6, io.w.incarnations());
     while left > 0 {
@@ -308,6 +340,13 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
                 accepted.extend(list);
             }
             Ok(r) => {
+                // A part put back meanwhile has it otherwise.
+                if parts == io.w.incarnations()
+                    && io.w.lives.get()
+                    && io.w.older.borrow().is_empty()
+                {
+                    io.w.has_a_server(&r, &fenced, &ahead, &format!("{:?}", io.steps));
+                }
                 // An SDK before 0.19 cannot compare: the advice says so instead.
                 if r.clean() && io.w.lives.get() && io.w.older.borrow().is_empty() {
                     let before = r.keeper.as_ref().map(|k| k.accepted.clone());
@@ -392,6 +431,69 @@ impl World {
             "CONFIRMED, AND NOT TOLD: {not:?} ({context}); accepted {accepted:?}"
         );
     }
+    /// The ranges that a source holds whole behind its fence, for the shard that the map
+    /// names and that has not opened them: from when, to when, the two, and the change.
+    fn fenced_for_the_map(&self) -> Vec<(u64, Option<u64>, u64, u64)> {
+        let (map, names) = (self.map(), Names::new("kv", "m"));
+        let of = |n: u64| {
+            let c = self.change_row(&shard(n))?;
+            let fenced = matches!(c.step, Step::Closed | Step::Sealed | Step::Committed);
+            let to = c.peer.clone()?;
+            let over = |e: &&directory::Entry| {
+                e.hi.is_none_or(|h| c.lo < h) && c.hi.is_none_or(|h| e.lo < h)
+            };
+            let named = map.entries.iter().filter(over).all(|e| e.target == to);
+            let row = self.change_row(&to);
+            let open = row.is_some_and(|t| t.op == c.op && t.step == Step::Open);
+            let source = c.side == Side::Source && fenced && named && !open;
+            source.then(|| (c.lo, c.hi, n, names.shard_number(&to).unwrap()))
+        };
+        (0..SHARDS).filter_map(of).collect()
+    }
+    /// A repair has ended: where a source held a range whole for the shard that the map
+    /// names, which had nothing newer, somebody serves it, or a line says what is in the
+    /// way. `none` alone is no reason: the rows were there.
+    fn has_a_server(
+        &self,
+        report: &Report,
+        fenced: &[(u64, Option<u64>, u64, u64)],
+        ahead: &[bool],
+        context: &str,
+    ) {
+        for ((lo, hi, source, target), ahead) in fenced.iter().zip(ahead) {
+            let none = report.lines.iter().any(|l| {
+                matches!(l, Line::Unserved { lo: a, hi: b }
+                    if b.is_none_or(|b| *lo < b) && hi.is_none_or(|h| *a < h))
+            });
+            let lines: Vec<_> = report.lines.iter().map(ToString::to_string).collect();
+            assert!(
+                *ahead || !none,
+                "LEFT WITHOUT A SERVER: {lo:x}, whole on {source} for {target}: {lines:?} after {context}"
+            );
+        }
+    }
+    /// Whether that target has a row that is newer than the source's, or another; or kept
+    /// rows of the range from before the change, which a restored shard sets aside once the
+    /// keeper answers, and which no change writes over: the operator's to clear, and both
+    /// copies are in the advice.
+    fn is_ahead(&self, (lo, hi, source, target): &(u64, Option<u64>, u64, u64)) -> bool {
+        let theirs = self.held_by(&shard(*source));
+        let ranges = node::ranges_in(&mut self.ctx(&shard(*target), true))
+            .unwrap()
+            .0;
+        let kept = ranges.iter().any(|r| {
+            r.state != State::Incoming
+                && r.hi.is_none_or(|h| *lo < h)
+                && hi.is_none_or(|h| r.lo < h)
+        });
+        kept || self.held_by(&shard(*target)).iter().any(|(k, (v, value))| {
+            let p = directory::point(k);
+            let there = theirs.get(k);
+            *lo <= p
+                && hi.is_none_or(|h| p < h)
+                && there.is_some_and(|(t, own)| v >= t && own != value)
+        })
+    }
     /// After a repair that ended clean: a row that the map's shard lacks, or has
     /// under a lower number, or the same with another value, is on a shard that a
     /// list has named, or travels in a change; or a client deleted it.
@@ -433,6 +535,21 @@ impl Io<'_> {
         f(self.w);
         MEANWHILE.with_borrow_mut(|m| *m = Some(f));
         self.w.never_two(&format!("{context}, and meanwhile"));
+    }
+}
+impl Io<'_> {
+    fn asks(&self, to: &str, op: &str, body: &[u8]) -> Result<Vec<u8>, Error> {
+        for _ in 0..20 {
+            match self.w.deliver(DRIVER, to, op, body) {
+                Ok((200, b)) => return Ok(b),
+                Ok((503, _)) | Err(_) => {}
+                Ok((s, b)) => {
+                    let text = String::from_utf8_lossy(&b).into_owned();
+                    return Err(Error::Call(format!("{s} {text}")));
+                }
+            }
+        }
+        Err(Error::Call(format!("{to} does not answer {op}")))
     }
 }
 impl RepairIo for Io<'_> {
@@ -487,6 +604,9 @@ impl RepairIo for Io<'_> {
         }
     }
     fn accept(&mut self, list: &[newer::Newer]) -> Result<(), Error> {
+        if KEEPS_NOTHING.with(Cell::get) {
+            return Ok(());
+        }
         let mut w = Writer::default();
         newer::put(&mut w, list);
         match self
@@ -506,28 +626,24 @@ impl RepairIo for Io<'_> {
         if !self.w.lives.get() {
             return Ok(Vec::new());
         }
-        let w = self.w;
-        newer::list(
-            &Names::new("kv", "m"),
-            report,
-            steps,
-            (known, w.now.get()),
-            &mut |to, op, body| {
-                for _ in 0..20 {
-                    match w.deliver(DRIVER, to, op, &body) {
-                        Ok((200, b)) => return Ok(b),
-                        Ok((503, _)) | Err(_) => {}
-                        Ok((s, b)) => {
-                            return Err(Error::Call(format!(
-                                "{s} {}",
-                                String::from_utf8_lossy(&b)
-                            )));
-                        }
-                    }
-                }
-                Err(Error::Call(format!("{to} does not answer {op}")))
-            },
-        )
+        let names = Names::new("kv", "m");
+        let known = (known, self.w.now.get());
+        newer::list(&names, report, steps, known, &mut |to, op, body| {
+            self.asks(to, op, &body)
+        })
+    }
+    fn between(
+        &mut self,
+        report: &Report,
+        shards: (u64, u64),
+        range: (u64, Option<u64>),
+    ) -> Result<Option<newer::Newer>, Error> {
+        if !self.w.lives.get() {
+            return Ok(None);
+        }
+        let (names, now) = (Names::new("kv", "m"), self.w.now.get());
+        let ask = &mut |to: &str, op: &str, body: Vec<u8>| self.asks(to, op, &body);
+        newer::between(&names, report, shards, range, now, ask)
     }
     fn time(&mut self) -> bool {
         let call = CALL.with(Cell::get);

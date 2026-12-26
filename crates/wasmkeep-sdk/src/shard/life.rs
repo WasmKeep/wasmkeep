@@ -121,6 +121,7 @@ pub(crate) fn present<E: Env>(env: &mut E) -> Result<(), Error> {
             Err(e) => return Err(Error::Call(e)),
         }
     }
+    let clock = env.now_ms();
     transaction(env, false, |db| {
         let mut life = life;
         life.own = Some(now);
@@ -133,6 +134,7 @@ pub(crate) fn present<E: Env>(env: &mut E) -> Result<(), Error> {
         if first {
             return Ok(());
         }
+        crate::kv::past_the_clock(db, clock)?;
         let row = change::load(db)?;
         // Its source has deleted some of it already.
         let part = |r: &Range| {

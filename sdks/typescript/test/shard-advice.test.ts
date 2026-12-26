@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { Names, ShardError, decodeKeeperStatus, type Granted, type KeeperStatus, type State } from '../src/shard-state';
 import type { Map } from '../src/directory-state';
 import { analyze, decodeShardView, encodeShardView, lineText, reportClean, type ShardView } from '../src/shard-restore';
-import { decodeStep, encodeRaise, encodeStep, repairPlan, repairRun, stepText, type Checked, type RepairIo, type RepairStep } from '../src/shard-repair';
+import { decodeStep, encodeRaise, encodeStep, keptApart, repairPlan, repairRun, stepText, type Checked, type RepairIo, type RepairStep } from '../src/shard-repair';
 import { advice, beforeARepair } from '../src/shard-advice';
 import { asideDecision, encodeAside, type AsideHow } from '../src/shard-aside';
 import { NewerError, encodeAccepted, notAccepted, newerList, pairs, type Newer } from '../src/shard-newer';
@@ -262,8 +262,13 @@ test('shared accepted vectors: which rows an operator has accepted', () => {
     });
     let seen = 0;
     for (const line of lines('accepted')) {
-        const p = line.split('|'), first = p[0] === 'left' || p[0] === 'first' ? [] : ranges(p[1]);
-        if (p[0] === 'left' || p[0] === 'first') {
+        const p = line.split('|'), first = ['left', 'first', 'apart'].includes(p[0]) ? [] : ranges(p[1]);
+        if (p[0] === 'apart') {
+            const report = reportOf(p[1], p[2], p[3]), one = ranges('1 a.0 8-max 0 b.0 0 0 0 0 0,0 3 k.0 d.0 900')[0];
+            const io: RepairIo<Checked> = { report: () => report, wait: () => false, apply: () => { }, between: (_, a, b) => ({ ...one, gone: 3n, older: p[4].split(';').includes(`${a}>${b}`) ? 1n : 0n }) };
+            assert.equal(keptApart(names, io, report, repairPlan(names, report)).map(stepText).join(';'), p[5], line);
+        }
+        else if (p[0] === 'left' || p[0] === 'first') {
             const keeper: KeeperStatus = { ...reportOf(p[1], p[2], p[3]).keeper!, unconfirmed: p[4] === 'unconfirmed', note: { kind: 'ended' } };
             const report = reportOf(p[1], p[2], p[3], keeper), steps = repairPlan(names, report);
             if (p[0] === 'first') {
@@ -280,5 +285,5 @@ test('shared accepted vectors: which rows an operator has accepted', () => {
             assert.deepEqual(notAccepted(first, ranges(p[2]), ranges(p[3])), ranges(p[4]), line);
         seen++;
     }
-    assert.equal(seen, 37);
+    assert.equal(seen, 42);
 });

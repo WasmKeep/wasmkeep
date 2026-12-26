@@ -103,52 +103,72 @@ export function notCompared(names: Names, report: Checked): string[] {
 export function linesNotCompared(names: Names, report: Checked): Line[] {
     return pairs(names, report, []).filter(p => older(report, p).length).map(p => ({ kind: 'not-compared', shard: p.shard, named: p.named, lo: p.lo, hi: p.hi }));
 }
+type Call = (to: string, op: string, body: Uint8Array) => Uint8Array;
 /** The list, by the calls of `call` (a shard, an op, a body). Rows that the
  * plan brings to the named shard, or that a running change does, are not on
  * it, nor are those that `notCompared` tells. Each range is compared for the moment
  * of what `known` has accepted of it, or for `now`. */
-export function newerList(names: Names, report: Checked, steps: RepairStep[] | undefined, known: Accepted[], now: bigint, call: (to: string, op: string, body: Uint8Array) => Uint8Array): Newer[] {
+export function newerList(names: Names, report: Checked, steps: RepairStep[] | undefined, known: Accepted[], now: bigint, call: Call): Newer[] {
     const out: Newer[] = [];
     for (const p of pairs(names, report, steps)) {
         const compares = !older(report, p).length;
         if (!compares && !p.serves)
             continue;
-        const { shard, named, lo, hi } = p, of = (n: bigint) => report.shards[Number(n)]?.incarnation;
-        const found: Newer = { shard, of: of(shard), lo, hi, gone: 0n, older: 0n, other: 0n, latest: 0n, keys: [], named, namedOf: of(named), digest: [0n, 0n], map: report.map?.version ?? 0n, keeperOf: report.keeper?.incarnation, directoryOf: report.keeper?.directory, at: now, serves: p.serves };
+        const found = nothing(report, p, now);
         if (!compares) {
             out.push({ ...found, of: undefined, namedOf: undefined, digest: undefined });
             continue;
         }
         found.at = known.find(a => within(a, found))?.at ?? now;
-        let after: [Uint8Array, bigint] | undefined;
-        do {
-            const w = new Writer().u64(lo).u64(hi ?? 0n).bytes(toBytes(names.shard(named)));
-            if (after)
-                w.bytes(after[0]).u64(after[1]);
-            else
-                w.bytes(new Uint8Array());
-            w.u64(found.at);
-            const a = new Reader(call(names.shard(shard), 'beside', w.finish()));
-            found.gone += num(a);
-            found.older += num(a);
-            found.other += num(a);
-            const latest = num(a);
-            if (latest > found.latest)
-                found.latest = latest;
-            for (let k = num(a); k > 0n; k--) {
-                const key = bytes(a), how = num(a), here = num(a), there = num(a);
-                found.keys.push({ key, how: how === 0n ? 'gone' : how === 1n ? 'older' : 'other', here, there: how > 0n ? there : undefined });
-            }
-            // Those that a client's delete cannot explain first.
-            found.keys = [...found.keys.filter(k => k.how !== 'gone'), ...found.keys.filter(k => k.how === 'gone')].slice(0, NEWER_KEYS);
-            after = num(a) === 0n ? undefined : [bytes(a), num(a)];
-            const one = a.u64(), two = a.u64();
-            found.digest = found.digest && one !== undefined && two !== undefined ? add(found.digest, [one, two]) : undefined;
-        } while (after);
+        compare(names, found, call);
         if (found.gone + found.older + found.other > 0n || found.serves)
             out.push(found);
     }
     return out;
+}
+/** What two shards have in one range, whatever a plan or a change says of it: what
+ * `shard` has that `named` lacks or has otherwise. `undefined`: one of them cannot say. */
+export function between(names: Names, report: Checked, shard: bigint, named: bigint, [lo, hi]: Span, now: bigint, call: Call): Newer | undefined {
+    const p = { shard, named, lo, hi, serves: false };
+    if (older(report, p).length)
+        return undefined;
+    const found = nothing(report, p, now);
+    compare(names, found, call);
+    return found;
+}
+/** A comparison that has not begun. */
+function nothing(report: Checked, { shard, named, lo, hi, serves }: Pair, at: bigint): Newer {
+    const of = (n: bigint) => report.shards[Number(n)]?.incarnation;
+    return { shard, of: of(shard), lo, hi, gone: 0n, older: 0n, other: 0n, latest: 0n, keys: [], named, namedOf: of(named), digest: [0n, 0n], map: report.map?.version ?? 0n, keeperOf: report.keeper?.incarnation, directoryOf: report.keeper?.directory, at, serves };
+}
+/** Every page of it. */
+function compare(names: Names, found: Newer, call: Call): void {
+    const { shard, named, lo, hi } = found;
+    let after: [Uint8Array, bigint] | undefined;
+    do {
+        const w = new Writer().u64(lo).u64(hi ?? 0n).bytes(toBytes(names.shard(named)));
+        if (after)
+            w.bytes(after[0]).u64(after[1]);
+        else
+            w.bytes(new Uint8Array());
+        w.u64(found.at);
+        const a = new Reader(call(names.shard(shard), 'beside', w.finish()));
+        found.gone += num(a);
+        found.older += num(a);
+        found.other += num(a);
+        const latest = num(a);
+        if (latest > found.latest)
+            found.latest = latest;
+        for (let k = num(a); k > 0n; k--) {
+            const key = bytes(a), how = num(a), here = num(a), there = num(a);
+            found.keys.push({ key, how: how === 0n ? 'gone' : how === 1n ? 'older' : 'other', here, there: how > 0n ? there : undefined });
+        }
+        // Those that a client's delete cannot explain first.
+        found.keys = [...found.keys.filter(k => k.how !== 'gone'), ...found.keys.filter(k => k.how === 'gone')].slice(0, NEWER_KEYS);
+        after = num(a) === 0n ? undefined : [bytes(a), num(a)];
+        const one = a.u64(), two = a.u64();
+        found.digest = found.digest && one !== undefined && two !== undefined ? add(found.digest, [one, two]) : undefined;
+    } while (after);
 }
 /** Whether `n` is a part of what `a` says: the same two shards, under the same keeper
  * and directory. */

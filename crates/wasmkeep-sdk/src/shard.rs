@@ -1383,6 +1383,19 @@ struct LiveRepair<'a> {
     deadline: u64,
 }
 #[cfg(feature = "actor")]
+impl LiveRepair<'_> {
+    /// A question to a shard, until it answers or the time is out.
+    fn asks(&self, to: &str, op: &str, body: &[u8]) -> Result<Vec<u8>, Error> {
+        loop {
+            match self.admin.ask(to, op, body.to_vec())? {
+                (200, answer) => return Ok(answer),
+                (503, _) if crate::now_ms() < self.deadline => pause(50),
+                (s, answer) => return Err(answer_error(s, &answer)),
+            }
+        }
+    }
+}
+#[cfg(feature = "actor")]
 impl repair::RepairIo for LiveRepair<'_> {
     fn report(&mut self) -> Result<Report, Error> {
         self.admin.check(Some(self.highest))
@@ -1432,22 +1445,21 @@ impl repair::RepairIo for LiveRepair<'_> {
         steps: Option<&[RepairStep]>,
         known: &[Newer],
     ) -> Result<Vec<Newer>, Error> {
-        let admin = self.admin;
-        let deadline = self.deadline;
         let known = (known, crate::now_ms());
-        newer::list(
-            &admin.names,
-            report,
-            steps,
-            known,
-            &mut |to, op, body| loop {
-                match admin.ask(to, op, body.clone())? {
-                    (200, answer) => return Ok(answer),
-                    (503, _) if crate::now_ms() < deadline => pause(50),
-                    (s, answer) => return Err(answer_error(s, &answer)),
-                }
-            },
-        )
+        let names = &self.admin.names;
+        newer::list(names, report, steps, known, &mut |to, op, body| {
+            self.asks(to, op, &body)
+        })
+    }
+    fn between(
+        &mut self,
+        report: &Report,
+        shards: (u64, u64),
+        range: (u64, Option<u64>),
+    ) -> Result<Option<Newer>, Error> {
+        let (names, now) = (&self.admin.names, crate::now_ms());
+        let ask = &mut |to: &str, op: &str, body: Vec<u8>| self.asks(to, op, &body);
+        newer::between(names, report, shards, range, now, ask)
     }
     fn wait(&mut self) -> bool {
         pause(50);

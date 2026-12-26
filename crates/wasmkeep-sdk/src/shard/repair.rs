@@ -1376,6 +1376,16 @@ pub(crate) trait RepairIo {
     ) -> Result<Vec<newer::Newer>, Error> {
         Ok(Vec::new())
     }
+    /// What the first of two shards has in a range that the second lacks or has
+    /// otherwise, now. `None`: they cannot say.
+    fn between(
+        &mut self,
+        _: &Report,
+        _shards: (u64, u64),
+        _range: (u64, Option<u64>),
+    ) -> Result<Option<newer::Newer>, Error> {
+        Ok(None)
+    }
     /// Waits a little; `false` once the repair's time is out.
     fn wait(&mut self) -> bool;
     /// Whether there is time for one more step.
@@ -1555,67 +1565,72 @@ fn told(
         ))
     }
 }
-/// A change is taken on from its commit only if its two shards were found to have the
-/// same rows: the commit has the source delete its own, or send them over what its target
-/// has. Where an operator has accepted a difference, one of the two goes aside: the copy
-/// if it is that which the map does not name, else the source's rows. Not if the target
-/// has no row there: then the commit brings it all of them, and nothing is written over.
+/// A change is not taken on from its commit where its target is ahead: has a row that is
+/// newer than the source's, or another of the same version. The commit has the source send
+/// its own over it, so that copy goes aside first. A target that only lacks rows gets
+/// them, which is what the commit is for, and the source is never set aside here: its
+/// rows may be the only ones. Nor is a target that has opened the change, which no commit
+/// writes over. Two that cannot compare go on, as they always did.
+///
+/// A guard: no history is known that needs it, since the plan ends each such change
+/// earlier. The comparison can find no answer in time (a shard uploads first). Then the
+/// repair ends with that error, before this step, and is called again.
 fn kept_apart(
     names: &Names,
+    io: &mut impl RepairIo,
     report: &Report,
     steps: Vec<RepairStep>,
-    accepted: &[newer::Newer],
-) -> Vec<RepairStep> {
-    let before = report.keeper.as_ref().map_or(&[][..], |k| &k.accepted);
+) -> Result<Vec<RepairStep>, Error> {
     let view = |n: u64| report.shards.get(n as usize).and_then(Option::as_ref);
-    let apart = |step: RepairStep| {
+    let mut out = Vec::new();
+    for step in steps {
         let RepairStep::Adopt {
             shard,
             op,
             how: Adopt::Commit,
-            version,
+            ..
         } = step
         else {
-            return step;
+            out.push(step);
+            continue;
         };
-        let Some((v, c)) = view(shard).and_then(|v| Some((v, v.change.as_ref()?))) else {
-            return step;
+        let change = view(shard).and_then(|v| v.change.as_ref());
+        let peer = change.and_then(|c| names.shard_number(&c.peer));
+        let (Some(c), Some(peer)) = (change, peer) else {
+            out.push(step);
+            continue;
         };
-        let peer = names.shard_number(&c.peer);
-        let empty = peer.and_then(view).is_some_and(|t| {
-            let over = |r: &&RangeView| overlaps((r.lo, r.hi), (c.lo, c.hi));
-            t.ranges.iter().filter(over).all(|r| r.rows == Some(0))
+        let (lo, hi) = (c.lo, c.hi);
+        // A source that cleans has its target's word that it has opened.
+        let sends = matches!(&*c.step, "closed" | "sealed" | "committed");
+        let open = |t: &ChangeView| !t.source && t.op == c.op && t.step == "open";
+        let opened =
+            view(peer).is_some_and(|t| t.ended >= op || t.change.as_ref().is_some_and(open));
+        let ahead = sends
+            && !opened
+            && io
+                .between(report, (peer, shard), (lo, hi))?
+                .is_some_and(|n| n.older + n.other > 0);
+        out.push(if ahead {
+            RepairStep::Aside {
+                shard: peer,
+                lo,
+                hi,
+                op,
+            }
+        } else {
+            step
         });
-        if empty {
-            return step;
-        }
-        let differs = |a: &&newer::Newer| {
-            let now = |n: u64| view(n).and_then(|v| v.incarnation.clone());
-            a.gone + a.older + a.other > 0
-                && (&a.of, &a.named_of) == (&now(a.shard), &now(a.named))
-                && overlaps((a.lo, a.hi), (c.lo, c.hi))
-        };
-        let mut found = accepted.iter().chain(before).filter(differs);
-        let copy = |a: &newer::Newer| Some(a.shard) == peer && a.named == shard;
-        let own = |a: &newer::Newer| a.shard == shard && Some(a.named) == peer;
-        match found.find(|a| copy(a) || own(a)) {
-            Some(a) if copy(a) => RepairStep::Aside {
-                shard: a.shard,
-                lo: c.lo,
-                hi: c.hi,
-                op,
-            },
-            // An SDK before 0.19 forgets no change that late.
-            Some(_) if v.marks => RepairStep::Adopt {
-                shard,
-                op,
-                how: Adopt::ForgetAside,
-                version,
-            },
-            _ => step,
-        }
-    };
-    steps.into_iter().map(apart).collect()
+    }
+    Ok(out)
+}
+/// [`kept_apart`] of a report's plan, for accepted-vectors.txt.
+#[cfg(test)]
+pub(crate) fn planned_apart(names: &Names, io: &mut impl RepairIo, report: &Report) -> String {
+    let steps = plan(names, report).unwrap();
+    let steps = kept_apart(names, io, report, steps).unwrap();
+    let all: Vec<_> = steps.iter().map(ToString::to_string).collect();
+    all.join(";")
 }
 /// The ranges that are compared before the first step, for accepted-vectors.txt.
 #[cfg(test)]
@@ -1713,7 +1728,7 @@ fn rounds(
         } else {
             io.plan(names, &report)?
         };
-        let steps = kept_apart(names, &report, steps, accepted);
+        let steps = kept_apart(names, io, &report, steps)?;
         // Before the first step, and before each plan: the one that confirms the keeper
         // too, with nothing between the two.
         let list = told(names, io, (&report, &steps), accepted)?;

@@ -770,6 +770,9 @@ export interface RepairIo<R extends Checked> {
     plan?(names: Names, report: R): RepairStep[];
     /** The rows that the map leaves behind, as the shards say now. */
     newer?(report: R, steps: RepairStep[] | undefined, known: Accepted[]): Newer[];
+    /** What the first of two shards has in a range that the second lacks or has
+     * otherwise, now; `undefined`: they cannot say. */
+    between?(report: R, shard: bigint, named: bigint, range: Span): Newer | undefined;
     /** The keeper keeps what the operator accepted. */
     accept?(list: Newer[]): void;
 }
@@ -819,28 +822,25 @@ export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>, acce
     // Nor does an empty list pass for one that says that nothing is newer.
     return { ...report, lines: [...report.lines, ...linesNotCompared(names, report)] };
 }
-/** A change is taken on from its commit only if its two shards were found to have the
- * same rows: the commit has the source delete its own, or send them over what its target
- * has. Where an operator has accepted a difference, one of the two goes aside: the copy
- * if it is that which the map does not name, else the source's rows. Not if the target
- * has no row there: then the commit brings it all of them, and nothing is written over. */
-function keptApart(names: Names, report: Checked, steps: RepairStep[], accepted: Accepted[]): RepairStep[] {
-    const all = [...accepted, ...(report.keeper?.accepted ?? [])], view = (n: bigint | undefined) => n === undefined ? undefined : report.shards[Number(n)];
+/** A change is not taken on from its commit where its target is ahead: has a row that is
+ * newer than the source's, or another of the same version. The commit has the source send
+ * its own over it, so that copy goes aside first. A target that only lacks rows gets them,
+ * which is what the commit is for, and the source is never set aside here: its rows may be
+ * the only ones. Nor is a target that has opened the change, which no commit writes over.
+ * Two that cannot compare go on, as they always did. */
+export function keptApart<R extends Checked>(names: Names, io: RepairIo<R>, report: R, steps: RepairStep[]): RepairStep[] {
     return steps.map((step): RepairStep => {
         if (step.kind !== 'adopt' || step.how !== 'commit')
             return step;
-        const v = view(step.shard), c = v?.change;
-        if (!v || !c)
+        const c = report.shards[Number(step.shard)]?.change, peer = c && names.shardNumber(c.peer), t = peer === undefined ? undefined : report.shards[Number(peer)];
+        if (!c || peer === undefined || !t)
             return step;
-        const peer = names.shardNumber(c.peer), t = view(peer), span: Span = [c.lo, c.hi];
-        if (t && t.ranges.every(r => r.rows === 0n || !overlaps([r.lo, r.hi], span)))
+        const opened = t.ended >= step.op || (!!t.change && !t.change.source && t.change.op === c.op && t.change.step === 'open');
+        // A source that cleans has its target's word that it has opened.
+        if (opened || !['closed', 'sealed', 'committed'].includes(c.step))
             return step;
-        const found = all.filter(a => a.gone + a.older + a.other > 0n && a.of === view(a.shard)?.incarnation && a.namedOf === view(a.named)?.incarnation && overlaps([a.lo, a.hi], span))
-            .find(a => a.shard === peer && a.named === step.shard || a.shard === step.shard && a.named === peer);
-        if (found && found.shard === peer)
-            return { kind: 'aside', shard: found.shard, lo: c.lo, hi: c.hi, op: step.op };
-        // An SDK before 0.19 forgets no change that late.
-        return found && v.marks ? { ...step, how: 'forget-aside' } : step;
+        const n = io.between?.(report, peer, step.shard, [c.lo, c.hi]);
+        return n && n.older + n.other > 0n ? { kind: 'aside', shard: peer, lo: c.lo, hi: c.hi, op: step.op } : step;
     });
 }
 function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newer[], told: (report: R, steps: RepairStep[]) => Newer[]): R {
@@ -899,7 +899,7 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
         }
         else
             steps = plan(report);
-        steps = keptApart(names, report, steps, accepted);
+        steps = keptApart(names, io, report, steps);
         // Before the first step, and before each plan: the one that confirms the keeper
         // too, with nothing between the two.
         const list = told(report, steps);

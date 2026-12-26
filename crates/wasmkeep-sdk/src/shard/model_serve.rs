@@ -1868,11 +1868,11 @@ fn the_directory_and_the_target_put_back_end_repaired() {
 }
 
 /// Versions are a number per shard: the source serves again after its target had
-/// opened, and takes the last write of a key under a lower number than the
-/// target's older one. Then the map and the target come back to after the
+/// opened, and takes the last write of a key. It was put back, so it gives a higher
+/// number than the target ever has. Then the map and the target come back to after the
 /// opening. What is said of that write?
 #[test]
-fn a_last_write_with_the_lower_version_is_told() {
+fn a_last_write_on_a_shard_that_was_put_back_is_told() {
     WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
     let (film, source, target) = unheard(false);
     let now = film.frames.last().unwrap();
@@ -1893,7 +1893,7 @@ fn a_last_write_with_the_lower_version_is_told() {
     let theirs = value_at(&w, &target, &key);
     assert_eq!(put, 200);
     let number = |v: &Option<(u64, Vec<u8>)>| v.as_ref().unwrap().0;
-    assert!(number(&mine) < number(&theirs), "{mine:?} {theirs:?}");
+    assert!(number(&mine) > number(&theirs), "{mine:?} {theirs:?}");
     let said = w.report(Some(SHARDS - 1));
     let end = repair_and_lift(&w);
     let after = w.report(Some(SHARDS - 1));
@@ -2831,6 +2831,278 @@ fn an_operator_who_stops_at_the_list_has_no_key_read_as_absent() {
     assert_eq!(absent.count(), 0, "read as absent, {steps:?}");
     assert!(matches!(r, Err(Error::Newer(..))), "{steps:?}: {r:?}");
     assert!(steps.is_empty(), "{steps:?}");
+}
+/// A repair is cut off right after it has confirmed the keeper, which keeps no list, and
+/// the next call has none in hand: it does not know that an operator has accepted a
+/// difference. No commit writes the source's rows over newer ones of its target all the
+/// same, so nothing that was on the list is deleted.
+#[test]
+fn a_commit_without_the_list_deletes_nothing_that_was_on_it() {
+    use super::repairs::{KEEPS_NOTHING, STEPS, repair_once};
+    WHOLE.with_borrow_mut(|w| *w = None);
+    KEEPS_NOTHING.with(|k| k.set(true));
+    let (parts, part) = part_of(97);
+    let (mut commits, mut lost, mut met) = (0, BTreeMap::new(), 0);
+    for (second, seed) in [(Second::Back, 700), (Second::None, 701)] {
+        let film = film(seed, second);
+        for (now, frame) in film.frames.iter().enumerate() {
+            let live = restored_with(small(), seed, frame, &[]);
+            let source = |n: u64| live.change_row(&shard(n)).is_some_and(|c| c.op.is_some());
+            if !source(0) && !source(1) {
+                continue;
+            }
+            for (then, mask) in (0..now)
+                .step_by(5)
+                .flat_map(|t| (4..16u32).map(move |m| (t, m)))
+            {
+                met += 1;
+                if met % parts != part {
+                    continue;
+                }
+                let who = ["kv/m.0", "kv/m.1", KEEPER, "directory"];
+                let back: Vec<_> = who
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, w)| (w, &film.frames[then]))
+                    .collect();
+                let world = || restored_with(small(), seed, frame, &back);
+                let w = world();
+                let _ = repair_once(&w);
+                let steps = STEPS.with_borrow(Clone::clone);
+                let raised = steps.iter().position(|s| s.starts_with("raise"));
+                let Some(raised) = raised else { continue };
+                let w = world();
+                let told: Vec<_> = w.beside_the_map();
+                let rows = |w: &World| {
+                    let all = (0..SHARDS).flat_map(|n| w.held_by(&shard(n)));
+                    all.map(|(k, (_, v))| (k, v)).collect::<BTreeSet<_>>()
+                };
+                let before: BTreeSet<_> = told
+                    .iter()
+                    .map(|(n, _, k, _)| (k.clone(), w.held_by(&shard(*n))[k].1.clone()))
+                    .collect();
+                CUT.with(|c| c.set(raised + 1));
+                let _ = repair_once(&w);
+                CUT.with(|c| c.set(0));
+                let mut io = super::repairs::io_of(&w);
+                let _ = crate::shard::repair::run(&Names::new("kv", "m"), &mut io, &[]);
+                commits += u32::from(io.steps.iter().any(|s| s.contains("committed")));
+                w.set_hold(None);
+                runs_all(&w, 80);
+                let gone: Vec<_> = before.difference(&rows(&w)).cloned().collect();
+                if !gone.is_empty() {
+                    let context = format!(
+                        "seed {seed} now {now} then {then} {mask:04b} {:?}",
+                        io.steps
+                    );
+                    lost.insert(context, gone.len());
+                }
+            }
+        }
+    }
+    KEEPS_NOTHING.with(|k| k.set(false));
+    eprintln!("COMMITS {commits}, lost in {}", lost.len());
+    assert!(commits > 0);
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+/// A split at each moment up to its commit, which its target has not heard of: its call to
+/// open is lost. Clients make a key at each of them, until the fence. Everything is in the
+/// bucket at each of them.
+fn committed_unheard() -> Vec<Frame> {
+    let mut r = Run::new(700, small());
+    let deaf: Script = Box::new(|_, _, op, _| match op {
+        "open" => Fate::LostBefore,
+        _ => Fate::Deliver,
+    });
+    faults_off_but(&r.w, deaf);
+    let mut frames = vec![r.w.frame()];
+    r.start(0, Kind::Split { at: HALF }).unwrap();
+    let mut fresh = (0..).map(|n| format!("fresh{n}").into_bytes());
+    for _ in 0..200 {
+        let key = fresh.find(|k| directory::point(k) >= HALF).unwrap();
+        let step = r.w.change_row(&shard(0)).map(|c| c.step);
+        if !matches!(step, Some(Step::Closed | Step::Sealed | Step::Committed)) {
+            let put = KeyOp::Put {
+                value: b"made meanwhile".to_vec(),
+                options: crate::kv::PutOptions::default(),
+            };
+            assert_eq!(r.w.client(&shard(0), &key, put).unwrap().0, 200);
+        }
+        r.go(1, 0);
+        for a in [&*shard(0), &*shard(1), KEEPER] {
+            r.w.ctx(a, true).flush().unwrap();
+        }
+        frames.push(r.w.frame());
+        let row = r.w.change_row(&shard(0));
+        if row.is_some_and(|c| c.step == Step::Committed) {
+            return frames;
+        }
+    }
+    panic!("never committed")
+}
+/// The map names a split's target, which is put back to a moment of its copy, and the
+/// keeper too, or not. The source has every row still, the newest ones: the commit brings
+/// them. It does not set them aside because the target lacks some, and nobody would serve.
+#[test]
+fn a_target_that_only_lacks_rows_gets_them() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = committed_unheard();
+    let (now, mut half) = (frames.last().unwrap(), 0);
+    for (then, keeper) in frames.iter().flat_map(|f| [(f, false), (f, true)]) {
+        let mut back = vec![("kv/m.1", then)];
+        back.extend(keeper.then_some((KEEPER, &frames[0])));
+        let w = restored_with(small(), 7, now, &back);
+        let had = w.held_by("kv/m.1").len();
+        half += u32::from(had > 0);
+        let all: Vec<_> = w.held_by("kv/m.0").into_keys().collect();
+        let r = super::repairs::repair_once(&w).unwrap();
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+        let context = format!("{had} rows, keeper back {keeper}: {lines:?} after {steps:?}");
+        assert!(
+            !steps.iter().any(|s| s.contains("forget-aside")),
+            "{context}"
+        );
+        // What it has of a half copy is in the way, and the operator's to clear.
+        if lines.iter().any(|l| l.starts_with("blocked 1")) {
+            let has = w.held_by("kv/m.0");
+            assert!(
+                had > 0 && all.iter().all(|k| has.contains_key(k)),
+                "{context}"
+            );
+        } else {
+            w.set_hold(None);
+            runs_all(&w, 60);
+            assert!(all_served(&w), "{context}");
+        }
+    }
+    assert!(half > 2);
+}
+/// A client reads a key's version, and writes with it later. Meanwhile the shard that
+/// serves the key is put back to before that version was given: that very version is
+/// never given again, to another value.
+#[test]
+fn a_shard_that_was_put_back_gives_no_version_again() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::None);
+    let last = film.frames.last().unwrap();
+    let w = restored_with(small(), 7, last, &[]);
+    let copy = last.buckets["kv/m.1"].clone();
+    let seen = (0..6).map(|_| writes(&w, "kv/m.1", &film.keys[1], "seen"));
+    let seen = seen.max().unwrap();
+    w.put_back("kv/m.1", &copy);
+    runs_all(&w, 60);
+    given_once(&w, "kv/m.1", &film.keys[1], seen);
+}
+/// No shard is put back, only the map: the source of a split has a key still, and its
+/// target has served it since, with the same value in the end. Nothing differs, so
+/// nothing is shown. The source serves it again, and has given fewer versions.
+#[test]
+fn a_shard_that_is_named_again_gives_no_version_that_another_gave() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::None);
+    let key = &film.keys[1];
+    let mut met = [0, 0];
+    for now in &film.frames {
+        let live = restored_with(small(), 7, now, &[]);
+        let there = live.held_by("kv/m.0").get(key).cloned();
+        let (Some((_, value)), Some(State::Serving)) = (there, state_of(&live, "kv/m.1", HALF))
+        else {
+            continue;
+        };
+        // The target has every key still, or clients have deleted them all.
+        for empty in [false, true] {
+            let w = restored_with(small(), 7, now, &[]);
+            for n in 0..6 {
+                writes(&w, "kv/m.1", key, &format!("other {n}"));
+            }
+            let value = String::from_utf8(value.clone()).unwrap();
+            let seen = writes(&w, "kv/m.1", key, &value);
+            if empty {
+                for key in w.held_by("kv/m.1").into_keys() {
+                    let (expect, durable) = (crate::kv::Expect::Any, true);
+                    let gone = w.client("kv/m.1", &key, KeyOp::Delete { expect, durable });
+                    assert_eq!(gone.unwrap().0, 200);
+                }
+            }
+            w.dir_back(&film.frames[0].dir);
+            let _ = super::repairs::repair_once(&w);
+            w.set_hold(None);
+            runs_all(&w, 60);
+            let serves = serves_point(&w, "kv/m.0", HALF);
+            if serves && state_of(&w, "kv/m.0", 0) == Some(State::Serving) {
+                met[usize::from(empty)] += 1;
+                given_once(&w, "kv/m.0", key, seen);
+            }
+        }
+    }
+    assert!(met[0] > 0 && met[1] > 0, "{met:?}");
+}
+fn writes(w: &World, who: &str, key: &[u8], value: &str) -> u64 {
+    let (value, options) = (value.as_bytes().to_vec(), crate::kv::PutOptions::default());
+    let (status, body) = w.client(who, key, KeyOp::Put { value, options }).unwrap();
+    assert_eq!(status, 200);
+    Reader::new(&body).u64().unwrap()
+}
+/// 40 writes, each with a later version than `seen`; and a write by who has seen that one
+/// is refused.
+fn given_once(w: &World, who: &str, key: &[u8], seen: u64) {
+    for n in 0..40 {
+        let version = writes(w, who, key, &format!("later {n}"));
+        assert!(version > seen, "{version} given again after {seen}");
+    }
+    let options = crate::kv::PutOptions {
+        expect: crate::kv::Expect::Version(seen),
+        ..Default::default()
+    };
+    let value = b"from what was seen".to_vec();
+    let end = w.client(who, key, KeyOp::Put { value, options });
+    assert!(end.is_err_and(|e| e.contains("conflict")));
+}
+/// The mirror of it: the source is put back to a moment before its fence, and the target
+/// has keys that were made since. The newest of each key is on some shard at the end, and
+/// somebody serves the range, or a line says what is in the way.
+#[test]
+fn a_source_that_only_lacks_rows_loses_none() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = committed_unheard();
+    let newest = |w: &World| {
+        let mut out = BTreeMap::<Vec<u8>, (u64, Vec<u8>)>::new();
+        for (k, row) in (0..SHARDS).flat_map(|n| w.held_by(&shard(n))) {
+            let known = out.entry(k).or_insert_with(|| row.clone());
+            if row.0 > known.0 {
+                *known = row;
+            }
+        }
+        out
+    };
+    let (now, mut ahead) = (frames.last().unwrap(), 0);
+    for (then, keeper) in frames.iter().flat_map(|f| [(f, false), (f, true)]) {
+        let mut back = vec![("kv/m.0", then)];
+        back.extend(keeper.then_some((KEEPER, &frames[0])));
+        let w = restored_with(small(), 7, now, &back);
+        let (source, target) = (w.held_by("kv/m.0"), w.held_by("kv/m.1"));
+        ahead += u32::from(target.keys().any(|k| !source.contains_key(k)));
+        let before = newest(&w);
+        let r = super::repairs::repair_once(&w).unwrap();
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+        w.set_hold(None);
+        runs_all(&w, 60);
+        let context = format!("keeper back {keeper}: {lines:?} after {steps:?}");
+        let after = newest(&w);
+        let lost: Vec<_> = before
+            .iter()
+            .filter(|(k, v)| after.get(*k) != Some(v))
+            .collect();
+        assert!(lost.is_empty(), "{lost:?}, {context}");
+        let told = lines
+            .iter()
+            .any(|l| l.starts_with("blocked") || l.starts_with("aside"));
+        assert!(all_served(&w) || !r.clean() && told, "{context}");
+    }
+    assert!(ahead > 2);
 }
 /// The directory alone is put back to before a split, and both shards have the same rows
 /// yet: no row differs. The repair would take the range from the shard that serves it by

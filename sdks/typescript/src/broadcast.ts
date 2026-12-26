@@ -4,6 +4,8 @@
  * pusher's request while a 0.6.0 room moves over (section 13). */
 import * as storage from "wasmkeep:actor/storage@0.2.0";
 import * as actors from "wasmkeep:actor/actors@0.2.0";
+import * as wkEnv from "wasmkeep:actor/env@0.2.0";
+import { INCARNATION } from "./life";
 import * as calls from "wasmkeep:actor/calls@0.2.0";
 import { Core, errorMessage, type Position, type Publish } from "./broadcast-core";
 import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
@@ -177,7 +179,7 @@ export interface RoomOptions {
 export function define(options: RoomOptions = {}): ActorDefinition {
     if ("edges" in options || "scaling" in options)
         throw Error("invalid room options: edges and scaling moved to broadcast.definePusher() (ADR 0040, section 13)");
-    const core = new Core(storage, options.confirm);
+    const core = new Core(storage, options.confirm, () => wkEnv.get(INCARNATION) ?? undefined);
     let pusher: string | undefined;
     const pusherAddress = () => {
         if (pusher === undefined) {

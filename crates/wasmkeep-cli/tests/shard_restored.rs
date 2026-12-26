@@ -137,7 +137,8 @@ impl Shop {
         let kv = ("kv", self.kv.clone());
         let others = ["directory", "app"].map(|class| (class, component(class)));
         let driver = self.driver.clone().map(|wasm| ("driver", wasm));
-        for (class, wasm) in others.into_iter().chain([kv]).chain(driver) {
+        let fixed = self.driver.clone().map(|wasm| ("fixed", wasm));
+        for (class, wasm) in others.into_iter().chain([kv]).chain(driver).chain(fixed) {
             args.push("--actor".into());
             args.push(format!("{class}={}", wasm.display()));
         }
@@ -263,6 +264,14 @@ async fn a_shard_put_back_finds_out_by_itself_though_its_node_is_killed() {
     for n in 0..8 {
         assert_eq!(b.until("GET", &format!("kv/key-{n}"), "").await, "old");
     }
+    // No version of before comes again: the shard counts on from the clock.
+    let mut versions = Vec::new();
+    for n in 0..8 {
+        let version = b.until("PUT", &format!("kv/key-{n}"), "new").await;
+        versions.push(version.trim().parse::<u64>().unwrap());
+    }
+    let (back, other): (Vec<u64>, Vec<u64>) = versions.iter().copied().partition(|v| *v > 1 << 50);
+    assert!(!back.is_empty() && !other.is_empty(), "{versions:?}");
 }
 
 /// A split stands still before its commit, since what its target receives does
@@ -591,4 +600,61 @@ async fn rows_left_aside_are_exported_and_written_again() {
     }
     let last = b.ask("GET", &format!("kv/{deleted}"), "").unwrap();
     assert_eq!(last.0, 404, "deleted since, and not written again");
+}
+
+/// The key-value store of one actor, put back by `wasmkeep actor restore`: a client that
+/// read a version before that cannot write with it over a value that it never saw. The
+/// store counts on from the clock, and by one again afterwards. One that nobody put back
+/// counts by one all along, also on another node.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_store_of_one_actor_gives_no_version_again_after_a_restore() {
+    let mut shop = Shop::deployed().await;
+    shop.driver = Some(built("../wasmkeep-sdk/tests/shard-guest", "shard_guest"));
+    shop.deploy(false);
+    let mut node = shop.node("a");
+    // A write, until the store answers.
+    let put = |node: &Node, of: &str| {
+        let begun = Instant::now();
+        loop {
+            let path = format!("/actor/driver/d/test/store/{of}");
+            let admin = format!("Authorization: Bearer {TOKEN}\r\n");
+            let last = support::request(node.addr, "GET", &path, &admin, "");
+            if let Some((200, said)) = &last {
+                return said.trim().to_owned();
+            }
+            assert!(begun.elapsed().as_secs() < 120, "{of}: {last:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    for n in 1..=3 {
+        assert_eq!(put(&node, &format!("key/value-{n}")), n.to_string());
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Another node: it counts on.
+    node.kill();
+    let node = shop.node("b");
+    assert_eq!(put(&node, "key/value-4"), "4");
+    let seen = put(&node, "key/value-5");
+    assert_eq!(seen, "5");
+
+    shop.restore("fixed/shard-0", &before);
+    // The app's own transaction around the first writes is rolled back, and with it all
+    // that the store has noted.
+    assert_eq!(put(&node, "key/undone/rolled-back"), "rolled back");
+    let first: u64 = put(&node, "key/later-1").parse().unwrap();
+    let second: u64 = put(&node, "key/later-2").parse().unwrap();
+    let end = put(
+        &node,
+        &format!("key/from what was seen/{seen}").replace(' ', "-"),
+    );
+    assert_eq!(
+        end, "conflict",
+        "written over {second}, which nobody showed it"
+    );
+    assert!(first > 1 << 50 && second == first + 1, "{first} {second}");
+    // Its own version holds.
+    let next = put(&node, &format!("key/mine/{second}"));
+    assert_eq!(next, (second + 1).to_string());
 }
