@@ -2582,10 +2582,20 @@ static void test_join(void) {
 static struct {
   char *who;
   int asked;
+  char **gone;
 } says;
 static wk_room_access says_who(const char *room, wk_request *req, void *context) {
   (void)room, (void)req, (void)context;
   says.asked++;
+  /* A name that lives no longer than the function, as an app's own buffer may. */
+  if (strcmp(says.who, "gone") == 0) {
+    static char *name;
+    free(name);
+    name = strdup("ann");
+    wk_room_access access = {.name = name};
+    says.gone = &name;
+    return access;
+  }
   if (strncmp(says.who, "read:", 5) == 0) return (wk_room_access){.name = says.who + 5};
   if (strncmp(says.who, "write:", 6) == 0) return (wk_room_access){.name = says.who + 6, .write = true};
   if (strcmp(says.who, "nothing") == 0) return (wk_room_access){0};
@@ -2615,6 +2625,7 @@ static void decided(char *request, char *got, size_t size) {
     if (d.has_after) cat(got, size, " %" PRIu64 ".%" PRIu64, d.after.e, d.after.n);
   }
   if (d.shared) cat(got, size, " shared");
+  wk_serve_decision_free(&d);
 }
 
 /* A copy that ends where it ends, for the sanitizer. */
@@ -2639,10 +2650,11 @@ static void test_serve_vectors(void) {
     if (strncmp(line, "body|", 5) == 0) {
       bodies++;
       message_of(line + 5, strlen(line + 5), got, sizeof got);
-      /* Cut anywhere, it is no message, and nothing past its end is read. */
-      size_t whole = strcmp(got, "400") == 0 ? 0 : strlen(line + 5);
+      /* Cut anywhere, nothing past its end is read (the sanitizer), and what was a message is none. */
+      size_t whole = strlen(line + 5);
       while (whole && line[5 + whole - 1] == ' ') whole--;
-      for (size_t cut = 0; cut < whole; cut++) CHECK_LINE(!message_of(line + 5, cut, NULL, 0), l.at[i]);
+      bool message = strcmp(got, "400") != 0;
+      for (size_t cut = 0; cut < whole; cut++) CHECK_LINE(!message_of(line + 5, cut, NULL, 0) || !message, l.at[i]);
     } else {
       char *who = strrchr(line, '|');
       *who++ = 0;
@@ -2661,6 +2673,21 @@ static void test_serve_vectors(void) {
   }
   CHECK(asks == 157 && bodies == 39 && skipped == 7);
   lines_free(&l);
+}
+
+/* The decision has the name for itself: the app may write over its own once `who` has returned. */
+static void test_the_name_is_copied(void) {
+  char gone[] = "gone";
+  says.who = gone;
+  const wk_rooms rooms = {.path = "/rooms/", .who = says_who};
+  const wk_serve_facts f = {.method = "GET", .target = "/rooms/a/history", .host = "h"};
+  wk_serve_decision d = wk_serve_decide(&rooms, &f, NULL);
+  memcpy(*says.gone, "xxx", 3);
+  CHECK_STR(d.name, "ann", "the name");
+  free(*says.gone);
+  *says.gone = NULL;
+  CHECK_STR(d.name, "ann", "the name");
+  wk_serve_decision_free(&d);
 }
 
 static void test_what_is_no_text(void) {
@@ -2766,6 +2793,7 @@ static void test_serve_asks_the_room(void) {
 int main(void) {
   test_front_vectors();
   test_serve_vectors();
+  test_the_name_is_copied();
   test_what_is_no_text();
   test_serve_asks_the_room();
   test_join();

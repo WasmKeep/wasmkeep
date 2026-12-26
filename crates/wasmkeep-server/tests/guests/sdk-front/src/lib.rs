@@ -238,7 +238,7 @@ impl http::Guest for Front {
             // Without a look at what the request is: the node says no.
             "/hand-off-anything" => http::respond_with(out, &front::hand_off("r", "x", "/ws")),
             "/channels" => {
-                let answer = front::accept_channels(&request, &["/sub/*"], &["cookie"]);
+                let answer = front::accept_channels(&request, &["/sub/*", "/rooms/*"], &["cookie"]);
                 http::respond_with(out, &answer);
             }
             "/disconnect" => {

@@ -269,7 +269,7 @@ typedef struct wk_serve_decision {
   const char *method;
   wk_serve_op op;
   char room[65];
-  const char *name;
+  char *name; /* a copy: wk_serve_decision_free */
   bool has_after;
   wk_room_position after;
   uint32_t limit;
@@ -279,6 +279,7 @@ typedef struct wk_serve_decision {
 /* All that wk_rooms_serve decides (crates/wasmkeep-sdk/src/broadcast/serve-vectors.txt). `req` is
  * for rooms->who alone, which is asked once at most. */
 wk_serve_decision wk_serve_decide(const wk_rooms *rooms, const wk_serve_facts *facts, wk_request *req);
+void wk_serve_decision_free(wk_serve_decision *d);
 /* The id and the text of a publish. Free *memory, in both cases. */
 bool wk_serve_message(wk_bytes sent, wk_bytes *id, wk_bytes *text, char **memory);
 

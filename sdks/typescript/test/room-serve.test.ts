@@ -111,6 +111,20 @@ test("a `who` that says nothing usable opens no room", () => {
     }
     finally { console.error = log; }
 });
+test("`origins` is a list, also from a front without types", () => {
+    const asked = room();
+    // `includes` finds a part of a text: the first of these in it.
+    for (const origins of ["https://app.example.com", { 0: "https://app.example.com", length: 1 }, new Set(["https://app.example.com"]), null])
+        for (const origin of ["https://app.example.co", "https://app.example.com"])
+            assert.throws(() => serve(request(`GET /rooms/a/history - ${origin} h`), options(() => ({ name: "ann" }), { origins: origins as unknown as string[] })));
+    assert.deepEqual(asked, []);
+});
+test("a body that breaks off is 400", () => {
+    const asked = room(), cut = request("POST /rooms/a/publish - - h");
+    cut.bytes = (() => { throw Error("the request body is incomplete"); }) as ActorRequest["bytes"];
+    assert.equal(whole(serve(cut, options(() => ({ name: "ann", write: true })))!).status, 400);
+    assert.deepEqual(asked, []);
+});
 test("a page of an allowed site may read every answer, and no other page", () => {
     room();
     const o = options(() => ({ name: "ann", write: true })), site = "https://app.example";

@@ -510,7 +510,7 @@ struct of `status`, `name` and `write` in the other three.
 - **Refuse a room that your app does not have.** A room is made by the first who gets in, so a front that lets every
   name in lets anybody fill your bucket with rooms.
 - **The author comes from you,** in `message`, never from what the page wrote.
-- **`who` answers 401, 403 or a name.** An empty name, or anything else that the language lets you say, is a fault
+- **`who` answers the plain numbers 401 and 403, or a name.** An empty name, or anything else that the language lets you say, is a fault
   that is logged and answered 500, and the room is not asked. `who` is not `async`, as a front is not: `actors.call`
   answers at once.
 - The name you give is the one that `disconnect` takes: `room.disconnect("lobby", "ann")`, in Rust

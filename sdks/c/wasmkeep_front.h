@@ -83,7 +83,7 @@ typedef struct wk_room_access {
   /* 401 for nobody signed in, 403 for one who is not in this room, as for a room that the
    * app does not have. The page's client then stops. 0: name may read. */
   uint16_t status;
-  const char *name; /* the user's, as wk_room_disconnect takes it; not freed */
+  const char *name; /* the user's, as wk_room_disconnect takes it; copied, not freed */
   bool write;       /* publishes too */
 } wk_room_access;
 

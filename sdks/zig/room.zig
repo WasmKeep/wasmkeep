@@ -234,7 +234,7 @@ pub const Access = struct {
     /// 401 for nobody signed in, 403 for one who is not in this room, as for a room that
     /// the app does not have. The page's client then stops. 0: `name` may read.
     status: u16 = 0,
-    /// The user's, as `disconnect` takes it.
+    /// The user's, as `disconnect` takes it. One with a zero byte is none.
     name: [:0]const u8 = "",
     /// Publishes too.
     write: bool = false,
@@ -268,6 +268,8 @@ const Serving = struct {
     fn who(room: [*c]const u8, _: [*c]c.wk_request, context: ?*anyopaque) callconv(.c) c.wk_room_access {
         const self: *Serving = @ptrCast(@alignCast(context.?));
         const access = self.rooms.who(std.mem.span(room), self.req);
+        // C reads a name to its first zero byte, which would be somebody else's: no name then.
+        if (std.mem.indexOfScalar(u8, access.name, 0) != null) return .{ .status = 0, .name = "", .write = false };
         return .{ .status = access.status, .name = access.name.ptr, .write = access.write };
     }
 

@@ -302,8 +302,8 @@ wk_response wk_fetch(wk_request *req) {
   /* Without a look at what the request is: the node says no. */
   if (IS("/hand-off-anything")) return wk_hand_off("r", "x", "/ws");
   if (IS("/channels")) {
-    static const char *const paths[] = {"/sub/" "*"}, *const keep[] = {"cookie"};
-    return wk_accept_channels(req, paths, 1, keep, 1);
+    static const char *const paths[] = {"/sub/" "*", "/rooms/" "*"}, *const keep[] = {"cookie"};
+    return wk_accept_channels(req, paths, 2, keep, 1);
   }
   if (IS("/disconnect")) {
     char name[64];

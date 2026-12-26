@@ -234,7 +234,7 @@ pub fn fetch(req: *wk.Request) !wk.Response {
     }
     // Without a look at what the request is: the node says no.
     if (is(path, "/hand-off-anything")) return wk.handOff("r", "x", "/ws");
-    if (is(path, "/channels")) return wk.acceptChannels(req, &.{"/sub/*"}, &.{"cookie"});
+    if (is(path, "/channels")) return wk.acceptChannels(req, &.{ "/sub/*", "/rooms/*" }, &.{"cookie"});
     if (is(path, "/disconnect")) {
         const done = wk.room.disconnect("new", try print("{s}", .{param(query, "name") orelse ""})) catch
             return text(wk.room.lastError());

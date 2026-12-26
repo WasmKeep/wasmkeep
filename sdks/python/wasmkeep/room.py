@@ -329,13 +329,14 @@ def serve(
 
     - `path`: where the rooms are, `/rooms/` for `/rooms/<room>/join`, `history`
       and `publish`.
-    - `who(room, req)`: who asks. 401 for nobody signed in, 403 for one who is
-      not in this room (the page's client then stops), or `{"name": ...}`, the
-      user's as `disconnect` takes it: they read, and publish only with
-      `"write": True`. **Answer 403 for a room that your app does not have,** as a
-      room is made by the first who gets in. The page's cookies come with every
-      one of the three. Not `async`, as a front is not. Anything else is a fault of
-      the app: it is logged, the page gets 500, and the room is not asked.
+    - `who(room, req)`: who asks. The plain number 401 for nobody signed in, 403
+      for one who is not in this room (the page's client then stops), or
+      `{"name": ...}`, the user's as `disconnect` takes it: they read, and publish
+      only with `"write": True`. **Answer 403 for a room that your app does not
+      have,** as a room is made by the first who gets in. The page's cookies come
+      with every one of the three. Not `async`, as a front is not. Anything else is
+      a fault of the app: it is logged, the page gets 500, and the room is not
+      asked.
     - `message(text, name, room)`: what is published for a text that the page
       sent: put the author in here, never trust one that the page writes. None
       refuses it (422). As it came, without this.
@@ -347,6 +348,9 @@ def serve(
 
     The room `lobby` is `room/lobby`, with its map at `directory/bg:lobby`, as a
     release's `big-room.wasm` has them by default."""
+    if isinstance(origins, (str, bytes)):
+        # `in` finds a part of a text, and would let that site in.
+        raise TypeError("`origins` is a list of sites, not one text")
     origin = req.fields.get("origin")
     facts = _serve.Facts(
         req.method, req.path, req.fields.get("x-wasmkeep-upgrade"), origin, host(req), scheme(req) == "https", req.fields.get("content-type")
@@ -404,7 +408,10 @@ def _run(ask: Any, req: Request, message: Optional[Callable[[str, str, str], Opt
     if ask.op == "history":
         return _answer(200, client.history_json(after, ask.limit), "application/json")
     # Every byte of a text can be six in JSON.
-    body = req.bytes(6 * _serve.TEXT + 1024)
+    try:
+        body = req.bytes(6 * _serve.TEXT + 1024)
+    except Exception:  # noqa: BLE001 - the host's own error, or that its end is missing
+        return _answer(400, "the body broke off\n")
     if body is None:
         return _answer(413)
     sent = _serve.message(body)

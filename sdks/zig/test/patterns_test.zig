@@ -145,6 +145,8 @@ fn pageWho(room: [:0]const u8, req: *wk.Request) wk.room.Access {
     std.debug.assert(std.mem.eql(u8, room, "a"));
     if (std.mem.endsWith(u8, req.path, "nobody")) return .{};
     if (std.mem.endsWith(u8, req.path, "out")) return .{ .status = 401 };
+    // C reads a name to its first zero byte: this would be served as `ann`.
+    if (std.mem.endsWith(u8, req.path, "zero")) return .{ .name = "ann\x00x", .write = true };
     return .{ .name = "ann", .write = true };
 }
 fn pageLine(text: []const u8, name: [:0]const u8, room: [:0]const u8) ?[]const u8 {
@@ -169,6 +171,7 @@ test "a front serves a page's room" {
         .{ "GET", "/rooms/a/history", "", 200, 1 },
         .{ "GET", "/rooms/a/history?out", "", 401, 0 },
         .{ "GET", "/rooms/a/history?nobody", "", 500, 0 },
+        .{ "GET", "/rooms/a/history?zero", "", 500, 0 },
         .{ "POST", "/rooms/a/publish", "{\"id\":\"k\",\"body\":\"no\"}", 422, 0 },
         .{ "POST", "/rooms/a/publish", "{\"id\":\"k\"}", 400, 0 },
         // The fake's answer is no position: as a room that is not there.

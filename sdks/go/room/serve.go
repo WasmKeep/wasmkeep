@@ -163,8 +163,11 @@ func (a *ask) run(req *wasmkeep.Request, rooms Rooms, client *Client) (wasmkeep.
 	if errors.Is(err, wasmkeep.ErrBodyTooLarge) {
 		return answer(413, ""), nil
 	}
+	if err != nil {
+		return answer(400, "the body broke off\n"), nil
+	}
 	id, text, ok := message(sent)
-	if err != nil || !ok {
+	if !ok {
 		return answer(400, "an id of 1 to 64 bytes and a body of 1 to 65536\n"), nil
 	}
 	if rooms.Message != nil {

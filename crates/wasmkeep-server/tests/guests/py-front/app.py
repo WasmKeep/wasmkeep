@@ -189,7 +189,7 @@ class Script(Front):
         if path == "/hand-off-anything":
             return hand_off("r", "x", "/ws")
         if path == "/channels":
-            return accept_channels(req, ["/sub/*"], ["cookie"])
+            return accept_channels(req, ["/sub/*", "/rooms/*"], ["cookie"])
         if path == "/disconnect":
             try:
                 done = room.disconnect("new", param(query, "name"))

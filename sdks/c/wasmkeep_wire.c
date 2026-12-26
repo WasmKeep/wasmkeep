@@ -780,9 +780,13 @@ typedef struct json {
 static bool json_value(json *j, int depth, wk_bytes *text);
 
 static char json_peek(const json *j) { return !j->bad && j->at < j->end ? *j->at : 0; }
+/* The next byte is read: at the end there is none, and a pointer may not go further. */
+static void json_step(json *j) {
+  if (j->at < j->end) j->at++;
+}
 
 static void json_space(json *j) {
-  for (char c; (c = json_peek(j)) == ' ' || c == '\t' || c == '\n' || c == '\r';) j->at++;
+  for (char c; (c = json_peek(j)) == ' ' || c == '\t' || c == '\n' || c == '\r';) json_step(j);
 }
 
 static void json_eat(json *j, const char *word) {
@@ -796,7 +800,7 @@ static void json_eat(json *j, const char *word) {
 
 static uint32_t json_hex(json *j) {
   uint32_t v = 0;
-  for (int i = 0; i < 4; i++, j->at++) {
+  for (int i = 0; i < 4; i++, json_step(j)) {
     char c = json_peek(j), low = (char)(c | 0x20);
     if (c >= '0' && c <= '9')
       v = v << 4 | (uint32_t)(c - '0');
@@ -841,7 +845,7 @@ static wk_bytes json_text(json *j) {
       continue;
     }
     c = json_peek(j);
-    j->at++;
+    json_step(j);
     const char *mark = c ? strchr(marks, c) : NULL;
     if (mark) {
       *j->to++ = means[mark - marks];
@@ -866,23 +870,23 @@ static wk_bytes json_text(json *j) {
 
 static bool json_digits(json *j) {
   const char *from = j->at;
-  for (char c; (c = json_peek(j)) >= '0' && c <= '9';) j->at++;
+  for (char c; (c = json_peek(j)) >= '0' && c <= '9';) json_step(j);
   return j->at > from;
 }
 
 static void json_number(json *j) {
-  if (json_peek(j) == '-') j->at++;
+  if (json_peek(j) == '-') json_step(j);
   if (json_peek(j) == '0')
-    j->at++;
+    json_step(j);
   else if (!json_digits(j))
     j->bad = true;
   if (json_peek(j) == '.') {
-    j->at++;
+    json_step(j);
     if (!json_digits(j)) j->bad = true;
   }
   if (json_peek(j) == 'e' || json_peek(j) == 'E') {
-    j->at++;
-    if (json_peek(j) == '+' || json_peek(j) == '-') j->at++;
+    json_step(j);
+    if (json_peek(j) == '+' || json_peek(j) == '-') json_step(j);
     if (!json_digits(j)) j->bad = true;
   }
 }
@@ -890,17 +894,17 @@ static void json_number(json *j) {
 /* Whether what begins here has an element; and after one, whether there is one more. */
 static bool json_open(json *j, int depth, char end) {
   if (depth >= JSON_DEPTH) j->bad = true;
-  j->at++;
+  json_step(j);
   json_space(j);
   if (json_peek(j) != end) return !j->bad;
-  j->at++;
+  json_step(j);
   return false;
 }
 static bool json_next(json *j, char end) {
   json_space(j);
   char c = json_peek(j);
   if (c != ',' && c != end) j->bad = true;
-  j->at++;
+  json_step(j);
   return !j->bad && c == ',';
 }
 

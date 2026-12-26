@@ -594,6 +594,20 @@ async fn page_rooms(asked: &mut Asked) {
             asked.check(&what, at, json!({"e": 1, "n": n}));
         }
     }
+    // A body that ends before it is whole: nobody asks for less of it.
+    let whole = send("n12", "never");
+    let mut s = TcpStream::connect(asked.addr).await.unwrap();
+    let head = format!(
+        "POST {publish}ann HTTP/1.1\r\nHost: shop.example\r\n{JSON}Connection: close\r\n\
+         Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{whole}\r\n",
+        whole.len()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw).await;
+    let status = raw.split_whitespace().nth(1).unwrap_or("none");
+    asked.check("a body that breaks off", status, "400");
     for name in ["nothing", "fails"] {
         let r = asked.ask("GET", &format!("{history}{name}"), "", "").await;
         asked.check(&format!("GET {name}"), r.status, 500);
@@ -647,6 +661,35 @@ async fn page_rooms(asked: &mut Asked) {
             .await
             .map(|_| ());
         asked.check(&format!("a join of {name} from {origin:?}"), got, Err(want));
+    }
+    // A channel of a socket that a page of another site opened, with the user's cookies.
+    let own = format!("http://{}", asked.addr);
+    for (origin, want) in [("https://evil.example", "refused"), (own.as_str(), "open")] {
+        let handshake = [
+            ("sec-websocket-protocol", "wasmkeep.channels.v1"),
+            ("cookie", "session=1"),
+            ("origin", origin),
+        ];
+        let (mut socket, _) = asked.open("/channels", &handshake).await.unwrap();
+        next(&mut socket).await;
+        let sub = json!({"t": "sub", "c": 1, "p": format!("{join}reader")}).to_string();
+        socket.send(Message::Text(sub.into())).await.unwrap();
+        let said = loop {
+            let Message::Text(text) = next(&mut socket).await else {
+                continue;
+            };
+            let said: Value = serde_json::from_str(&text).unwrap();
+            if said["c"] == 1 {
+                break said;
+            }
+        };
+        let status = (want == "refused").then_some(403);
+        let what = format!("a channel's join from {origin}");
+        asked.check(
+            &what,
+            (said["t"].as_str(), said["s"].as_u64()),
+            (Some(want), status),
+        );
     }
     let site = [("origin", "https://app.example")];
     let mut socket = match asked.open(&format!("{join}reader"), &site).await {

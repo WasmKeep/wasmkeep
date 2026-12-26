@@ -302,8 +302,17 @@ wk_serve_decision wk_serve_decide(const wk_rooms *rooms, const wk_serve_facts *f
   if (d.op == WK_SERVE_PUBLISH && !is_json(f->content)) STATUS(415, "content-type: application/json\n");
 #undef STATUS
   d.what = WK_SERVE_ASK;
-  d.name = access.name;
+  /* The app's own may be gone, or be another's, before the room has answered. */
+  size_t name_size = strlen(access.name) + 1;
+  d.name = malloc(name_size);
+  if (!d.name) abort();
+  memcpy(d.name, access.name, name_size);
   return d;
+}
+
+void wk_serve_decision_free(wk_serve_decision *d) {
+  free(d->name);
+  d->name = NULL;
 }
 
 bool wk_serve_message(wk_bytes sent, wk_bytes *id, wk_bytes *text, char **memory) {
@@ -406,6 +415,7 @@ bool wk_rooms_serve(wk_request *req, const wk_rooms *rooms, wk_response *out) {
       *out = served(d.op != WK_SERVE_JOIN && err.status == 400 ? say(400, "the room refuses this\n")
                                                                : say(503, "room unavailable, retry\n"));
   }
+  wk_serve_decision_free(&d);
   if (rooms->origin_count) wk_response_header(out, "vary", "origin");
   /* Never `*`: the request came with the user's cookies. */
   if (d.shared) {

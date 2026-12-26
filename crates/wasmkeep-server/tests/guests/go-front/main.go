@@ -250,7 +250,7 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	case "/hand-off-anything":
 		return wasmkeep.HandOff("r", "x", "/ws")
 	case "/channels":
-		return wasmkeep.AcceptChannels(req, []string{"/sub/*"}, []string{"cookie"})
+		return wasmkeep.AcceptChannels(req, []string{"/sub/*", "/rooms/*"}, []string{"cookie"})
 	case "/disconnect":
 		done, err := room.Disconnect("new", param(query, "name", ""))
 		return text(orError(fmt.Sprintf("%d,%d", done.Closed, done.Moved), err))

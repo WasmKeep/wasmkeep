@@ -160,7 +160,7 @@ export default defineFront({
       case "/hand-off-anything":
         return handOff("r", "x", "/ws");
       case "/channels":
-        return acceptChannels(req, ["/sub/*"], ["cookie"]);
+        return acceptChannels(req, ["/sub/*", "/rooms/*"], ["cookie"]);
       case "/disconnect":
         return failure(() => { const { closed, moved } = room.disconnect("new", param(query, "name") ?? ""); return `${closed},${moved}`; }).replace("ran: ", "");
       case "/join":

@@ -141,7 +141,7 @@ class Serve(unittest.TestCase):
             with self.subTest(sent[:60]):
                 self.assertEqual(_room_serve.message(sent) is not None, ok)
 
-    def serve(self, method, path, answer, body=b'{"id":"k","body":"a"}', who=lambda room, req: {"name": "ann", "write": True}, **options):
+    def serve(self, method, path, answer, body=b'{"id":"k","body":"a"}', origin=None, who=lambda room, req: {"name": "ann", "write": True}, **options):
         """The answer, and the paths that the room was asked."""
         asked = []
 
@@ -150,8 +150,9 @@ class Serve(unittest.TestCase):
             return answer
 
         host_stub.install(called)
-        fields = Headers([("Content-Type", "application/json")])
-        req = SimpleNamespace(method=method, path=path, fields=fields, authority="h", bytes=lambda limit: body if len(body) <= limit else None)
+        fields = Headers([("Content-Type", "application/json")] + ([("Origin", origin)] if origin is not None else []))
+        read = body if callable(body) else lambda limit: body if len(body) <= limit else None
+        req = SimpleNamespace(method=method, path=path, fields=fields, authority="h", bytes=read)
         return room.serve(req, "/rooms/", who, **options), asked
 
     def test_a_who_that_says_nothing_usable_opens_no_room(self):
@@ -171,6 +172,24 @@ class Serve(unittest.TestCase):
         for write in (1, "yes", None):
             r, asked = self.serve("POST", "/rooms/a/publish", None, who=lambda room, req: {"name": "ann", "write": write})
             self.assertEqual((r.status, asked), (403, []))
+
+    def test_origins_is_a_list_and_no_text(self):
+        # `in` finds a part of a text: `https://app.example.co` in the first of these.
+        for origins in ("https://app.example.com", b"https://app.example.com"):
+            for origin in ("https://app.example.co", "", "https://app.example.com"):
+                with self.subTest(origins=origins, origin=origin), self.assertRaises(TypeError):
+                    self.serve("GET", "/rooms/a/history", Response(200, b"{}"), origin=origin, origins=origins)
+        for origins in (["https://a.example"], ("https://a.example",), {"https://a.example"}):
+            r, _ = self.serve("GET", "/rooms/a/history", Response(200, b"{}"), origin="https://a.example", origins=origins)
+            self.assertEqual(r.status, 200)
+
+    def test_a_body_that_breaks_off_is_400(self):
+        def broken(limit):
+            raise RuntimeError("the request body broke off before its end")
+
+        with redirect_stderr(StringIO()):
+            r, asked = self.serve("POST", "/rooms/a/publish", None, body=broken)
+        self.assertEqual((r.status, asked), (400, []))
 
     def test_what_the_room_answers_is_told(self):
         for status, want, retry in ((400, 400, False), (503, 503, True)):

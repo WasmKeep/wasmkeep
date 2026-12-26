@@ -210,8 +210,11 @@ const answer = (status: number, body = "", type = "text/plain; charset=utf-8"): 
  * `big-room.wasm` has them by default. */
 export function serve(req: ActorRequest, options: ServeOptions): ActorResponse | undefined {
     const first = (name: string) => req.fields ? req.fields.get(name) : Object.entries(req.headers).find(([n]) => n.toLowerCase() === name)?.[1];
-    const origin = first("origin");
-    const decided = decide(options.path, options.origins ?? [], {
+    const origin = first("origin"), origins: unknown = options.origins === undefined ? [] : options.origins;
+    // From a front without types: `includes` of a text finds a part of it, and lets that site in.
+    if (!Array.isArray(origins))
+        throw TypeError("`origins` is an array of sites");
+    const decided = decide(options.path, origins, {
         method: req.method, target: req.path, upgrade: first("x-wasmkeep-upgrade") ?? undefined, origin: origin ?? undefined,
         host: host(req), https: scheme(req) === "https", content: first("content-type") ?? undefined,
     }, room => options.who(room, req));
@@ -239,7 +242,7 @@ export function serve(req: ActorRequest, options: ServeOptions): ActorResponse |
             said = why === "room answered 400" ? answer(400, "the room refuses this\n") : answer(503, "room unavailable, retry\n");
         }
     }
-    if (options.origins?.length)
+    if (origins.length)
         Object.assign((said as Full).headers, { vary: "origin" });
     // Never `*`: the request came with the user's cookies.
     if (decided.shared)
@@ -254,7 +257,13 @@ function run({ room, op, name, after, limit }: Ask, req: ActorRequest, options: 
     if (op === "history")
         return { ...answer(200, "", "application/json"), body: client.historyJSON(after, limit) };
     // Every byte of a text can be six in JSON.
-    const bytes = req.bytes(6 * TEXT + 1024);
+    let bytes: Uint8Array | undefined;
+    try {
+        bytes = req.bytes(6 * TEXT + 1024);
+    }
+    catch {
+        return answer(400, "the body broke off\n");
+    }
     if (bytes === undefined)
         return answer(413);
     const sent = message(bytes);

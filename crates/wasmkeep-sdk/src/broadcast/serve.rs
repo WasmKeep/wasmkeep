@@ -154,8 +154,12 @@ impl Rooms {
             Op::History => json(client.history_json(ask.after, ask.limit)?),
             Op::Publish => {
                 // Every byte of a text can be six in JSON.
-                let Some(text) = crate::http::read_body(request, 6 * TEXT + 1024) else {
-                    return Ok(told(413, ""));
+                let text = match crate::http::read_body_or_why(request, 6 * TEXT + 1024) {
+                    Ok(text) => text,
+                    Err(crate::http::NoBody::TooLarge) => return Ok(told(413, "")),
+                    Err(crate::http::NoBody::Broken) => {
+                        return Ok(told(400, "the body broke off\n"));
+                    }
                 };
                 let Some((id, text)) = message(&text) else {
                     return Ok(told(
