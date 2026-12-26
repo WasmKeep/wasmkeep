@@ -57,7 +57,7 @@ env:
 jobs:
   # A pull request runs format, clippy, MSRV, the simulations, the
   # examples, the C SDK's unit tests, licences, the docs, and the Linux
-  # x86_64 tests in ten shards.
+  # x86_64 tests in shards.
   # The arm64 tests, every language, the S3 suites and the PostgreSQL
   # connector run on a push (main, release/**), nightly and by hand; macOS
   # only nightly and by hand. Their names stay required checks: a skipped
@@ -362,10 +362,11 @@ jobs:
   # none after it), each shard a build of its own. A matrix skipped as a
   # whole reports one check under its unexpanded name, so the required
   # checks `test (ubuntu-latest)` and `test (ubuntu-24.04-arm)` are the
-  # aggregator jobs after each matrix. Unsharded, the suite took 51 to 53
-  # minutes on x86_64 and about as long on arm64.
+  # aggregator jobs after each matrix. As many as keep a
+  # shard under half an hour; a job's limit is about twice what it takes, so
+  # that a slow runner does not cost the run.
   #
-  # x86_64: ten shards, on every run (a pull request too). A pull request
+  # x86_64: on every run (a pull request too). A pull request
   # and a merge queue entry use the nextest `pr` profile
   # (.config/nextest.toml): a test failing once is run again and reported
   # as FLAKY. A push, nightly or dispatched
@@ -373,7 +374,7 @@ jobs:
   # TLS copy.
   test-linux:
     name: test shard (ubuntu-latest, ${{ matrix.shard }}/10)
-    timeout-minutes: 45
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     strategy:
@@ -455,18 +456,18 @@ jobs:
             *) echo "::error::a test shard on ubuntu-latest did not pass ($RESULT): see the shard jobs"; exit 1 ;;
           esac
 
-  # arm64: four shards, on a push, nightly and by hand; never on a pull
+  # arm64: on a push, nightly and by hand; never on a pull
   # request or a merge queue entry (its check reports as passed there,
   # from the aggregator below).
   test-linux-arm:
-    name: test shard (ubuntu-24.04-arm, ${{ matrix.shard }}/4)
-    timeout-minutes: 45
+    name: test shard (ubuntu-24.04-arm, ${{ matrix.shard }}/8)
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -496,7 +497,7 @@ jobs:
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/4
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/8
 
   test-linux-arm-result:
     name: test (ubuntu-24.04-arm)
@@ -521,17 +522,16 @@ jobs:
   # force. Without it such a format first runs in these suites on the
   # release's own pull request (the removal of ended actors' records at
   # 0.15 did), and so does a unit test that holds a constant against this
-  # build's version. Three shards, on every run, a pull request too; not a
-  # required check.
+  # build's version. On every run, a pull request too; not a required check.
   test-next-release:
-    name: cluster suites as the next release (${{ matrix.shard }}/3)
-    timeout-minutes: 45
+    name: cluster suites as the next release (${{ matrix.shard }}/6)
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -557,7 +557,7 @@ jobs:
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/3 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
+      - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
 
   # Not on pull requests or pushes, and not part of "full suite": macOS is
   # no release target and has no code path of its own, its runners are the
@@ -674,7 +674,7 @@ jobs:
 
   sim:
     name: simulation (madsim, 200 seeds)
-    timeout-minutes: 20
+    timeout-minutes: 40
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
@@ -811,7 +811,7 @@ jobs:
 
   languages:
     name: every language passes the same tests
-    timeout-minutes: 40
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04

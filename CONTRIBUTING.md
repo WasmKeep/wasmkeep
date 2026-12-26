@@ -137,7 +137,7 @@ repository rules, not elapsed time:
 - **On a pull request**: format, clippy, MSRV, the simulations, the
   examples, dependency and licence checks, the docs site, the
   publication backstop described below, the LTX conformance, the workspace
-  tests on Linux x86_64 in ten shards (`test (ubuntu-latest)` passes when
+  tests on Linux x86_64 in shards (`test (ubuntu-latest)` passes when
   every shard did), and the cluster suites built as the next minor release.
   A test that fails once is run again and reported as flaky. The
   dependency check reads the security advisories only when the pull
@@ -152,7 +152,7 @@ repository rules, not elapsed time:
   an almost-finished code entry when that avoids a redundant broad run. Merge
   when required checks pass; optional jobs do not hold the merge.
 - **On a push to `main` or to a `release/**` branch**: the full suite but
-  macOS. That adds the tests on Linux arm64 (four shards, with no retry on
+  macOS. That adds the tests on Linux arm64 (in shards, with no retry on
   either platform), the advisories, every language, the S3 suites and the
   PostgreSQL suites. The job `full suite` passes when every one of them
   did; a release needs it on its commit ([releasing](docs/releasing.md)).
