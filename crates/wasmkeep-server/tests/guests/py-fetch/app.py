@@ -15,6 +15,7 @@ instead.
 
 from urllib.parse import parse_qs
 
+import dbs
 import files
 import mysqls
 import natss
@@ -63,6 +64,8 @@ class Fetch(Actor):
         path, _, query = req.path.partition("?")
         if path.startswith("/sdk/"):
             return script.serve(req, path[len("/sdk/") :], query.removeprefix("url="))
+        if path.startswith("/db/"):
+            return dbs.answer(req.method, path[len("/db/") :], req.text())
         for route, connector in (("/pg/", pgs), ("/mysql/", mysqls), ("/redis/", rediss), ("/nats/", natss), ("/room/", rooms)):
             if path.startswith(route):
                 return connector.answer(path[len(route) :], query)

@@ -109,6 +109,7 @@ static void line(text *t, wk_http_response *r) {
 
 wk_response script(wk_request *req, const char *route, const char *url);
 bool files(wk_request *req, const char *query, wk_response *out);
+wk_response db(wk_request *req, const char *route);
 wk_response pg(const char *question, const char *table);
 wk_response mysql(const char *question, const char *table);
 wk_response redis(const char *question, const char *key);
@@ -129,6 +130,7 @@ wk_response wk_fetch(wk_request *req) {
     free(route);
     return r;
   }
+  if (strncmp(req->path, "/db/", 4) == 0) return db(req, req->path + 4);
   for (size_t i = 0; i < sizeof connectors / sizeof *connectors; i++) {
     size_t n = strlen(connectors[i].route);
     if (strncmp(req->path, connectors[i].route, n) != 0) continue;

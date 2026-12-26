@@ -13,6 +13,9 @@
 //! - `POST /notes/delete-in-read`: runs `DELETE ... RETURNING` as a read;
 //!   answers how many rows it returned. Reads are rolled back, so the
 //!   notes stay.
+//! - `POST /notes/clear`: deletes every note, one write by itself; answers
+//!   how many there were.
+//! - `GET /nowhere`: asks a database whose class is not deployed: `call`.
 //! - `POST /sneaky`: a batch whose second statement is a `COMMIT`: refused
 //!   before anything runs.
 //! - `POST /orphan`: tags a note that does not exist. The foreign key is
@@ -117,6 +120,11 @@ fn route(method: &Method, path: &str, body: &[u8]) -> Result<String, Error> {
         (Method::Post, "/notes/delete-in-read") => {
             let rows = db.query("DELETE FROM notes RETURNING id", &[])?;
             format!("{}\n", rows.len())
+        }
+        (Method::Post, "/notes/clear") => format!("{}\n", db.exec("DELETE FROM notes", &[])?),
+        (Method::Get, "/nowhere") => {
+            Client::new("nobody/a").exec("DELETE FROM notes", &[])?;
+            "answered\n".into()
         }
         (Method::Post, "/sneaky") => {
             db.batch(&[

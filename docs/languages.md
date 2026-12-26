@@ -166,14 +166,17 @@ The database pattern ([guide](database.md),
 [ADR 0029](adr/0029-a-database-client-as-an-sdk-pattern.md)) has a
 handler (the class that owns the tables, with its migrations) and a
 client. Both speak one JSON format, byte for byte the same in every SDK
-that has it, and `db_langs` runs every client against every handler, on
-both TypeScript engines.
+that has it, and `db_langs` runs every client against a real handler.
 
 | Language | Database handler | Database client |
 | --- | --- | --- |
 | Rust | `db::handle`, `db::migrate` | `db::Client` |
 | TypeScript (both engines) | `db.define`, `db.handle`, `db.migrate` | `db.Client` |
-| Python, Go (TinyGo), C, Zig, D, MoonBit | Later | Later; until then, `actors.call` with the [format](adr/0029-a-database-client-as-an-sdk-pattern.md#the-wire-format) |
+| Python | Not planned | `db.Client` |
+| Go (TinyGo and standard) | Not planned | `db.New` |
+| C (`wasmkeep_db.c` in the build) | Not planned | `wk_db_query`, `wk_db_exec`, `wk_db_batch`, `wk_db_read` |
+| Zig (the same) | Not planned | `wk.db.Client` |
+| D, MoonBit | Not planned | `actors.call` with the [format](adr/0029-a-database-client-as-an-sdk-pattern.md#the-wire-format) |
 
 ### Next, in order
 
