@@ -44,9 +44,21 @@ pub(crate) struct Args {
     /// The project file: a `wasmkeep.toml`, or its directory (default: this one).
     #[arg(long, value_name = "PATH")]
     project: Option<PathBuf>,
+    /// A value for the front and every class, over that of `.env.local`. Repeatable.
+    #[arg(long = "value", value_name = "NAME=VALUE", value_parser = value)]
+    values: Vec<(String, String)>,
     /// Flags of `serve` for its node, such as `--allow-outbound 127.0.0.1`.
     #[arg(last = true)]
     serve: Vec<OsString>,
+}
+
+fn value(said: &str) -> Result<(String, String), String> {
+    let (name, value) = said.split_once('=').ok_or("give NAME=VALUE")?;
+    // A line of a file is what a node reads.
+    if name.is_empty() || value.contains(['\n', '\r']) {
+        return Err("give NAME=VALUE, on one line".into());
+    }
+    Ok((name.to_owned(), value.to_owned()))
 }
 
 /// The form of the lines: a library that knows another says so.
@@ -67,7 +79,7 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let mut kit = Kit::start(project, args.serve).await?;
+            let mut kit = Kit::start(project, args.values, args.serve).await?;
             let ended = kit.serve_lines().await;
             kit.kill().await;
             ended
@@ -137,6 +149,8 @@ struct Kit {
     springs: mpsc::UnboundedReceiver<Sprung>,
     secret: String,
     dir: tempfile::TempDir,
+    /// The files with the values of the front and every class, later ones over the others.
+    values: Vec<PathBuf>,
     /// Compiled components, kept between runs.
     cache: PathBuf,
     node: Child,
@@ -161,7 +175,15 @@ struct Heard {
 }
 
 impl Kit {
-    async fn start(project: Project, serve: Vec<OsString>) -> anyhow::Result<Self> {
+    async fn start(
+        project: Project,
+        values: Vec<(String, String)>,
+        serve: Vec<OsString>,
+    ) -> anyhow::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("wasmkeep-test-kit-")
+            .tempdir()?;
+        let values = value_files(&project, &values, dir.path())?;
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
         let secret: String = secret.iter().map(|b| format!("{b:02x}")).collect();
@@ -173,9 +195,6 @@ impl Kit {
         let cache = cache.canonicalize()?;
         let (target, _) = watch::channel(None);
         let url = proxy(target.subscribe()).await?;
-        let dir = tempfile::Builder::new()
-            .prefix("wasmkeep-test-kit-")
-            .tempdir()?;
         let heard = Arc::new(Heard::default());
         let spec = Spec {
             project: &project,
@@ -183,6 +202,7 @@ impl Kit {
             line: handoff(bucket.port(), &secret),
             data: &dir.path().join("data"),
             cache: &cache,
+            values: &values,
             heard: &heard,
         };
         let (node, node_input, addr) = spec.start().await?;
@@ -194,6 +214,7 @@ impl Kit {
             springs,
             secret,
             dir,
+            values,
             cache,
             node,
             node_input,
@@ -464,6 +485,7 @@ impl Kit {
             line: handoff(self.bucket.port(), &self.secret),
             data: &data,
             cache: &self.cache,
+            values: &self.values,
             heard: &self.heard,
         };
         let (node, input, addr) = spec.start().await?;
@@ -543,6 +565,60 @@ fn no_proxy(command: &mut Command) {
     }
 }
 
+/// `.env.local`, as `wasmkeep dev` gives it to the front and every class, and `given` in a
+/// file of `dir`, which only this user can open.
+///
+/// # Errors
+/// A name that the project requires has no value: the app would answer 503 for ever.
+fn value_files(
+    project: &Project,
+    given: &[(String, String)],
+    dir: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let local = &project.dev.env;
+    let mut files = Vec::new();
+    let mut names: std::collections::BTreeSet<String> = Default::default();
+    if project.dev.env_named || local.exists() {
+        let (vars, _) = wasmkeep_server::env::read_local_file(local)
+            .map_err(|e| anyhow::anyhow!("[dev] env: {e}"))?;
+        names.extend(vars.keys().cloned());
+        files.push(local.clone());
+    }
+    if !given.is_empty() {
+        let path = dir.join("values.env");
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let lines: String = given.iter().map(|(n, v)| format!("{n}={v}\n")).collect();
+        std::io::Write::write_all(&mut open.open(&path)?, lines.as_bytes())?;
+        names.extend(given.iter().map(|(name, _)| name.clone()));
+        files.push(path);
+    }
+    for (what, item) in project::items(project) {
+        // One that its configuration has is there without us.
+        let config = item.config.as_deref().map(std::fs::read_to_string);
+        let config = config.and_then(Result::ok).unwrap_or_default();
+        let there = |name: &String| {
+            let line = |l: &str| l.split_once('=').is_some_and(|(n, _)| n.trim() == name);
+            names.contains(name) || config.lines().any(line)
+        };
+        let missing: Vec<&str> = item
+            .requires
+            .iter()
+            .filter(|n| !there(n))
+            .map(String::as_str)
+            .collect();
+        anyhow::ensure!(
+            missing.is_empty(),
+            "{what} requires {}, which has no value here: give the test one, or put it into {}",
+            missing.join(", "),
+            local.display()
+        );
+    }
+    Ok(files)
+}
+
 /// Builds and deploys the project into the kit's bucket, as `wasmkeep deploy` does.
 async fn deploy(project: &Project, bucket: &Server) -> anyhow::Result<()> {
     let mut command = Command::new(this_binary()?);
@@ -577,6 +653,7 @@ struct Spec<'a> {
     line: String,
     data: &'a Path,
     cache: &'a Path,
+    values: &'a [PathBuf],
     heard: &'a Arc<Heard>,
 }
 
@@ -606,9 +683,7 @@ impl Spec<'_> {
             .arg(self.data)
             .arg("--cache-dir")
             .arg(self.cache);
-        // The local values, as `wasmkeep dev` gives them to the front and every class.
-        let values = &self.project.dev.env;
-        if self.project.dev.env_named || values.exists() {
+        for values in self.values {
             for class in self.project.classes.keys() {
                 let mut given = OsString::from(format!("{class}="));
                 given.push(values);

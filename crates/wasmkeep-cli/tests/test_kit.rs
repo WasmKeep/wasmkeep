@@ -520,3 +520,40 @@ fn a_test_is_run_for_each_death() {
     let why = said["stalled"].as_str().unwrap();
     assert!(why.starts_with("this machine stalled"), "{why}");
 }
+
+/// A name that the project requires and nobody gives is said before anything is built:
+/// the app would answer 503. One that the test gives reaches the app.
+#[test]
+fn a_required_value_is_given_or_missed_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = prebuilt::guest(
+        "crates/wasmkeep-server/tests/guests/test-actor",
+        "test_actor",
+    );
+    std::fs::copy(wasm, dir.path().join("app.wasm")).unwrap();
+    let project = "[app]\ntenant = \"acme\"\nname = \"shop\"\n\n[classes.t]\n\
+                   component = \"app.wasm\"\naccess = \"open\"\nrequires = [\"A\", \"B\"]\n";
+    std::fs::write(dir.path().join("wasmkeep.toml"), project).unwrap();
+    let run = |values: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .args(["test-kit", "--project"])
+            .arg(dir.path())
+            .args(values)
+            // Its input ends at once: one that starts ends by itself.
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let missed = run(&["--value=A=1"]);
+    assert!(!missed.status.success());
+    let said = String::from_utf8(missed.stderr).unwrap();
+    assert!(
+        said.contains("class t requires B, which has no value here"),
+        "{said}"
+    );
+    assert!(!said.contains("is current"), "{said}");
+    let started = run(&["--value=A=1", "--value=B=x=y"]);
+    assert!(started.status.success(), "{started:?}");
+    let said = String::from_utf8(started.stdout).unwrap();
+    assert!(said.starts_with("{\"ready\":"), "{said}");
+}

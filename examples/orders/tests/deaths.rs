@@ -38,13 +38,8 @@ fn an_order_sent_again_is_kept_once() {
 #[test]
 fn an_order_is_kept_once_wherever_the_node_dies() {
     every_death(".", |app| {
-        let order = || {
-            app.post(ORDERS)
-                .header("idempotency-key", "k1")
-                .body("tea")
-                .send()
-        };
-        while order().is_err() {}
+        let order = app.post(ORDERS).header("idempotency-key", "k1").body("tea");
+        assert_eq!(order.send_until_answered().status(), 200);
         assert_eq!(orders(app), "tea\n");
     });
 }
@@ -54,7 +49,16 @@ fn an_order_is_kept_once_wherever_the_node_dies() {
 #[should_panic(expected = "tea\\ntea\\n")]
 fn without_a_key_an_order_can_be_there_twice() {
     every_death(".", |app| {
-        while app.post(ORDERS).body("tea").send().is_err() {}
+        app.post(ORDERS).body("tea").send_until_answered();
         assert_eq!(orders(app), "tea\n");
     });
+}
+
+/// A death that never comes would test nothing: the test fails.
+#[test]
+#[should_panic(expected = "was to die at a write of orders/other")]
+fn a_death_that_does_not_come_fails_the_test() {
+    let app = TestApp::start(".");
+    app.node_dies(After::Save("orders/other"));
+    app.post(ORDERS).body("tea").send_until_answered();
 }

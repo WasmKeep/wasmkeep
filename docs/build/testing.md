@@ -47,6 +47,34 @@ test("an order sent again is kept once", async () => {
 `After::Save` (`after: "save"`) kills it once the write is there. The client gets no answer in either, and
 cannot tell them apart. That is what your app has to bear.
 
+A death that never comes fails the test: the actor's name was wrong, say, and nothing was
+tested.
+
+**An answer can come before the save.** A plain write is saved after the event, so a client
+can be told `201` for what is lost with the node
+([what saved means](../what-saved-means.md)). That is what `Before::Save` finds in such an
+app: what is answered must be there. A durable write (`exec_durable`) is in the bucket before
+its answer.
+
+## Values, and an app with a front
+
+What the project [`requires`](../project-file.md) needs a value. `.env.local` reaches the
+front and every class, as with `wasmkeep dev`. A test can give its own, over those:
+
+```rust
+let shop = Project::at("..").value("TOKENS", "alice:0123456789abcdef0123456789abcdef");
+let app = TestApp::start(shop);
+```
+
+```ts
+const app = await TestApp.start("..", { values: { TOKENS: "alice:0123456789abcdef0123456789abcdef" } });
+```
+
+A request goes to the front, as a client's does. The actor whose write counts is named as the
+front calls it, `todos/alice`. An app of several crates has its tests in one more:
+[`examples/todo-front/deaths`](../../examples/todo-front/deaths). For a WebSocket, open one of
+your own at `app.url()`: it closes with the node.
+
 ## Every death
 
 You need not know where a death hurts. `every_death` runs a test once and counts what the
@@ -55,18 +83,17 @@ deployed:
 
 ```rust
 every_death("wasmkeep.toml", |app| {
-    let order = || app.post("/orders").header("idempotency-key", "k1").body("tea").send();
-    while order().is_err() {} // as a client does
-    assert_eq!(app.get("/orders").send().unwrap().text(), "tea\n");
+    let order = app.post("/orders").header("idempotency-key", "k1").body("tea");
+    assert_eq!(order.send_until_answered().status(), 200); // as a client does
+    assert_eq!(app.get("/orders").send_until_answered().text(), "tea\n");
 });
 ```
 
 ```ts
 await everyDeath("wasmkeep.toml", async (app) => {
-  const order = () =>
-    app.fetch("/orders", { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" });
-  while (!(await order().catch(() => undefined))); // as a client does
-  assert.equal(await (await app.fetch("/orders")).text(), "tea\n");
+  const order = { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" };
+  assert.equal((await app.fetchUntilAnswered("/orders", order)).status, 200); // as a client does
+  assert.equal(await (await app.fetchUntilAnswered("/orders")).text(), "tea\n");
 });
 ```
 
@@ -86,8 +113,8 @@ key is for: without it, one of the deaths leaves two orders.
   overdue alarm rings within half a second here, and within 10 s there.
 - **No clock can be moved.** An alarm in an hour is not tested in a second.
 - **What your app calls outside is the real thing,** or a fake of yours. For one on this
-  machine: `TestApp::start_with(project, &["--allow-outbound", "127.0.0.1"])`, or
-  `TestApp.start(project, { serve: ["--allow-outbound", "127.0.0.1"] })`.
+  machine: `Project::at(path).serve(&["--allow-outbound", "127.0.0.1"])`, or
+  `TestApp.start(path, { serve: ["--allow-outbound", "127.0.0.1"] })`.
 - **A machine that stands still** for most of a second makes a node give up its actors, as a
   long pause does in production. The kit notices, runs that case again, and at last says
   `this machine stalled` rather than that your app is wrong.

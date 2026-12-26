@@ -22,9 +22,9 @@
 //! #[test]
 //! fn an_order_is_kept_once_wherever_the_node_dies() {
 //!     every_death("wasmkeep.toml", |app| {
-//!         let order = || app.post("/orders").header("idempotency-key", "k1").body("tea").send();
-//!         while order().is_err() {}
-//!         assert_eq!(app.get("/orders").send().unwrap().text(), "tea\n");
+//!         let order = app.post("/orders").header("idempotency-key", "k1").body("tea");
+//!         assert_eq!(order.send_until_answered().status(), 200); // as a client does
+//!         assert_eq!(app.get("/orders").send_until_answered().text(), "tea\n");
 //!     });
 //! }
 //! ```
@@ -46,7 +46,7 @@ use std::fmt;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -86,6 +86,48 @@ impl<'a> From<After<'a>> for Moment<'a> {
     fn from(After::Save(actor): After<'a>) -> Self {
         let at = "after-save";
         Self { at, actor }
+    }
+}
+
+/// A `wasmkeep.toml`, or its directory, and what a test gives it. A path alone is one too.
+#[derive(Debug, Clone)]
+pub struct Project {
+    path: PathBuf,
+    values: Vec<(String, String)>,
+    serve: Vec<String>,
+}
+
+impl Project {
+    /// The project at this path.
+    #[must_use]
+    pub fn at(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_owned(),
+            values: Vec::new(),
+            serve: Vec::new(),
+        }
+    }
+
+    /// A value that the front and every class read with `env::get`: over `.env.local`, which
+    /// reaches them as with `wasmkeep dev`. What the project `requires` needs one.
+    #[must_use]
+    pub fn value(mut self, name: &str, value: &str) -> Self {
+        self.values.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Flags of `wasmkeep serve` for the node, such as `["--allow-outbound", "127.0.0.1"]`
+    /// for a server of the test's own.
+    #[must_use]
+    pub fn serve(mut self, flags: &[&str]) -> Self {
+        self.serve.extend(flags.iter().map(|&f| f.to_owned()));
+        self
+    }
+}
+
+impl<P: AsRef<Path>> From<P> for Project {
+    fn from(path: P) -> Self {
+        Self::at(path)
     }
 }
 
@@ -132,29 +174,26 @@ impl fmt::Debug for TestApp {
 }
 
 impl TestApp {
-    /// Builds the project (a `wasmkeep.toml`, or its directory) and starts it. The local
-    /// values, `.env.local`, reach the front and every class, as with `wasmkeep dev`.
+    /// Builds the project and starts it: `TestApp::start("wasmkeep.toml")`, or a
+    /// [`Project`] with values.
     ///
     /// # Panics
     /// The app does not build or start, or there is no `wasmkeep` command: this is for tests.
     #[must_use]
-    pub fn start(project: impl AsRef<Path>) -> Self {
-        Self::start_with(project, &[])
-    }
-
-    /// [`Self::start`], its node with these flags of `wasmkeep serve`, such as
-    /// `--allow-outbound 127.0.0.1` for a server of the test's own.
-    ///
-    /// # Panics
-    /// As [`Self::start`].
-    #[must_use]
-    pub fn start_with(project: impl AsRef<Path>, serve: &[&str]) -> Self {
+    pub fn start(project: impl Into<Project>) -> Self {
+        let project = project.into();
         let program = std::env::var_os("WASMKEEP_BIN").unwrap_or_else(|| "wasmkeep".into());
         let mut process = Command::new(&program)
             .args(["test-kit", "--project"])
-            .arg(project.as_ref())
+            .arg(&project.path)
+            .args(
+                project
+                    .values
+                    .iter()
+                    .map(|(n, v)| format!("--value={n}={v}")),
+            )
             .arg("--")
-            .args(serve)
+            .args(&project.serve)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -196,7 +235,8 @@ impl TestApp {
     }
 
     /// Kills the node at this moment, once. The next one starts by itself, with an empty
-    /// disk: what it has is what the bucket has.
+    /// disk: what it has is what the bucket has. A death that has not come when the app is
+    /// dropped fails the test: it would have tested nothing.
     ///
     /// # Panics
     /// The app has no such class, or another death is still to come.
@@ -254,12 +294,13 @@ impl TestApp {
         said.unwrap_or_else(|why| panic!("{why}"))
     }
 
-    fn stalls(&self) -> u64 {
-        let mut kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
-        let status = kit.ask(r#"{"do":"status"}"#).ok();
-        status
-            .and_then(|s| s.get("stalls")?.as_count())
-            .unwrap_or(0)
+    /// `None` once the kit has ended.
+    fn status(&self) -> Option<Json> {
+        let asked = || {
+            let mut kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
+            kit.ask(r#"{"do":"status"}"#).ok()
+        };
+        catch_unwind(AssertUnwindSafe(asked)).ok().flatten()
     }
 }
 
@@ -268,10 +309,32 @@ thread_local! {
     static IN_A_CASE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// While one runs, no app says anything of itself as it ends.
+struct Quiet;
+impl Quiet {
+    fn new() -> Self {
+        IN_A_CASE.set(true);
+        Self
+    }
+}
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        IN_A_CASE.set(false);
+    }
+}
+
 impl Drop for TestApp {
     fn drop(&mut self) {
-        if std::thread::panicking() && !IN_A_CASE.get() {
-            let stalls = catch_unwind(AssertUnwindSafe(|| self.stalls())).unwrap_or(0);
+        let failing = std::thread::panicking();
+        let status = (!IN_A_CASE.get()).then(|| self.status()).flatten();
+        let armed = status
+            .as_ref()
+            .and_then(|s| s.get("armed")?.get("actor")?.as_str());
+        let armed = armed.filter(|_| !failing).map(str::to_owned);
+        if failing {
+            let stalls = status
+                .and_then(|s| s.get("stalls")?.as_count())
+                .unwrap_or(0);
             if stalls > 0 {
                 eprintln!(
                     "note: this machine stalled {stalls} times during this test, for longer than a \
@@ -283,6 +346,11 @@ impl Drop for TestApp {
         // The end of its input ends the kit, and its node.
         drop(kit.input.take());
         let _ = kit.process.wait();
+        assert!(
+            armed.is_none(),
+            "the node was to die at a write of {}, and that actor saved nothing since",
+            armed.unwrap_or_default()
+        );
     }
 }
 
@@ -296,13 +364,13 @@ impl Drop for TestApp {
 /// # Panics
 /// With `test`, after a line that says where the node died. If the machine stood still
 /// meanwhile, the run is made again; the third time it says that the machine stalled.
-pub fn every_death(project: impl AsRef<Path>, test: impl Fn(&TestApp)) {
+pub fn every_death(project: impl Into<Project>, test: impl Fn(&TestApp)) {
     let app = TestApp::start(project);
+    // The last case can end without its death.
+    let _quiet = Quiet::new();
     let mut said = app.told(r#"{"do":"case"}"#);
     while said.get("case").is_some_and(|case| *case != Json::Null) {
-        IN_A_CASE.set(true);
         let ran = catch_unwind(AssertUnwindSafe(|| test(&app)));
-        IN_A_CASE.set(false);
         said = match ran {
             Ok(()) => app.told(r#"{"do":"case"}"#),
             Err(why) => {
@@ -312,9 +380,7 @@ pub fn every_death(project: impl AsRef<Path>, test: impl Fn(&TestApp)) {
                 }
                 if let Some(place) = said.get("failed").and_then(Json::as_str) {
                     eprintln!("every_death: {place}");
-                    IN_A_CASE.set(true);
                     drop(app);
-                    IN_A_CASE.set(false);
                     resume_unwind(why);
                 }
                 eprintln!("every_death: this machine stalled: the same once more");
@@ -337,7 +403,7 @@ pub fn every_death(project: impl AsRef<Path>, test: impl Fn(&TestApp)) {
 }
 
 /// A request to the app: [`TestApp::get`], [`TestApp::post`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[must_use = "it is sent by `send`"]
 pub struct Request<'a> {
     app: &'a TestApp,
@@ -359,7 +425,21 @@ impl Request<'_> {
         self
     }
 
-    /// Sends it.
+    /// Sends it until an answer comes, as a client does that may send the same again.
+    ///
+    /// # Panics
+    /// None came in a minute.
+    pub fn send_until_answered(self) -> Response {
+        let started = std::time::Instant::now();
+        loop {
+            match self.clone().send() {
+                Ok(answer) => return answer,
+                Err(e) => assert!(started.elapsed() < Duration::from_secs(60), "{e}"),
+            }
+        }
+    }
+
+    /// Sends it, once.
     ///
     /// # Errors
     /// No whole answer came: the node died, or a minute went by. What was asked for may
@@ -397,11 +477,17 @@ impl fmt::Display for NoAnswer {
 impl std::error::Error for NoAnswer {}
 
 /// The app's answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {:?} {:?}", self.status, self.text(), self.headers)
+    }
 }
 
 impl Response {

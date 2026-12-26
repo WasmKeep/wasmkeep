@@ -16,9 +16,10 @@ class Kit {
   #waiting = [];
   #ended;
 
-  constructor(project, serve) {
+  constructor(project, { values = {}, serve = [] }) {
     const program = process.env.WASMKEEP_BIN || "wasmkeep";
-    this.#process = spawn(program, ["test-kit", "--project", project, "--", ...serve], {
+    const given = Object.entries(values).map(([name, value]) => `--value=${name}=${value}`);
+    this.#process = spawn(program, ["test-kit", "--project", project, ...given, "--", ...serve], {
       stdio: ["pipe", "pipe", "inherit"],
     });
     const end = (why) => {
@@ -82,7 +83,7 @@ export class TestApp {
   }
 
   static async start(project, options = {}) {
-    const kit = new Kit(project, options.serve ?? []);
+    const kit = new Kit(project, options);
     const { ready } = await kit.line();
     if (ready?.form !== FORM) {
       await kit.close();
@@ -93,6 +94,18 @@ export class TestApp {
 
   fetch(path, init) {
     return fetch(new URL(path, this.url), init);
+  }
+
+  async fetchUntilAnswered(path, init) {
+    const started = Date.now();
+    for (;;) {
+      try {
+        return await this.fetch(path, init);
+      } catch (e) {
+        // What is wrong with the request itself is so each time.
+        if (Date.now() - started > 60_000 || e?.cause === undefined) throw e;
+      }
+    }
   }
 
   async nodeDies({ before, after, actor }) {
@@ -119,7 +132,7 @@ export class TestApp {
   }
 
   async [Symbol.asyncDispose]() {
-    const stalls = await this.stalls().catch(() => 0);
+    const { armed, stalls } = await this.#kit.ask({ do: "status" }).catch(() => ({}));
     if (stalls > 0) {
       console.error(
         `note: this machine stalled ${stalls} times during this test, for longer than a node's lease. ` +
@@ -127,6 +140,9 @@ export class TestApp {
       );
     }
     await this.close();
+    if (armed) {
+      throw new Error(`the node was to die at a write of ${armed.actor}, and that actor saved nothing since`);
+    }
   }
 
   /** A step of everyDeath. */
@@ -135,8 +151,8 @@ export class TestApp {
   }
 }
 
-export async function everyDeath(project, test) {
-  const app = await TestApp.start(project);
+export async function everyDeath(project, test, options) {
+  const app = await TestApp.start(project, options);
   try {
     let said = await TestApp.case(app, false);
     while (said.case) {

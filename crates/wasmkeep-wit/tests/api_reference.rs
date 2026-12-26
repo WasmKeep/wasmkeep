@@ -688,6 +688,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
     ("Tests in which a node dies", "build/testing.md", &[
         ["test_kit::TestApp", "TestApp", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
         ["test_kit::TestApp::start", "TestApp.start", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::Request::send_until_answered", "TestApp.fetchUntilAnswered", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
         ["test_kit::TestApp::node_dies", "TestApp.nodeDies", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
         ["test_kit::TestApp::node_dies_now", "TestApp.nodeDiesNow", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
         ["test_kit::TestApp::deaths", "TestApp.deaths", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
@@ -762,6 +763,7 @@ const OTHERWISE: &[(&str, &str, &str)] = &[
     ("export_front!", "C", "the hook itself: a front defines it alone, and is built with -DWK_FRONT"),
     ("export_front!", "Zig", "a function that is called, as `wk.actor` is: Zig has no macros"),
     ("export_front!", "Python", "a class, as `Actor` is, whose `exports` the module exports"),
+    ("test_kit::Request::send_until_answered", "TypeScript", "as `fetch`, which it repeats: JavaScript has no request to send"),
     ("db::Client::migrations", "TypeScript", "an option of the constructor: `new db.Client(address, { migrations })`"),
     ("db::Client::migrations", "Python", "an option of the constructor: `db.Client(address, migrations=[...])`"),
     ("db::Client::migrations", "C", "fields of the client: `.migrations` and `.migration_count`"),

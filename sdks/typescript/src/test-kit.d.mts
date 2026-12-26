@@ -31,6 +31,11 @@ export type Moment =
   | { after: "save"; before?: undefined; actor: string };
 
 export interface StartOptions {
+  /**
+   * What the front and every class read with `env.get`: over `.env.local`, which reaches them
+   * as with `wasmkeep dev`. What the project `requires` needs one.
+   */
+  values?: Record<string, string>;
   /** Flags of `wasmkeep serve` for the node, such as `["--allow-outbound", "127.0.0.1"]`. */
   serve?: string[];
 }
@@ -41,8 +46,7 @@ export class TestApp implements AsyncDisposable {
   /** Where the app answers, `http://127.0.0.1:PORT`: the same through every death. */
   readonly url: string;
   /**
-   * Builds the project (a `wasmkeep.toml`, or its directory) and starts it. The local values,
-   * `.env.local`, reach the front and every class, as with `wasmkeep dev`.
+   * Builds the project (a `wasmkeep.toml`, or its directory) and starts it.
    */
   static start(project: string, options?: StartOptions): Promise<TestApp>;
   /**
@@ -50,7 +54,13 @@ export class TestApp implements AsyncDisposable {
    * asked for may have happened. One that comes while a node is dead waits for the next.
    */
   fetch(path: string, init?: RequestInit): Promise<Response>;
-  /** Kills the node at this moment, once. The next one starts by itself, with an empty disk. */
+  /** The same until an answer comes, a minute at most: as a client does that may send it again. */
+  fetchUntilAnswered(path: string, init?: RequestInit): Promise<Response>;
+  /**
+   * Kills the node at this moment, once. The next one starts by itself, with an empty disk. A
+   * death that has not come when `await using` ends the app fails the test: it would have
+   * tested nothing.
+   */
   nodeDies(moment: Moment): Promise<void>;
   /** Kills the node now, and resolves when the next one is there. */
   nodeDiesNow(): Promise<void>;
@@ -71,4 +81,8 @@ export class TestApp implements AsyncDisposable {
  * Write the test as its clients behave: one that has no answer sends the same again. It
  * rejects as `test` does, after a line that says where the node died.
  */
-export function everyDeath(project: string, test: (app: TestApp) => Promise<void>): Promise<void>;
+export function everyDeath(
+  project: string,
+  test: (app: TestApp) => Promise<void>,
+  options?: StartOptions,
+): Promise<void>;

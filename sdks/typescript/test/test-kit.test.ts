@@ -55,6 +55,31 @@ test("what is asked of the kit, and what it answers", async () => {
   ]);
 });
 
+test("a death that does not come fails the test, and values are given", async () => {
+  const armed = { ok: { armed: { actor: "orders/other" }, deaths: [], stalls: 0 } };
+  fake(ready, [{ ok: {} }, armed]);
+  const unused = async () => {
+    await using app = await TestApp.start("p", { values: { A: "x=y" }, serve: ["--no-alarms"] });
+    await app.nodeDies({ after: "save", actor: "orders/other" });
+  };
+  await assert.rejects(unused(), /was to die at a write of orders\/other/);
+  // Asked until it is answered: nobody listens at first.
+  const answers = [new TypeError("fetch failed", { cause: "refused" }), new Response("tea")];
+  const plain = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    const next = answers.shift();
+    if (next instanceof Response) return next;
+    throw next;
+  }) as typeof fetch;
+  try {
+    fake(ready, []);
+    await using app = await TestApp.start("p");
+    assert.equal(await (await app.fetchUntilAnswered("/orders")).text(), "tea");
+  } finally {
+    globalThis.fetch = plain;
+  }
+});
+
 test("a kit of another form, and none", async () => {
   fake({ ready: { url: "", form: 2 } }, []);
   await assert.rejects(TestApp.start("p"), /use the same version/);
@@ -101,8 +126,8 @@ test("an order is kept once wherever the node dies", { skip: !real && "WASMKEEP_
     assert.equal(await list(app), "tea\n");
     assert.equal(await app.deaths(), 1);
   }
-  const until = async (app: TestApp, init?: RequestInit) => {
-    while (!(await order(app, init).catch(() => undefined)));
+  const until = async (app: TestApp, init: RequestInit = { headers }) => {
+    await app.fetchUntilAnswered(orders, { method: "POST", body: "tea", ...init });
     assert.equal(await list(app), "tea\n");
   };
   await everyDeath(project, (app) => until(app));
