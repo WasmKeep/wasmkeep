@@ -150,6 +150,8 @@ class Files(unittest.TestCase):
         self.assertEqual(rb.bump_manifest('pub const version: []const u8 = "0.13.0";\n', 'zig',
                                           ('version',), '0.13.0', '0.13.1'),
                          'pub const version: []const u8 = "0.13.1";\n')
+        self.assertEqual(rb.bump_manifest('other=1.2.3\nversion=0.13.0\n', 'sh', ('version',), '0.13.0', '0.13.1'),
+                         'other=1.2.3\nversion=0.13.1\n')
         toml = '[build-system]\nversion = "9"\n\n[project]\nname = "wasmkeep"\nversion = "0.13.0"\n\n[tool.x]\nversion = "0.13.0"\n'
         out = rb.bump_manifest(toml, 'toml', ('project', 'version'), '0.13.0', '0.13.1')
         self.assertEqual(out, toml.replace('name = "wasmkeep"\nversion = "0.13.0"', 'name = "wasmkeep"\nversion = "0.13.1"'))

@@ -182,6 +182,8 @@ def bump_manifest(text, kind, keys, old, new):
     if kind == 'zig':
         return set_line(text, re.compile(r'^pub const ' + name + r'(?: *: *\[\]const u8)? *= *"([^"\n]*)";', re.M),
                         old, new, keys[0])
+    if kind == 'sh':
+        return set_line(text, re.compile(r'^' + name + r'=(\d+\.\d+\.\d+)$', re.M), old, new, keys[0])
     raise BumpError(f'unknown format {kind}')
 
 
