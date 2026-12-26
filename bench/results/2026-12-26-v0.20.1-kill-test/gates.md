@@ -11,10 +11,11 @@ page says which, and what differs.
 0.20.1 is the first release of 0.20 with files: 0.20.0 was tagged and never published.
 
 - **The published file:** `wasmkeep-0.20.1-x86_64-unknown-linux-gnu.tar.gz`, checked
-  against the release's `SHA256SUMS` and its provenance attestation. The SHA-256 of the
-  archive and of the `wasmkeep` in it are added here once it is published and before the
-  first cell; nothing else on this page changes then. The guests, `ledgerload` and the harness are
-  built from the source of the tag.
+  against the release's `SHA256SUMS` and its provenance attestation. SHA-256 of the archive
+  `14e593e14e2800f5d9184c8d9ee36a9854cb091b639652053f1ef911cead85be`, of the `wasmkeep` in it
+  `864d30cbde60eab8e484872cbb0eaf8de1bb896d7622e3997196b1eaa0206e51`. Added here once it was
+  published and before the first cell. The guests, `ledgerload` and the harness are built
+  from the source of the tag, `5cd16848`.
 - Three OVH VPS-2 (4 vCPU, 8 GB, Debian 13) in Beauharnois, one node each, mutual TLS
   between nodes, one bucket at OVHcloud Object Storage in the same region, a new prefix
   for each cell. The machines also run another small service, which is not touched.
