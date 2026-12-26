@@ -110,9 +110,8 @@ REVIEWED_PATHS = {
         "/r/R/history?name=U", "/r/R/stats?name=U", "/r/R/revoke?name=U",
     },
     "bench/channels-room/src/api.ts": {"/channels", "/r/*"},
-    "bench/channels-room/src/edge.ts": {"/bench/revoke"},
+    "bench/channels-room/edge/src/lib.rs": {"/bench/revoke"},
     "bench/channels-room/src/front.ts": {"/bench/revoke", "/stats"},
-    "bench/channels-room/src/pusher.ts": {"/stats"},
     "bench/channels-room/test/api.test.mjs": {"/channels", "/r/"},
     "bench/test/channels-load.test.mjs": {"/r/"},
     # The sharded key-value example's routes, in shardload's own tests.
