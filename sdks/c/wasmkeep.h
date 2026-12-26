@@ -619,6 +619,9 @@ bool wk_blobs_link_upload(wk_bytes key, uint64_t size, wk_bytes content_type, ui
 /* External databases (ADR 0032): wasmkeep_connect.c, in the build only of an app
  * that uses one. */
 #include "wasmkeep_connect.h"
+/* The client of a database kept by one actor (ADR 0029): wasmkeep_db.c, in the
+ * build only of an app that uses it. */
+#include "wasmkeep_db.h"
 /* The workflow client (ADR 0019): wasmkeep_workflow.c. */
 #include "wasmkeep_workflow.h"
 /* The scaling patterns' callers (ADR 0040, 0047, 0049): wasmkeep_patterns.c,

@@ -12,7 +12,7 @@ static void *xrealloc(void *p, size_t n) {
 
 /* ------------------------------------------------------------- framing */
 
-static void reserve(wk_writer *w, size_t more) {
+void wk_reserve(wk_writer *w, size_t more) {
   if (w->cap - w->len >= more) return;
   size_t cap = w->cap ? w->cap : 64;
   while (cap - w->len < more) cap *= 2;
@@ -21,14 +21,14 @@ static void reserve(wk_writer *w, size_t more) {
 }
 
 void wk_write_u64(wk_writer *w, uint64_t v) {
-  reserve(w, 8);
+  wk_reserve(w, 8);
   for (int i = 7; i >= 0; i--) w->ptr[w->len++] = (uint8_t)(v >> (8 * i));
 }
 
 void wk_write_bytes(wk_writer *w, const void *p, size_t len) {
   /* Bodies are capped at 16 MB by actors.call, so a length always fits. */
   uint32_t n = len > UINT32_MAX ? UINT32_MAX : (uint32_t)len;
-  reserve(w, 4 + (size_t)n);
+  wk_reserve(w, 4 + (size_t)n);
   for (int i = 3; i >= 0; i--) w->ptr[w->len++] = (uint8_t)(n >> (8 * i));
   if (n) memcpy(w->ptr + w->len, p, n);
   w->len += n;
@@ -73,6 +73,33 @@ wk_bytes wk_bytes_dup(const void *p, size_t len) {
   out[len] = 0;
   wk_bytes b = {out, len};
   return b;
+}
+
+wk_bytes wk_trimmed(wk_bytes body) {
+  const char *p = body.ptr, *space = " \t\n\r\f\v";
+  size_t n = body.len;
+  while (n && *p && strchr(space, *p)) p++, n--;
+  while (n && p[n - 1] && strchr(space, p[n - 1])) n--;
+  return wk_bytes_of(p, n > 400 ? 400 : n);
+}
+
+void wk_lossy(char *out, size_t size, const void *p, size_t len) {
+  const uint8_t *s = p;
+  size_t o = 0;
+  if (len > 400) len = 400;
+  for (size_t i = 0; i < len && o + 4 < size;) {
+    size_t n = s[i] < 0x80 ? 1 : (s[i] & 0xe0) == 0xc0 ? 2 : (s[i] & 0xf0) == 0xe0 ? 3 : (s[i] & 0xf8) == 0xf0 ? 4 : 0;
+    if (n && i + n <= len && wk_utf8_valid(s + i, n)) {
+      memcpy(out + o, s + i, n);
+      o += n;
+      i += n;
+    } else {
+      memcpy(out + o, "\xef\xbf\xbd", 3);
+      o += 3;
+      i++;
+    }
+  }
+  out[o] = 0;
 }
 
 int wk_bytes_compare(wk_bytes a, wk_bytes b) {
@@ -682,7 +709,7 @@ void wk_workflow_encode_status(wk_writer *w, const wk_workflow_status *s) {
   wk_writer names = {0};
   for (size_t i = 0; i < s->waiting_count; i++) {
     size_t n = s->waiting_for[i].len;
-    reserve(&names, n + 1);
+    wk_reserve(&names, n + 1);
     if (i) names.ptr[names.len++] = '\n';
     if (n) memcpy(names.ptr + names.len, s->waiting_for[i].ptr, n);
     names.len += n;

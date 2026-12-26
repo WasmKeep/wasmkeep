@@ -71,7 +71,9 @@ fn Values(comptime T: type) type {
     return [@typeInfo(T).@"struct".field_names.len]c.wk_value;
 }
 
-fn toValues(params: anytype) Values(@TypeOf(params)) {
+/// (For this SDK's other files: `db.params`.) A tuple as the values of a
+/// statement.
+pub fn toValues(params: anytype) Values(@TypeOf(params)) {
     var out: Values(@TypeOf(params)) = undefined;
     inline for (params, 0..) |p, i| out[i] = toValue(p);
     return out;
@@ -109,6 +111,29 @@ pub fn execDurable(sql: [*:0]const u8, params: anytype) Error!i64 {
     return if (n < 0) error.Sql else n;
 }
 
+// A cell as `Rows` reads it, here and in `db.zig`.
+
+pub fn intOf(v: c.wk_value) i64 {
+    return switch (v.type) {
+        c.WK_INTEGER => v.as.integer,
+        c.WK_REAL => @intFromFloat(v.as.real),
+        else => 0,
+    };
+}
+
+pub fn realOf(v: c.wk_value) f64 {
+    return switch (v.type) {
+        c.WK_INTEGER => @floatFromInt(v.as.integer),
+        c.WK_REAL => v.as.real,
+        else => 0,
+    };
+}
+
+pub fn textOf(v: c.wk_value) []const u8 {
+    if ((v.type != c.WK_TEXT and v.type != c.WK_BLOB) or v.as.bytes.len == 0) return "";
+    return v.as.bytes.ptr[0..v.as.bytes.len];
+}
+
 /// Query results; call `deinit` when done (text read from them is valid
 /// until then).
 pub const Rows = struct {
@@ -129,28 +154,16 @@ pub const Rows = struct {
     }
 
     pub fn int(self: *const Rows, row: usize, col: usize) i64 {
-        const v = self.get(row, col);
-        return switch (v.type) {
-            c.WK_INTEGER => v.as.integer,
-            c.WK_REAL => @intFromFloat(v.as.real),
-            else => 0,
-        };
+        return intOf(self.get(row, col));
     }
 
     pub fn real(self: *const Rows, row: usize, col: usize) f64 {
-        const v = self.get(row, col);
-        return switch (v.type) {
-            c.WK_INTEGER => @floatFromInt(v.as.integer),
-            c.WK_REAL => v.as.real,
-            else => 0,
-        };
+        return realOf(self.get(row, col));
     }
 
     /// Text or blob bytes; empty for other types.
     pub fn text(self: *const Rows, row: usize, col: usize) []const u8 {
-        const v = self.get(row, col);
-        if (v.type != c.WK_TEXT and v.type != c.WK_BLOB) return "";
-        return v.as.bytes.ptr[0..v.as.bytes.len];
+        return textOf(self.get(row, col));
     }
 
     pub fn deinit(self: *Rows) void {
@@ -588,6 +601,10 @@ pub fn fetchAll(requests: []const FetchRequest, out: []Fetched) void {
 /// Key-value storage built from actors (ADR 0015): `wk.kv.Client`. See
 /// kv.zig.
 pub const kv = @import("kv.zig");
+
+/// The client of a database kept by one actor (ADR 0029); add the C SDK's
+/// `wasmkeep_db.c` to the build.
+pub const db = @import("db.zig");
 
 /// PostgreSQL (ADR 0032); add the C SDK's `wasmkeep_connect.c` to the build.
 pub const pg = @import("pg.zig");
