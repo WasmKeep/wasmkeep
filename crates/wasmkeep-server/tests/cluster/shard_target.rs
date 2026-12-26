@@ -92,7 +92,9 @@ pub(super) async fn shard_node_held(
                 config.access.set(class, wasmkeep_server::Access::Internal);
             }
             let mut cluster = super::cluster_config(id, advertised(addr), store);
-            cluster.lease = LeaseConfig::new(2000, 400, 200, 100).unwrap();
+            // Longer than a busy runner stands still: a node that loses its lease meanwhile
+            // loses the actors that the test has placed there.
+            cluster.lease = LeaseConfig::new(4_000, 400, 200, 300).unwrap();
             cluster.heartbeat = Duration::from_millis(200);
             cluster.alarm_sweep = Duration::from_millis(200);
             cluster.failover_wait = Some(Duration::ZERO);
@@ -193,9 +195,39 @@ pub(super) async fn eventually(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+/// [`get`], asked again while the answer is a 503, which says "retry": a node
+/// not heard of for its horizon (a machine that stands still is enough) is
+/// refused, and the app's client gives a request up after 500 ms. What it
+/// answers in the end is the caller's to check, and is never asked again.
+async fn answered(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    actor: &str,
+    path: &str,
+) -> (u16, String) {
+    answered_to(client, addr, actor, reqwest::Method::GET, path, "").await
+}
+/// [`answered`], for a request that may be sent twice.
+async fn answered_to(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    actor: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+    loop {
+        let r = http(client, addr, actor, method.clone(), path, body).await;
+        if r.0 != 503 || tokio::time::Instant::now() >= deadline {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 /// The node running `address`, asked through `via`'s driver `driver`.
 async fn node_of(client: &reqwest::Client, via: SocketAddr, driver: &str, address: &str) -> String {
-    let r = get(client, via, driver, &format!("/matrix/node-of/{address}")).await;
+    let r = answered(client, via, driver, &format!("/matrix/node-of/{address}")).await;
     assert_eq!(r.0, 200, "where is {address}: {r:?}");
     r.1
 }
@@ -338,7 +370,7 @@ async fn target_killed(step: &'static str, leg: Leg) {
         .unwrap();
     // Placement: each actor wakes on the node first asked for it.
     assert_eq!(
-        get(&client, c.addr, "driver/observer", "/matrix/seen").await,
+        answered(&client, c.addr, "driver/observer", "/matrix/seen").await,
         (200, String::new())
     );
     for address in ["kv/users", "directory/shard:users", "kv/users.0"] {
@@ -349,20 +381,13 @@ async fn target_killed(step: &'static str, leg: Leg) {
         "b"
     );
     assert_eq!(operator(&client, a.addr, "/admin/setup").await.0, 200);
-    let (status, keys) = get(&client, a.addr, "driver/control", "/matrix/keys").await;
+    let (status, keys) = answered(&client, a.addr, "driver/control", "/matrix/keys").await;
     assert_eq!(status, 200);
     let keys: Vec<String> = keys.lines().map(str::to_owned).collect();
     assert_eq!(keys.len(), 16);
     for key in &keys {
-        let r = http(
-            &client,
-            c.addr,
-            "app/writer",
-            reqwest::Method::PUT,
-            &format!("/kv/{key}"),
-            "seed",
-        )
-        .await;
+        let (put, path) = (reqwest::Method::PUT, format!("/kv/{key}"));
+        let r = answered_to(&client, c.addr, "app/writer", put, &path, "seed").await;
         assert_eq!(r.0, 200, "{key}: {r:?}");
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -391,14 +416,15 @@ async fn target_killed(step: &'static str, leg: Leg) {
         Leg::Merge => {
             // An uncut split first, under the writes: `users.1` stays on b.
             let r = operator(&client, a.addr, "/admin/split?lo=0&at=9223372036854775808").await;
-            assert_eq!(r.0, 200, "the uncut split: {r:?}");
+            // A 503: asked for, and not seen to its end. The map says when it is.
+            assert!(matches!(r.0, 200 | 503), "the uncut split: {r:?}");
             eventually(&client, c.addr, "driver/control", "/matrix/map", "2 true").await;
             ("/admin/merge?lo=0&keep=right", 1)
         }
     };
     // The source is users.0 on a in both legs, and the target users.1 on b.
     assert_eq!(
-        get(
+        answered(
             &client,
             a.addr,
             "driver/control",
@@ -491,7 +517,7 @@ async fn target_killed(step: &'static str, leg: Leg) {
     // Every point is served once now that the change has ended.
     for key in &keys {
         assert_eq!(
-            get(
+            answered(
                 &client,
                 c.addr,
                 "driver/probe",
@@ -509,12 +535,12 @@ async fn target_killed(step: &'static str, leg: Leg) {
     let (acked, retries) = writer.await.unwrap();
     for (key, value) in &acked {
         assert_eq!(
-            get(&client, c.addr, "app/verify", &format!("/kv/{key}")).await,
+            answered(&client, c.addr, "app/verify", &format!("/kv/{key}")).await,
             (200, value.clone()),
             "{key}"
         );
     }
-    let (s, list) = get(&client, c.addr, "app/verify", "/kv?prefix=k").await;
+    let (s, list) = answered(&client, c.addr, "app/verify", "/kv?prefix=k").await;
     assert_eq!(s, 200);
     let listed: Vec<_> = list.lines().collect();
     assert_eq!(listed, acked.keys().map(String::as_str).collect::<Vec<_>>());

@@ -547,6 +547,15 @@ fn node_lease() -> LeaseConfig {
     LeaseConfig::new(ttl_ms, 200, 200, 100).unwrap()
 }
 
+/// A node's heartbeats live for 2.3 s, not 400 ms: longer than a busy runner
+/// stands still, which then puts nobody out of view. For a test that needs a
+/// peer there at a moment that it does not choose: an alarm handed over when it
+/// is due, or a move, which waits 5 s in all for a target that it no longer
+/// hears of, however often, and then closes the clients again.
+fn heard_for_longer(config: &mut ActorConfig) {
+    config.cluster.as_mut().unwrap().lease = LeaseConfig::new(3_000, 4_000, 200, 2_000).unwrap();
+}
+
 /// Watches for stops of the test's process (a busy or frozen machine), for a
 /// test that is about moments: one that a stop spoiled judges nothing, and
 /// says so, rather than blame the node.

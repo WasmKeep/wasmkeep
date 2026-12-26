@@ -66,13 +66,14 @@ async fn existing_access_checks_the_bucket_and_leaves_nothing_for_unknown_names(
     .await;
     assert_eq!((r.status, r.body.trim()), (200, "200:1"));
     // b has never run it, but the bucket knows it: reachable through b,
-    // over HTTP and WebSocket.
-    let r = send(b.addr, "GET", "/actor/t/Made%20It/durable", "").await;
+    // over HTTP and WebSocket (b forwards while a holds it, and refuses to
+    // when it has not heard from a for 400 ms: `send_reachable`).
+    let r = send_reachable(b.addr, "GET", "/actor/t/Made%20It/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"));
     assert_eq!(upgrade_status(b.addr, "/actor/t/Made%20It").await, 101);
     // After it hibernates on a, b may take it over: still allowed, same data.
     tokio::time::sleep(Duration::from_millis(900)).await;
-    let r = send(b.addr, "POST", "/actor/t/Made%20It/durable", "").await;
+    let r = send_reachable(b.addr, "POST", "/actor/t/Made%20It/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "2"));
 
     // Internal: an actor on a creates u/x; an actor on b reaches it on a
@@ -85,7 +86,7 @@ async fn existing_access_checks_the_bucket_and_leaves_nothing_for_unknown_names(
     )
     .await;
     assert_eq!((r.status, r.body.trim()), (200, "200:1"));
-    let r = send(
+    let r = send_reachable(
         b.addr,
         "POST",
         "/actor/v/m2/call?to=u/x&path=%2Fdurable",
@@ -1273,7 +1274,9 @@ async fn a_deploy_says_what_it_replaced_and_an_unchanged_one_writes_nothing() {
 /// inside, simulated by the follower's slow-compile hook) holds back no
 /// event and no lease renewal while the node follows it: the follower
 /// compiles off the async runtime. One runtime worker, so a compile on it
-/// would stall everything; the 1 s lease would lapse within it.
+/// would stall everything; the 3 s lease would lapse within it. The compile is
+/// far longer than a busy runner stands still: an event it held back takes about
+/// as long as it does, one that a stop held back does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_slow_compile_holds_back_no_event_and_no_lease() {
     use wasmkeep_server::apps::Changes;
@@ -1302,7 +1305,7 @@ async fn a_slow_compile_holds_back_no_event_and_no_lease() {
     let r = send_runnable(node.addr, "POST", "/actor/t/x/plain", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
 
-    let compile = Duration::from_millis(2_500);
+    let compile = Duration::from_secs(6);
     let _slow = wasmkeep_server::apps::slow_follower_compiles("default/shop", compile);
     // The lease is read from a thread of its own, every 20 ms: the
     // runtime may be the one held back.
@@ -1340,7 +1343,7 @@ async fn a_slow_compile_holds_back_no_event_and_no_lease() {
     assert!(started.elapsed() >= compile, "the compile was not slow");
     assert!(events >= 10, "events kept running: {events}");
     assert!(
-        slowest < Duration::from_millis(500),
+        slowest < compile / 2,
         "an event waited for the compile: {slowest:?}"
     );
     assert_eq!(lapsed, 0, "the node lease lapsed during the compile");

@@ -163,6 +163,22 @@ impl Log {
         self.0.lock().unwrap()[from..].to_vec()
     }
 
+    /// Waits until its node has read `control/changed` `looks` more times
+    /// (once a period, just before it lists the intents or does not) and
+    /// went on to the next; the log index then.
+    async fn looks(&self, looks: usize) -> usize {
+        let from = self.len();
+        let started = std::time::Instant::now();
+        while rates("", &self.since(from)).get_marker <= looks {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{looks} looks at the marker never came"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.len()
+    }
+
     /// Waits until `id`'s node has refreshed its view `periods` more
     /// times (its reads of its own heartbeat, one a round; the one each
     /// listing of `nodes/` makes, on the listing's own task since ADR
@@ -342,14 +358,17 @@ async fn an_announced_intent_is_listed_within_a_period_and_an_unannounced_one_by
     shared.put(&marker, Vec::new().into()).await.unwrap();
     announce(&shared, "one").await;
     let from = log.len();
-    log.periods("a", 2).await;
+    log.looks(2).await;
     let r = rates("a", &log.since(from));
     assert!(r.list_control >= 1, "not listed after the announce: {r:?}");
     wait_drain_line(&shared, "a", "drained").await;
 
-    // Not announced: no listing until the fallback, then one: counted in
-    // a's periods from its last listing of the intents.
-    let to = log.periods("a", 2).await;
+    // Not announced: no listing until the fallback, then one: counted from
+    // a's last listing of the intents in its looks at the marker, each of
+    // which decides whether to list. Its rounds of heartbeat reads are
+    // another task's: a machine that stands still lets one run ahead of
+    // the other.
+    let to = log.looks(2).await;
     shared.delete(&marker).await.unwrap();
     let fallback = wasmkeep_cluster::control::LISTING_FALLBACK_EVERY as usize;
     let is_control = |l: &Logged| l.op == Op::List && l.key.starts_with("control");
@@ -362,15 +381,15 @@ async fn an_announced_intent_is_listed_within_a_period_and_an_unannounced_one_by
         if let Some(next) = entries.iter().position(is_control) {
             let r = rates("a", &entries[..next]);
             assert!(
-                (fallback - 1..=fallback + 1).contains(&r.periods),
-                "the fallback listed after {} periods, not {fallback}",
-                r.periods
+                r.get_marker == fallback,
+                "the fallback listed after {} looks at the marker, not {fallback}",
+                r.get_marker
             );
             break;
         }
         let r = rates("a", &entries);
         assert!(
-            r.periods <= fallback + 2,
+            r.get_marker <= fallback + 2,
             "the fallback never listed: {r:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
