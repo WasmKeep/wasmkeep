@@ -9,6 +9,7 @@ import (
 
 	"github.com/wasmkeep/wasmkeep/sdks/go/aggregate"
 	"github.com/wasmkeep/wasmkeep/sdks/go/call"
+	"github.com/wasmkeep/wasmkeep/sdks/go/db"
 	"github.com/wasmkeep/wasmkeep/sdks/go/directory"
 	"github.com/wasmkeep/wasmkeep/sdks/go/kv"
 	"github.com/wasmkeep/wasmkeep/sdks/go/queue"
@@ -49,6 +50,7 @@ func kindOf(err error) string {
 	var a *aggregate.Error
 	var d *directory.Error
 	var s *shard.Error
+	var b *db.Error
 	switch {
 	case errors.As(err, &k):
 		return kvKinds[k.Kind]
@@ -60,6 +62,8 @@ func kindOf(err error) string {
 		return aggregateKinds[a.Kind]
 	case errors.As(err, &s):
 		return s.Kind.String()
+	case errors.As(err, &b):
+		return string(b.Kind)
 	case errors.As(err, &d):
 		return strconv.Itoa(int(d.Status))
 	}
@@ -99,6 +103,8 @@ func TestEveryClientErrorHasItsKindAndItsText(t *testing.T) {
 			_, err = workflow.New("orders", call.Plain(c)).Status("o1")
 		case "aggregate":
 			_, err = aggregate.New("t", c).Read([]string{"s"})
+		case "db":
+			_, err = db.New("db/main", call.Plain(c)).Query("SELECT 1")
 		case "shard":
 			_, err = shard.NewAdmin("kv", "m", call.Plain(c)).Summary()
 		case "directory":
