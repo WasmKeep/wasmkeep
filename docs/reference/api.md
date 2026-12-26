@@ -1514,11 +1514,13 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `db::Client::new` | `new db.Client` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
-| `db::Client::query` | `db.Client.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
-| `db::Client::exec` | `db.Client.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
-| `db::Client::batch` | `db.Client.batch` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
-| `db::Client::read` | `db.Client.read` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
+| `db::Client::new` | `new db.Client` | `db.Client` | `db.New` | `wk_db_client` | `wk.db.Client.init` |
+| `db::Client::migrations` | `new db.Client` | `db.Client` | `db.Client.Migrations` | `wk_db` | `wk.db.Client.migrations` |
+| `db::Client::migrate` | `db.Client.migrate` | `db.Client.migrate` | `db.Client.Migrate` | `wk_db_migrate` | `wk.db.Client.migrate` |
+| `db::Client::query` | `db.Client.query` | `db.Client.query` | `db.Client.Query` | `wk_db_query` | `wk.db.Client.query` |
+| `db::Client::exec` | `db.Client.exec` | `db.Client.exec` | `db.Client.Exec` | `wk_db_exec` | `wk.db.Client.exec` |
+| `db::Client::batch` | `db.Client.batch` | `db.Client.batch` | `db.Client.Batch` | `wk_db_batch` | `wk.db.Client.batch` |
+| `db::Client::read` | `db.Client.read` | `db.Client.read` | `db.Client.Read` | `wk_db_read` | `wk.db.Client.read` |
 
 ### Fronts
 
@@ -1526,13 +1528,13 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `export_front!` | `defineFront` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::is_websocket` | `isWebSocket` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::hand_off` | `handOff` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::is_channel_handshake` | `isChannelHandshake` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::accept_channels` | `acceptChannels` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::is_channel` | `isChannel` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `room::Client::join` | `room.join` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `export_front!` | `defineFront` | `wasmkeep.Front` | `wasmkeep.ServeFront` | `wk_fetch` | `wk.front` |
+| `front::is_websocket` | `isWebSocket` | `wasmkeep.is_websocket` | `wasmkeep.Request.IsWebSocket` | `wk_is_websocket` | `wk.Request.isWebSocket` |
+| `front::hand_off` | `handOff` | `wasmkeep.hand_off` | `wasmkeep.HandOff` | `wk_hand_off` | `wk.handOff` |
+| `front::is_channel_handshake` | `isChannelHandshake` | `wasmkeep.is_channel_handshake` | `wasmkeep.Request.IsChannelHandshake` | `wk_is_channel_handshake` | `wk.Request.isChannelHandshake` |
+| `front::accept_channels` | `acceptChannels` | `wasmkeep.accept_channels` | `wasmkeep.AcceptChannels` | `wk_accept_channels` | `wk.acceptChannels` |
+| `front::is_channel` | `isChannel` | `wasmkeep.is_channel` | `wasmkeep.Request.IsChannel` | `wk_is_channel` | `wk.Request.isChannel` |
+| `room::Client::join` | `room.Client.join` | `room.Client.join` | `room.Client.Join` | `wk_room_join` | `wk.room.Client.join` |
 
 ### Writing a workflow
 
@@ -1593,7 +1595,14 @@ Every other name on this page is the same word in every SDK, and CI holds it to 
 | `Actor::on_websocket_close` | C | `ws` for WebSocket, as short as C names are |
 | `Actor::on_websocket_close` | Zig | `ws` for WebSocket, as in the C SDK it is made of |
 | `export_front!` | TypeScript | the module's default export is a front, made by `defineFront` |
+| `export_front!` | Go | a function that is called, as `Serve` is: Go has no macros |
+| `export_front!` | C | the hook itself: a front defines it alone, and is built with -DWK_FRONT |
+| `export_front!` | Zig | a function that is called, as `wk.actor` is: Zig has no macros |
+| `export_front!` | Python | a class, as `Actor` is, whose `exports` the module exports |
 | `broadcast::pusher::handler` | TypeScript | `define` makes a class of actors, and Rust's delegates to a handler |
+| `db::Client::migrations` | TypeScript | an option of the constructor: `new db.Client(address, { migrations })` |
+| `db::Client::migrations` | Python | an option of the constructor: `db.Client(address, migrations=[...])` |
+| `db::Client::migrations` | C | fields of the client: `.migrations` and `.migration_count` |
 | `env::get` | Go | one flat namespace, where `get` alone says nothing: the call is the variable |
 | `env::get` | C | one flat namespace, where `get` alone says nothing: the call is the variable |
 | `env::get` | Zig | one flat namespace, where `get` alone says nothing: the call is the variable |
@@ -1604,10 +1613,8 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 
 | | What |
 | --- | --- |
-| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | Python, Go, C and Zig: the client of a database kept by one actor |
-| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front` |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
-| not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients |
+| not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map, a counting tree, a big room and a database ready to deploy |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |

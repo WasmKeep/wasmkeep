@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { install } from "./host-stub";
 import * as kv from "../src/kv";
+import { Client as Database } from "../src/db-client";
+import type { DbError } from "../src/db-wire";
 import * as queue from "../src/queue";
 import { Client as Workflow, type WorkflowError } from "../src/workflow";
 import { Client as Aggregate } from "../src/aggregate-client";
@@ -36,6 +38,7 @@ const clients: Record<string, (kind: string, a: string) => unknown> = {
   queue: () => new queue.Client("queue/jobs").send("m"),
   workflow: () => new Workflow("orders").status("o1"),
   aggregate: () => new Aggregate("t").read(["s"]),
+  db: () => new Database("db/main").query("SELECT 1"),
   shard: () => new Admin("kv", "m").summary(),
   directory: () => new Directory("directory/d").entries(),
 };
@@ -56,7 +59,7 @@ test("every client error has its kind and its text", () => {
     assert(error, line);
     const got =
       client !== "directory"
-        ? (error as kv.KvError | queue.QueueError | WorkflowError | AggregateError).kind
+        ? (error as kv.KvError | queue.QueueError | WorkflowError | AggregateError | DbError).kind
         : error instanceof DirectoryError
           ? String(error.status)
           : "call";

@@ -364,6 +364,8 @@ class Round:
         await self.operator("cluster", "verify", "--app", "kill/held")
         for node in "abc":
             await self.control(node, "start")
+        # The end of the cell asks each node at once (end.sh).
+        await self.ready("abc")
         self.step("done")
 
     async def more(self, nodes):
@@ -432,6 +434,8 @@ class Round:
         await self.from_bucket("bucket at the end")
         for node in "abc":
             await self.control(node, "start")
+        # The end of the cell asks each node at once (end.sh).
+        await self.ready("abc")
         self.step("done")
 
     async def page(self, node):

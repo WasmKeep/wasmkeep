@@ -20,6 +20,7 @@ mod deploy;
 mod dev;
 mod dev_project;
 mod diagnose;
+mod map_cmd;
 mod map_operator;
 mod new_cmd;
 mod node_file;
@@ -101,6 +102,9 @@ enum Command {
     /// Act on one actor of a cluster, through its bucket.
     #[command(subcommand)]
     Actor(ActorCommand),
+    /// The sharded maps of an app, through its bucket and its nodes.
+    #[command(subcommand)]
+    Map(map_cmd::MapCommand),
     /// An app's secrets, sealed in the bucket (ADR 0016). Nodes serving the
     /// app with `--secrets-key` read them within a few seconds.
     #[command(subcommand)]
@@ -827,6 +831,7 @@ fn main() -> anyhow::Result<()> {
         Command::Actor(ActorCommand::AcceptLoss(args)) => actor_accept_loss(&args),
         Command::App(AppCommand::Delete(args)) => app_delete::run(&args),
         Command::App(AppCommand::Format(args)) => app_format_cmd::run(&args),
+        Command::Map(command) => map_cmd::run(&command),
         Command::Secrets(command) => secrets_cmd::run(command),
         Command::State(command) => state_cmd::run(command),
         Command::Dev(args) => dev(args),

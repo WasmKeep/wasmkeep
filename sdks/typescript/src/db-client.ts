@@ -11,17 +11,55 @@ import {
   READ,
   type Rows,
   type Statement,
+  MIGRATE,
+  type Named,
   WRITE,
+  codeOf,
+  decodeMigrated,
   decodeReply,
-  encodeRequest,
+  encodeNamed,
+  explaining,
+  migrateCallFailed,
+  named,
 } from "./db-wire";
+
+export interface ClientOptions {
+  /** The schema, for a database whose class is `db.wasm` of a release:
+   * statements, in order. A request to a database that has not applied them all
+   * brings them first, and is then sent again. Only ever append to the list, and
+   * give the same one to every client of the database.
+   *
+   * A list that is a beginning of what is applied goes on, so old code works while
+   * a deploy rolls: a migration must leave the version before working. */
+  migrations?: readonly string[];
+}
 
 /** Reaches one database actor. Cheap to create. */
 export class Client {
   /** The database at `address` (`class/name`, such as `db/main`). If the
    * name comes from a request (one database per tenant), check it against
    * the names you serve first. */
-  constructor(readonly address: string) {}
+  constructor(readonly address: string, options: ClientOptions = {}) {
+    this.migrations = options.migrations ?? [];
+  }
+
+  private readonly migrations: readonly string[];
+  /** Made at the first request: a front has a new client for each. */
+  private list?: { named: Named | undefined };
+
+  /** Applies the migrations that the database lacks, each once and in its own
+   * durable transaction; how many. For a deploy step: a slow one is then in no
+   * user's request. */
+  migrate(): number {
+    if (this.migrations.length === 0) return 0;
+    const r = this.post(MIGRATE, JSON.stringify({ migrations: this.migrations }));
+    if ("error" in r) throw migrateCallFailed(r.error);
+    return decodeMigrated(r.reply.status, r.reply.body);
+  }
+
+  private post(path: string, body: string) {
+    return callKnown(this.address, "POST", path, [["content-type", "application/json"]], new TextEncoder().encode(body));
+  }
 
   /** Runs one read; returns its rows. A read never changes the database:
    * it runs in a transaction that is rolled back. */
@@ -51,10 +89,21 @@ export class Client {
   }
 
   private send(path: string, statements: readonly Statement[]): Outcome[] {
-    const body = new TextEncoder().encode(encodeRequest(statements));
-    const r = callKnown(this.address, "POST", path, [["content-type", "application/json"]], body);
-    if ("error" in r) throw new DbError("call", r.error);
-    return decodeReply(r.reply.status, r.reply.body, statements);
+    this.list ??= { named: named(this.migrations) };
+    const body = encodeNamed(statements, this.list.named);
+    const ask = () => {
+      const r = this.post(path, body);
+      if ("error" in r) throw new DbError("call", r.error);
+      return r.reply;
+    };
+    let reply = ask();
+    if (this.list.named === undefined) return decodeReply(reply.status, reply.body, statements);
+    // Nothing ran: the migrations, then the same request.
+    if (reply.status === 409 && codeOf(reply.body) === "migrate-first") {
+      this.migrate();
+      reply = ask();
+    }
+    return explaining(reply.body, () => decodeReply(reply.status, reply.body, statements));
   }
 }
 

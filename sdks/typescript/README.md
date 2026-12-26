@@ -87,10 +87,10 @@ after `npm ci` in `sdks/typescript`).
 | `queue.isDelivery(req)`, `queue.handleDelivery(req, handle)` | answer a queue's push delivery, one outcome per message |
 | `http.fetch(url, { method, headers, body, timeoutMs, limit })` | outbound HTTP, synchronously: `{ status, headers, body, text(), json() }`; throws `http.FetchError` when there is no response, or when its body breaks before its end (`incomplete body`; a body longer than `limit`, 16 MiB by default, is cut to it without an error). Works on both engines (QuickJS has no `fetch`, and StarlingMonkey's is asynchronous) |
 | `http.fetchAll([{ url, ...options }, ...])` | several outbound requests at once, waited for together: one `{ ok: true, response }` or `{ ok: false, error }` per request, in input order ([below](#several-outbound-requests-at-once)) |
-| `db.define({ migrations })`, `new db.Client(address)` | a database kept by one actor: the class's handler and the client (`query`, `exec`, `batch`, `read`) ([below](#a-database-kept-by-one-actor)) |
+| `new db.Client(address, { migrations })` | a database kept by one actor: the client of a release's `db.wasm` (`query`, `exec`, `batch`, `read`) ([below](#a-database-kept-by-one-actor)) |
 | `workflow.define(fn, config)`, `new workflow.Client(class)` | durable workflows: `wf.step`, `wf.sleep`, `wf.waitForEvent` ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/workflows.md#typescript)) |
 
-**`kv.defineMapped()`, the server side of `shard` and `directory.define()` are deprecated, and go in 0.21.** Deploy
+**`kv.defineMapped()`, the server side of `shard` and `directory.define()` are deprecated, and go in 0.22.** Deploy
 `sharded-kv.wasm` and `directory.wasm` of a release as classes of the same names, both in one deploy: they keep the map
 and its rows, and `kv.Client` and `shard.Admin` stay as they are
 ([how](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/kv-and-queues.md#from-the-typescript-classes-to-the-components)).
@@ -100,7 +100,7 @@ of its parts, two shards can serve one range. Use the Rust shard and directory c
 and `shard.Admin` work with them as they are. After a restore, `new shard.Operator("kv", "users")` checks and repairs the
 map through `map-operator.wasm` of the release: `check(5n)` says in words what to do next, and `repair(5n)` stops with
 `newer` when shards have rows that the map leaves behind: export them, then call it again with `accept`. The `check`,
-`repair`, `advice` and `clearAside` of `shard.Admin` are deprecated, and go in 0.21.
+`repair`, `advice` and `clearAside` of `shard.Admin` are deprecated, and go in 0.22.
 
 SQL errors throw `SqlError` (with `kind`), failed calls throw `CallError`.
 A `fetch` handler returns a string, bytes, or `{ status, headers, body }`;
@@ -209,7 +209,9 @@ npx wasmkeep-ts build src/index.ts --world front -o front.wasm
 wasmkeep serve front.wasm --actor todos=todos.wasm --front-env front.env
 ```
 
-`@wasmkeep/sdk/front` has `actors`, `env`, `CallError`, `json`, `http`
+`@wasmkeep/sdk/front` has every client that `@wasmkeep/sdk` has (`kv`, `queue`,
+`workflow`, `db`, `directory`, `shard`, `room`, `aggregate`), without the classes
+that serve them. It also has `actors`, `env`, `CallError`, `json`, `http`
 and the request helpers, which `@wasmkeep/sdk` exports too, for actors:
 
 - `caller(req)`: from the `x-wasmkeep-caller` header the host sets. A
@@ -347,22 +349,15 @@ the Rust classes; the differences from the Rust API are listed in the
 `db` makes one actor the owner of an app's shared tables, like a
 Cloudflare D1 database
 (the guide is `docs/database.md` in the repository, the design ADR 0029).
-The class is one call; deploy it `internal`:
+Its class is a release's `db.wasm`: deploy it `internal`. Any other actor of the app brings the
+schema and sends SQL, with every value bound:
 
 ```ts
 import { db } from "@wasmkeep/sdk";
 
-export default db.define({
-  migrations: ["CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL)"],
+const main = new db.Client("db/main", {
+  migrations: ["CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL)"], // only ever append
 });
-```
-
-Any other actor of the app sends it SQL, with every value bound:
-
-```ts
-import { db } from "@wasmkeep/sdk";
-
-const main = new db.Client("db/main");
 main.exec("INSERT INTO todos (text) VALUES (?1)", ["buy milk"]);         // rows changed, durable
 const { columns, rows } = main.query("SELECT id, text FROM todos");      // rows: arrays of values
 db.objects({ columns, rows });                                           // [{ id, text }, ...]
@@ -382,8 +377,7 @@ as a real (`{ tag: "real", val: 2 }` for a whole one); integers past 2^53
 come back as `bigint`. The wire format is the Rust SDK's byte for byte:
 either talks to the other
 (`examples/ts-db` in the repository).
-A TypeScript database spends more of the event's CPU budget encoding
-answers than a Rust one; prefer the Rust class for large answers.
+The class in TypeScript, `db.define({ migrations, limits, allow })`, is deprecated and goes in 0.22.
 
 ## PostgreSQL
 
@@ -683,15 +677,14 @@ Broadcast groups and rooms are in `broadcast` (below), not in this module.
 A total that many callers add to is one hot actor. `aggregate` splits it:
 many **leaf** actors each take a share of the adds, keep a small sum and pass
 it up every couple of seconds to a **sum** actor, the root, which holds the
-total a little late. Export the same node as two internal classes, beside a
-directory class, all batched:
+total a little late. Deploy a release's `tree.wasm` as both classes and its
+`directory.wasm` as the directory's
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)).
+`aggregate.define()`, the same node in TypeScript, is deprecated and goes in 0.22.
 
 ```ts
-// leaf.ts and sum.ts
 import { aggregate } from "@wasmkeep/sdk";
-export default aggregate.define({ flushEveryMs: 2000 });
 
-// a front or an actor
 const views = new aggregate.Client("views", { route: { leaves: 64 } });
 views.setup(64);                                          // once, or to grow
 views.add(userId, [["total", 1n], ["page:42", 1n]]);      // amounts are bigint
@@ -731,6 +724,12 @@ class before the leaves: a 0.16.0 TypeScript root can stop applying under
 
 ### Room core (ADR 0040, R2)
 
+Deploy a release's `big-room.wasm` as the internal classes `room`, `pusher`, `edge` and `relay`, and its
+`directory.wasm`
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
+The same classes in TypeScript, `broadcast.define`, `definePusher`, `defineEdge` and `defineRelay`, are
+deprecated and go in 0.22.
+
 `broadcast.define({ confirm: false })` defines an internal room actor.
 A stateless front imports `broadcast` from `@wasmkeep/sdk/front` and uses
 `new broadcast.Client("room/name")`. It authorizes HTTP publishes and
@@ -764,6 +763,6 @@ Delivery is a fifth class since 0.7.0 (ADR 0040, section 13):
 `room/<its name>` and runs the rounds, relays and scaling. With
 `confirm: true` the room's pull flushes first and the pusher retries 50 ms
 later while the upload is pending. `Client.publish` pokes the pusher only
-when the room's answer asks for it; `broadcast.join` pokes the pusher. A
+when the room's answer asks for it; `Client.join` pokes the pusher. A
 room deployed with 0.6.0 moves its group to its pusher by itself (see the
 changelog).

@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tag: [v0.20.1, v0.19.3]
+        tag: [v0.20.2, v0.19.3]
     env:
       WASMKEEP_SHARD_TIMES: "25"
     steps:
@@ -126,6 +126,7 @@ jobs:
       - run: ./scripts/next-release-suites.sh --no-fail-fast --partition hash:${{ matrix.shard }}/6
         env:
           NEXT_RELEASE_VERSION: after-next
+          WASMKEEP_TEST_THREADS: "8"
 
   # The tutorials run as written (scripts/test-tutorials.sh): three nodes
   # against moto, a kill -9, a drain; the first hour and one server too, from
@@ -149,6 +150,9 @@ jobs:
       # instead when the runner has it).
       - run: |
           pip install --require-hashes --only-binary=:all: -r scripts/requirements/moto.txt
+      # componentize-py, for the front in Python of the first app.
+      - run: |
+          pip install --require-hashes --only-binary=:all: -r scripts/requirements/languages.txt
       # The React tutorial builds a TypeScript actor and a Vite page, with
       # the clone's SDK.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

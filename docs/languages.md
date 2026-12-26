@@ -106,19 +106,25 @@ Each SDK has the version of the server it is released with
 **Fronts** (an app's stateless `wasi:http` component, the
 `wasmkeep:actor/front` world, [ADR 0023](adr/0023-the-front.md)): Rust
 (the `front` module of `wasmkeep-sdk`, without its default `actor`
-feature) and TypeScript (`@wasmkeep/sdk/front`, `wasmkeep-ts build
---world front`), with the `caller`, `host`, `scheme` and `unavailable`
-helpers; see the [Rust](../crates/wasmkeep-sdk/README.md#writing-a-front)
-and [TypeScript](../sdks/typescript/README.md#writing-a-front) READMEs and
-[`examples/todo-front`](../examples/todo-front). Python, Go, C, Zig, D and
-MoonBit build actors only; their front targets come later. Any plain
+feature), TypeScript (`@wasmkeep/sdk/front`, `wasmkeep-ts build
+--world front`), Python (`wasmkeep.Front`, `python -m wasmkeep build APP
+--world front`), Go (`wasmkeep.ServeFront`), C (`wasmkeep_front.h`) and Zig (`wk.front`), with the `caller`, `host`, `scheme` and `unavailable`
+helpers; see the [Rust](../crates/wasmkeep-sdk/README.md#writing-a-front),
+[TypeScript](../sdks/typescript/README.md#writing-a-front),
+[Python](../sdks/python/README.md#writing-a-front),
+[Go](../sdks/go/README.md#writing-a-front),
+[C](../sdks/c/README.md#writing-a-front) and
+[Zig](../sdks/zig/README.md#writing-a-front) READMEs,
+[`examples/todo-front`](../examples/todo-front), and
+[which language to take](#which-language-for-a-front). D and
+MoonBit build actors only. Any plain
 `wasi:http` component is a front too, without the SDK.
 
 **Several calls at once** (`calls.call-many`,
 [ADR 0025](adr/0025-calling-several-actors-at-once.md)): Rust
-(`calls::call_many`) and TypeScript (`actors.callMany`), from actors and
-fronts; Python (`actors.call_many`), Go (`wasmkeep.CallMany`), C
-(`wk_call_many`) and Zig (`wk.callMany`), from actors. D and MoonBit call
+(`calls::call_many`), TypeScript (`actors.callMany`), Python
+(`actors.call_many`), Go (`wasmkeep.CallMany`), C
+(`wk_call_many`) and Zig (`wk.callMany`), from actors and fronts. D and MoonBit call
 one actor at a time.
 
 **Typed actor clients and structured errors**: TypeScript
@@ -166,14 +172,18 @@ The database pattern ([guide](database.md),
 [ADR 0029](adr/0029-a-database-client-as-an-sdk-pattern.md)) has a
 handler (the class that owns the tables, with its migrations) and a
 client. Both speak one JSON format, byte for byte the same in every SDK
-that has it, and `db_langs` runs every client against every handler, on
-both TypeScript engines.
+that has it, and `db_langs` runs every client against a real handler.
 
 | Language | Database handler | Database client |
 | --- | --- | --- |
 | Rust | `db::handle`, `db::migrate` | `db::Client` |
-| TypeScript (both engines) | `db.define`, `db.handle`, `db.migrate` | `db.Client` |
-| Python, Go (TinyGo), C, Zig, D, MoonBit | Later | Later; until then, `actors.call` with the [format](adr/0029-a-database-client-as-an-sdk-pattern.md#the-wire-format) |
+| TypeScript (both engines) | `db.define`, `db.handle`, `db.migrate`: deprecated, gone in 0.22 | `db.Client` |
+| Any | `db.wasm` of a release, from 0.21 | |
+| Python | Not planned | `db.Client` |
+| Go (TinyGo and standard) | Not planned | `db.New` |
+| C (`wasmkeep_db.c` in the build) | Not planned | `wk_db_query`, `wk_db_exec`, `wk_db_batch`, `wk_db_read` |
+| Zig (the same) | Not planned | `wk.db.Client` |
+| D, MoonBit | Not planned | `actors.call` with the [format](adr/0029-a-database-client-as-an-sdk-pattern.md#the-wire-format) |
 
 ### Next, in order
 
@@ -242,7 +252,7 @@ Among them:
   MoonBit.
 - The client of a [big room](designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
   publishes and reads the history with the same bytes and errors. Not in D and MoonBit; the front that
-  lets browsers join is Rust or TypeScript.
+  lets browsers join is in any of them.
 - Who sent a request is the app's front, another actor by its address, or outside. What a client says of
   itself in the caller's header never counts: the node takes it away, and a value the node would not send
   is outside. Not in D and MoonBit.
@@ -280,6 +290,42 @@ program runs when an instance starts.
 any engine. A test asks two instances of each of these languages for numbers from the sources in the
 second column (in Rust from the seeds of the standard hash maps), and from `Math.random()`, Python's `random` and Go's `math/rand`. Not tried: C#, Blood
 and Goose.
+
+## Which language for a front
+
+A front ([concepts](concepts.md#the-front)) can be written in Rust, TypeScript, Python,
+Go, C or Zig, and calls actors in any language. Each request gets a new instance of it,
+so what a language needs to start is paid on **every** request, where an actor pays
+it once and stays:
+
+| The todo app's front | CPU for each request, answered alone | CPU, signed in, with a call to an actor | Component |
+| --- | --- | --- | --- |
+| Rust | 0.02 ms | 0.02 ms | 0.1 MB |
+| C | 0.02 ms | 0.03 ms | 0.1 MB |
+| Zig | 0.04 ms | 0.04 ms | 0.2 MB |
+| TypeScript (QuickJS, the default) | 0.3 ms | 0.4 ms | 1.8 MB |
+| Go (standard) | 0.6 ms | 0.5 ms | 4.9 MB |
+| TypeScript (StarlingMonkey) | 0.7 ms | 1.1 ms | 13.3 MB |
+| Python | 1.5 ms | 1.9 ms | 18.7 MB |
+
+Means of 3,000 requests, one after another, on an AMD Ryzen 9 7950X that did other
+work too ([the file](../bench/results/2026-12-26-0b0d24d2-fronts.csv),
+[how to run it](../bench/README.md)). A second run was within a third of these.
+TinyGo is not measured yet.
+
+- **Rust**, **C** or **Zig** for a busy front: what it takes to start cannot be seen.
+- **TypeScript** on QuickJS, or **Go**, for most: some two thousand requests a second
+  for each core, by the CPU alone.
+- **Python** for a small app whose front and actors you want in one language: a few
+  hundred requests a second for each core. Nothing of it comes near the 50 ms of CPU
+  that a request may take.
+
+A front mostly routes and checks who asks, so it is short, and it is easy to write
+again in another language: the actors and their data stay. The same todo app's
+front is there [in Rust](../examples/todo-front/front),
+[in TypeScript](../examples/ts-todo-front), [in Python](../examples/py-todo-front),
+[in Go](../examples/go-todo-front), [in C](../examples/c-todo-front) and
+[in Zig](../examples/zig-todo-front).
 
 ## Component sizes
 
@@ -650,15 +696,14 @@ are listed in
 [`conformance/schema/patterns.json`](../conformance/schema/patterns.json),
 which both SDKs' tests check.
 
-**A class's pattern data does not move between SDK languages.** A
-scaled pusher's state is bytes in the Rust SDK and text in the
-TypeScript SDK. From `0.14.1` the init of either refuses the other's
-tables (it names the column and both types) instead of loading no state
-and overwriting it at the next save. A workflow's step results are
+**A class's pattern data does not move between SDK languages.** A workflow's step results are
 stored as the code encodes them (a `Stored` value in Rust, JSON in
 TypeScript), which no column type tells apart: keep a workflow class in
-one language. A sharded map and a directory are the exception: the Rust classes [take over what the
-TypeScript ones wrote](kv-and-queues.md#from-the-typescript-classes-to-the-components). The other SDKs
+one language. A sharded map, a directory, an aggregation tree and a big room are the exception: the Rust classes take over what
+the TypeScript ones wrote ([map](kv-and-queues.md#from-the-typescript-classes-to-the-components),
+[tree](designing-for-hot-actors.md#add-into-an-aggregation-tree),
+[room](designing-for-hot-actors.md#from-typescripts-own-classes)). Not back: TypeScript's pusher refuses
+what the Rust one has written. The other SDKs
 keep no pattern tables of their own.
 
 **The scaling patterns' callers.** The aggregation tree
@@ -666,7 +711,8 @@ keep no pattern tables of their own.
 sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) have node classes. Those of a map
 (shard, keeper, directory) are Rust, and a release carries them [as
 components](kv-and-queues.md#the-map-without-a-rust-toolchain): no language needs a class of its own.
-TypeScript has them too, deprecated in 0.20 and gone in 0.21. A tree's (leaf, sum) are Rust or TypeScript.
+TypeScript has them too, deprecated in 0.20 and gone in 0.22. A tree's (leaf, sum) are [a component
+too](designing-for-hot-actors.md#add-into-an-aggregation-tree) from 0.21; TypeScript's go in 0.22.
 The Go and Python SDKs also have their callers: `directory` (a
 map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
 (`kv.NewMap` in Go, `kv.MapClient` in Python) and `shard.Admin`

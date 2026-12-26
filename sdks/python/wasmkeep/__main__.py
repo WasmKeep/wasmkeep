@@ -1,9 +1,10 @@
 """`python -m wasmkeep build APP -o actor.wasm`: builds a module into a
-WasmKeep actor, a WebAssembly component with CPython embedded.
+WasmKeep actor, or with `--world front` into a front, a WebAssembly component
+with CPython embedded.
 
 It runs componentize-py on the WIT files this package carries (wasmkeep/wit),
-on a world of the build's own: world `actor` less the files and connectors that
-the app does not import. This package is on the module path, so an
+on a world of the build's own: world `actor`, or `front`, less the files and
+connectors that the app does not import. This package is on the module path, so an
 installed `wasmkeep` is all a build needs: no clone, no WIT directory to
 name. componentize-py is the one installed with this package (its pinned
 requirement); from a source checkout without it, the `componentize-py`
@@ -55,8 +56,14 @@ _IMPORTS = {
 }
 
 
-def _world(app, paths):
-    """The WIT of the build's world: `actor` less what `app`, and the modules
+# What a world starts from. componentize-py names `wasi:http/types` in one way
+# only when WasmKeep's own `types` is there too, as it is for an actor; it has
+# types alone, so that nothing of it is in the front.
+_BASE = {"actor": "    include actor-base;\n", "front": "    include front-base;\n    import types;\n"}
+
+
+def _world(app, paths, world):
+    """The WIT of the build's world: `world` less what `app`, and the modules
     of its own that it imports, do not use. Found by reading the modules, not
     by running them.
 
@@ -71,7 +78,8 @@ def _world(app, paths):
     used = [i for module, imports in _IMPORTS.items() if module in finder.modules for i in imports]
     lines = [f"    import {i};\n" for i in used]
     return (
-        "package wasmkeep:actor@0.2.0;\n\nworld wasmkeep-build {\n    include actor-base;\n"
+        "package wasmkeep:actor@0.2.0;\n\nworld wasmkeep-build {\n"
+        + _BASE[world]
         + "".join(lines)
         + "    include guest-wasi;\n}\n"
     )
@@ -91,25 +99,26 @@ def _build(args):
         os.path.isfile(os.path.join(path, top + ".py")) or os.path.isdir(os.path.join(path, top)) for path in paths
     ):
         sys.exit(f"wasmkeep: no module {top} in {', '.join(os.path.abspath(path) for path in paths)}")
+    output = args.output or f"{args.world}.wasm"
     with tempfile.TemporaryDirectory(prefix="wasmkeep-") as work:
         copy = os.path.join(work, "wit")
         shutil.copytree(wit, copy)
         with open(os.path.join(copy, "wasmkeep-build.wit"), "w") as f:
-            f.write(_world(args.app, paths))
+            f.write(_world(args.app, paths, args.world))
         command = _componentize_py() + ["-d", copy, "-w", "wasmkeep-build", "componentize", args.app]
         for path in paths:
             command += ["-p", path]
-        command += ["-p", os.path.dirname(_PACKAGE), "-o", args.output]
+        command += ["-p", os.path.dirname(_PACKAGE), "-o", output]
         code = subprocess.call(command)
     if code == 0:
-        print(f"wrote {args.output} ({os.path.getsize(args.output)} bytes)")
+        print(f"wrote {output} ({os.path.getsize(output)} bytes)")
     return code
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="python -m wasmkeep",
-        description="Build a Python module into a WasmKeep actor (a WebAssembly component).",
+        description="Build a Python module into a WasmKeep actor or front (a WebAssembly component).",
     )
     parser.add_argument(
         "--version", action="version", version=f"wasmkeep {__version__} (wasmkeep:actor@{WIT_VERSION})"
@@ -121,8 +130,11 @@ def main(argv=None):
         description="Build the module APP into a component with componentize-py, "
         "against the WIT world this package carries.",
     )
-    build.add_argument("app", metavar="APP", help="the module that exports the actor: `app` for app.py")
-    build.add_argument("-o", "--output", default="actor.wasm", help="the component to write (default: actor.wasm)")
+    build.add_argument("app", metavar="APP", help="the module that exports the actor or front: `app` for app.py")
+    build.add_argument(
+        "--world", choices=sorted(_BASE), default="actor", help="what APP is (default: actor); a front exports a `Front`"
+    )
+    build.add_argument("-o", "--output", help="the component to write (default: actor.wasm, or front.wasm)")
     build.add_argument(
         "-p",
         "--python-path",

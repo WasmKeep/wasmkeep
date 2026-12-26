@@ -138,6 +138,7 @@ plain values.
 | `sockets.send(conn, data)`, `try_send(conn, data)` (`"ok"`, `"gone"` or `"backpressure"`), `broadcast(data, except_conn=)`, `close(conn, code, reason)`, `connections()` | The actor's WebSockets (str is text, bytes binary) |
 | `http.fetch(url, method=, headers=, body=, timeout_ms=, limit=)`, `http.fetch_all(requests)` | Outbound HTTP, one request or several at once ([below](#outbound-http)) |
 | `Response(body, status, headers)`, `json(value, status)` | Full responses; a handler may also return str, bytes, a dict or a list |
+| `req.bytes(limit)`, `req.text(limit)` | The request's body. With a `limit`, `None` when it is longer: at most `limit + 1` bytes are read, whatever its length says |
 | `Headers`, `req.fields`, `CallResponse.fields` | Ordered header pairs, names compared without case: `get(name)` is the first value, `get_all(name)` every value in order, `append`, `set` (replaces all), `delete`. `req.header_list` and `CallResponse.header_list` are the raw pairs; a `Response` may take `header_list=[("set-cookie", "a=1"), ("set-cookie", "b=2")]`, and `actors.call` takes `headers=` as a dict (list values repeat), pairs or `Headers`. `Set-Cookie` is never joined. The older `headers` dicts hold the first value of each name, and are deprecated |
 
 SQL values are `None`, `int`, `float`, `str` and `bytes` (`bool` binds as 0
@@ -260,6 +261,25 @@ numbers outside Rust's `u32`/`u64` raise `ValueError`. The
 [guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/kv-and-queues.md#python) covers the semantics and
 limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.20.2/examples/py-jobs) is a working app.
 
+## A database kept by one actor
+
+`wasmkeep.db` sends SQL to an actor that keeps an app's shared tables. That
+class is `db.wasm` of a release, or one written in Rust or TypeScript
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/database.md)); only the client is in Python.
+
+```python
+from wasmkeep import db
+
+main = db.Client("db/main", migrations=["CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL)"])
+main.exec("INSERT INTO todos (text) VALUES (?1)", ["buy milk"])     # rows changed
+main.query("SELECT id, text FROM todos").objects()                  # [{"id": 1, "text": "buy milk"}]
+main.batch([db.exec_stmt("DELETE FROM todos"), db.query_stmt("SELECT 1")])  # all kept, or none
+```
+
+`read` runs several reads on the same data. A failure raises `db.DbError`
+(`.kind`: sql, not-allowed, too-large, call, refused; after "call" a write may
+have been kept). Bind every value as a parameter; never pass SQL from a request.
+
 ## Aggregation trees and sharded maps
 
 The callers of the scaling patterns (ADR 0047, ADR 0049). The
@@ -309,6 +329,52 @@ orders.cancel("order-42")
 Failures raise `workflow.WorkflowError` (`.kind`: unknown, finished, call,
 refused with `.status`). The [guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/workflows.md#python) covers
 the semantics.
+
+## Writing a front
+
+A front is an app's stateless component
+([ADR 0023](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/adr/0023-the-front.md)):
+it gets every request outside `/actor/` and `/_wasmkeep/`, routes, signs users in,
+and calls the app's actors as an inside caller, so their classes can be `internal`.
+Subclass `Front` in the place of `Actor`, and export one name:
+
+```python
+from wasmkeep import CallError, Front, Response, actors, hand_off, is_websocket, unavailable
+
+class App(Front):
+    def fetch(self, req):
+        user = signed_in(req)  # your own check
+        if user is None:
+            return Response("sign in\n", 401)
+        if is_websocket(req):
+            return hand_off("room", "lobby", f"/ws?user={user}")
+        try:
+            return actors.call(f"todos/{user}", path="/").text()
+        except CallError as e:
+            return unavailable(e)
+
+IncomingHandler = App.exports()
+```
+
+```bash
+python -m wasmkeep build app --world front -o front.wasm
+wasmkeep serve front.wasm --actor todos=todos.wasm --front-env front.env
+```
+
+| Function | |
+| --- | --- |
+| `is_websocket(req)`, `hand_off(class_name, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
+| `is_channel_handshake(req)`, `accept_channels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
+| `is_channel(req)` | One channel of it, to `hand_off` or refuse. `is_websocket` is False for it |
+| `room.Client(address).join(directory, client, after)` | The answer that hands a client to the edge of a big room that has it |
+
+A front also has `env`, `http`, `caller`, `host`, `scheme`, and the clients: `kv`,
+`queue`, `workflow`, `room`, `aggregate`, `directory`, and the database and broker
+modules. Each request gets a new instance, so it has no `storage`, `alarms` or
+`sockets`: using one raises an error that says so. CPython starts for each request
+too: [which language to take for a front](https://github.com/WasmKeep/wasmkeep/blob/v0.20.2/docs/languages.md#which-language-for-a-front).
+[`examples/py-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.20.2/examples/py-todo-front)
+is a whole one.
 
 ## From a clone
 

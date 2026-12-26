@@ -28,9 +28,10 @@ wasip2 = "2.0.1"
 
 [features]
 # The actor world: storage, alarms, WebSockets, the lifecycle hooks,
-# `export!`, and the key-value, queue and workflow patterns. A front
-# (ADR 0023) turns it off (`default-features = false`): its component must
-# import nothing from the actor world beyond `actors` and `env`.
+# `export!`, and the actors of the key-value, queue and workflow patterns.
+# A front (ADR 0023) turns it off (`default-features = false`): it has no
+# state of its own, since each request gets a new instance, and its component
+# must import nothing from the actor world. It keeps the clients.
 default = ["actor"]
 actor = []
 # Deterministic durability-boundary injection for integration fixtures only.

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from host_stub import Response, fail, install
 
-from wasmkeep import aggregate, directory, kv, queue, shard, workflow
+from wasmkeep import aggregate, db, directory, kv, queue, shard, workflow
 from wasmkeep._call import CallFailed
 
 VECTORS = Path(__file__).parents[3] / "crates/wasmkeep-sdk/src/client-error-vectors.txt"
@@ -37,6 +37,7 @@ CLIENTS = {
     "queue": lambda *_: queue.Client("queue/jobs").send("m"),
     "workflow": lambda *_: workflow.Client("orders").status("o1"),
     "aggregate": lambda *_: aggregate.Client("t").read(["s"]),
+    "db": lambda *_: db.Client("db/main").query("SELECT 1"),
     "shard": lambda *_: shard.Admin("kv", "m").summary(),
     "directory": lambda *_: directory.Client("directory/d").entries(),
 }

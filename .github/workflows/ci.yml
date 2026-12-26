@@ -650,6 +650,9 @@ jobs:
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
+        env:
+          # Twice the cores: these tests wait for leases and buckets more than they compute.
+          WASMKEEP_TEST_THREADS: "8"
       - name: Keep the list
         if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1107,10 +1110,10 @@ jobs:
         run: |
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
             crates/wasmkeep-server/tests/{languages,chat,sharded_kv}.rs \
-            crates/wasmkeep-server/tests/{patterns,jobs,workflows,fetch,db,room,connect}_langs.rs \
+            crates/wasmkeep-server/tests/{patterns,jobs,workflows,fetch,db,room,front,connect}_langs.rs \
             crates/wasmkeep-server/tests/{workflows_ts,connect_examples,connect_redis}.rs \
             crates/wasmkeep-server/tests/cluster/{main,saved_langs,blobs}.rs \
-            crates/wasmkeep-cli/tests/sharded_examples.rs
+            crates/wasmkeep-cli/tests/{sharded_examples,todo_front}.rs
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: build every example
         run: |
@@ -1122,13 +1125,19 @@ jobs:
           for ex in examples/c-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/c-fetch/build.sh
           crates/wasmkeep-server/tests/guests/c-stack/build.sh
+          crates/wasmkeep-server/tests/guests/c-front/build.sh
           for ex in examples/zig-*/; do ZIG="python -m ziglang" "$ex/build.sh"; done
           ZIG="python -m ziglang" crates/wasmkeep-server/tests/guests/zig-fetch/build.sh
+          ZIG="python -m ziglang" crates/wasmkeep-server/tests/guests/zig-front/build.sh
           for ex in examples/py-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/py-fetch/build.sh
+          crates/wasmkeep-server/tests/guests/py-front/build.sh
           for ex in examples/go-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/go-fetch/build.sh
           crates/wasmkeep-server/tests/guests/go-fetch/build-std.sh
+          crates/wasmkeep-server/tests/guests/go-front/build.sh
+          crates/wasmkeep-server/tests/guests/go-front/build-std.sh
+          examples/go-todo-front/build-std.sh
           crates/wasmkeep-server/tests/guests/go-patterns/build.sh
           crates/wasmkeep-server/tests/guests/go-patterns/build-std.sh
           (cd crates/wasmkeep-server/tests/guests/ts-fetch && npm ci && npm run build && npm run build:starlingmonkey)
@@ -1181,7 +1190,7 @@ jobs:
           sdks/python/scripts/package.sh "$RUNNER_TEMP/python-package"
           cp "$RUNNER_TEMP/python-package/counter.wasm" examples/py-counter/counter.wasm
       - name: the counter contract and the chat suite, against every language
-        run: cargo nextest run -p wasmkeep-server --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --locked
+        run: cargo nextest run -p wasmkeep-server --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --test front_langs --locked
       # `flush` and the durable delete of each language: written on one node,
       # the node killed, read on the other.
       - name: what each language was told is saved, on two nodes, and its files
@@ -1206,6 +1215,8 @@ jobs:
           WASMKEEP_TEST_REDIS_URL: redis://127.0.0.1:6379
           WASMKEEP_TEST_NATS_URL: nats://langsuser:langs-test@127.0.0.1:4222
         run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --test connect_redis --locked -E 'not binary(=connect_redis) | test(=the_example_counts_a_visit_once_per_key)'
+      - name: the todo front in the languages built here, with its actor
+        run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
       - name: the projects wasmkeep new writes
         run: cargo nextest run -p wasmkeep-cli --test new_project --locked
       - name: the sharded examples from their project files, with the components as a release names them
@@ -1268,8 +1279,8 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
         run: |
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
-            crates/wasmkeep-server/tests/{typescript_to_rust_maps,big_room,aggregate}.rs \
-            crates/wasmkeep-cli/tests/{todo_front,shard_restored}.rs crates/wasmkeep-cli/tests/numbers_restored/{rooms,groups}.rs
+            crates/wasmkeep-server/tests/{typescript_to_rust_maps,big_room,aggregate,db_component}.rs \
+            crates/wasmkeep-cli/tests/{todo_front,shard_restored}.rs crates/wasmkeep-cli/tests/numbers_restored/{rooms,groups,rolled}.rs
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: The SDK as a package, installed outside the checkout
         run: |
@@ -1285,16 +1296,16 @@ jobs:
           (cd crates/wasmkeep-server/tests/guests/ts-released && npm ci && npm run build)
           # The channels bench app (bench/channels-room): built, not run.
           (cd bench/channels-room && npm ci && npm run build)
-      - name: a sharded map whose classes are those of released TypeScript SDKs, moved to the Rust ones
-        run: cargo nextest run -p wasmkeep-server --test typescript_to_rust_maps --locked --no-fail-fast
+      - name: a sharded map and a database whose classes are those of released TypeScript SDKs, moved to the Rust ones
+        run: cargo nextest run -p wasmkeep-server --test typescript_to_rust_maps --test db_component --locked --no-fail-fast
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the
       # runner's few cores push over.
       - name: the big room against the default CPU budget, alone
         run: cargo nextest run -p wasmkeep-server --test big_room --locked
       # The same for the TypeScript aggregation tree (#728): a root or a
-      # leaf of examples/ts-page-views on QuickJS, with a fuel ceiling per
-      # event beside the budget.
+      # leaf of tests/guests/ts-fetch on QuickJS, with a fuel ceiling per
+      # event beside the budget; and the released node on their databases.
       - name: the TypeScript aggregation tree against the default CPU budget, alone
         run: cargo nextest run -p wasmkeep-server --test aggregate --locked -E 'test(/^typescript_/)'
       # Nightly and by hand only: its heaviest alarm takes about 20 ms of
@@ -1305,11 +1316,11 @@ jobs:
         if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         run: cargo nextest run -p wasmkeep-server --test big_room --locked --run-ignored only -E 'test(=typescript_big_room_full_window_at_default_budget_starlingmonkey)'
       - name: the todo front, in Rust and in TypeScript, with its actor
-        run: cargo nextest run -p wasmkeep-cli --test todo_front --locked
+        run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'not test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
       - name: a sharded map whose shards are TypeScript, repaired with the Rust SDK, then with the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
-      - name: an open page of a big room that is put back, whose room is TypeScript, then Rust
-        run: cargo nextest run -p wasmkeep-cli --test numbers_restored --locked -E 'test(/^(rooms|groups)::/)'
+      - name: big rooms that are put back, and an app that moves from TypeScript's classes to the released ones
+        run: cargo nextest run -p wasmkeep-cli --test numbers_restored --locked -E 'test(/^(rooms|groups|rolled)::/)'
       - name: Keep the list
         if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1369,6 +1380,9 @@ jobs:
             examples/sharded-kv/kv
             examples/sharded-kv/directory
             examples/sharded-kv/operator
+            examples/patterns/tree
+            examples/patterns/big-room
+            examples/patterns/db
             examples/sharded-kv/app
             examples/workflows/orders
             examples/workflows/ledger

@@ -42,6 +42,8 @@ mod core;
 #[cfg(feature = "actor")]
 pub use core::{Core, Host, IDLE_EXPIRY, Pull, Store};
 mod protocol;
+#[cfg(test)]
+pub(crate) use protocol::joined;
 pub use protocol::{Client, pusher_of};
 #[cfg(feature = "actor")]
 pub use protocol::{Room, handler};

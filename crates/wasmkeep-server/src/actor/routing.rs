@@ -528,7 +528,7 @@ impl ServiceInner {
     ) -> Result<CallResponse, CallError> {
         let me = match caller {
             Caller::Actor(me, ..) => Some(me),
-            Caller::Front => None,
+            Caller::Front | Caller::Command => None,
         };
         if me == Some(&target) || chain.contains(&target) {
             return Err(CallError::Reentrant);
@@ -574,7 +574,7 @@ impl ServiceInner {
     ) -> Result<CallResponse, CallError> {
         let me = match caller {
             Caller::Actor(me, ..) => Some(me),
-            Caller::Front => None,
+            Caller::Front | Caller::Command => None,
         };
         let head = request.method.eq_ignore_ascii_case("HEAD");
         let mut req = build_request(caller, &target, request)?;

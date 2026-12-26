@@ -234,9 +234,9 @@ retried safely.
 
 Existing SDK helpers do this for their patterns:
 
-- A database client uses `db::Client::batch` in Rust or
-  `db.Client.batch` in TypeScript for a transaction on its database
-  actor.
+- A database client has `batch` for a transaction on its database
+  actor, in every supported SDK
+  ([names](reference/api.md#a-database-kept-by-one-actor)).
 - A queue client uses `queue::Client::send_batch` or
   `queue.Client.sendBatch` to enqueue a batch in one write, all or none.
 
@@ -261,6 +261,64 @@ This was a **10 s** workstation trial at build `699ebec`, with moto on
 loopback, node data on tmpfs and the load on the same machine. It is
 not a real-bucket or fleet result. Combining socket frames also saves
 fan-out work; batching SQL alone does not provide that saving.
+
+## Add into an aggregation tree
+
+A total that many callers add to (page views, likes, a quota's use) is one hot actor. An
+**aggregation tree** (a preview) splits it: each add goes to one of a few **leaf** actors, which gathers
+for two seconds and sends one sum up to the root, the **sum** actor. The total at the root is a few
+seconds late. A total has a count and a sum, and a tree holds many of them under names (`total`,
+`page:42`).
+
+The classes run no code of yours: from 0.21 a release carries them, `tree.wasm` for the leaves and the
+sums, and `directory.wasm` for the tree's map, which is the one of a
+[map](kv-and-queues.md#the-map-without-a-rust-toolchain). Name them beside your own class, in whatever
+language that is:
+
+```toml
+[classes.leaf]
+component = "tree.wasm"
+access = "internal"
+writes = "batched"
+
+[classes.sum]
+component = "tree.wasm"
+access = "internal"
+writes = "batched"
+
+[classes.directory]
+component = "directory.wasm"
+access = "internal"
+```
+
+The app adds and reads with its SDK's client, `aggregate` in Rust, TypeScript, Python, Go and Zig,
+`wk_aggregate` in C:
+
+```ts
+const views = new aggregate.Client("views", { route: { leaves: 8 } });
+views.setup(8);                                       // once, or to grow
+views.add(visitor, [["total", 1n], ["page:42", 1n]]); // any key that spreads the callers
+const [total] = views.read(["total"]);                // { count, sum }, or undefined
+```
+
+| Configuration of `leaf` and `sum` | |
+| --- | --- |
+| `FLUSH_EVERY_MS` | How long a node gathers before it sends up: 200 to 60000, 2000 if not set |
+| `LEAF_CLASS`, `SUM_CLASS`, `DIRECTORY_CLASS` | The classes' names, if they are others than here. The client is told the same ones |
+
+Give both classes the same values. One that is wrong is named in the answer of every request (`500`) and
+in the log.
+
+- **A plain `add` can be lost** with its leaf's node, about the last second of it. `add_durable` is
+  answered once the leaf has it in the bucket.
+- **An add that is sent twice counts twice.** The client never sends one again that may have run.
+- Runnable: [in TypeScript](../examples/ts-page-views), [in Go](../examples/go-page-views). How it works:
+  [ADR 0047](adr/0047-aggregation-trees-on-the-directory.md).
+
+**From TypeScript's own classes.** `aggregate.define()` is deprecated in 0.21 and goes in 0.22. Give the
+leaf and the sum class `tree.wasm`, both in one deploy, and move `flushEveryMs` to `FLUSH_EVERY_MS`. The
+totals stay, and a batch that is under way arrives once: tested with a leaf stopped before its batches
+went out, and with one that had not heard that they arrived. The way back works too.
 
 ## Refuse excess work in the front
 
@@ -291,18 +349,36 @@ CDN.
 Use the SDK broadcast room when one logical stream needs more sockets than
 one actor can hold, with ordered delivery and reconnect recovery. The room
 is still one sequencer; independent streams should use independent rooms.
-Rust exposes `wasmkeep_sdk::directory` and `wasmkeep_sdk::broadcast`;
-TypeScript exposes `directory`, `broadcast` and the browser-only
-`@wasmkeep/sdk/room-client`. See the runnable
+From 0.21 a release carries its classes ready to deploy, `big-room.wasm` and
+`directory.wasm`: the app writes the front, which decides who may join and publish.
+The browser has a client, `@wasmkeep/sdk/room-client`. See the runnable
 [TypeScript room](../examples/ts-big-room/README.md) and
 [ADR 0040](adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md).
 An actor in any of the supported languages publishes into the room and reads its
 history through its SDK's `room` (`wasmkeep_sdk::room`, `room` of `@wasmkeep/sdk`,
 `wasmkeep.room`, `sdks/go/room`, `wk_room` and `wk.room`:
-[the names](reference/api.md#the-clients)); the room's classes, and the front that
-admits browsers, are Rust or TypeScript.
+[the names](reference/api.md#the-clients)); the front that admits browsers is in any of the
+supported languages.
 
-Deploy an internal directory, room, pusher, edge and relay class. The front
+Name the classes in the app's [`wasmkeep.toml`](project-file.md), all `access = "internal"`: `room`,
+`pusher` (with `writes = "batched"`), `edge` and `relay` with `component = "big-room.wasm"`, and
+`directory` with `directory.wasm`. The four of the room take one `config` file:
+
+| Setting | |
+| --- | --- |
+| `CAPACITY` | Sockets an edge: 1 to 500, 500 if not set |
+| `CONFIRM` | `true`: a message is broadcast only once it is durable. `false` if not set |
+| `HYSTERESIS_MS` | How long an edge stays empty before the room does without it: 60000 if not set |
+| `DIRECTORY` | The room's map, `{name}` for the room's name, which must be in it: `directory/bg:{name}` if not set. The front gives the same one to `join` |
+| `EDGES` | A fixed list, `edge/a,edge/b` (`{name}` as above), instead of a room that grows |
+| `ROOM_CLASS`, `PUSHER_CLASS`, `EDGE_CLASS`, `RELAY_CLASS` | The classes' names, if they are others |
+
+A value that is wrong is named in the answer of every request (`500`) and in the log. Two rooms with
+different settings need two sets of classes. `GET /stats` of the pusher tells the app's front how many
+edges and relays there are, and the settings in force: look there after a deploy, since a name that
+is spelt wrong is nobody's setting and is not reported.
+
+The front
 admits clients, looks up their edge through the directory and hands off the
 socket. Publish over HTTP through the front; the socket accepts only
 keepalive pings. The room numbers messages and keeps the history; the pusher
@@ -390,6 +466,26 @@ real-bucket run, at 3,000 to 6,000 clients with stalled readers, is on
 [0.10.0](benchmarks.md#a-big-room-on-three-nodes-0100). A big room that loses a
 node, and 10,000 clients, are not measured. The older single-actor room trial above is a
 separate workload, not evidence for this pattern's capacity.
+
+### From TypeScript's own classes
+
+`broadcast.define`, `definePusher`, `defineEdge` and `defineRelay` are deprecated in 0.21 and go in 0.22.
+Build your classes with 0.20.1 or later first and deploy them, then give the four classes `big-room.wasm`,
+all in one deploy, and move the options to its configuration (`capacity` is `CAPACITY`, `confirm` is
+`CONFIRM`). **A room with a fixed list (`edges`) must name it in `EDGES`:** without it, the pusher starts a group
+that grows, beside your edges. If your `directory` has no room name in it, give the map
+a new name, in `DIRECTORY` and in the front's `join`: the pusher makes it anew with the edges that
+it has. Clients stay
+connected, the room keeps its history and its edges, and a split under way goes on where it was.
+
+- **While nodes change over** (each asks for a new version every 3 s) both versions serve the room side by
+  side. An actor that the new version has run is run by no node that has the old one still: that node
+  answers `503`, and gets the new version at once. Nothing that was acknowledged is lost.
+- **The way back:** deploy the old classes, then `wasmkeep actor delete pusher/<room name>`. TypeScript's pusher
+  cannot read what the new one wrote: until you delete it, messages are saved, clients stay connected and can
+  join, and nobody hears anything new. A new pusher goes by the directory. The room and the edges need
+  nothing. If you go forward again instead, what was published meanwhile arrives with the next message,
+  or within a minute.
 
 ### When some clients cannot join, or hear nothing
 

@@ -20,7 +20,7 @@ else
 fi
 wit-bindgen c ../../../crates/wasmkeep-wit/wit --world actor --out-dir "$out"
 "$CC" -std=c11 -D_POSIX_C_SOURCE=200809L -O1 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
-  -I.. -I"$out" "${san[@]}" http_test.c ../wasmkeep_wire.c -Wl,--gc-sections -o "$out/http_test"
+  -I.. -I"$out" "${san[@]}" http_test.c ../wasmkeep_wire.c ../wasmkeep_front.c -Wl,--gc-sections -o "$out/http_test"
 "$out/http_test"
 # The connectors' client over a fake host, against the shared vectors.
 "$CC" -std=c11 -D_POSIX_C_SOURCE=200809L -O1 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \

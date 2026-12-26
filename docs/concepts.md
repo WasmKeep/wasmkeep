@@ -77,6 +77,12 @@ node's actors with `actors.call`:
 - **Its values.** `env.get` reads the files given with `serve --front-env
   FILE` (`NAME=value` lines, as `--env` for a class). `self-address`
   returns `<tenant>/_front/main`.
+- **What the app keeps, it reaches through actors:** a front has the clients of
+  key-value stores, queues, workflows, databases that an actor keeps, sharded maps
+  (their operator's calls too), big rooms and counting trees, and of the
+  connections to a database server or a broker. It has no storage, alarms or
+  WebSockets of its own, since each request gets a new instance; using one is an
+  error, in all but Python when it is built. A queue delivers to an actor, never to the front.
 - **The host's headers are the host's.** Every `x-wasmkeep-` header or
   trailer a client sends is removed before the front sees the request, and
   every one the front sets on its response is removed before the client
@@ -106,7 +112,8 @@ node's actors with `actors.call`:
   that the host marks with `x-wasmkeep-upgrade: websocket` (a client
   cannot send it). The front may answer with a **hand-off**, three
   headers naming the class, the name (percent-encoded) and the path
-  (`hand_off(class, name, path)` in Rust, `handOff` in TypeScript): its
+  (`hand_off(class, name, path)` in Rust and Python, `handOff` in TypeScript,
+  `HandOff` in Go, `wk_hand_off` in C, `wk.handOff` in Zig): its
   instance stops and its slot is freed, and the host opens the socket on
   that actor of the app as an inside caller, so the class can be
   `internal`. `on-websocket-open` receives the front's path; every event
@@ -124,13 +131,16 @@ node's actors with `actors.call`:
   each channel the client subscribes, on a request the host marks
   `x-wasmkeep-upgrade: channel` (`is_channel` / `isChannel`), by handing
   it off as above.
-- **SDKs.** Rust (`wasmkeep_sdk::front`) and TypeScript
-  (`@wasmkeep/sdk/front`, `wasmkeep-ts build --world front`) build fronts,
+- **SDKs.** Rust (`wasmkeep_sdk::front`), TypeScript
+  (`@wasmkeep/sdk/front`, `wasmkeep-ts build --world front`), Python
+  (`wasmkeep.Front`, `python -m wasmkeep build APP --world front`), Go
+  (`wasmkeep.ServeFront`), C (`wasmkeep_front.h`) and Zig (`wk.front`) build fronts,
   with helpers: `caller()` (the front, an actor, or outside; actors use it
   to answer their front only), `host()`, `scheme()` (from the first
   `X-Forwarded-Proto`, only as good as the proxy that sets it) and
   `unavailable(err)` (503 with `Retry-After: 1` for `failed` and
-  `timeout`). Other languages come later ([Languages](languages.md)).
+  `timeout`). [Which one to
+  take](languages.md#which-language-for-a-front).
   [`examples/todo-front`](../examples/todo-front) is one.
 - **Where it runs.** On the node that received the request, on the public
   port only: it is never forwarded, and the cluster port does not serve

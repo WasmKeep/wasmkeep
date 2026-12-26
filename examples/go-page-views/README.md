@@ -5,9 +5,9 @@ an aggregation tree
 ([ADR 0047](../../docs/adr/0047-aggregation-trees-on-the-directory.md))
 reached through the [Go SDK](../../sdks/go)'s `aggregate` client. Each view
 goes to one of 8 **leaf** actors, which pass their sums up to the **sum**
-actor, the root; a **directory** actor holds the tree's map. Those node
-classes are Rust or TypeScript ([languages](../../docs/languages.md)): this
-example deploys the TypeScript ones of ts-page-views. The Go app is class
+actor, the root; a **directory** actor holds the tree's map. Those
+classes are [ready components of a
+release](../../docs/designing-for-hot-actors.md#add-into-an-aggregation-tree). The Go app is class
 `app`, at `/actor/app/main`:
 
 | Route | What it does |
@@ -16,18 +16,17 @@ example deploys the TypeScript ones of ts-page-views. The Go app is class
 | `GET /counts` | the root's totals as JSON |
 | `POST /setup` | grows the tree to 8 leaves (once, or to grow it) |
 
-From the repository root:
+`$v` is the version of your `wasmkeep`, 0.21.0 or later:
 
 ```bash
-(cd sdks/typescript && npm ci)
-(cd examples/ts-page-views && npm ci && npm run build)
-(cd examples/ts-page-views && curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/directory.wasm")
-examples/go-page-views/build.sh   # TinyGo 0.45 (see build.sh)
-cargo run -p wasmkeep-cli -- serve \
-  --actor app=examples/go-page-views/page-views.wasm \
-  --actor leaf=examples/ts-page-views/leaf.wasm \
-  --actor sum=examples/ts-page-views/sum.wasm \
-  --actor directory=examples/ts-page-views/directory.wasm \
+cd examples/go-page-views
+./build.sh   # TinyGo 0.45 (see build.sh)
+for f in tree.wasm directory.wasm; do
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
+done
+wasmkeep serve \
+  --actor app=page-views.wasm \
+  --actor leaf=tree.wasm --actor sum=tree.wasm --actor directory=directory.wasm \
   --access leaf=internal --access sum=internal --access directory=internal \
   --writes leaf=batched --writes sum=batched
 ```

@@ -53,10 +53,15 @@
 //!
 //! [ADR 0015]: https://github.com/wasmkeep/wasmkeep/blob/main/docs/adr/0015-kv-and-queues-as-sdk-patterns.md
 
+// The actor's half of what goes over the wire has no user in a front.
+#![cfg_attr(not(feature = "actor"), allow(dead_code))]
+
 use std::fmt;
 
+#[cfg(feature = "actor")]
 use crate::http::{self, IncomingRequest, Method, ResponseOutparam};
 use crate::wire::{self, Reader, Writer};
+#[cfg(feature = "actor")]
 use crate::{SqlError, Value, alarms, now_ms, params, storage};
 
 const PREFIX: &str = "/wasmkeep-queue/v1";
@@ -221,6 +226,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[cfg(feature = "actor")]
 impl From<SqlError> for Error {
     fn from(e: SqlError) -> Self {
         Error::Storage(e.to_string())
@@ -495,6 +501,7 @@ fn decode_dead(buf: &[u8]) -> Option<Vec<DeadLetter>> {
 
 /// Whether `request` is a push delivery from a queue (call
 /// [`handle_delivery`] for it).
+#[cfg(feature = "actor")]
 pub fn is_delivery(request: &IncomingRequest) -> bool {
     matches!(request.method(), Method::Post)
         && request.path_with_query().as_deref() == Some(DELIVER_PATH)
@@ -505,6 +512,7 @@ pub fn is_delivery(request: &IncomingRequest) -> bool {
 /// Deliveries from outside clients (without `x-wasmkeep-caller`) get `403`.
 /// Record handled ids in this actor's database, in the same event, when a
 /// duplicate delivery would matter.
+#[cfg(feature = "actor")]
 pub fn handle_delivery(
     request: IncomingRequest,
     out: ResponseOutparam,
@@ -540,6 +548,7 @@ pub fn handle_delivery(
 
 /// The queue actor's side: its tables, the operations on them, push
 /// delivery from the alarm, and the protocol [`Client`] speaks.
+#[cfg(feature = "actor")]
 pub mod store {
     use super::*;
 

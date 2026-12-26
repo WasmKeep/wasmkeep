@@ -473,7 +473,70 @@ curl -s localhost:8080/ | grep '<h1>'
 deploy` deploys it again, as the note says. To keep the rollback, undo
 the change in the file too.
 
-## 13. Clean up
+## 13. The same front in Python
+
+The front and the actors are components, and call each other by name: neither
+knows what the other is written in. Put a front in Python over the class in Rust
+that is running. It has the same API (and no page). This part is optional: it
+needs Python 3.10 or later, and
+[componentize-py](https://github.com/bytecodealliance/componentize-py), which
+builds it:
+
+```bash
+pip install componentize-py==0.25.1
+```
+
+Copy the front, one file, and name it in `wasmkeep.toml`:
+
+<!-- test: python -->
+```bash
+cp ../../examples/py-todo-front/app.py front.py
+sed -i -e '/^\[front\]/,/^watch/ {
+  s|^component = .*|component = "front.wasm"|
+  s|^build = .*|build = "PYTHONPATH=../../sdks/python python3 -m wasmkeep build front --world front -o front.wasm"|
+  s|^watch = .*|watch = ["front.py"]|
+}' wasmkeep.toml
+sed -n '/^\[front\]/,/^watch/p' wasmkeep.toml | grep -v '^#'
+```
+
+```toml
+[front]
+component = "front.wasm"
+build = "PYTHONPATH=../../sdks/python python3 -m wasmkeep build front --world front -o front.wasm"
+requires = ["TOKENS"]
+watch = ["front.py"]
+```
+
+`PYTHONPATH` takes the SDK from the clone, as the Rust crates do. In a project of
+your own, `pip install wasmkeep` brings it, and `componentize-py` with it.
+`front.py` reads as the Rust front does. This is where it decides that a request
+is a user's, and asks that user's actor:
+
+```python
+r = actors.call(f"{CLASS}/{user}", method=req.method, path=rest or "/", headers=headers, body=body)
+```
+
+Deploy it, and ask for the list again:
+
+<!-- test: python-deploy -->
+```bash
+wasmkeep deploy --bucket s3://demo
+until curl -s localhost:8080/ | grep -q 'in Python'; do sleep 1; done
+curl -s -H "Authorization: Bearer $token" localhost:8080/api/todos
+```
+
+```text
+acme/todo from wasmkeep.toml, before switching:
+  front: changed
+acme/todo: version 7d3a90b1c4e2f658 is current (deploy 4)
+[{"id":1,"text":"ship it"}]
+```
+
+The actor, its list and the secret `TOKENS` stayed where they were: only the front
+was replaced. [Which language to take for a
+front](../languages.md#which-language-for-a-front) says what each costs.
+
+## 14. Clean up
 
 Stop the node and the bucket, wait for them to exit, and remove the copy:
 
@@ -513,7 +576,11 @@ moto kept the bucket in memory, so it is gone too.
   [the SDK's README](../../crates/wasmkeep-sdk/README.md#writing-a-front);
   in TypeScript, [its README](../../sdks/typescript/README.md#writing-a-front)
   and [`examples/ts-todo-front`](../../examples/ts-todo-front), the same
-  front over the same `todos` class.
+  front over the same `todos` class; in Python,
+  [its README](../../sdks/python/README.md#writing-a-front) and
+  [`examples/py-todo-front`](../../examples/py-todo-front); in Go,
+  [its README](../../sdks/go/README.md#writing-a-front) and
+  [`examples/go-todo-front`](../../examples/go-todo-front).
 - [The example's README](../../examples/todo-front/README.md): what to
   copy from it (sign-in that fails closed, names checked before a call)
   and what not.

@@ -8,6 +8,7 @@ package wasmkeep
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_actor_storage"
 	types "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_actor_types"
+	"github.com/wasmkeep/wasmkeep/sdks/go/internal/sqlvalue"
 )
 
 // Exec runs one statement that returns no rows and returns the number of
@@ -102,7 +103,7 @@ func sqlError(e types.SqlError) error {
 func toValues(params []any) ([]types.Value, error) {
 	out := make([]types.Value, len(params))
 	for i, p := range params {
-		v, ok := param(p)
+		v, ok := sqlvalue.Param(p)
 		if !ok {
 			return nil, paramError(i)
 		}

@@ -5,6 +5,7 @@ package wasmkeep
 // Storage on the bindings componentize-go generates (internal/stdgen).
 
 import (
+	"github.com/wasmkeep/wasmkeep/sdks/go/internal/sqlvalue"
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_actor_storage"
 	types "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_actor_types"
 )
@@ -101,7 +102,7 @@ func sqlError(e types.SqlError) error {
 func toValues(params []any) ([]types.Value, error) {
 	out := make([]types.Value, len(params))
 	for i, p := range params {
-		v, ok := param(p)
+		v, ok := sqlvalue.Param(p)
 		if !ok {
 			return nil, paramError(i)
 		}

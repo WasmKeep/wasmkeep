@@ -63,6 +63,10 @@ pub struct S3 {
     secret: String,
     region: &'static str,
     addr: SocketAddr,
+    /// The same bucket for a client that hears late of a deploy ([`Self::hold_version`]).
+    late: SocketAddr,
+    /// What that client reads of an app's version, while it is held.
+    version: Mutex<Option<Arc<dyn ObjectStore>>>,
     /// What the bucket holds, without the server.
     pub store: Arc<dyn ObjectStore>,
     log: Mutex<Log>,
@@ -74,22 +78,61 @@ impl S3 {
     /// Serves `bucket` in `region` on the current runtime.
     pub async fn start(bucket: &'static str, region: &'static str) -> Arc<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let late = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = Arc::new(Self {
             bucket,
             key_id: format!("AK{}", bucket.to_ascii_uppercase()),
             secret: format!("test-secret-of-{bucket}"),
             region,
             addr: listener.local_addr().unwrap(),
+            late: late.local_addr().unwrap(),
+            version: Mutex::default(),
             store: Arc::new(object_store::memory::InMemory::new()),
             log: Mutex::default(),
         });
-        let serving = Arc::clone(&server);
-        tokio::spawn(async move {
-            while let Ok((sock, _)) = listener.accept().await {
-                tokio::spawn(Arc::clone(&serving).handle(sock));
-            }
-        });
+        for (listener, late) in [(listener, false), (late, true)] {
+            let serving = Arc::clone(&server);
+            tokio::spawn(async move {
+                while let Ok((sock, _)) = listener.accept().await {
+                    tokio::spawn(Arc::clone(&serving).handle(sock, late));
+                }
+            });
+        }
         server
+    }
+
+    /// [`Self::settings`] of a client that [`Self::hold_version`] holds.
+    pub fn late_settings(&self) -> Vec<(String, String)> {
+        let mut settings = self.settings();
+        let at = settings.iter_mut().find(|(k, _)| k == "AWS_ENDPOINT");
+        at.unwrap().1 = format!("http://{}", self.late);
+        settings
+    }
+
+    /// From now on a late client reads the version of `app` (its folder) that is there
+    /// now, and nothing of a deploy after it. `None`: it reads what is there.
+    pub async fn hold_version(&self, app: Option<&str>) {
+        let Some(app) = app else {
+            *self.version.lock().unwrap() = None;
+            return;
+        };
+        let kept = object_store::memory::InMemory::new();
+        // The version, and what says that there is news.
+        for name in ["current", "changed"] {
+            let key = Key::parse(format!("{app}/{name}")).unwrap();
+            let bytes = self.store.get(&key).await.unwrap().bytes().await.unwrap();
+            kept.put(&key, bytes.into()).await.unwrap();
+        }
+        *self.version.lock().unwrap() = Some(Arc::new(kept));
+    }
+
+    /// Where a client reads `key`.
+    async fn store_of(&self, key: &str, late: bool) -> Arc<dyn ObjectStore> {
+        let held = self.version.lock().unwrap().clone();
+        match held.filter(|_| late && !key.is_empty()) {
+            Some(held) if held.head(&Key::parse(key).unwrap()).await.is_ok() => held,
+            _ => Arc::clone(&self.store),
+        }
     }
 
     /// The `AWS_*` settings that open this bucket.
@@ -198,7 +241,7 @@ impl S3 {
         keys
     }
 
-    async fn handle(self: Arc<Self>, mut sock: tokio::net::TcpStream) {
+    async fn handle(self: Arc<Self>, mut sock: tokio::net::TcpStream, late: bool) {
         let mut buf = Vec::new();
         let mut chunk = vec![0u8; 64 << 10];
         let head_end = loop {
@@ -276,7 +319,9 @@ impl S3 {
         let (status, extra, reply) = match key {
             _ if most == Some(true) => error("503 Slow Down", "SlowDown"),
             Some(key) if signed && !failing => {
-                self.answer(&method, &key, query, &headers, body).await
+                let store = self.store_of(&key, late).await;
+                self.answer(&store, &method, &key, query, &headers, body)
+                    .await
             }
             _ => error("403 Forbidden", "AccessDenied"),
         };
@@ -321,6 +366,7 @@ impl S3 {
 
     async fn answer(
         &self,
+        store: &Arc<dyn ObjectStore>,
         method: &str,
         key: &str,
         query: &str,
@@ -339,11 +385,7 @@ impl S3 {
                     if_match: tag("if-match"),
                     ..Default::default()
                 };
-                match self
-                    .store
-                    .get_opts(&Key::parse(key).unwrap(), options)
-                    .await
-                {
+                match store.get_opts(&Key::parse(key).unwrap(), options).await {
                     Ok(got) => {
                         let extra = format!(
                             "ETag: {}\r\nLast-Modified: {}\r\n",

@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process";
 
 for (const version of ["0.18.7", "0.19.0"])
-  for (const name of ["mapped", "directory"])
+  for (const name of ["mapped", "directory", "database"])
     execFileSync(
       process.execPath,
       [`node_modules/sdk-${version}/bin/wasmkeep-ts.mjs`, "build", `src/${name}.ts`, "-o", `${name}-${version}.wasm`],

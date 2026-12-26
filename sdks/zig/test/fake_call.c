@@ -1,12 +1,17 @@
 /* A fake actors.call for the Zig SDK's native tests (run.sh): counts the
- * calls, keeps the last address and answers 404 (no such instance). */
+ * calls, keeps the last address, path and body, and answers 404 (no such
+ * instance) unless a test sets the answer. */
 #include "wasmkeep_wire.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 
 int fake_calls;
-char fake_address[256];
+char fake_address[256], fake_path[64], fake_body[512];
+uint16_t fake_status = 404;
+const char *fake_answer = "";
+const char *fake_upgrade;
+char fake_header[512];
 
 const char *wk_error(void) { return ""; }
 const char *wk_error_kind(void) { return ""; }
@@ -14,11 +19,15 @@ int64_t wk_now_ms(void) { return 1000; }
 
 bool wk_call_with_headers(const char *address, const char *method, const char *path, const wk_header *headers,
                           size_t count, const void *body, size_t body_len, wk_call_response *out) {
-  (void)method, (void)path, (void)headers, (void)count, (void)body, (void)body_len;
+  (void)method, (void)headers, (void)count;
   fake_calls++;
   snprintf(fake_address, sizeof fake_address, "%s", address);
+  snprintf(fake_path, sizeof fake_path, "%s", path);
+  snprintf(fake_body, sizeof fake_body, "%.*s", (int)body_len, body ? (const char *)body : "");
   memset(out, 0, sizeof *out);
-  out->status = 404;
+  out->status = fake_status;
+  out->body = wk_bytes_dup(fake_answer, strlen(fake_answer));
+  out->raw_ = (void *)out->body.ptr;
   return true;
 }
 
@@ -47,8 +56,13 @@ bool wk_call_response_header(const wk_call_response *r, size_t i, wk_bytes *name
 /* The queue's delivery handler (wasmkeep_kv.c) links against these; the
  * tests here do not use it. */
 const char *wk_request_header(wk_request *req, const char *name) {
-  (void)req, (void)name;
-  return NULL;
+  (void)req;
+  return strcmp(name, "x-wasmkeep-upgrade") == 0 ? fake_upgrade : NULL;
+}
+/* The last header that a response was given. */
+void wk_response_header_n(wk_response *r, const char *name, const char *value, size_t len) {
+  (void)r;
+  snprintf(fake_header, sizeof fake_header, "%s: %.*s", name, (int)len, value);
 }
 wk_bytes wk_request_body(wk_request *req) {
   (void)req;

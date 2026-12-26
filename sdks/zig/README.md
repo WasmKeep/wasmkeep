@@ -62,7 +62,7 @@ of 0.57 MB, measured with huge pages on).
 | `wk.callMany(calls, out)` | Several calls at once, at most 16 (`wk.CallEntry`); each `CallResult`: `ok()`, `status()`, `body()`, `errorKind()`, `deinit()` |
 | `wk.fetch(url, options)`, `wk.fetchAll(requests, out)` | Outbound HTTP, one request or several at once ([below](#outbound-http)); `Fetched`: `status()`, `body()`, `header(name)`, `err()`, `deinit()`; `error.Fetch` |
 | `wk.send`, `wk.sendBinary`, `wk.broadcast`, `wk.close`, `wk.connectionCount`, `wk.connections` | WebSockets; a send that returns false has its reason in `wk.lastErrorKind()`: `unknown-connection` (gone) or `backpressure` (the client reads too slowly) |
-| `req.method`, `req.path`, `req.readBody()`, `req.header("name")` | The request; `readBody` returns `error.Body` on failure (`lastError()` has the detail). The body and each header's value live until the handler returns: copy what you keep longer |
+| `req.method`, `req.path`, `req.readBody()`, `req.header("name")` | The request; `readBody` returns `error.Body` on failure (`lastError()` has the detail). `req.readBodyUpTo(limit)` reads no further than a byte past the limit (`error.TooLarge`). The body and each header's value live until the handler returns: copy what you keep longer |
 | `req.caller()` | Who sent the request: `.front` (the app's front), `.{ .actor = address }` (another actor) or `.outside` (a client). A client cannot forge it: `if (req.caller() != .front) return wk.reply(403, "forbidden\n", .{});` |
 | `req.host()`, `req.scheme()`, `wk.unavailable()` | The request's authority, or `null`; `"https"` or `"http"`; and the answer to the call that failed just now: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
 | `wk.reply(status, fmt, args)`, `wk.replyBytes(status, content_type, body)` | Responses |
@@ -70,6 +70,7 @@ of 0.57 MB, measured with huge pages on).
 | `wk.selfAddress()` | This actor's `Address` (`tenant`, `class`, `name`) |
 | `wk.setHeader(&response, name, value)` | Adds a header to a response |
 | `wk.blobs`: `put`, `get`, `head`, `delete`, `list`, `listAll`, `openRead`, `openWrite`, `linkDownload`, `linkUpload` | [Files](../../docs/files.md); `error.Conflict`, `error.Unavailable`, ... |
+| `wk.db.Client`: `query`, `exec`, `batch`, `read`, `migrations`, `migrate` | The client of a [database kept by one actor](../../docs/database.md): SQL that another actor runs; `error.Sql`, `error.Call`, ... and `wk.db.lastError()`. Add the C SDK's `wasmkeep_db.c` to the build |
 | `wk.pg`: `query`, `exec`, `batch`, `begin` (a `Transaction`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app; `error.Sql`, `error.Timeout`, ... and `wk.pg.lastFailure()`, with the SQLSTATE and if a retry is safe. Add the C SDK's `wasmkeep_connect.c` to the build |
 | `wk.mysql`: `query`, `exec`, `batch` | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way; `wk.mysql.lastFailure()` has the error number |
 | `wk.redis`: `command`, `pipeline`, `atomic` | [Redis and Valkey](../../docs/connect-redis.md), the same way: a `Reply`, whose `value()` has `text`, `int`, `at`, ... |
@@ -83,6 +84,43 @@ a failed stream's partial bytes, nor a body whose completion the host
 reported as failed. The compatibility helper `req.body()`
 panics on failure; use `try req.readBody()` to propagate it or `catch` to
 handle it explicitly.
+
+## Writing a front
+
+A front is an app's stateless component ([ADR 0023](../../docs/adr/0023-the-front.md)):
+it gets every request outside `/actor/` and `/_wasmkeep/`, routes, signs users in, and
+calls the app's actors as an inside caller, so their classes can be `internal`. It is
+`wk.front` in the place of `wk.actor`:
+
+```zig
+pub fn fetch(req: *wk.Request) !wk.Response {
+    if (!signedIn(req)) return wk.reply(401, "sign in\n", .{}); // your own check
+    if (req.isWebSocket()) return wk.handOff("room", "lobby", "/ws");
+    var r = wk.call("todos/alice", "GET", "/", "") catch return wk.unavailable();
+    defer r.deinit();
+    return wk.reply(200, "{s}", .{r.body()});
+}
+
+comptime {
+    wk.front(@This());
+}
+```
+
+It is built for the front's world: C bindings for the world `front`, `-DWK_FRONT`, and
+the C SDK's `wasmkeep_front.c`
+([`examples/zig-todo-front/build.sh`](../../examples/zig-todo-front/build.sh)).
+
+| Function | |
+| --- | --- |
+| `req.isWebSocket()`, `wk.handOff(class, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
+| `req.isChannelHandshake()`, `wk.acceptChannels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
+| `req.isChannel()` | One channel of it, to `wk.handOff` or refuse. `isWebSocket` is false for it |
+| `wk.room.Client.join(directory, client, after)` | The answer that hands a client to the edge of a big room that has it |
+
+A front has every client of the SDK. Each request gets a new instance, so it has no
+storage, alarms or WebSockets of its own: one that uses them does not compile, and the
+compiler says why. An error that `fetch` returns is a 500 which says nothing of it, and
+is in the log.
 
 ## Outbound HTTP
 

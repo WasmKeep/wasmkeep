@@ -6,9 +6,12 @@ safely). Which way a cluster moves between two versions is what the
 upgrading page of the release you move to says
 ([0.15.0](deploy/upgrading-to-0.15.md), [0.16.0](deploy/upgrading-to-0.16.md),
 [0.17](deploy/upgrading-to-0.17.md), [0.18](deploy/upgrading-to-0.18.md),
-[0.19](deploy/upgrading-to-0.19.md), [0.20](deploy/upgrading-to-0.20.md)):
+[0.19](deploy/upgrading-to-0.19.md), [0.20](deploy/upgrading-to-0.20.md), [0.21](deploy/upgrading-to-0.21.md)):
 it is the rule for that release, and this page does not override it.
 
+- **From 0.20 (0.20.1 or later) to 0.21: one node at a time**, with each app finalized at 0.20 first.
+  [Upgrading to 0.21](deploy/upgrading-to-0.21.md) has the order, what to build again, and what cannot be undone
+  from which moment.
 - **From 0.19 (0.19.1 or later) to 0.20: one node at a time**, with each app finalized at 0.19 first.
   [Upgrading to 0.20](deploy/upgrading-to-0.20.md) has the order, how to find an app that 0.20 would
   refuse before the first node, and what cannot be undone from which moment.
@@ -92,7 +95,9 @@ page says; these are the checks and the commands it uses.
   pending` (every live node runs the new version, the floor is still the
   old one), `no live node`, `node below the floor`, or `refused`. It names
   the nodes that block a finalize. Exit code 0 for `one version`, 3 while
-  an upgrade is under way, 1 when something needs attention.
+  an upgrade is under way, 1 when something needs attention. It also says
+  for which app no node of the version that you ask with would start, and
+  what to do first: ask with the new `wasmkeep` before the first node.
   `wasmkeep cluster status` prints the same floor and state in one line
   per app.
 - **`wasmkeep cluster upgrade finalize --yes`** ends the upgrade: it

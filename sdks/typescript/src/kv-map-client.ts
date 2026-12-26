@@ -4,7 +4,7 @@ import { Reader, Writer, toBytes, toU64, toU32, hex, lossy, MAX_KEY_LEN, mergePa
 import { point } from './directory-state';
 import { Names, PREFIX, RETRY_FOR_MS, ShardError, HINT_HEADER, VERSION_HEADER, parseRefusal, coversOnce, num, bytes, getHi, end, type Route, type Bounds } from './shard-state';
 import { routed, liveIo, targetOf, type Snapshot } from './shard-client';
-import { KvError } from './kv';
+import { KvError } from './kv-client';
 /** Exact u64 versions and expiry times, including values above 2^53. */
 export interface MapEntry {
     value: Uint8Array;

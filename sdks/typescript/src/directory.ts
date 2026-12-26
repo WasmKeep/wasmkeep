@@ -165,6 +165,6 @@ export function handle(req: ActorRequest): ActorResponse {
     }
 }
 /** The directory's class.
- * @deprecated Goes in 0.21: deploy the release's `directory.wasm` as this class.
+ * @deprecated Goes in 0.22: deploy the release's `directory.wasm` as this class.
  * It keeps the map. `Client` stays. */
 export function define(): ActorDefinition { return { init, fetch: handle }; }

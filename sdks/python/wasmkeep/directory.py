@@ -164,6 +164,16 @@ def encode_lookup_reply(version: int, e: Entry) -> bytes:
     return _write_entry(Writer().u64(version), e).finish()
 
 
+def decode_lookup_reply(body: bytes) -> Tuple[Entry, int]:
+    """The entry of a lookup's answer, and the map's version."""
+    r = Reader(body)
+    version = _num(r)
+    e = _read_entry(r)
+    if not r.is_empty():
+        raise _invalid()
+    return e, version
+
+
 class Client:
     """Reaches one directory actor. No lookup cache."""
 
@@ -184,12 +194,7 @@ class Client:
 
     def lookup(self, p: int) -> Tuple[Entry, int]:
         """The entry `p` falls in, and the map's version."""
-        r = Reader(self._call("lookup", Writer().u64(check_u64(p, "point")).finish()))
-        version = _num(r)
-        e = _read_entry(r)
-        if not r.is_empty():
-            raise _invalid()
-        return e, version
+        return decode_lookup_reply(self._call("lookup", Writer().u64(check_u64(p, "point")).finish()))
 
 
 __all__ += ["CallFailed"]

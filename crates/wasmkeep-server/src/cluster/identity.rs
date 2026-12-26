@@ -358,7 +358,11 @@ impl Cluster {
             let path = self.location(&key);
             let _ = self.store.delete(&path).await;
             match verdict {
-                Ok(()) => return None,
+                Ok(()) => {
+                    // Not needed to run: said in the log, and in `cluster diagnose`.
+                    let _ = self.file_requests.proven().await;
+                    return None;
+                }
                 Err(CheckError::Unsafe(why)) => {
                     return Some(format!(
                         "the bucket does not enforce conditional writes: {why}. WasmKeep relies on \

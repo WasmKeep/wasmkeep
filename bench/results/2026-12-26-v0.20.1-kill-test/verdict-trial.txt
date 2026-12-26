@@ -1,0 +1,4 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+0,hung-lost,ab,PASS: given_up 5, of_the_third 2, only_kept 170, refused_writes 5, slowest_answer_ms 12336
+totals: given_up 5, of_the_third 2, only_kept 170, refused_writes 5, acknowledged 5455
+RESULT PASS: valid rounds {'hung': 1}, 0 of them lost an acknowledged write

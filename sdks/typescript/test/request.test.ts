@@ -6,7 +6,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { CallError } from "../src/errors";
-import { caller, encodeName, handOff, host, isWebSocket, parseCaller, scheme, unavailable, type ActorRequest } from "../src/request";
+import { joined } from "../src/broadcast-client";
+import { acceptChannels, caller, encodeName, handOff, host, isChannel, isChannelHandshake, isWebSocket, parseCaller, scheme, unavailable, type ActorRequest, type ActorResponse } from "../src/request";
 
 function request(headerList: [string, string][], authority?: string): ActorRequest {
   return {
@@ -168,4 +169,51 @@ test("a request reads as in every SDK (request-vectors.txt)", () => {
     }
     assert.equal(got, want, line);
   }
+});
+
+test("an upgrade is answered as in every SDK that writes fronts (front-vectors.txt)", () => {
+  const text = readFileSync("../../crates/wasmkeep-sdk/src/front-vectors.txt", "utf8");
+  const lines = text.split("\n").filter((l) => l !== "" && !l.startsWith("#"));
+  assert(lines.length > 30);
+  const pairs = (list: string) =>
+    list.split(" ;; ").filter((h) => h.includes(": ")).map((h): [string, string] => [h.slice(0, h.indexOf(": ")), h.slice(h.indexOf(": ") + 2)]);
+  const words = (list: string) => list.split(" ").filter((w) => w !== "");
+  type Said = { status: number; headers?: Record<string, string>; headerList?: [string, string][]; body?: string };
+  const of = (r: ActorResponse) => {
+    const { status, headers = {}, headerList = [], body = "" } = r as Said;
+    const ours = [...Object.entries(headers), ...headerList].filter(([n]) => n.startsWith("x-wasmkeep-"));
+    return { status, ours, body: body.replace(/\n$/, "") };
+  };
+  const said = (r: ActorResponse) => {
+    const { status, ours, body } = of(r);
+    return `${status}|${ours.map(([n, v]) => `${n}: ${v}`).join(" ;; ")}|${body}`;
+  };
+  const faults: string[] = [];
+  for (const line of lines) {
+    const [what, ...f] = line.split("|");
+    let got: string, want: string;
+    assert(["upgrade", "hand-off", "accept", "join"].includes(what), line);
+    try {
+      if (what === "upgrade") {
+        const req = request(pairs(f[0]));
+        want = f[1];
+        got = isWebSocket(req) ? "websocket" : isChannelHandshake(req) ? "channels" : isChannel(req) ? "channel" : "-";
+      } else if (what === "hand-off") {
+        want = f.slice(3).join("|");
+        got = said(handOff(f[0], f[1], f[2]));
+      } else if (what === "accept") {
+        want = f.slice(3).join("|");
+        got = said(acceptChannels(request(pairs(f[0])), words(f[1]), words(f[2])));
+      } else {
+        want = f[3];
+        const [e, n] = f[2] === "-" ? [] : f[2].split(" ").map(BigInt);
+        got = of(joined(f[0], f[1], e === undefined ? undefined : { e, n })).ours.map(([, v]) => v).join(" ");
+      }
+    } catch (e) {
+      got = "an error";
+      want = f[f.length - 1];
+    }
+    if (got !== want) faults.push(`${line}\n  got ${got}`);
+  }
+  assert.equal(faults.join("\n"), "");
 });

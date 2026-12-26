@@ -15,19 +15,33 @@ for m in page.messages:
     m.position.n, m.body
 ```
 
-A browser joins through a front, which is Rust or TypeScript.
+A browser joins through a front (wasmkeep.front), which hands its WebSocket to
+the edge that has the client:
+
+```python
+if is_websocket(req):
+    # Authorize the client first.
+    return lobby.join("directory/bg:lobby", client)
+```
 """
 
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Union
 
-from ._call import CallFailed, call
+from . import Response, actors
+from ._call import CallFailed, call, one_of_many
+from ._request import encode_name
+from .directory import DirectoryError, decode_lookup_reply, point
+from .front import hand_off
 from .wire import Reader, Writer
 
-__all__ = ["CallFailed", "Client", "Epoch", "History", "Message", "Position", "Publish", "RoomError", "pusher_of"]
+__all__ = ["CallFailed", "Client", "Epoch", "History", "Message", "Position", "Publish", "RoomError", "joined", "pusher_of"]
 
 PREFIX = "/wasmkeep-room/v1/"
 POKE = "/wasmkeep-pusher/v1/poke"
+LOOKUP = "/wasmkeep-directory/v1/lookup"
+# The last whole number that every browser has.
+_BROWSER_MAX = (1 << 53) - 1
 
 
 @dataclass(frozen=True)
@@ -86,11 +100,11 @@ class History:
 
 class RoomError(Exception):
     """The room refused (`status`: 400 an invalid request, 503 it could not), or
-    its answer is not one this SDK can read (None). A call that got no answer is
-    a `CallFailed`."""
+    its answer is not one this SDK can read (None), or a `join` that cannot be
+    made. A call that got no answer is a `CallFailed`."""
 
-    def __init__(self, status: Optional[int] = None):
-        super().__init__("invalid room protocol" if status is None else f"room answered {status}")
+    def __init__(self, status: Optional[int] = None, message: Optional[str] = None):
+        super().__init__(message or ("invalid room protocol" if status is None else f"room answered {status}"))
         self.status = status
 
 
@@ -131,6 +145,28 @@ def pusher_of(room: str) -> str:
     return "pusher/" + (room.split("/", 1)[1] if "/" in room else room)
 
 
+def joined(client: str, target: str, after: Optional[Position] = None) -> Response:
+    """The answer that hands `client`'s socket to `target`, the edge of its
+    point. For `Client.join`."""
+    _named(client)
+    class_name, slash, name = target.partition("/")
+    if not class_name or not slash:
+        raise RoomError(message="invalid join target")
+    path = f"/?c={encode_name(client)}&p={point(client):016x}"
+    if after is not None:
+        if not (0 <= after.e <= _BROWSER_MAX and 0 <= after.n <= _BROWSER_MAX):
+            raise RoomError(message="invalid browser position")
+        path += f"&e={after.e}&n={after.n}"
+    return hand_off(class_name, name, path)
+
+
+def _named(client: str) -> None:
+    # An edge takes a client without a name for one that has moved, and it would
+    # join again for ever.
+    if not client:
+        raise RoomError(message="a client needs a name to join")
+
+
 class Client:
     """Reaches one room (`class/name`); `pusher` is its pusher's address, when it
     is not `pusher_of` the room. Authorize what you publish first: the room
@@ -145,6 +181,30 @@ class Client:
         if status != 200:
             raise RoomError(status)
         return reply
+
+    def join(self, directory: str, client: str, after: Optional[Position] = None) -> Response:
+        """The answer that hands `client`'s WebSocket to the edge of the room
+        that has it: return it from a front, to a request that `is_websocket`.
+        Authorize the client first, and give it a name. A room that nobody
+        opened before is made on its pusher's alarm, so a first join can fail
+        until that ran; the reconnecting client tries again. Raises `RoomError`
+        or `CallFailed`."""
+        _named(client)
+        lookup = Writer().u64(point(client)).finish()
+        # The poke goes to the pusher (ADR 0040, section 13), which creates the group.
+        found, _ = actors.call_many(
+            [(directory, {"method": "POST", "path": LOOKUP, "body": lookup}), (self.pusher, {"method": "POST", "path": POKE})]
+        )
+        status, reply = one_of_many(directory, found)
+        if status == 404:
+            status, reply = call(directory, "POST", LOOKUP, {}, lookup)
+        if status != 200:
+            raise RoomError(status, f"join lookup answered {status}")
+        try:
+            entry, _ = decode_lookup_reply(reply)
+        except DirectoryError:
+            raise RoomError() from None
+        return joined(client, entry.target, after)
 
     def publish(self, messages: Sequence[Union[str, Publish]]) -> List[Position]:
         """Publishes 1 to 64 messages (at most 256 KiB in all), in order and

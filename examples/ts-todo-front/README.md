@@ -35,4 +35,5 @@ token=$(sed -n 's/^TOKENS=alice://p' front.env)
 curl -H "Authorization: Bearer $token" -d 'buy milk' localhost:8080/api/todos   # {"id":1}
 curl -H "Authorization: Bearer $token" localhost:8080/api/todos                 # [{"id":1,"text":"buy milk"}]
 curl -H "Authorization: Bearer $token" localhost:8080/api/team                  # {"alice":1}: actors.callMany
+websocat -H "Authorization: Bearer $token" ws://localhost:8080/api/live          # {"count":1}, then each change
 ```

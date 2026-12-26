@@ -78,6 +78,8 @@ REVIEWED_PATHS = {
     "docs/adr/0036-per-node-ingress-rate-limits.md": {"/api/*", "/api/", "/api", "/s", "/m", "/h"},
     # Addresses of pages that went, redirected by the site.
     "docs/book.toml": {"/dogfood.html", *(f"/deploy/upgrading-to-0.{v}.html" for v in range(4, 15))},
+    "docs/adr/0029-a-database-client-as-an-sdk-pattern.md": {"/wasmkeep-db/v1/migrate"},
+    "docs/designing-for-hot-actors.md": {"/stats"},
     "docs/project-file.md": {"/signin", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
     "bench/compare/src/main.rs": {"/actor/counter/{name}", "/counter/{name}", "/work"},
     "bench/compare/src/cluster.rs": {
@@ -103,14 +105,15 @@ REVIEWED_PATHS = {
         "/hold", "/hold?how=pass", "/hold?how=x", "/hold?how={how}", "/pass", "/x?how=late",
     },
     "bench/kill/node.py": {"/start", "/kill", "/stop", "/wipe"},
+    # Routes of the todo app's front.
+    "bench/fronts.py": {"/api", "/api/todos", "/metrics"},
     "bench/channels-room/README.md": {
         "/channels", "/r/*", "/r/R/join?name=U", "/r/R/publish?name=P",
         "/r/R/history?name=U", "/r/R/stats?name=U", "/r/R/revoke?name=U",
     },
     "bench/channels-room/src/api.ts": {"/channels", "/r/*"},
-    "bench/channels-room/src/edge.ts": {"/bench/revoke"},
+    "bench/channels-room/edge/src/lib.rs": {"/bench/revoke"},
     "bench/channels-room/src/front.ts": {"/bench/revoke", "/stats"},
-    "bench/channels-room/src/pusher.ts": {"/stats"},
     "bench/channels-room/test/api.test.mjs": {"/channels", "/r/"},
     "bench/test/channels-load.test.mjs": {"/r/"},
     # The sharded key-value example's routes, in shardload's own tests.
@@ -193,6 +196,8 @@ REVIEWED_LITERALS = {
         "'s/^Model name: *//p'",
         '$(dirname "$0")/..',
     ),
+    # The lines of the project file that `sed` changes.
+    "docs/tutorials/first-app.md": (r"/^\[front\]/,/^watch/",),
     # The same reviewed expressions in the one-node bucket comparison's runner.
     "bench/bucket.sh": (
         "'s/^Model name: *//p'",

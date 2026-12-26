@@ -897,6 +897,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             config.limits = deployed.limits;
             config.assets = deployed.assets;
             config.assets_cache = wasmkeep_server::assets::Cache::new(args.assets_cache_bytes);
+            config.component_cache = Some(cache.clone());
             config.expire_after_idle = deployed
                 .expire
                 .iter()
@@ -1028,6 +1029,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             ))?;
             let mut cluster = ClusterConfig::new(node_id, advertise, opened.store, opened.once);
             cluster.prefix = opened.prefix;
+            cluster.file_requests = Some(opened.files);
             cluster.attempts = Some(opened.attempts);
             if let Some(read) = first_read {
                 cluster.first_read = rt.block_on(read).ok().flatten();

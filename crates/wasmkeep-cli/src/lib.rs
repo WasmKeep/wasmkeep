@@ -57,6 +57,8 @@ pub struct WatchedBucket {
     pub store: std::sync::Arc<dyn object_store::ObjectStore>,
     /// The one that does not ([`open_bucket_once`]).
     pub once: std::sync::Arc<dyn object_store::ObjectStore>,
+    /// The ones for the deletes and large writes of files.
+    pub files: wasmkeep_server::blobs::FileRequests,
     /// The key prefix of the URL.
     pub prefix: String,
     /// The record of the attempts.
@@ -76,12 +78,42 @@ pub fn open_bucket_watched(url: &str) -> anyhow::Result<WatchedBucket> {
     let opening = || format!("opening bucket {url}");
     let store = std::sync::Arc::new(client().build().with_context(opening)?);
     let once = once_store_of(client()).with_context(opening)?;
+    let files = file_requests_of(client).with_context(opening)?;
     Ok(WatchedBucket {
         store,
         once,
+        files,
         prefix: prefix.to_owned(),
         attempts,
     })
+}
+
+/// The clients for the deletes and large writes of files, each made of `client`, whose
+/// HTTP attempts are watched. A single DELETE takes a condition; the bulk request does not
+/// everywhere.
+fn file_requests_of(
+    client: impl Fn() -> object_store::aws::AmazonS3Builder,
+) -> object_store::Result<wasmkeep_server::blobs::FileRequests> {
+    let single = || {
+        let key = object_store::aws::AmazonS3ConfigKey::DisableBulkDelete;
+        client().with_config(key, "true")
+    };
+    Ok(wasmkeep_server::blobs::FileRequests::new(
+        std::sync::Arc::new(single().build()?),
+        once_store_of(single())?,
+    ))
+}
+
+/// [`WatchedBucket::files`] alone, for `cluster diagnose`.
+pub fn open_bucket_files(url: &str) -> anyhow::Result<wasmkeep_server::blobs::FileRequests> {
+    let (bucket, _) = parse_bucket(url)?;
+    let attempts = wasmkeep_server::settle::Settle::new();
+    file_requests_of(|| {
+        object_store::aws::AmazonS3Builder::from_env()
+            .with_bucket_name(bucket)
+            .with_http_connector(Observed(std::sync::Arc::clone(&attempts)))
+    })
+    .with_context(|| format!("opening bucket {url}"))
 }
 
 /// `--secrets-key`, for a command that reads actors' history.

@@ -604,6 +604,42 @@ Usage: `wasmkeep actor list [OPTIONS] --bucket <BUCKET> <TENANT/APP> <CLASS>`
 | `--map <MAP>` |  | Only the shards of this sharded map (actors named `MAP.<n>`), in number order, then the highest number: what `Admin::check` takes |
 | `--json` |  | Print JSON instead of lines, for scripts |
 
+### `wasmkeep map`
+
+The sharded maps of an app, through its bucket and its nodes
+
+Usage: `wasmkeep map [OPTIONS] <COMMAND>`
+
+#### `wasmkeep map check`
+
+Find an app's sharded maps in its bucket, and run `check` of each through its operator, on a node of the app.
+
+Usage: `wasmkeep map check [OPTIONS] --bucket <BUCKET> <TENANT/APP>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<TENANT/APP>` | | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--map <CLASS/MAP>` |  | Only this map, by its keeper: the class of its shards, and its name. |
+| `--json` |  | Print JSON instead of lines, for scripts |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+
+#### `wasmkeep map repair`
+
+Repair an app's sharded maps after a restore: hold them, have the operator of each repair it, and lift the hold of those that are clean.
+
+Usage: `wasmkeep map repair [OPTIONS] --bucket <BUCKET> <TENANT/APP>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<TENANT/APP>` | | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--map <CLASS/MAP>` |  | Only this map, by its keeper: the class of its shards, and its name. |
+| `--accept <FILE>` |  | Go on with exactly the rows that this file lists, which a repair wrote when it stopped at them: they are set aside, and the map serves the others. |
+| `--take-over` |  | Take over from a run that was killed. |
+| `--yes` |  | Do it. |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+
 ### `wasmkeep secrets`
 
 An app's secrets, sealed in the bucket (ADR 0016).

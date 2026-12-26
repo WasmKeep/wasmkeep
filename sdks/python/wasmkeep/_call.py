@@ -60,10 +60,15 @@ def get_many(addresses: Sequence[str], path: str) -> Iterator[Tuple[int, bytes]]
     for at in range(0, len(addresses), 16):
         some = addresses[at : at + 16]
         for address, r in zip(some, actors.call_many([(a, {"path": path}) for a in some])):
-            if isinstance(r, CallError):
-                raise _failed(address, r)
-            _known(address, r.status, r.header_list, r.body)
-            yield r.status, r.body
+            yield one_of_many(address, r)
+
+
+def one_of_many(address: str, r) -> Tuple[int, bytes]:
+    """What `call` gives, for an answer of `actors.call_many`."""
+    if isinstance(r, CallError):
+        raise _failed(address, r)
+    _known(address, r.status, r.header_list, r.body)
+    return r.status, r.body
 
 
 def call_with_headers(address: str, method: str, path: str, headers: Dict[str, str], body: bytes) -> Tuple[int, List[Tuple[str, str]], bytes]:

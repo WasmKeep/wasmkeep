@@ -33,9 +33,10 @@ wasmkeep dev                                   # build, serve, rebuild on change
 wasmkeep deploy --bucket s3://my-bucket/prod   # build, print the plan, switch
 ```
 
-[`examples/todo-front`](../examples/todo-front)
-and [`examples/ts-todo-front`](../examples/ts-todo-front)
-each have one.
+[`examples/todo-front`](../examples/todo-front),
+[`examples/ts-todo-front`](../examples/ts-todo-front),
+[`examples/py-todo-front`](../examples/py-todo-front)
+and [`examples/go-todo-front`](../examples/go-todo-front) each have one.
 
 ## Where it is read from
 

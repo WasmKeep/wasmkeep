@@ -53,7 +53,7 @@ CC=${CC:-$WASI_SDK/bin/clang}; SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
 "$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug \
   -Wl,--stack-first -Wl,-z,stack-size=1048576 -Igen -Isdks/c \
   app.c sdks/c/wasmkeep.c sdks/c/wasmkeep_kv.c sdks/c/wasmkeep_wire.c sdks/c/wasmkeep_workflow.c sdks/c/wasmkeep_patterns.c \
-  sdks/c/wasmkeep_connect.c \
+  sdks/c/wasmkeep_connect.c sdks/c/wasmkeep_db.c \
   gen/actor.c gen/actor_component_type.o -o actor.wasm
 wasmkeep serve --actor hits=actor.wasm
 ```
@@ -82,7 +82,7 @@ same with 64 KiB and with 1 MiB.
 | `wk_call_many(calls, count, results)` | Several calls at once, at most 16 (`wk_call_entry`, `wk_call_result`): each as the same call alone; then `wk_call_result_free` |
 | `wk_http_fetch(&req, &resp)`, `wk_http_fetch_all(reqs, count, resps)` | Outbound HTTP, one request or several at once ([below](#outbound-http)); then `wk_http_response_free` |
 | `wk_send`, `wk_send_n`, `wk_send_binary`, `wk_broadcast`, `wk_broadcast_n`, `wk_close`, `wk_connections` | WebSockets; a send that returns false has its reason in `wk_error_kind()`: `unknown-connection` (gone) or `backpressure` (the client reads too slowly) |
-| `wk_request_body_read(req, &body)`, `wk_request_header(req, "name")` | The request (`req->method`, `req->path`); body reads return false on failure (`wk_error()`, kind `body`). The body and each header's value live until the handler returns: copy what you keep longer |
+| `wk_request_body_read(req, &body)`, `wk_request_header(req, "name")` | The request (`req->method`, `req->path`); body reads return false on failure (`wk_error()`, kind `body`). `wk_request_body_read_up_to(req, limit, &body)` reads no further than a byte past the limit (kind `too-large`). The body and each header's value live until the handler returns: copy what you keep longer |
 | `wk_reply(status, fmt, ...)`, `wk_reply_copy`, `wk_reply_static` | Responses |
 | `wk_get_caller(req)` | Who sent the request, a `wk_caller`: `from` is `WK_FROM_FRONT` (the app's front), `WK_FROM_ACTOR` (another actor: `address`) or `WK_FROM_OUTSIDE` (a client). A client cannot forge it: `if (wk_get_caller(req).from != WK_FROM_FRONT) return wk_reply(403, "forbidden\n");` |
 | `wk_host(req)`, `wk_scheme(req)`, `wk_unavailable()` | The request's authority, or `NULL`; `"https"` or `"http"`; and the answer to the call that failed just now: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
@@ -91,6 +91,7 @@ same with 64 KiB and with 1 MiB.
 | `wk_env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](../../docs/reference/api.md#interface-env)), or `NULL`; kept for the instance's life |
 | `wk_self_address()` | This actor's `wk_address` (`tenant`, `class_name`, `name`; NUL-terminated, kept for the instance's life) |
 | `wk_blobs_put`, `wk_blobs_get`, `wk_blobs_head`, `wk_blobs_delete`, `wk_blobs_list`, `wk_blobs_list_all`, `wk_blobs_open_read`, `wk_blobs_open_write`, `wk_blobs_link_download`, `wk_blobs_link_upload` | [Files](../../docs/files.md); on failure `wk_error_kind()` is `conflict`, `unavailable`, ... |
+| `wk_db_client`, `wk_db_query`, `wk_db_exec`, `wk_db_batch`, `wk_db_read`, `wk_db_migrate` | The client of a [database kept by one actor](../../docs/database.md) ([`wasmkeep_db.h`](wasmkeep_db.h)): SQL that another actor runs; a `wk_db_error` says why a request failed |
 | `wk_pg_query`, `wk_pg_exec`, `wk_pg_batch`, `wk_pg_begin` (`wk_pg_tx_query`, `wk_pg_tx_exec`, `wk_pg_commit`, `wk_pg_rollback`, `wk_pg_close`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app ([`wasmkeep_connect.h`](wasmkeep_connect.h)); on failure `wk_pg_last_error()` has the SQLSTATE and says if a retry is safe |
 | `wk_mysql_query`, `wk_mysql_exec`, `wk_mysql_batch` | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way; `wk_mysql_last_error()` |
 | `wk_redis_command`, `wk_redis_pipeline`, `wk_redis_atomic` | [Redis and Valkey](../../docs/connect-redis.md), the same way: a `wk_redis_reply`, a tree of values |
@@ -109,6 +110,42 @@ a failed stream's partial bytes, nor a body whose completion the host
 reported as failed. The compatibility helper
 `wk_request_body(req)` aborts on failure. Use `wk_request_body_read` to
 handle stream and allocation errors explicitly.
+
+## Writing a front
+
+A front is an app's stateless component ([ADR 0023](../../docs/adr/0023-the-front.md)):
+it gets every request outside `/actor/` and `/_wasmkeep/`, routes, signs users in, and
+calls the app's actors as an inside caller, so their classes can be `internal`. It is
+`wk_fetch` alone, with [`wasmkeep_front.h`](wasmkeep_front.h):
+
+```c
+wk_response wk_fetch(wk_request *req) {
+  char user[33];
+  if (!signed_in(req, user)) return wk_reply(401, "sign in\n"); /* your own check */
+  if (wk_is_websocket(req)) return wk_hand_off("room", "lobby", "/ws");
+  wk_call_response r;
+  if (!wk_call("todos/alice", "GET", "/", NULL, 0, &r)) return wk_unavailable();
+  wk_response out = wk_reply_copy(200, NULL, r.body.ptr, r.body.len);
+  wk_call_response_free(&r);
+  return out;
+}
+```
+
+It is built for the front's world: the bindings of
+`wit-bindgen c crates/wasmkeep-wit/wit --world front --rename-world actor`, `-DWK_FRONT`,
+and `wasmkeep_front.c` with the other files
+([`examples/c-todo-front/build.sh`](../../examples/c-todo-front/build.sh)).
+
+| Function | |
+| --- | --- |
+| `wk_is_websocket(req)`, `wk_hand_off(class_name, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
+| `wk_is_channel_handshake(req)`, `wk_accept_channels(req, paths, n, keep, m)` | A channel socket, which carries several actors, and the answer that accepts it |
+| `wk_is_channel(req)` | One channel of it, to `wk_hand_off` or refuse. `wk_is_websocket` is false for it |
+| `wk_room_join(&room, directory, client, after, &out, &err)` | The answer that hands a client to the edge of a big room that has it |
+
+A front has every client of the SDK. Each request gets a new instance, so it has no
+storage, alarms or WebSockets of its own: one that uses them does not compile, and the
+compiler says why.
 
 ## Outbound HTTP
 

@@ -1,5 +1,5 @@
 /** Sharding on a directory map (ADR 0049): `Admin`, and what it reads. The
- * server side (a shard class) is deprecated in 0.20 and goes in 0.21: deploy the
+ * server side (a shard class) is deprecated in 0.20 and goes in 0.22: deploy the
  * release's `sharded-kv.wasm`. */
 import * as storage from 'wasmkeep:actor/storage@0.2.0';
 import * as alarms from 'wasmkeep:actor/alarms@0.2.0';
@@ -56,7 +56,7 @@ export const host: Env = {
     var: name => wkEnv.get(name) ?? undefined,
 };
 export const hostDir: Dir = { create: (a, t) => new Directory(a).create(t), entries: a => new Directory(a).entries(), change: (a, c) => new Directory(a).change(c) };
-/** @deprecated A shard class of your own goes in 0.21, as `kv.defineMapped`:
+/** @deprecated A shard class of your own goes in 0.22, as `kv.defineMapped`:
  * deploy the release's `sharded-kv.wasm`, or write the class with the Rust SDK. */
 export function init(): void { initWith(host); }
 /** @deprecated As `init`. */

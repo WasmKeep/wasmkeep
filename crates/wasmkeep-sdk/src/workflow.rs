@@ -60,10 +60,15 @@
 //!
 //! [ADR 0019]: https://github.com/wasmkeep/wasmkeep/blob/main/docs/adr/0019-workflows-as-an-sdk-pattern.md
 
+// The actor's half of what goes over the wire has no user in a front.
+#![cfg_attr(not(feature = "actor"), allow(dead_code))]
+
 use std::fmt;
 
+#[cfg(feature = "actor")]
 use crate::http::{self, IncomingRequest, Method, ResponseOutparam};
 use crate::wire::{self, Reader, Writer};
+#[cfg(feature = "actor")]
 use crate::{SqlError, Value, alarms, now_ms, params, storage};
 
 const PREFIX: &str = "/wasmkeep-workflow/v1";
@@ -247,6 +252,7 @@ impl Stored for bool {
 
 /// One recorded position.
 #[derive(Debug, Clone)]
+#[cfg(feature = "actor")]
 struct Recorded {
     name: String,
     kind: String,
@@ -260,6 +266,7 @@ struct Recorded {
 
 /// One run of a workflow instance: what the workflow function uses.
 #[derive(Debug)]
+#[cfg(feature = "actor")]
 pub struct Run {
     id: String,
     run_id: String,
@@ -284,6 +291,7 @@ pub struct Run {
     ran_step: bool,
 }
 
+#[cfg(feature = "actor")]
 impl Run {
     /// The instance's id (the actor's name).
     pub fn id(&self) -> &str {
@@ -588,6 +596,7 @@ impl Run {
 }
 
 /// The tables of an instance, in the form `wasmkeep_schema` names.
+#[cfg(feature = "actor")]
 pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
     name: "workflow",
     version: 1,
@@ -650,15 +659,18 @@ pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
 /// no wait took that was received before the wait's deadline. One received
 /// at or after it is late for this wait, however soon the runner looks, and
 /// stays for a later one.
+#[cfg(feature = "actor")]
 const NEXT_EVENT: &str = "SELECT seq, payload FROM wasmkeep_wf_event \
      WHERE name = ?1 AND (consumed_at_pos = ?2 OR (consumed_at_pos IS NULL AND received_at < ?3)) \
      ORDER BY seq LIMIT 1";
 
 /// Why an event name is refused.
+#[cfg(feature = "actor")]
 const INVALID_EVENT_NAME: &str = "an event name must not be empty or contain a newline";
 
 /// Whether `name` can name an event: not empty, and without a newline (the
 /// status lists the names a wait is for one per line).
+#[cfg(feature = "actor")]
 fn valid_event_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('\n')
 }
@@ -667,6 +679,7 @@ fn valid_event_name(name: &str) -> bool {
 /// its recorded positions: those still pending, except a sleep with a later
 /// position recorded, which has elapsed (runners before 0.13.1 left elapsed
 /// sleeps pending).
+#[cfg(feature = "actor")]
 fn waits(steps: &std::collections::BTreeMap<u64, Recorded>) -> (Option<u64>, Vec<String>) {
     let last = steps.keys().next_back().copied();
     let mut wake_at: Option<u64> = None;
@@ -685,14 +698,17 @@ fn waits(steps: &std::collections::BTreeMap<u64, Recorded>) -> (Option<u64>, Vec
     (wake_at, waiting_for)
 }
 
+#[cfg(feature = "actor")]
 fn pos_param(pos: u64) -> i64 {
     i64::try_from(pos).unwrap_or(i64::MAX)
 }
 
+#[cfg(feature = "actor")]
 fn as_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
+#[cfg(feature = "actor")]
 fn int(v: &Value) -> i64 {
     match v {
         Value::Integer(i) => *i,
@@ -700,6 +716,7 @@ fn int(v: &Value) -> i64 {
     }
 }
 
+#[cfg(feature = "actor")]
 fn opt_int(v: &Value) -> Option<u64> {
     match v {
         Value::Integer(i) => u64::try_from(*i).ok(),
@@ -707,6 +724,7 @@ fn opt_int(v: &Value) -> Option<u64> {
     }
 }
 
+#[cfg(feature = "actor")]
 fn blob(v: &Value) -> Vec<u8> {
     match v {
         Value::Blob(b) => b.clone(),
@@ -715,6 +733,7 @@ fn blob(v: &Value) -> Vec<u8> {
     }
 }
 
+#[cfg(feature = "actor")]
 fn opt_blob(v: &Value) -> Option<Vec<u8>> {
     match v {
         Value::Null => None,
@@ -722,6 +741,7 @@ fn opt_blob(v: &Value) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(feature = "actor")]
 fn text(v: &Value) -> Option<String> {
     match v {
         Value::Text(t) => Some(t.clone()),
@@ -729,14 +749,17 @@ fn text(v: &Value) -> Option<String> {
     }
 }
 
+#[cfg(feature = "actor")]
 fn sql_stop(e: SqlError) -> Stop {
     Stop::Retry(format!("the workflow's own database: {}", e.message))
 }
 
+#[cfg(feature = "actor")]
 fn exec(sql: &str, args: Vec<Value>) -> Result<(), Stop> {
     storage::exec(sql, &args).map(drop).map_err(sql_stop)
 }
 
+#[cfg(feature = "actor")]
 fn exec_durable(sql: &str, args: Vec<Value>) -> Result<(), Stop> {
     storage::exec_durable(sql, &args)
         .map(drop)
@@ -947,6 +970,7 @@ impl Client {
 }
 
 /// The workflow class's side: tables, runs and the client's protocol.
+#[cfg(feature = "actor")]
 pub mod store {
     use super::*;
 

@@ -11,7 +11,7 @@
 #      MoonBit, C#);
 #   4. the counter contract, the chat suite, jobs, workflows, outbound
 #      fetch and the database pattern against every language, the todo
-#      front in Rust and TypeScript, and every project `wasmkeep new`
+#      front in every language, and every project `wasmkeep new`
 #      writes, with WASMKEEP_REQUIRE_LANGS=1: a component that is
 #      missing fails instead of being skipped.
 # It installs no toolchain (see `scripts/doctor.sh --full`), except that it
@@ -58,6 +58,10 @@ rust_examples=(
   'sharded-kv/kv|sharded_kv_kv|actor'
   'sharded-kv/directory|sharded_kv_directory|actor'
   'sharded-kv/operator|sharded_kv_operator|actor'
+  'patterns/tree|patterns_tree|actor'
+  'patterns/big-room|patterns_big_room|actor'
+  'patterns/db|patterns_db|actor'
+  '../bench/channels-room/edge|channels_room_edge|actor'
   'sharded-kv/app|sharded_kv_app|actor'
   'workflows/orders|workflows_orders|actor'
   'workflows/ledger|workflows_ledger|actor'
@@ -142,8 +146,10 @@ echo '-- crates/wasmkeep-server/tests/guests/c-fetch'
 crates/wasmkeep-server/tests/guests/c-fetch/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/c-stack'
 crates/wasmkeep-server/tests/guests/c-stack/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/c-front'
+crates/wasmkeep-server/tests/guests/c-front/build.sh
 for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm \
-  examples/c-sharded-kv/sharded_kv.wasm crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm; do
+  examples/c-sharded-kv/sharded_kv.wasm examples/c-todo-front/front.wasm crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm; do
   # Print first: a failed print stops the script (set -e), and only grep's no-match is tolerated.
   printed=$(wasm-tools print "$wasm")
   hits=$(printf '%s\n' "$printed" | grep -c 'wasi_snapshot_preview1' || true)
@@ -154,8 +160,12 @@ for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm 
 done
 echo '-- crates/wasmkeep-server/tests/guests/py-fetch'
 crates/wasmkeep-server/tests/guests/py-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/py-front'
+crates/wasmkeep-server/tests/guests/py-front/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-fetch'
 crates/wasmkeep-server/tests/guests/go-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/go-front'
+crates/wasmkeep-server/tests/guests/go-front/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-patterns'
 crates/wasmkeep-server/tests/guests/go-patterns/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/ts-fetch'
@@ -175,6 +185,9 @@ if command -v "${COMPONENTIZE_GO:-componentize-go}" >/dev/null 2>&1; then
   done
   echo '-- crates/wasmkeep-server/tests/guests/go-fetch (standard Go)'
   crates/wasmkeep-server/tests/guests/go-fetch/build-std.sh
+  echo '-- crates/wasmkeep-server/tests/guests/go-front, examples/go-todo-front (standard Go)'
+  crates/wasmkeep-server/tests/guests/go-front/build-std.sh
+  examples/go-todo-front/build-std.sh
   echo '-- crates/wasmkeep-server/tests/guests/go-patterns (standard Go)'
   crates/wasmkeep-server/tests/guests/go-patterns/build-std.sh
 else
@@ -216,19 +229,21 @@ for ex in examples/zig-*/; do
 done
 echo '-- crates/wasmkeep-server/tests/guests/zig-fetch'
 ZIG="${ZIG:-zig}" crates/wasmkeep-server/tests/guests/zig-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/zig-front'
+ZIG="${ZIG:-zig}" crates/wasmkeep-server/tests/guests/zig-front/build.sh
 # A call stack that overflows traps, instead of damaging static data.
 python3 -I scripts/check-call-stack.py examples/{c,d,zig}-*/*.wasm crates/wasmkeep-server/tests/guests/{c,d,zig}-*/*.wasm
 
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \
-  --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --test big_room "${threads[@]}"
+  --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --test front_langs --test big_room "${threads[@]}"
 echo '-- what each language was told is saved, on two nodes, and its files'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test cluster -E "(test(/^saved_langs/) | test(/sdk_keeps_files/)) and ($tests)" "${threads[@]}"
 echo '-- the connectors from every language (WASMKEEP_TEST_POSTGRES_URL, _MYSQL_URL, _REDIS_URL, _NATS_URL; nothing without)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test connect_langs -E "$tests" "${threads[@]}"
 echo '-- the TypeScript aggregation tree against the default CPU budget'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"
-echo '-- the todo front, in Rust and in TypeScript, and the projects wasmkeep new writes (four languages)'
+echo '-- the todo front, in every language, and the projects wasmkeep new writes (four languages)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"
 echo '-- a sharded map whose shards are TypeScript, repaired with the Rust SDK'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test shard_restored -E 'test(/^typescript_/)' "${threads[@]}"

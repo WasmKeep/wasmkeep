@@ -341,7 +341,7 @@ async fn status_shows_versions_the_floor_and_one_state() {
             .unwrap()
     };
     let apps = read(None).await;
-    assert_eq!(status_exit(&apps), 3);
+    assert_eq!(status_exit(&apps, v(0, 9)), 3);
     let text = status_text("s3://b", &apps, v(0, 9));
     assert_eq!(
         text,
@@ -389,11 +389,11 @@ async fn status_shows_versions_the_floor_and_one_state() {
         .unwrap();
     }
     let apps = read(None).await;
-    assert_eq!(status_exit(&apps), 0);
+    assert_eq!(status_exit(&apps, v(0, 9)), 0);
     assert!(status_text("s3://b", &apps, v(0, 9)).contains("state: one version"));
     put(&b, "acme/shop", "late", "0.8.1", "live").await;
     let apps = read(Some("acme/shop")).await;
-    assert_eq!(status_exit(&apps), 1);
+    assert_eq!(status_exit(&apps, v(0, 9)), 1);
     let text = status_text("s3://b", &apps, v(0, 9));
     assert!(text.contains("state: node below the floor"), "{text}");
     assert!(text.contains("keeps checking without serving"), "{text}");
@@ -401,11 +401,11 @@ async fn status_shows_versions_the_floor_and_one_state() {
     let text = status_text("s3://b", &apps, v(0, 8));
     assert!(text.contains("warning: this `wasmkeep` (0.8) is older than the cluster"));
     // Nothing registered.
-    assert_eq!(status_exit(&[]), 3);
+    assert_eq!(status_exit(&[], v(0, 9)), 3);
     // An app named that has no node: no live node, exit 3.
     let apps = read(Some("acme/none")).await;
     assert_eq!(apps[0].state, State::NoLiveNode);
-    assert_eq!(status_exit(&apps), 3);
+    assert_eq!(status_exit(&apps, v(0, 9)), 3);
 }
 
 /// The check before nodes of this version start: every app that they would
@@ -445,4 +445,51 @@ async fn status_names_every_app_too_old_for_this_version() {
     // One app named: only it.
     let one = read_too_old(&b, Some("acme/blog"), &[]).await.unwrap();
     assert_eq!(too_old_text(&one), "");
+}
+
+/// Asked before the first node of the next version: an app whose last upgrade was never
+/// finalized is named, with what to do first, and the exit code is 1. One that was
+/// finalized is not, nor one that a node of this version serves already.
+#[tokio::test]
+async fn status_says_which_app_the_next_version_does_not_start_for() {
+    let b = bucket();
+    for (app, floor, node, state) in [
+        ("behind", 19, "0.20.1", "live"),
+        ("stopped", 19, "0.20.1", "released"),
+        ("ready", 20, "0.20.1", "live"),
+        ("begun", 19, "0.21.0", "live"),
+    ] {
+        put(&b, &format!("acme/{app}"), app, node, state).await;
+        let at = format!("formats/acme/{app}/floor");
+        let floor = wasmkeep_cluster::app_format::floor::encode(v(0, floor));
+        b.put_body(&at, floor).await.unwrap();
+    }
+    let read = async |only: &str| {
+        let now = crate::status::now_ms();
+        upgrade::read_statuses(&b, Some(only), now, horizon_ms())
+            .await
+            .unwrap()
+    };
+    for app in ["behind", "stopped"] {
+        let apps = read(&format!("acme/{app}")).await;
+        let text = status_text("s3://b", &apps, v(0, 21));
+        let want = format!(
+            "  warning: no node of 0.21 starts for acme/{app}: its floor is 0.19, so its upgrade \
+             to 0.20 was never finalized. First bring every node of it to 0.20 (start one, if \
+             none runs), and run `wasmkeep cluster upgrade finalize` with that version's \
+             `wasmkeep`\n"
+        );
+        assert!(text.contains(&want), "{text}");
+        let json = status_json(&apps, v(0, 21));
+        assert_eq!(json["exit_code"], 1, "{app}");
+        assert_eq!(json["warnings"].as_array().unwrap().len(), 1, "{app}");
+        // 0.20 starts for it.
+        assert_eq!(start_warning(&apps[0], v(0, 20)), None, "{app}");
+        assert_eq!(status_exit(&apps, v(0, 20)), 3, "{app}");
+    }
+    for (app, code) in [("ready", 0), ("begun", 3)] {
+        let apps = read(&format!("acme/{app}")).await;
+        assert_eq!(start_warning(&apps[0], v(0, 21)), None, "{app}");
+        assert_eq!(status_exit(&apps, v(0, 21)), code, "{app}");
+    }
 }

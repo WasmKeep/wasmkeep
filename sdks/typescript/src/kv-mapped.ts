@@ -294,7 +294,7 @@ export interface MappedOptions {
 }
 /** Deploy the same internal class for <map> (keeper) and <map>.<n> (shards).
  *
- * @deprecated Goes in 0.21: deploy the release's `sharded-kv.wasm` as this class
+ * @deprecated Goes in 0.22: deploy the release's `sharded-kv.wasm` as this class
  * and `directory.wasm` as the directory's, both in one deploy. They keep the map
  * and its rows, and the clients stay as they are. */
 export function defineMapped(options: MappedOptions = {}): ActorDefinition {

@@ -10,7 +10,17 @@
 //
 //	page, err := lobby.History(room.HistoryOptions{After: &at[0]})
 //
-// A browser joins through a front, which is Rust or TypeScript.
+// A browser joins through a front, which hands its WebSocket to the edge that has
+// the client:
+//
+//	if req.IsWebSocket() {
+//		// Authorize the client first.
+//		edge, err := lobby.WithActors(wasmkeep.Actors).Join("directory/bg:lobby", client, nil)
+//		if err != nil {
+//			return wasmkeep.Text(503, err.Error()+"\n")
+//		}
+//		return wasmkeep.HandOff(edge.Class, edge.Name, edge.Path)
+//	}
 //
 // [hot actors]: https://github.com/WasmKeep/wasmkeep/blob/main/docs/designing-for-hot-actors.md
 package room
@@ -21,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wasmkeep/wasmkeep/sdks/go/call"
+	dir "github.com/wasmkeep/wasmkeep/sdks/go/directory"
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/wire"
 )
 
@@ -73,13 +84,17 @@ type History struct {
 }
 
 // Error is the room's refusal (Status: 400 an invalid request, 503 it could
-// not), or an answer this SDK cannot read (0). A call that got no answer is a
-// [*call.Error].
+// not), or an answer this SDK cannot read (0); or, with a Reason, a [Client.Join]
+// that cannot be made. A call that got no answer is a [*call.Error].
 type Error struct {
 	Status uint16
+	Reason string
 }
 
 func (e *Error) Error() string {
+	if e.Reason != "" {
+		return e.Reason
+	}
 	if e.Status == 0 {
 		return "invalid room protocol"
 	}
@@ -156,16 +171,25 @@ type Client struct {
 	address string
 	pusher  string
 	call    call.Caller
+	actors  call.Actors
 }
 
 // New reaches the room at address (`class/name`) through c.
 func New(address string, c call.Caller) *Client {
-	return &Client{address: address, pusher: PusherOf(address), call: c}
+	return &Client{address: address, pusher: PusherOf(address), call: c, actors: call.OneByOne(c)}
 }
 
 // WithPusher names the room's pusher, when it is not [PusherOf] the room.
 func (c *Client) WithPusher(pusher string) *Client {
 	c.pusher = pusher
+	return c
+}
+
+// WithActors gives the client what calls several actors at once (in an actor or a
+// front, wasmkeep.Actors): [Client.Join] then makes its two calls together, not one
+// after the other.
+func (c *Client) WithActors(actors call.Actors) *Client {
+	c.actors = actors
 	return c
 }
 
@@ -178,6 +202,76 @@ func (c *Client) do(op string, body []byte) ([]byte, error) {
 		return nil, &Error{Status: status}
 	}
 	return reply, nil
+}
+
+// Edge is the actor of a room that has a client, and the path of its WebSocket
+// there: what wasmkeep.HandOff takes.
+type Edge struct {
+	Class, Name, Path string
+}
+
+const lookupPath = "/wasmkeep-directory/v1/lookup"
+
+// Join finds the edge of the room that has client (`directory` is the address of
+// the room's directory, and after the browser's last position, or nil). Return
+// wasmkeep.HandOff of it from a front, to a request that IsWebSocket. Authorize the
+// client first, and give it a name. A room that nobody opened before is made on its
+// pusher's alarm, so a first join can fail until that ran; the reconnecting client
+// tries again.
+func (c *Client) Join(directory, client string, after *Position) (Edge, error) {
+	if client == "" {
+		return Edge{}, errNameless
+	}
+	lookup := call.Request{
+		Address: directory, Method: "POST", Path: lookupPath,
+		Body: new(wire.Writer).U64(dir.Point(client)).Finish(),
+	}
+	// The poke goes to the pusher (ADR 0040, section 13), which creates the group.
+	results := c.actors.CallMany([]call.Request{lookup, {Address: c.pusher, Method: "POST", Path: poke}})
+	found, err := call.Known(directory)(results[0].Answer, results[0].Err)
+	if err == nil && found.Status == 404 {
+		found, err = call.Known(directory)(c.actors.Call(lookup))
+	}
+	if err != nil {
+		return Edge{}, err
+	}
+	if found.Status != 200 {
+		reason := "join lookup answered " + strconv.Itoa(int(found.Status))
+		return Edge{}, &Error{Status: found.Status, Reason: reason}
+	}
+	entry, _, err := dir.DecodeLookupReply(found.Body)
+	if err != nil {
+		return Edge{}, &Error{}
+	}
+	return EdgeOf(client, entry.Target, after)
+}
+
+// An edge takes a client without a name for one that has moved, and it would join
+// again for ever.
+var errNameless = &Error{Reason: "a client needs a name to join"}
+
+// browserMax is the last whole number that every browser has.
+const browserMax = 1<<53 - 1
+
+// EdgeOf is the edge at target (`class/name`) as client is sent to it. For
+// [Client.Join].
+func EdgeOf(client, target string, after *Position) (Edge, error) {
+	if client == "" {
+		return Edge{}, errNameless
+	}
+	class, name, ok := strings.Cut(target, "/")
+	if !ok || class == "" {
+		return Edge{}, &Error{Reason: "invalid join target"}
+	}
+	point := strconv.FormatUint(dir.Point(client), 16)
+	path := "/?c=" + wire.EncodeName(client) + "&p=" + strings.Repeat("0", 16-len(point)) + point
+	if after != nil {
+		if after.E > browserMax || after.N > browserMax {
+			return Edge{}, &Error{Reason: "invalid browser position"}
+		}
+		path += "&e=" + strconv.FormatUint(after.E, 10) + "&n=" + strconv.FormatUint(after.N, 10)
+	}
+	return Edge{Class: class, Name: name, Path: path}, nil
 }
 
 // Publish publishes 1 to 64 messages (at most 256 KiB in all), in order and

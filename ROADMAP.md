@@ -26,9 +26,11 @@ finalized at 0.19 before a node of 0.20 takes it over. [Its notes](docs/changelo
 
 Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first, then to [0.19.3](docs/changelog/0.19.3.md).
 
-**The next minor release, 0.21, puts every language on the same parts,** written once in Rust: the client of a database
-kept by one actor in Python, Go, C and Zig; counting trees, big rooms and that database as ready components; and fronts
-in Python and Go. After it comes actor state encrypted in the bucket.
+**The next minor release, 0.21, puts every language on the same parts,** written once in Rust: fronts and the client of a
+database kept by one actor in Python, Go, C and Zig; counting trees, big rooms and that database as ready components;
+and one command that checks and repairs the sharded maps of an app. After it, in this order: actor state encrypted in
+the bucket; what makes building an app easier (a test kit, a browser client, an easier install); connections to the
+outside; and running it (limits and usage per app, a record of changes, alerts).
 
 The [release gates](docs/releasing.md) apply to each selected release
 commit, including relevant cluster compatibility checks. A new API,
@@ -42,7 +44,7 @@ WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, 
 
 | Step | What it tells you | What has to be true first |
 | --- | --- | --- |
-| **Alpha** | Side projects and internal tools are a good fit | Servers killed under load on the current release, no acknowledged durable write lost, and the result published: **reached with 0.18.2** ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)), and [tried again on 0.19.0](bench/results/2026-12-25-v0.19.0-kill-test/README.md) |
+| **Alpha** | Side projects and internal tools are a good fit | Servers killed under load on the current release, no acknowledged durable write lost, and the result published: **reached with 0.18.2** ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)), tried again [on 0.19.0](bench/results/2026-12-25-v0.19.0-kill-test/README.md), and in part [on 0.20.1](bench/results/2026-12-26-v0.20.1-kill-test/README.md) |
 | **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed (0.19: with classes in Rust); SQL limits hold inside one row and one sort (0.19); the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
@@ -51,8 +53,9 @@ what nearly every application needs; each starts with its design:
 
 - **Easier install.**
 - **A test kit for app developers,** with "the node dies here".
-- **A ready-made browser client** with live updates and reconnection. Today the
-  [React guide](docs/build/react.md) has you write it.
+- **A ready-made browser client** with live updates and reconnection. Today there is
+  a client for a room, which reconnects but does not send; the
+  [React guide](docs/build/react.md) has no live update.
 - **A connector for external buckets** (S3 API), beside PostgreSQL, MySQL, Redis and
   NATS: an app reads, writes, lists and signs links in a bucket of its own.
 - **APIs outside:** a guide (retries, timeouts, keys against doubles, webhooks, sending

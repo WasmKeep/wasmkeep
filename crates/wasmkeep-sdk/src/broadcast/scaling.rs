@@ -2,6 +2,7 @@
 use super::*;
 use crate::directory::{Change, Keep};
 mod agree;
+mod typescript;
 pub(super) use agree::Agreeing;
 use agree::{Pass, Rule};
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,6 +304,16 @@ impl<B: ScaleIo> Scaling<B> {
     /// Override the one-minute default for deterministic, paced tests.
     pub fn with_hysteresis(mut self, millis: u64) -> Self {
         self.hysteresis = millis;
+        self
+    }
+    /// The relays' class, `relay` by default.
+    pub fn with_relay_class(mut self, class: &str) -> Self {
+        RELAY_CLASS.set(class.into());
+        let name = self
+            .relay_prefix
+            .split_once('/')
+            .map_or("", |(_, name)| name);
+        self.relay_prefix = format!("{class}/{name}");
         self
     }
     pub fn state(&self) -> Result<ScaleState, String> {
@@ -707,6 +718,11 @@ thread_local! {
     /// The pusher's counter, which goes into each range that an edge is given. Not in
     /// [`ScaleHost`], which apps build field by field.
     static NUMBER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`Scaling::with_relay_class`]: which relays an edge takes pushes from.
+    static RELAY_CLASS: std::cell::RefCell<String> = std::cell::RefCell::new("relay".into());
+    /// The rows were TypeScript's until now: to look at the directory, which may have
+    /// another name for this class.
+    static TOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`ScaleIo::later`].
     static LATER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
@@ -919,14 +935,14 @@ impl ScaleHost {
     }
     /// Creates the tables (but the migration row's, created by `migrate`).
     /// Runs before each round; the schema check runs once an instance.
-    /// Fails when the tables are in a form this SDK does not read
-    /// (`wasmkeep_schema`): another SDK's pusher wrote `data` and `args` as
-    /// text.
+    /// Rows of the TypeScript SDK's pusher are taken over. Fails when the
+    /// tables are in a form this SDK does not read (`wasmkeep_schema`).
     pub fn init(&self) -> Result<(), String> {
         thread_local! {
             static CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
         if !CHECKED.get() {
+            TOOK.set(typescript::take_over(&mut crate::schema::Host)?);
             crate::schema::ensure(&mut crate::schema::Host, &PATTERN)?;
             CHECKED.set(true);
         }
@@ -988,7 +1004,8 @@ impl ScaleHost {
         let tenant = parts.next().unwrap_or_default();
         let _ = parts.next();
         let name = parts.next().unwrap_or_default();
-        crate::json::write_str(&mut b, &format!("{tenant}/relay/{name}.r"));
+        let class = RELAY_CLASS.with_borrow(Clone::clone);
+        crate::json::write_str(&mut b, &format!("{tenant}/{class}/{name}.r"));
         b.push_str(&format!(
             ",\"by\":{},\"lo\":\"{:016x}\",\"state\":\"{}\",\"cap\":{},\"e\":{},\"n\":{}",
             NUMBER.get(),
@@ -1003,6 +1020,21 @@ impl ScaleHost {
         }
         b.push('}');
         b
+    }
+}
+impl ScaleHost {
+    /// The pusher's state for somebody who only looks: nothing is created, and rows of
+    /// the TypeScript SDK's pusher are read as they are.
+    pub fn peek(&self) -> Result<ScaleState, String> {
+        let there = "SELECT 1 FROM sqlite_master WHERE name='wasmkeep_room_ops'";
+        let there = storage::query(there, &[]).map_err(|e| e.to_string())?;
+        if there.is_empty() {
+            return Ok(ScaleState::default());
+        }
+        match typescript::state(&mut crate::schema::Host)? {
+            Some(state) => Ok(state),
+            None => self.load(),
+        }
     }
 }
 impl ScaleIo for ScaleHost {
@@ -1180,6 +1212,10 @@ impl Scaling<ScaleHost> {
                 false
             })
         };
+        // A change that was carried over ends first, step by step.
+        if s.op.is_none() && TOOK.take() {
+            round.agreeing.due();
+        }
         let first = !round.agreeing.began();
         if first && self.io.put_back()? {
             round.agreeing.is_back();

@@ -81,7 +81,7 @@ export interface Changed {
  * generated, if any. */
 export interface Executed extends Changed {
   rows: number;
-  /** @deprecated It is `rows`, as in every SDK; this name goes in 0.21. */
+  /** @deprecated It is `rows`, as in every SDK; this name goes in 0.22. */
   changed: number;
 }
 

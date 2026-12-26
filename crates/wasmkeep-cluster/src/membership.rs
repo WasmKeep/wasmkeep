@@ -52,7 +52,7 @@ pub const FULL_LISTING_EVERY: u32 = 10;
 /// ([`crate::upgrade::too_old`]), and each of those says them all. **A node of
 /// 0.19 beside this one still reads them** (it refuses a deploy, an `actor
 /// restore` or a second app in a process beside a node that lacks one), so they
-/// are written until 0.21. `witness-landings` and `witness-open` are said with
+/// are written until 0.22. `witness-landings` and `witness-open` are said with
 /// `witness`, for the same reader.
 pub const SAID_BY_ALL: [&str; 24] = [
     "take",

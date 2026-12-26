@@ -1,5 +1,5 @@
-//! `wasmkeep new`: every variant (Rust or TypeScript, with or without a
-//! front; Python; Go, with TinyGo and with standard Go) written into an empty directory, linted, then built and served by
+//! `wasmkeep new`: every variant (Rust, TypeScript, Python, and Go with TinyGo and
+//! with standard Go, each with and without a front) written into an empty directory, linted, then built and served by
 //! `wasmkeep dev` as its README says, and answering the README's requests.
 //! A non-empty directory, or a bad `--app`, is refused before anything is
 //! written.
@@ -274,6 +274,15 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
 
 #[test]
 fn a_python_actor_builds_and_dev_serves_it() {
+    python(&[], counts_without_a_front);
+}
+
+#[test]
+fn a_python_actor_with_a_front_builds_and_dev_serves_it() {
+    python(&["--front"], counts_through_the_front);
+}
+
+fn python(more: &[&str], counts: fn(&support::Dev)) {
     use std::os::unix::fs::PermissionsExt as _;
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
     let ready = output("componentize-py", &["--version"]).is_some()
@@ -281,7 +290,7 @@ fn a_python_actor_builds_and_dev_serves_it() {
     if !skips::language(ready, "componentize-py") {
         return;
     }
-    let (temp, dir) = generate(&["--lang", "python"]);
+    let (temp, dir) = generate(&[&["--lang", "python"], more].concat());
     assert_eq!(
         read(&dir, "requirements.txt"),
         format!("wasmkeep=={VERSION}\n")
@@ -295,7 +304,7 @@ fn a_python_actor_builds_and_dev_serves_it() {
     );
     std::fs::write(bin.join("python"), script).unwrap();
     std::fs::set_permissions(bin.join("python"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    counts_without_a_front(&dev(temp, dir));
+    counts(&dev(temp, dir));
 }
 
 /// The Go project against this checkout's SDK: a workspace beside it, which
@@ -321,11 +330,20 @@ fn link_go_sdk(temp: &Path, dir: &Path) {
     run(temp, "go", &["work", "edit", "-replace", &replace]);
     let listed = Command::new("gofmt").arg("-l").arg(dir).output().unwrap();
     assert!(listed.stdout.is_empty(), "gofmt: {listed:?}");
-    run(dir, "go", &["vet", "."]);
+    run(dir, "go", &["vet", "./..."]);
 }
 
 #[test]
 fn a_go_actor_builds_with_tinygo_and_dev_serves_it() {
+    tinygo(&[], counts_without_a_front);
+}
+
+#[test]
+fn a_go_actor_with_a_front_builds_with_tinygo_and_dev_serves_it() {
+    tinygo(&["--front"], counts_through_the_front);
+}
+
+fn tinygo(more: &[&str], counts: fn(&support::Dev)) {
     // `tinygo version 0.45.0 linux/amd64 ...`
     let version = output("tinygo", &["version"]).unwrap_or_default();
     let minor = version
@@ -336,13 +354,22 @@ fn a_go_actor_builds_with_tinygo_and_dev_serves_it() {
     if !skips::language(minor.is_some_and(|m| m >= 45), "TinyGo 0.45 or later") {
         return;
     }
-    let (temp, dir) = generate(&["--lang", "go"]);
+    let (temp, dir) = generate(&[&["--lang", "go"], more].concat());
     link_go_sdk(temp.path(), &dir);
-    counts_without_a_front(&dev(temp, dir));
+    counts(&dev(temp, dir));
 }
 
 #[test]
 fn a_go_actor_builds_with_standard_go_and_dev_serves_it() {
+    standard_go(&[], counts_without_a_front);
+}
+
+#[test]
+fn a_go_actor_with_a_front_builds_with_standard_go_and_dev_serves_it() {
+    standard_go(&["--front"], counts_through_the_front);
+}
+
+fn standard_go(more: &[&str], counts: fn(&support::Dev)) {
     let componentize = std::env::var("COMPONENTIZE_GO").unwrap_or("componentize-go".into());
     if !skips::language(
         output(&componentize, &["--version"]).is_some(),
@@ -350,25 +377,32 @@ fn a_go_actor_builds_with_standard_go_and_dev_serves_it() {
     ) {
         return;
     }
-    let (temp, dir) = generate(&["--lang", "go"]);
+    let (temp, dir) = generate(&[&["--lang", "go"], more].concat());
     link_go_sdk(temp.path(), &dir);
-    // The line build.sh gives for it, in place of TinyGo's.
-    let script = read(&dir, "build.sh");
-    let command = script
-        .lines()
-        .find_map(|l| l.strip_prefix("# GOFLAGS="))
-        .unwrap()
-        .replace("componentize-go", &componentize);
     let go = match std::env::var("GO_STD") {
         Ok(go) => format!("export PATH=\"$(dirname '{go}'):$PATH\" GOTOOLCHAIN=local\n"),
         Err(_) => String::new(),
     };
-    std::fs::write(
-        dir.join("build.sh"),
-        format!("set -eu\n{go}GOFLAGS={command}\n"),
-    )
-    .unwrap();
-    counts_without_a_front(&dev(temp, dir));
+    let parts: &[&str] = if more.is_empty() {
+        &["build.sh"]
+    } else {
+        &["build.sh", "front/build.sh"]
+    };
+    for part in parts {
+        // The line that the script gives for it, in place of TinyGo's.
+        let script = read(&dir, part);
+        let command = |start: &str| script.lines().find(|l| l.starts_with(start)).unwrap();
+        let standard = command("# GOFLAGS=").trim_start_matches("# ");
+        let standard = standard.replace("componentize-go -", &format!("{componentize} -"));
+        let standard = standard.replace("componentize-go build", &format!("{componentize} build"));
+        let script = script.replace(command("tinygo "), &standard);
+        std::fs::write(
+            dir.join(part),
+            script.replace("set -eu\n", &format!("set -eu\n{go}")),
+        )
+        .unwrap();
+    }
+    counts(&dev(temp, dir));
 }
 
 #[test]
@@ -418,13 +452,6 @@ fn a_directory_that_is_not_empty_or_a_bad_name_is_refused_and_nothing_is_written
         let (ok, out) = new(temp.path(), &args);
         assert!(!ok, "{args:?}: {out}");
         assert!(!temp.path().join(dir).exists(), "{args:?}: {out}");
-    }
-
-    // A front has no Python or Go.
-    for lang in ["python", "go"] {
-        let (ok, out) = new(temp.path(), &["paged", "--lang", lang, "--front"]);
-        assert!(!ok && out.contains("Rust or TypeScript"), "{out}");
-        assert!(!temp.path().join("paged").exists(), "{out}");
     }
 
     // An empty directory is fine.

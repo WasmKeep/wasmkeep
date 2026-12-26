@@ -1,0 +1,43 @@
+# The project file (docs/project-file.md): `wasmkeep dev` runs this app
+# locally, `wasmkeep deploy` deploys it.
+
+[app]
+tenant = "acme"
+name = "lobby"
+
+[front]
+component = "front.wasm"
+build = "npm run build"
+watch = ["src"]
+
+# The room numbers the messages and keeps them; its pusher brings them to the edges, which
+# hold the browsers' sockets, through relays above 16 edges. One component of the release,
+# the same in every language. The front calls them, nobody from outside.
+[classes.room]
+component = "big-room.wasm"
+config = "room.env"
+access = "internal"
+
+[classes.pusher]
+component = "big-room.wasm"
+config = "room.env"
+access = "internal"
+writes = "batched"
+
+[classes.edge]
+component = "big-room.wasm"
+config = "room.env"
+access = "internal"
+
+[classes.relay]
+component = "big-room.wasm"
+config = "room.env"
+access = "internal"
+
+# The room's map: which client joins which edge. From the release too.
+[classes.directory]
+component = "directory.wasm"
+access = "internal"
+
+[dev]
+port = 8080

@@ -29,7 +29,7 @@ pub(crate) enum Gate {
 }
 
 impl Gate {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         match self {
             Self::Free => true,
             Self::Held(view) => view.is_valid(),

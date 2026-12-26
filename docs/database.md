@@ -1,10 +1,12 @@
 # A database kept by one actor
 
 Every actor has its own SQLite database. For tables several actors
-share (users, orders, a catalogue), the Rust and TypeScript SDKs have a
+share (users, orders, a catalogue), the SDKs have a
 **database pattern**: one actor owns the tables, like a Cloudflare D1
 database, and the app's other actors and its front send it SQL with a
-client over `actors.call`. It gets what every actor gets (replication,
+client over `actors.call`. From 0.21 the class that owns the tables comes ready with a
+release, `db.wasm`; its clients are in Rust, TypeScript and [Python, Go, C and
+Zig](#python-go-c-and-zig). It gets what every actor gets (replication,
 failover, the access rules) and has the same limits. Why, and the exact
 wire format, are in [ADR 0029](adr/0029-a-database-client-as-an-sdk-pattern.md).
 A working app: [`examples/db`](../examples/db) (Rust) and
@@ -19,10 +21,87 @@ A working app: [`examples/db`](../examples/db) (Rust) and
 
 ## The database class
 
-A class with the SDK's handler and its schema, deployed `internal` (the
-project file's default; `--access db=internal` with `wasmkeep serve`), so
-outside requests never even create an actor. Each actor of the class is
-one database: `db/main`, or `db/eu` and `db/us`, or one per tenant.
+Name `db.wasm` of a [release](https://github.com/WasmKeep/wasmkeep/releases) in the app's
+[`wasmkeep.toml`](project-file.md), beside your own class:
+
+```toml
+[classes.db]
+component = "db.wasm"
+access = "internal"
+
+[classes.app]
+component = "app.wasm"
+access = "open"
+```
+
+Each actor of the class is one database: `db/main`, or `db/eu` and `db/us`, or one per tenant. Outside
+requests never even create an actor. The class has no code of yours, so **your client brings the schema:**
+
+```ts
+import { db } from "@wasmkeep/sdk";
+
+const main = new db.Client("db/main", {
+  migrations: [
+    "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX todos_done ON todos (done)",
+  ],
+});
+main.exec("INSERT INTO todos (text) VALUES (?1)", ["buy milk"]);
+```
+
+```rust
+let main = db::Client::new("db/main").migrations(&[
+    "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX todos_done ON todos (done)",
+]);
+```
+
+```python
+main = db.Client("db/main", migrations=[
+    "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX todos_done ON todos (done)",
+])
+```
+
+In Go `db.New("db/main", wasmkeep.Caller).Migrations(first, second)`, in C the fields `.migrations` and
+`.migration_count` of a `wk_db`, and in Zig `wk.db.Client.init("db/main").migrations(&.{ first, second })`: the same
+list, and the same requests.
+
+- **Each migration runs once,** in its own durable transaction, before the first request that needs it. The
+  request then runs as if nothing had been. Later ones cost nothing more.
+- **Only ever append to the list,** and give the same one to every client of the database: keep it in one
+  module. Leave the table `wasmkeep_db_migrations` alone in your own SQL.
+- **A migration must leave the version before working.** While a deploy rolls, and for as long as you have
+  rolled back, old code runs on the newer tables; its shorter list is accepted. Add a table or a
+  column in one release, and drop the old one in a later one.
+- **Run a slow one in a deploy step,** not in the first user's request: `main.migrate()` from a route of
+  your own applies what is missing and says how many. What is applied stays applied if it is cut; call again.
+- **Each migration must end within one event:** 30 s, and 2 s of SQLite's CPU, also in `migrate()`. One that
+  takes longer is cut and undone with its instance, nobody remembers that it failed, and every
+  request starts it again: the database is then down until the list changes. Change many rows from your own
+  code, some thousand at a time, and keep the migrations to the tables.
+- **A migration that fails** is answered to every request that brings this list, with its number and SQLite's
+  message (`database answered 409: migration 2 (from 0) failed: ...`), and the request does not run. The
+  database does not start it again for 30 s, unless the list changes. Those before it stay applied.
+- **Two lists that part** (`migration 1 (from 0) is another one here`): the one that came first holds, and the
+  other is refused until somebody acts. The usual way there is a rollback, then the text of a bad migration
+  corrected; or another checkout, with other line ends: the message says at which byte the texts part, and
+  shows `\r`. Put the applied text back into the list, and append the correction as a new migration.
+
+Its settings are configuration, a `config` file of the class:
+
+| Setting | |
+| --- | --- |
+| `CALLERS` | Who may use it, with commas: `front` (the app's front, not a class of that name), a class of the app (`worker`), or one actor (`worker/main`; `{name}` is the database's own name, so `worker/{name}` gives each worker its own database). Everybody in the app, if it is not set |
+| `MIGRATORS` | Who of them may bring migrations. All of them, if it is not set. An aid against accidents: whoever may use the database may send it any SQL |
+| `MAX_REQUEST_BYTES`, `MAX_STATEMENTS`, `MAX_SQL_BYTES`, `MAX_PARAMS`, `MAX_RESPONSE_BYTES` | [The limits](#limits) of one request |
+
+A value that is wrong is named in the answer of every request (`500`) and in the log.
+
+### A class of your own
+
+In Rust you can write the class yourself, for a route of your own beside the SDK's handler, or your own code
+in one transaction with the tables. It has its migrations in its code:
 
 ```rust
 use wasmkeep_sdk::{db, http};
@@ -50,30 +129,31 @@ impl http::Guest for Db {
 wasmkeep_sdk::export!(Db);
 ```
 
-In TypeScript, the whole class is one call:
-
-```ts
-import { db } from "@wasmkeep/sdk";
-
-export default db.define({
-  migrations: [
-    "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
-    "CREATE INDEX todos_done ON todos (done)",
-  ],
-});
-```
-
 - **Migrations** run in `init`, each once, in its own durable
   transaction, recorded in the table `wasmkeep_db_migrations`. Only ever
   append to the list: an edited entry, or a component listing fewer
   migrations than the database has applied, fails init and applies
   nothing. Leave that table alone in your own SQL.
-- **Who may call**: `db::handle_allowing(request, out, |caller| ...)`
-  (TypeScript: `allow` in `db.define` or `db.handle`) refuses callers
+- **Who may call**: `db::handle_allowing(request, out, |caller| ...)` refuses callers
   you do not list; it gets `tenant/class/name` as the host sends it, the
   name percent-encoded (`room%201`), the front being `tenant/_front/main`.
-- **Limits**: `db::handle_with(&limits, ...)` (TypeScript: `limits`)
-  changes the caps below.
+- **Limits**: `db::handle_with(&limits, ...)` changes the caps below.
+- **A client with migrations** may call it too, if its list is the class's own or a beginning of it.
+
+### From a class of your own to the component
+
+TypeScript's `db.define`, `db.handle` and `db.migrate` are deprecated in 0.21 and go in 0.22; the client stays.
+
+1. Build with the 0.21 SDK, give every client the same list as the class (`migrations`), and deploy.
+2. Give the class `db.wasm`, move `limits` and `allow` to its configuration, and deploy. **Add no migration in
+   this deploy:** after a rollback across it the old class would meet a longer list than its own, and the
+   database would be shut for as long as you are rolled back.
+
+The tables and what is applied stay as they are. In one step it works too, but while nodes change over
+(they ask for a new version every 3 s), a request from the new client to a class of before
+0.21 is refused, `400`, and runs nothing. The way back is the same two deploys the other way round.
+**What a component cannot do:** your own code beside `db.handle` in one transaction. In TypeScript, keep such
+tables in the storage of an actor of your own.
 
 ## The client
 
@@ -123,6 +203,88 @@ const [inserted, deleted] = main.batch([
 main.read([{ sql: "SELECT COUNT(*) FROM todos", rows: true }]);
 ```
 
+### Python, Go, C and Zig
+
+The same calls, errors and texts, since 0.21, and the same list of migrations
+([above](#the-database-class)). The class itself is `db.wasm`, or one in Rust or
+TypeScript.
+
+```python
+from wasmkeep import db
+
+main = db.Client("db/main")
+main.exec("UPDATE todos SET done = 1 WHERE id = ?1", [42])  # rows changed
+rows = main.query("SELECT id, text FROM todos WHERE done = ?1", [0])
+rows.objects()  # [{"id": ..., "text": ...}, ...]; rows.rows has the lists
+inserted, deleted = main.batch([
+    db.query_stmt("INSERT INTO todos (text) VALUES (?1) RETURNING id", ["buy milk"]),
+    db.exec_stmt("DELETE FROM todos WHERE done = 1"),
+])  # Rows, int
+main.read([db.query_stmt("SELECT COUNT(*) FROM todos")])
+```
+
+```go
+import "github.com/wasmkeep/wasmkeep/sdks/go/db"
+
+main := db.New("db/main", wasmkeep.Caller)
+changed, err := main.Exec("UPDATE todos SET done = 1 WHERE id = ?1", 42)
+rows, err := main.Query("SELECT id, text FROM todos WHERE done = ?1", 0)
+for i := range rows.Len() {
+	id, text := rows.Int(i, 0), rows.String(i, 1)
+}
+outcomes, err := main.Batch(
+	db.QueryStmt("INSERT INTO todos (text) VALUES (?1) RETURNING id", "buy milk"),
+	db.ExecStmt("DELETE FROM todos WHERE done = 1"),
+) // outcomes[0].Rows, outcomes[1].Changed
+both, err := main.Read(db.QueryStmt("SELECT COUNT(*) FROM todos"))
+```
+
+C, with `wasmkeep_db.c` in the build:
+
+```c
+static const wk_db main_db = {.address = "db/main"};
+
+wk_db_error err;
+uint64_t changed;
+if (!wk_db_exec(&main_db, &changed, &err, "UPDATE todos SET done = 1 WHERE id = ?1", wk_int(42)))
+  return wk_reply(503, "%s\n", err.message);
+wk_db_rows rows;
+if (!wk_db_query(&main_db, &rows, &err, "SELECT id, text FROM todos WHERE done = ?1", wk_int(0)))
+  return wk_reply(503, "%s\n", err.message);
+for (size_t i = 0; i < rows.count; i++) {
+  int64_t id = wk_db_get_int(&rows, i, 0);
+  wk_bytes text = wk_db_get_text(&rows, i, 1);
+}
+wk_db_rows_free(&rows);
+
+wk_value milk = wk_text("buy milk");
+wk_db_statement two[] = {
+    {"INSERT INTO todos (text) VALUES (?1) RETURNING id", &milk, 1, true},
+    {.sql = "DELETE FROM todos WHERE done = 1"},
+};
+wk_db_outcome out[2]; // out[0].rows, out[1].changed
+if (wk_db_batch(&main_db, two, 2, out, &err)) wk_db_outcomes_free(out, 2);
+```
+
+Zig, with the C SDK's `wasmkeep_db.c` in the build:
+
+```zig
+const main = wk.db.Client.init("db/main");
+const changed = try main.exec("UPDATE todos SET done = 1 WHERE id = ?1", .{42});
+var rows = try main.query("SELECT id, text FROM todos WHERE done = ?1", .{0});
+defer rows.deinit(); // rows.int(i, 0), rows.text(i, 1)
+
+const milk = wk.db.params(.{"buy milk"});
+var out: [2]wk.db.Outcome = undefined;
+try main.batch(&.{
+    wk.db.queryStmt("INSERT INTO todos (text) VALUES (?1) RETURNING id", &milk),
+    wk.db.execStmt("DELETE FROM todos WHERE done = 1", &.{}),
+}, &out);
+defer for (&out) |*o| o.deinit(); // out[0].rows(), out[1].changed()
+```
+
+### In every language
+
 - **Statements** are one SQL statement each, with `?`, `?N` or `:name`
   placeholders. In a batch, `Statement::query` / `rows: true` answers the
   statement's rows (a `SELECT`, or a write with `RETURNING`);
@@ -130,9 +292,10 @@ main.read([{ sql: "SELECT COUNT(*) FROM todos", rows: true }]);
 - **Values** are SQLite's: null, 64-bit integers, reals, text and blobs,
   exact on the way in and out. In TypeScript a safe integer binds as an
   integer and any other number as a real (`{ tag: "real", val: 2 }` binds
-  a whole real); integers past 2^53 come back as `bigint`, and booleans
-  bind as 1 or 0.
-- **Errors**: `db::Error` / `DbError` with a kind: `Sql` / `"sql"`
+  a whole real); integers past 2^53 come back as `bigint`. Booleans bind
+  as 1 or 0.
+- **Errors**: `db::Error` / `DbError` (`*db.Error` in Go, `wk_db_error` in C, an
+  error of `wk.db` in Zig) with a kind: `Sql` / `"sql"`
   (which statement, or the commit, and the host's kind: `constraint`,
   `syntax`, ...), `NotAllowed` (a statement controls the transaction),
   `TooLarge`, `Call` (the call failed, or the commit was kept locally but
