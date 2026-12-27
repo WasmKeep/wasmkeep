@@ -410,7 +410,40 @@ typedef struct wk_http_response {
    * `<url>: incomplete body: ...` for a body that broke before its end.
    * NULL when ok. */
   const char *error;
+  /* Static strings on failure. sent is "no" or "maybe". Both NULL on success. */
+  const char *kind;
+  const char *sent;
+  /* Reading stopped at the limit before confirming the end. */
+  bool truncated;
 } wk_http_response;
+
+/* A batch belongs to the stream until the next read, events or free.
+ * Check done for EOF. An empty batch alone means idle. On failure
+ * inspect kind, sent and bytes_read. Call wk_http_stream_free in all cases.
+ * Close releases the connection early and keeps the last batch. */
+typedef struct wk_server_event {
+  wk_bytes event, data, id;
+  bool has_retry;
+  uint32_t retry;
+} wk_server_event;
+
+typedef struct wk_http_stream {
+  wk_http_response head;
+  bool done;
+  const char *kind, *sent;
+  uint32_t bytes_read; /* on failure */
+  wk_bytes bytes;
+  const wk_server_event *events;
+  size_t count;
+  uint64_t handle;
+  void *batch;
+} wk_http_stream;
+
+bool wk_http_open(const wk_http_request *request, wk_http_stream *out);
+bool wk_http_read(wk_http_stream *stream);
+bool wk_http_events(wk_http_stream *stream);
+void wk_http_close(wk_http_stream *stream);
+void wk_http_stream_free(wk_http_stream *stream);
 
 /* Sends a request and waits for its response, as the Rust SDK's
  * `http::fetch` does. Returns false when there is no response, or when its

@@ -292,7 +292,22 @@ static void check_webhooks(void) {
   puts("Webhook vectors: passed");
 }
 
+static void fetch_vectors(void) {
+  FILE *file = fopen("../../../crates/wasmkeep-sdk/src/fetch-vectors.txt", "r");
+  assert(file);
+  char name[80], kind[40], sent[10];
+  for (size_t i = 0; i < sizeof fetch_codes / sizeof *fetch_codes; i++) {
+    assert(fscanf(file, "%79s %39s %9s", name, kind, sent) == 3);
+    assert(!strcmp(name, fetch_codes[i].name));
+    assert(!strcmp(kind, fetch_codes[i].kind));
+    assert(!strcmp(sent, fetch_codes[i].sent));
+  }
+  assert(fscanf(file, "%79s", name) == EOF);
+  fclose(file);
+}
+
 int main(void) {
+  fetch_vectors();
   check_webhooks();
   check_headers();
   for (unsigned empty = 0; empty < 2; empty++) {

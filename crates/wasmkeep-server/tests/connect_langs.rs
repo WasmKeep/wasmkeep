@@ -191,6 +191,110 @@ const NATS: Connector = Connector {
     ],
 };
 
+// A scripted bucket lets every language see a lost reply. A provider
+// cannot be asked to lose just the response to a specific PUT.
+const S3: Connector = Connector {
+    kind: "s3",
+    route: "s3",
+    variable: "",
+    plain: "",
+    guest: ("tests/guests/s3-actor", "s3_actor"),
+    questions: &[
+        ("download", "true"),
+        ("upload", "true"),
+        ("put", "\"v1\""),
+        ("head", "3 image/jpeg"),
+        ("get", "3 bc"),
+        ("list", "a//b +.jpg a//b +.jpg"),
+        ("conflict", "conflict false false"),
+        ("lost", "unknown-outcome true false"),
+        ("broken", "unavailable false true"),
+        ("delete", "ok"),
+    ],
+};
+
+async fn object_request(stream: TcpStream) -> std::io::Result<()> {
+    let mut io = BufReader::new(stream);
+    let mut request = String::new();
+    io.read_line(&mut request).await?;
+    let mut headers = String::new();
+    loop {
+        if io.read_line(&mut headers).await? == 0 {
+            return Ok(());
+        }
+        if headers.ends_with("\r\n\r\n") {
+            break;
+        }
+    }
+    let key = "a//b%20%2B.jpg";
+    let head = request.starts_with("HEAD ");
+    let mut status = "200 OK";
+    let mut extra = "";
+    let body = if request.starts_with("GET /bkt/wasmkeep-cluster ") {
+        status = "404 Not Found";
+        ""
+    } else if request.starts_with("PUT /bkt/in/") {
+        let mut data = [0; 3];
+        io.read_exact(&mut data).await?;
+        if request.starts_with("PUT /bkt/in/lost ") {
+            return Ok(());
+        }
+        if request.starts_with("PUT /bkt/in/conflict ") {
+            status = "412 Precondition Failed";
+        } else if data == *b"abc"
+            && headers.contains("if-none-match: *\r\n")
+            && headers.contains("content-type: image/jpeg\r\n")
+            && request.contains(key)
+        {
+            extra = "ETag: \"v1\"\r\n";
+        } else {
+            status = "400 Bad Request";
+        }
+        ""
+    } else if request.starts_with(&format!("HEAD /bkt/in/{key} ")) {
+        extra = "Content-Type: image/jpeg\r\n";
+        "abc"
+    } else if request.starts_with(&format!("GET /bkt/in/{key} "))
+        && headers.contains("range: bytes=1-2\r\n")
+    {
+        extra = "Content-Range: bytes 1-2/3\r\n";
+        status = "206 Partial Content";
+        "bc"
+    } else if request.starts_with("GET /bkt?")
+        && request.contains("prefix=in%2Fa%2F")
+        && request.contains("max-keys=1&")
+    {
+        "<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><Contents><Key>in/a//b%20%2B.jpg</Key><Size>3</Size></Contents></ListBucketResult>"
+    } else if request.starts_with(&format!("DELETE /bkt/in/{key} ")) {
+        ""
+    } else if request.starts_with("GET /bkt/in/broken ") {
+        return Ok(());
+    } else {
+        status = "400 Bad Request";
+        ""
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{}",
+        body.len(),
+        if head { "" } else { body }
+    );
+    io.write_all(response.as_bytes()).await
+}
+
+async fn bucket() -> (String, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(object_request(socket));
+        }
+    });
+    (
+        format!("s3+http://test:only@{addr}/bkt/in?region=test"),
+        addr,
+    )
+}
+
 /// The server's URL, pointed at the address it answers on (`localhost` can name
 /// one it does not listen on), and that address: the only one the connection is
 /// allowed to.
@@ -221,6 +325,8 @@ fn connection(kind: &str) -> Connection {
         mode: None,
         transaction_timeout_ms: None,
         pool_total: None,
+        signed_size: kind == "s3",
+        conditional_writes: kind == "s3",
         allow_connection: Vec::new(),
         max_bytes: 1 << 20,
         classes: BTreeSet::from(["langs".to_owned()]),
@@ -376,7 +482,11 @@ async fn answer_requests(url: &str, server: SocketAddr, name: &str) {
 
 /// Every answer of a guest, each checked for its start.
 async fn transcript(connector: &Connector, lang: &str, wasm: &[u8]) -> Option<Vec<String>> {
-    let (mut url, server) = server(connector)?;
+    let (mut url, server) = if connector.kind == "s3" {
+        bucket().await
+    } else {
+        server(connector)?
+    };
     if connector.kind == "redis" {
         url = scripting_user(server).await;
     }
@@ -439,4 +549,4 @@ macro_rules! in_each_language {
     )*};
 }
 
-in_each_language!(postgres POSTGRES, mysql MYSQL, redis REDIS, nats NATS);
+in_each_language!(postgres POSTGRES, mysql MYSQL, redis REDIS, nats NATS, s3 S3);

@@ -26,6 +26,14 @@ cp ../../../crates/wasmkeep-sdk/src/webhook/verify-vectors.txt "$out/"
 $ZIG test -lc --dep wasmkeep --dep vectors -Mroot=webhook_test.zig \
   --dep wasmkeep_c -Mwasmkeep=../wasmkeep.zig \
   -Mwasmkeep_c="$out/wasmkeep_c.zig" -Mvectors="$out/vectors.zig"
+printf 'pub const text = @embedFile("fetch-vectors.txt");\n' > "$out/vectors.zig"
+cp ../../../crates/wasmkeep-sdk/src/fetch-vectors.txt "$out/"
+$ZIG test -lc --dep wasmkeep --dep vectors -Mroot=fetch_test.zig \
+  --dep wasmkeep_c -Mwasmkeep=../wasmkeep.zig \
+  -Mwasmkeep_c="$out/wasmkeep_c.zig" -Mvectors="$out/vectors.zig"
+$ZIG test -lc --dep wasmkeep -Mroot=s3_test.zig \
+  --dep wasmkeep_c -Mwasmkeep=../wasmkeep.zig \
+  -Mwasmkeep_c="$out/wasmkeep_c.zig"
 # The test kit is for the machine, and asks a real `wasmkeep` where WASMKEEP_BIN names one.
 printf 'pub const text = @embedFile("test-kit-story.txt");\n' > "$out/story.zig"
 cp ../../test-kit-story.txt "$out/"

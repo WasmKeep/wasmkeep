@@ -425,7 +425,7 @@ pub struct Manifest {
 
 /// The connection kinds this version carries (ADR 0032, section 2); any
 /// other is refused by name.
-pub const CONNECTION_KINDS: &[&str] = &["postgres", "redis", "mysql", "nats"];
+pub const CONNECTION_KINDS: &[&str] = &["postgres", "redis", "mysql", "nats", "s3"];
 /// At most this many connections in a version (ADR 0032, section 3).
 pub const MAX_CONNECTIONS: usize = 8;
 /// A binding's pool when the file says nothing (ADR 0032, section 7).
@@ -452,11 +452,15 @@ pub const MAX_TRANSACTION_TIMEOUT_MS: u32 = 10_000;
 pub struct Connection {
     /// One of [`CONNECTION_KINDS`].
     pub kind: String,
+    /// The S3 provider enforces the signed upload length.
+    pub signed_size: bool,
+    /// The S3 provider enforces both conditional PUT headers.
+    pub conditional_writes: bool,
     /// Connections per node, 1 to [`MAX_POOL`].
     pub pool: u32,
     /// Rows in an answer, 1 to [`MAX_ROWS`].
     pub max_rows: u64,
-    /// Bytes in an answer, 1 to [`MAX_BYTES`].
+    /// Bytes for a body or answer, up to [`Self::byte_limit`].
     pub max_bytes: u64,
     /// The classes that may use it, and `_front` for the front; never
     /// empty.
@@ -633,6 +637,16 @@ impl Pooler {
 }
 
 impl Connection {
+    /// The largest body a binding of this kind accepts.
+    #[must_use]
+    pub fn byte_limit(kind: &str) -> u64 {
+        if kind == "s3" {
+            16 * 1024 * 1024
+        } else {
+            MAX_BYTES
+        }
+    }
+
     /// Checks one connection on its own (`binding` names it in the
     /// error): its name, kind and caps and a non-empty list of classes.
     /// Whether its classes exist is the version's to say.
@@ -662,9 +676,15 @@ impl Connection {
                 "connection {binding}: max-rows must be 1 to {MAX_ROWS}, the default"
             ));
         }
-        if !(1..=MAX_BYTES).contains(&self.max_bytes) {
+        if self.kind != "s3" && (self.signed_size || self.conditional_writes) {
             return Err(format!(
-                "connection {binding}: max-bytes must be 1 to {MAX_BYTES}, the default"
+                "connection {binding}: signed-size and conditional-writes apply to s3 only"
+            ));
+        }
+        let bytes = Self::byte_limit(&self.kind);
+        if !(1..=bytes).contains(&self.max_bytes) {
+            return Err(format!(
+                "connection {binding}: max-bytes must be 1 to {bytes}, the default"
             ));
         }
         if self.classes.is_empty() {
@@ -786,6 +806,12 @@ impl Connection {
                 keys.push_str(master);
             }
         }
+        if self.signed_size {
+            keys.push_str(" signed-size=true");
+        }
+        if self.conditional_writes {
+            keys.push_str(" conditional-writes=true");
+        }
         if !self.allow_connection.is_empty() {
             keys.push_str(" allow-connection=");
             keys.push_str(&allow_connection_text(&self.allow_connection));
@@ -884,6 +910,14 @@ impl Connection {
             }
             None => None,
         };
+        let signed_size = next == Some("signed-size=true");
+        if signed_size {
+            next = parts.next();
+        }
+        let conditional_writes = next == Some("conditional-writes=true");
+        if conditional_writes {
+            next = parts.next();
+        }
         // Fail closed: an entry that does not read, or is not in its one
         // spelling and order, refuses the line (and the manifest).
         let allow_connection = match next.and_then(|t| t.strip_prefix("allow-connection=")) {
@@ -924,6 +958,8 @@ impl Connection {
             mode,
             transaction_timeout_ms,
             pool_total,
+            signed_size,
+            conditional_writes,
             allow_connection,
         };
         connection.check(binding).ok()?;

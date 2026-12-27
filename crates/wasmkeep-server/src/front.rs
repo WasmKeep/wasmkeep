@@ -53,7 +53,7 @@ const BUSY_NODE: &str = "front busy: too many front calls waiting on this node";
 ///
 /// Guests get no stdio, environment, arguments or preopened directories:
 /// capabilities are granted explicitly, never inherited from the host.
-struct FrontHost {
+pub(crate) struct FrontHost {
     wasi: WasiCtx,
     http: WasiHttpCtx,
     table: ResourceTable,
@@ -83,6 +83,7 @@ struct FrontHost {
 
 crate::blobs::host::impl_blobs_host!(FrontHost);
 crate::webhook::impl_webhook_host!(FrontHost);
+crate::egress::http_stream::impl_http_stream_host!(FrontHost);
 crate::connect::pg_tx::impl_pg_transactions_host!(FrontHost);
 
 impl crate::connect::pg_tx::TxHost for FrontHost {
@@ -411,6 +412,22 @@ impl FrontHost {
         crate::connect::call_nats(connectors, FRONT_CLASS, deadline, binding, call, timeout_ms)
             .await
     }
+
+    pub(crate) async fn connect_s3(
+        &mut self,
+        binding: &str,
+        call: crate::connect::s3::Call,
+        timeout_ms: Option<u32>,
+    ) -> Result<crate::connect::s3::Answer, wasmkeep_wit::wasmkeep::connect::s3::Error> {
+        let now = tokio::time::Instant::now();
+        let deadline = self
+            .deadline
+            .saturating_duration_since(now)
+            .checked_sub(CALL_MARGIN)
+            .map_or(now, |left| now + left);
+        let connectors = self.actors.as_ref().map(ActorService::connectors);
+        crate::connect::s3::call(connectors, FRONT_CLASS, deadline, binding, call, timeout_ms).await
+    }
 }
 
 impl wit_nats::Host for FrontHost {
@@ -732,6 +749,11 @@ impl FrontVersion {
                 get,
             )
             .map_err(Error::linker)?;
+            wasmkeep_wit::wasmkeep::actor::http_stream::add_to_linker::<
+                FrontHost,
+                HasSelf<FrontHost>,
+            >(&mut linker, get)
+            .map_err(Error::linker)?;
             blobs::add_to_linker::<FrontHost, HasSelf<FrontHost>>(&mut linker, get)
                 .map_err(Error::linker)?;
             // Connectors (ADR 0032): the app's connections listed for
@@ -757,6 +779,11 @@ impl FrontVersion {
             )
             .map_err(Error::linker)?;
             wasmkeep_wit::wasmkeep::connect::nats::add_to_linker::<FrontHost, HasSelf<FrontHost>>(
+                &mut linker,
+                get,
+            )
+            .map_err(Error::linker)?;
+            wasmkeep_wit::wasmkeep::connect::s3::add_to_linker::<FrontHost, HasSelf<FrontHost>>(
                 &mut linker,
                 get,
             )

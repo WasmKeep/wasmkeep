@@ -53,6 +53,8 @@ class App {
 class Page {
   static async open(url) {
     const page = new Page();
+    // Geckodriver takes one session. Each user needs separate cookies.
+    page.driver = chromeDriver ?? await openDriver();
     const capabilities = browser === 'chrome'
       ? { browserName: 'chrome', 'goog:chromeOptions': { args: ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'], ...(process.env.CHROME_BIN ? { binary: process.env.CHROME_BIN } : {}) } }
       : { browserName: 'firefox', 'moz:firefoxOptions': { args: ['-headless'] } };
@@ -61,7 +63,7 @@ class Page {
     return page;
   }
   async ask(method, path, body) {
-    const r = await fetch(driver + (path === '/session' ? path : `/session/${this.id}${path}`), { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const r = await fetch(this.driver.url + (path === '/session' ? path : `/session/${this.id}${path}`), { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
     const { value } = await r.json();
     if (value?.error) throw Error(`${value.error}: ${value.message.split('\n')[0]}`);
     return value;
@@ -79,15 +81,22 @@ class Page {
     const element = Object.values(await this.ask('POST', '/element', { using: 'css selector', value: css }))[0];
     await this.ask('POST', `/element/${element}/click`, {});
   }
-  close() { return this.ask('DELETE', ''); }
+  async close() {
+    await this.ask('DELETE', '');
+    if (browser === 'firefox') {
+      this.driver.child.kill();
+      await this.driver.child.gone;
+    }
+  }
 }
-let driver;
+let chromeDriver;
 async function openDriver() {
   const at = await port(), name = browser === 'chrome' ? 'chromedriver' : 'geckodriver';
   const own = join(process.env[browser === 'chrome' ? 'CHROMEWEBDRIVER' : 'GECKOWEBDRIVER'] ?? '', name);
-  start(existsSync(own) ? own : name, [`--port=${at}`], join(work, 'driver.log'));
-  driver = `http://127.0.0.1:${at}`;
-  await until(`${name} answers`, async () => (await (await fetch(`${driver}/status`)).json()).value.ready);
+  const child = start(existsSync(own) ? own : name, [`--port=${at}`], join(work, 'driver.log'));
+  const url = `http://127.0.0.1:${at}`;
+  await until(`${name} answers`, async () => (await (await fetch(`${url}/status`)).json()).value.ready);
+  return { url, child };
 }
 // The room's classes, from the prebuilt guests of the tests, or from here.
 const built = process.env.WASMKEEP_TEST_GUESTS;
@@ -250,7 +259,7 @@ async function hooks() {
   await app.kill();
 }
 try {
-  await openDriver();
+  if (browser === 'chrome') chromeDriver = await openDriver();
   for (const [name, test] of [['React todos', todos], ['a big room', room], ['the React hooks', hooks]]) {
     console.log(`${name}, in ${browser}`);
     await test();

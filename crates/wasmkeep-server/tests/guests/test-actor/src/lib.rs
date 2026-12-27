@@ -893,6 +893,46 @@ impl http::Guest for TestActor {
                         String::from_utf8_lossy(v).into_owned()
                     })
             }
+            (Method::Get, "/stream") => {
+                let url = percent_decode(&query_param(&full, "url").unwrap_or_default());
+                let read = || -> Result<String, wasmkeep_sdk::http::StreamError> {
+                    let mut r = wasmkeep_sdk::http::open(
+                        "GET",
+                        &url,
+                        &[],
+                        &[],
+                        std::time::Duration::from_millis(350),
+                        4096,
+                    )?;
+                    if url.ends_with("/events") {
+                        let mut text = format!(
+                            "{}:{}:",
+                            r.status,
+                            r.headers.get("x-test").unwrap_or_default()
+                        );
+                        while let Some(batch) = r.events()? {
+                            for e in batch {
+                                text.push_str(&format!(
+                                    "{}|{}|{}|{};",
+                                    e.event,
+                                    e.data,
+                                    e.id,
+                                    e.retry.unwrap_or_default()
+                                ));
+                            }
+                        }
+                        return Ok(text);
+                    }
+                    let mut n = 0;
+                    while let Some(b) = r.read()? {
+                        n += b.len();
+                    }
+                    Ok(n.to_string())
+                };
+                read().unwrap_or_else(|e| {
+                    format!("{:?} {:?} {}", e.kind, e.sent, e.bytes_read).to_lowercase()
+                })
+            }
             (Method::Get, "/fetch") => {
                 let url = query_param(&full, "url")
                     .map(|u| percent_decode(&u))
@@ -902,6 +942,7 @@ impl http::Guest for TestActor {
                     .unwrap_or(0);
                 let body = vec![b'x'; send];
                 let method = if send > 0 { "POST" } else { "GET" };
+                let outcome = query_param(&full, "outcome").is_some();
                 match wasmkeep_sdk::http::fetch(
                     method,
                     &url,
@@ -910,6 +951,8 @@ impl http::Guest for TestActor {
                     std::time::Duration::from_secs(5),
                     4096,
                 ) {
+                    Ok(r) if outcome => if r.truncated { "cut" } else { "whole" }.to_owned(),
+                    Err(e) if outcome => format!("{:?} {:?}", e.kind, e.sent).to_lowercase(),
                     Ok(r) => format!("{}:{}", r.status, String::from_utf8_lossy(&r.body)),
                     Err(e) => format!("error: {e}"),
                 }

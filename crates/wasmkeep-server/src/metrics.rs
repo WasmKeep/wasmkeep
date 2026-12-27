@@ -921,7 +921,7 @@ pub(crate) const CONNECT_RAISE_OUTCOMES: [&str; 3] = ["confirmed", "refused", "u
 
 /// The `error` of `wasmkeep_connect_errors_total`: the failure's kind,
 /// never its text.
-pub(crate) const CONNECT_ERRORS: [&str; 9] = [
+pub(crate) const CONNECT_ERRORS: [&str; 11] = [
     "not_allowed",
     "unavailable",
     "timeout",
@@ -931,6 +931,8 @@ pub(crate) const CONNECT_ERRORS: [&str; 9] = [
     "server",
     "no_responders",
     "jetstream",
+    "bucket",
+    "conflict",
 ];
 
 /// The `change` of `wasmkeep_connect_failovers_total`: `primary` (a new

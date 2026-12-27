@@ -919,3 +919,27 @@ fn the_dev_connections_file_is_never_deployed() {
     let e = read_parts(&p, &mut |_| {}).err().unwrap().to_string();
     assert!(e.contains("[dev] connections file of URLs"), "{e}");
 }
+
+#[test]
+fn s3_connection_options_are_explicit() {
+    let base = "[app]\ntenant = \"acme\"\nname = \"shop\"\n[front]\ncomponent = \"f.wasm\"\n[connections.photos]\nkind = \"s3\"\nclasses = [\"_front\"]\n";
+    let p = parse_ok(base);
+    let binding = &p.connections["photos"];
+    assert!(!binding.signed_size && !binding.conditional_writes);
+    assert_eq!(binding.max_bytes, 16 << 20);
+    let p = parse_ok(&format!(
+        "{base}signed-size = true\nconditional-writes = true\n"
+    ));
+    let binding = &p.connections["photos"];
+    assert!(binding.signed_size && binding.conditional_writes);
+    for key in ["signed-size", "conditional-writes"] {
+        assert!(parse_err(&format!("{base}{key} = 1\n")).contains("true or false"));
+        assert!(
+            parse_err(&format!(
+                "{}{key} = false\n",
+                base.replace("\"s3\"", "\"redis\"")
+            ))
+            .contains("s3 only")
+        );
+    }
+}

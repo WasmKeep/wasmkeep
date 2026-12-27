@@ -81,7 +81,7 @@ The alarm reads only a pending row. Its call uses the saved key.
 ```rust
     let url = format!("{}{path}", env::get("PROVIDER_URL").unwrap_or_default());
     let headers = [("idempotency-key", key.as_str())];
-    let reply = http::fetch("POST", &url, &headers, body, Duration::ZERO, MAX_REPLY + 1);
+    let reply = http::fetch("POST", &url, &headers, body, Duration::ZERO, MAX_REPLY);
 ```
 
 `Duration::ZERO` selects the [Rust SDK default](../crates/wasmkeep-sdk/src/http.rs)
@@ -102,7 +102,9 @@ The test provider has a small contract. Check yours before using these rules.
 | `200` with a complete answer within the limit | Save it durably and clear the alarm. |
 | `429` or a server error such as `500` | Schedule another attempt. Respect `Retry-After`. |
 | Another `4xx` | Record a refusal. This provider treats it as final. |
-| A fetch error, including a lost reply | Try again with the saved key. |
+| `invalid-request` or `not-allowed` | Stop and check the request or the host rules. |
+| A temporary failure with `sent = no` | Retry. This attempt needs no key. |
+| A failure with `sent = maybe` | Retry only with the saved key. |
 | Unexpected status, oversized answer or retry window exhausted | Stop and ask for a check with the provider. |
 
 The shop sets the next alarm for 1, 2, 4 seconds and so on, up to
@@ -117,11 +119,20 @@ call can then run again.
 
 ## When the outcome is unknown
 
-A fetch error in 0.23 is text. It gives
-you no reliable flag for whether the request left. A timeout can mean
-that the provider never saw the order or that only the reply was lost.
-The actor's transaction covers its own database. It cannot commit the
-charge with it.
+Check [the fetch error](reference/api.md#outgoing-http) before retrying a
+payment. Its `sent` field covers **one attempt**.
+
+- `no` means no byte of this request left the host. You can repeat this
+  attempt without a key. A refused address, a failed lookup or a TLS
+  handshake timeout can give this result.
+- `maybe` means the provider could have acted. A lost reply gives this
+  result even if you saw no response bytes. A timeout can give either
+  result. Check `sent`, even when you know the `kind`.
+
+The shop sends the saved key every time. A later `no` cannot settle an
+earlier `maybe`. If the node dies, there may be no error to inspect.
+Treat that attempt as uncertain too. The actor's transaction covers
+only its own database.
 
 - If the provider honours the key, reuse it while it is valid.
 - If it offers a lookup, check the order or receipt there. Allow for
@@ -200,15 +211,32 @@ acting on a late notice.
 
 ## Ask a model
 
-Give each question its own actor. The alarm posts the question and saves
-the whole answer. In 0.23 `fetch` gives you the body at the end. It has
-no stream of tokens and no way to resume a reply after a death. A new
-attempt can cost money and produce different text.
+The [agent](../examples/agent) posts a question from an alarm. Its
+[`answer` actor](../examples/agent/src/answer.rs) sends each group of
+words to a [big room](designing-for-hot-actors.md). Join the room before
+posting. Every tab can read along. Fetch the saved text from
+`GET /actor/answer/<id>/result` when the room says `done`.
 
-At the byte limit, `fetch` can return success with just the start of the
-body. The SDK default is 16 MiB. The shop accepts 64 KiB and asks for
-one extra byte. If it sees that byte, it rejects the answer. Choose a
-model and an answer size that fit in one event.
+Give each question a new actor name. A second request to the same actor
+waits behind its alarm. The actor saves its attempt number before it
+calls the model. A dead actor cannot resume a provider's reply. The next
+attempt can cost money and produce different text. Clear the old text
+when a higher attempt arrives. Ignore lower attempts.
+
+Use [`http.open`](reference/api.md#stream-an-answer) to see the status
+and headers first. Ask for server-sent events. The host collects up to
+200 ms of input at a time. It keeps partial lines, characters and events
+between reads. Parse the provider's JSON in the guest. Check the provider's
+end marker before saving the text. A closed socket alone proves little.
+
+The event still ends after 30 s. Waiting counts toward that time.
+Parsing and publishing share the default 50 ms of guest CPU. Choose a
+model and an answer size that fit both limits. Close early to give the
+connection back. The host closes any reader left open at event end.
+
+For a whole reply use `fetch` and check `truncated` before parsing.
+The SDK default is 16 MiB. The shop asks for 64 KiB and rejects a cut
+answer.
 
 ## Test the gap between charge and save
 

@@ -209,7 +209,7 @@ impl http::Guest for Front {
                     let twice = r.headers.get("x-twice").unwrap_or("none").to_owned();
                     format!("{}:{} {twice}", r.status, String::from_utf8_lossy(&r.body))
                 });
-                text(out, &got.unwrap_or_else(|e| e));
+                text(out, &got.unwrap_or_else(String::from));
             }
             "/kv" => text(out, &stores().unwrap_or_else(|e| e.to_string())),
             "/kv-map" => {

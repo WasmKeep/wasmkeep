@@ -346,7 +346,70 @@ static void transactions(void) {
   check(commits == 1 && drops == 2, "transaction", "not dropped");
 }
 
+void wasmkeep_connect_s3_error_free(wasmkeep_connect_s3_error_t *e) {
+  (void)e;
+  frees++;
+}
+
+bool wasmkeep_connect_s3_get(actor_string_t *b, actor_string_t *key, wasmkeep_connect_s3_get_options_t *o,
+                             wasmkeep_connect_s3_option_object_t *out, wasmkeep_connect_s3_error_t *err) {
+  (void)b;
+  if (key->len == 0) {
+    err->tag = WASMKEEP_CONNECT_S3_ERROR_CONNECT;
+    err->val.connect.tag = WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_UNAVAILABLE;
+    err->val.connect.val.unavailable = str("down");
+    return false;
+  }
+  check(o->range.is_some && o->range.val.offset == 1 && o->range.val.length == 2, "get", "range");
+  *out = (wasmkeep_connect_s3_option_object_t){.is_some = true};
+  out->val.info.size = 3;
+  out->val.info.etag = s3_string(strdup("\"v\""));
+  out->val.body = (actor_list_u8_t){(uint8_t *)strdup("bc"), 2};
+  return true;
+}
+
+bool wasmkeep_connect_s3_put(actor_string_t *b, actor_string_t *key, actor_list_u8_t *body,
+                             wasmkeep_connect_s3_put_options_t *o, actor_option_string_t *out,
+                             wasmkeep_connect_s3_error_t *err) {
+  (void)b, (void)key, (void)out;
+  check(body->len == 3 && o->if_match.is_some && o->if_match.val.len == 3, "put", "condition");
+  err->tag = WASMKEEP_CONNECT_S3_ERROR_CONNECT;
+  err->val.connect.tag = WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_UNKNOWN_OUTCOME;
+  err->val.connect.val.unknown_outcome = str("lost");
+  return false;
+}
+
+bool wasmkeep_connect_s3_delete(actor_string_t *b, actor_string_t *key, wasmkeep_connect_s3_options_t *o,
+                                wasmkeep_connect_s3_error_t *err) {
+  (void)b, (void)key, (void)o;
+  err->tag = WASMKEEP_CONNECT_S3_ERROR_BUCKET;
+  err->val.bucket.status = 403;
+  err->val.bucket.code = str("AccessDenied");
+  return false;
+}
+
+static void objects(void) {
+  wk_s3_object o;
+  wk_s3_range range = {1, 2};
+  int before = frees;
+  check(wk_s3_get(&o, "main", "key", &range, 0), "get", "failed");
+  check(o.found && o.size == 3 && o.body.len == 2 && !memcmp(o.body.ptr, "bc", 2), "get", "body");
+  check(o.etag.len == 3 && !memcmp(o.etag.ptr, "\"v\"", 3), "get", "etag");
+  wk_s3_object_free(&o);
+  check(!o.found && !o.body.ptr && !o.etag.ptr, "get", "not cleared");
+  check(!wk_s3_get(&o, "main", "", NULL, 0) && wk_s3_last_error().safe_to_retry, "get", "retry");
+  wk_s3_put_options opts = {.if_match = "\"v\""};
+  wk_bytes tag;
+  check(!wk_s3_put(&tag, "main", "key", "abc", 3, &opts), "put", "expected an error");
+  check(wk_s3_last_error().unknown_outcome && !wk_s3_last_error().safe_to_retry, "put", "retry");
+  check(!wk_s3_delete("main", "key", 0), "delete", "expected a refusal");
+  wk_s3_error e = wk_s3_last_error();
+  check(e.status == 403 && !strcmp(e.code, "AccessDenied") && !e.unknown_outcome, "delete", "bucket error");
+  check(frees == before + 3, "s3", "wrong number of errors freed");
+}
+
 int main(void) {
+  objects();
   lines("pg/param-vectors.txt", one_param);
   lines("pg/value-vectors.txt", one_value);
   lines("pg/rows-vectors.txt", one_rows);

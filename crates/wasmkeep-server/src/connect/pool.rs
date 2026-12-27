@@ -72,7 +72,7 @@ use super::breaker::{Admit, Breaker, Change, Heard, Phase, SILENCE};
 use super::endpoints::{self, Endpoints, Fit, Keys};
 use super::policy::{ConnectFailure, ConnectPolicy, Gated};
 use super::wire::{self, ReadError, Route, Startup};
-use super::{CONNECT_FAILED, Failure, mysql, nats, redis, sql};
+use super::{CONNECT_FAILED, Failure, mysql, nats, redis, s3, sql};
 use crate::apps::Connection;
 use crate::secrets::{ConnectionKind, ConnectionUrl, Endpoint, parse_connection_url};
 
@@ -144,6 +144,7 @@ pub(crate) enum Work {
     Mysql(mysql::Call),
     /// A NATS publish or request.
     Nats(nats::Call),
+    S3(s3::Call),
 }
 
 impl Work {
@@ -155,7 +156,8 @@ impl Work {
             | Self::Pipeline(_)
             | Self::Atomic(_)
             | Self::Mysql(_)
-            | Self::Nats(_) => &[],
+            | Self::Nats(_)
+            | Self::S3(_) => &[],
         }
     }
 
@@ -181,6 +183,7 @@ impl Work {
             Self::Command(_) | Self::Pipeline(_) | Self::Atomic(_) => ConnectionKind::Redis,
             Self::Mysql(_) => ConnectionKind::Mysql,
             Self::Nats(_) => ConnectionKind::Nats,
+            Self::S3(_) => ConnectionKind::S3,
         }
     }
 
@@ -209,6 +212,7 @@ pub(crate) enum Answer {
     Mysql(mysql::Answer),
     /// A NATS call's answer.
     Nats(nats::Answer),
+    S3(s3::Answer),
 }
 
 /// A pooled connection: the endpoint it was opened to, and the kind's
@@ -272,6 +276,7 @@ pub(super) enum Link {
     /// Boxed: a MySQL session carries its route and login for `KILL QUERY`.
     Mysql(Box<mysql::wire::Conn>),
     Nats(nats::Conn),
+    S3(s3::Connection),
 }
 
 impl Conn {
@@ -281,6 +286,7 @@ impl Conn {
             Link::Redis(c) => c.idle_since,
             Link::Mysql(c) => c.idle_since,
             Link::Nats(c) => c.idle_since,
+            Link::S3(c) => c.idle_since,
         }
     }
 
@@ -290,6 +296,7 @@ impl Conn {
             Link::Redis(c) => c.idle_since = at,
             Link::Mysql(c) => c.idle_since = at,
             Link::Nats(c) => c.idle_since = at,
+            Link::S3(c) => c.idle_since = at,
         }
     }
 
@@ -299,6 +306,7 @@ impl Conn {
             Link::Redis(c) => c.is_clean(),
             Link::Mysql(c) => c.is_clean(),
             Link::Nats(c) => c.is_clean(),
+            Link::S3(c) => c.reusable(),
         }
     }
 
@@ -310,6 +318,7 @@ impl Conn {
             Link::Redis(c) => c.socket = Some(socket),
             Link::Mysql(c) => c.socket = Some(socket),
             Link::Nats(c) => c.socket = Some(socket),
+            Link::S3(c) => c.socket = Some(socket),
         }
     }
 }
@@ -949,6 +958,14 @@ impl AppConnectors {
         self.server_text.log(failure, &self.app, label);
     }
 
+    fn s3_log<'a>(&'a self, binding: &'a str) -> s3::Log<'a> {
+        s3::Log {
+            server: &self.server_text,
+            app: &self.app,
+            binding,
+        }
+    }
+
     /// How long a `begin` on `binding` waited for its connection.
     pub(super) fn begin_waited(&self, binding: &str, waited: Duration) {
         crate::metrics::connect_begin_wait(&self.app, self.label(binding), waited);
@@ -1128,18 +1145,27 @@ impl AppConnectors {
                 _ => Answer::Replies(Vec::new()),
             });
         }
+        let expired = || {
+            if kind == ConnectionKind::S3 {
+                Failure::Unavailable("no time left".into())
+            } else {
+                Failure::Timeout
+            }
+        };
         let now = Instant::now();
         if deadline <= now {
-            return Err(Failure::Timeout);
+            return Err(expired());
         }
         let default = match kind {
-            ConnectionKind::Postgres | ConnectionKind::Mysql => DEFAULT_TIMEOUT,
+            ConnectionKind::Postgres | ConnectionKind::Mysql | ConnectionKind::S3 => {
+                DEFAULT_TIMEOUT
+            }
             ConnectionKind::Redis | ConnectionKind::Nats => DEFAULT_REDIS_TIMEOUT,
         };
         let asked = timeout_ms.map_or(default, |ms| Duration::from_millis(u64::from(ms)));
         // No time asked for: nothing is sent.
         if asked.is_zero() {
-            return Err(Failure::Timeout);
+            return Err(expired());
         }
         let end = deadline.min(now + asked);
         // The call's own timeout is what ends it, not the event's
@@ -1167,6 +1193,60 @@ impl AppConnectors {
         let Ok(_app) = Arc::clone(&self.policy.app_calls).try_acquire_owned() else {
             return Err(Failure::Unavailable("node busy".into()));
         };
+        if let Work::S3(request) = &work {
+            request.admit(&connection)?;
+            let target = pool
+                .url
+                .s3
+                .as_ref()
+                .ok_or_else(|| Failure::Unavailable(CONNECT_FAILED.into()))?;
+            // Even during a rotation, a probe shares the binding's limit
+            // with requests still running on the previous URL.
+            let slot = || async {
+                let lease = pool
+                    .checkout(
+                        class,
+                        connection.classes.len() > 1,
+                        end.min(Instant::now() + MAX_WAIT),
+                        &work,
+                        pool.url.hosts.first(),
+                        probing,
+                    )
+                    .await?;
+                drop(lease);
+                Ok(SlotGuard {
+                    pool: Arc::clone(&pool),
+                    class: class.to_owned(),
+                    armed: true,
+                })
+            };
+            if let Err(e) = s3::checked(
+                &pool.bucket_checked,
+                &pool.policy,
+                target,
+                end,
+                Some(self.s3_log(binding)),
+                slot,
+            )
+            .await
+            {
+                if matches!(e, Failure::Unavailable(_)) {
+                    pool.unanswered();
+                }
+                return Err(e);
+            }
+            if pool.retired.load(Ordering::SeqCst) {
+                return Err(Failure::Unavailable("pool retired".into()));
+            }
+            if let Some(link) = request.link(target, &pool.policy, end).await? {
+                // The secret can change during the signing address lookup.
+                if pool.retired.load(Ordering::SeqCst) {
+                    return Err(Failure::Unavailable("pool retired".into()));
+                }
+                pool.answered();
+                return Ok(Answer::S3(link));
+            }
+        }
         // A Redis cluster binding: the call is routed by slot and sent a
         // piece at a time, each piece through `piece` below, all under the
         // call's one deadline, its one place in the node's budget, and the
@@ -1310,6 +1390,30 @@ impl AppConnectors {
                     Err(_) => return Err(Failure::Unavailable("no connection in time".into())),
                 }
             }
+        }
+        // Only the S3 client knows when the first write left. Let it
+        // classify the deadline too. Never race it with a second timer.
+        if let Work::S3(request) = work {
+            let Some(Link::S3(conn)) = call.conn.as_mut().map(|c| &mut c.link) else {
+                return Err(Failure::Unavailable(CONNECT_FAILED.into()));
+            };
+            let result = request
+                .run(conn, end, caps, &pool.policy, self.s3_log(binding))
+                .await;
+            let reusable = conn.reusable();
+            // Running out of local bytes says nothing about the endpoint.
+            if matches!(result, Err(s3::Error::Busy)) {
+                call.finish(reusable);
+                return Err(s3::Error::Busy.into());
+            }
+            let result = result.map_err(Failure::from);
+            if !reusable && matches!(result, Err(Failure::Unknown(_) | Failure::Unavailable(_))) {
+                pool.unanswered();
+            } else {
+                pool.answered();
+            }
+            call.finish(reusable);
+            return result.map(Answer::S3);
         }
         // What the server sent so far, and since when the call runs: a
         // timeout with nothing heard back is a failure for the breaker.
@@ -1661,6 +1765,15 @@ async fn open_one(
     deadline: Instant,
 ) -> Result<Conn, ConnectFailure> {
     let url = &pool.url;
+    if let Some(target) = &url.s3 {
+        let conn = s3::Connection::open(Arc::clone(target), policy, deadline).await?;
+        return Ok(Conn {
+            at: at.clone(),
+            link: Link::S3(conn),
+            heard: Arc::default(),
+            busy: None,
+        });
+    }
     let (tcp, addr) = policy
         .connect(&at.host, at.port, url.plain, deadline)
         .await?;
@@ -1834,6 +1947,7 @@ pub(super) fn check_request(work: &Work) -> Result<(), Failure> {
         Work::Pipeline(commands) | Work::Atomic(commands) => return check_redis(commands),
         Work::Mysql(call) => return mysql::check(call),
         Work::Nats(call) => return nats::check(call),
+        Work::S3(call) => return call.check(),
         _ => {}
     }
     let statements = work.statements();
@@ -2246,6 +2360,7 @@ impl InFlight {
                 let (answer, reusable) = conn.run(call, caps, &mut self.sent).await?;
                 return Ok((answer.map(Answer::Nats), reusable));
             }
+            Link::S3(_) => return Err(ReadError::Protocol),
             Link::Pg(conn) => conn,
         };
         match work {
@@ -2253,7 +2368,8 @@ impl InFlight {
             | Work::Pipeline(_)
             | Work::Atomic(_)
             | Work::Mysql(_)
-            | Work::Nats(_) => Err(ReadError::Protocol),
+            | Work::Nats(_)
+            | Work::S3(_) => Err(ReadError::Protocol),
             Work::Query(s) | Work::Exec(s) => {
                 let keep = matches!(work, Work::Query(_));
                 let statement = Statement {
@@ -2325,6 +2441,7 @@ enum Lease {
 
 /// One binding's connections on this node, for one URL.
 pub(super) struct Pool {
+    bucket_checked: tokio::sync::OnceCell<()>,
     app: Arc<str>,
     binding: String,
     /// The kind's choice of endpoints for this binding and URL.
@@ -2455,6 +2572,7 @@ impl Pool {
             crate::metrics::connect_breaker(&shown_app, &shown_binding, phase.value());
         }));
         let pool = Arc::new(Self {
+            bucket_checked: Default::default(),
             app,
             binding: binding.to_owned(),
             endpoints,
@@ -2959,7 +3077,7 @@ impl Pool {
         match self.url.kind {
             ConnectionKind::Postgres | ConnectionKind::Mysql => Some("primary"),
             ConnectionKind::Redis if self.endpoints.sentinel().is_some() => Some("primary"),
-            ConnectionKind::Redis | ConnectionKind::Nats => Some("server"),
+            ConnectionKind::Redis | ConnectionKind::Nats | ConnectionKind::S3 => Some("server"),
         }
     }
 
@@ -3150,6 +3268,35 @@ pub(super) struct Aborted {
 
 #[cfg(test)]
 impl AppConnectors {
+    /// Put an in-memory S3 connection in a new pool after the bucket check.
+    pub(super) async fn ready_s3(&self, class: &str, binding: &str, conn: s3::Connection) {
+        let (pool, config) = self.pool_for(class, binding, ConnectionKind::S3).unwrap();
+        pool.bucket_checked.set(()).unwrap();
+        let at = &pool.url.hosts[0];
+        let work = Work::S3(s3::Call::Head("key".into()));
+        let lease = pool
+            .checkout(
+                class,
+                config.classes.len() > 1,
+                Instant::now() + MAX_WAIT,
+                &work,
+                Some(at),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(lease, Lease::New));
+        pool.release(
+            class,
+            Some(Conn {
+                at: at.clone(),
+                link: Link::S3(conn),
+                heard: Arc::default(),
+                busy: None,
+            }),
+        );
+    }
+
     /// Where the breaker of this app's pool of `binding` stands.
     pub(super) fn breaker(&self, binding: &str) -> Option<Phase> {
         lock(&self.state)

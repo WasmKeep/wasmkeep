@@ -104,6 +104,20 @@ impl ServerTextLog {
         );
     }
 
+    /// The S3 client masks both credentials before it passes the text here.
+    pub(crate) fn log_s3(&self, app: &str, binding: &str, status: u16, text: &str) {
+        if !text.is_empty() && tracing::enabled!(tracing::Level::DEBUG) && self.admit(app, binding)
+        {
+            tracing::debug!(
+                app = %crate::logging::named(app),
+                binding,
+                status,
+                server = %clean(text.as_bytes()),
+                "the bucket answered an error"
+            );
+        }
+    }
+
     /// Whether a line may be logged now: within the budgets, logging the
     /// count of those dropped before it; else counted.
     fn admit(&self, app: &str, binding: &str) -> bool {

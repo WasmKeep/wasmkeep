@@ -1476,6 +1476,34 @@ impl ActorHost {
         )
         .await
     }
+
+    pub(crate) async fn connect_s3(
+        &mut self,
+        binding: &str,
+        call: crate::connect::s3::Call,
+        timeout_ms: Option<u32>,
+    ) -> Result<crate::connect::s3::Answer, wasmkeep_wit::wasmkeep::connect::s3::Error> {
+        if self.replication_stopped() {
+            return Err(crate::connect::Failure::Unavailable("not held".into()).into_s3());
+        }
+        let Some(ctx) = self.call.clone() else {
+            return Err(crate::connect::Failure::Unavailable("not held".into()).into_s3());
+        };
+        let connectors = ctx
+            .service
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|inner| Arc::clone(&inner.connectors));
+        crate::connect::s3::call(
+            connectors,
+            ctx.me.class(),
+            ctx.deadline,
+            binding,
+            call,
+            timeout_ms,
+        )
+        .await
+    }
 }
 
 impl wit_nats::Host for ActorHost {

@@ -590,6 +590,19 @@ pub const FetchRequest = struct {
     options: FetchOptions = .{},
 };
 
+/// The strings are static. See lastError() or Fetched.err() for the message.
+pub const FetchError = struct {
+    kind: []const u8,
+    sent: []const u8,
+};
+
+var fetch_failure: ?FetchError = null;
+
+/// Details of error.Fetch until the next single fetch.
+pub fn lastFetchError() ?FetchError {
+    return fetch_failure;
+}
+
 /// What one request gave: a response, or why there is none (`err`). Call
 /// `deinit` when done, in both cases.
 pub const Fetched = struct {
@@ -602,6 +615,15 @@ pub const Fetched = struct {
 
     pub fn status(self: *const Fetched) u16 {
         return self.raw.status;
+    }
+
+    pub fn failure(self: *const Fetched) ?FetchError {
+        if (self.raw.ok) return null;
+        return .{ .kind = std.mem.span(self.raw.kind), .sent = std.mem.span(self.raw.sent) };
+    }
+
+    pub fn truncated(self: *const Fetched) bool {
+        return self.raw.truncated;
     }
 
     /// The whole body, or its first `limit` bytes.
@@ -647,7 +669,9 @@ fn toRequest(url: [*:0]const u8, o: FetchOptions) c.wk_http_request {
 pub fn fetch(url: [*:0]const u8, options: FetchOptions) Error!Fetched {
     var r: Fetched = undefined;
     const request = toRequest(url, options);
+    fetch_failure = null;
     if (!c.wk_http_fetch(&request, &r.raw)) {
+        fetch_failure = r.failure();
         r.deinit();
         return error.Fetch;
     }
@@ -694,6 +718,7 @@ pub const redis = @import("redis.zig");
 /// NATS (ADR 0032); add `wasmkeep_connect.c` to the build.
 pub const webhook = @import("webhook.zig");
 pub const nats = @import("nats.zig");
+pub const s3 = @import("s3.zig");
 
 /// Files (ADR 0030).
 pub const blobs = @import("blobs.zig");
@@ -852,4 +877,98 @@ pub fn actor(comptime T: type) void {
         };
         @export(&S.hook, .{ .name = "wk_ws_close" });
     }
+}
+
+pub const StreamError = struct {
+    kind: []const u8,
+    sent: []const u8,
+    bytes_read: u32,
+};
+
+var stream_failure: ?StreamError = null;
+
+pub fn lastStreamError() ?StreamError {
+    return stream_failure;
+}
+
+pub const ServerEvent = struct {
+    event: []const u8,
+    data: []const u8,
+    id: []const u8,
+    retry: ?u32,
+};
+
+/// The slices stay valid until the next batch or deinit.
+pub const EventBatch = struct {
+    items: []const c.wk_server_event,
+
+    pub fn next(self: *EventBatch) ?ServerEvent {
+        if (self.items.len == 0) return null;
+        const e = self.items[0];
+        self.items = self.items[1..];
+        return .{
+            .event = e.event.ptr[0..e.event.len],
+            .data = e.data.ptr[0..e.data.len],
+            .id = e.id.ptr[0..e.id.len],
+            .retry = if (e.has_retry) e.retry else null,
+        };
+    }
+};
+
+/// Call deinit even after a failed read. Null means EOF.
+pub const Answer = struct {
+    raw: c.wk_http_stream,
+
+    fn failed(self: *Answer) Error {
+        stream_failure = .{
+            .kind = std.mem.span(self.raw.kind),
+            .sent = std.mem.span(self.raw.sent),
+            .bytes_read = self.raw.bytes_read,
+        };
+        return error.Fetch;
+    }
+
+    pub fn status(self: *const Answer) u16 {
+        return self.raw.head.status;
+    }
+
+    pub fn headers(self: *const Answer) []const c.wk_header {
+        return self.raw.head.headers[0..self.raw.head.header_count];
+    }
+
+    pub fn header(self: *const Answer, name: [*:0]const u8) ?[]const u8 {
+        return std.mem.span(c.wk_http_header(&self.raw.head, name) orelse return null);
+    }
+
+    pub fn read(self: *Answer) Error!?[]const u8 {
+        if (!c.wk_http_read(&self.raw)) return self.failed();
+        if (self.raw.done) return null;
+        return self.raw.bytes.ptr[0..self.raw.bytes.len];
+    }
+
+    pub fn events(self: *Answer) Error!?EventBatch {
+        if (!c.wk_http_events(&self.raw)) return self.failed();
+        if (self.raw.done) return null;
+        return .{ .items = self.raw.events[0..self.raw.count] };
+    }
+
+    pub fn close(self: *Answer) void {
+        c.wk_http_close(&self.raw);
+    }
+
+    pub fn deinit(self: *Answer) void {
+        c.wk_http_stream_free(&self.raw);
+    }
+};
+
+/// Wait for the response head. See lastStreamError on error.Fetch.
+pub fn open(url: [*:0]const u8, options: FetchOptions) Error!Answer {
+    const request = toRequest(url, options);
+    var answer: Answer = undefined;
+    stream_failure = null;
+    if (!c.wk_http_open(&request, &answer.raw)) {
+        defer answer.deinit();
+        return answer.failed();
+    }
+    return answer;
 }

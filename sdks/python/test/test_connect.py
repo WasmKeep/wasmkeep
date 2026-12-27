@@ -83,3 +83,15 @@ class Nats(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class S3(unittest.TestCase):
+    def test_retry(self):
+        from wasmkeep import s3
+
+        for kind, retry in (("Unavailable", True), ("UnknownOutcome", False)):
+            error = s3._lift(case("Error_Connect", case("ConnectError_" + kind, "lost")), None)
+            self.assertEqual((error.safe_to_retry, error.unknown_outcome), (retry, not retry))
+        conflict = s3._lift(case("Error_Conflict"), None)
+        self.assertEqual(conflict.kind, "conflict")
+        self.assertFalse(conflict.safe_to_retry)

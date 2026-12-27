@@ -18,9 +18,11 @@
 // /mysql/..., /redis/... and /nats/... the connectors' questions (pg.ts, ...),
 // and /room/... a big room's (room.ts).
 
+import * as streams from "@wasmkeep/sdk/http-stream";
 import { defineActor, http, storage } from "@wasmkeep/sdk";
 import * as mysql from "./mysql";
 import * as nats from "./nats";
+import * as s3 from "./s3";
 import * as pg from "./pg";
 import * as redis from "./redis";
 import * as room from "./room";
@@ -63,6 +65,7 @@ export default defineActor({
     const [, route, question] = path.split("/");
     if (route === "pg") return pg.answer(question, query ?? "");
     if (route === "room") return room.answer(question, query ?? "");
+    if (route === "s3") return s3.answer(question);
     if (route === "nats") return nats.answer(question, query ?? "");
     if (route === "redis") return redis.answer(question, query ?? "");
     if (route === "mysql") return mysql.answer(question, query ?? "");
@@ -70,13 +73,34 @@ export default defineActor({
     if (path === "/count") return String(++count);
     if (path === "/large") return new Uint8Array(16 * 1024 * 1024);
     if (path === "/throw") throw { message: "refused", token: "secret-token-1234" };
+    if (path === "/stream") {
+      const url = params(req.path, "url")[0];
+      try {
+        const r = streams.open(url, { timeoutMs: 350, limit: 4096 });
+        try {
+          if (url.endsWith("/events")) {
+            let text = `${r.status}:${r.headers.get("x-test")}:`;
+            for (const e of r.events()) text += `${e.event}|${e.data}|${e.id}|${e.retry};`;
+            return text;
+          }
+          let length = 0;
+          for (let b; (b = r.read()); ) length += b.length;
+          return String(length);
+        } finally { r.close(); }
+      } catch (err) {
+        const e = err as streams.StreamError;
+        return `${e.kind} ${e.sent} ${e.bytesRead}`;
+      }
+    }
     if (path === "/fetch") {
       const send = Number(params(req.path, "send")[0] ?? "0");
       const r = request(send, params(req.path, "url")[0] ?? "");
       try {
         const got = http.fetch(r.url, r);
+        if (params(req.path, "outcome").length) return got.truncated ? "cut" : "whole";
         return `${got.status}:${got.text()}`;
       } catch (e) {
+        if (params(req.path, "outcome").length && e instanceof http.FetchError) return `${e.kind} ${e.sent}`;
         return `error: ${(e as Error).message}`;
       }
     }

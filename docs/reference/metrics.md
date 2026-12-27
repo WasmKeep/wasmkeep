@@ -239,7 +239,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_connect_pool_connections` | gauge | app, `binding`, `state` (`idle`, `in_use`, `closing`) | A binding's pool connections. |
 | `wasmkeep_connect_pool_wait_seconds` | histogram | app, `binding` | Waits for a connection. |
 | `wasmkeep_connect_connects_total` | counter | app, `binding`, `outcome` (`ok`, `refused`, `tls`, `auth`, `failed`) | Connections opened or not. |
-| `wasmkeep_connect_errors_total` | counter | app, `binding`, `kind`, `error` (`not_allowed`, `unavailable`, `timeout`, `unknown_outcome`, `too_large`, `sql`, `server`, `no_responders`, `jetstream`) | Connector calls that failed, by the failure's kind. |
+| `wasmkeep_connect_errors_total` | counter | app, `binding`, `kind`, `error` (`not_allowed`, `unavailable`, `timeout`, `unknown_outcome`, `too_large`, `sql`, `server`, `no_responders`, `jetstream`, `bucket`, `conflict`) | Connector calls that failed, by the failure's kind. |
 | `wasmkeep_connect_failovers_total` | counter | app, `binding`, `change` (`primary`, `server`, `topology`, `moved`) | Changes of server a binding followed. |
 | `wasmkeep_connect_breaker_state` | gauge | app, `binding` | The binding's breaker on this node: 0 closed, 1 open, 2 half-open. |
 | `wasmkeep_connect_breaker_trips_total` | counter | app, `binding` | Times the binding's breaker opened. |

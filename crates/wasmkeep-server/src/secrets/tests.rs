@@ -460,6 +460,8 @@ fn a_connection_url_is_never_a_class_value() {
 fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
     for ok in [
         SENTINEL,
+        "s3://id:pass+/word@store/bucket/prefix?region=r",
+        "s3+http://id:pass@store/bucket?region=r",
         "postgres://u:p@db/app",
         "postgresql://u:p@db.internal:6543/app",
         "postgres://u:p@10.0.0.5/app",

@@ -97,7 +97,7 @@ func (it *batchItem) start() bool {
 	url, opts := it.url, it.opts
 	fail := func(err error) bool {
 		it.phase = phaseDone
-		it.result = FetchResult{Err: err}
+		it.result = FetchResult{Err: &FetchError{"invalid-request", "no", err.Error()}}
 		return false
 	}
 	target, err := parseURL(url)
@@ -156,7 +156,14 @@ func (it *batchItem) start() bool {
 	handled := outgoinghandler.Handle(request, witTypes.Some(options))
 	if handled.IsErr() {
 		outgoing.Drop()
-		return fail(errors.New(errorCodeName(handled.Err())))
+		code := errorCodeName(handled.Err())
+		kind, _ := fetchOutcome(code)
+		if kind == "unknown-outcome" {
+			kind = "invalid-request"
+		}
+		it.phase = phaseDone
+		it.result = FetchResult{Err: &FetchError{kind, "no", code}}
+		return false
 	}
 	it.outgoing = outgoing
 	it.future = handled.Ok()
@@ -168,7 +175,9 @@ func (it *batchItem) start() bool {
 func (it *batchItem) sendBody() {
 	if len(it.opts.Body) == 0 || writeAll(it.outgoing, it.opts.Body) {
 		if r := http.OutgoingBodyFinish(it.outgoing, witTypes.None[*http.Fields]()); r.IsErr() {
-			it.end(nil, errors.New(errorCodeName(r.Err())))
+			code := errorCodeName(r.Err())
+			kind, _ := fetchOutcome(code)
+			it.end(nil, &FetchError{kind, "maybe", code})
 		}
 		return
 	}
@@ -181,10 +190,11 @@ func (it *batchItem) sendBody() {
 
 // fail ends the request with err, prefixed as Fetch words it.
 func (it *batchItem) fail(err string) {
+	kind, sent := fetchOutcome(err)
 	if it.sendFailed {
 		err = "sending the body: " + err
 	}
-	it.end(nil, errors.New(err))
+	it.end(nil, &FetchError{kind, sent, err})
 }
 
 // advance moves the request on as far as it goes without waiting.
@@ -240,8 +250,9 @@ func (it *batchItem) advance() {
 		case phaseBody:
 			out := it.fetched
 			ended := false
-			for len(out.Body) < it.limit {
-				want := min(it.limit-len(out.Body), 65536)
+			for {
+				full := len(out.Body) == it.limit
+				want := max(1, min(it.limit-len(out.Body), 65536))
 				chunk := it.stream.Read(uint64(want))
 				if chunk.IsErr() {
 					e := chunk.Err()
@@ -257,9 +268,15 @@ func (it *batchItem) advance() {
 						why = f.ToDebugString()
 					}
 					f.Drop()
-					it.end(nil, errors.New(it.url+": incomplete body: "+why))
+					if full {
+						break
+					}
+					it.end(nil, incomplete(it.url, why))
 					return
 				}
+				if full {
+					break
+				} // Nonblocking EOF probe.
 				data := chunk.Ok()
 				if len(data) == 0 {
 					return // nothing yet
@@ -267,7 +284,7 @@ func (it *batchItem) advance() {
 				out.Body = append(out.Body, data...)
 			}
 			if !ended {
-				// At the limit: the rest is dropped unread.
+				out.Truncated = true
 				it.end(out, nil)
 				return
 			}
@@ -283,9 +300,9 @@ func (it *batchItem) advance() {
 			outer := got.Some()
 			switch {
 			case outer.IsErr():
-				it.end(nil, errors.New(it.url+": incomplete body: its trailers were already taken"))
+				it.end(nil, incomplete(it.url, "its trailers were already taken"))
 			case outer.Ok().IsErr():
-				it.end(nil, errors.New(it.url+": incomplete body: "+errorCodeName(outer.Ok().Err())))
+				it.end(nil, incomplete(it.url, errorCodeName(outer.Ok().Err())))
 			default:
 				// Trailers received are the future's child: dropped first.
 				if t := outer.Ok().Ok(); t.IsSome() {
@@ -331,24 +348,6 @@ func outgoingMethod(m string) http.Method {
 		return http.MakeMethodOptions()
 	}
 	return http.MakeMethodOther(strings.ToUpper(m))
-}
-
-// errorCodeNames is wasi:http's error-code cases, in the WIT's order, as
-// the TinyGo bindings name them.
-var errorCodeNames = [...]string{
-	"DNS-timeout", "DNS-error", "destination-not-found", "destination-unavailable",
-	"destination-IP-prohibited", "destination-IP-unroutable", "connection-refused",
-	"connection-terminated", "connection-timeout", "connection-read-timeout",
-	"connection-write-timeout", "connection-limit-reached", "TLS-protocol-error",
-	"TLS-certificate-error", "TLS-alert-received", "HTTP-request-denied",
-	"HTTP-request-length-required", "HTTP-request-body-size", "HTTP-request-method-invalid",
-	"HTTP-request-URI-invalid", "HTTP-request-URI-too-long", "HTTP-request-header-section-size",
-	"HTTP-request-header-size", "HTTP-request-trailer-section-size", "HTTP-request-trailer-size",
-	"HTTP-response-incomplete", "HTTP-response-header-section-size", "HTTP-response-header-size",
-	"HTTP-response-body-size", "HTTP-response-trailer-section-size", "HTTP-response-trailer-size",
-	"HTTP-response-transfer-coding", "HTTP-response-content-coding", "HTTP-response-timeout",
-	"HTTP-upgrade-failed", "HTTP-protocol-error", "loop-detected", "configuration-error",
-	"internal-error",
 }
 
 func errorCodeName(e http.ErrorCode) string {

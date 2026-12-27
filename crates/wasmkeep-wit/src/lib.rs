@@ -55,6 +55,7 @@ mod front_generated {
             "wasmkeep:actor/calls": crate::generated::wasmkeep::actor::calls,
             "wasmkeep:actor/env": crate::generated::wasmkeep::actor::env,
             "wasmkeep:actor/webhook": crate::generated::wasmkeep::actor::webhook,
+            "wasmkeep:actor/http-stream": crate::generated::wasmkeep::actor::http_stream,
             "wasmkeep:actor/blobs": crate::generated::wasmkeep::actor::blobs,
             "wasmkeep:connect": crate::generated::wasmkeep::connect,
             "wasi:io": wasmtime_wasi::p2::bindings::io,
@@ -87,12 +88,14 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "wasmkeep:actor/websockets@0.2.0",
     "wasmkeep:actor/env@0.2.0",
     "wasmkeep:actor/webhook@0.2.0",
+    "wasmkeep:actor/http-stream@0.2.0",
     "wasmkeep:actor/blobs@0.2.0",
     "wasmkeep:connect/types@0.1.0",
     "wasmkeep:connect/postgres@0.1.0",
     "wasmkeep:connect/redis@0.1.0",
     "wasmkeep:connect/mysql@0.1.0",
     "wasmkeep:connect/nats@0.1.0",
+    "wasmkeep:connect/s3@0.1.0",
     "wasmkeep:connect/postgres-transactions@0.1.0",
 ];
 

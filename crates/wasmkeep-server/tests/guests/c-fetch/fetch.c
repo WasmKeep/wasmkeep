@@ -113,12 +113,13 @@ wk_response db(wk_request *req, const char *route);
 wk_response pg(const char *question, const char *table);
 wk_response mysql(const char *question, const char *table);
 wk_response redis(const char *question, const char *key);
+wk_response bucket(const char *question, const char *name);
 wk_response nats(const char *question, const char *name);
 wk_response room(const char *question, const char *name);
 static const struct {
   const char *route;
   wk_response (*answer)(const char *question, const char *table);
-} connectors[] = {{"/pg/", pg}, {"/mysql/", mysql}, {"/redis/", redis}, {"/nats/", nats}, {"/room/", room}};
+} connectors[] = {{"/pg/", pg}, {"/mysql/", mysql}, {"/redis/", redis}, {"/nats/", nats}, {"/s3/", bucket}, {"/room/", room}};
 
 wk_response wk_fetch(wk_request *req) {
   const char *q = strchr(req->path, '?');
@@ -144,14 +145,60 @@ wk_response wk_fetch(wk_request *req) {
   if (strcmp(req->method, "GET") != 0) return wk_reply(404, "GET /fetch?url=...\n");
   text out = {0};
   put(&out, "", 0);
-  if (path_len == 6 && strncmp(req->path, "/fetch", 6) == 0) {
+  if (path_len == 7 && strncmp(req->path, "/stream", 7) == 0) {
+    char *url[1] = {0};
+    params(query, "url", url, 1);
+    wk_http_stream s;
+    wk_http_request r = {.url = url[0], .timeout_ms = 350, .limit = 4096};
+    char buf[128];
+    if (wk_http_open(&r, &s)) {
+      if (url[0] && strstr(url[0], "/events")) {
+        snprintf(buf, sizeof buf, "%u:%s:", s.head.status, wk_http_header(&s.head, "x-test"));
+        put(&out, buf, strlen(buf));
+        while (wk_http_events(&s) && !s.done) {
+          for (size_t i = 0; i < s.count; i++) {
+            wk_server_event e = s.events[i];
+            put(&out, e.event.ptr, e.event.len);
+            put(&out, "|", 1);
+            put(&out, e.data.ptr, e.data.len);
+            put(&out, "|", 1);
+            put(&out, e.id.ptr, e.id.len);
+            snprintf(buf, sizeof buf, "|%u;", e.retry);
+            put(&out, buf, strlen(buf));
+          }
+        }
+      } else {
+        size_t n = 0;
+        while (wk_http_read(&s) && !s.done) n += s.bytes.len;
+        snprintf(buf, sizeof buf, "%zu", n);
+        put(&out, buf, strlen(buf));
+      }
+    }
+    if (s.kind) {
+      out.len = 0;
+      snprintf(buf, sizeof buf, "%s %s %u", s.kind, s.sent, s.bytes_read);
+      put(&out, buf, strlen(buf));
+    }
+    wk_http_stream_free(&s);
+    free(url[0]);
+  } else if (path_len == 6 && strncmp(req->path, "/fetch", 6) == 0) {
     char *url[1] = {0}, *send[1] = {0};
     params(query, "url", url, 1);
     params(query, "send", send, 1);
     wk_http_request r = request(url[0] ? url[0] : "", send[0] ? atol(send[0]) : 0);
     wk_http_response got;
     wk_http_fetch(&r, &got);
-    line(&out, &got);
+    if (strstr(query, "&outcome=1")) {
+      if (got.ok) {
+        put(&out, got.truncated ? "cut" : "whole", got.truncated ? 3 : 5);
+      } else {
+        put(&out, got.kind, strlen(got.kind));
+        put(&out, " ", 1);
+        put(&out, got.sent, strlen(got.sent));
+      }
+    } else {
+      line(&out, &got);
+    }
     wk_http_response_free(&got);
     free(url[0]);
     free(send[0]);

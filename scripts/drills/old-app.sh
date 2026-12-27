@@ -6,14 +6,13 @@
 # - a node, `upgrade status` and a restore in place refuse it, and write nothing;
 # - its backup restores into another prefix, which then serves what the old
 #   version wrote; the same backup restores in place over that app;
-# - by the way that the refusal names (a start on the release in between, then
-#   its `cluster upgrade finalize`), the app starts here with its writes. Only
-#   for an app that this release starts: one minor version older;
+# - after a start and a finalize on each intervening minor release, the app
+#   starts here with its writes;
 # - a server without a cluster beside such an app gets there by the command that
 #   its own refusal gives, and still has its own data.
 #
 # Usage: scripts/drills/old-app.sh [vX.Y.Z...]      (default: v0.16.1 v0.17.6 v0.18.7)
-#   DRILL_THROUGH (default v0.19.3): the release in between.
+#   DRILL_THROUGH: use this pinned patch for its minor instead of the latest.
 #   DRILL_BIN: the wasmkeep to judge, instead of a build of this checkout.
 #   DRILL_PORT_BASE (default 18470): the node's port; moto's is one above.
 #
@@ -24,7 +23,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ "$(uname -sm)" = 'Linux x86_64' ] || { echo 'the releases used here are for Linux x86_64' >&2; exit 2; }
 versions=("$@"); [ $# -gt 0 ] || versions=(v0.16.1 v0.17.6 v0.18.7)
-through=${DRILL_THROUGH:-v0.19.3}
 port=${DRILL_PORT_BASE:-18470}; moto_port=$((port + 1))
 for p in $port $moto_port; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then echo "port $p is in use: set DRILL_PORT_BASE" >&2; exit 2; fi
@@ -38,9 +36,9 @@ fi
 guests=crates/wasmkeep-server/tests/guests
 wasm=()
 for guest in examples/counter $guests/blob-actor $guests/test-front; do
-  cargo build --manifest-path $guest/Cargo.toml --release --locked --target wasm32-wasip2 \
-    --target-dir $guest/target
-  name=$(basename $guest); wasm+=("$PWD/$guest/target/wasm32-wasip2/release/${name//-/_}.wasm")
+  cargo build --manifest-path "$guest/Cargo.toml" --release --locked --target wasm32-wasip2 \
+    --target-dir "$guest/target"
+  name=$(basename "$guest"); wasm+=("$PWD/$guest/target/wasm32-wasip2/release/${name//-/_}.wasm")
 done
 
 mkdir -p target
@@ -127,9 +125,10 @@ written='strict 3, batched 2, file a document, deleted next=-, asset a page, sec
 # secrets BIN PREFIX: the app's.
 secrets() {
   local to=(--bucket "s3://drill/$2" --app acme/shop --key "$run/key")
-  echo -n sesame | "$1" secrets set "${to[@]}" --front TOKEN > "$run/secrets.log" 2>&1 \
-    && echo -n 'postgres://u:p@db.invalid/x' | "$1" secrets set "${to[@]}" --connection db > "$run/secrets.log" 2>&1 \
-    || { cat "$run/secrets.log" >&2; exit 1; }
+  if ! echo -n sesame | "$1" secrets set "${to[@]}" --front TOKEN > "$run/secrets.log" 2>&1 \
+    || ! echo -n 'postgres://u:p@db.invalid/x' | "$1" secrets set "${to[@]}" --connection db > "$run/secrets.log" 2>&1; then
+    cat "$run/secrets.log" >&2; exit 1
+  fi
 }
 # A sealed set is bound to its prefix: the same values, for another one.
 reseal() {
@@ -157,13 +156,31 @@ restore() { # restore ARCHIVE PREFIX [OPTIONS]: what the command says
   "$DRILL_BIN" backup restore --from "s3://drill/$1" --app acme/shop --bucket "s3://drill/$2" "${@:3}" 2>&1 || true
 }
 
-release "$through"; middle=$bin
+current=$("$DRILL_BIN" --version)
+echo "judged: $current"
+
+# From the minor after the old app up to the one before the binary under test.
+steps() {
+  local old=$1 version=$2 major first end i tag
+  [[ $old =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || { echo "bad release $old" >&2; return 2; }
+  major=${BASH_REMATCH[1]}
+  first=${BASH_REMATCH[2]}
+  [[ $version =~ ^wasmkeep\ $major\.([0-9]+)\.[0-9]+ ]] || { echo "cannot upgrade $old to $version" >&2; return 2; }
+  end=${BASH_REMATCH[1]}
+  for ((i = first + 1; i < end; i++)); do
+    tag=$(sed -nE "s/^  \\[(v${major}[.]${i}[.][0-9]+)\\]=[0-9a-f]{64}$/\\1/p" scripts/mixed-version.sh | sort -V | tail -1)
+    if [[ ${DRILL_THROUGH:-} =~ ^v$major\.$i\.[0-9]+$ ]]; then tag=$DRILL_THROUGH; fi
+    [ -n "$tag" ] || { echo "no pinned release for $major.$i" >&2; return 2; }
+    echo "$tag"
+  done
+}
+
 "$DRILL_BIN" secrets new-key --out "$run/key" > /dev/null
 printf '_connection db 27\npostgres://u:p@db.invalid/x\n_front TOKEN 6\nsesame\n' > "$run/set"
-echo "judged: $("$DRILL_BIN" --version)"
 refusal='takes over an app from 0.19 on'
 for v in "${versions[@]}"; do
   echo "== an app of $v"
+  upgrades=$(steps "$v" "$current")
   release "$v"; old=$bin; live=live-$v; archive=archive-$v; new=new-$v
   "$old" deploy --project "$run/app" --yes --bucket "s3://drill/$live" > "$run/deploy.log" 2>&1 \
     || { cat "$run/deploy.log" >&2; exit 1; }
@@ -220,24 +237,20 @@ for v in "${versions[@]}"; do
   check 'a server without a cluster is refused' 'no: this server has no cluster' "$started: $(said)"
   # The node that this refusal names, word for word.
   read -ra how <<< "$(said | grep -oE -- '--node-id upgrade [^`]*' | head -1)"
-  how=("${how[@]/AN-EMPTY-FOLDER/$run/empty-$v}")
-  if ! serve "$middle" "$live" "${how[@]}"; then
+  [ "${#how[@]}" -gt 0 ] || { cat "$log" >&2; exit 1; }
+  for through in $upgrades; do
+    echo "== upgrade $v through $through"
+    release "$through"
+    serve "$bin" "$live" "${how[@]/AN-EMPTY-FOLDER/$run/empty-$v-$through}" || { cat "$log" >&2; exit 1; }
+    "$bin" cluster upgrade finalize --bucket "s3://drill/$live" --app acme/shop --yes > "$run/finalize.log" 2>&1 \
+      || { cat "$run/finalize.log" >&2; exit 1; }
     stop
-    why=$(grep -iE 'error|refus|floor' "$log" | tail -3)
-    # Only an app that is further behind is refused there.
-    minor() { local v=${1#v}; v=${v%.*}; echo "${v#*.}"; }
-    if [ $(($(minor "$through") - $(minor "$v"))) = 1 ]; then
-      check "$through starts it" 'an answer' "$why"
-    else
-      echo "NOTE $through does not start it: such an app goes through each minor version in turn"
-    fi
-    continue
-  fi
-  "$middle" cluster upgrade finalize --bucket "s3://drill/$live" --app acme/shop --yes > "$run/finalize.log" 2>&1 \
-    || cat "$run/finalize.log"
-  stop
-  serve "$DRILL_BIN" "$live" || cat "$log"
-  check "finalized on $through, it starts here with its writes" "$written" "$(seen)"
+    expected=${through%.*}
+    given=$(floor "$live")
+    [ "$given" = "${expected#v}" ] || { echo "after $through the floor is $given" >&2; exit 1; }
+  done
+  serve "$DRILL_BIN" "$live" || { cat "$log" >&2; exit 1; }
+  check "after the upgrades, $v starts here with its writes" "$written" "$(seen)"
   stop
   serve "$DRILL_BIN" "$live" "${alone[@]}" || cat "$log"
   check 'and the server without a cluster starts, with its own' 1 "$(ask GET /actor/counter/alice)"

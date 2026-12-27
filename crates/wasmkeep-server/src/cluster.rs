@@ -172,6 +172,8 @@ pub struct ClusterConfig {
     pub node_id: String,
     /// Base URL other nodes forward to, e.g. `http://10.0.0.11:8080`.
     pub advertise: String,
+    /// Bucket name and endpoint for the local S3 connector check.
+    pub bucket_identity: Option<(String, String)>,
     /// The shared bucket (S3, R2, MinIO, ...).
     pub store: Arc<dyn ObjectStore>,
     /// The same bucket, by a client that repeats no request: for a DELETE of a key
@@ -442,6 +444,7 @@ impl ClusterConfig {
             advertise: advertise.into(),
             store,
             store_once,
+            bucket_identity: None,
             file_requests: None,
             prefix: String::new(),
             lease: LeaseConfig::default_safe(),

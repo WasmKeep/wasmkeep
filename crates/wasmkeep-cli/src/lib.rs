@@ -231,6 +231,20 @@ fn late_landing_of(
     }
 }
 
+/// The cluster bucket and endpoint used for S3 connection checks.
+pub fn bucket_identity(url: &str) -> anyhow::Result<(String, String)> {
+    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey as Key};
+    let builder = AmazonS3Builder::from_env();
+    let get = |key| builder.get_config_value(&key);
+    let endpoint = get(Key::S3Endpoint)
+        .or_else(|| get(Key::Endpoint))
+        .unwrap_or_else(|| {
+            let region = get(Key::Region).unwrap_or_else(|| "us-east-1".into());
+            format!("https://s3.{region}.amazonaws.com")
+        });
+    Ok((parse_bucket(url)?.0.to_owned(), endpoint))
+}
+
 /// Splits an S3 URL into bucket and prefix.
 pub fn parse_bucket(url: &str) -> anyhow::Result<(&str, &str)> {
     let rest = url

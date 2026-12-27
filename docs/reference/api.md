@@ -474,6 +474,101 @@ The value of `name`, or none if it is not set.
 | --- | --- | --- | --- | --- | --- |
 | `env::get` | `env.get` | `env.get` | `wasmkeep.Env` | `wk_env` | `wk.env` |
 
+## Interface `http-stream`
+
+Read an outbound answer during this event. Choose bytes or events once.
+
+### `kind` (enum)
+
+| Case | |
+| --- | --- |
+| `not-allowed` |  |
+| `unavailable` |  |
+| `timeout` |  |
+| `unknown-outcome` |  |
+| `invalid-request` |  |
+| `too-large` |  |
+
+### `sent` (enum)
+
+| Case | |
+| --- | --- |
+| `no` |  |
+| `maybe` |  |
+
+### `failure` (record)
+
+| Field | |
+| --- | --- |
+| `kind: kind` |  |
+| `sent: sent` |  |
+| `bytes-read: u32` | Body bytes consumed, including partial events. |
+
+### `head` (record)
+
+| Field | |
+| --- | --- |
+| `handle: u64` |  |
+| `status: u16` |  |
+| `headers: list<tuple<string, string>>` |  |
+
+### `server-event` (record)
+
+| Field | |
+| --- | --- |
+| `event: string` |  |
+| `data: string` |  |
+| `id: string` |  |
+| `retry: option<u32>` |  |
+
+### `open`
+
+```wit
+open: func(method: string, url: string, headers: list<tuple<string, string>>, body: list<u8>, timeout-ms: u32, limit: u32) -> result<head, failure>;
+```
+
+Zero selects 10 seconds per wait and 16 MiB total. The limit can only be lowered.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `http::open` | `http.open` | `http_stream.open` | `wasmkeep.Open` | `wk_http_open` | `wk.open` |
+
+### `read`
+
+```wit
+read: func(handle: u64) -> result<option<list<u8>>, failure>;
+```
+
+Collect up to 200 ms or 64 KiB. An empty list is idle. None ends the stream.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `http::Answer::read` | `http.Answer.read` | `http_stream.Answer.read` | `wasmkeep.Answer.Read` | `wk_http_read` | `wk.Answer.read` |
+
+### `events`
+
+```wit
+events: func(handle: u64) -> result<option<list<server-event>>, failure>;
+```
+
+Same wait. Return whole events. A block over 64 KiB fails with too-large.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `http::Answer::events` | `http.Answer.events` | `http_stream.Answer.events` | `wasmkeep.Answer.Events` | `wk_http_events` | `wk.Answer.events` |
+
+### `close`
+
+```wit
+close: func(handle: u64);
+```
+
+Release the connection and discard any unread data. Safe to repeat.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `http::Answer::close` | `http.Answer.close` | `http_stream.Answer.close` | `wasmkeep.Answer.Close` | `wk_http_close` | `wk.Answer.close` |
+
 ## Interface `webhook`
 
 Authenticate a webhook before parsing its body. Actors and fronts can
@@ -1398,6 +1493,199 @@ for the first reply under the timeout (`timeout` if none came).
 | --- | --- | --- | --- | --- | --- |
 | `nats::request` | `nats.request` | `nats.request` | `nats.Request` | `wk_nats_request` | `wk.nats.request` |
 
+## Interface `connect/s3`
+
+Objects in a bucket the app supplies. Keys are relative to the binding.
+
+### `bucket-error` (record)
+
+| Field | |
+| --- | --- |
+| `status: u16` |  |
+| `code: string` |  |
+
+### `error` (variant)
+
+A conflict means the condition did not hold. A lost write has
+unknown outcome. An unanswered read is unavailable and safe to repeat.
+
+| Case | |
+| --- | --- |
+| `conflict` |  |
+| `bucket(bucket-error)` |  |
+| `connect(connect-error)` |  |
+
+### `info` (record)
+
+| Field | |
+| --- | --- |
+| `size: u64` |  |
+| `content-type: option<string>` |  |
+| `etag: option<string>` |  |
+| `modified-ms: option<u64>` |  |
+
+### `object` (record)
+
+| Field | |
+| --- | --- |
+| `info: info` |  |
+| `body: list<u8>` |  |
+
+### `entry` (record)
+
+| Field | |
+| --- | --- |
+| `key: string` |  |
+| `size: u64` |  |
+| `etag: option<string>` |  |
+| `modified-ms: option<u64>` |  |
+
+### `page` (record)
+
+| Field | |
+| --- | --- |
+| `entries: list<entry>` |  |
+| `next: option<string>` |  |
+
+### `options` (record)
+
+| Field | |
+| --- | --- |
+| `timeout-ms: option<u32>` |  |
+
+### `byte-range` (record)
+
+| Field | |
+| --- | --- |
+| `offset: u64` |  |
+| `length: u64` |  |
+
+### `get-options` (record)
+
+| Field | |
+| --- | --- |
+| `range: option<byte-range>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `put-options` (record)
+
+| Field | |
+| --- | --- |
+| `content-type: option<string>` |  |
+| `if-absent: bool` |  |
+| `if-match: option<string>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `list-options` (record)
+
+| Field | |
+| --- | --- |
+| `after: option<string>` |  |
+| `limit: option<u32>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `download-options` (record)
+
+| Field | |
+| --- | --- |
+| `content-type: option<string>` |  |
+| `content-disposition: option<string>` |  |
+| `seconds: option<u32>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `upload-options` (record)
+
+| Field | |
+| --- | --- |
+| `size: u64` |  |
+| `content-type: string` |  |
+| `seconds: option<u32>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `head`
+
+```wit
+head: func(binding: string, key: string, options: options) -> result<option<info>, error>;
+```
+
+Metadata, or none for a missing key.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::head` | `s3.head` | `s3.head` | `s3.Head` | `wk_s3_head` | `wk.s3.head` |
+
+### `get`
+
+```wit
+get: func(binding: string, key: string, options: get-options) -> result<option<object>, error>;
+```
+
+At most 16 MiB. Size is always the size of the whole object.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::get` | `s3.get` | `s3.get` | `s3.Get` | `wk_s3_get` | `wk.s3.get` |
+
+### `put`
+
+```wit
+put: func(binding: string, key: string, body: list<u8>, options: put-options) -> result<option<string>, error>;
+```
+
+Store up to 16 MiB. Returns the ETag if the bucket gave one.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::put` | `s3.put` | `s3.put` | `s3.Put` | `wk_s3_put` | `wk.s3.put` |
+
+### `delete`
+
+```wit
+delete: func(binding: string, key: string, options: options) -> result<_, error>;
+```
+
+Delete one key. A missing key is a success.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::delete` | `s3.delete` | `s3.delete` | `s3.Delete` | `wk_s3_delete` | `wk.s3.delete` |
+
+### `list`
+
+```wit
+list: func(binding: string, prefix: string, options: list-options) -> result<page, error>;
+```
+
+Up to 1,000 entries. Pass next as after for the next page.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::list` | `s3.list` | `s3.list` | `s3.List` | `wk_s3_list` | `wk.s3.list` |
+
+### `link-download`
+
+```wit
+link-download: func(binding: string, key: string, options: download-options) -> result<string, error>;
+```
+
+Sign a GET for 300 seconds by default, at most 3,600.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::link_download` | `s3.linkDownload` | `s3.link_download` | `s3.LinkDownload` | `wk_s3_link_download` | `wk.s3.linkDownload` |
+
+### `link-upload`
+
+```wit
+link-upload: func(binding: string, key: string, options: upload-options) -> result<string, error>;
+```
+
+Sign a PUT of this size and type for 900 seconds by default, at most 3,600.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::link_upload` | `s3.linkUpload` | `s3.link_upload` | `s3.LinkUpload` | `wk_s3_link_upload` | `wk.s3.linkUpload` |
+
 ## The clients
 
 What the SDKs make of `actors.call`: the same call by the same name, as each language writes one. A type and a call cannot share a name in C, so a call that gives a `wk_queue_stats` is `wk_queue_get_stats`.
@@ -1688,6 +1976,84 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | Python, Go, C and Zig: writing a workflow. They start one, follow it, send it events and cancel it |
+
+## Outgoing HTTP
+
+`fetch` and each batch entry give a response or an error. A status such
+as 500 is a response. The error keeps its text and adds two fields.
+
+| SDK | Failure | Cut response |
+| --- | --- | --- |
+| Rust | `http::FetchError { kind, sent, message }` with `http::FetchKind` and `http::Sent` | `r.truncated` |
+| TypeScript | `http.FetchError` with `kind`, `sent` and `message` | `r.truncated` |
+| Python | `http.FetchError` with `kind`, `sent` and `str(e)` | `r.truncated` |
+| Go | `error` holding `*wasmkeep.FetchError` with `Kind`, `Sent` and `Message` | `r.Truncated` |
+| C | `wk_http_response` with `kind`, `sent` and `error` when `!ok` | `r.truncated` |
+| Zig | On `error.Fetch`, read `wk.lastFetchError().?` and `wk.lastError()`. In a batch use `r.failure().?` and `r.err()`. Details have `kind` and `sent`. | `r.truncated()` |
+
+`sent` is `no` only when no byte of this request left the host. Otherwise
+it is `maybe`. Rust uses `Sent::No` and `Sent::Maybe`. A timeout can give
+either. [Retry an uncertain write](../apis-outside.md#when-the-outcome-is-unknown)
+only with the same key and a provider that honours it.
+
+| Kind | Rust | Meaning |
+| --- | --- | --- |
+| `not-allowed` | `NotAllowed` | Host rules refused the address or port. |
+| `unavailable` | `Unavailable` | Lookup, connection or TLS failed, or the host had no slot. |
+| `timeout` | `Timeout` | A deadline passed. |
+| `unknown-outcome` | `UnknownOutcome` | Broken connection, incomplete reply or other uncertain failure. |
+| `invalid-request` | `InvalidRequest` | The request could not be built. |
+| `too-large` | `TooLarge` | A size limit or length check failed. |
+
+A response body cut at the requested limit still succeeds. At the limit
+the SDK checks for an immediate end without waiting for more data.
+`truncated` is true if the end was not confirmed. An exact fit with a
+delayed end marker can therefore be flagged. A break before the limit
+is an error.
+
+The [shared cases](../../crates/wasmkeep-sdk/src/fetch-vectors.txt) give
+the WASI code, kind and sent value for a failed response future on
+WasmKeep. Local validation and synchronous rejection happen before any
+send. Body and trailer failures are always uncertain. For privacy, a
+name with only blocked addresses looks like a failed lookup.
+
+### Stream an answer
+
+Call `open` with the same request options as `fetch`. Check the status
+and headers first. Choose raw bytes or server-sent events once. Each call
+waits up to 200 ms and takes at most 64 KiB of input. An empty batch means
+idle. Only the end marker means the body ended cleanly. Use `fetch` for a
+whole answer.
+
+| SDK | Open | One batch | End and cleanup | Failure |
+| --- | --- | --- | --- | --- |
+| Rust | `http::open(method, url, headers, body, timeout, limit)` | `answer.read()?`, `answer.events()?` | `None`, drop or `close()` | `http::StreamError.bytes_read` |
+| TypeScript | Import `* as http` from `@wasmkeep/sdk/http-stream`. Call `http.open(url, options)` | `read()`, `eventBatch()` | `undefined`, `close()` | `StreamError.bytesRead` |
+| Python | `from wasmkeep import http_stream as http`, then `http.open(url, ...)` | `read()`, `event_batch()` | `None`, `with` or `close()` | `StreamError.bytes_read` |
+| Go | `wasmkeep.Open(url, opts)` | `Read()`, `Events()` | `io.EOF`, defer `Close()` | `*wasmkeep.StreamError` with `BytesRead` |
+| C | `wk_http_open(&request, &s)` gives `s.head` | `wk_http_read(&s)`, `wk_http_events(&s)` | `s.done`, `wk_http_close`, always `wk_http_stream_free` | false and `s.bytes_read` |
+| Zig | `wk.open(url, options)` | `read()`, `events()` then `batch.next()` | null, `close()`, defer `deinit()` | `error.Fetch`, `wk.lastStreamError().?.bytes_read` |
+
+TypeScript and Python also have synchronous `events()` iterators. C and
+Zig borrow the current batch until the next read or free. The host closes
+all remaining readers at event end. The 30 s wall and CPU budget still
+apply. Deploy readers only once all nodes link `http-stream`.
+
+The host reads UTF-8, skips an initial BOM and comments, and joins data
+lines with a newline. A blank line dispatches a block with data. The
+default event name is `message`. The last valid `id` (initially empty)
+and decimal `retry` in milliseconds (optional u32) carry forward.
+There is no reconnect. EOF discards a block without its blank line.
+A batch stops at 256 events or about 64 KiB of output.
+
+The request body and the response body each have a 16 MiB cap. A positive
+`limit` can lower the response cap. A block can take 64 KiB including
+line endings and the blank line. CRLF counts as one byte for this check.
+A larger block or body fails with `too-large`. An exact fit can reach EOF.
+A failed read closes the stream and drops that batch. Check `kind` and
+`sent` as for fetch. The count includes consumed body bytes in that
+batch, up to the total limit. A read failure always gives `maybe`.
+Switching modes gives `invalid-request`.
 
 ## Also available
 

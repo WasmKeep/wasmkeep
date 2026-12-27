@@ -44,11 +44,11 @@ pub(super) enum Style {
 /// A bucket, or a prefix of one, and the credentials for it. Its `Debug` shows no part of it,
 /// as that of the other connections' URLs.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Target {
-    pub(super) plain: bool,
+pub(crate) struct Target {
+    pub(crate) plain: bool,
     /// What is connected to and named in `host`: with [`Style::Host`], the bucket's own name.
-    pub(super) host: String,
-    pub(super) port: u16,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     pub(super) bucket: String,
     /// Empty, or it ends with `/`: a binding for `a/b` does not reach `a/bc`.
     pub(super) prefix: String,
@@ -76,7 +76,7 @@ impl Target {
     ///
     /// # Errors
     /// Names `binding` and a reason from a fixed list, never a part of the URL.
-    pub(super) fn parse(binding: &str, url: &str) -> Result<Self, SecretsError> {
+    pub(crate) fn parse(binding: &str, url: &str) -> Result<Self, SecretsError> {
         let refuse =
             |why: &str| SecretsError::BadConnection(format!("connection {binding}: the URL {why}"));
         let (plain, rest) = if let Some(rest) = url.strip_prefix("s3://") {

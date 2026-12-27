@@ -819,6 +819,8 @@ mod binding_swap_tests {
             mode: None,
             transaction_timeout_ms: None,
             pool_total: None,
+            signed_size: false,
+            conditional_writes: false,
             allow_connection: vec![format!("[10.0.0.1/32]:{port}").parse().unwrap()],
         };
         std::collections::BTreeMap::from([("main".to_owned(), connection)])

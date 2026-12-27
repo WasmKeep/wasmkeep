@@ -28,6 +28,8 @@ type Fetched struct {
 	Headers [][2]string
 	// Body is the whole body, or its first Limit bytes.
 	Body []byte
+	// Truncated means reading stopped at the limit before confirming the end.
+	Truncated bool
 }
 
 // Header is the first value of the header name (any case), or "".
@@ -42,7 +44,7 @@ func (f *Fetched) Header(name string) string {
 
 // Fetch sends an outbound HTTP request to url (`http://` or `https://`)
 // and waits for the response, as the Rust SDK's `http::fetch` does.
-// Errors are described as text (refused, timeout, ...), ready to log. A
+// Use errors.As with *FetchError for the kind and sent fields. A
 // body that breaks before its end and before the limit (the connection
 // closes short of its Content-Length or inside a chunk, a reset, a timeout
 // between bytes) is an error starting `<url>: incomplete body:`, not the
@@ -221,4 +223,67 @@ func parseURL(url string) (target, error) {
 		return target{}, errors.New(url + ": no host")
 	}
 	return t, nil
+}
+
+// FetchError describes one failed attempt. Sent is "no" only when no
+// request byte left the host. For "maybe", reuse the key or check first.
+type FetchError struct {
+	Kind    string
+	Sent    string
+	Message string
+}
+
+func (e *FetchError) Error() string { return e.Message }
+
+// Only the response future can prove a request was never sent.
+func fetchOutcome(code string) (kind, sent string) {
+	switch code {
+	case "DNS-timeout", "connection-timeout":
+		return "timeout", "no"
+	case "DNS-error", "destination-not-found", "destination-unavailable", "destination-IP-unroutable",
+		"connection-refused", "connection-terminated", "connection-limit-reached", "TLS-protocol-error",
+		"TLS-certificate-error", "TLS-alert-received":
+		return "unavailable", "no"
+	case "destination-IP-prohibited", "HTTP-request-denied":
+		return "not-allowed", "no"
+	case "connection-read-timeout", "connection-write-timeout", "HTTP-response-timeout":
+		return "timeout", "maybe"
+	case "HTTP-request-length-required", "HTTP-request-method-invalid", "HTTP-request-URI-invalid",
+		"HTTP-request-URI-too-long":
+		return "invalid-request", "no"
+	case "HTTP-request-body-size", "HTTP-request-header-section-size", "HTTP-request-header-size",
+		"HTTP-request-trailer-section-size", "HTTP-request-trailer-size",
+		"HTTP-response-header-section-size", "HTTP-response-header-size", "HTTP-response-body-size",
+		"HTTP-response-trailer-section-size", "HTTP-response-trailer-size":
+		return "too-large", "maybe"
+	}
+	return "unknown-outcome", "maybe"
+}
+
+func incomplete(url, why string) *FetchError {
+	kind, _ := fetchOutcome(why)
+	if why == "connection read timeout" || why == "HTTP response timeout" {
+		kind = "timeout"
+	} else if kind != "timeout" && kind != "too-large" {
+		kind = "unknown-outcome"
+	}
+	return &FetchError{kind, "maybe", url + ": incomplete body: " + why}
+}
+
+// errorCodeNames is wasi:http's error-code cases, in the WIT's order, as
+// the TinyGo bindings name them.
+var errorCodeNames = [...]string{
+	"DNS-timeout", "DNS-error", "destination-not-found", "destination-unavailable",
+	"destination-IP-prohibited", "destination-IP-unroutable", "connection-refused",
+	"connection-terminated", "connection-timeout", "connection-read-timeout",
+	"connection-write-timeout", "connection-limit-reached", "TLS-protocol-error",
+	"TLS-certificate-error", "TLS-alert-received", "HTTP-request-denied",
+	"HTTP-request-length-required", "HTTP-request-body-size", "HTTP-request-method-invalid",
+	"HTTP-request-URI-invalid", "HTTP-request-URI-too-long", "HTTP-request-header-section-size",
+	"HTTP-request-header-size", "HTTP-request-trailer-section-size", "HTTP-request-trailer-size",
+	"HTTP-response-incomplete", "HTTP-response-header-section-size", "HTTP-response-header-size",
+	"HTTP-response-body-size", "HTTP-response-trailer-section-size", "HTTP-response-trailer-size",
+	"HTTP-response-transfer-coding", "HTTP-response-content-coding", "HTTP-response-timeout",
+	"HTTP-upgrade-failed", "HTTP-protocol-error", "loop-detected", "configuration-error",
+	"internal-error",
 }

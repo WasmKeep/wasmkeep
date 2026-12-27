@@ -28,7 +28,7 @@
 //!
 //! No part of a URL is in a log line, a metric, a trace or an error: errors
 //! name the binding and a reason from a fixed list. The one exception is
-//! what a SQL or Redis server writes into its own error's text, which the
+//! what a SQL, Redis or S3 server writes into its own error's text, which the
 //! node logs for the operator, bounded, and never gives the guest (a Redis
 //! error's checked first word aside, [`server_error`]): a server that
 //! reflects the password puts it there.
@@ -42,9 +42,8 @@ pub(crate) mod pg_tx;
 pub mod policy;
 pub(crate) mod pool;
 mod redis;
-// Not called yet: the binding and the interface come after its review.
-#[cfg_attr(not(test), allow(dead_code))]
-mod s3;
+pub(crate) mod s3;
+pub use s3::check_bucket;
 pub(crate) mod server_error;
 mod sql;
 mod wire;
@@ -96,6 +95,8 @@ pub(crate) enum Failure {
     NoResponders,
     /// A JetStream stream refused the message.
     Jetstream(wit_nats::JetstreamError),
+    Conflict,
+    Bucket(u16, String),
 }
 
 impl PartialEq for Failure {
@@ -108,6 +109,8 @@ impl PartialEq for Failure {
             (Self::Timeout, Self::Timeout)
             | (Self::TooLarge, Self::TooLarge)
             | (Self::NoResponders, Self::NoResponders) => true,
+            (Self::Conflict, Self::Conflict) => true,
+            (Self::Bucket(a, x), Self::Bucket(b, y)) => (a, x) == (b, y),
             (Self::Jetstream(a), Self::Jetstream(b)) => {
                 (a.code, a.err_code, &a.description) == (b.code, b.err_code, &b.description)
             }
@@ -133,7 +136,9 @@ impl Failure {
             Self::Timeout => "timeout",
             Self::Unknown(_) => "unknown_outcome",
             Self::TooLarge => "too_large",
-            Self::Sql(_)
+            Self::Conflict
+            | Self::Bucket(..)
+            | Self::Sql(_)
             | Self::Server(_)
             | Self::Mysql(_)
             | Self::NoResponders
@@ -151,6 +156,8 @@ impl Failure {
             Self::Unknown(_) => "unknown_outcome",
             Self::TooLarge => "too_large",
             Self::Sql(_) | Self::Mysql(_) => "sql",
+            Self::Conflict => "conflict",
+            Self::Bucket(..) => "bucket",
             Self::Server(_) => "server",
             Self::NoResponders => "no_responders",
             Self::Jetstream(_) => "jetstream",
@@ -194,6 +201,7 @@ impl Failure {
                 "error {}, SQLSTATE {}: {}",
                 e.code, e.sqlstate, e.message
             )),
+            Self::Conflict | Self::Bucket(..) => ConnectError::NotAllowed("bucket refused".into()),
             Self::NoResponders => ConnectError::NotAllowed("no responders".into()),
             Self::Jetstream(e) => ConnectError::NotAllowed(e.description),
         }

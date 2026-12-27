@@ -17,6 +17,7 @@ const db = @import("db.zig");
 const files = @import("files.zig");
 const mysql = @import("mysql.zig");
 const nats = @import("nats.zig");
+const s3 = @import("s3.zig");
 const pg = @import("pg.zig");
 const redis = @import("redis.zig");
 const room = @import("room.zig");
@@ -100,6 +101,11 @@ fn line(r: *const wk.Fetched) void {
     put(r.body());
 }
 
+fn failedStream() wk.Response {
+    const e = wk.lastStreamError().?;
+    return wk.reply(200, "{s} {s} {d}", .{ e.kind, e.sent, e.bytes_read });
+}
+
 pub fn fetch(req: *wk.Request) !wk.Response {
     out_len = 0;
     decoded_count = 0;
@@ -116,22 +122,48 @@ pub fn fetch(req: *wk.Request) !wk.Response {
     if (std.mem.cutPrefix(u8, path, "/pg/")) |question| return pg.answer(question, query);
     if (std.mem.cutPrefix(u8, path, "/mysql/")) |question| return mysql.answer(question, query);
     if (std.mem.cutPrefix(u8, path, "/redis/")) |question| return redis.answer(question, query);
+    if (std.mem.cutPrefix(u8, path, "/s3/")) |question| return s3.answer(question);
     if (std.mem.cutPrefix(u8, path, "/nats/")) |question| return nats.answer(question, query);
     if (std.mem.cutPrefix(u8, path, "/room/")) |question| return room.answer(question, query);
     if (files.serve(req, path, query)) |r| return r;
     if (!std.mem.eql(u8, req.method, "GET")) return wk.reply(404, "GET /fetch?url=...\n", .{});
+    if (std.mem.eql(u8, path, "/stream")) {
+        var url: [1][:0]const u8 = .{""};
+        _ = params(query, "url", &url);
+        var r = wk.open(url[0].ptr, .{ .timeout_ms = 350, .limit = 4096 }) catch return failedStream();
+        defer r.deinit();
+        if (std.mem.endsWith(u8, url[0], "/events")) {
+            var buf: [128]u8 = undefined;
+            put(try std.fmt.bufPrint(&buf, "{d}:{s}:", .{ r.status(), r.header("x-test") orelse "" }));
+            while (r.events() catch return failedStream()) |group| {
+                var batch = group;
+                while (batch.next()) |e| put(try std.fmt.bufPrint(&buf, "{s}|{s}|{s}|{d};", .{ e.event, e.data, e.id, e.retry orelse 0 }));
+            }
+            return wk.replyBytes(200, null, out_buf[0..out_len]);
+        }
+        var n: usize = 0;
+        while (r.read() catch return failedStream()) |b| n += b.len;
+        return wk.reply(200, "{d}", .{n});
+    }
     if (std.mem.eql(u8, path, "/fetch")) {
         var url: [1][:0]const u8 = .{""};
         var send: [1][:0]const u8 = .{"0"};
         _ = params(query, "url", &url);
         _ = params(query, "send", &send);
         const n = std.fmt.parseInt(usize, send[0], 10) catch 0;
+        var flag: [1][:0]const u8 = undefined;
+        const outcome = params(query, "outcome", &flag) > 0;
         var got = wk.fetch(url[0].ptr, options(n)) catch {
+            if (outcome) {
+                const e = wk.lastFetchError().?;
+                return wk.reply(200, "{s} {s}", .{ e.kind, e.sent });
+            }
             put("error: ");
             put(wk.lastError());
             return wk.replyBytes(200, null, out_buf[0..out_len]);
         };
         defer got.deinit();
+        if (outcome) return wk.reply(200, "{s}", .{if (got.truncated()) "cut" else "whole"});
         line(&got);
     } else if (std.mem.eql(u8, path, "/fetch-all")) {
         var items: [max_batch][:0]const u8 = undefined;

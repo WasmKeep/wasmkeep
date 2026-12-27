@@ -942,6 +942,8 @@ fn connection(kind: &str, classes: &[&str]) -> Connection {
         mode: None,
         transaction_timeout_ms: None,
         pool_total: None,
+        signed_size: false,
+        conditional_writes: false,
         allow_connection: Vec::new(),
         max_bytes: MAX_BYTES,
         classes: classes.iter().map(|c| (*c).to_owned()).collect(),
@@ -1342,4 +1344,21 @@ fn a_connection_line_with_allow_connection_an_older_reader_does_not_know_is_refu
         seventeen_sorted[..16].join(",")
     );
     assert_eq!(Manifest::parse(&sixteen).unwrap().format(), sixteen);
+}
+
+#[test]
+fn s3_connection_options_survive_deploy() {
+    let mut m = two_classes();
+    let mut c = connection("s3", &["counter"]);
+    c.signed_size = true;
+    c.conditional_writes = true;
+    c.max_bytes = 16 << 20;
+    m.connections.insert("photos".into(), c);
+    let text = m.format();
+    assert!(text.contains("signed-size=true conditional-writes=true"));
+    assert_eq!(Manifest::parse(&text), Some(m));
+    assert!(Manifest::parse(&text.replace("signed-size=true", "signed-size=false")).is_none());
+    assert!(
+        Manifest::parse(&text.replace("s3 5 10000 16777216", "redis 5 10000 8388608")).is_none()
+    );
 }

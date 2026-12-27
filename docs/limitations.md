@@ -1,6 +1,17 @@
 # Current limits and compatibility
 
-This page describes **0.22**. Follow the linked operating procedures and
+## External buckets in the next release
+
+An [S3 connection](connect-s3.md) carries whole bodies up to 16 MiB.
+The node shares 256 MiB across all apps. Text options and the key have
+a separate 16 KiB cap. A page has at most 1,000 keys. Use ranges or
+signed links for larger objects. Check provider support before enabling
+conditional writes or upload links. Use a separate bucket and credentials.
+A lost write reply leaves the outcome unknown.
+
+## Released limits
+
+This section describes **0.22**. Follow the linked operating procedures and
 the target release's [upgrade guide](deploy/upgrading-to-0.22.md) before changing
 a deployment. The [changelog](../CHANGELOG.md) records released changes;
 the [roadmap](../ROADMAP.md) tracks work still to do.

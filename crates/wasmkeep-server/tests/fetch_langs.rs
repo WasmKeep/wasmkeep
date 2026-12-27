@@ -31,6 +31,8 @@ use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
 mod guests;
 #[path = "support/skips.rs"]
 mod skips;
+#[path = "support/stream_vectors.rs"]
+mod stream_vectors;
 
 fn rust_guest() -> Vec<u8> {
     guests::build_guest("tests/guests/test-actor", "test_actor")
@@ -125,6 +127,18 @@ async fn server_counting() -> (SocketAddr, Arc<InFlight>) {
                 let open = flight.now.fetch_add(1, Ordering::SeqCst) + 1;
                 flight.peak.fetch_max(open, Ordering::SeqCst);
                 let reply = match path.as_str() {
+                    "/events" => {
+                        let _ = tcp
+                            .write_all(
+                                b"HTTP/1.1 203 OK\r\nX-Test: yes\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        for piece in stream_vectors::PIECES {
+                            let _ = tcp.write_all(piece).await;
+                            tokio::time::sleep(Duration::from_millis(215)).await;
+                        }
+                        Vec::new()
+                    }
                     "/slow" => {
                         tokio::time::sleep(SLOW).await;
                         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow"
@@ -166,6 +180,13 @@ async fn server_counting() -> (SocketAddr, Arc<InFlight>) {
                             body.len()
                         )
                         .into_bytes()
+                    }
+                    "/exact" => {
+                        let mut r =
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n"
+                                .to_vec();
+                        r.extend(std::iter::repeat_n(b'y', 4096));
+                        r
                     }
                     "/big" => {
                         let mut r =
@@ -429,6 +450,58 @@ fn check(lang: &str, got: &[String]) {
     );
 }
 
+async fn outcome(addr: SocketAddr, url: &str, send: usize) -> String {
+    let path = format!("/fetch?url={}&send={send}&outcome=1", encode(url));
+    get_from_guest(addr, &path).await.0.trim().replace('-', "")
+}
+
+// A peer that never reads may still have accepted bytes in its kernel.
+// Once it has read even one byte, "no" would be unsafe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_before_during_and_after_a_post_and_a_stalled_tls_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
+    let addr = start(dir.path(), &rust_guest(), local).await;
+    for read in [0, 1, 200_000] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            if read > 0 {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(tcp.read_u8().await.unwrap());
+                }
+                let mut data = vec![0; read];
+                tcp.read_exact(&mut data).await.unwrap();
+                assert!(data.iter().all(|&b| b == b'x'));
+            }
+        });
+        let got = outcome(addr, &url, 200_000).await;
+        tokio::time::timeout(Duration::from_secs(5), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            got == "unknownoutcome maybe" || (read == 0 && got == "unavailable no"),
+            "read {read}: {got}"
+        );
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        assert_eq!(tcp.read_u8().await.unwrap(), 22); // TLS handshake
+        let mut buf = [0; 4096];
+        while tcp.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    });
+    assert_eq!(outcome(addr, &url, 0).await, "timeout no");
+    tokio::time::timeout(Duration::from_secs(5), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// The batch helper of one guest: the same answers as one fetch at a time
 /// (in order, failures beside successes), and its requests in flight at
 /// once, past the host's 16 per actor too (the helper keeps to that many
@@ -438,6 +511,38 @@ async fn check_batches(lang: &str, wasm: &[u8]) {
     let dir = tempfile::tempdir().unwrap();
     let local = EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
     let addr = start(dir.path(), wasm, local).await;
+    for (url, want) in [
+        (format!("http://{server}/big"), "cut"),
+        (format!("http://{server}/exact"), "whole"),
+        (format!("http://{server}/ok"), "whole"),
+        (format!("http://{server}/short"), "unknownoutcome maybe"),
+        (format!("http://{REFUSING}/"), "unavailable no"),
+        ("http://127.0.0.1:25/".into(), "notallowed no"),
+        ("ftp://example.com/".into(), "invalidrequest no"),
+    ] {
+        assert_eq!(outcome(addr, &url, 0).await, want, "{lang}: {url}");
+    }
+    for (url, want) in [
+        ("http://127.0.0.1:25/", "notallowed no 0"),
+        ("ftp://example.com/", "invalidrequest no 0"),
+    ] {
+        let got = get_from_guest(addr, &format!("/stream?url={}", encode(url)))
+            .await
+            .0;
+        assert_eq!(got.trim().replace('-', ""), want, "{lang}: {url}");
+    }
+    for (path, want) in [
+        ("events", format!("203:yes:{}", stream_vectors::EXPECTED)),
+        ("ok", "5".into()),
+        ("exact", "4096".into()),
+        ("short", "unknownoutcome maybe 3".into()),
+        ("big", "toolarge maybe 4096".into()),
+        ("slow-body", "timeout maybe 0".into()),
+    ] {
+        let url = encode(&format!("http://{server}/{path}"));
+        let got = get_from_guest(addr, &format!("/stream?url={url}")).await.0;
+        assert_eq!(got.trim().replace('-', ""), want, "{lang}: {path}");
+    }
     let closed = REFUSING;
     let batch = vec![
         (0, format!("http://{server}/ok")),

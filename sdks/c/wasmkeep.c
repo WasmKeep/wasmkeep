@@ -1450,30 +1450,59 @@ typedef struct fetch_item {
   size_t len, cap, limit;
 } fetch_item;
 
-/* wasi:http's error-code cases, as the WIT names them. */
-static const char *const error_code_names[] = {
-    "DNS-timeout", "DNS-error", "destination-not-found", "destination-unavailable",
-    "destination-IP-prohibited", "destination-IP-unroutable", "connection-refused",
-    "connection-terminated", "connection-timeout", "connection-read-timeout",
-    "connection-write-timeout", "connection-limit-reached", "TLS-protocol-error",
-    "TLS-certificate-error", "TLS-alert-received", "HTTP-request-denied",
-    "HTTP-request-length-required", "HTTP-request-body-size", "HTTP-request-method-invalid",
-    "HTTP-request-URI-invalid", "HTTP-request-URI-too-long", "HTTP-request-header-section-size",
-    "HTTP-request-header-size", "HTTP-request-trailer-section-size", "HTTP-request-trailer-size",
-    "HTTP-response-incomplete", "HTTP-response-header-section-size", "HTTP-response-header-size",
-    "HTTP-response-body-size", "HTTP-response-trailer-section-size", "HTTP-response-trailer-size",
-    "HTTP-response-transfer-coding", "HTTP-response-content-coding", "HTTP-response-timeout",
-    "HTTP-upgrade-failed", "HTTP-protocol-error", "loop-detected", "configuration-error",
-    "internal-error",
+/* wasi:http in WIT order. Only the response future uses the sent column. */
+typedef struct {
+  const char *name, *kind, *sent;
+} fetch_code;
+
+static const fetch_code fetch_codes[] = {
+    {"DNS-timeout", "timeout", "no"},
+    {"DNS-error", "unavailable", "no"},
+    {"destination-not-found", "unavailable", "no"},
+    {"destination-unavailable", "unavailable", "no"},
+    {"destination-IP-prohibited", "not-allowed", "no"},
+    {"destination-IP-unroutable", "unavailable", "no"},
+    {"connection-refused", "unavailable", "no"},
+    {"connection-terminated", "unavailable", "no"},
+    {"connection-timeout", "timeout", "no"},
+    {"connection-read-timeout", "timeout", "maybe"},
+    {"connection-write-timeout", "timeout", "maybe"},
+    {"connection-limit-reached", "unavailable", "no"},
+    {"TLS-protocol-error", "unavailable", "no"},
+    {"TLS-certificate-error", "unavailable", "no"},
+    {"TLS-alert-received", "unavailable", "no"},
+    {"HTTP-request-denied", "not-allowed", "no"},
+    {"HTTP-request-length-required", "invalid-request", "no"},
+    {"HTTP-request-body-size", "too-large", "maybe"},
+    {"HTTP-request-method-invalid", "invalid-request", "no"},
+    {"HTTP-request-URI-invalid", "invalid-request", "no"},
+    {"HTTP-request-URI-too-long", "invalid-request", "no"},
+    {"HTTP-request-header-section-size", "too-large", "maybe"},
+    {"HTTP-request-header-size", "too-large", "maybe"},
+    {"HTTP-request-trailer-section-size", "too-large", "maybe"},
+    {"HTTP-request-trailer-size", "too-large", "maybe"},
+    {"HTTP-response-incomplete", "unknown-outcome", "maybe"},
+    {"HTTP-response-header-section-size", "too-large", "maybe"},
+    {"HTTP-response-header-size", "too-large", "maybe"},
+    {"HTTP-response-body-size", "too-large", "maybe"},
+    {"HTTP-response-trailer-section-size", "too-large", "maybe"},
+    {"HTTP-response-trailer-size", "too-large", "maybe"},
+    {"HTTP-response-transfer-coding", "unknown-outcome", "maybe"},
+    {"HTTP-response-content-coding", "unknown-outcome", "maybe"},
+    {"HTTP-response-timeout", "timeout", "maybe"},
+    {"HTTP-upgrade-failed", "unknown-outcome", "maybe"},
+    {"HTTP-protocol-error", "unknown-outcome", "maybe"},
+    {"loop-detected", "unknown-outcome", "maybe"},
+    {"configuration-error", "unknown-outcome", "maybe"},
+    {"internal-error", "unknown-outcome", "maybe"},
 };
 
-/* The name of `code`, which is freed. */
-static const char *error_code_name(wasi_http_types_error_code_t *code) {
-  const char *name = code->tag < sizeof error_code_names / sizeof *error_code_names
-                         ? error_code_names[code->tag]
-                         : "internal-error";
+static fetch_code take_code(wasi_http_types_error_code_t *code) {
+  fetch_code result = code->tag < sizeof fetch_codes / sizeof *fetch_codes
+                          ? fetch_codes[code->tag]
+                          : (fetch_code){"internal-error", "unknown-outcome", "maybe"};
   wasi_http_types_error_code_free(code);
-  return name;
+  return result;
 }
 
 static char *xstrdup(const char *s) {
@@ -1490,7 +1519,7 @@ static char *stream_error_text(wasi_io_streams_stream_error_t *err) {
     wasi_io_error_borrow_error_t borrowed = wasi_io_error_borrow_error(err->val.last_operation_failed);
     wasi_http_types_error_code_t code;
     if (wasi_http_types_http_error_code(borrowed, &code)) {
-      why = xstrdup(error_code_name(&code));
+      why = xstrdup(take_code(&code).name);
     } else {
       actor_string_t text;
       wasi_io_error_method_error_to_debug_string(borrowed, &text);
@@ -1521,6 +1550,7 @@ static void fetch_end(fetch_item *it, const char *a, const char *b) {
   it->has_stream = it->has_body = it->has_trailers = it->has_response = it->has_future = it->has_outgoing = false;
   free(it->sending);
   it->sending = NULL;
+  bool local = it->phase == PHASE_QUEUED;
   it->phase = PHASE_DONE;
   wk_http_response *out = it->out;
   if (a == NULL) {
@@ -1551,6 +1581,18 @@ static void fetch_end(fetch_item *it, const char *a, const char *b) {
     *out = (wk_http_response){0};
     out->body = (wk_bytes){"", 0};
     out->error = m;
+    out->kind = local ? "invalid-request" : "unknown-outcome";
+    out->sent = local ? "no" : "maybe";
+    if (!local && *b) {
+      /* A stream may give just Wasmtime's debug text. It never proves no send. */
+      if (!strcmp(b, "connection read timeout") || !strcmp(b, "HTTP response timeout"))
+        out->kind = "timeout";
+      for (size_t i = 0; i < sizeof fetch_codes / sizeof *fetch_codes; i++) {
+        const fetch_code *code = &fetch_codes[i];
+        if (!strcmp(b, code->name) && (!strcmp(code->kind, "timeout") || !strcmp(code->kind, "too-large")))
+          out->kind = code->kind;
+      }
+    }
   }
   it->headers = NULL;
   it->header_count = 0;
@@ -1704,7 +1746,9 @@ static bool fetch_start(fetch_item *it) {
   wasi_http_types_error_code_t err;
   if (!wasi_http_outgoing_handler_handle(request, &options, &it->future, &err)) {
     wasi_http_types_outgoing_body_drop_own(outgoing);
-    fetch_end(it, error_code_name(&err), "");
+    fetch_code code = take_code(&err);
+    fetch_end(it, code.name, "");
+    if (strcmp(code.kind, "unknown-outcome")) it->out->kind = code.kind;
     return false;
   }
   it->has_future = true;
@@ -1749,7 +1793,7 @@ static void fetch_send_body(fetch_item *it) {
   /* Takes `outgoing`. */
   wasi_http_types_error_code_t err;
   if (!wasi_http_types_static_outgoing_body_finish(outgoing, NULL, &err))
-    fetch_end(it, "sending the body: ", error_code_name(&err));
+    fetch_end(it, "sending the body: ", take_code(&err).name);
 }
 
 static void fetch_append(fetch_item *it, const uint8_t *p, size_t n) {
@@ -1797,7 +1841,10 @@ static void fetch_advance(fetch_item *it) {
           it->phase = PHASE_QUEUED;
           return;
         }
-        fetch_end(it, error_code_name(code), "");
+        fetch_code reason = take_code(code);
+        fetch_end(it, reason.name, "");
+        it->out->kind = reason.kind;
+        it->out->sent = reason.sent;
         continue;
       }
       it->response = got.val.ok.val.ok;
@@ -1830,8 +1877,10 @@ static void fetch_advance(fetch_item *it) {
       it->phase = PHASE_BODY;
     } else if (it->phase == PHASE_BODY) {
       bool ended = false;
-      while (it->len < it->limit) {
+      for (;;) {
+        bool full = it->len == it->limit;
         size_t want = it->limit - it->len < 65536 ? it->limit - it->len : 65536;
+        if (full) want = 1; /* Nonblocking EOF probe. */
         actor_list_u8_t chunk;
         wasi_io_streams_stream_error_t err;
         if (!wasi_io_streams_method_input_stream_read(wasi_io_streams_borrow_input_stream(it->stream), want, &chunk,
@@ -1844,18 +1893,23 @@ static void fetch_advance(fetch_item *it) {
             ended = true;
             break;
           }
+          if (full) {
+            release_stream_error(&err);
+            break;
+          }
           char *why = stream_error_text(&err);
           fetch_end(it, "incomplete body: ", why);
           free(why);
           return;
         }
         size_t n = chunk.len;
-        if (n) fetch_append(it, chunk.ptr, n);
+        if (n && !full) fetch_append(it, chunk.ptr, n);
         actor_list_u8_free(&chunk);
+        if (full) break;
         if (n == 0) return; /* nothing yet */
       }
       if (!ended) {
-        /* At the limit: the rest is dropped unread (and not checked). */
+        it->out->truncated = true;
         fetch_end(it, NULL, NULL);
         return;
       }
@@ -1874,7 +1928,7 @@ static void fetch_advance(fetch_item *it) {
       if (got.is_err) {
         fetch_end(it, "incomplete body: ", "its trailers were already taken");
       } else if (got.val.ok.is_err) {
-        fetch_end(it, "incomplete body: ", error_code_name(&got.val.ok.val.err));
+        fetch_end(it, "incomplete body: ", take_code(&got.val.ok.val.err).name);
       } else {
         /* Trailers received are the future's child: dropped first. */
         if (got.val.ok.val.ok.is_some) wasi_http_types_fields_drop_own(got.val.ok.val.ok.val);
@@ -2004,4 +2058,103 @@ void wk_http_response_free(wk_http_response *response) {
   if (response->ok) free((char *)response->body.ptr);
   free((char *)response->error);
   *response = (wk_http_response){0};
+}
+
+static bool stream_failure(wk_http_stream *s, wasmkeep_actor_http_stream_failure_t f) {
+  static const char *const kinds[] = {
+    "not-allowed", "unavailable", "timeout", "unknown-outcome", "invalid-request", "too-large"
+  };
+  s->kind = kinds[f.kind];
+  s->sent = f.sent == WASMKEEP_ACTOR_HTTP_STREAM_SENT_NO ? "no" : "maybe";
+  s->bytes_read = f.bytes_read;
+  s->done = true;
+  fail_with("fetch", s->kind);
+  return false;
+}
+
+bool wk_http_open(const wk_http_request *request, wk_http_stream *s) {
+  *s = (wk_http_stream){0};
+  actor_string_t method = str(request->method ? request->method : "GET");
+  actor_string_t url = str(request->url ? request->url : "");
+  actor_list_tuple2_string_string_t pairs = {
+    header_pairs(request->headers, request->header_count), request->headers ? request->header_count : 0
+  };
+  actor_list_u8_t body = {(uint8_t *)request->body, request->body ? request->body_len : 0};
+  wasmkeep_actor_http_stream_head_t head;
+  wasmkeep_actor_http_stream_failure_t f;
+  bool ok = wasmkeep_actor_http_stream_open(&method, &url, &pairs, &body, request->timeout_ms,
+                                            request->limit, &head, &f);
+  free(pairs.ptr);
+  if (!ok) return stream_failure(s, f);
+  s->handle = head.handle;
+  wk_header *headers = calloc(head.headers.len, sizeof *headers);
+  if (!headers && head.headers.len) abort();
+  for (size_t i = 0; i < head.headers.len; i++) {
+    headers[i].name = dup_str(&head.headers.ptr[i].f0);
+    headers[i].value = dup_str(&head.headers.ptr[i].f1);
+  }
+  s->head = (wk_http_response){.ok = true, .status = head.status,
+                              .headers = headers, .header_count = head.headers.len};
+  wasmkeep_actor_http_stream_head_free(&head);
+  return true;
+}
+
+static void stream_clear(wk_http_stream *s) {
+  if (s->batch) {
+    wasmkeep_actor_http_stream_list_server_event_t batch = {s->batch, s->count};
+    wasmkeep_actor_http_stream_list_server_event_free(&batch);
+  }
+  free((void *)s->events);
+  if (s->bytes.len) free((void *)s->bytes.ptr);
+  s->events = NULL;
+  s->count = 0;
+  s->batch = NULL;
+  s->bytes = (wk_bytes){0};
+}
+
+bool wk_http_read(wk_http_stream *s) {
+  stream_clear(s);
+  if (s->done) return true;
+  actor_option_list_u8_t result;
+  wasmkeep_actor_http_stream_failure_t f;
+  if (!wasmkeep_actor_http_stream_read(s->handle, &result, &f)) return stream_failure(s, f);
+  s->done = !result.is_some;
+  if (!s->done) s->bytes = (wk_bytes){(const char *)result.val.ptr, result.val.len};
+  return true;
+}
+
+static wk_bytes event_text(actor_string_t field) {
+  return (wk_bytes){(const char *)field.ptr, field.len};
+}
+
+bool wk_http_events(wk_http_stream *s) {
+  stream_clear(s);
+  if (s->done) return true;
+  wasmkeep_actor_http_stream_option_list_server_event_t result;
+  wasmkeep_actor_http_stream_failure_t f;
+  if (!wasmkeep_actor_http_stream_events(s->handle, &result, &f)) return stream_failure(s, f);
+  s->done = !result.is_some;
+  if (s->done || !result.val.len) return true;
+  s->batch = result.val.ptr;
+  s->count = result.val.len;
+  wk_server_event *events = calloc(s->count, sizeof *events);
+  if (!events) abort();
+  for (size_t i = 0; i < s->count; i++) {
+    wasmkeep_actor_http_stream_server_event_t *e = &result.val.ptr[i];
+    events[i] = (wk_server_event){event_text(e->event), event_text(e->data), event_text(e->id),
+                                  e->retry.is_some, e->retry.is_some ? e->retry.val : 0};
+  }
+  s->events = events;
+  return true;
+}
+
+void wk_http_close(wk_http_stream *s) {
+  if (!s->done) wasmkeep_actor_http_stream_close(s->handle);
+  s->done = true;
+}
+
+void wk_http_stream_free(wk_http_stream *s) {
+  wk_http_close(s);
+  stream_clear(s);
+  wk_http_response_free(&s->head);
 }

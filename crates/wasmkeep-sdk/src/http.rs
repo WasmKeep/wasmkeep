@@ -188,6 +188,142 @@ pub fn method_name(method: &Method) -> String {
     }
 }
 
+/// Whether any part of this attempt could have left the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// No request byte left.
+    No,
+    /// Reuse the same idempotency key or check with the provider.
+    Maybe,
+}
+
+/// Why a fetch failed. Check [`FetchError::sent`] before retrying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchKind {
+    /// The host refused the address or port.
+    NotAllowed,
+    /// No connection or no free slot.
+    Unavailable,
+    /// A deadline passed.
+    Timeout,
+    /// The connection broke or the outcome is unclear.
+    UnknownOutcome,
+    /// The request could not be built.
+    InvalidRequest,
+    /// A size limit or length check failed.
+    TooLarge,
+}
+
+/// Failure of one request, including a broken response body.
+#[derive(Clone, Debug)]
+pub struct FetchError {
+    /// The reason for failure.
+    pub kind: FetchKind,
+    /// What is known about this attempt.
+    pub sent: Sent,
+    /// The original diagnostic.
+    pub message: String,
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+impl From<FetchError> for String {
+    fn from(error: FetchError) -> Self {
+        error.message
+    }
+}
+
+impl FetchError {
+    fn invalid(message: String) -> Self {
+        Self {
+            kind: FetchKind::InvalidRequest,
+            sent: Sent::No,
+            message,
+        }
+    }
+
+    fn unknown(message: String) -> Self {
+        Self {
+            kind: FetchKind::UnknownOutcome,
+            sent: Sent::Maybe,
+            message,
+        }
+    }
+
+    // Only for the response future. In WasmKeep connection-terminated
+    // comes from TCP connect or TLS. Hyper failures after a write use
+    // HTTP-protocol-error. Never apply the no list to a response body.
+    fn outcome(code: &wasip2::http::types::ErrorCode) -> (FetchKind, Sent) {
+        use FetchKind::*;
+        use wasip2::http::types::ErrorCode::*;
+        match code {
+            DestinationIpProhibited | HttpRequestDenied => (NotAllowed, Sent::No),
+            DnsError(_)
+            | DestinationNotFound
+            | DestinationUnavailable
+            | DestinationIpUnroutable
+            | ConnectionRefused
+            | ConnectionTerminated
+            | ConnectionLimitReached
+            | TlsProtocolError
+            | TlsCertificateError
+            | TlsAlertReceived(_) => (Unavailable, Sent::No),
+            DnsTimeout | ConnectionTimeout => (Timeout, Sent::No),
+            ConnectionReadTimeout | ConnectionWriteTimeout | HttpResponseTimeout => {
+                (Timeout, Sent::Maybe)
+            }
+            HttpRequestMethodInvalid
+            | HttpRequestUriInvalid
+            | HttpRequestUriTooLong
+            | HttpRequestLengthRequired => (InvalidRequest, Sent::No),
+            HttpRequestBodySize(_)
+            | HttpRequestHeaderSectionSize(_)
+            | HttpRequestHeaderSize(_)
+            | HttpRequestTrailerSectionSize(_)
+            | HttpRequestTrailerSize(_)
+            | HttpResponseHeaderSectionSize(_)
+            | HttpResponseHeaderSize(_)
+            | HttpResponseBodySize(_)
+            | HttpResponseTrailerSectionSize(_)
+            | HttpResponseTrailerSize(_) => (TooLarge, Sent::Maybe),
+            _ => (UnknownOutcome, Sent::Maybe),
+        }
+    }
+
+    fn head(code: &wasip2::http::types::ErrorCode) -> Self {
+        let (kind, sent) = Self::outcome(code);
+        Self {
+            kind,
+            sent,
+            message: format!("{code:?}"),
+        }
+    }
+
+    fn incomplete(url: &str, why: &str, code: Option<&wasip2::http::types::ErrorCode>) -> Self {
+        // Wasmtime 50 can give only the debug text on a stream failure.
+        // It can refine the reason, never the retry decision.
+        let kind = match code.map(|c| Self::outcome(c).0) {
+            Some(FetchKind::Timeout) => FetchKind::Timeout,
+            Some(FetchKind::TooLarge) => FetchKind::TooLarge,
+            None if matches!(why, "connection read timeout" | "HTTP response timeout") => {
+                FetchKind::Timeout
+            }
+            _ => FetchKind::UnknownOutcome,
+        };
+        Self {
+            kind,
+            sent: Sent::Maybe,
+            message: format!("{url}: incomplete body: {why}"),
+        }
+    }
+}
+
 /// A response from [`fetch`] or [`fetch_all`].
 #[derive(Debug, Clone)]
 pub struct Fetched {
@@ -199,6 +335,8 @@ pub struct Fetched {
     /// The whole body, or its first `limit` bytes when it is longer (see
     /// [`fetch`]).
     pub body: Vec<u8>,
+    /// Reading stopped at the byte limit before confirming the end.
+    pub truncated: bool,
 }
 
 /// One request of a [`fetch_all`] batch: a GET with no headers and no body
@@ -254,8 +392,8 @@ impl<'a> FetchRequest<'a> {
 /// bytes (the rest is dropped unread, and the response still succeeds). A
 /// zero of either is the default of the other SDKs: [`DEFAULT_TIMEOUT`] and
 /// [`DEFAULT_LIMIT`].
-/// Errors are described as text (DNS, refused, timeout, ...), ready to log
-/// or record. A body that breaks before its end, and before the limit (the
+/// [`FetchError`] retains the diagnostic and says whether the request could
+/// have left the host. A body that breaks before its end, and before the limit (the
 /// connection closes short of its Content-Length or inside a chunk, a
 /// reset, a timeout between bytes), is an error starting
 /// `<url>: incomplete body:`, not the status with the bytes that came.
@@ -271,7 +409,7 @@ pub fn fetch(
     body: &[u8],
     timeout: std::time::Duration,
     limit: usize,
-) -> Result<Fetched, String> {
+) -> Result<Fetched, FetchError> {
     let request = FetchRequest {
         method,
         url,
@@ -281,7 +419,7 @@ pub fn fetch(
     fetch_all(&[request], timeout, limit)
         .into_iter()
         .next()
-        .unwrap_or_else(|| Err(format!("{url}: no answer")))
+        .unwrap_or_else(|| Err(FetchError::unknown(format!("{url}: no answer"))))
 }
 
 /// The `timeout` of [`fetch`] and [`fetch_all`] for a zero one.
@@ -315,7 +453,7 @@ pub fn fetch_all(
     requests: &[FetchRequest<'_>],
     timeout: std::time::Duration,
     limit: usize,
-) -> Vec<Result<Fetched, String>> {
+) -> Vec<Result<Fetched, FetchError>> {
     use wasip2::clocks::monotonic_clock;
     use wasip2::http::types::ErrorCode;
     use wasip2::io::poll::{Pollable, poll};
@@ -358,13 +496,13 @@ pub fn fetch_all(
         }
         for (i, outgoing) in started {
             match send_body(outgoing, requests[i].body) {
-                Sent::Yes => {}
-                Sent::Body(e) => {
+                BodyWrite::Finished => {}
+                BodyWrite::Body(e) => {
                     if let State::Head { sending, .. } = &mut states[i] {
                         *sending = Some(e);
                     }
                 }
-                Sent::Unfinished(e) => states[i] = State::Done(Err(e)),
+                BodyWrite::Unfinished(e) => states[i] = State::Done(Err(e)),
             }
         }
 
@@ -375,7 +513,7 @@ pub fn fetch_all(
             match *state {
                 State::Refused(tries) if tries < RETRIES => *state = State::Queued(tries + 1),
                 State::Refused(_) => {
-                    *state = State::Done(Err(format!("{:?}", ErrorCode::ConnectionLimitReached)));
+                    *state = State::Done(Err(FetchError::head(&ErrorCode::ConnectionLimitReached)));
                 }
                 _ => {}
             }
@@ -417,7 +555,7 @@ pub fn fetch_all(
         .into_iter()
         .map(|s| match s {
             State::Done(result) => result,
-            _ => Err("unfinished".to_owned()),
+            _ => Err(FetchError::unknown("unfinished".to_owned())),
         })
         .collect()
 }
@@ -459,7 +597,7 @@ enum State {
         #[allow(dead_code)]
         future: wasip2::http::types::FutureIncomingResponse,
     },
-    Done(Result<Fetched, String>),
+    Done(Result<Fetched, FetchError>),
 }
 
 impl State {
@@ -492,10 +630,32 @@ fn start(
         wasip2::http::types::FutureIncomingResponse,
         wasip2::http::types::OutgoingBody,
     ),
-    String,
+    FetchError,
 > {
-    use wasip2::http::outgoing_handler;
-    use wasip2::http::types::{OutgoingRequest, RequestOptions, Scheme};
+    use wasip2::http::{outgoing_handler, types::RequestOptions};
+    let (request, outgoing) = prepare(request).map_err(FetchError::invalid)?;
+    let options = RequestOptions::new();
+    let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+    let _ = options.set_connect_timeout(Some(nanos));
+    let _ = options.set_first_byte_timeout(Some(nanos));
+    let _ = options.set_between_bytes_timeout(Some(nanos));
+
+    let future = outgoing_handler::handle(request, Some(options)).map_err(|code| {
+        // A synchronous rejection did not create a response future.
+        let mut error = FetchError::head(&code);
+        error.sent = Sent::No;
+        if error.kind == FetchKind::UnknownOutcome {
+            error.kind = FetchKind::InvalidRequest;
+        }
+        error
+    })?;
+    Ok((future, outgoing))
+}
+
+fn prepare(
+    request: &FetchRequest<'_>,
+) -> Result<(wasip2::http::types::OutgoingRequest, OutgoingBody), String> {
+    use wasip2::http::types::{OutgoingRequest, Scheme};
 
     let FetchRequest {
         method,
@@ -562,27 +722,20 @@ fn start(
         .body()
         .map_err(|()| "request body unavailable".to_owned())?;
 
-    let options = RequestOptions::new();
-    let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-    let _ = options.set_connect_timeout(Some(nanos));
-    let _ = options.set_first_byte_timeout(Some(nanos));
-    let _ = options.set_between_bytes_timeout(Some(nanos));
-
-    let future = outgoing_handler::handle(request, Some(options)).map_err(|e| format!("{e:?}"))?;
-    Ok((future, outgoing))
+    Ok((request, outgoing))
 }
 
 /// How writing a request body went.
-enum Sent {
-    Yes,
+enum BodyWrite {
+    Finished,
     /// The body's stream failed: the response, when one comes, says more.
     Body(String),
     /// Written, but not finished: the request fails.
-    Unfinished(String),
+    Unfinished(FetchError),
 }
 
 /// Writes the request body and finishes it.
-fn send_body(outgoing: OutgoingBody, body: &[u8]) -> Sent {
+fn send_body(outgoing: OutgoingBody, body: &[u8]) -> BodyWrite {
     let mut sent = Ok(());
     if !body.is_empty() {
         match outgoing.write() {
@@ -592,13 +745,20 @@ fn send_body(outgoing: OutgoingBody, body: &[u8]) -> Sent {
                     .map_err(|e| e.to_string())
                     .and_then(|()| stream.flush().map_err(|e| e.to_string()));
             }
-            Err(()) => return Sent::Unfinished("request body unavailable".to_owned()),
+            Err(()) => {
+                return BodyWrite::Unfinished(FetchError::unknown(
+                    "request body unavailable".to_owned(),
+                ));
+            }
         }
     }
     match sent {
         Ok(()) => match OutgoingBody::finish(outgoing, None) {
-            Ok(()) => Sent::Yes,
-            Err(e) => Sent::Unfinished(format!("{e:?}")),
+            Ok(()) => BodyWrite::Finished,
+            Err(e) => BodyWrite::Unfinished(FetchError {
+                sent: Sent::Maybe,
+                ..FetchError::head(&e)
+            }),
         },
         // The body's stream closes when the request ends before the guest
         // is done with it: either it failed (refused, no connection), and
@@ -607,7 +767,7 @@ fn send_body(outgoing: OutgoingBody, body: &[u8]) -> Sent {
         // and that answer is the result.
         Err(e) => {
             drop(outgoing);
-            Sent::Body(e)
+            BodyWrite::Body(e)
         }
     }
 }
@@ -633,7 +793,7 @@ fn advance(state: &mut State, url: &str, limit: usize) {
                             Some(e) => format!("sending the body: {e}"),
                             None => "response already taken".to_owned(),
                         };
-                        *state = State::Done(Err(why));
+                        *state = State::Done(Err(FetchError::unknown(why)));
                         continue;
                     }
                     Ok(Err(ErrorCode::ConnectionLimitReached)) => {
@@ -641,7 +801,7 @@ fn advance(state: &mut State, url: &str, limit: usize) {
                         continue;
                     }
                     Ok(Err(code)) => {
-                        *state = State::Done(Err(format!("{code:?}")));
+                        *state = State::Done(Err(FetchError::head(&code)));
                         continue;
                     }
                     Ok(Ok(response)) => response,
@@ -653,20 +813,20 @@ fn advance(state: &mut State, url: &str, limit: usize) {
                 };
                 let Ok(incoming) = response.consume() else {
                     drop(response);
-                    *state = State::Done(Err(format!("{url}: response body already taken")));
+                    *state = State::Done(Err(FetchError::unknown(format!(
+                        "{url}: response body already taken"
+                    ))));
                     continue;
                 };
                 let Ok(stream) = incoming.stream() else {
                     drop(incoming);
                     drop(response);
-                    *state = State::Done(Err(format!(
+                    *state = State::Done(Err(FetchError::unknown(format!(
                         "{url}: incomplete body: its stream was already taken"
-                    )));
+                    ))));
                     continue;
                 };
-                let State::Head { future, .. } =
-                    std::mem::replace(state, State::Done(Err(String::new())))
-                else {
+                let State::Head { future, .. } = std::mem::replace(state, State::Queued(0)) else {
                     unreachable!("matched above")
                 };
                 *state = State::Body {
@@ -681,9 +841,12 @@ fn advance(state: &mut State, url: &str, limit: usize) {
             }
             State::Body { stream, body, .. } => {
                 let mut ended = false;
-                while body.len() < limit {
-                    let want = (limit - body.len()).min(65_536) as u64;
+                loop {
+                    // Probe for EOF without waiting past the byte limit.
+                    let full = body.len() == limit;
+                    let want = (limit - body.len()).clamp(1, 65_536) as u64;
                     match wasip2::io::streams::InputStream::read(stream, want) {
+                        Ok(_) | Err(StreamError::LastOperationFailed(_)) if full => break,
                         Ok(chunk) if chunk.is_empty() => return,
                         Ok(chunk) => body.extend_from_slice(&chunk),
                         Err(StreamError::Closed) => {
@@ -691,10 +854,13 @@ fn advance(state: &mut State, url: &str, limit: usize) {
                             break;
                         }
                         Err(StreamError::LastOperationFailed(e)) => {
-                            let why = http_error_code(&e)
+                            let code = http_error_code(&e);
+                            let why = code
+                                .as_ref()
                                 .map_or_else(|| e.to_debug_string(), |c| format!("{c:?}"));
                             drop(e);
-                            *state = State::Done(Err(format!("{url}: incomplete body: {why}")));
+                            *state =
+                                State::Done(Err(FetchError::incomplete(url, &why, code.as_ref())));
                             break;
                         }
                     }
@@ -709,6 +875,7 @@ fn advance(state: &mut State, url: &str, limit: usize) {
                 {
                     // At the limit: the rest is dropped unread.
                     let fetched = Fetched {
+                        truncated: true,
                         status: *status,
                         headers: std::mem::take(headers),
                         body: std::mem::take(body),
@@ -725,7 +892,7 @@ fn advance(state: &mut State, url: &str, limit: usize) {
                         body,
                         response,
                         future,
-                    } = std::mem::replace(state, State::Done(Err(String::new())))
+                    } = std::mem::replace(state, State::Queued(0))
                     else {
                         unreachable!("matched above")
                     };
@@ -750,14 +917,19 @@ fn advance(state: &mut State, url: &str, limit: usize) {
                 let Some(got) = trailers.get() else { return };
                 let result = match &got {
                     Ok(Ok(_)) => Ok(Fetched {
+                        truncated: false,
                         status: *status,
                         headers: std::mem::take(headers),
                         body: std::mem::take(body),
                     }),
-                    Ok(Err(code)) => Err(format!("{url}: incomplete body: {code:?}")),
-                    Err(()) => Err(format!(
-                        "{url}: incomplete body: its trailers were already taken"
+                    Ok(Err(code)) => Err(FetchError::incomplete(
+                        url,
+                        &format!("{code:?}"),
+                        Some(code),
                     )),
+                    Err(()) => Err(FetchError::unknown(format!(
+                        "{url}: incomplete body: its trailers were already taken"
+                    ))),
                 };
                 // Trailers received are the future's child: dropped first.
                 drop(got);
@@ -768,10 +940,219 @@ fn advance(state: &mut State, url: &str, limit: usize) {
     }
 }
 
+use crate::front::bindings::wasmkeep::actor::http_stream as stream;
+pub use stream::ServerEvent;
+
+/// A failed open or read. The byte count includes incomplete events.
+#[derive(Debug)]
+pub struct StreamError {
+    pub kind: FetchKind,
+    pub sent: Sent,
+    pub bytes_read: u32,
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?} after {} bytes (sent {:?})",
+            self.kind, self.bytes_read, self.sent
+        )
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+impl From<stream::Failure> for StreamError {
+    fn from(error: stream::Failure) -> Self {
+        use stream::Kind::*;
+        Self {
+            kind: match error.kind {
+                NotAllowed => FetchKind::NotAllowed,
+                Unavailable => FetchKind::Unavailable,
+                Timeout => FetchKind::Timeout,
+                UnknownOutcome => FetchKind::UnknownOutcome,
+                InvalidRequest => FetchKind::InvalidRequest,
+                TooLarge => FetchKind::TooLarge,
+            },
+            sent: match error.sent {
+                stream::Sent::No => Sent::No,
+                stream::Sent::Maybe => Sent::Maybe,
+            },
+            bytes_read: error.bytes_read,
+        }
+    }
+}
+
+/// A response head and a reader owned by this event. Drop to close early.
+#[derive(Debug)]
+pub struct Answer {
+    pub status: u16,
+    pub headers: crate::headers::Headers,
+    handle: Option<u64>,
+}
+
+/// Wait for the head. Zero selects 10 seconds per wait and 16 MiB total.
+/// Choose either [Answer::read] or [Answer::events] for the whole body.
+pub fn open(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: std::time::Duration,
+    limit: usize,
+) -> Result<Answer, StreamError> {
+    let headers: Vec<_> = headers
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let ms = if timeout.is_zero() {
+        0
+    } else {
+        u32::try_from(timeout.as_millis().max(1)).unwrap_or(u32::MAX)
+    };
+    let head = stream::open(
+        method,
+        url,
+        &headers,
+        body,
+        ms,
+        u32::try_from(limit).unwrap_or(u32::MAX),
+    )?;
+    Ok(Answer {
+        status: head.status,
+        headers: head.headers.into(),
+        handle: Some(head.handle),
+    })
+}
+
+impl Answer {
+    fn next_batch<T>(
+        &mut self,
+        read: impl FnOnce(u64) -> Result<Option<T>, stream::Failure>,
+    ) -> Result<Option<T>, StreamError> {
+        let Some(handle) = self.handle else {
+            return Ok(None);
+        };
+        let result = read(handle);
+        if !matches!(result, Ok(Some(_))) {
+            self.handle = None;
+        }
+        Ok(result?)
+    }
+
+    /// Up to 200 ms of bytes. An empty batch means idle. None means EOF.
+    pub fn read(&mut self) -> Result<Option<Vec<u8>>, StreamError> {
+        self.next_batch(stream::read)
+    }
+
+    /// One batch of complete events. The same idle and EOF rules apply.
+    pub fn events(&mut self) -> Result<Option<Vec<ServerEvent>>, StreamError> {
+        self.next_batch(stream::events)
+    }
+
+    /// Discard the unread body.
+    pub fn close(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            stream::close(handle);
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{NoBody, body_completed, read_checked};
     use wasip2::http::types::ErrorCode;
+
+    #[test]
+    fn fetch_outcomes() {
+        use wasip2::http::types::{
+            DnsErrorPayload, ErrorCode::*, FieldSizePayload, TlsAlertReceivedPayload,
+        };
+        let cases = [
+            DnsTimeout,
+            DnsError(DnsErrorPayload {
+                rcode: None,
+                info_code: None,
+            }),
+            DestinationNotFound,
+            DestinationUnavailable,
+            DestinationIpProhibited,
+            DestinationIpUnroutable,
+            ConnectionRefused,
+            ConnectionTerminated,
+            ConnectionTimeout,
+            ConnectionReadTimeout,
+            ConnectionWriteTimeout,
+            ConnectionLimitReached,
+            TlsProtocolError,
+            TlsCertificateError,
+            TlsAlertReceived(TlsAlertReceivedPayload {
+                alert_id: None,
+                alert_message: None,
+            }),
+            HttpRequestDenied,
+            HttpRequestLengthRequired,
+            HttpRequestBodySize(None),
+            HttpRequestMethodInvalid,
+            HttpRequestUriInvalid,
+            HttpRequestUriTooLong,
+            HttpRequestHeaderSectionSize(None),
+            HttpRequestHeaderSize(None),
+            HttpRequestTrailerSectionSize(None),
+            HttpRequestTrailerSize(FieldSizePayload {
+                field_name: None,
+                field_size: None,
+            }),
+            HttpResponseIncomplete,
+            HttpResponseHeaderSectionSize(None),
+            HttpResponseHeaderSize(FieldSizePayload {
+                field_name: None,
+                field_size: None,
+            }),
+            HttpResponseBodySize(None),
+            HttpResponseTrailerSectionSize(None),
+            HttpResponseTrailerSize(FieldSizePayload {
+                field_name: None,
+                field_size: None,
+            }),
+            HttpResponseTransferCoding(None),
+            HttpResponseContentCoding(None),
+            HttpResponseTimeout,
+            HttpUpgradeFailed,
+            HttpProtocolError,
+            LoopDetected,
+            ConfigurationError,
+            InternalError(None),
+        ];
+        let vectors = include_str!("fetch-vectors.txt");
+        assert_eq!(cases.len(), vectors.lines().count());
+        for (code, line) in cases.iter().zip(vectors.lines()) {
+            let e = super::FetchError::head(code);
+            let case = e
+                .message
+                .split("::")
+                .nth(1)
+                .unwrap()
+                .split('(')
+                .next()
+                .unwrap();
+            assert_eq!(
+                format!("{case} {:?} {:?}", e.kind, e.sent).to_lowercase(),
+                line.replace('-', "").to_lowercase()
+            );
+            assert_eq!(
+                super::FetchError::incomplete("url", "error", Some(code)).sent,
+                super::Sent::Maybe
+            );
+        }
+    }
 
     #[test]
     fn a_body_is_complete_only_if_its_trailers_report_no_error() {

@@ -443,9 +443,17 @@ impl ActorService {
                 deployed_config: std::sync::RwLock::new(config.config.clone()),
                 secrets: std::sync::RwLock::new(Arc::new(config.secrets.clone())),
                 connectors: {
+                    let mut policy = config.connect.clone().with_max_call(config.wall_per_event);
+                    if let Some(c) = &config.cluster {
+                        policy.cluster_bucket = Some(Arc::new(crate::connect::s3::ClusterBucket {
+                            store: Arc::clone(&c.store),
+                            prefix: c.prefix.clone(),
+                            identity: c.bucket_identity.clone(),
+                        }));
+                    }
                     let connectors = crate::connect::AppConnectors::new(
                         Arc::clone(&connect_labels),
-                        config.connect.clone().with_max_call(config.wall_per_event),
+                        policy,
                         config.connection_urls.clone(),
                     );
                     connectors.set_sealed(config.secrets.connections());

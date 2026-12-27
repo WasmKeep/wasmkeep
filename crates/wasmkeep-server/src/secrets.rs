@@ -637,6 +637,9 @@ pub fn valid_binding(name: &str) -> bool {
 /// as host (a Unix socket), any other parameter, a fragment, and a NUL or
 /// control character in any part after percent-decoding.
 ///
+/// An S3 URL has a key ID and a raw secret, one endpoint, a bucket,
+/// an optional prefix, a region and an optional addressing style.
+///
 /// The one parser shared by the command line (`secrets set`, a node's
 /// `--connection` file, `[dev] connections`) and the node.
 ///
@@ -658,6 +661,8 @@ pub enum ConnectionKind {
     Mysql,
     /// `nats://` (plain), `tls://` (TLS).
     Nats,
+    /// An external S3 bucket.
+    S3,
 }
 
 impl ConnectionKind {
@@ -669,6 +674,7 @@ impl ConnectionKind {
             Self::Redis => "redis",
             Self::Mysql => "mysql",
             Self::Nats => "nats",
+            Self::S3 => "s3",
         }
     }
 }
@@ -677,6 +683,7 @@ impl ConnectionKind {
 /// connector opens (ADR 0032, section 9). Its `Debug` shows no part of it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionUrl {
+    pub(crate) s3: Option<std::sync::Arc<crate::connect::s3::Target>>,
     /// The server's kind, from the scheme.
     pub kind: ConnectionKind,
     /// The user, percent-decoded. Empty for a Redis URL without one
@@ -693,7 +700,7 @@ pub struct ConnectionUrl {
     /// The database, percent-decoded; for Redis its index, `0` when the
     /// URL gives none; empty for NATS.
     pub database: String,
-    /// `sslmode=disable`, `redis://` or `nats://`: plain TCP. Every other
+    /// `sslmode=disable`, `redis://`, `s3+http://` or `nats://` use plain TCP. Every other
     /// PostgreSQL mode, `rediss://` and `tls://`, is TLS verified against
     /// the host's name.
     pub plain: bool,
@@ -748,13 +755,29 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         return parse_redis_url(binding, rest, false);
     } else if let Some(rest) = url.strip_prefix("mysql://") {
         return parse_mysql_url(binding, rest);
+    } else if url.starts_with("s3://") || url.starts_with("s3+http://") {
+        let target = crate::connect::s3::Target::parse(binding, url)?;
+        return Ok(ConnectionUrl {
+            kind: ConnectionKind::S3,
+            hosts: vec![Endpoint {
+                host: target.host.clone(),
+                port: target.port,
+            }],
+            plain: target.plain,
+            s3: Some(std::sync::Arc::new(target)),
+            user: String::new(),
+            password: String::new(),
+            database: String::new(),
+            application_name: None,
+            connect_timeout: None,
+        });
     } else if let Some(rest) = url.strip_prefix("nats://") {
         return parse_nats_url(binding, rest, true);
     } else if let Some(rest) = url.strip_prefix("tls://") {
         return parse_nats_url(binding, rest, false);
     } else {
         return Err(refuse(
-            "is not a postgres://, postgresql://, redis://, rediss://, mysql://, nats:// or \
+            "is not a postgres://, postgresql://, redis://, rediss://, mysql://, s3://, s3+http://, nats:// or \
              tls:// URL",
         ));
     };
@@ -844,6 +867,7 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         }
     }
     Ok(ConnectionUrl {
+        s3: None,
         kind: ConnectionKind::Postgres,
         user,
         password,
@@ -997,6 +1021,7 @@ fn parse_redis_url(binding: &str, rest: &str, plain: bool) -> Result<ConnectionU
     };
     let hosts = host_list(host, 6379, &refuse)?;
     Ok(ConnectionUrl {
+        s3: None,
         kind: ConnectionKind::Redis,
         user,
         password,
@@ -1090,6 +1115,7 @@ fn parse_mysql_url(binding: &str, rest: &str) -> Result<ConnectionUrl, SecretsEr
         seen.push(known);
     }
     Ok(ConnectionUrl {
+        s3: None,
         kind: ConnectionKind::Mysql,
         user,
         password,
@@ -1156,6 +1182,7 @@ fn parse_nats_url(binding: &str, rest: &str, plain: bool) -> Result<ConnectionUr
     };
     let hosts = host_list(host, 4222, &refuse)?;
     Ok(ConnectionUrl {
+        s3: None,
         kind: ConnectionKind::Nats,
         user,
         password,

@@ -21,10 +21,13 @@
 //! The sender follows `wasmtime_wasi_http::default_send_request` (Apache-2.0)
 //! for everything after the connection.
 
+pub(crate) mod http_stream;
+
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -563,6 +566,7 @@ pub(crate) fn guest_wasi_builder() -> wasmtime_wasi::WasiCtxBuilder {
 /// long as the actor stays resident.
 #[derive(Debug, Clone)]
 pub struct EgressHooks {
+    readers: Arc<Mutex<http_stream::Readers>>,
     pub(crate) replica_stop: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
     policy: Arc<EgressPolicy>,
     requests: Arc<tokio::sync::Semaphore>,
@@ -649,6 +653,7 @@ impl EgressHooks {
     pub fn new(policy: Arc<EgressPolicy>) -> Self {
         Self {
             policy,
+            readers: Arc::default(),
             replica_stop: None,
             requests: Arc::new(tokio::sync::Semaphore::new(PER_ACTOR_REQUESTS)),
             lookups: Arc::new(tokio::sync::Semaphore::new(PER_ACTOR_LOOKUPS)),
@@ -668,6 +673,10 @@ impl EgressHooks {
         // refused for permits that only look held. The connections close
         // as soon as their workers run, woken by the same end, so a
         // socket can briefly outlive its permit.
+        self.readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let held = std::mem::take(&mut open_requests(&self.open).held);
         self.events.send_modify(|n| *n = n.wrapping_add(1));
         drop(held);
@@ -687,6 +696,17 @@ impl EgressHooks {
         async move {
             let _ = events.wait_for(|n| *n != event).await;
         }
+    }
+
+    fn reserve(&self) -> Result<OpenRequest, tokio::sync::TryAcquireError> {
+        Arc::clone(&self.requests)
+            .try_acquire_owned()
+            .and_then(|mine| {
+                let app = Arc::clone(&self.policy.app.requests).try_acquire_owned()?;
+                let node = Arc::clone(&self.policy.limits.requests).try_acquire_owned()?;
+                Ok((mine, app, node))
+            })
+            .map(|permits| self.open(permits))
     }
 
     /// Records `permits` as held by a request open in this event.
@@ -746,23 +766,15 @@ impl WasiHttpHooks for EgressHooks {
     ) -> Box<dyn Future<Output = SendResult> + Send> {
         drop(fut);
         if crate::replica::stopped(self.replica_stop.as_ref()) {
-            return Box::new(async {
-                Err(Error::InternalError(Some("replication stopped".into())))
-            });
+            tracing::debug!("outbound request refused: replication stopped");
+            return Box::new(async { Err(Error::DestinationUnavailable) });
         }
         let policy = Arc::clone(&self.policy);
         // The store's, the app's and the node's budgets are taken now, in
         // that order, or the request fails at once; they are held until the
         // connection is done (the response body read or dropped, or the
         // event over), not just until the response head arrives.
-        let open = Arc::clone(&self.requests)
-            .try_acquire_owned()
-            .and_then(|mine| {
-                let app = Arc::clone(&policy.app.requests).try_acquire_owned()?;
-                let node = Arc::clone(&policy.limits.requests).try_acquire_owned()?;
-                Ok((mine, app, node))
-            })
-            .map(|permits| self.open(permits));
+        let open = self.reserve();
         let lookups = Arc::clone(&self.lookups);
         let sent_in = self.sent_in();
         // Both the wait for the head and the connection's worker end with
@@ -915,10 +927,86 @@ where
     Err(last)
 }
 
+// A fresh HTTP/1 connection per request. No pool, redirect or retry.
+// Observe the socket below TLS. A TLS write can fail after writing part
+// of a record. Only a positive socket write can put bytes on the wire.
+struct Observed<T> {
+    socket: T,
+    wrote: Arc<AtomicBool>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Observed<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Observed<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let n = ready!(Pin::new(&mut self.socket).poll_write(cx, buf))?;
+        if n > 0 {
+            self.wrote.store(true, Ordering::Relaxed);
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let n = ready!(Pin::new(&mut self.socket).poll_write_vectored(cx, bufs))?;
+        if n > 0 {
+            self.wrote.store(true, Ordering::Relaxed);
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+// The first-byte timer includes sending the request. The same task
+// drives both futures. Once it returns an error the socket is dropped.
+fn before_head(error: Error, wrote: bool) -> Error {
+    match error {
+        Error::ConnectionReadTimeout if !wrote => Error::ConnectionTimeout,
+        Error::Hyper(e) if e.is_timeout() => {
+            if wrote {
+                Error::HttpResponseTimeout
+            } else {
+                Error::ConnectionTimeout
+            }
+        }
+        Error::Hyper(_) if !wrote => Error::DestinationUnavailable,
+        // Keep Wasmtime's default for Hyper, even if a nested error
+        // would otherwise be downcast to a pre-send code.
+        Error::Hyper(_) => Error::HttpProtocolError,
+        other => other,
+    }
+}
+
 async fn send(
     policy: &EgressPolicy,
     lookups: &Arc<tokio::sync::Semaphore>,
-    mut req: ::http::Request<WasiBody>,
+    req: ::http::Request<WasiBody>,
     options: Option<RequestOptions>,
     sent_in: SentIn,
 ) -> Result<
@@ -947,6 +1035,11 @@ async fn send(
         return Err(Error::HttpRequestDenied);
     }
     let tcp = connect(policy, lookups, &host, port, connect_timeout).await?;
+    let wrote = Arc::new(AtomicBool::new(false));
+    let tcp = Observed {
+        socket: tcp,
+        wrote: Arc::clone(&wrote),
+    };
     let stream: Box<dyn Stream> = if use_tls {
         let connector = tokio_rustls::TlsConnector::from(policy.tls_config()?);
         let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -962,6 +1055,36 @@ async fn send(
     } else {
         Box::new(tcp)
     };
+    // Discard handshake traffic. Any further TLS traffic counts
+    // conservatively, even if it was only a control record.
+    wrote.store(false, Ordering::Relaxed);
+    exchange(
+        stream,
+        wrote,
+        req,
+        sent_in,
+        connect_timeout,
+        first_byte_timeout,
+        between_bytes_timeout,
+    )
+    .await
+}
+
+async fn exchange(
+    stream: Box<dyn Stream>,
+    wrote: Arc<AtomicBool>,
+    mut req: ::http::Request<WasiBody>,
+    sent_in: SentIn,
+    connect_timeout: Duration,
+    first_byte_timeout: Duration,
+    between_bytes_timeout: Duration,
+) -> Result<
+    (
+        ::http::Response<ResponseBody>,
+        impl Future<Output = Result<(), Error>> + Send + 'static,
+    ),
+    Error,
+> {
     let (mut sender, conn) = tokio::time::timeout(
         connect_timeout,
         hyper::client::conn::http1::Builder::new()
@@ -969,7 +1092,8 @@ async fn send(
             .handshake(TokioIo::new(stream)),
     )
     .await
-    .map_err(|_| Error::ConnectionTimeout)??;
+    .map_err(|_| Error::ConnectionTimeout)?
+    .map_err(|_| Error::DestinationUnavailable)?;
 
     // Origin form on the wire: the scheme and authority only go to proxies.
     *req.uri_mut() = ::http::Uri::builder()
@@ -1012,7 +1136,8 @@ async fn send(
             }
         }
     })
-    .await?;
+    .await
+    .map_err(|e| before_head(e, wrote.load(Ordering::Relaxed)))?;
     Ok((response, async move {
         let Some(conn) = conn.take() else {
             return Ok(());
@@ -1095,6 +1220,117 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code
 
     use super::*;
+
+    // Run the real Hyper driver against a socket with room for zero,
+    // one or all request bytes. No network or scheduling race.
+    #[tokio::test]
+    async fn a_first_byte_timeout_depends_on_socket_progress() {
+        use tokio::io::AsyncWriteExt as _;
+        for capacity in [0, 1, 4096] {
+            let (mut socket, _peer) = tokio::io::duplex(capacity.max(1));
+            if capacity == 0 {
+                socket.write_all(b"x").await.unwrap();
+            }
+            let wrote = Arc::default();
+            let stream = Box::new(Observed {
+                socket,
+                wrote: Arc::clone(&wrote),
+            });
+            let result = exchange(
+                stream,
+                wrote,
+                request_to("http://example.test/"),
+                EgressHooks::default().sent_in(),
+                DEFAULT_TIMEOUT,
+                Duration::from_millis(20),
+                DEFAULT_TIMEOUT,
+            )
+            .await
+            .err();
+            if capacity == 0 {
+                assert!(
+                    matches!(result, Some(Error::ConnectionTimeout)),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Some(Error::ConnectionReadTimeout)),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_socket_before_and_after_writing() {
+        use tokio::io::AsyncReadExt as _;
+        for bytes in [0, 1, 4096] {
+            let (socket, mut peer) = tokio::io::duplex(bytes.max(1));
+            let wrote = Arc::default();
+            let stream = Box::new(Observed {
+                socket,
+                wrote: Arc::clone(&wrote),
+            });
+            let request = exchange(
+                stream,
+                wrote,
+                request_to("http://example.test/"),
+                EgressHooks::default().sent_in(),
+                DEFAULT_TIMEOUT,
+                DEFAULT_TIMEOUT,
+                DEFAULT_TIMEOUT,
+            );
+            let close = async move {
+                if bytes > 0 {
+                    let mut seen = Vec::new();
+                    while seen.len() < bytes && !seen.ends_with(b"\r\n\r\n") {
+                        seen.push(peer.read_u8().await.unwrap());
+                    }
+                }
+                drop(peer);
+            };
+            let ((), result) = tokio::join!(biased; close, request);
+            let err = result.err().unwrap();
+            if bytes == 0 {
+                assert!(matches!(err, Error::DestinationUnavailable), "{err:?}");
+            } else {
+                assert!(matches!(err, Error::HttpProtocolError), "{err:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_failure_has_no_connection() {
+        let policy = EgressPolicy::default();
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let result = lookup(&policy, &budget, deadline, || {
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .await;
+        assert!(matches!(result, Err(Error::DnsError { .. })));
+    }
+
+    #[tokio::test]
+    async fn body_timeout_as_seen_by_wasi_io() {
+        use wasmtime_wasi::p2::{InputStream as _, StreamError};
+        let body = http_body_util::StreamBody::new(futures_util::stream::once(async {
+            Err::<http_body::Frame<Bytes>, _>(Error::ConnectionReadTimeout)
+        }))
+        .boxed_unsync();
+        let mut incoming = wasmtime_wasi_http::p2::body::HostIncomingBody::new(body);
+        let mut stream = incoming.take_stream().unwrap();
+        let Err(StreamError::LastOperationFailed(err)) = stream.read(1) else {
+            panic!("expected stream error")
+        };
+        // Wasmtime 50 stores Error here, while http-error-code
+        // downcasts to p2::ErrorCode. Verify its debug fallback.
+        assert!(
+            err.downcast_ref::<wasmtime_wasi_http::p2::bindings::http::types::ErrorCode>()
+                .is_none()
+        );
+        assert_eq!(format!("{err:?}"), "connection read timeout");
+    }
 
     thread_local! {
         /// Run on this thread by a request giving its permits back, between
@@ -1431,9 +1667,7 @@ mod tests {
                 .unwrap();
             let result = Pin::from(hooks.send_request(req, None, Box::new(async { Ok(()) }))).await;
             if batched {
-                assert!(
-                    matches!(result, Err(Error::InternalError(Some(message))) if message == "replication stopped")
-                );
+                assert!(matches!(result, Err(Error::DestinationUnavailable)));
             } else {
                 assert!(matches!(result, Err(Error::HttpRequestDenied)));
             }
