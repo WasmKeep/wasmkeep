@@ -712,6 +712,8 @@ fn two_apps_of_one_tenant_starting_together_keep_their_own_epochs() {
                     start.wait();
                     let name = format!("t/{app}");
                     let w = Witness::open_compared(&path, &name, Some(&epoch(app))).unwrap();
+                    // The store answers once both were compared.
+                    start.wait();
                     let id = w.id();
                     w.apply(segment(id, "counter/a", 1, 1), None).unwrap();
                 })
@@ -2408,6 +2410,28 @@ fn an_older_copy_is_set_aside_before_it_answers() {
     w.compare(&lease).unwrap();
     assert_eq!(w.id(), id);
     assert_eq!(w.node.state().store.entries().count(), 1);
+}
+
+/// A store that cannot be opened next, once.
+pub(super) static REFUSED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The older store is out of the way, and the disk gives no fresh one: nothing is
+/// answered, by the old one either, and the next try goes on from there.
+#[test]
+fn an_older_copy_answers_nothing_though_no_fresh_store_can_be_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(dir.path()).unwrap();
+    let w = Witness::open(&data, "t/shop").unwrap();
+    let id = w.id();
+    let lease = [Said { store: id, beat: 9 }];
+    *REFUSED.lock().unwrap() = Some(data.join("witness"));
+    assert!(w.compare(&lease).is_err());
+    assert!(!held(&w));
+    assert!(!data.join("witness").exists());
+    w.compare(&lease).unwrap();
+    assert!(w.id() != id && held(&w));
+    assert_eq!(w.says().1.older, [id]);
+    assert_eq!(set_aside_in(&data).unwrap().len(), 1);
 }
 
 /// Two apps in one process, the second one started late: the store it finds out is

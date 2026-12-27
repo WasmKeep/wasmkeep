@@ -343,6 +343,9 @@ pub(crate) struct NodeStore {
 #[derive(Debug)]
 struct State {
     store: Store<RealDisk>,
+    /// Where the store's directory is, if it was set aside and no fresh store could
+    /// be opened yet.
+    moved_to: Option<PathBuf>,
     receipts: BTreeMap<(u64, [u8; 32]), (String, Message)>,
     /// When each tenure (its prefixed actor and generation) last had a call
     /// in this process, kept for [`QUIET`]: what a waiting drain waits for.
@@ -409,14 +412,21 @@ impl NodeStore {
         let mut s = self.state();
         let old = s.store.id();
         let root = self.data.join("witness");
-        let name = format!("{OLDER}{}", beat::hex(old));
-        let mut aside = self.data.join(&name);
-        let mut n = 1;
-        while aside.exists() {
-            n += 1;
-            aside = self.data.join(format!("{name}-{n}"));
-        }
-        fs::rename(&root, &aside).map_err(io("setting aside", &root))?;
+        // Moved by a try before this one, which then failed.
+        let aside = match s.moved_to.take() {
+            Some(aside) => aside,
+            None => {
+                let name = format!("{OLDER}{}", beat::hex(old));
+                let mut aside = self.data.join(&name);
+                let mut n = 1;
+                while aside.exists() {
+                    n += 1;
+                    aside = self.data.join(format!("{name}-{n}"));
+                }
+                fs::rename(&root, &aside).map_err(io("setting aside", &root))?;
+                aside
+            }
+        };
         let fresh = File::open(&self.data)
             .and_then(|d| d.sync_all())
             .map_err(io("syncing", &self.data))
@@ -424,12 +434,10 @@ impl NodeStore {
         let mut store = match fresh {
             Ok(store) => store,
             Err(e) => {
-                // As it was, for the next try: what is in its place is what was
-                // just begun there.
-                let _ = fs::remove_dir_all(&root);
-                if fs::rename(&aside, &root).is_err() {
-                    s.store.close();
-                }
+                // Out of the way it is, and takes no work any more. The next try, or
+                // the next start, opens a fresh one.
+                s.store.close();
+                s.moved_to = Some(aside);
                 return Err(e);
             }
         };
@@ -519,6 +527,10 @@ impl NodeStore {
 
 /// Opens the store in `root`, which draws its id if it is new.
 fn fresh_store(root: PathBuf, fsync_ns: &Arc<AtomicU64>) -> Result<Store<RealDisk>, Error> {
+    #[cfg(test)]
+    if let Some(path) = tests::REFUSED.lock().unwrap().take_if(|p| **p == *root) {
+        return Err(Error::Disk(format!("{} is refused", path.display())));
+    }
     let disk = RealDisk::open(root, Arc::clone(fsync_ns))?;
     let mut id = [0; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
@@ -691,6 +703,7 @@ impl Witness {
                     }),
                     state: Mutex::new(State {
                         store,
+                        moved_to: None,
                         receipts: BTreeMap::new(),
                         calls: BTreeMap::new(),
                         quiet: BTreeMap::new(),
