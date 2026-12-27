@@ -893,6 +893,7 @@ impl Sealing {
             .peers
             .get()
             .map_or_else(Peers::default, |peers| peers());
+        self.known().standing.hears(&peers.seen);
         let asked = tokio::time::timeout(self.attempt * ATTEMPTS, self.ask(whole, met, peers));
         let (answer, key) = match asked.await {
             Ok(Ok(answers)) => answers,
@@ -1240,9 +1241,11 @@ impl Sealing {
                 encode(self.root.app())
             );
             let advice = format!(
-                "{right} do this on each of the nodes that saw a later one ({nodes}): stop it, \
-                 remove {file} under its data directory and start it. Then start this node again, \
-                 and any other that refuses the app: they remember what those said"
+                ". If the whole app was restored since, with `backup restore`, start this node \
+                 again: it remembers what those said before. If the line was written again on \
+                 purpose, and is right, do this on each of the nodes that saw a later one \
+                 ({nodes}): stop it, remove {file} under its data directory and start it. Then \
+                 start this node again, and any other that refuses the app"
             );
             (format!("live node {nodes}"), advice)
         };

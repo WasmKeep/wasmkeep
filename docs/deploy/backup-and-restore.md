@@ -315,6 +315,11 @@ the bucket does, encrypted, and the app's data keys, wrapped under the secrets
 key. The live bucket is not needed. **Keep the secrets key away from the archive,
 and for as long as the runs made under it**: without it, nothing opens them.
 
+**After a restore of the whole app,** a node may refuse it with `went-back`: the run is from
+before a change of the data key, or from before the app was encrypted, and a node that stopped
+later still said what it had seen of the app before. A node remembers what others said for as
+long as it runs. Start that node again.
+
 **The app's files are not encrypted**
 ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)), in the bucket or in a
 backup, nor are its assets, names, sizes and times. `create` says so when the app

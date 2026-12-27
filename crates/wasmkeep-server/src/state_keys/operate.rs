@@ -755,20 +755,13 @@ impl Operator {
                 Err(e) => Err(OperateError::MarkMayBeOff(e.to_string())),
             };
         };
-        let puts_back = async {
-            loop {
-                match self.keys.mark().await {
-                    Ok(()) => break Ok(()),
-                    // As long as there is time: nodes wait longer before they believe that the
-                    // mark is gone.
-                    Err(e) if began.elapsed() + MARK_AGAIN >= MARK_BACK_WITHIN => break Err(e),
-                    Err(_) => tokio::time::sleep(MARK_AGAIN).await,
-                }
-            }
-        };
-        let left = MARK_BACK_WITHIN.saturating_sub(began.elapsed());
-        let back = tokio::time::timeout(left, puts_back).await;
-        let back = back.unwrap_or_else(|_| Err(StateKeyError::Bucket("no answer".into())));
+        // Once whatever happens, however long the rest took: then for as long as there is time.
+        // Nodes wait longer before they believe that the mark is gone.
+        let mut back = self.keys.mark().await;
+        while back.is_err() && began.elapsed() + MARK_AGAIN < MARK_BACK_WITHIN {
+            tokio::time::sleep(MARK_AGAIN).await;
+            back = self.keys.mark().await;
+        }
         match (back, unmarked) {
             (Ok(()), Ok(())) => Err(why),
             // It is there now. What takes it off may still be on its way.

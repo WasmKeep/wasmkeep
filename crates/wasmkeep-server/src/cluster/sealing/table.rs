@@ -374,6 +374,11 @@ struct Life {
 }
 
 impl Life {
+    fn hears(&mut self, look: &Look) {
+        self.knows_better |= look.others.contains(&Other::KnowsBetter);
+        self.saw_a_line |= look.others.iter().any(|other| other.saw_a_line());
+    }
+
     /// After `look`: whether the node writes in the clear, by the one sentence. It may only
     /// if the floor is not marked; or if the line says "unused" and that is borne out, by a
     /// live node that serves the app by that line, or by its own process, which ran the app in
@@ -382,8 +387,7 @@ impl Life {
     /// And never where somebody saw more than what is there, or where what is there is nothing
     /// that anybody can go by.
     fn looks(&mut self, look: &Look, errors: &[StateKeyError]) -> bool {
-        self.knows_better |= look.others.contains(&Other::KnowsBetter);
-        self.saw_a_line |= look.others.iter().any(|other| other.saw_a_line());
+        self.hears(look);
         let marked = look.floor == Some(Marked::Sealed);
         let borne_out = self.ran || look.others.contains(&Other::Serving);
         let error = look.error.map(|n| &errors[n]);
@@ -462,14 +466,18 @@ impl Look {
             Found::Denied(_) => self.floor.unwrap_or(Marked::Never),
             _ => at_start,
         };
-        let states: Vec<_> = self.others.iter().map(|other| other.peers()).collect();
+        Some(say(line, floor, self.peers()))
+    }
+
+    fn peers(&self) -> Peers {
         let mut peers = Peers::default();
-        for (n, one) in states.into_iter().enumerate() {
+        for (n, other) in self.others.iter().enumerate() {
+            let one = other.peers();
             let named = |(line, _)| (line, format!("n{n}"));
             peers.seen.extend(one.seen.into_iter().map(named));
             peers.serving.extend(one.serving);
         }
-        Some(say(line, floor, peers))
+        peers
     }
 }
 
@@ -488,7 +496,10 @@ fn key() -> DataKey {
 fn goes_wrong(past: Past, looks: &[Look], errors: &[StateKeyError]) -> Option<String> {
     let (mut standing, mut life) = (past.standing(), past.life());
     for (n, look) in looks.iter().enumerate() {
+        // What the others say does not wait for the bucket.
+        standing.hears(&look.peers().seen);
         let Some(said) = look.said(errors) else {
+            life.hears(look);
             continue;
         };
         tell(&mut standing, look.epoch, look.at, said);
@@ -571,7 +582,10 @@ fn what_was_said_once_counts_at_the_next_look_too() {
     let denied = errors
         .iter()
         .position(|e| matches!(e, StateKeyError::Bucket(NoAnswer::Denied { .. })));
+    let no_answer = |e: &StateKeyError| matches!(e, StateKeyError::Bucket(NoAnswer::Failed(_)));
+    let no_answer = errors.iter().position(no_answer);
     let theres = [
+        (There::Unused, no_answer, true),
         (There::Nothing, None, false),
         (There::TheWordNone, None, false),
         (There::Unused, None, false),

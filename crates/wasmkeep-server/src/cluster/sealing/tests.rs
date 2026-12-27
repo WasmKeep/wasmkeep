@@ -1245,6 +1245,34 @@ async fn a_new_node_does_not_believe_less_than_a_live_one_saw() {
     app.node().gate(1).await.unwrap();
 }
 
+/// The bucket did not answer while another node said that it saw the app encrypted. That node
+/// is gone by the time it answers, with an older line that somebody put back: it was heard all
+/// the same.
+#[tokio::test]
+async fn what_a_node_said_during_an_outage_was_said() {
+    let app = App::sealed(Use::Unused).await;
+    let node = app.node();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let says = Arc::clone(&said);
+    node.ask_peers(Box::new(move || saw(says.lock().unwrap().clone())));
+    node.gate(1).await.unwrap();
+    assert_eq!(node.encrypts(), Some(false));
+
+    app.fault(Some(Fault::Down));
+    let later = (line(0, 0, Use::Sealed), "b".to_owned());
+    *said.lock().unwrap() = vec![later];
+    assert!(node.read(1, Need::Since).await.is_err());
+    said.lock().unwrap().clear();
+    app.fault(None);
+    again(&node, 1).await;
+    let why = refused(node.gate(1).await);
+    assert!(why.contains("live node b saw"), "{why}");
+    // Which of the two it is, nobody can tell from here.
+    for part in ["state-keys-seen/acme/shop", "`backup restore`"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+}
+
 /// `current` gone beside its keys is an error for a node that never saw it too,
 /// and stays one between epochs, where it asks for the line alone.
 #[tokio::test]

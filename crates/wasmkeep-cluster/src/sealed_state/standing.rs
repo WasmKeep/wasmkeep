@@ -513,7 +513,7 @@ impl<W: Clone + PartialEq> Standing<W> {
     /// What `answer` means, given what is known.
     #[must_use]
     pub fn judge(&self, answer: Answer<W>) -> Verdict<W> {
-        let heard = self.hears(&answer.peers.seen);
+        let heard = self.has_heard(&answer.peers.seen);
         let clear = self.may_write_in_the_clear(&answer, &heard);
         let Answer {
             line, floor, there, ..
@@ -579,8 +579,14 @@ impl<W: Clone + PartialEq> Standing<W> {
         }
     }
 
+    /// What live nodes say that they saw. As soon as it is known: whatever comes of asking the
+    /// bucket after it, it was said.
+    pub fn hears(&mut self, seen: &[(Current, String)]) {
+        self.heard = self.has_heard(seen);
+    }
+
     /// [`Self::heard`], and what live nodes say now.
-    fn hears(&self, seen: &[(Current, String)]) -> Vec<(Current, String)> {
+    fn has_heard(&self, seen: &[(Current, String)]) -> Vec<(Current, String)> {
         let mut heard = self.heard.clone();
         for (line, node) in seen {
             match heard.iter_mut().find(|(_, known)| known == node) {
