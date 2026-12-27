@@ -283,6 +283,43 @@ interface env {
     get: func(name: string) -> option<string>;
 }
 
+/// Authenticate a webhook before parsing its body. Actors and fronts can
+/// use this interface. It keeps no record of earlier deliveries.
+interface webhook {
+    /// The first two forms name the signature header.
+    variant format {
+        /// sha256= and 64 hex digits. Sign the raw body.
+        hex(string),
+        /// t=seconds,v1=hex. Sign the timestamp, a dot and the body.
+        timestamped(string),
+        /// Standard Webhooks. Sign id.timestamp.body with the decoded base64 key.
+        standard,
+    }
+
+    record verified {
+        /// The signed webhook-id for Standard Webhooks.
+        id: option<string>,
+        /// Signed Unix seconds for timestamped and standard.
+        timestamp: option<u64>,
+    }
+
+    /// For the log only. Return 401 without the reason.
+    enum reason {
+        no-signature,
+        malformed,
+        no-match,
+        too-old,
+        too-far-in-the-future,
+        bad-secret,
+    }
+
+    /// Check the raw body and all occurrences of the required headers.
+    /// Supply one to eight secrets. Any may match any of up to 16 tags.
+    /// The host checks signed Unix seconds against its clock. The default
+    /// tolerance is 300 seconds in either direction.
+    verify: func(body: list<u8>, headers: list<tuple<string, list<u8>>>, secrets: list<string>, scheme: format, tolerance: option<u32>) -> result<verified, reason>;
+}
+
 /// Files kept in the app's part of the bucket, or on the node's disk
 /// without one, in the caller's own namespace: an actor's, or the front's
 /// (docs/adr/0030-files-and-static-assets.md). No call names a namespace:
@@ -475,6 +512,7 @@ world actor-base {
 /// a component that calls none imports nothing from it.
 world actor-core {
     include actor-base;
+    import webhook;
     import blobs;
     import wasmkeep:connect/postgres@0.1.0;
     import wasmkeep:connect/redis@0.1.0;
@@ -604,6 +642,7 @@ world front-base {
 /// Its `self-address` is `{ tenant, class: "_front", name: "main" }`.
 world front-core {
     include front-base;
+    import webhook;
     import blobs;
     import wasmkeep:connect/postgres@0.1.0;
     import wasmkeep:connect/redis@0.1.0;

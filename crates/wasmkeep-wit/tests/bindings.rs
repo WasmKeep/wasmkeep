@@ -310,6 +310,12 @@ async fn counter_on_init_reaches_the_host() {
             .any(|i| i.starts_with("wasmkeep:actor/calls@")),
         "{imports:?}"
     );
+    assert!(
+        !imports
+            .iter()
+            .any(|i| i.starts_with("wasmkeep:actor/webhook@")),
+        "{imports:?}"
+    );
     // Nor `blobs` (ADR 0030): a component that does not use files imports
     // none, and links on a node with or without them.
     assert!(

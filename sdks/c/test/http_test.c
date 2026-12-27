@@ -178,7 +178,122 @@ static void check_headers(void) {
   puts("HTTP headers: passed");
 }
 
+/* The WIT host checks the signatures. Check that no field was lost and
+ * that the caller sees the host's exact answer. */
+static const char *vector[10];
+
+void actor_string_free(actor_string_t *s) { free(s->ptr); }
+
+bool wasmkeep_actor_webhook_verify(actor_list_u8_t *body, actor_list_tuple2_string_list_u8_t *headers,
+                                  actor_list_string_t *secrets, wasmkeep_actor_webhook_format_t *scheme,
+                                  uint32_t *tolerance, wasmkeep_actor_webhook_verified_t *out,
+                                  wasmkeep_actor_webhook_reason_t *err) {
+  const char *formats[] = {"hex", "timestamped", "standard"};
+  assert(strcmp(formats[scheme->tag], vector[1]) == 0);
+  if (scheme->tag != WASMKEEP_ACTOR_WEBHOOK_FORMAT_STANDARD) {
+    actor_string_t name = scheme->tag == WASMKEEP_ACTOR_WEBHOOK_FORMAT_HEX ? scheme->val.hex : scheme->val.timestamped;
+    assert(name.len == 5 && !memcmp(name.ptr, "x-sig", 5));
+  }
+  assert(body->len * 2 == strlen(vector[2]));
+  for (size_t i = 0; i < body->len; i++) {
+    unsigned byte;
+    assert(sscanf(vector[2] + i * 2, "%2x", &byte) == 1 && byte == body->ptr[i]);
+  }
+  char joined[4096] = "";
+  size_t n = 0;
+  for (size_t i = 0; i < headers->len; i++) {
+    actor_tuple2_string_list_u8_t h = headers->ptr[i];
+    n += snprintf(joined + n, sizeof joined - n, "%s%.*s:%.*s", i ? ";" : "", (int)h.f0.len, h.f0.ptr,
+                  (int)h.f1.len, h.f1.ptr);
+    assert(n < sizeof joined);
+  }
+  assert(!strcmp(joined, vector[3]));
+  n = 0;
+  for (size_t i = 0; i < secrets->len; i++) {
+    actor_string_t key = secrets->ptr[i];
+    n += snprintf(joined + n, sizeof joined - n, "%s%.*s", i ? ";" : "", (int)key.len, key.ptr);
+    assert(n < sizeof joined);
+  }
+  assert(!strcmp(joined, vector[4]));
+  assert(*vector[6] ? tolerance && *tolerance == strtoul(vector[6], NULL, 10) : !tolerance);
+  const char *reasons[] = {"no-signature", "malformed", "no-match", "too-old", "too-far-in-the-future", "bad-secret"};
+  for (size_t i = 0; i < sizeof reasons / sizeof *reasons; i++) {
+    if (!strcmp(reasons[i], vector[7])) {
+      *err = i;
+      return false;
+    }
+  }
+  assert(!strcmp("ok", vector[7]));
+  *out = (wasmkeep_actor_webhook_verified_t){0};
+  if (*vector[8]) {
+    out->id.is_some = true;
+    out->id.val = str(strdup(vector[8]));
+  }
+  out->timestamp.is_some = *vector[9] != 0;
+  out->timestamp.val = strtoull(vector[9], NULL, 10);
+  return true;
+}
+
+static void check_webhooks(void) {
+  FILE *file = fopen("../../../crates/wasmkeep-sdk/src/webhook/verify-vectors.txt", "r");
+  char line[4096];
+  assert(file && fgets(line, sizeof line, file));
+  while (fgets(line, sizeof line, file)) {
+    line[strcspn(line, "\n")] = 0;
+    char *next = line;
+    for (size_t i = 0; i < 10; i++) {
+      assert(next);
+      vector[i] = next;
+      next = strchr(next, '|');
+      if (next) *next++ = 0;
+    }
+    char body[128];
+    size_t len = strlen(vector[2]) / 2;
+    assert(len <= sizeof body);
+    for (size_t i = 0; i < len; i++) {
+      unsigned byte;
+      assert(sscanf(vector[2] + i * 2, "%2x", &byte) == 1);
+      body[i] = (char)byte;
+    }
+    char copy[4096];
+    strcpy(copy, vector[3]);
+    wasi_http_types_tuple2_field_name_field_value_t pairs[8];
+    request_state state = {0};
+    state.headers.ptr = pairs;
+    for (char *p = strtok(copy, ";"); p; p = strtok(NULL, ";")) {
+      char *value = strchr(p, ':');
+      assert(value && state.headers.len < 8);
+      *value++ = 0;
+      pairs[state.headers.len++] = header(p, value);
+    }
+    wk_request req = {.raw_ = &state};
+    wk_bytes keys[9];
+    size_t count = 0;
+    const char *key = vector[4];
+    do {
+      assert(count < 9);
+      size_t size = strcspn(key, ";");
+      keys[count++] = (wk_bytes){key, size};
+      key += size;
+    } while (*key++ == ';');
+    wk_webhook_format format = !strcmp(vector[1], "hex") ? WK_WEBHOOK_HEX :
+        !strcmp(vector[1], "standard") ? WK_WEBHOOK_STANDARD : WK_WEBHOOK_TIMESTAMPED;
+    uint32_t seconds = strtoul(vector[6], NULL, 10);
+    wk_webhook_verified got;
+    bool ok = wk_webhook_verify(&req, (wk_bytes){body, len}, keys, count, format, "x-sig",
+                                *vector[6] ? &seconds : NULL, &got);
+    assert(ok == !strcmp(vector[7], "ok"));
+    if (!ok) assert(!strcmp(wk_error_kind(), vector[7]));
+    assert(got.id.len == strlen(vector[8]) && (!got.id.len || !memcmp(got.id.ptr, vector[8], got.id.len)));
+    assert(got.has_timestamp == (*vector[9] != 0) && got.timestamp == strtoull(vector[9], NULL, 10));
+    wk_webhook_free(&got);
+  }
+  fclose(file);
+  puts("Webhook vectors: passed");
+}
+
 int main(void) {
+  check_webhooks();
   check_headers();
   for (unsigned empty = 0; empty < 2; empty++) {
     reset();

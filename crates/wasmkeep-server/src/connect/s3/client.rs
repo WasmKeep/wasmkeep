@@ -1,0 +1,625 @@
+//! One request at a time on a connection that the policy opened, and what is known of its
+//! outcome.
+//!
+//! hyper's connection is used without its pool, which would send a request again by itself on
+//! a new connection when a kept one turns out to be closed. The bytes that leave are counted
+//! instead: with none gone, nothing was asked, and the caller may try again.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+
+use bytes::{Bytes, BytesMut};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use http_body_util::{BodyExt as _, Full};
+use hyper::client::conn::http1;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
+
+use super::super::Failure;
+use super::super::policy::{ConnectFailure, ConnectPolicy, Gated};
+use super::answer::{self, Page};
+use super::key::Key;
+use super::sign::{self, Moment};
+use super::target::Target;
+use super::{Error, Info, MAX_BODY, MAX_ERROR, MAX_KEYS, MAX_LIST};
+
+/// Counts what was written to a socket.
+struct Counted<S> {
+    inner: S,
+    written: Arc<AtomicU64>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        // Before it is tried: one that fails half way may have sent a part.
+        self.written.fetch_add(1, Ordering::SeqCst);
+        let wrote = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if wrote.is_pending() {
+            self.written.fetch_sub(1, Ordering::SeqCst);
+        }
+        wrote
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Whether a request changes something. One that does not may always be sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    Reads,
+    Writes,
+}
+
+impl Effect {
+    /// It went out, and what became of it is not known.
+    fn unknown(self, why: &str) -> Error {
+        Error::Connect(match self {
+            Self::Reads => Failure::Unavailable(why.to_owned()),
+            Self::Writes => Failure::Unknown(why.to_owned()),
+        })
+    }
+}
+
+/// When a `put` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Condition<'a> {
+    Any,
+    /// Only where nothing is.
+    Absent,
+    /// Only over the object with this etag.
+    Etag(&'a str),
+}
+
+/// A request before it is signed.
+struct Ask {
+    method: Method,
+    path: String,
+    query: String,
+    headers: Vec<(&'static str, String)>,
+    body: Bytes,
+    effect: Effect,
+    /// How much of an answer that is a success is read.
+    most: usize,
+    deadline: Instant,
+    now: u64,
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+    /// Whether all of it was read, and the server keeps the connection.
+    kept: bool,
+}
+
+/// A connection to a binding's bucket. One request at a time; not used again once
+/// [`Self::reusable`] says no.
+pub(super) struct Connection {
+    target: Arc<Target>,
+    sender: http1::SendRequest<Full<Bytes>>,
+    written: Arc<AtomicU64>,
+    /// An answer was left half read, or a request half sent.
+    broken: bool,
+    /// Runs the connection, and ends with this.
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Connection {
+    /// Opens one, to an address that `policy` allows. Nothing that names the binding or its
+    /// bucket is in the error.
+    pub(super) async fn open(
+        target: Arc<Target>,
+        policy: &ConnectPolicy,
+        deadline: Instant,
+    ) -> Result<Self, ConnectFailure> {
+        let (host, port, plain) = (target.host.as_str(), target.port, target.plain);
+        let (socket, checked) = policy.connect(host, port, plain, deadline).await?;
+        let (socket, _armed) = Gated::new(socket, &checked);
+        if plain {
+            return Self::on(target, socket, deadline).await;
+        }
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|_| ConnectFailure::Tls)?;
+        let config = policy.tls_config().map_err(|_| ConnectFailure::Tls)?;
+        let shake = tokio_rustls::TlsConnector::from(config).connect(name, socket);
+        let socket = tokio::time::timeout_at(deadline, shake)
+            .await
+            .map_err(|_| ConnectFailure::Failed)?
+            .map_err(|_| ConnectFailure::Tls)?;
+        Self::on(target, socket, deadline).await
+    }
+
+    async fn on<S>(
+        target: Arc<Target>,
+        socket: S,
+        deadline: Instant,
+    ) -> Result<Self, ConnectFailure>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let written = Arc::new(AtomicU64::new(0));
+        let io = hyper_util::rt::TokioIo::new(Counted {
+            inner: socket,
+            written: Arc::clone(&written),
+        });
+        let (sender, connection) = tokio::time::timeout_at(deadline, http1::handshake(io))
+            .await
+            .map_err(|_| ConnectFailure::Failed)?
+            .map_err(|_| ConnectFailure::Failed)?;
+        let task = tokio::spawn(async move {
+            // Its error is the request's, which has it too.
+            let _ = connection.await;
+        });
+        Ok(Self {
+            target,
+            sender,
+            written,
+            broken: false,
+            task,
+        })
+    }
+
+    /// Whether another request may go out on it.
+    pub(super) fn reusable(&self) -> bool {
+        !self.broken && !self.sender.is_closed()
+    }
+
+    /// Sends a request, once, and reads its answer.
+    async fn send(&mut self, ask: Ask) -> Result<Answer, Error> {
+        let effect = ask.effect;
+        // A future is tried once even when its time is over.
+        if Instant::now() >= ask.deadline {
+            return Err(Error::unavailable("the request was not sent"));
+        }
+        let before = self.written.load(Ordering::SeqCst);
+        let deadline = ask.deadline;
+        self.broken = true;
+        let done = tokio::time::timeout_at(deadline, self.exchange(ask)).await;
+        let gone = self.written.load(Ordering::SeqCst) != before;
+        match done {
+            Ok(Ok(answer)) => {
+                self.broken = !answer.kept;
+                Ok(answer)
+            }
+            Ok(Err(Broke::Limit)) => Err(Error::Connect(Failure::TooLarge)),
+            Ok(Err(Broke::Refused(why))) => Err(Error::refused(why)),
+            _ if !gone => Err(Error::unavailable("the request was not sent")),
+            Ok(Err(Broke::Cut)) => Err(effect.unknown("the connection broke before the answer")),
+            Err(_) => Err(Error::Connect(Failure::Timeout)),
+        }
+    }
+
+    async fn exchange(&mut self, ask: Ask) -> Result<Answer, Broke> {
+        let (payload, now) = (sign::sha256(&ask.body), Moment::at(ask.now));
+        let mut headers = ask.headers;
+        headers.push(("host", self.target.authority()));
+        headers.push(("x-amz-content-sha256", payload.clone()));
+        headers.push(("x-amz-date", now.text().to_owned()));
+        headers.sort();
+        let authorization = sign::authorization(
+            &self.target,
+            &now,
+            &sign::Request {
+                method: ask.method.as_str(),
+                path: &ask.path,
+                query: &ask.query,
+                headers: &headers,
+                payload: &payload,
+            },
+        );
+        let refused = |_| Broke::Refused("a header of the request cannot be sent");
+        // A path that begins with two slashes is one here, not a host.
+        let path = if ask.query.is_empty() {
+            ask.path
+        } else {
+            format!("{}?{}", ask.path, ask.query)
+        };
+        let path = http::uri::PathAndQuery::try_from(path)
+            .map_err(|_| Broke::Refused("the key cannot be sent"))?;
+        let mut request = http::Request::new(Full::new(ask.body));
+        *request.method_mut() = ask.method;
+        *request.uri_mut() = http::Uri::from(path);
+        for (name, value) in &headers {
+            let value = HeaderValue::from_str(value).map_err(refused)?;
+            request.headers_mut().insert(*name, value);
+        }
+        let mut authorization = HeaderValue::try_from(authorization)
+            .map_err(|_| Broke::Refused("a header of the request cannot be sent"))?;
+        authorization.set_sensitive(true);
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, authorization);
+
+        self.sender.ready().await.map_err(|_| Broke::Cut)?;
+        let answer = self
+            .sender
+            .send_request(request)
+            .await
+            .map_err(|_| Broke::Cut)?;
+        let (head, mut body) = answer.into_parts();
+        // An error's text is cut, an object is refused; the length that is claimed for
+        // either is only a claim.
+        let success = head.status.is_success();
+        let most = if success { ask.most } else { MAX_ERROR };
+        // What a write is answered beside its success is not needed: it is written.
+        let wanted = success && ask.effect == Effect::Reads;
+        let claimed = hyper::body::Body::size_hint(&body).lower();
+        if wanted && claimed > u64::try_from(most).unwrap_or(u64::MAX) {
+            return Err(Broke::Limit);
+        }
+        let closes = text(&head.headers, &header::CONNECTION)
+            .is_some_and(|said| said.to_ascii_lowercase().contains("close"));
+        let mut kept = head.version == http::Version::HTTP_11 && !closes;
+        let mut read = BytesMut::new();
+        while let Some(frame) = body.frame().await {
+            let Ok(data) = frame.map_err(|_| Broke::Cut)?.into_data() else {
+                continue;
+            };
+            if read.len() + data.len() > most {
+                if wanted {
+                    return Err(Broke::Limit);
+                }
+                // The rest is not waited for.
+                kept = false;
+                break;
+            }
+            read.extend_from_slice(&data);
+        }
+        Ok(Answer {
+            status: head.status,
+            headers: head.headers,
+            body: read.freeze(),
+            kept,
+        })
+    }
+
+    fn key(&self, key: &str) -> Result<Key, Error> {
+        Key::under(&self.target.prefix, key).map_err(Error::refused)
+    }
+
+    fn ask(&self, method: Method, key: &Key, call: Call) -> Ask {
+        let reads = method == Method::GET || method == Method::HEAD;
+        Ask {
+            path: self.target.object_path(key),
+            query: String::new(),
+            headers: Vec::new(),
+            body: Bytes::new(),
+            effect: if reads { Effect::Reads } else { Effect::Writes },
+            most: MAX_ERROR,
+            deadline: call.deadline,
+            now: call.now,
+            method,
+        }
+    }
+
+    /// What the bucket keeps of an object; `None` if there is none.
+    pub(super) async fn head(&mut self, key: &str, call: Call) -> Result<Option<Info>, Error> {
+        let key = self.key(key)?;
+        let answer = self.send(self.ask(Method::HEAD, &key, call)).await?;
+        if answer.status == StatusCode::NOT_FOUND {
+            // It has no body, so this may be the bucket too.
+            return Ok(None);
+        }
+        let answer = self.success(answer, Effect::Reads)?;
+        let size = length(&answer.headers).ok_or_else(|| odd("it has no length"))?;
+        Ok(Some(info(&answer.headers, size)))
+    }
+
+    /// An object, or the part of it that begins at `range.0` and has `range.1` bytes at most.
+    /// `None` if there is none. A part that begins behind the end is empty.
+    pub(super) async fn get(
+        &mut self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        call: Call,
+    ) -> Result<Option<(Info, Bytes)>, Error> {
+        let key = self.key(key)?;
+        let mut ask = self.ask(Method::GET, &key, call);
+        ask.most = MAX_BODY;
+        if let Some((from, len)) = range {
+            let last = len
+                .checked_sub(1)
+                .and_then(|more| from.checked_add(more))
+                .ok_or_else(|| Error::refused("a range has 1 byte at least"))?;
+            if len > u64::try_from(MAX_BODY).unwrap_or(u64::MAX) {
+                return Err(Error::Connect(Failure::TooLarge));
+            }
+            ask.headers.push(("range", format!("bytes={from}-{last}")));
+        }
+        let answer = self.send(ask).await?;
+        match (answer.status, range) {
+            (StatusCode::NOT_FOUND, _) => {
+                if no_such_key(&answer) {
+                    return Ok(None);
+                }
+                Err(self.refusal(&answer, Effect::Reads))
+            }
+            (StatusCode::RANGE_NOT_SATISFIABLE, Some(_)) => {
+                // In a header, or in the document alone.
+                let said = content_range(&answer.headers).map(|(_, size)| size);
+                match said.or(answer::error(&answer.body).size) {
+                    Some(size) => Ok(Some((info(&answer.headers, size), Bytes::new()))),
+                    None => Err(self.refusal(&answer, Effect::Reads)),
+                }
+            }
+            (StatusCode::PARTIAL_CONTENT, Some((from, len))) => {
+                let said = content_range(&answer.headers);
+                let (Some(first), size) = said.ok_or_else(|| odd("it has no range"))? else {
+                    return Err(odd("it has no range"));
+                };
+                // It says which part this is: another one would be taken for the one asked.
+                let got = u64::try_from(answer.body.len()).unwrap_or(u64::MAX);
+                let end = from.checked_add(got).filter(|end| *end <= size);
+                if first != from || got > len || end.is_none() || (got < len && end != Some(size)) {
+                    return Err(odd("it is another range than was asked for"));
+                }
+                Ok(Some((info(&answer.headers, size), answer.body)))
+            }
+            // A server that does not know ranges sends all of it.
+            (StatusCode::OK, Some((from, len))) => {
+                let size = u64::try_from(answer.body.len()).unwrap_or(u64::MAX);
+                let clip = |at: u64| usize::try_from(at.min(size)).unwrap_or(usize::MAX);
+                let part = answer
+                    .body
+                    .slice(clip(from)..clip(from.saturating_add(len)));
+                Ok(Some((info(&answer.headers, size), part)))
+            }
+            (StatusCode::OK, None) => {
+                let size = u64::try_from(answer.body.len()).unwrap_or(u64::MAX);
+                Ok(Some((info(&answer.headers, size), answer.body)))
+            }
+            (status, _) if status.is_success() => Err(odd(
+                "it is neither the object nor the part that was asked for",
+            )),
+            _ => Err(self.refusal(&answer, Effect::Reads)),
+        }
+    }
+
+    /// Writes an object, and answers its etag if the bucket gave one.
+    ///
+    /// A server that does not know the condition and does not say so writes all the same: this
+    /// cannot be seen from its answer.
+    pub(super) async fn put(
+        &mut self,
+        key: &str,
+        body: Bytes,
+        content_type: &str,
+        condition: Condition<'_>,
+        call: Call,
+    ) -> Result<Option<String>, Error> {
+        let key = self.key(key)?;
+        if body.len() > MAX_BODY {
+            return Err(Error::Connect(Failure::TooLarge));
+        }
+        let mut ask = self.ask(Method::PUT, &key, call);
+        ask.body = body;
+        ask.headers.push(("content-type", content_type.to_owned()));
+        match condition {
+            Condition::Any => {}
+            Condition::Absent => ask.headers.push(("if-none-match", "*".to_owned())),
+            Condition::Etag(etag) => ask.headers.push(("if-match", etag.to_owned())),
+        }
+        let answer = self.send(ask).await?;
+        let asked = condition != Condition::Any;
+        match answer.status {
+            StatusCode::PRECONDITION_FAILED => return Err(Error::Conflict),
+            // The object with that etag is gone.
+            StatusCode::NOT_FOUND
+                if matches!(condition, Condition::Etag(_))
+                    && answer::error(&answer.body).code == "NoSuchKey" =>
+            {
+                return Err(Error::Conflict);
+            }
+            // AWS, when another write of this key ran at the same time: nothing was written.
+            StatusCode::CONFLICT
+                if asked
+                    && ["ConditionalRequestConflict", "OperationAborted"]
+                        .contains(&answer::error(&answer.body).code.as_str()) =>
+            {
+                return Err(Error::unavailable(
+                    "another write of this key was under way",
+                ));
+            }
+            _ => {}
+        }
+        let answer = self.success(answer, Effect::Writes)?;
+        Ok(text(&answer.headers, &header::ETAG))
+    }
+
+    /// Deletes an object. One that is not there is deleted.
+    pub(super) async fn delete(&mut self, key: &str, call: Call) -> Result<(), Error> {
+        let key = self.key(key)?;
+        let answer = self.send(self.ask(Method::DELETE, &key, call)).await?;
+        if answer.status == StatusCode::NOT_FOUND && no_such_key(&answer) {
+            return Ok(());
+        }
+        self.success(answer, Effect::Writes).map(drop)
+    }
+
+    /// The objects whose keys begin with `prefix`, in the order of their bytes, from the first
+    /// one after `after`. `limit` of 1 to 1,000.
+    pub(super) async fn list(
+        &mut self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+        call: Call,
+    ) -> Result<Page, Error> {
+        if !(1..=MAX_KEYS).contains(&limit) {
+            return Err(Error::refused("a page has 1 to 1,000 keys"));
+        }
+        let under = self.target.prefix.clone();
+        let (whole, after) = (
+            format!("{under}{prefix}"),
+            after.map(|after| format!("{under}{after}")),
+        );
+        let limit = limit.to_string();
+        let mut pairs = vec![
+            ("list-type", "2"),
+            // Without it a key with a control character is no XML.
+            ("encoding-type", "url"),
+            ("max-keys", limit.as_str()),
+            ("prefix", whole.as_str()),
+        ];
+        if let Some(after) = &after {
+            pairs.push(("start-after", after));
+        }
+        let ask = Ask {
+            method: Method::GET,
+            path: self.target.bucket_path(),
+            query: sign::query(&pairs),
+            headers: Vec::new(),
+            body: Bytes::new(),
+            effect: Effect::Reads,
+            most: MAX_LIST,
+            deadline: call.deadline,
+            now: call.now,
+        };
+        let answer = self.send(ask).await?;
+        let answer = self.success(answer, Effect::Reads)?;
+        let limit = limit.parse().unwrap_or(1);
+        let page = answer::page(&answer.body, &under, prefix, limit).map_err(odd)?;
+        // A server that does not take `start-after` would be asked for the same page for ever.
+        let from = after.as_deref().and_then(|a| a.get(under.len()..));
+        if let (Some(from), Some(first)) = (from, page.entries.first())
+            && first.key.as_str() <= from
+        {
+            return Err(odd("it does not begin after the key that was given"));
+        }
+        Ok(page)
+    }
+
+    /// An answer that is a success, or what the bucket refused.
+    fn success(&self, answer: Answer, effect: Effect) -> Result<Answer, Error> {
+        if answer.status.is_success() {
+            return Ok(answer);
+        }
+        Err(self.refusal(&answer, effect))
+    }
+
+    fn refusal(&self, answer: &Answer, effect: Effect) -> Error {
+        let status = answer.status;
+        let answer::Refusal { code, message, .. } = answer::error(&answer.body);
+        // The bucket's own word goes to the guest only as one.
+        let is_word =
+            (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric());
+        let code = if is_word { code } else { String::new() };
+        // Too much at once: not taken, so not done.
+        if status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::SERVICE_UNAVAILABLE && code == "SlowDown")
+        {
+            return Error::unavailable("the bucket asks for fewer requests");
+        }
+        // Not known whether it was done: 501 is a refusal.
+        if status == StatusCode::REQUEST_TIMEOUT
+            || (status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED)
+        {
+            return effect.unknown(&format!("the bucket answered {}", status.as_u16()));
+        }
+        let mut text: String = message
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(500)
+            .collect();
+        for part in [self.target.secret.reveal(), self.target.key_id.as_str()] {
+            text = text.replace(part, "[redacted]");
+        }
+        let code = match (code.is_empty(), status.is_redirection()) {
+            // Never followed: the signature is for this host.
+            (_, true) => "WrongRegionOrEndpoint".to_owned(),
+            (true, _) => format!("Status{}", status.as_u16()),
+            _ => code,
+        };
+        Error::Bucket {
+            status: status.as_u16(),
+            code,
+            text,
+        }
+    }
+}
+
+/// What a call brings beside its words.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Call {
+    pub(super) deadline: Instant,
+    /// Seconds since 1970: a signature is good for some minutes around it.
+    pub(super) now: u64,
+}
+
+/// Why an exchange has no answer.
+enum Broke {
+    Cut,
+    Limit,
+    Refused(&'static str),
+}
+
+/// Of a 404: no object, and not that there is no bucket. Without a document it is taken for
+/// the first.
+fn no_such_key(answer: &Answer) -> bool {
+    ["", "NoSuchKey"].contains(&answer::error(&answer.body).code.as_str())
+}
+
+/// An answer that is a success and cannot be one. Only of requests that change nothing.
+fn odd(why: &str) -> Error {
+    Error::Bucket {
+        status: 200,
+        code: "UnexpectedAnswer".to_owned(),
+        text: format!("the bucket's answer is not understood: {why}"),
+    }
+}
+
+fn text(headers: &HeaderMap, name: &header::HeaderName) -> Option<String> {
+    headers.get(name)?.to_str().ok().map(str::to_owned)
+}
+
+fn length(headers: &HeaderMap) -> Option<u64> {
+    text(headers, &header::CONTENT_LENGTH)?.parse().ok()
+}
+
+/// The first byte's place and the object's size: `bytes 5-9/20`, and of a range that is not
+/// there `bytes */20`.
+fn content_range(headers: &HeaderMap) -> Option<(Option<u64>, u64)> {
+    let said = text(headers, &header::CONTENT_RANGE)?;
+    let (range, size) = said.strip_prefix("bytes ")?.split_once('/')?;
+    let first = range
+        .split_once('-')
+        .and_then(|(first, _)| first.parse().ok());
+    Some((first, size.parse().ok()?))
+}
+
+fn info(headers: &HeaderMap, size: u64) -> Info {
+    Info {
+        size,
+        content_type: text(headers, &header::CONTENT_TYPE),
+        etag: text(headers, &header::ETAG),
+        modified_ms: text(headers, &header::LAST_MODIFIED).and_then(|t| answer::http_date(&t)),
+    }
+}

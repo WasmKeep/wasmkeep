@@ -1057,6 +1057,80 @@ const char *wk_request_header(wk_request *req, const char *name) {
   return NULL;
 }
 
+static bool webhook_failed(const char *kind) {
+  fail_with(kind, kind);
+  return false;
+}
+
+bool wk_webhook_verify(const wk_request *req, wk_bytes body, const wk_bytes *secrets, size_t count,
+                       wk_webhook_format format, const char *header, const uint32_t *tolerance,
+                       wk_webhook_verified *out) {
+  *out = (wk_webhook_verified){0};
+  actor_string_t keys[8];
+  if (!secrets || !count || count > 8) return webhook_failed("bad-secret");
+  for (size_t i = 0; i < count; i++) {
+    if (!secrets[i].ptr) return webhook_failed("bad-secret");
+    keys[i] = borrowed(secrets[i]);
+  }
+  actor_list_string_t list = {keys, count};
+  wasmkeep_actor_webhook_format_t scheme = {0};
+  switch (format) {
+    case WK_WEBHOOK_HEX:
+      scheme.tag = WASMKEEP_ACTOR_WEBHOOK_FORMAT_HEX;
+      scheme.val.hex = str(header ? header : "");
+      break;
+    case WK_WEBHOOK_TIMESTAMPED:
+      scheme.tag = WASMKEEP_ACTOR_WEBHOOK_FORMAT_TIMESTAMPED;
+      scheme.val.timestamped = str(header ? header : "");
+      break;
+    case WK_WEBHOOK_STANDARD:
+      scheme.tag = WASMKEEP_ACTOR_WEBHOOK_FORMAT_STANDARD;
+      break;
+    default: return webhook_failed("malformed");
+  }
+
+  const request_state *st = req->raw_;
+  actor_list_tuple2_string_list_u8_t fields = {NULL, st->headers.len};
+  if (fields.len && !(fields.ptr = calloc(fields.len, sizeof *fields.ptr))) abort();
+  for (size_t i = 0; i < fields.len; i++) {
+    const wasi_http_types_tuple2_field_name_field_value_t *h = &st->headers.ptr[i];
+    fields.ptr[i].f0 = h->f0;
+    fields.ptr[i].f1.ptr = h->f1.ptr;
+    fields.ptr[i].f1.len = h->f1.len;
+  }
+  actor_list_u8_t bytes = {(uint8_t *)body.ptr, body.len};
+  uint32_t seconds = tolerance ? *tolerance : 0;
+  wasmkeep_actor_webhook_verified_t result;
+  wasmkeep_actor_webhook_reason_t reason;
+  bool ok = wasmkeep_actor_webhook_verify(&bytes, &fields, &list, &scheme, tolerance ? &seconds : NULL,
+                                         &result, &reason);
+  free(fields.ptr);
+  if (!ok) {
+    switch (reason) {
+      case WASMKEEP_ACTOR_WEBHOOK_REASON_NO_SIGNATURE: return webhook_failed("no-signature");
+      case WASMKEEP_ACTOR_WEBHOOK_REASON_NO_MATCH: return webhook_failed("no-match");
+      case WASMKEEP_ACTOR_WEBHOOK_REASON_TOO_OLD: return webhook_failed("too-old");
+      case WASMKEEP_ACTOR_WEBHOOK_REASON_TOO_FAR_IN_THE_FUTURE: return webhook_failed("too-far-in-the-future");
+      case WASMKEEP_ACTOR_WEBHOOK_REASON_BAD_SECRET: return webhook_failed("bad-secret");
+      default: return webhook_failed("malformed");
+    }
+  }
+  if (result.id.is_some) out->id = viewed(&result.id.val);
+  if (result.timestamp.is_some) {
+    out->has_timestamp = true;
+    out->timestamp = result.timestamp.val;
+  }
+  return true;
+}
+
+void wk_webhook_free(wk_webhook_verified *verified) {
+  if (verified->id.ptr) {
+    actor_string_t id = borrowed(verified->id);
+    actor_string_free(&id);
+  }
+  *verified = (wk_webhook_verified){0};
+}
+
 /* What the request gave out ends with it. */
 static void free_request(request_state *st) {
   if (st->values)

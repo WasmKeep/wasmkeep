@@ -184,6 +184,11 @@ pub(super) fn actor_linker(runtime: &Runtime) -> Result<Linker<ActorHost>, Error
             .map_err(Error::linker)?;
         env::add_to_linker::<ActorHost, HasSelf<ActorHost>>(&mut linker, get)
             .map_err(Error::linker)?;
+        wasmkeep_wit::wasmkeep::actor::webhook::add_to_linker::<ActorHost, HasSelf<ActorHost>>(
+            &mut linker,
+            get,
+        )
+        .map_err(Error::linker)?;
         blobs::add_to_linker::<ActorHost, HasSelf<ActorHost>>(&mut linker, get)
             .map_err(Error::linker)?;
         // Connectors (ADR 0032): linked for every class; a component that

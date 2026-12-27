@@ -297,6 +297,25 @@ wk_bytes wk_request_body(wk_request *req);
  * handler returns, whatever is read after it. */
 const char *wk_request_header(wk_request *req, const char *name);
 
+/* Verify the raw body and every occurrence of the requested headers.
+ * Pass one to eight UTF-8 secrets. A NULL tolerance means 300 seconds.
+ * A failure sets wk_error_kind() for the log. Send a bare 401.
+ * On success call wk_webhook_free when done. Deduplicate IDs in the app. */
+typedef enum wk_webhook_format {
+  WK_WEBHOOK_HEX, WK_WEBHOOK_TIMESTAMPED, WK_WEBHOOK_STANDARD
+} wk_webhook_format;
+
+typedef struct wk_webhook_verified {
+  wk_bytes id; /* empty unless standard */
+  bool has_timestamp;
+  uint64_t timestamp;
+} wk_webhook_verified;
+
+bool wk_webhook_verify(const wk_request *req, wk_bytes body, const wk_bytes *secrets, size_t count,
+                       wk_webhook_format format, const char *header, const uint32_t *tolerance,
+                       wk_webhook_verified *out);
+void wk_webhook_free(wk_webhook_verified *verified);
+
 typedef enum wk_origin {
   WK_FROM_OUTSIDE, /* a client, or anything that the node does not vouch for */
   WK_FROM_FRONT,   /* the app's front */

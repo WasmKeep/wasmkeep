@@ -340,3 +340,65 @@ async fn marked_bad_signature_warns_once_even_when_routing_stops_early() {
         assert_eq!(logged.lines().count(), 1, "{logged}");
     }
 }
+
+/// Go through the real component and linker without opening a listener.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shop_checks_webhooks_before_saving_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = crate::test_runtime();
+    let wasm = admission_tests::guests::build_guest("../../examples/shop", "shop");
+    let component = runtime.compile(&wasm).unwrap();
+    let mut config = ActorConfig::new(dir.path());
+    config
+        .env
+        .extend("shop", [("HOOK_SECRET".into(), "test-only".into())].into());
+    let service =
+        ActorService::new(runtime, config, vec![("shop".into(), component, wasm)]).unwrap();
+    let caller = Caller::Actor(
+        ActorAddress::new("default", "shop", "sender").unwrap(),
+        None,
+        None,
+    );
+    let target = ActorAddress::new("default", "shop", "inbox").unwrap();
+    let send = async |method: &str, path: &str, headers, body: &[u8]| {
+        let request = CallRequest {
+            method: method.into(),
+            path: path.into(),
+            headers,
+            body: body.to_vec(),
+        };
+        Arc::clone(&service.inner)
+            .call(
+                &caller,
+                &Chain::default(),
+                target.clone(),
+                request,
+                Duration::from_secs(10),
+                &BodyBudget::one(),
+            )
+            .await
+            .unwrap()
+    };
+    let body = b"{ \"id\": \"e1\", \"type\": \"paid\" }\n";
+    let tag = "sha256=cbd79e16609fd0616bf75d61ae448a4debdbf1278ee6900e03c7ba7d94c05edf";
+    let header = ("x-signature".to_owned(), tag.to_owned());
+    for (headers, data) in [
+        (vec![], body.as_slice()),
+        (vec![header.clone(), header.clone()], body),
+        (vec![header.clone()], body.trim_ascii_end()),
+    ] {
+        let r = send("POST", "/webhook", headers, data).await;
+        assert_eq!(r.status, 401);
+        assert!(r.body.is_empty());
+    }
+    assert_eq!(send("GET", "/count", vec![], b"").await.body, b"0");
+    for _ in 0..2 {
+        assert_eq!(
+            send("POST", "/webhook", vec![header.clone()], body)
+                .await
+                .status,
+            200
+        );
+    }
+    assert_eq!(send("GET", "/count", vec![], b"").await.body, b"1");
+}

@@ -296,6 +296,7 @@ deploy, and Prometheus and Grafana on the same cluster;
   HTTP, a reminder tool on an alarm), [jobs](examples/jobs) (the SDK's
   [key-value and queue](docs/kv-and-queues.md) patterns, with its clients in every SDK),
   [sharded KV](examples/sharded-kv) (split and merge ranges under writes),
+  [shop](examples/shop) ([calling outside APIs](docs/apis-outside.md) from an alarm),
   [orders in PostgreSQL](examples/pg) (a connection binding, writes keyed to be safe to
   retry; also [in TypeScript](examples/ts-pg)),
   [Redis and Valkey](examples/redis) (a connection binding, commands, pipelines and atomic

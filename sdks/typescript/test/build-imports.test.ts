@@ -38,6 +38,7 @@ function imports(fixture: string, world: string, engine: string): string[] {
   }
 }
 
+const WEBHOOK = "wasmkeep:actor/webhook@0.2.0";
 const BLOBS = "wasmkeep:actor/blobs@0.2.0";
 const POSTGRES = "wasmkeep:connect/postgres@0.1.0";
 const REDIS = "wasmkeep:connect/redis@0.1.0";
@@ -51,6 +52,10 @@ const connects = (got: string[]) => got.some((i) => i.startsWith(CONNECT));
 // bundles use the main entries (`@wasmkeep/sdk`, `@wasmkeep/sdk/front`), so
 // they also show that neither re-exports the connector (`@wasmkeep/sdk/pg`).
 for (const engine of ["quickjs", "starlingmonkey"]) {
+  test(`a webhook front on ${engine} imports the verifier`, () => {
+    const got = imports("webhook-front.js", "front", engine);
+    assert(got.includes(WEBHOOK), got.join(", "));
+  });
   for (const [fixture, world] of [
     ["plain-actor.js", "actor"],
     ["plain-front.js", "front"],
@@ -60,6 +65,7 @@ for (const engine of ["quickjs", "starlingmonkey"]) {
     test(`${fixture} on ${engine} imports no blobs and no connector`, () => {
       const got = imports(fixture, world, engine);
       assert(got.some((i) => i.startsWith("wasi:http/")), got.join(", "));
+      assert(!got.includes(WEBHOOK), got.join(", "));
       assert(!got.includes(BLOBS), got.join(", "));
       assert(!connects(got), got.join(", "));
     });

@@ -42,6 +42,9 @@ pub(crate) mod pg_tx;
 pub mod policy;
 pub(crate) mod pool;
 mod redis;
+// Not called yet: the binding and the interface come after its review.
+#[cfg_attr(not(test), allow(dead_code))]
+mod s3;
 pub(crate) mod server_error;
 mod sql;
 mod wire;

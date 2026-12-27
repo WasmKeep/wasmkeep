@@ -82,6 +82,7 @@ try {
           b.onResolve({ filter: /^wasmkeep:actor\/alarms@/ }, () => ({ path: join(root, "test", "room-alarms-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:actor\/websockets@/ }, () => ({ path: join(root, "test", "sockets-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:actor\/storage@/ }, () => ({ path: join(root, "test", "directory-storage-stub.ts") }));
+          b.onResolve({ filter: /^wasmkeep:actor\/webhook@/ }, () => ({ path: join(root, "test", "webhook-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:actor\/blobs@/ }, () => ({ path: join(root, "test", "blobs-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:connect\/postgres@/ }, () => ({ path: join(root, "test", "pg-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:connect\/redis@/ }, () => ({ path: join(root, "test", "redis-stub.ts") }));

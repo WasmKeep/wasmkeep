@@ -21,6 +21,7 @@
 - [Concepts](concepts.md)
 - [Current limits and compatibility](limitations.md)
 - [What saved means](what-saved-means.md)
+- [Calling outside APIs](apis-outside.md)
 - [Designing for hot actors](designing-for-hot-actors.md)
 - [Running a cluster](cluster.md)
   - [Deploying to a cluster](cluster-deploying.md)
