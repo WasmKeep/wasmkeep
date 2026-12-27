@@ -24,9 +24,6 @@
   writes, deletes, listings and signed links. Conditional writes and
   signed uploads each require a provider check and an explicit opt-in.
 
-- [Workflows with named steps](../named-steps.md) have a Rust engine
-  and [order handler](../../examples/order-steps) to build from source.
-
 - [Workflows with named steps](../named-steps.md) use one engine,
   `workflow.wasm`. Write the handler in Rust, Python, Go, C or Zig.
   The engine saves each result and the next step with its alarm.
