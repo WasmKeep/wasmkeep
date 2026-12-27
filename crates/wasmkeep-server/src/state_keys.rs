@@ -699,8 +699,23 @@ impl StateKeys {
     /// slashes around it are ignored).
     #[must_use]
     pub fn new(store: Arc<dyn ObjectStore>, prefix: &str, tenant: &str, app: &str) -> Self {
+        let store = crate::counted_store::for_app(store, prefix, tenant, app);
+        Self::with_store(store, prefix, tenant, app)
+    }
+
+    /// The cluster or app store already counts usage.
+    pub(crate) fn on_app_store(
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        tenant: &str,
+        app: &str,
+    ) -> Self {
+        Self::with_store(crate::counted_store::nested(store), prefix, tenant, app)
+    }
+
+    fn with_store(store: Arc<dyn ObjectStore>, prefix: &str, tenant: &str, app: &str) -> Self {
         Self {
-            store: crate::counted_store::counted(store),
+            store,
             prefix: prefix.trim_matches('/').to_owned(),
             tenant: tenant.to_owned(),
             app: app.to_owned(),

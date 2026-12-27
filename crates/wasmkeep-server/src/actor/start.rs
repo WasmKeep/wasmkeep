@@ -150,6 +150,8 @@ impl ActorService {
         let factory_cluster = cluster.clone();
         // Its work is recorded under its app (ADR 0038, section 9).
         let app_labels = crate::metrics::app_labels(root.tenant(), root.app());
+        let usage = crate::metrics::usage::usage(root.tenant(), root.app());
+        let factory_usage = Arc::clone(&usage);
         let connect_labels = Arc::clone(&app_labels);
         let factory_app_labels = Arc::clone(&app_labels);
         let app_name: Arc<str> = Arc::from(format!("{}/{}", root.tenant(), root.app()));
@@ -170,7 +172,8 @@ impl ActorService {
         storage_config.max_statement_time =
             storage_config.max_statement_time.min(config.wall_per_event);
         let data_dir = storage_config.data_dir.clone();
-        let storage = Storage::new(storage_config, crate::state_dir(&root));
+        let storage = Storage::new(storage_config, crate::state_dir(&root))
+            .with_sql_counter(Arc::clone(&usage.sql_ns));
         crate::scratch::sweep(&storage.scratch_dir());
         let factory_classes = Arc::clone(&classes);
         let codeless: Arc<classes::Codeless> = Arc::default();
@@ -264,6 +267,7 @@ impl ActorService {
                 let factory_moves = Arc::clone(&factory_moves_outer);
                 let factory_epoch = Arc::clone(&factory_epoch);
                 let factory_app_labels = Arc::clone(&factory_app_labels);
+                let usage = Arc::clone(&factory_usage);
                 let factory_app_name = Arc::clone(&factory_app_name);
                 async move {
                     let class = class.ok_or_else(|| -> BoxError {
@@ -281,6 +285,7 @@ impl ActorService {
                         epoch: factory_epoch,
                         incarnation: None,
                         uncounted_here: None,
+                        usage,
                         app_labels: Arc::clone(&factory_app_labels),
                         app_name: Arc::clone(&factory_app_name),
                         class,
@@ -318,6 +323,7 @@ impl ActorService {
             },
             ActorState::before_drop,
         );
+        mailboxes.count_residence(Arc::clone(&usage.residence));
         let timing_labels = Arc::clone(&app_labels);
         mailboxes.observe_jobs(move |address, state, timing| {
             if let Some(state) = state {
@@ -407,6 +413,7 @@ impl ActorService {
                 blobs,
                 assets: std::sync::RwLock::new(assets),
                 app_labels,
+                usage: Arc::clone(&usage),
                 app_name,
                 _shares: shares,
                 witness,
@@ -444,6 +451,7 @@ impl ActorService {
                 secrets: std::sync::RwLock::new(Arc::new(config.secrets.clone())),
                 connectors: {
                     let mut policy = config.connect.clone().with_max_call(config.wall_per_event);
+                    policy.usage = Some(Arc::clone(&usage));
                     if let Some(c) = &config.cluster {
                         policy.cluster_bucket = Some(Arc::new(crate::connect::s3::ClusterBucket {
                             store: Arc::clone(&c.store),

@@ -2,6 +2,7 @@
 //! running it through the actor's mailbox.
 
 use super::*;
+use crate::metrics::usage::CountBody;
 
 /// What to do with a request another node holds ([`ActorService::hold`]).
 pub(super) enum Held {
@@ -133,9 +134,9 @@ fn strip_outside_headers(headers: &mut hyper::HeaderMap) {
 
 impl ActorService {
     /// Count each refusal once, including upgrades and standalone servers.
-    pub(super) fn refuse_unverified_marker(
+    pub(super) fn refuse_unverified_marker<B>(
         &self,
-        req: &Request<Incoming>,
+        req: &Request<B>,
     ) -> Response<HyperOutgoingBody> {
         crate::metrics::inc(&crate::metrics::METRICS.unverified_markers_refused);
         match &self.inner.cluster {
@@ -150,7 +151,17 @@ impl ActorService {
         &self,
         class: &str,
         name: &str,
-        mut req: Request<Incoming>,
+        req: Request<Incoming>,
+    ) -> Response<HyperOutgoingBody> {
+        self.handle_routed(class, name, req.map(|b| CountBody::new(b, None)))
+            .await
+    }
+
+    pub(crate) async fn handle_routed(
+        &self,
+        class: &str,
+        name: &str,
+        mut req: Request<CountBody<Incoming>>,
     ) -> Response<HyperOutgoingBody> {
         // Only `actors.call` says which actor is calling: locally, or from
         // another node of the cluster proving it with the cluster secret
@@ -537,10 +548,10 @@ impl ActorService {
         &self,
         cluster: &crate::cluster::Cluster,
         address: &ActorAddress,
-        req: Request<Incoming>,
+        req: Request<CountBody<Incoming>>,
         chain: &Chain,
         outside: bool,
-    ) -> Result<Response<HyperOutgoingBody>, Box<Request<Incoming>>> {
+    ) -> Result<Response<HyperOutgoingBody>, Box<Request<CountBody<Incoming>>>> {
         use crate::cluster::{Choice, Hop};
         let app = &self.inner.app_labels;
         // The forward's proof needs the client's address (ADR 0038).

@@ -267,3 +267,22 @@ fn an_entry_has_one_spelling_on_a_manifest_line() {
         assert_eq!(entry.is_canonical(text), canonical, "{text}");
     }
 }
+
+#[tokio::test]
+async fn connector_usage_counts_only_bytes_the_socket_took() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (app, size) in [("shop", 3), ("blog", 5)] {
+        let usage = crate::metrics::usage::usage("t", app);
+        let mut policy = ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()]);
+        policy.usage = Some(Arc::clone(&usage));
+        let checked = Checked::under(&policy, "127.0.0.1:5432".parse().unwrap(), true);
+        let (socket, mut peer) = tokio::io::duplex(32);
+        let (mut socket, _) = Gated::new(socket, &checked);
+        socket.write_all(&vec![1; size]).await.unwrap();
+        peer.write_all(&vec![2; size + 1]).await.unwrap();
+        socket.read_exact(&mut vec![0; size + 1]).await.unwrap();
+        assert_eq!(usage.connector.sent.load(Relaxed), size as u64);
+        assert_eq!(usage.connector.received.load(Relaxed), size as u64 + 1);
+    }
+}

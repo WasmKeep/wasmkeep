@@ -14,6 +14,11 @@
 
 ### Added
 
+- [Live app usage](../monitoring.md#live-app-usage) on the metrics page.
+  Each tenant and app has counters for outside requests, guest and SQLite
+  time, resident actor-seconds, bucket operations and bytes transferred.
+  The counters reset when the process restarts.
+
 - [Stream an HTTP answer](../reference/api.md#stream-an-answer) in all six
   SDKs. Read bytes or complete server-sent events in groups of up to
   200 ms. A failed read reports the kind, whether the request may have

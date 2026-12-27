@@ -1,6 +1,6 @@
 //! Per-store guest CPU accounting and the epoch ticker that enforces it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -83,6 +83,7 @@ const SHORT_CPU_SEGMENT: Duration = Duration::from_micros(50);
 ///   segments never switch the event back to wall-only mode.
 #[derive(Debug)]
 struct Meter {
+    total_ns: Option<Arc<AtomicU64>>,
     used: Duration,
     running: Option<Segment>,
     /// The next segment follows an epoch check.
@@ -106,6 +107,7 @@ struct Segment {
 impl Meter {
     fn new(tick: Duration) -> Self {
         Self {
+            total_ns: None,
             used: Duration::ZERO,
             running: None,
             precise_next: false,
@@ -133,7 +135,14 @@ impl Meter {
             if segment.cpu.is_none() && wall.saturating_duration_since(segment.wall) > self.long {
                 self.precise_rest = true;
             }
-            self.used += self.charge(segment, wall, cpu);
+            let charge = self.charge(segment, wall, cpu);
+            self.used += charge;
+            if let Some(total) = &self.total_ns {
+                total.fetch_add(
+                    u64::try_from(charge.as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
         }
     }
 
@@ -216,8 +225,12 @@ pub(crate) fn install<T: 'static>(
     budget: Duration,
     tick: Duration,
     execution: Execution,
+    total_ns: Option<Arc<AtomicU64>>,
 ) -> CpuMeter {
-    let meter = Arc::new(Mutex::new(Meter::new(tick)));
+    let meter = Arc::new(Mutex::new(Meter {
+        total_ns,
+        ..Meter::new(tick)
+    }));
     let handle = CpuMeter {
         meter: Arc::clone(&meter),
         fuel_enabled: store.get_fuel().is_ok(),
@@ -308,6 +321,8 @@ mod tests {
     fn meter_counts_only_guest_time() {
         let t0 = Instant::now();
         let mut m = Meter::new(ms(100)); // a cap that does not interfere
+        let total = Arc::new(AtomicU64::new(0));
+        m.total_ns = Some(Arc::clone(&total));
         let no_cpu = || unreachable!("short segments use the wall clock");
         m.enter_guest(t0, no_cpu);
         m.leave_guest(t0 + ms(10), no_cpu); // 10 ms guest
@@ -315,6 +330,8 @@ mod tests {
         assert_eq!(m.total(t0 + ms(505), no_cpu), ms(15));
         m.leave_guest(t0 + ms(520), no_cpu);
         assert_eq!(m.total(t0 + ms(9_000), no_cpu), ms(30));
+        m.reset();
+        assert_eq!(total.load(Ordering::Relaxed), 30_000_000);
     }
 
     #[test]

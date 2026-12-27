@@ -456,6 +456,64 @@ Not there yet: traps by reason
 (`wasmkeep_events_total{outcome="failed"}` and
 `wasmkeep_cpu_budget_exceeded_total` cover them for now).
 
+### Live app usage
+
+Each configured app has these counters from the first scrape. They start again
+when the process restarts. Sum the rates across nodes. For example, this gives
+the average number of resident actors over five minutes for each app.
+
+```promql
+sum by (tenant, app) (rate(wasmkeep_app_resident_actor_seconds_total[5m]))
+```
+
+| Metric | Type | What it tells you |
+|---|---|---|
+| `wasmkeep_app_requests_total{tenant,app}` | counter | Outside requests, including upgrade attempts, static assets and file links served by a node. |
+| `wasmkeep_app_guest_seconds_total{tenant,app,kind}` | counter | Time charged while guest code runs on its thread, for `actor` and `front`. |
+| `wasmkeep_app_sql_seconds_total{tenant,app}` | counter | Time charged for guest SQLite statements on the worker thread. |
+| `wasmkeep_app_resident_actor_seconds_total{tenant,app}` | counter | Time from mailbox registration to removal, summed over actors. Two actors resident for one second add two seconds. |
+| `wasmkeep_app_bucket_requests_total{tenant,app,operation}` | counter | Store calls under the app's keys, with the same operations as [bucket requests](#bucket-requests). |
+| `wasmkeep_app_bytes_total{tenant,app,peer,direction}` | counter | Bytes `sent` or `received` by the node, by peer. |
+
+The node that takes the client request counts it once, even if another node
+runs it. This includes refusals after routing to a running app. Health checks,
+requests rejected before routing, calls between actors, front calls and alarms
+add nothing. On a shared plaintext port a forward can be unsigned. A client
+that supplies both the forward mark and the app header can look like a peer.
+Use the separate cluster port and refuse plaintext hops to avoid this.
+
+Guest work counts where it runs. The runtime adds each stretch of guest code
+between Wasmtime hooks, including start functions. Host calls and time waiting
+to resume are excluded. The meter starts with elapsed time capped at two epoch
+ticks per stretch. It switches to the thread CPU clock after an epoch check
+or a stretch longer than a quarter tick. Even then, stretches up to 50 µs
+use elapsed time. Preemption can raise the estimate. SQLite uses its own
+thread CPU clock and includes failed statements. Both meters fall back to
+elapsed time outside Linux and macOS.
+
+Each peer has its own counting point.
+
+- `client` counts HTTP body data read or handed to HTTP at ingress. A WebSocket
+  counts text and binary payloads at the actor, even through a relay. Local
+  channels count at the handoff to the channel. Framing, control messages,
+  HTTP headers and TLS are excluded.
+- `service` counts HTTP body data as the node sends a guest request or reads
+  its answer, including streams.
+- `connector` counts reads and writes at the connector socket. This includes
+  protocol and TLS bytes, also for an external S3 binding.
+- `bucket` counts upload data submitted to the store, including parts, and
+  download data read from it. A range counts only the bytes returned.
+  Listings, metadata and copies within the bucket add no bytes.
+
+For bucket calls and bytes, the node checks the configured prefix and the
+app's exact `apps/`, `state/` and `formats/` roots. Other work, including
+node leases, uses `tenant=""` and `app="unattributed"`. Listings use their
+prefix. Copies and renames use the source. A delete counts per key.
+A multipart upload counts once at its start. The node cannot see retries
+inside the S3 library, extra listing pages or direct downloads by signed
+link. A failed upload may have sent less than the store accepted. These
+counts measure work at the node and cannot confirm delivery.
+
 ### Attributing a slow publish
 
 Read the three timing histograms for the room's `tenant`, `app` and

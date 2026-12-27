@@ -205,6 +205,7 @@ impl AppTable {
         &self,
         mut req: Request<Incoming>,
         connection: &ConnectionApp,
+        sent: &mut super::ByteCounter,
     ) -> Response<HyperOutgoingBody> {
         strip_node_headers(req.headers_mut());
         let get = matches!(*req.method(), hyper::Method::GET | hyper::Method::HEAD);
@@ -226,7 +227,7 @@ impl AppTable {
         if let Err(refused) = self.admit_connection(i, connection) {
             return *refused;
         }
-        self.serve(i, req).await
+        self.serve(i, req, sent).await
     }
 
     /// A request on the cluster port: the app its hop names, once (its
@@ -254,7 +255,7 @@ impl AppTable {
             tracing::warn!(app = ?name, "a hop for an app this process does not serve refused");
             return crate::cluster::unavailable("this process does not serve that app\n");
         };
-        self.serve(i, req).await
+        self.serve(i, req, &mut None).await
     }
 
     /// The running app a hop names, if it names one this process serves.
@@ -270,9 +271,14 @@ impl AppTable {
         }
     }
 
-    async fn serve(&self, i: usize, req: Request<Incoming>) -> Response<HyperOutgoingBody> {
+    async fn serve(
+        &self,
+        i: usize,
+        req: Request<Incoming>,
+        sent: &mut super::ByteCounter,
+    ) -> Response<HyperOutgoingBody> {
         match self.slots[i].get() {
-            SlotState::Running(app) => app.route(req).await,
+            SlotState::Running(app) => app.route(req, sent).await,
             SlotState::Starting => crate::cluster::unavailable("this app is starting; retry\n"),
             SlotState::Deleted => {
                 text_response(StatusCode::SERVICE_UNAVAILABLE, "this app was deleted\n")

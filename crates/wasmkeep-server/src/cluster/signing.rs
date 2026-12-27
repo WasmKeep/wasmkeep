@@ -170,6 +170,19 @@ pub(crate) struct CheckedHop {
     pub(super) hop: HopCheck,
 }
 
+/// Read after the router has judged the request and stripped client marks.
+/// A plaintext forward can be unsigned. It still names the app.
+pub(crate) fn from_node<B>(req: &Request<B>) -> bool {
+    req.extensions().get::<ArrivedOnClusterPort>().is_some()
+        || req
+            .extensions()
+            .get::<CheckedHop>()
+            .is_some_and(|h| matches!(h.hop, HopCheck::Signed(_)))
+        || (req.uri().path().starts_with("/actor/")
+            && req.headers().contains_key(FORWARDED)
+            && req.headers().contains_key(APP))
+}
+
 /// The answer to a signed hop refused (ADR 0038, section 5): 503, never
 /// a client's request; a placed call marked refused, so its sender runs
 /// it.

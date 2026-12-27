@@ -1114,7 +1114,7 @@ impl Peer {
 /// The three clients a node uses to reach its peers.
 pub(crate) struct Clients {
     /// Forwarded requests.
-    request: Client<ClusterConnector, Incoming>,
+    request: Client<ClusterConnector, crate::metrics::usage::CountBody<Incoming>>,
     /// WebSocket upgrades sent to another node.
     upgrade: Client<ClusterConnector, http_body_util::Empty<bytes::Bytes>>,
     /// `actors.call` to another node.
@@ -1178,20 +1178,31 @@ impl Cluster {
         // Every bucket request this node makes goes through here (leases,
         // heartbeats, alarms, replication), counted for the metrics page.
         let writes = Arc::<crate::counted_store::Writes>::default();
-        let store =
-            crate::counted_store::counted_with(Arc::clone(&config.store), Arc::clone(&writes));
+        let account = crate::counted_store::Account::new(&config.prefix, root.tenant(), root.app());
+        let store = crate::counted_store::counted_with(
+            Arc::clone(&config.store),
+            Arc::clone(&writes),
+            Some(Arc::clone(&account)),
+        );
         let (fences_due, fences_due_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reads_wanted, reads_wanted_rx) = tokio::sync::mpsc::unbounded_channel();
         let (known, questions) = hello::Known::new();
-        let store_once =
-            crate::counted_store::counted_with(Arc::clone(&config.store_once), Arc::clone(&writes));
+        let store_once = crate::counted_store::counted_with(
+            Arc::clone(&config.store_once),
+            Arc::clone(&writes),
+            Some(Arc::clone(&account)),
+        );
         let bucket =
             ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone()).with_once(store_once);
         let file_requests = config.file_requests.as_ref().map_or_else(
             || crate::blobs::FileRequests::unproven(Arc::clone(&store)),
             |requests| {
                 requests.wrapped(&config.prefix, &config.node_id, |store| {
-                    crate::counted_store::counted_with(store, Arc::clone(&writes))
+                    crate::counted_store::counted_with(
+                        store,
+                        Arc::clone(&writes),
+                        Some(Arc::clone(&account)),
+                    )
                 })
             },
         );
@@ -3171,7 +3182,7 @@ impl Cluster {
     /// Whether the deploy with this `seq`, under which a map was held for a
     /// restore, is still the current one.
     pub(crate) async fn hold_stands(&self, seq: u64) -> HoldNow {
-        let app = crate::apps::AppRef::new(
+        let app = crate::apps::AppRef::on_app_store(
             Arc::clone(&self.store),
             self.root.prefix(),
             self.root.tenant(),

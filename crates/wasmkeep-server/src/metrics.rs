@@ -3,10 +3,8 @@
 //! node's tenant and app, class names, event kinds and fixed reasons, never
 //! actor names.
 //!
-//! Series with a `class` label also carry `tenant` and `app`: those of the
-//! node the page is about ([`Identity`]), added when the page is rendered.
-//! A process serves one app for now, so these families are kept without
-//! it; when one serves several, they would be kept by app instead.
+//! App usage carries only tenant and app plus fixed labels. Services
+//! resolve their counters at setup and keep them across guest restarts.
 //!
 //! Counters and histograms are recorded where things happen; gauges (resident
 //! actors, open sockets) are read from the service when scraped.
@@ -468,6 +466,8 @@ fn join_labels(front: &str, labels: &str) -> String {
 /// Everything WasmKeep counts.
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
+    usage: Family<usage::Usage>,
+    pub(crate) unattributed: Arc<usage::BucketUsage>,
     pub(crate) witness_errors: AtomicU64,
     pub(crate) witness_no_room: AtomicU64,
     /// Writes of a tenure with a witness that the witness held but that
@@ -2356,6 +2356,7 @@ pub(crate) struct AppRun {
 }
 
 mod render;
+pub(crate) mod usage;
 use render::{render_page, render_with};
 
 #[cfg(test)]
