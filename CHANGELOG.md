@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.24.0 (2026-12-27)
+
 - **Workflows with named steps** in Rust, Python, Go, C and Zig, on one engine that a release has as `workflow.wasm`. You write each step; the engine saves its result and goes on after a crash. TypeScript keeps its own workflows.
 - **Calls to outside services that say what happened:** a failed request tells whether it may have been sent, an answer can be read as it arrives, and `webhook.verify` checks who sent a webhook. With a guide and a small shop as an example.
 - **An external S3 bucket as a binding,** for actors and fronts, in all six SDKs.
 - **If you encrypted an app, upgrade every node:** what 0.23.1 left open for a node that comes back after a pause is closed but for one case, which the notes name.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.24.0.md)
 
 ## 0.23.1 (2026-12-27)
 
@@ -171,17 +175,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.18.1.md)
 
-## 0.18.0 (2026-12-23)
-
-- **Breaking:** make each `--connection` file private before you upgrade. A node does not start with one that others can open, which is how Kubernetes and Docker Swarm mount a secret by default.
-- **Breaking:** an app no longer reaches its own node's machine through a public address, unless you allow it with `--allow-outbound`.
-- **Breaking:** a table cannot be named `_wasmkeep`, slow SQL stops closer to its limits, and `wasmkeep actor restore` is refused until every node runs 0.18.
-- Restoring many small objects is 10 to 30 times faster. Cancelling a restore in place with 0.18 no longer loses the app's files. Run `wasmkeep backup verify` again on an archive you count on: it now reads the files too.
-
-[Full notes](docs/changelog/0.18.0.md)
-
 ## Older versions
 
+- [0.18.0](docs/changelog/0.18.0.md) (2026-12-23, breaking): Make each `--connection` file private before you upgrade. A node does not start with one that others can open, which is how Kubernetes and Docker Swarm mount a secret by default. Restoring many small objects is 10 to 30 times faster. Cancelling a restore in place with 0.18 no longer loses the app's files. Run `wasmkeep backup verify` again on an archive you count on: it now reads the files too.
 - [0.17.6](docs/changelog/0.17.6.md) (2026-12-22): Upgrade soon if you use `expire-after-idle`: in rare cases, an actor could be deleted shortly after it was used.
 - [0.17.5](docs/changelog/0.17.5.md) (2026-12-22, breaking): Redis `SWAPDB` is refused, and so are blocks of statements (`IF`, `LOOP` and others) on MySQL and MariaDB. Upgrade soon if a node gives code you do not fully trust a Redis, Valkey, MySQL, MariaDB or PostgreSQL connection: what it lets through is checked more strictly.
 - [0.17.4](docs/changelog/0.17.4.md) (2026-12-22): On a sharded map, `clear_aside` could lose rows while a shard did not answer. Rebuild the class that calls it to get the fix.

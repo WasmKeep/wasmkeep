@@ -99,6 +99,7 @@
 
 # Changelog
 
+- [0.24.0](changelog/0.24.0.md)
 - [0.23.1](changelog/0.23.1.md)
 - [0.23.0](changelog/0.23.0.md)
 - [0.22.0](changelog/0.22.0.md)
