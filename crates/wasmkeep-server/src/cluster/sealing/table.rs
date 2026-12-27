@@ -720,14 +720,29 @@ fn some_looks(errors: &[StateKeyError]) -> Vec<Look> {
     looks
 }
 
+/// The table of two looks, in as many tests: one alone took two minutes on a slow machine.
+const PARTS: usize = 6;
+
+macro_rules! parts {
+    ($($name:ident $part:literal)*) => {
+        const _: () = assert!([$($part),*].len() == PARTS);
+        $(
+            #[test]
+            fn $name() {
+                what_was_said_once_counts_at_the_next_look_too($part);
+            }
+        )*
+    };
+}
+parts! { two_looks_0 0 two_looks_1 1 two_looks_2 2 two_looks_3 3 two_looks_4 4 two_looks_5 5 }
+
 /// Two looks, with two other nodes that may say something else at the second: gone, started
 /// again on another disk, or at last found out.
-#[test]
-fn what_was_said_once_counts_at_the_next_look_too() {
+fn what_was_said_once_counts_at_the_next_look_too(part: usize) {
     let errors = errors();
     let looks = some_looks(&errors);
     let (mut cases, mut wrong) = (0, Vec::new());
-    for past in PASTS {
+    for past in PASTS.into_iter().skip(part).step_by(PARTS) {
         for first in &looks {
             for second in &looks {
                 let others = [
