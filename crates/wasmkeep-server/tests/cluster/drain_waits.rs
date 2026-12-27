@@ -444,6 +444,9 @@ async fn a_delete_before_a_waiting_look_leaves_nothing_to_hand_over() {
         )
     })
     .await;
+    // Not ended without a delete: then there would be nothing to come back.
+    let done = object_store::path::Path::from(format!("{key}.done"));
+    store.head(&done).await.expect("it ended, but not as done");
     let r = send(b.addr, "GET", "/actor/t/x/durable", "").await;
     assert_ne!(r.body.trim(), "1", "the deleted actor's data is back");
 }

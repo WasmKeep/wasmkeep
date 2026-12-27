@@ -527,7 +527,7 @@ async fn a_removal_under_a_prefix_of_an_escaped_name_leaves_nothing() {
         &StateRoot::new("", "default", "default"),
         "t",
         "Made It",
-        &wasmkeep_cluster::control::new_request_id(),
+        &wasmkeep_cluster::control::new_ordered_request_id(),
     )
     .unwrap();
     store

@@ -974,7 +974,7 @@ pub(crate) async fn deleted(bed: &Bed, name: &str) -> Observed {
     bed.b.down.store(true, Ordering::SeqCst);
     tokio::time::sleep(OVER).await;
     let root = StateRoot::new("", "default", "default");
-    let id = control::new_request_id();
+    let id = control::new_ordered_request_id();
     let key = control::checked_delete_key(&root, STRICT, name, &id).unwrap();
     let key = Path::from(key);
     let run = async |_| {
@@ -1052,7 +1052,7 @@ pub(crate) async fn restored(bed: &Bed, name: &str) -> Observed {
         hold: None,
         moment: None,
     };
-    let id = control::new_request_id();
+    let id = control::new_ordered_request_id();
     let key = control::checked_restore_key(&root, STRICT, name, &id).unwrap();
     let staged_at = Path::from(format!("{key}.ltx"));
     bed.store.put(&staged_at, staged.into()).await.unwrap();

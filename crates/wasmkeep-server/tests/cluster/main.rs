@@ -2645,7 +2645,7 @@ async fn request_delete_of(
         &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
         class,
         name,
-        &wasmkeep_cluster::control::new_request_id(),
+        &wasmkeep_cluster::control::new_ordered_request_id(),
     )
     .unwrap();
     let path = object_store::path::Path::from(key);
