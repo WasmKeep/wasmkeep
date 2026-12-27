@@ -692,7 +692,11 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
 }
 
 fn caught(mutation: Mutation, violation: &str) {
-    let found: BTreeSet<_> = (0..seeds())
+    caught_within(seeds(), mutation, violation);
+}
+
+fn caught_within(seeds: u64, mutation: Mutation, violation: &str) {
+    let found: BTreeSet<_> = (0..seeds)
         .filter_map(|seed| run(seed, mutation).violation)
         .collect();
     assert!(found.contains(violation), "{mutation:?}: {found:?}");
@@ -720,7 +724,8 @@ fn a_node_that_forgets_what_it_saw_is_caught() {
 
 #[test]
 fn a_node_that_forgets_the_object_it_met_is_caught() {
-    caught(Mutation::ObjectForgotten, CLEAR);
+    // Rare: 22 of the first 20,000 seeds show it, the first of them 1754.
+    caught_within(seeds().max(3_000), Mutation::ObjectForgotten, CLEAR);
 }
 
 #[test]
