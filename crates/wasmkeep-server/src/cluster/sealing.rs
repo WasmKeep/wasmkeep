@@ -177,6 +177,8 @@ struct Known {
     whole: bool,
     /// When the last read without an answer ended, and what is known of why.
     failed: Option<(Instant, String)>,
+    /// When it was the app's upgrade floor that could not be read, for want of the rights.
+    floor_denied: Option<Instant>,
     /// Where the pass over old history is here, the actors left to it, and those that it
     /// cannot do.
     pass: Option<(Pass, u64, u64)>,
@@ -505,6 +507,7 @@ impl Sealing {
                 began: None,
                 whole: false,
                 failed: None,
+                floor_denied: None,
                 pass: None,
                 writing: Writing::default(),
                 refused: 0,
@@ -1071,6 +1074,7 @@ impl Sealing {
             && !self.known().standing.given_in(epoch)
             && self.floor().await? == Marked::Unclear
         {
+            self.known().floor_denied = Some(Instant::now());
             return Err("its upgrade floor cannot be read".into());
         }
         // Which of the two "no line" is: only where it matters.
@@ -1780,9 +1784,25 @@ impl Cluster {
         if since == Since::Asked {
             return self.refresh_view(true).await;
         }
-        // One for all apps of the process that wait for it: after a lapse each does.
-        let _one = self.transport.hears_anew.lock().await;
-        self.heard_since() >= since || self.refresh_view(true).await
+        // One for all apps of the process that wait for it: after a lapse each does. Also if it
+        // fails: whoever waited since before it began has its answer, or the last of many would
+        // wait for as many listings of a bucket that does not answer.
+        let waits = std::time::Instant::now();
+        let mut last = self.transport.hears_anew.lock().await;
+        if self.heard_since() >= since {
+            return true;
+        }
+        if last.is_some_and(|(began, read)| !read && began >= waits) {
+            return false;
+        }
+        let began = std::time::Instant::now();
+        #[cfg(test)]
+        self.transport
+            .heard_anew
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let read = self.refresh_view(true).await;
+        *last = Some((began, read));
+        read
     }
 
     /// How this app's state is encrypted.
@@ -1830,7 +1850,7 @@ impl Cluster {
         loop {
             if self.sealing.on() && self.validity.valid() {
                 let at = (reads.marker_moves(), reads.reads());
-                let (sealed, unsettled) = {
+                let (sealed, unsettled, begins) = {
                     let known = self.sealing.known();
                     let standing = &known.standing;
                     let denied = standing.denied().is_some()
@@ -1838,21 +1858,31 @@ impl Cluster {
                     let unsettled = standing.reason().is_some()
                         || standing.waiting().is_some()
                         || standing.must_look();
-                    (standing.line().is_some(), unsettled || denied)
+                    // Also of an app that is at rest: until it looked in a new lease epoch, this
+                    // node cannot say for another how the app stands, nor to a command. After a
+                    // look that said nothing not before a minute: whoever wants an actor looks.
+                    let failed = known.failed.as_ref();
+                    let begins = !standing.is_of(self.validity.epoch())
+                        && failed.is_none_or(|(at, _)| at.elapsed() >= DENIED_AGAIN);
+                    (standing.line().is_some(), unsettled || denied, begins)
                 };
-                // Also of an app that is at rest: until it looked in a new lease epoch, this node
-                // cannot say for another how the app stands, nor to a command.
                 let due = unsettled
-                    || !self.sealing.known().standing.is_of(self.validity.epoch())
+                    || begins
                     || settled.is_none_or(|(moves, _)| moves != at.0)
                     || (sealed
                         && (settled != Some(at)
                             || (reads.on_marker() && !reads.marker_read_within(period * 2))));
                 if due {
+                    let began = Instant::now();
                     let read = self.sealing.read(self.validity.epoch(), Need::Since);
                     let learned = read.await;
-                    let never = self.sealing.known().standing.denied() == Some(Marked::Never);
-                    if learned.is_ok_and(|learned| learned || never) {
+                    let (never, no_floor) = {
+                        let known = self.sealing.known();
+                        let never = known.standing.denied() == Some(Marked::Never);
+                        (never, known.floor_denied.is_some_and(|at| at >= began))
+                    };
+                    // Rights do not come back by asking every period.
+                    if learned.is_ok_and(|learned| learned || never) || no_floor {
                         settled = Some(at);
                     }
                 }

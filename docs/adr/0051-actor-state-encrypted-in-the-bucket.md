@@ -1706,9 +1706,11 @@ before is enough. Where the line says that the app is not encrypted:
   for longer than it may live. `state seal` waits for that look too. So a node looks in each lease
   epoch, also of an app at rest.
 
-So an app that was never encrypted costs one GET and a listing of all nodes more for each lease epoch,
-and nothing at rest; after a denied read, one more listing. What the node ran before counts again,
-once the others were heard and said nothing later.
+At rest it costs nothing between lease epochs; each new epoch costs one read of the line, one of the
+floor and a listing of the nodes, shared in the process. After a denied read it is one more listing.
+A listing that fails is shared too. A node at rest that could not look asks again after a minute, and
+at once when somebody wants an actor or the change marker moves. What the node ran before counts
+again, once the others were heard and said nothing later.
 
 What a node remembers of the floor cannot stand in for that GET: that there was no mark is what it
 would have to know, and the mark may have come while it was away. A floor that cannot be read is no

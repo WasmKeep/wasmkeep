@@ -59,5 +59,9 @@
   did so only while that record said that encrypting began. If both `state-keys/current` and the record were put back as
   they were before, it could write in the clear for a few seconds. Now a node lists all nodes once its lease is back, before
   it writes anything in the clear, and goes by what those that are live say. What stays is a node that comes back when no
-  node is live that saw the app encrypted. An app that was never encrypted costs one listing of the nodes and one read more
-  after each such pause and at each start, and nothing at rest. If that listing fails, the node acquires no actor and asks again.
+  node is live that saw the app encrypted. At rest it costs nothing between two leases; after each such pause and at each
+  start it costs one read more and a listing of the nodes, shared by the apps of a process. If that listing fails, the node
+  acquires no actor and asks again.
+  A node also says that it serves the app by its line only once it looked in its present lease: until then its heartbeat
+  names no data keys. Another node that finds the app half encrypted no longer goes by the last word of one that ended.
+  **All of this holds once every node runs 0.24.**

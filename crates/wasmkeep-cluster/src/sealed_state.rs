@@ -178,7 +178,8 @@ impl SealedState {
     }
 
     /// Reads the line. `None` if it is another, or if a field it knows is
-    /// there twice or is not what one holds: nothing is guessed.
+    /// there twice or is not what one holds: nothing is guessed. A node whose line is not read
+    /// is not heard, and nobody is told: a later version adds words, and changes none of these.
     #[must_use]
     pub fn parse(line: &str) -> Option<Self> {
         let mut words = line.split_whitespace();

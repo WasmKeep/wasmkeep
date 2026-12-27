@@ -24,6 +24,8 @@ enum Fault {
     FloorDown,
     /// Answers each request, late: in under an attempt.
     Slow,
+    /// The app's upgrade floor may not be read, and all the rest may.
+    FloorDenied,
 }
 
 /// The record of the app's upgrade floor.
@@ -65,6 +67,7 @@ impl Bucket {
         match fault {
             None => Ok(()),
             Some(Fault::NoRights) if !theirs => Ok(()),
+            Some(Fault::FloorDenied) if key != FLOOR => Ok(()),
             Some(Fault::NoList) if what != "LIST" => Ok(()),
             Some(Fault::Hangs) => std::future::pending().await,
             Some(Fault::Slow) => {
@@ -75,12 +78,16 @@ impl Bucket {
                 store: "test",
                 source: "down".into(),
             }),
-            Some(Fault::Denied | Fault::NoRights | Fault::NoList | Fault::FloorDown) => {
-                Err(object_store::Error::PermissionDenied {
-                    path: key,
-                    source: "403".into(),
-                })
-            }
+            Some(
+                Fault::Denied
+                | Fault::NoRights
+                | Fault::NoList
+                | Fault::FloorDown
+                | Fault::FloorDenied,
+            ) => Err(object_store::Error::PermissionDenied {
+                path: key,
+                source: "403".into(),
+            }),
             Some(Fault::Down) => {
                 // Not before those that ask together all have.
                 tokio::task::yield_now().await;
@@ -99,15 +106,23 @@ impl std::fmt::Display for Bucket {
     }
 }
 
+/// Its lease, and what it tries the bucket with when it starts: no part of this.
+fn is_its_own(at: &StorePath) -> bool {
+    ["p/nodes/", "p/probe/"]
+        .iter()
+        .any(|of| at.as_ref().starts_with(of))
+}
+
 #[async_trait::async_trait]
 impl ObjectStore for Bucket {
     async fn put_opts(
         &self,
-        _: &StorePath,
-        _: PutPayload,
-        _: object_store::PutOptions,
+        at: &StorePath,
+        body: PutPayload,
+        options: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        panic!("a node wrote")
+        assert!(is_its_own(at), "a node wrote {at}");
+        self.inner.put_opts(at, body, options).await
     }
     async fn put_multipart_opts(
         &self,
@@ -127,9 +142,13 @@ impl ObjectStore for Bucket {
     }
     fn delete_stream(
         &self,
-        _: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+        all: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
-        panic!("a node deleted")
+        use futures_util::StreamExt as _;
+        let own = |at: &object_store::Result<StorePath>| {
+            assert!(at.as_ref().is_ok_and(is_its_own), "a node deleted {at:?}");
+        };
+        self.inner.delete_stream(all.inspect(own).boxed())
     }
     fn list(
         &self,
@@ -1990,4 +2009,53 @@ async fn a_file_over_the_limit_is_refused_in_either_form() {
             assert_eq!(opened.is_ok(), good, "{opened:?}");
         }
     }
+}
+
+/// A node has a new lease, and may not read the app's upgrade floor any more. It knows nothing, and
+/// asks at rest once a minute, not each period; once it may, it knows again.
+#[tokio::test(start_paused = true)]
+async fn a_floor_that_is_denied_is_asked_for_once_a_minute_at_rest() {
+    let app = App::new();
+    let store: Arc<dyn ObjectStore> = app.bucket.clone();
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
+    config.prefix = "p".into();
+    config.lease =
+        wasmkeep_cluster::lease::LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
+    let node = Cluster::new(&config, &StateRoot::new("", "acme", "shop")).unwrap();
+    let begins = || {
+        node.validity.invalidate();
+        let _ = node.validity.publish(Some(now_ms() + 600_000));
+        *node.lease_since.lock().unwrap() =
+            Some((node.validity.epoch(), std::time::Instant::now()));
+    };
+    let period = Duration::from_secs(3);
+    let follows = Arc::clone(&node).follow_state_keys(Arc::default(), period);
+    let follows = tokio::spawn(follows);
+    let looks = async || {
+        app.asked();
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let asked = app.asked();
+        asked.iter().filter(|one| *one == "GET /current").count()
+    };
+    // It starts.
+    looks().await;
+    begins();
+    assert_eq!(looks().await, 1, "one for the epoch");
+    assert_eq!(looks().await, 0, "and nothing at rest");
+
+    app.fault(Some(Fault::FloorDenied));
+    begins();
+    let denied = looks().await;
+    assert!((9..=11).contains(&denied), "{denied}");
+    assert_eq!(
+        node.sealing().known().standing.epoch(),
+        Some(node.validity.epoch() - 1)
+    );
+    app.fault(None);
+    assert_eq!(looks().await, 1);
+    assert_eq!(
+        node.sealing().known().standing.epoch(),
+        Some(node.validity.epoch())
+    );
+    follows.abort();
 }

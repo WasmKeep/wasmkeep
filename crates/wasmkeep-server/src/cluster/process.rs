@@ -186,6 +186,8 @@ impl NodeProcess {
                     heard: Mutex::default(),
                     notes: std::sync::atomic::AtomicU64::new(0),
                     hears_anew: tokio::sync::Mutex::default(),
+                    #[cfg(test)]
+                    heard_anew: std::sync::atomic::AtomicU64::new(0),
                     keep_gone_ms: std::sync::atomic::AtomicU64::new(0),
                     lease_reads: Arc::new(
                         wasmkeep_cluster::node_lease::NewestReads::new()
@@ -305,8 +307,11 @@ pub(crate) struct Transport {
     /// that is in it. Moved under its lock.
     notes: std::sync::atomic::AtomicU64,
     /// One listing at a time that an app's encryption asks for, for all apps that wait for one
-    /// ([`Cluster::hears_since`]).
-    pub(super) hears_anew: tokio::sync::Mutex<()>,
+    /// ([`Cluster::hears_since`]): when the last one began, and whether it was read.
+    pub(super) hears_anew: tokio::sync::Mutex<Option<(std::time::Instant, bool)>>,
+    /// How many of them began.
+    #[cfg(test)]
+    pub(super) heard_anew: std::sync::atomic::AtomicU64,
     /// How long (ms) a node found gone stays in `heard` as gone: longer
     /// than any read of the process's apps may take, so that a read issued
     /// before lands while it is still remembered (the most any app asked,

@@ -10819,3 +10819,51 @@ async fn cooldowns_are_swept_without_another_refusal() {
     assert!(pending.was_refused("recent"));
     assert!(pending.cooldown("active").is_some());
 }
+
+/// The apps of one process wait for one listing of all nodes after a lapse, also when it fails:
+/// each has its answer after the listing that it waited for, and not after one of its own for
+/// each that waited before it (ADR 0051, section 9).
+#[tokio::test]
+async fn many_apps_wait_for_one_listing_also_when_it_fails() {
+    use wasmkeep_cluster::sealed_state::standing::Since;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = super::process::NodeProcess::new();
+    let runtimes: Vec<_> = (0..20)
+        .map(|n| {
+            let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+            let id = format!("n{n}");
+            let mut config = ClusterConfig::over_one_client(&id, format!("http://{id}"), shared);
+            config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
+            config.process = Some(Arc::clone(&process));
+            let c = Cluster::new(&config, &StateRoot::new("", "t", &id)).unwrap();
+            c.transport.rounds.join(&c.node_id, 100, Arc::downgrade(&c));
+            let _ = c.validity.publish(Some(now_ms() + 600_000));
+            *c.lease_since.lock().unwrap() = Some((c.validity.epoch(), std::time::Instant::now()));
+            c
+        })
+        .collect();
+    let body = node_lease_body("z", "live", "f00d", now_ms());
+    let at = StorePath::from("nodes/z");
+    store
+        .inner
+        .put(&at, body.into_bytes().into())
+        .await
+        .unwrap();
+    let slow = std::sync::atomic::Ordering::SeqCst;
+    store.list_nodes_delay_ms.store(100, slow);
+    let listings = || runtimes[0].transport.heard_anew.load(slow);
+    let all = async || {
+        let hear = runtimes.iter().map(|c| c.hears_since(Since::Lease));
+        futures_util::future::join_all(hear).await
+    };
+    *store.fail.lock().unwrap() = Some("nodes/z".to_owned());
+    assert_eq!(all().await, [false; 20]);
+    let failed = listings();
+    // The first was under way when the others came, or not.
+    assert!((1..=2).contains(&failed), "{failed}");
+    *store.fail.lock().unwrap() = None;
+    assert_eq!(all().await, [true; 20]);
+    assert_eq!(listings(), failed + 1);
+    assert_eq!(all().await, [true; 20]);
+    assert_eq!(listings(), failed + 1, "it is of this lease");
+}
