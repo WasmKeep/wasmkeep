@@ -481,7 +481,7 @@ Without the `actor` feature the crate has `front`, `actors`, `env`,
 With the feature `test-kit`, `test_kit` runs your project on a real node, in `cargo test`, and
 kills the node before or after a save of an actor that you name: `TestApp::start`, `node_dies`,
 `send_until_answered`, and `every_death`, which tries each. See
-[test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/build/testing.md).
+[test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.22.0/docs/build/testing.md).
 
 ## Versions
 
