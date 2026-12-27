@@ -70,6 +70,7 @@ mod rights;
 pub use carry::{Adoption, Bring, Carried};
 pub use copies::Tried;
 pub use history::{History, Under};
+pub(crate) use operate::MARK_BACK_WITHIN;
 pub use operate::{
     Estimate, Finish, Finished, Left, Lost, OperateError, Operator, Rewrite, Rotated, Sealed, Wait,
     WithoutARecord,

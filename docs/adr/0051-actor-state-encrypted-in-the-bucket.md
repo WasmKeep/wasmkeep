@@ -1381,7 +1381,7 @@ requests that build the parts they concern:
 
    A node that never saw the app has no mark. It holds the line against the
    furthest one that live nodes of the app say in their heartbeats that they
-   checked, as last read before it asked the bucket, and refuses the app if the
+   checked, now or at any time while it runs, and refuses the app if the
    line is behind that, or gone. This matters most for a line that says
    `unused`: whoever has no key for the number it names cannot check its MAC,
    and goes on, so anybody who can write to the bucket can write one.
@@ -1540,12 +1540,12 @@ moment an app is sealed:
 |---|---|
 | has no such line, or there is no floor | serves the app as one that is not sealed: a warning, the metric `wasmkeep_state_keys_denied`, and no word |
 | has the line | refuses the app, at once, also one that it was serving in the clear |
-| may not be read, or is of a later form | as if it knew nothing: refused at a lease epoch |
+| may not be read, or is of a later form | as if it knew nothing: refused at a lease epoch, and after 30 s of it |
 | does not answer | knows nothing yet, and asks again |
 
 **Denied in the middle of an epoch,** with a floor that may not be read either, a node that
-knew the app as not sealed goes on as before until its next lease epoch, and that has no
-bound in time: an epoch lasts for as long as the node renews its lease. It is safe:
+knew the app as not sealed goes on as before for 30 s, as one does that knows it as sealed, and
+refuses the app then. Until then it is safe:
 - `state seal` moves the line only once every live node has opened the first data key, so
   such a node was denied after that, or stands in the way of the command.
 - It hears of the seal from any other live node of the app, whose heartbeat says so, and
@@ -1639,7 +1639,7 @@ the floor.
 - **A node** that finds the mark gone forgets it and serves the app: beside a `current` of
   `none` or `unused`, and where it may not read `current` and the floor alone told it. For
   that it reads the floor each time it asks, and it is gone only once every look has found it so for
-  some seconds. That gives nothing away: whoever takes the line
+  a minute, twice as long as the command tries to put it back. That gives nothing away: whoever takes the line
   off by hand deceives a fresh node already (below).
 - **Beside a `state seal`,** which marks the floor before its line and once more after it: the
   command reads `current` right before it takes the mark off, and again after, whatever came
@@ -1681,8 +1681,16 @@ in a build that seals nothing too.
 that never saw the app sealed then serves it as one that is not, if no live node saw more.
 And one order in which the mark is still there: a process that ran the app before the mark is
 paused through the whole conversion, and wakes once the older `current` was put back, when no
-live node and no disk is left that saw the later line. It goes on by what it knew, and new nodes
-take its word. A live node, or a disk, that saw the later line ends it (rule 2 of section 8).
+live node is left that saw the later line. It goes on by what it knew, and new nodes
+take its word. A node that starts on a disk that saw the later line ends it (rule 2 of section
+8). It is enough that the process heard of the later line once, from whomever: what another
+node said is remembered for as long as the process runs, also when that node is gone or starts
+again.
+
+**A node whose reads of `current` fail for good,** with no answer rather than a denial, while its
+lease renews, goes on as it was: there is no bound, since that would refuse apps that were never
+encrypted whenever the bucket is slow. It cannot stay behind unseen. `state seal` names it as one
+that does not follow, and `--finish` refuses beside it.
 
 **Against whom.** Whoever can delete the line can as a rule write under
 `state-keys/` too, and gains nothing by it. Credentials that may write the floor

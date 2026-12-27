@@ -528,8 +528,7 @@ async fn a_bucket_without_an_answer_stops_only_what_is_acquired() {
 
 /// A read that is denied never says "not sealed": nothing is acquired in an
 /// epoch that begins with one, and the missing permission is named. A sealed
-/// app that runs is refused if it lasts; one that was not sealed goes on until
-/// its next epoch.
+/// app that runs is refused if it lasts, and so is one that was not sealed.
 #[tokio::test]
 async fn a_denied_read_is_not_an_absent_line() {
     for sealed in [false, true] {
@@ -554,8 +553,9 @@ async fn a_denied_read_is_not_an_absent_line() {
         again(&node, 1).await;
         assert!(!node.blocked());
         tokio::time::sleep(STALE).await;
+        // Of one that was not sealed too: nobody knows by then.
         again(&node, 1).await;
-        assert_eq!(node.blocked(), sealed, "sealed: {sealed}");
+        assert!(node.blocked(), "sealed: {sealed}");
         // What a node that refuses the app would say of an object is no answer: nothing is
         // left out, relied on, or read because of it.
         let at = StorePath::from("x");
@@ -565,15 +565,10 @@ async fn a_denied_read_is_not_an_absent_line() {
         let takes = node.takes(&store, &at).await;
         let no_more = node.takes_no_more(&store, &at, body.len() as u64).await;
         let opened = app.open(&node, 1, &(at, body)).await;
-        if sealed {
-            let why = node.refusal().unwrap();
-            assert!(why.contains("This node saw before"), "{why}");
-            assert!(takes.is_err() && no_more.is_err());
-            assert!(matches!(opened, Err(NotOpened::Refused(_))), "{opened:?}");
-        } else {
-            assert!(takes.unwrap() && !no_more.unwrap());
-            assert_eq!(opened.unwrap(), PLAIN_FILE);
-        }
+        let why = node.refusal().unwrap();
+        assert_eq!(why.contains("This node saw before"), sealed, "{why}");
+        assert!(takes.is_err() && no_more.is_err());
+        assert!(matches!(opened, Err(NotOpened::Refused(_))), "{opened:?}");
         refused(node.gate(2).await);
     }
 }
@@ -816,15 +811,127 @@ async fn a_node_bears_a_line_out_only_while_it_serves_the_app_by_it() {
     assert_eq!(word(&runs).serves_by(), Some(unused));
 
     app.keys.mark_for_tests().await;
-    // On the same disk, which kept the line.
+    // On the same disk, which kept the line: it says so from its first heartbeat on.
     let begins = app.node();
     begins.marked_in_floor();
-    begins.read_seen().await.unwrap();
     assert_eq!(Current::seen(&word(&begins).seen.unwrap()), Some(unused));
     assert_eq!(word(&begins).serves_by(), None);
     refused(begins.gate(1).await);
     assert_eq!(word(&begins).keys, [0]);
     assert_eq!(word(&begins).serves_by(), None);
+}
+
+/// The table of every case ([`super::table`]) takes the steps of a node by itself, without a
+/// bucket. Here a node takes them, and finds the same.
+#[tokio::test]
+async fn the_table_has_what_a_node_finds() {
+    use super::table::{Look, There, errors};
+    let errors = errors();
+    let nth = |of: &dyn Fn(&StateKeyError) -> bool| errors.iter().position(of);
+    let line_error = |e: &StateKeyError| matches!(e, StateKeyError::Corrupt(_));
+    let denied = |e: &StateKeyError| matches!(e, StateKeyError::Bucket(NoAnswer::Denied { .. }));
+    let cases = [
+        (There::Nothing, None, false),
+        (There::TheWordNone, None, false),
+        (There::Unused, None, false),
+        (There::Used, None, false),
+        (There::Unused, nth(&line_error), true),
+        (
+            There::Unused,
+            nth(&|e| *e == StateKeyError::CurrentGone),
+            true,
+        ),
+        (There::Unused, nth(&denied), true),
+        (
+            There::Unused,
+            nth(&|e| *e == StateKeyError::NoSecretsKey),
+            false,
+        ),
+        (
+            There::Unused,
+            nth(&|e| *e == StateKeyError::Missing(0)),
+            false,
+        ),
+        (
+            There::Used,
+            nth(&|e| *e == StateKeyError::Missing(0)),
+            false,
+        ),
+    ];
+    let floors = [
+        None,
+        Some(Marked::Never),
+        Some(Marked::Sealed),
+        Some(Marked::Unclear),
+    ];
+    // Without the words, which name places.
+    let kind = |found: &Found<String>| match found {
+        Found::Line(line, key) => {
+            let key = key.as_ref().map_err(std::mem::discriminant);
+            format!("{line:?} {key:?}")
+        }
+        other => format!("{:?}", std::mem::discriminant(other)),
+    };
+    for floor in floors {
+        for (there, error, of_the_line) in cases {
+            let look = Look {
+                floor,
+                there,
+                error,
+                of_the_line,
+                others: Vec::new(),
+                epoch: 1,
+                at: 0,
+            };
+            let app = match there {
+                There::Used => App::sealed(Use::Sealed).await,
+                There::Unused => App::sealed(Use::Unused).await,
+                _ => App::new(),
+            };
+            let at = StorePath::from(FLOOR);
+            match floor {
+                None => drop(app.inner.delete(&at).await),
+                Some(Marked::Never) => app.unmark().await,
+                Some(Marked::Sealed) => {
+                    app.unmark().await;
+                    app.keys.mark_for_tests().await;
+                }
+                Some(Marked::Unclear) => {
+                    app.inner.put(&at, "x".into()).await.unwrap();
+                }
+            }
+            let mut config = SealingConfig {
+                secrets: vec![app.secret.clone()],
+                on: true,
+                serves: true,
+                ..SealingConfig::default()
+            };
+            match (there, error.map(|n| &errors[n])) {
+                (There::TheWordNone, _) => app.put("current", b"none\n".to_vec()).await,
+                (_, None) => {}
+                (_, Some(StateKeyError::Corrupt(_))) => {
+                    app.put("current", b"x".to_vec()).await;
+                }
+                (_, Some(StateKeyError::CurrentGone)) => app.delete("current").await,
+                (_, Some(StateKeyError::Bucket(_))) => app.fault(Some(Fault::NoRights)),
+                (_, Some(StateKeyError::NoSecretsKey)) => config.secrets.clear(),
+                (_, Some(StateKeyError::Missing(_))) => {
+                    app.delete(&app.copy(0)).await;
+                    app.delete("0000000000000000.id").await;
+                }
+                (_, Some(other)) => panic!("{other}"),
+            }
+            let node = app.node_as(config);
+            // It reads the floor when it starts.
+            if floor == Some(Marked::Sealed) {
+                node.marked_in_floor();
+            }
+            let (found, _) = node.ask(true, None, Peers::default()).await.unwrap();
+            let table = look.said(&errors).unwrap();
+            assert_eq!(kind(&found.line), kind(&table.line), "{look:?}");
+            assert_eq!(found.floor, table.floor, "{look:?}");
+        }
+    }
 }
 
 /// The mark goes. That it is gone counts only once it has been so for a while: the command
@@ -844,12 +951,12 @@ async fn given_up(app: &App, node: &Sealing) {
         app.keys.mark_for_tests().await;
         look().await;
         refused(node.gate(1).await);
-        tokio::time::advance(AGAIN).await;
+        tokio::time::advance(UNMARKED_FOR).await;
     }
     app.unmark().await;
     look().await;
     refused(node.gate(1).await);
-    tokio::time::advance(AGAIN).await;
+    tokio::time::advance(UNMARKED_FOR).await;
     look().await;
     node.gate(1).await.unwrap();
 }

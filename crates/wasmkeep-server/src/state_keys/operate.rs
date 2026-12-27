@@ -13,6 +13,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
 use wasmkeep_cluster::app_format::AppFormat;
@@ -306,8 +308,11 @@ impl From<DeployError> for OperateError {
     }
 }
 
-/// How often the mark is tried again, a second apart, that must go back to the floor.
-const MARK_AGAIN: usize = 5;
+/// How long after the mark was taken off the floor it is tried to put it back, if it must go
+/// back, and how long after a try that failed the next one comes. A node believes only
+/// later that the mark is gone.
+pub(crate) const MARK_BACK_WITHIN: Duration = Duration::from_secs(30);
+const MARK_AGAIN: Duration = Duration::from_secs(1);
 
 /// What [`Operator::seal`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -739,6 +744,7 @@ impl Operator {
         // Or somebody asked for a restore.
         self.check_none_pending().await?;
         self.check_still_unused().await?;
+        let began = Instant::now();
         let unmarked = self.keys.unmark().await;
         // Whatever came of that, for a write that is told as failed may be done: unless the
         // line is read now and says "not encrypted", the mark goes back. A `state seal` that
@@ -749,14 +755,20 @@ impl Operator {
                 Err(e) => Err(OperateError::MarkMayBeOff(e.to_string())),
             };
         };
-        let mut back = self.keys.mark().await;
-        for _ in 0..MARK_AGAIN {
-            if back.is_ok() {
-                break;
+        let puts_back = async {
+            loop {
+                match self.keys.mark().await {
+                    Ok(()) => break Ok(()),
+                    // As long as there is time: nodes wait longer before they believe that the
+                    // mark is gone.
+                    Err(e) if began.elapsed() + MARK_AGAIN >= MARK_BACK_WITHIN => break Err(e),
+                    Err(_) => tokio::time::sleep(MARK_AGAIN).await,
+                }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            back = self.keys.mark().await;
-        }
+        };
+        let left = MARK_BACK_WITHIN.saturating_sub(began.elapsed());
+        let back = tokio::time::timeout(left, puts_back).await;
+        let back = back.unwrap_or_else(|_| Err(StateKeyError::Bucket("no answer".into())));
         match (back, unmarked) {
             (Ok(()), Ok(())) => Err(why),
             // It is there now. What takes it off may still be on its way.

@@ -4,7 +4,7 @@
 //! is forged or may not be read.
 //!
 //! Modelled: the bucket, the operator who encrypts the app and rotates its key, the leases,
-//! restarts with and without the data directory, the heartbeats that say which line a node
+//! restarts with and without the data directory, processes that stand still and wake, the heartbeats that say which line a node
 //! checked, and the sealed objects that a restore meets. A read takes time: the bucket is
 //! asked, things happen, then the answer is settled.
 //!
@@ -116,6 +116,13 @@ enum Story {
     Away,
     /// All started again beside the older line; until then nobody mends anything.
     Back(u64),
+    /// Node 0 is to run the app in the clear, and to stand still then.
+    ToPause,
+    /// It stands still until the app is converted.
+    Paused,
+    /// It woke beside the older line, and beside nodes that saw the later one. At that time
+    /// they are replaced by nodes with an empty disk.
+    Woken(u64),
 }
 
 /// A node's heartbeat in the bucket, which outlives the process that wrote it.
@@ -170,6 +177,8 @@ struct Process {
 struct Machine {
     /// `None`: stopped.
     runs: Option<Process>,
+    /// Its process stands still until then, and its clock does not.
+    paused: u64,
     /// The furthest line that its data directory has.
     kept: Option<Current>,
     epochs: u64,
@@ -198,6 +207,9 @@ struct World {
     /// what stays open. A node that never saw the app then serves it in the clear, until it
     /// meets a sealed object.
     robbed: bool,
+    /// Nobody is there that saw the app encrypted, an older line is, and a process woke that
+    /// ran the app in the clear before: the other thing that stays open.
+    forgotten: bool,
     /// `state seal` ended: the app is encrypted, and the heartbeat of every node that may
     /// live said that it encrypts all that it writes.
     converted: bool,
@@ -227,6 +239,7 @@ struct Seen {
     vouched: usize,
     no_key: usize,
     told: usize,
+    woken: usize,
 }
 
 fn is_sealed(line: &Current) -> bool {
@@ -237,7 +250,7 @@ fn is_sealed(line: &Current) -> bool {
 fn tells(answer: &Answer<&'static str>) -> bool {
     let line = match &answer.line {
         Found::Line(line, key) => is_sealed(line) && !matches!(key, Err(KeyFault::Forged(_))),
-        Found::Absent | Found::NoKey | Found::Denied(_) => answer.floor == Some(Marked::Sealed),
+        Found::Absent | Found::NoKey | Found::Denied(_) => answer.floor == Marked::Sealed,
         Found::Broken(_) => false,
     };
     line || answer.peers.seen.iter().any(|(line, _)| is_sealed(line))
@@ -253,12 +266,15 @@ impl World {
     fn new(seed: u64, mutation: Mutation) -> Self {
         let mut rng = Rng::new(seed);
         let never = rng.chance(30);
-        let story = match !never && rng.chance(40) {
-            true => Story::ToLeave,
-            false => Story::None,
+        let story = match rng.below(10) {
+            _ if never => Story::None,
+            0..=2 => Story::ToLeave,
+            3..=5 => Story::ToPause,
+            _ => Story::None,
         };
         let machine = || Machine {
             runs: None,
+            paused: 0,
             kept: None,
             epochs: 0,
             denied: false,
@@ -278,6 +294,7 @@ impl World {
             stray: false,
             never,
             robbed: false,
+            forgotten: false,
             converted: false,
             story,
             beats: vec![None; 3],
@@ -377,18 +394,19 @@ impl World {
             _ => None,
         };
         let line = self.line(node, mutation);
-        let floor = if mutation == Mutation::NoFloor {
-            None
-        } else if let Found::Line(line, _) = &line {
-            // Of a line that says "not encrypted", what the node read at its start.
-            let half_way = line.used == Use::Unused && process.marked && self.marked;
-            (half_way && mutation != Mutation::LineBelieved).then_some(Marked::Sealed)
-        } else if machine.denied && machine.floor_denied {
-            Some(Marked::Unclear)
-        } else if self.marked {
-            Some(Marked::Sealed)
-        } else {
-            Some(Marked::Never)
+        // Of a line that was read, what the node read at its start; of a denied one, now.
+        let marked = match &line {
+            Found::Denied(_) if machine.floor_denied => Marked::Unclear,
+            Found::Denied(_) if self.marked => Marked::Sealed,
+            Found::Denied(_) => Marked::Never,
+            _ if process.marked && self.marked => Marked::Sealed,
+            _ => Marked::Never,
+        };
+        let unused = matches!(&line, Found::Line(line, _) if line.used == Use::Unused);
+        let floor = match mutation {
+            Mutation::NoFloor => Marked::Never,
+            Mutation::LineBelieved if unused => Marked::Never,
+            _ => marked,
         };
         Answer {
             line,
@@ -494,7 +512,7 @@ impl World {
             && process.standing.waiting().is_none()
             && process.standing.epoch() == Some(epoch);
         let only_denied = matches!(answer.line, Found::Denied(_))
-            && answer.floor == Some(Marked::Never)
+            && answer.floor == Marked::Never
             && process.standing.reason().is_none()
             && process.standing.waiting().is_none();
         let opened = match &answer.line {
@@ -505,7 +523,7 @@ impl World {
         let no_key = unused && opened.is_none() && process.marked;
         self.seen.no_key += usize::from(no_key);
         let alone = unused && process.marked && process.standing.writes() != Writes::Plain;
-        let verdict: Verdict<&'static str> = process.standing.judge(epoch, answer);
+        let verdict: Verdict<&'static str> = process.standing.judge(answer);
         // As a node keeps the keys that it opened: also of a line that it does not believe.
         let holds = verdict.checked().is_some() || verdict.is_half_way();
         process.held.extend(opened.filter(|_| holds));
@@ -726,8 +744,36 @@ impl World {
 
     /// Whoever puts the true line back puts the mark back too.
     fn gives_back(&mut self) {
-        if self.shown == Shown::True && std::mem::take(&mut self.robbed) {
-            self.marked = true;
+        if self.shown == Shown::True {
+            self.marked |= std::mem::take(&mut self.robbed);
+            self.forgotten = false;
+        }
+    }
+
+    fn runs_in_the_clear(&self, node: usize) -> bool {
+        let process = self.machines[node].runs.as_ref();
+        process.is_some_and(|process| {
+            let line = process.standing.furthest();
+            line.is_some() && process.standing.writes() == Writes::Plain
+        })
+    }
+
+    /// A process that stood still goes on. Its lease is over, so a new epoch begins.
+    fn wakes(&mut self, node: usize) {
+        self.machines[node].paused = 0;
+        if self.machines[node].runs.is_none() {
+            return;
+        }
+        self.hears(node);
+        self.begins(node);
+        // What stays open: no live node is there that saw the app encrypted. It goes on by what
+        // it knew, and others take its word, until one starts whose disk knows better.
+        let known = self.live().iter().any(|said| {
+            let line = said.seen.as_ref().and_then(Current::seen);
+            line.is_some_and(|line| is_sealed(&line))
+        });
+        if self.shown != Shown::True && !known {
+            self.forgotten = true;
         }
     }
 
@@ -753,9 +799,29 @@ impl World {
                 self.story = Story::Back(self.now + 400);
             }
             Story::Back(until) if self.now >= until => self.story = Story::None,
+            Story::ToPause if self.runs_in_the_clear(0) && !self.marked => {
+                self.machines[0].paused = u64::MAX;
+                self.story = Story::Paused;
+            }
+            Story::Paused if self.converted && self.shown == Shown::True => {
+                let first = self.lines.iter().copied().find(unused);
+                self.shown = Shown::Back(first);
+                self.wakes(0);
+                for machine in &mut self.machines {
+                    (machine.denied, machine.given) = (false, Given::Right);
+                }
+                self.seen.woken += 1;
+                self.story = Story::Woken(self.now + 60);
+            }
+            Story::Woken(until) if self.now >= until => {
+                for machine in &mut self.machines[1..] {
+                    (machine.runs, machine.kept) = (None, None);
+                }
+                self.story = Story::Back(self.now + 300);
+            }
             _ => {}
         }
-        matches!(self.story, Story::Back(_))
+        matches!(self.story, Story::Back(_) | Story::Woken(_))
     }
 
     fn tick(&mut self) {
@@ -769,6 +835,12 @@ impl World {
                 }
                 continue;
             }
+            if self.machines[node].paused > self.now {
+                continue;
+            }
+            if self.machines[node].paused > 0 {
+                self.wakes(node);
+            }
             self.settles(node);
             match self.rng.below(400) {
                 0..=2 => self.machines[node].runs = None,
@@ -778,6 +850,8 @@ impl World {
                     self.machines[node].kept = None;
                 }
                 4..=9 => self.begins(node),
+                // For longer than its lease lasts, or not.
+                180 => self.machines[node].paused = self.now + self.rng.below(4 * BELIEVED),
                 10..=59 => {
                     let process = self.machines[node].runs.as_ref().unwrap();
                     if process.reading.is_none() {
@@ -789,7 +863,8 @@ impl World {
             }
         }
         for node in 0..3 {
-            if self.machines[node].runs.is_some() && (self.now + node as u64) % BEAT == 0 {
+            let goes = self.machines[node].runs.is_some() && self.machines[node].paused <= self.now;
+            if goes && (self.now + node as u64) % BEAT == 0 {
                 self.beats(node);
                 self.hears(node);
             }
@@ -798,7 +873,8 @@ impl World {
         let follows = |said: &SealedState| said.seals.is_some_and(|n| n >= number);
         let follow = self.is_sealed() && self.live().iter().all(follows);
         self.seen.converted += usize::from(follow && !self.converted);
-        self.converted = !self.robbed && (self.converted || follow);
+        let open = self.robbed || self.forgotten;
+        self.converted = !open && (self.converted || follow);
         let node = self.rng.below(3) as usize;
         match self.rng.below(1_000) {
             _ if led => {}
@@ -838,6 +914,7 @@ impl World {
             self.lines.push(Current { used, ..line });
         }
         for machine in &mut self.machines {
+            machine.paused = 0;
             (machine.denied, machine.floor_denied) = (false, false);
             machine.given = Given::Right;
         }
@@ -850,7 +927,7 @@ impl World {
             let answer = self.answer(node, Mutation::None);
             let (now, truth) = (self.now, self.truth());
             let process = self.machines[node].runs.as_mut().unwrap();
-            let verdict = process.standing.judge(process.epoch, answer);
+            let verdict = process.standing.judge(answer);
             process.standing.settle(process.epoch, now, now, verdict);
             let expected = truth.filter(|line| line.used > Use::Unused);
             (process.told, process.met) = (expected.is_some(), None);
@@ -901,6 +978,7 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
         all.vouched += seen.vouched;
         all.no_key += seen.no_key;
         all.told += seen.told;
+        all.woken += seen.woken;
     }
     let reached = [
         all.sealed,
@@ -919,6 +997,7 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
         all.vouched,
         all.no_key,
         all.told,
+        all.woken,
     ];
     assert!(reached.iter().all(|n| *n > 0), "{all:?}");
 }

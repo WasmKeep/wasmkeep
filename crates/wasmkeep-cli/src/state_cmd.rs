@@ -499,7 +499,7 @@ fn give_up_sealing(args: &GiveUpArgs) -> anyhow::Result<()> {
     }
     println!(
         "{tenant}/{app} is not encrypted, as before. A node that refused it serves it again within \
-         some seconds. `wasmkeep state seal` begins anew whenever you want."
+         some minutes. `wasmkeep state seal` begins anew whenever you want."
     );
     Ok(())
 }
