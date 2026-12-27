@@ -2252,7 +2252,15 @@ impl Cluster {
                 return Some("checking that no other process runs with this node id");
             }
             Identity::Taken(stopped, _) => return Some(stopped.words()),
-            Identity::Refused(words, _) => return Some(words),
+            Identity::Refused(_) => return Some("the bucket does not enforce conditional writes"),
+            Identity::NoRestoreMark(_) => {
+                return Some("the app's restore mark could not be read");
+            }
+            Identity::WitnessDisk(_) => {
+                return Some(
+                    "this node's witness store is an older copy of its disk, and could not be set aside",
+                );
+            }
             Identity::BelowFloor(_) => {
                 return Some(
                     "the app's upgrade floor is not one that this node's version serves, or is unreadable",

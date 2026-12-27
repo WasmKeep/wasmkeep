@@ -1953,7 +1953,7 @@ pub(crate) const FRONT_CALL_OUTCOMES: [&str; 4] = ["ok", "busy", "timeout", "fai
 /// [`crate::ActorService::not_ready`], of the cluster's readiness and the
 /// words of a stopped node. A reason not listed here is still rendered
 /// while it holds; a test keeps the list complete.
-pub(crate) const NOT_READY_REASONS: [&str; 26] = [
+pub(crate) const NOT_READY_REASONS: [&str; 28] = [
     "shutting down",
     "checking that no other process runs with this node id",
     "another process runs with this node id",
@@ -1965,6 +1965,8 @@ pub(crate) const NOT_READY_REASONS: [&str; 26] = [
     "this node's lease is being removed by cluster forget",
     "this node holds no lease",
     "the bucket does not enforce conditional writes",
+    "the app's restore mark could not be read",
+    "this node's witness store is an older copy of its disk, and could not be set aside",
     "the app's upgrade floor is not one that this node's version serves, or is unreadable",
     "the app's generation floor does not say `markers none`: run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14",
     "a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized",

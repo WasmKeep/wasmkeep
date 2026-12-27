@@ -17,11 +17,15 @@ pub(crate) enum Identity {
     /// lease. The verdict, and why in full for the operator (starting
     /// with the verdict's words).
     Taken(Stopped, String),
-    /// This process must not serve from what it found: the bucket breaks a
-    /// guarantee leases rely on ([`Cluster::check_bucket`]), the app's restore mark
-    /// cannot be read, or its witness store is an older copy that could not be set
-    /// aside. In a few words for the readiness answer, then why, for the operator.
-    Refused(&'static str, String),
+    /// The bucket breaks a guarantee leases rely on; why, for the operator
+    /// ([`Cluster::check_bucket`]).
+    Refused(String),
+    /// The app's restore mark could not be read; why
+    /// ([`Cluster::read_restored_to`]).
+    NoRestoreMark(String),
+    /// The node's witness store is an older copy of its disk, and could not be set
+    /// aside; why ([`Cluster::compare_witness`]).
+    WitnessDisk(String),
     /// The app's upgrade floor is above this binary's minor version, or
     /// unreadable; why, for the operator ([`Cluster::read_floor`]).
     BelowFloor(String),
@@ -332,7 +336,9 @@ impl Cluster {
         match state {
             Ok(
                 Identity::Taken(_, why)
-                | Identity::Refused(_, why)
+                | Identity::Refused(why)
+                | Identity::NoRestoreMark(why)
+                | Identity::WitnessDisk(why)
                 | Identity::BelowFloor(why)
                 | Identity::VersionSkew(why)
                 | Identity::MarkersLeft(why),

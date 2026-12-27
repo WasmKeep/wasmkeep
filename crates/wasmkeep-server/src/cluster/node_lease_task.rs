@@ -322,10 +322,7 @@ impl Cluster {
         let checks = async {
             if let Some(why) = self.check_bucket().await {
                 tracing::error!("{why}");
-                self.identity.send_replace(Identity::Refused(
-                    "the bucket does not enforce conditional writes",
-                    why,
-                ));
+                self.identity.send_replace(Identity::Refused(why));
                 return None;
             }
             // Before any write: a binary below the app's upgrade floor never
@@ -348,10 +345,7 @@ impl Cluster {
             }
             if let Err(why) = self.read_restored_to().await {
                 tracing::error!("{why}");
-                self.identity.send_replace(Identity::Refused(
-                    "the app's restore mark could not be read",
-                    why,
-                ));
+                self.identity.send_replace(Identity::NoRestoreMark(why));
                 return None;
             }
             Some(floor)
@@ -397,7 +391,7 @@ impl Cluster {
                         // replaces: after it nothing would tell an older copy.
                         if let Err(why) = self.compare_witness().await {
                             tracing::error!("{why}");
-                            self.identity.send_replace(Identity::Refused("this node's witness store is an older copy of its disk, and could not be set aside", why));
+                            self.identity.send_replace(Identity::WitnessDisk(why));
                             return None;
                         }
                         // Before the write: the twin check reads it only once

@@ -756,7 +756,8 @@ impl Node {
             0..=29 if p.serves[k] => self.append(k),
             // One of an earlier process never lands on this one's own.
             0..=49 if p.serves[k] => {
-                let _ = self.lease(k) || self.process.is_none() || panic!("not its lease");
+                let landed = self.lease(k);
+                assert!(landed || self.process.is_none(), "not its lease");
             }
             0..=24 => self.serve(k),
             50..=59 => self.upload(k),
