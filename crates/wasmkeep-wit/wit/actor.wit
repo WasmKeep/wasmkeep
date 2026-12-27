@@ -550,6 +550,7 @@ world actor-core {
     import wasmkeep:connect/redis@0.1.0;
     import wasmkeep:connect/mysql@0.1.0;
     import wasmkeep:connect/nats@0.1.0;
+    import wasmkeep:connect/s3@0.1.0;
     import wasmkeep:connect/postgres-transactions@0.1.0;
 }
 
@@ -681,6 +682,7 @@ world front-core {
     import wasmkeep:connect/redis@0.1.0;
     import wasmkeep:connect/mysql@0.1.0;
     import wasmkeep:connect/nats@0.1.0;
+    import wasmkeep:connect/s3@0.1.0;
     import wasmkeep:connect/postgres-transactions@0.1.0;
 }
 

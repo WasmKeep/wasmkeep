@@ -718,6 +718,7 @@ pub const redis = @import("redis.zig");
 /// NATS (ADR 0032); add `wasmkeep_connect.c` to the build.
 pub const webhook = @import("webhook.zig");
 pub const nats = @import("nats.zig");
+pub const s3 = @import("s3.zig");
 
 /// Files (ADR 0030).
 pub const blobs = @import("blobs.zig");

@@ -1493,6 +1493,199 @@ for the first reply under the timeout (`timeout` if none came).
 | --- | --- | --- | --- | --- | --- |
 | `nats::request` | `nats.request` | `nats.request` | `nats.Request` | `wk_nats_request` | `wk.nats.request` |
 
+## Interface `connect/s3`
+
+Objects in a bucket the app supplies. Keys are relative to the binding.
+
+### `bucket-error` (record)
+
+| Field | |
+| --- | --- |
+| `status: u16` |  |
+| `code: string` |  |
+
+### `error` (variant)
+
+A conflict means the condition did not hold. A lost write has
+unknown outcome. An unanswered read is unavailable and safe to repeat.
+
+| Case | |
+| --- | --- |
+| `conflict` |  |
+| `bucket(bucket-error)` |  |
+| `connect(connect-error)` |  |
+
+### `info` (record)
+
+| Field | |
+| --- | --- |
+| `size: u64` |  |
+| `content-type: option<string>` |  |
+| `etag: option<string>` |  |
+| `modified-ms: option<u64>` |  |
+
+### `object` (record)
+
+| Field | |
+| --- | --- |
+| `info: info` |  |
+| `body: list<u8>` |  |
+
+### `entry` (record)
+
+| Field | |
+| --- | --- |
+| `key: string` |  |
+| `size: u64` |  |
+| `etag: option<string>` |  |
+| `modified-ms: option<u64>` |  |
+
+### `page` (record)
+
+| Field | |
+| --- | --- |
+| `entries: list<entry>` |  |
+| `next: option<string>` |  |
+
+### `options` (record)
+
+| Field | |
+| --- | --- |
+| `timeout-ms: option<u32>` |  |
+
+### `byte-range` (record)
+
+| Field | |
+| --- | --- |
+| `offset: u64` |  |
+| `length: u64` |  |
+
+### `get-options` (record)
+
+| Field | |
+| --- | --- |
+| `range: option<byte-range>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `put-options` (record)
+
+| Field | |
+| --- | --- |
+| `content-type: option<string>` |  |
+| `if-absent: bool` |  |
+| `if-match: option<string>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `list-options` (record)
+
+| Field | |
+| --- | --- |
+| `after: option<string>` |  |
+| `limit: option<u32>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `download-options` (record)
+
+| Field | |
+| --- | --- |
+| `content-type: option<string>` |  |
+| `content-disposition: option<string>` |  |
+| `seconds: option<u32>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `upload-options` (record)
+
+| Field | |
+| --- | --- |
+| `size: u64` |  |
+| `content-type: string` |  |
+| `seconds: option<u32>` |  |
+| `timeout-ms: option<u32>` |  |
+
+### `head`
+
+```wit
+head: func(binding: string, key: string, options: options) -> result<option<info>, error>;
+```
+
+Metadata, or none for a missing key.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::head` | `s3.head` | `s3.head` | `s3.Head` | `wk_s3_head` | `wk.s3.head` |
+
+### `get`
+
+```wit
+get: func(binding: string, key: string, options: get-options) -> result<option<object>, error>;
+```
+
+At most 16 MiB. Size is always the size of the whole object.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::get` | `s3.get` | `s3.get` | `s3.Get` | `wk_s3_get` | `wk.s3.get` |
+
+### `put`
+
+```wit
+put: func(binding: string, key: string, body: list<u8>, options: put-options) -> result<option<string>, error>;
+```
+
+Store up to 16 MiB. Returns the ETag if the bucket gave one.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::put` | `s3.put` | `s3.put` | `s3.Put` | `wk_s3_put` | `wk.s3.put` |
+
+### `delete`
+
+```wit
+delete: func(binding: string, key: string, options: options) -> result<_, error>;
+```
+
+Delete one key. A missing key is a success.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::delete` | `s3.delete` | `s3.delete` | `s3.Delete` | `wk_s3_delete` | `wk.s3.delete` |
+
+### `list`
+
+```wit
+list: func(binding: string, prefix: string, options: list-options) -> result<page, error>;
+```
+
+Up to 1,000 entries. Pass next as after for the next page.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::list` | `s3.list` | `s3.list` | `s3.List` | `wk_s3_list` | `wk.s3.list` |
+
+### `link-download`
+
+```wit
+link-download: func(binding: string, key: string, options: download-options) -> result<string, error>;
+```
+
+Sign a GET for 300 seconds by default, at most 3,600.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::link_download` | `s3.linkDownload` | `s3.link_download` | `s3.LinkDownload` | `wk_s3_link_download` | `wk.s3.linkDownload` |
+
+### `link-upload`
+
+```wit
+link-upload: func(binding: string, key: string, options: upload-options) -> result<string, error>;
+```
+
+Sign a PUT of this size and type for 900 seconds by default, at most 3,600.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `s3::link_upload` | `s3.linkUpload` | `s3.link_upload` | `s3.LinkUpload` | `wk_s3_link_upload` | `wk.s3.linkUpload` |
+
 ## The clients
 
 What the SDKs make of `actors.call`: the same call by the same name, as each language writes one. A type and a call cannot share a name in C, so a call that gives a `wk_queue_stats` is `wk_queue_get_stats`.

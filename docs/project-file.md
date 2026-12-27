@@ -211,18 +211,20 @@ intentional exception to no-policy compatibility.
 
 ### `[connections.<name>]` (optional)
 
-At most 8 bindings to outside databases or brokers, each named
+At most 8 bindings to outside databases, brokers or buckets, each named
 `[a-z][a-z0-9_]{0,31}`. The URL is a secret, never in the file
 ([connections](connections.md)).
 
 | Key | | |
 | --- | --- | --- |
-| `kind` | required | `postgres`, `mysql`, `redis` or `nats` |
+| `kind` | required | `postgres`, `mysql`, `redis`, `nats` or [`s3`](connect-s3.md) |
 | `classes` | required | the classes that may call it, `_front` for the front |
 | `pool` | optional | connections per node, 5 by default (the total when `pool-total` is set); a node holds at most 32 |
 | `pool-total` | optional | the most connections the whole cluster holds, 1 to 4096 ([more](connections.md#a-limit-for-the-whole-cluster-pool-total)) |
 | `allow-connection` | optional | the addresses it may reach, at most 16 entries, within what the node allows ([more](connections.md#where-a-bindings-credentials-may-go-allow-connection)) |
-| `max-rows`, `max-bytes` | optional | caps on one answer: 10,000 and 8 MiB, the defaults, at most |
+| `max-rows`, `max-bytes` | optional | at most 10,000 rows and 8 MiB by default. S3 allows 1,000 keys per page and 16 MiB per body |
+| `conditional-writes` | `s3` only | allow conditional puts after [checking both conditions](connect-s3.md#conditional-writes). Off by default |
+| `signed-size` | `s3` only | allow [upload links](connect-s3.md#links) after checking signed lengths. Off by default |
 | `read-only` | `postgres`, `mysql` only | `true`: [reads only](connect-postgres.md#a-read-only-binding) |
 | `pooler` | `postgres` only | `"transaction"`: [through PgBouncer](connect-postgres.md#through-pgbouncer) |
 | `transaction-timeout-ms` | `postgres` only | 1 to 10,000, 5,000 by default ([transactions](connect-postgres.md#transactions-across-calls)) |

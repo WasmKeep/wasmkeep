@@ -106,6 +106,7 @@ const bundle = await build({
     "@wasmkeep/sdk/redis": join(sdkRoot, "src", "redis.ts"),
     "@wasmkeep/sdk/mysql": join(sdkRoot, "src", "mysql.ts"),
     "@wasmkeep/sdk/nats": join(sdkRoot, "src", "nats.ts"),
+    "@wasmkeep/sdk/s3": join(sdkRoot, "src", "s3.ts"),
     "@wasmkeep/sdk":join(sdkRoot, "src", "index.ts"),
   },
   logLevel: "warning",
@@ -133,7 +134,7 @@ const source = bundle.outputFiles[0].text;
 // imports are exactly those of the matching narrow world of the package,
 // where one exists (`actor-without-files`, `actor-without-redis`, ...).
 const usesFiles = /["']wasmkeep:actor\/blobs@/.test(source);
-const connectors = ["postgres", "redis", "mysql", "nats", "postgres-transactions"].filter((kind) =>
+const connectors = ["postgres", "redis", "mysql", "nats", "s3", "postgres-transactions"].filter((kind) =>
   new RegExp(`["']wasmkeep:connect/${kind}@`).test(source),
 );
 const witWorld = "wasmkeep-build";

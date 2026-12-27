@@ -423,6 +423,7 @@ async fn start_runtime(
         Arc::clone(&shared.store),
         Arc::clone(&shared.store_once),
     );
+    cluster.bucket_identity = Some(wasmkeep_cli::bucket_identity(&shared.bucket)?);
     cluster.prefix = shared.prefix.clone();
     cluster.file_requests = Some(shared.files.clone());
     cluster.first_read = first_read.await.ok().flatten();

@@ -17,6 +17,7 @@ const db = @import("db.zig");
 const files = @import("files.zig");
 const mysql = @import("mysql.zig");
 const nats = @import("nats.zig");
+const s3 = @import("s3.zig");
 const pg = @import("pg.zig");
 const redis = @import("redis.zig");
 const room = @import("room.zig");
@@ -121,6 +122,7 @@ pub fn fetch(req: *wk.Request) !wk.Response {
     if (std.mem.cutPrefix(u8, path, "/pg/")) |question| return pg.answer(question, query);
     if (std.mem.cutPrefix(u8, path, "/mysql/")) |question| return mysql.answer(question, query);
     if (std.mem.cutPrefix(u8, path, "/redis/")) |question| return redis.answer(question, query);
+    if (std.mem.cutPrefix(u8, path, "/s3/")) |question| return s3.answer(question);
     if (std.mem.cutPrefix(u8, path, "/nats/")) |question| return nats.answer(question, query);
     if (std.mem.cutPrefix(u8, path, "/room/")) |question| return room.answer(question, query);
     if (files.serve(req, path, query)) |r| return r;

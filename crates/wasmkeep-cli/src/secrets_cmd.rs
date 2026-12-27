@@ -784,6 +784,33 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             let store = store_for(&args.app.common.bucket, tenant, app)?;
             let seq = runtime()?.block_on(async {
                 first_key_is_current(&store, &keys, args.app.nodes_have_new_key).await?;
+                for (scope, names) in changes.names() {
+                    if scope != wasmkeep_server::secrets::CONNECTION_SCOPE {
+                        continue;
+                    }
+                    for name in names {
+                        let Some(url) = changes.connection(&name) else {
+                            continue;
+                        };
+                        if url.starts_with("s3://") || url.starts_with("s3+http://") {
+                            let bucket = &args.app.common.bucket;
+                            let (client, prefix) = wasmkeep_cli::open_bucket_unchecked(bucket)?;
+                            if !wasmkeep_server::connect::check_bucket(
+                                &name,
+                                url,
+                                client,
+                                &prefix,
+                                wasmkeep_cli::bucket_identity(bucket)?,
+                            )
+                            .await?
+                            {
+                                eprintln!(
+                                    "connection {name}: bucket check deferred to serving nodes"
+                                );
+                            }
+                        }
+                    }
+                }
                 let seq = store
                     .change(&keys, &keys[0], |set| set.set_all(&changes))
                     .await??;

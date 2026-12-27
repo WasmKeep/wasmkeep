@@ -102,6 +102,7 @@ struct Ask {
     effect: Effect,
     /// How much of an answer that is a success is read.
     most: usize,
+    marker: bool,
     deadline: Instant,
     now: u64,
 }
@@ -116,7 +117,9 @@ struct Answer {
 
 /// A connection to a binding's bucket. One request at a time; not used again once
 /// [`Self::reusable`] says no.
-pub(super) struct Connection {
+pub(crate) struct Connection {
+    pub(crate) idle_since: Instant,
+    pub(crate) socket: Option<tokio::sync::OwnedSemaphorePermit>,
     target: Arc<Target>,
     sender: http1::SendRequest<Full<Bytes>>,
     written: Arc<AtomicU64>,
@@ -135,7 +138,7 @@ impl Drop for Connection {
 impl Connection {
     /// Opens one, to an address that `policy` allows. Nothing that names the binding or its
     /// bucket is in the error.
-    pub(super) async fn open(
+    pub(crate) async fn open(
         target: Arc<Target>,
         policy: &ConnectPolicy,
         deadline: Instant,
@@ -157,7 +160,7 @@ impl Connection {
         Self::on(target, socket, deadline).await
     }
 
-    async fn on<S>(
+    pub(super) async fn on<S>(
         target: Arc<Target>,
         socket: S,
         deadline: Instant,
@@ -181,6 +184,8 @@ impl Connection {
         Ok(Self {
             target,
             sender,
+            idle_since: Instant::now(),
+            socket: None,
             written,
             broken: false,
             task,
@@ -188,7 +193,7 @@ impl Connection {
     }
 
     /// Whether another request may go out on it.
-    pub(super) fn reusable(&self) -> bool {
+    pub(crate) fn reusable(&self) -> bool {
         !self.broken && !self.sender.is_closed()
     }
 
@@ -202,7 +207,8 @@ impl Connection {
         let before = self.written.load(Ordering::SeqCst);
         let deadline = ask.deadline;
         self.broken = true;
-        let done = tokio::time::timeout_at(deadline, self.exchange(ask)).await;
+        let mut submitted = false;
+        let done = tokio::time::timeout_at(deadline, self.exchange(ask, &mut submitted)).await;
         let gone = self.written.load(Ordering::SeqCst) != before;
         match done {
             Ok(Ok(answer)) => {
@@ -211,13 +217,16 @@ impl Connection {
             }
             Ok(Err(Broke::Limit)) => Err(Error::Connect(Failure::TooLarge)),
             Ok(Err(Broke::Refused(why))) => Err(Error::refused(why)),
+            // After a timeout the driver can still write a queued request.
+            // A counter sampled before it stops cannot rule that out.
+            Err(_) if submitted => Err(effect.unknown("the deadline passed before the answer")),
             _ if !gone => Err(Error::unavailable("the request was not sent")),
             Ok(Err(Broke::Cut)) => Err(effect.unknown("the connection broke before the answer")),
-            Err(_) => Err(Error::Connect(Failure::Timeout)),
+            Err(_) => Err(effect.unknown("the deadline passed before the answer")),
         }
     }
 
-    async fn exchange(&mut self, ask: Ask) -> Result<Answer, Broke> {
+    async fn exchange(&mut self, ask: Ask, submitted: &mut bool) -> Result<Answer, Broke> {
         let (payload, now) = (sign::sha256(&ask.body), Moment::at(ask.now));
         let mut headers = ask.headers;
         headers.push(("host", self.target.authority()));
@@ -259,6 +268,10 @@ impl Connection {
             .insert(header::AUTHORIZATION, authorization);
 
         self.sender.ready().await.map_err(|_| Broke::Cut)?;
+        if Instant::now() >= ask.deadline {
+            return Err(Broke::Cut);
+        }
+        *submitted = true;
         let answer = self
             .sender
             .send_request(request)
@@ -272,7 +285,10 @@ impl Connection {
         // What a write is answered beside its success is not needed: it is written.
         let wanted = success && ask.effect == Effect::Reads;
         let claimed = hyper::body::Body::size_hint(&body).lower();
-        if wanted && claimed > u64::try_from(most).unwrap_or(u64::MAX) {
+        // A marker check needs only the first bytes, even when a
+        // provider ignores Range and returns the entire object.
+        let marker = ask.marker && head.status == StatusCode::OK;
+        if wanted && !marker && claimed > u64::try_from(most).unwrap_or(u64::MAX) {
             return Err(Broke::Limit);
         }
         let closes = text(&head.headers, &header::CONNECTION)
@@ -283,6 +299,11 @@ impl Connection {
             let Ok(data) = frame.map_err(|_| Broke::Cut)?.into_data() else {
                 continue;
             };
+            if marker && read.len() + data.len() >= most {
+                read.extend_from_slice(&data[..most - read.len()]);
+                kept = false;
+                break;
+            }
             if read.len() + data.len() > most {
                 if wanted {
                     return Err(Broke::Limit);
@@ -314,9 +335,32 @@ impl Connection {
             body: Bytes::new(),
             effect: if reads { Effect::Reads } else { Effect::Writes },
             most: MAX_ERROR,
+            marker: false,
             deadline: call.deadline,
             now: call.now,
             method,
+        }
+    }
+
+    /// Only this fixed check may look outside the binding prefix.
+    pub(super) async fn marker(&mut self, key: &str, call: Call) -> Result<Bytes, Error> {
+        let key = Key::under("", key).map_err(Error::refused)?;
+        let mut ask = self.ask(Method::GET, &key, call);
+        ask.most = 64;
+        ask.marker = true;
+        ask.headers.push(("range", "bytes=0-63".to_owned()));
+        let answer = self.send(ask).await?;
+        let answer = self.success(answer, Effect::Reads)?;
+        match answer.status {
+            StatusCode::OK => Ok(answer.body),
+            StatusCode::PARTIAL_CONTENT
+                if content_range(&answer.headers).is_some_and(|(start, size)| {
+                    start == Some(0) && u64::try_from(answer.body.len()).ok() == Some(size.min(64))
+                }) =>
+            {
+                Ok(answer.body)
+            }
+            _ => Err(odd("the marker range is incomplete")),
         }
     }
 
@@ -500,6 +544,7 @@ impl Connection {
             body: Bytes::new(),
             effect: Effect::Reads,
             most: MAX_LIST,
+            marker: false,
             deadline: call.deadline,
             now: call.now,
         };
@@ -531,7 +576,14 @@ impl Connection {
         // The bucket's own word goes to the guest only as one.
         let is_word =
             (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric());
-        let code = if is_word { code } else { String::new() };
+        let code = if is_word
+            && !code.contains(self.target.secret.reveal())
+            && !code.contains(&self.target.key_id)
+        {
+            code
+        } else {
+            String::new()
+        };
         // Too much at once: not taken, so not done.
         if status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::SERVICE_UNAVAILABLE && code == "SlowDown")
@@ -544,14 +596,11 @@ impl Connection {
         {
             return effect.unknown(&format!("the bucket answered {}", status.as_u16()));
         }
-        let mut text: String = message
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(500)
-            .collect();
+        let mut text = message;
         for part in [self.target.secret.reveal(), self.target.key_id.as_str()] {
             text = text.replace(part, "[redacted]");
         }
+        let text = text.chars().filter(|c| !c.is_control()).take(500).collect();
         let code = match (code.is_empty(), status.is_redirection()) {
             // Never followed: the signature is for this host.
             (_, true) => "WrongRegionOrEndpoint".to_owned(),

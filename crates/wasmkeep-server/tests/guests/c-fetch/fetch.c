@@ -113,12 +113,13 @@ wk_response db(wk_request *req, const char *route);
 wk_response pg(const char *question, const char *table);
 wk_response mysql(const char *question, const char *table);
 wk_response redis(const char *question, const char *key);
+wk_response bucket(const char *question, const char *name);
 wk_response nats(const char *question, const char *name);
 wk_response room(const char *question, const char *name);
 static const struct {
   const char *route;
   wk_response (*answer)(const char *question, const char *table);
-} connectors[] = {{"/pg/", pg}, {"/mysql/", mysql}, {"/redis/", redis}, {"/nats/", nats}, {"/room/", room}};
+} connectors[] = {{"/pg/", pg}, {"/mysql/", mysql}, {"/redis/", redis}, {"/nats/", nats}, {"/s3/", bucket}, {"/room/", room}};
 
 wk_response wk_fetch(wk_request *req) {
   const char *q = strchr(req->path, '?');

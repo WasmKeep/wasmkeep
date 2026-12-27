@@ -43,6 +43,7 @@ const BLOBS = "wasmkeep:actor/blobs@0.2.0";
 const POSTGRES = "wasmkeep:connect/postgres@0.1.0";
 const REDIS = "wasmkeep:connect/redis@0.1.0";
 const MYSQL = "wasmkeep:connect/mysql@0.1.0";
+const S3 = "wasmkeep:connect/s3@0.1.0";
 const NATS = "wasmkeep:connect/nats@0.1.0";
 const TRANSACTIONS = "wasmkeep:connect/postgres-transactions@0.1.0";
 const CONNECT = "wasmkeep:connect/";
@@ -52,6 +53,11 @@ const connects = (got: string[]) => got.some((i) => i.startsWith(CONNECT));
 // bundles use the main entries (`@wasmkeep/sdk`, `@wasmkeep/sdk/front`), so
 // they also show that neither re-exports the connector (`@wasmkeep/sdk/pg`).
 for (const engine of ["quickjs", "starlingmonkey"]) {
+  test(`an S3 front on ${engine} imports the bucket connector alone`, () => {
+    const got = imports("s3-front.js", "front", engine);
+    assert(got.includes(S3), got.join(", "));
+    for (const other of [POSTGRES, REDIS, MYSQL, NATS]) assert(!got.includes(other));
+  });
   test(`a webhook front on ${engine} imports the verifier`, () => {
     const got = imports("webhook-front.js", "front", engine);
     assert(got.includes(WEBHOOK), got.join(", "));
@@ -105,6 +111,7 @@ for (const [fixture, world, files, postgres, redis, mysql, nats, engines] of [
       assert.equal(got.includes(POSTGRES), postgres, got.join(", "));
       assert.equal(got.includes(REDIS), redis, got.join(", "));
       assert.equal(got.includes(MYSQL), mysql, got.join(", "));
+      assert(!got.includes(S3));
       assert.equal(got.includes(NATS), nats, got.join(", "));
       assert.equal(connects(got), postgres || redis || mysql || nats, got.join(", "));
       assert(!got.includes(TRANSACTIONS), got.join(", "));

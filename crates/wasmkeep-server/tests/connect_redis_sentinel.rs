@@ -60,6 +60,8 @@ fn connection(mode: Option<RedisMode>) -> Connection {
         mode,
         transaction_timeout_ms: None,
         pool_total: None,
+        signed_size: false,
+        conditional_writes: false,
         allow_connection: Vec::new(),
     }
 }

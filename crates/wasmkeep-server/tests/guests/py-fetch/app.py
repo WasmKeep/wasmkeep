@@ -18,6 +18,7 @@ from urllib.parse import parse_qs
 import dbs
 import files
 import mysqls
+import buckets
 import natss
 import pgs
 import rediss
@@ -67,7 +68,7 @@ class Fetch(Actor):
             return script.serve(req, path[len("/sdk/") :], query.removeprefix("url="))
         if path.startswith("/db/"):
             return dbs.answer(req.method, path[len("/db/") :], req.text())
-        for route, connector in (("/pg/", pgs), ("/mysql/", mysqls), ("/redis/", rediss), ("/nats/", natss), ("/room/", rooms)):
+        for route, connector in (("/pg/", pgs), ("/mysql/", mysqls), ("/redis/", rediss), ("/nats/", natss), ("/s3/", buckets), ("/room/", rooms)):
             if path.startswith(route):
                 return connector.answer(path[len(route) :], query)
         filed = files.serve(req, path, query)

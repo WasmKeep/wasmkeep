@@ -1,6 +1,6 @@
 /* External databases and brokers through a binding the app declares (ADR 0032):
  * PostgreSQL (wk_pg_*), MySQL and MariaDB (wk_mysql_*), Redis and Valkey
- * (wk_redis_*), and NATS (wk_nats_*). Included by wasmkeep.h; add wasmkeep_connect.c to the build to
+ * (wk_redis_*), NATS (wk_nats_*), and S3 (wk_s3_*). Included by wasmkeep.h; add wasmkeep_connect.c to the build to
  * use it. The app names the binding (`[connections.main]` in wasmkeep.toml);
  * the node holds the URL and its password, and never hands them over.
  *
@@ -573,6 +573,64 @@ bool wk_nats_reply_header_at(const wk_nats_reply *reply, size_t i, wk_bytes *nam
  * reply. Nobody listening is no-responders; no reply in time is timeout. */
 bool wk_nats_request(wk_nats_reply *reply, const char *binding, const char *subject, const void *payload, size_t len,
                      const wk_nats_options *options);
+
+/* S3. Zero or NULL selects the default for optional inputs. The caller
+ * owns successful results. Use the matching free function once. */
+typedef struct wk_s3_error {
+  uint16_t status;
+  char code[65];
+  bool unknown_outcome, safe_to_retry;
+} wk_s3_error;
+wk_s3_error wk_s3_last_error(void);
+
+typedef struct wk_s3_object {
+  bool found, has_modified_ms;
+  uint64_t size, modified_ms;
+  wk_bytes content_type, etag, body;
+} wk_s3_object;
+void wk_s3_object_free(wk_s3_object *out);
+
+typedef struct wk_s3_range {
+  uint64_t offset, length;
+} wk_s3_range;
+
+typedef struct wk_s3_put_options {
+  const char *content_type, *if_match;
+  bool if_absent;
+  uint32_t timeout_ms;
+} wk_s3_put_options;
+
+typedef struct wk_s3_entry {
+  wk_bytes key, etag;
+  uint64_t size, modified_ms;
+  bool has_modified_ms;
+} wk_s3_entry;
+
+typedef struct wk_s3_page {
+  wk_s3_entry *entries;
+  size_t count;
+  wk_bytes next;
+} wk_s3_page;
+void wk_s3_page_free(wk_s3_page *out);
+
+typedef struct wk_s3_download_options {
+  const char *content_type, *content_disposition;
+  uint32_t seconds, timeout_ms;
+} wk_s3_download_options;
+
+/* A missing key is a success with found false. Pass NULL for the whole object. */
+bool wk_s3_head(wk_s3_object *out, const char *binding, const char *key, uint32_t timeout_ms);
+bool wk_s3_get(wk_s3_object *out, const char *binding, const char *key, const wk_s3_range *range, uint32_t timeout_ms);
+/* The optional ETag and the links are owned strings. Free with wk_s3_text_free. */
+bool wk_s3_put(wk_bytes *etag, const char *binding, const char *key, const void *body, size_t len,
+               const wk_s3_put_options *options);
+bool wk_s3_delete(const char *binding, const char *key, uint32_t timeout_ms);
+bool wk_s3_list(wk_s3_page *out, const char *binding, const char *prefix, const char *after, uint32_t limit,
+                uint32_t timeout_ms);
+bool wk_s3_link_download(wk_bytes *out, const char *binding, const char *key, const wk_s3_download_options *options);
+bool wk_s3_link_upload(wk_bytes *out, const char *binding, const char *key, uint64_t size, const char *content_type,
+                       uint32_t seconds, uint32_t timeout_ms);
+void wk_s3_text_free(wk_bytes *out);
 
 #ifdef __cplusplus
 }

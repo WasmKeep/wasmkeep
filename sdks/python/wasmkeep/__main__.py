@@ -51,6 +51,7 @@ _IMPORTS = {
     "wasmkeep.http_stream": ["http-stream"],
     "wasmkeep.blobs": ["blobs"],
     "wasmkeep.nats": ["wasmkeep:connect/nats@0.1.0"],
+    "wasmkeep.s3": ["wasmkeep:connect/s3@0.1.0"],
     "wasmkeep.pg": ["wasmkeep:connect/postgres@0.1.0"],
     "wasmkeep.mysql": ["wasmkeep:connect/mysql@0.1.0"],
     "wasmkeep.pg_transactions": ["wasmkeep:connect/postgres-transactions@0.1.0"],

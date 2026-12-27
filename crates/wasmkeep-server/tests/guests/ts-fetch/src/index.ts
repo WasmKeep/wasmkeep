@@ -22,6 +22,7 @@ import * as streams from "@wasmkeep/sdk/http-stream";
 import { defineActor, http, storage } from "@wasmkeep/sdk";
 import * as mysql from "./mysql";
 import * as nats from "./nats";
+import * as s3 from "./s3";
 import * as pg from "./pg";
 import * as redis from "./redis";
 import * as room from "./room";
@@ -64,6 +65,7 @@ export default defineActor({
     const [, route, question] = path.split("/");
     if (route === "pg") return pg.answer(question, query ?? "");
     if (route === "room") return room.answer(question, query ?? "");
+    if (route === "s3") return s3.answer(question);
     if (route === "nats") return nats.answer(question, query ?? "");
     if (route === "redis") return redis.answer(question, query ?? "");
     if (route === "mysql") return mysql.answer(question, query ?? "");

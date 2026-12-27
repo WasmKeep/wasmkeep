@@ -19,6 +19,11 @@
 - The [agent](../../examples/agent) streams each numbered attempt into a
   big room. It saves the final answer for readers who return later.
 
+- Actors and fronts can use [an external S3 bucket](../connect-s3.md)
+  in all six SDKs. The binding supports metadata, whole or ranged reads,
+  writes, deletes, listings and signed links. Conditional writes and
+  signed uploads each require a provider check and an explicit opt-in.
+
 - [Outgoing HTTP](../reference/api.md#outgoing-http) reports the failure
   kind and whether this attempt may have been sent. All six SDKs flag
   replies cut at the byte limit. The [shop](../../examples/shop) checks both.

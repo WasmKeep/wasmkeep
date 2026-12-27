@@ -33,6 +33,8 @@ pub(super) fn with_total(total: u32) -> impl FnOnce(&mut ActorConfig) {
                 mode: None,
                 transaction_timeout_ms: None,
                 pool_total: Some(total),
+                signed_size: false,
+                conditional_writes: false,
                 allow_connection: Vec::new(),
                 max_bytes: 65_536,
                 classes: BTreeSet::from(["counter".to_owned()]),

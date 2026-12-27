@@ -42,6 +42,7 @@
 - [Redis and Valkey through a connection](connect-redis.md)
 - [MySQL and MariaDB through a connection](connect-mysql.md)
 - [NATS through a connection](connect-nats.md)
+- [An app’s own S3 bucket](connect-s3.md)
 - [WASI 0.3 (experimental)](wasi-0-3.md)
 - [Typed actor clients and structured errors](typed-clients.md)
 

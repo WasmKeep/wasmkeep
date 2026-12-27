@@ -1069,6 +1069,7 @@ fn serve_on(
                 &config.app,
             ))?;
             let mut cluster = ClusterConfig::new(node_id, advertise, opened.store, opened.once);
+            cluster.bucket_identity = Some(wasmkeep_cli::bucket_identity(bucket)?);
             cluster.prefix = opened.prefix;
             cluster.file_requests = Some(opened.files);
             cluster.attempts = Some(opened.attempts);

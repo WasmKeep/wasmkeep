@@ -109,6 +109,9 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	if question, ok := strings.CutPrefix(path, "/redis/"); ok {
 		return wasmkeep.Text(200, redisAnswer(question, query))
 	}
+	if question, ok := strings.CutPrefix(path, "/s3/"); ok {
+		return wasmkeep.Text(200, bucketAnswer(question))
+	}
 	if question, ok := strings.CutPrefix(path, "/nats/"); ok {
 		return wasmkeep.Text(200, natsAnswer(question, query))
 	}

@@ -140,7 +140,11 @@ impl Endpoints for FirstThatConnects {
         url.hosts.clone()
     }
 
-    fn fit(&self, _: &Conn, _: &Work) -> Fit {
+    fn fit(&self, _: &Conn, work: &Work) -> Fit {
+        // A stale socket makes a write ambiguous. Always open a fresh one.
+        if matches!(work, Work::S3(call) if call.writes()) {
+            return Fit::Close;
+        }
         Fit::Use
     }
 }
@@ -160,6 +164,8 @@ pub(super) fn for_url(url: &ConnectionUrl, keys: Keys) -> Box<dyn Endpoints> {
         ConnectionKind::Redis if keys.cluster => Box::new(Cluster::new(url)),
         // A NATS cluster's servers: the URL's in order, the first that
         // opens; the servers a server names are never followed.
-        ConnectionKind::Redis | ConnectionKind::Nats => Box::new(FirstThatConnects),
+        ConnectionKind::Redis | ConnectionKind::Nats | ConnectionKind::S3 => {
+            Box::new(FirstThatConnects)
+        }
     }
 }

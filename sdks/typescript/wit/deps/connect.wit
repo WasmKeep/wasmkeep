@@ -476,3 +476,84 @@ interface nats {
     request: func(binding: string, subject: string, headers: list<header>, payload: list<u8>, options: request-options)
         -> result<reply, error>;
 }
+
+/// Objects in a bucket the app supplies. Keys are relative to the binding.
+interface s3 {
+    use types.{connect-error};
+
+    record bucket-error {
+        status: u16,
+        code: string,
+    }
+    /// A conflict means the condition did not hold. A lost write has
+    /// unknown outcome. An unanswered read is unavailable and safe to repeat.
+    variant error {
+        conflict,
+        bucket(bucket-error),
+        connect(connect-error),
+    }
+    record info {
+        size: u64,
+        content-type: option<string>,
+        etag: option<string>,
+        modified-ms: option<u64>,
+    }
+    record object {
+        info: info,
+        body: list<u8>,
+    }
+    record entry {
+        key: string,
+        size: u64,
+        etag: option<string>,
+        modified-ms: option<u64>,
+    }
+    record page {
+        entries: list<entry>,
+        next: option<string>,
+    }
+    record options { timeout-ms: option<u32> }
+    record byte-range { offset: u64, length: u64 }
+    record get-options {
+        range: option<byte-range>,
+        timeout-ms: option<u32>,
+    }
+    record put-options {
+        content-type: option<string>,
+        if-absent: bool,
+        if-match: option<string>,
+        timeout-ms: option<u32>,
+    }
+    record list-options {
+        after: option<string>,
+        limit: option<u32>,
+        timeout-ms: option<u32>,
+    }
+    record download-options {
+        content-type: option<string>,
+        content-disposition: option<string>,
+        seconds: option<u32>,
+        timeout-ms: option<u32>,
+    }
+    record upload-options {
+        size: u64,
+        content-type: string,
+        seconds: option<u32>,
+        timeout-ms: option<u32>,
+    }
+
+    /// Metadata, or none for a missing key.
+    head: func(binding: string, key: string, options: options) -> result<option<info>, error>;
+    /// At most 16 MiB. Size is always the size of the whole object.
+    get: func(binding: string, key: string, options: get-options) -> result<option<object>, error>;
+    /// Store up to 16 MiB. Returns the ETag if the bucket gave one.
+    put: func(binding: string, key: string, body: list<u8>, options: put-options) -> result<option<string>, error>;
+    /// Delete one key. A missing key is a success.
+    delete: func(binding: string, key: string, options: options) -> result<_, error>;
+    /// Up to 1,000 entries. Pass next as after for the next page.
+    %list: func(binding: string, prefix: string, options: list-options) -> result<page, error>;
+    /// Sign a GET for 300 seconds by default, at most 3,600.
+    link-download: func(binding: string, key: string, options: download-options) -> result<string, error>;
+    /// Sign a PUT of this size and type for 900 seconds by default, at most 3,600.
+    link-upload: func(binding: string, key: string, options: upload-options) -> result<string, error>;
+}

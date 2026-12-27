@@ -22,6 +22,83 @@ use wit_parser::{
 /// listed here (and implemented in the SDKs). `gap:NAME`: that SDK does not
 /// have it, for the reason of that gap in `sdks/gaps.txt`.
 const SDK_NAMES: &[(&str, [&str; 6])] = &[
+    (
+        "connect/s3.head",
+        [
+            "s3::head",
+            "s3.head",
+            "s3.head",
+            "s3.Head",
+            "wk_s3_head",
+            "wk.s3.head",
+        ],
+    ),
+    (
+        "connect/s3.get",
+        [
+            "s3::get",
+            "s3.get",
+            "s3.get",
+            "s3.Get",
+            "wk_s3_get",
+            "wk.s3.get",
+        ],
+    ),
+    (
+        "connect/s3.put",
+        [
+            "s3::put",
+            "s3.put",
+            "s3.put",
+            "s3.Put",
+            "wk_s3_put",
+            "wk.s3.put",
+        ],
+    ),
+    (
+        "connect/s3.delete",
+        [
+            "s3::delete",
+            "s3.delete",
+            "s3.delete",
+            "s3.Delete",
+            "wk_s3_delete",
+            "wk.s3.delete",
+        ],
+    ),
+    (
+        "connect/s3.list",
+        [
+            "s3::list",
+            "s3.list",
+            "s3.list",
+            "s3.List",
+            "wk_s3_list",
+            "wk.s3.list",
+        ],
+    ),
+    (
+        "connect/s3.link-download",
+        [
+            "s3::link_download",
+            "s3.linkDownload",
+            "s3.link_download",
+            "s3.LinkDownload",
+            "wk_s3_link_download",
+            "wk.s3.linkDownload",
+        ],
+    ),
+    (
+        "connect/s3.link-upload",
+        [
+            "s3::link_upload",
+            "s3.linkUpload",
+            "s3.link_upload",
+            "s3.LinkUpload",
+            "wk_s3_link_upload",
+            "wk.s3.linkUpload",
+        ],
+    ),
     // Connectors (ADR 0032), each in a module of its own.
     (
         "connect/postgres.query",
@@ -1394,6 +1471,7 @@ fn every_name_is_in_its_sdk() {
                 "queue",
                 "redis",
                 "room",
+                "s3",
                 "shard",
                 "testkit",
                 "webhook",
@@ -1649,6 +1727,7 @@ fn the_narrow_worlds_lack_only_files_connectors_webhook_and_http_stream() {
         "wasmkeep:connect/redis@0.1.0",
         "wasmkeep:connect/mysql@0.1.0",
         "wasmkeep:connect/nats@0.1.0",
+        "wasmkeep:connect/s3@0.1.0",
         "wasmkeep:connect/postgres-transactions@0.1.0",
     ];
     let postgres = ["wasmkeep:connect/postgres@0.1.0"];
@@ -1656,6 +1735,7 @@ fn the_narrow_worlds_lack_only_files_connectors_webhook_and_http_stream() {
     let later = [
         "wasmkeep:connect/mysql@0.1.0",
         "wasmkeep:connect/nats@0.1.0",
+        "wasmkeep:connect/s3@0.1.0",
         "wasmkeep:connect/postgres-transactions@0.1.0",
     ];
     let set = |parts: &[&[&str]]| -> BTreeSet<String> {

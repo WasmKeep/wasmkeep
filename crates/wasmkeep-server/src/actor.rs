@@ -1920,7 +1920,7 @@ fn capacity_response() -> Response<HyperOutgoingBody> {
 }
 
 /// Store data for an actor instance.
-struct ActorHost {
+pub(crate) struct ActorHost {
     /// The deploy sequence this instance last recorded in the database.
     checked_seq: Option<u64>,
     /// The component version this instance knows `on-init` has run for.

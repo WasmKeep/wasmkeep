@@ -30,7 +30,8 @@ static struct {
   int code, err_code; /* MySQL's; a stream's */
   int statement;
   bool unknown_outcome, safe_to_retry;
-} last = {"", 0, 0, -1, false, false};
+  char bucket_code[65];
+} last = {"", 0, 0, -1, false, false, ""};
 
 /* Keeps the error, with the text every SDK gives it. */
 static void failed(const char *kind, const char *words, const actor_string_t *detail, bool unknown) {
@@ -907,4 +908,182 @@ void wk_nats_reply_free(wk_nats_reply *reply) {
     free(reply->raw_);
   }
   memset(reply, 0, sizeof *reply);
+}
+
+/* --------------------------------------------------------------- S3 */
+
+wk_s3_error wk_s3_last_error(void) {
+  wk_s3_error e = {(uint16_t)last.code, "", last.unknown_outcome, last.safe_to_retry};
+  memcpy(e.code, last.bucket_code, sizeof e.code);
+  return e;
+}
+
+static bool s3_failed(wasmkeep_connect_s3_error_t *e) {
+  switch (e->tag) {
+    case WASMKEEP_CONNECT_S3_ERROR_CONFLICT: failed("conflict", "conflict", NULL, false); break;
+    case WASMKEEP_CONNECT_S3_ERROR_BUCKET: {
+      const actor_string_t *code = &e->val.bucket.code;
+      failed("bucket", "bucket", code, false);
+      last.code = e->val.bucket.status;
+      if (code->len) memcpy(last.bucket_code, code->ptr, code->len < 64 ? code->len : 64);
+      break;
+    }
+    default: connect_failed(&e->val.connect, "timeout", "too large", false); break;
+  }
+  wasmkeep_connect_s3_error_free(e);
+  return false;
+}
+
+static actor_option_u32_t s3_number(uint32_t n) {
+  return (actor_option_u32_t){n != 0, n};
+}
+
+static actor_option_string_t s3_string(const char *s) {
+  actor_option_string_t value = {0};
+  if (s) { value.is_some = true; value.val = str(s); }
+  return value;
+}
+
+static wk_bytes s3_text(const actor_option_string_t *s) {
+  return s->is_some ? view(&s->val) : (wk_bytes){0};
+}
+
+void wk_s3_text_free(wk_bytes *out) {
+  if (out->len) free((void *)out->ptr);
+  *out = (wk_bytes){0};
+}
+
+void wk_s3_object_free(wk_s3_object *out) {
+  wk_s3_text_free(&out->content_type);
+  wk_s3_text_free(&out->etag);
+  wk_s3_text_free(&out->body);
+  *out = (wk_s3_object){0};
+}
+
+static void s3_info(wk_s3_object *out, const wasmkeep_connect_s3_info_t *i) {
+  out->found = true;
+  out->size = i->size;
+  out->content_type = s3_text(&i->content_type);
+  out->etag = s3_text(&i->etag);
+  out->has_modified_ms = i->modified_ms.is_some;
+  if (out->has_modified_ms) out->modified_ms = i->modified_ms.val;
+}
+
+bool wk_s3_head(wk_s3_object *out, const char *binding, const char *key, uint32_t timeout_ms) {
+  *out = (wk_s3_object){0};
+  actor_string_t b = str(binding), k = str(key);
+  wasmkeep_connect_s3_options_t o = {s3_number(timeout_ms)};
+  wasmkeep_connect_s3_option_info_t r;
+  wasmkeep_connect_s3_error_t e;
+  if (!wasmkeep_connect_s3_head(&b, &k, &o, &r, &e)) return s3_failed(&e);
+  if (r.is_some) s3_info(out, &r.val);
+  return true;
+}
+
+bool wk_s3_get(wk_s3_object *out, const char *binding, const char *key, const wk_s3_range *range, uint32_t timeout_ms) {
+  *out = (wk_s3_object){0};
+  actor_string_t b = str(binding), k = str(key);
+  wasmkeep_connect_s3_get_options_t o = {0};
+  o.timeout_ms = s3_number(timeout_ms);
+  if (range) {
+    o.range.is_some = true;
+    o.range.val.offset = range->offset;
+    o.range.val.length = range->length;
+  }
+  wasmkeep_connect_s3_option_object_t r;
+  wasmkeep_connect_s3_error_t e;
+  if (!wasmkeep_connect_s3_get(&b, &k, &o, &r, &e)) return s3_failed(&e);
+  if (r.is_some) {
+    s3_info(out, &r.val.info);
+    out->body = (wk_bytes){(const char *)r.val.body.ptr, r.val.body.len};
+  }
+  return true;
+}
+
+bool wk_s3_put(wk_bytes *etag, const char *binding, const char *key, const void *body, size_t len,
+               const wk_s3_put_options *options) {
+  *etag = (wk_bytes){0};
+  actor_string_t b = str(binding), k = str(key);
+  actor_list_u8_t data = {(uint8_t *)body, len};
+  wasmkeep_connect_s3_put_options_t o = {0};
+  if (options) {
+    o.content_type = s3_string(options->content_type);
+    o.if_absent = options->if_absent;
+    o.if_match = s3_string(options->if_match);
+    o.timeout_ms = s3_number(options->timeout_ms);
+  }
+  actor_option_string_t r;
+  wasmkeep_connect_s3_error_t e;
+  if (!wasmkeep_connect_s3_put(&b, &k, &data, &o, &r, &e)) return s3_failed(&e);
+  *etag = s3_text(&r);
+  return true;
+}
+
+bool wk_s3_delete(const char *binding, const char *key, uint32_t timeout_ms) {
+  actor_string_t b = str(binding), k = str(key);
+  wasmkeep_connect_s3_options_t o = {s3_number(timeout_ms)};
+  wasmkeep_connect_s3_error_t e;
+  return wasmkeep_connect_s3_delete(&b, &k, &o, &e) || s3_failed(&e);
+}
+
+bool wk_s3_list(wk_s3_page *out, const char *binding, const char *prefix, const char *after, uint32_t limit,
+                uint32_t timeout_ms) {
+  *out = (wk_s3_page){0};
+  actor_string_t b = str(binding), p = str(prefix);
+  wasmkeep_connect_s3_list_options_t o = {s3_string(after), s3_number(limit), s3_number(timeout_ms)};
+  wasmkeep_connect_s3_page_t r;
+  wasmkeep_connect_s3_error_t e;
+  if (!wasmkeep_connect_s3_list(&b, &p, &o, &r, &e)) return s3_failed(&e);
+  out->next = s3_text(&r.next);
+  out->count = r.entries.len;
+  if (out->count) out->entries = checked(calloc(out->count, sizeof *out->entries));
+  for (size_t i = 0; i < out->count; i++) {
+    const wasmkeep_connect_s3_entry_t *v = &r.entries.ptr[i];
+    wk_s3_entry *entry = &out->entries[i];
+    entry->key = view(&v->key);
+    entry->etag = s3_text(&v->etag);
+    entry->size = v->size;
+    entry->has_modified_ms = v->modified_ms.is_some;
+    if (entry->has_modified_ms) entry->modified_ms = v->modified_ms.val;
+  }
+  if (out->count) free(r.entries.ptr);
+  return true;
+}
+
+void wk_s3_page_free(wk_s3_page *out) {
+  for (size_t i = 0; i < out->count; i++) {
+    wk_s3_text_free(&out->entries[i].key);
+    wk_s3_text_free(&out->entries[i].etag);
+  }
+  free(out->entries);
+  wk_s3_text_free(&out->next);
+  *out = (wk_s3_page){0};
+}
+
+bool wk_s3_link_download(wk_bytes *out, const char *binding, const char *key, const wk_s3_download_options *options) {
+  *out = (wk_bytes){0};
+  actor_string_t b = str(binding), k = str(key), r;
+  wasmkeep_connect_s3_download_options_t o = {0};
+  if (options) {
+    o.content_type = s3_string(options->content_type);
+    o.content_disposition = s3_string(options->content_disposition);
+    o.seconds = s3_number(options->seconds);
+    o.timeout_ms = s3_number(options->timeout_ms);
+  }
+  wasmkeep_connect_s3_error_t e;
+  if (!wasmkeep_connect_s3_link_download(&b, &k, &o, &r, &e)) return s3_failed(&e);
+  *out = view(&r);
+  return true;
+}
+
+bool wk_s3_link_upload(wk_bytes *out, const char *binding, const char *key, uint64_t size, const char *content_type,
+                       uint32_t seconds, uint32_t timeout_ms) {
+  *out = (wk_bytes){0};
+  actor_string_t b = str(binding), k = str(key), r;
+  wasmkeep_connect_s3_upload_options_t o = {size, str(content_type ? content_type : ""), s3_number(seconds),
+                                             s3_number(timeout_ms)};
+  wasmkeep_connect_s3_error_t e;
+  if (!wasmkeep_connect_s3_link_upload(&b, &k, &o, &r, &e)) return s3_failed(&e);
+  *out = view(&r);
+  return true;
 }

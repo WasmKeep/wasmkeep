@@ -88,6 +88,7 @@ try {
           b.onResolve({ filter: /^wasmkeep:connect\/redis@/ }, () => ({ path: join(root, "test", "redis-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:connect\/mysql@/ }, () => ({ path: join(root, "test", "mysql-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:connect\/nats@/ }, () => ({ path: join(root, "test", "nats-stub.ts") }));
+          b.onResolve({ filter: /^wasmkeep:connect\/s3@/ }, () => ({ path: join(root, "test", "s3-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:connect\/postgres-transactions@/ }, () => ({
             path: join(root, "test", "pg-transactions-stub.ts"),
           }));

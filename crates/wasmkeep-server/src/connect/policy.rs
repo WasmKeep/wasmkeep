@@ -305,6 +305,10 @@ pub struct ConnectPolicy {
     tls: Arc<OnceLock<Result<Arc<rustls::ClientConfig>, String>>>,
     pub(crate) max_per_binding: u32,
     pub(crate) max_call: Duration,
+    /// The cluster store for the S3 identity check only.
+    pub(crate) cluster_bucket: Option<Arc<super::s3::ClusterBucket>>,
+    /// Bytes held for S3 calls across all the apps on this node.
+    pub(crate) bodies: Arc<tokio::sync::Semaphore>,
     pub(crate) calls: Arc<tokio::sync::Semaphore>,
     /// This app's part of `calls` in a process serving several apps.
     pub(crate) app_calls: Arc<tokio::sync::Semaphore>,
@@ -411,6 +415,8 @@ impl ConnectPolicy {
             tls: Arc::default(),
             max_per_binding: DEFAULT_MAX_PER_BINDING,
             max_call: DEFAULT_MAX_CALL,
+            cluster_bucket: None,
+            bodies: Arc::new(tokio::sync::Semaphore::new(256 * 1024 * 1024)),
             calls: Arc::new(tokio::sync::Semaphore::new(PER_NODE_CALLS)),
             app_calls: Arc::new(tokio::sync::Semaphore::new(PER_NODE_CALLS)),
             sockets: Arc::new(tokio::sync::Semaphore::new(
@@ -426,6 +432,7 @@ impl ConnectPolicy {
     #[must_use]
     pub fn sharing(mut self, other: &Self) -> Self {
         self.calls = Arc::clone(&other.calls);
+        self.bodies = Arc::clone(&other.bodies);
         self.lookups = Arc::clone(&other.lookups);
         self.sockets = Arc::clone(&other.sockets);
         self

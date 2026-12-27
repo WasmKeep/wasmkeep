@@ -95,6 +95,7 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "wasmkeep:connect/redis@0.1.0",
     "wasmkeep:connect/mysql@0.1.0",
     "wasmkeep:connect/nats@0.1.0",
+    "wasmkeep:connect/s3@0.1.0",
     "wasmkeep:connect/postgres-transactions@0.1.0",
 ];
 

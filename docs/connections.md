@@ -1,6 +1,6 @@
 # Connections: many actors, one database
 
-An app reaches PostgreSQL, MySQL or MariaDB, Redis or Valkey, and NATS
+An app reaches PostgreSQL, MySQL or MariaDB, Redis or Valkey, NATS and S3
 through **connections**: named bindings the app declares, whose URL only
 the node reads. One app can have thousands of actors, spread over several
 nodes, and they all call the same few outside servers. This page says how
@@ -8,8 +8,8 @@ many connections that opens, what a call does when none is free, and how
 to size the server. The design is
 [ADR 0032](adr/0032-external-databases-and-brokers.md); each kind has its
 own page: [PostgreSQL](connect-postgres.md), [MySQL and
-MariaDB](connect-mysql.md), [Redis and Valkey](connect-redis.md) and
-[NATS](connect-nats.md).
+MariaDB](connect-mysql.md), [Redis and Valkey](connect-redis.md),
+[NATS](connect-nats.md) and [S3](connect-s3.md).
 
 ## Bindings
 
@@ -38,7 +38,7 @@ kind = "nats"
 classes = ["orders"]
 ```
 
-- `kind` is `postgres`, `mysql`, `redis` or `nats`. `classes` lists the
+- `kind` is `postgres`, `mysql`, `redis`, `nats` or `s3`. `classes` lists the
   classes that may call the binding (`_front` is the front); a class not
   listed gets `not-allowed`. `pool` is the most connections a node holds
   for it (see [Pools](#pools)), and `pool-total` the most all the nodes
@@ -54,12 +54,12 @@ classes = ["orders"]
   whatever an app declares later.
 - **The URL is a secret of each binding**, set with
   `wasmkeep secrets set --connection NAME`. `env.get` never returns it,
-  so guest code never holds a host, a user or a password, and a rotation
-  changes no code.
+  so a rotation changes no code. A signed S3 link reveals the endpoint,
+  bucket, object key and access key ID.
 
 ## Hosts in a URL
 
-A URL may list up to **eight hosts**, separated by commas
+An S3 URL names a single endpoint. Other URLs may list up to **eight hosts**, separated by commas
 (`user:password@db1:5432,db2:5432`). They are not a connection count.
 They say where a new connection may go:
 
@@ -183,7 +183,7 @@ a connection.
 3. **A connection from the binding's pool.** An idle one is used, or a new
    one is opened if the pool has room. When all are busy the call
    **queues** and waits at most **1 s**, or until its own timeout if that
-   comes first (a call's default timeout is 5 s for PostgreSQL and MySQL,
+   comes first (a call's default timeout is 5 s for PostgreSQL, MySQL and S3,
    2 s for Redis and NATS). At most `4 x pool` calls wait per binding; one
    more answers at once, without waiting. A call that waits out its time
    answers `unavailable("pool busy")`.
@@ -193,7 +193,11 @@ a connection.
    to 10 s), and calls in between answer the same at once. The breaker's
    first call after its pause is not held back by that wait.
 
-What the guest receives is the `unavailable` variant of `connect-error`.
+S3 opens a fresh connection for each write. It can also answer
+`unavailable` for a broken read. A write with a lost reply gives
+`unknown-outcome`. See [S3 limits and failures](connect-s3.md#limits-and-failures).
+
+For the other connectors the guest receives the `unavailable` variant of `connect-error`.
 Its definition in the connector interface is that no byte of the call can
 have reached the server, so it is safe to retry. The SDKs expose it as a
 retryable error (Rust `Error::is_safe_to_retry()`, TypeScript

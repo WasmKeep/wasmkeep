@@ -133,6 +133,8 @@ const CONNECTION: &[&str] = &[
     "max-rows",
     "max-bytes",
     "read-only",
+    "signed-size",
+    "conditional-writes",
     "pooler",
     "transaction-timeout-ms",
     "mode",
@@ -824,7 +826,7 @@ fn connections(
     has_front: bool,
     classes: &BTreeMap<String, Class>,
 ) -> Result<BTreeMap<String, wasmkeep_server::apps::Connection>, String> {
-    use wasmkeep_server::apps::{Connection, DEFAULT_POOL, MAX_BYTES, MAX_CONNECTIONS, MAX_ROWS};
+    use wasmkeep_server::apps::{Connection, DEFAULT_POOL, MAX_CONNECTIONS, MAX_ROWS};
     let mut out = BTreeMap::new();
     let Some(t) = table(src, root, "connections")? else {
         return Ok(out);
@@ -993,12 +995,27 @@ fn connections(
                 .unwrap_or(wasmkeep_server::apps::DEFAULT_TRANSACTION_TIMEOUT_MS),
             ),
         };
+        let s3_flag = |name: &str| -> Result<bool, String> {
+            let Some((_, v)) = get(ct, name) else {
+                return Ok(false);
+            };
+            if kind != "s3" {
+                return src.err(v.span(), format!("{what} {name} applies to s3 only"));
+            }
+            match v.get_ref() {
+                DeValue::Boolean(on) => Ok(*on),
+                _ => src.err(v.span(), format!("{what} {name}: expected true or false")),
+            }
+        };
+        let bytes = Connection::byte_limit(&kind);
         let allow_connection = allow_connection(src, ct, &what, value.span())?;
         let connection = Connection {
+            signed_size: s3_flag("signed-size")?,
+            conditional_writes: s3_flag("conditional-writes")?,
             kind,
             pool: u32::try_from(pool).unwrap_or(DEFAULT_POOL),
             max_rows: number("max-rows", MAX_ROWS, MAX_ROWS)?,
-            max_bytes: number("max-bytes", MAX_BYTES, MAX_BYTES)?,
+            max_bytes: number("max-bytes", bytes, bytes)?,
             classes: set,
             read_only,
             pooler,
