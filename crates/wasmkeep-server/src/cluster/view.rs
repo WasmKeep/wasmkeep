@@ -1840,6 +1840,7 @@ impl Cluster {
             *view = peers;
             *self.away_nodes.lock().unwrap_or_else(|p| p.into_inner()) = away;
         }
+        self.sealing.hears();
         // The same bodies, for the requests kept until a dead node's
         // actors are free: no bucket request. Only those just read and
         // not older than a body of that lease the process already read

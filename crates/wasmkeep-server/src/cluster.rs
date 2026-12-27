@@ -1478,6 +1478,18 @@ impl Cluster {
                 .map(|c| c.seen_by_peers())
                 .unwrap_or_default()
         }));
+        let peers = Arc::downgrade(&cluster);
+        cluster.sealing.ask_peers_anew(Box::new(move || {
+            let cluster = peers.upgrade();
+            Box::pin(async move {
+                match cluster {
+                    // Of all nodes that there are: one that was replaced is known by nothing
+                    // else.
+                    Some(cluster) => cluster.refresh_view(true).await,
+                    None => false,
+                }
+            })
+        }));
         if refuse_plaintext {
             tracing::info!(
                 "plain HTTP between nodes refused: node calls only on the cluster port, peers without a cluster listener not used"

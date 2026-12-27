@@ -206,7 +206,7 @@ fn say(line: Found<String>, floor: Marked, peers: Peers) -> Said {
 }
 
 fn tell(standing: &mut Standing<String>, epoch: u64, now: u64, said: Said) {
-    let verdict = standing.judge(said);
+    let verdict = standing.judge(epoch, said);
     standing.settle(epoch, now, now, verdict);
 }
 
@@ -296,6 +296,7 @@ impl Past {
             saw_a_line: self.saw_a_line(),
             was_told_no: self.was_told_no(),
             runs_in: runs.then_some(1),
+            ran_in: self.ran().then_some(1),
             in_doubt_since: (self == Self::Denied).then_some(0),
         }
     }
@@ -351,9 +352,25 @@ pub(super) struct Look {
     pub(super) error: Option<usize>,
     /// It is the line that could not be read, and not its key.
     pub(super) of_the_line: bool,
+    /// What the node knows of the others, by the heartbeats that it read last.
     pub(super) others: Vec<Other>,
+    /// What they say if it reads them anew.
+    pub(super) anew: Anew,
+    /// What it reads of them while the bucket's answer is on its way.
+    pub(super) meanwhile: Vec<Other>,
+    /// And after it settled that, before it writes.
+    pub(super) after: Vec<Other>,
     pub(super) epoch: u64,
     pub(super) at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Anew {
+    /// Nothing else.
+    Same,
+    Others(Vec<Other>),
+    /// They cannot be read.
+    Fails,
 }
 
 /// A node, as somebody sees it who watches it from outside.
@@ -369,14 +386,44 @@ struct Life {
     was_told_no: bool,
     /// It writes in the clear, since a look of this lease epoch.
     runs_in: Option<u64>,
+    /// The last lease epoch in which it did. Nobody encrypts the app behind its back while it
+    /// lasts, and before the next one somebody may have.
+    ran_in: Option<u64>,
     /// Since when looks have said nothing.
     in_doubt_since: Option<u64>,
 }
 
 impl Life {
-    fn hears(&mut self, look: &Look) {
-        self.knows_better |= look.others.contains(&Other::KnowsBetter);
-        self.saw_a_line |= look.others.iter().any(|other| other.saw_a_line());
+    fn hears(&mut self, others: &[Other]) {
+        self.knows_better |= others.contains(&Other::KnowsBetter);
+        self.saw_a_line |= others.iter().any(|other| other.saw_a_line());
+    }
+
+    /// Whether the node writes in the clear after `look`. In a new lease epoch it does so in an
+    /// app whose floor is marked only by what the others say in that epoch. And from the moment
+    /// on at which somebody says that the app is encrypted it does not.
+    fn lives(&mut self, look: &Look, errors: &[StateKeyError]) -> bool {
+        self.hears(&look.others);
+        let before = self.clone();
+        let mut clear = self.looks(&look.others, look, errors);
+        let new = before.ran_in != Some(look.epoch);
+        if clear && new && look.floor.is_some_and(|floor| floor != Marked::Never) {
+            *self = before;
+            clear = match &look.anew {
+                Anew::Fails => false,
+                Anew::Same => self.looks(&look.others, look, errors),
+                Anew::Others(others) => {
+                    self.hears(others);
+                    self.looks(others, look, errors)
+                }
+            };
+        }
+        self.hears(&look.meanwhile);
+        self.hears(&look.after);
+        if self.knows_better {
+            self.runs_in = None;
+        }
+        clear && !self.knows_better
     }
 
     /// After `look`: whether the node writes in the clear, by the one sentence. It may only
@@ -386,10 +433,9 @@ impl Life {
     ///
     /// And never where somebody saw more than what is there, or where what is there is nothing
     /// that anybody can go by.
-    fn looks(&mut self, look: &Look, errors: &[StateKeyError]) -> bool {
-        self.hears(look);
+    fn looks(&mut self, others: &[Other], look: &Look, errors: &[StateKeyError]) -> bool {
         let marked = look.floor == Some(Marked::Sealed);
-        let borne_out = self.ran || look.others.contains(&Other::Serving);
+        let borne_out = self.ran || others.contains(&Other::Serving);
         let error = look.error.map(|n| &errors[n]);
         let may_not_look = matches!(error, Some(StateKeyError::Bucket(_)));
         let clear = if may_not_look {
@@ -432,14 +478,16 @@ impl Life {
         self.knows_better |= used;
         self.ran |= clear;
         self.runs_in = clear.then_some(look.epoch);
+        self.ran_in = self.runs_in.or(self.ran_in);
         clear
     }
 }
 
 impl Look {
     /// What the node has of it, by the steps of `Sealing::ask`, without a bucket. A test holds
-    /// the two against each other. `None`: the bucket did not answer.
-    pub(super) fn said(&self, errors: &[StateKeyError]) -> Option<Said> {
+    /// the two against each other. `given`: it was let write in the clear in this lease epoch.
+    /// `None`: the bucket did not answer.
+    pub(super) fn said(&self, errors: &[StateKeyError], given: bool) -> Option<Said> {
         let error = self.error.map(|n| &errors[n]);
         let of = |line| -> Stand {
             let key = error.map_or_else(|| Ok(key()), |e| Err(same(e)));
@@ -451,6 +499,13 @@ impl Look {
             (There::Unused | There::PutBack, _) => Ok(Some(of(UNUSED))),
             (There::Used, _) => Ok(Some(of(USED))),
         };
+        let unused = match &found {
+            Ok(line) => line.as_ref().is_none_or(|(line, _)| *line == UNUSED),
+            Err(_) => false,
+        };
+        if unused && !given && self.floor == Some(Marked::Unclear) {
+            return None;
+        }
         let at_start = match self.floor {
             Some(Marked::Sealed) => Marked::Sealed,
             // One that cannot be read stops the start.
@@ -466,19 +521,19 @@ impl Look {
             Found::Denied(_) => self.floor.unwrap_or(Marked::Never),
             _ => at_start,
         };
-        Some(say(line, floor, self.peers()))
+        Some(say(line, floor, peers(&self.others)))
     }
+}
 
-    fn peers(&self) -> Peers {
-        let mut peers = Peers::default();
-        for (n, other) in self.others.iter().enumerate() {
-            let one = other.peers();
-            let named = |(line, _)| (line, format!("n{n}"));
-            peers.seen.extend(one.seen.into_iter().map(named));
-            peers.serving.extend(one.serving);
-        }
-        peers
+fn peers(others: &[Other]) -> Peers {
+    let mut peers = Peers::default();
+    for (n, other) in others.iter().enumerate() {
+        let one = other.peers();
+        let named = |(line, _)| (line, format!("n{n}"));
+        peers.seen.extend(one.seen.into_iter().map(named));
+        peers.serving.extend(one.serving);
     }
+    peers
 }
 
 /// The same error once more: they are no `Clone`.
@@ -492,20 +547,54 @@ fn key() -> DataKey {
 
 /// A node that lives through these looks, against what the sentence says after each. `None`:
 /// as it should. A node that does not write in the clear writes under the line's key, or
-/// nothing, and has a reason to give.
+/// nothing, and has a reason to give, or looks first.
 fn goes_wrong(past: Past, looks: &[Look], errors: &[StateKeyError]) -> Option<String> {
     let (mut standing, mut life) = (past.standing(), past.life());
     for (n, look) in looks.iter().enumerate() {
         // What the others say does not wait for the bucket.
-        standing.hears(&look.peers().seen);
-        let Some(said) = look.said(errors) else {
-            life.hears(look);
-            continue;
+        standing.hears(&peers(&look.others).seen);
+        let given = standing.given_in(look.epoch);
+        let expected = match look.said(errors, given) {
+            None => {
+                for others in [&look.others, &look.meanwhile, &look.after] {
+                    life.hears(others);
+                }
+                let runs = life.runs_in == Some(look.epoch) && !life.knows_better;
+                life.runs_in = life.runs_in.filter(|_| !life.knows_better);
+                standing.hears(&peers(&look.meanwhile).seen);
+                runs
+            }
+            Some(said) => {
+                // As `Sealing::read`.
+                let mut verdict = Some(standing.judge(look.epoch, said.clone()));
+                if verdict.as_ref().is_some_and(|verdict| verdict.is_unheard()) {
+                    let others = match &look.anew {
+                        Anew::Same => Some(&look.others),
+                        Anew::Others(others) => Some(others),
+                        Anew::Fails => None,
+                    };
+                    verdict = others.map(|others| {
+                        let anew = true;
+                        let peers = Peers {
+                            anew,
+                            ..peers(others)
+                        };
+                        standing.hears(&peers.seen);
+                        standing.judge(look.epoch, Answer { peers, ..said })
+                    });
+                }
+                standing.hears(&peers(&look.meanwhile).seen);
+                if let Some(verdict) = verdict {
+                    standing.settle(look.epoch, look.at, look.at, verdict);
+                }
+                life.lives(look, errors)
+            }
         };
-        tell(&mut standing, look.epoch, look.at, said);
-        let expected = life.looks(look, errors);
+        standing.hears(&peers(&look.after).seen);
+        let looks_first = standing.must_look() || !standing.is_of(look.epoch);
         let writes = standing.writes();
-        if (writes == Writes::Plain) != expected || writes == Writes::Not(None) {
+        let plain = writes == Writes::Plain && standing.is_of(look.epoch);
+        if plain != expected || (writes == Writes::Not(None) && !looks_first) {
             return Some(format!(
                 "{past:?}, look {n} of {looks:?}: {writes:?}, not {expected}"
             ));
@@ -558,6 +647,9 @@ fn a_node_writes_in_the_clear_where_the_one_sentence_says_so_and_nowhere_else() 
                             error: *error,
                             of_the_line: *of_the_line,
                             others: vec![other],
+                            anew: Anew::Same,
+                            meanwhile: Vec::new(),
+                            after: Vec::new(),
                             epoch,
                             at: 0,
                         };
@@ -573,11 +665,8 @@ fn a_node_writes_in_the_clear_where_the_one_sentence_says_so_and_nowhere_else() 
     assert!(cases > 50_000, "{cases}");
 }
 
-/// Two looks, with two other nodes that may say something else at the second: gone, started
-/// again on another disk, or at last found out.
-#[test]
-fn what_was_said_once_counts_at_the_next_look_too() {
-    let errors = errors();
+/// The looks that sequences are made of, with two other nodes.
+fn some_looks(errors: &[StateKeyError]) -> Vec<Look> {
     let nth = |error: StateKeyError| errors.iter().position(|e| *e == error);
     let denied = errors
         .iter()
@@ -617,24 +706,79 @@ fn what_was_said_once_counts_at_the_next_look_too() {
                     error,
                     of_the_line,
                     others: others.clone(),
+                    anew: Anew::Same,
+                    meanwhile: Vec::new(),
+                    after: Vec::new(),
                     epoch: 1,
                     at: 0,
                 });
             }
         }
     }
+    looks
+}
+
+/// Two looks, with two other nodes that may say something else at the second: gone, started
+/// again on another disk, or at last found out.
+#[test]
+fn what_was_said_once_counts_at_the_next_look_too() {
+    let errors = errors();
+    let looks = some_looks(&errors);
     let (mut cases, mut wrong) = (0, Vec::new());
     for past in PASTS {
         for first in &looks {
             for second in &looks {
-                for (epoch, at) in [(1, 1), (1, A_WHILE), (2, 1)] {
+                let others = [
+                    (1, 1, Anew::Same),
+                    (1, A_WHILE, Anew::Same),
+                    (2, 1, Anew::Same),
+                    (2, 1, Anew::Others(vec![Other::KnowsBetter])),
+                    (2, 1, Anew::Fails),
+                ];
+                for (epoch, at, anew) in others {
                     let second = Look {
+                        anew,
                         epoch,
                         at,
                         ..second.clone()
                     };
                     cases += 1;
                     wrong.extend(goes_wrong(past, &[first.clone(), second], &errors));
+                }
+            }
+        }
+    }
+    let first: Vec<_> = wrong.iter().take(8).collect();
+    assert!(wrong.is_empty(), "{} of {cases}: {first:#?}", wrong.len());
+}
+
+/// Words of another node that come while the bucket's answer is on its way, or after it,
+/// before the node writes: they count from the moment on at which they are read.
+#[test]
+fn what_is_said_counts_when_it_is_heard() {
+    let errors = errors();
+    let (mut cases, mut wrong) = (0, Vec::new());
+    let says = [vec![], vec![Other::Serving], vec![Other::KnowsBetter]];
+    for past in PASTS {
+        for look in some_looks(&errors) {
+            for (meanwhile, after) in says.iter().flat_map(|a| says.iter().map(move |b| (a, b))) {
+                for anew in [Anew::Same, Anew::Others(says[2].clone()), Anew::Fails] {
+                    for epoch in [1, 2] {
+                        let look = Look {
+                            anew: anew.clone(),
+                            meanwhile: meanwhile.clone(),
+                            after: after.clone(),
+                            epoch,
+                            ..look.clone()
+                        };
+                        // And it looks once more, with what it knows by then.
+                        let again = Look {
+                            at: 1,
+                            ..look.clone()
+                        };
+                        cases += 1;
+                        wrong.extend(goes_wrong(past, &[look, again], &errors));
+                    }
                 }
             }
         }

@@ -1175,6 +1175,7 @@ impl Ticket {
         if changes.pre_apply != self.acknowledged {
             return Err(self.fail("local changes do not follow the acknowledged head".into()));
         }
+        self.target.waits_for_a_look();
         let (now, room) = (crate::alarm::now_ms_i64(), self.target.room());
         let ltx = match changes.to_ltx_with_room(id.txid, id.txid, now, room) {
             Ok(ltx) => ltx,

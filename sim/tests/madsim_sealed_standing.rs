@@ -4,16 +4,18 @@
 //! is forged or may not be read.
 //!
 //! Modelled: the bucket, the operator who encrypts the app and rotates its key, the leases,
-//! restarts with and without the data directory, processes that stand still and wake, the heartbeats that say which line a node
-//! checked, and the sealed objects that a restore meets. A read takes time: the bucket is
-//! asked, things happen, then the answer is settled.
+//! restarts with and without the data directory, processes that stand still and wake, the
+//! heartbeats that say which line a node checked, how old they are when a node goes by them,
+//! and the sealed objects that a restore meets. A read takes time: the bucket is asked, things
+//! happen, then the answer is settled.
 //!
 //! - Once the app is encrypted, and every process of then has followed, no object in the clear
 //!   is written: judged by the bucket alone.
 //! - Once the app is encrypted, no node that was told so makes anything in the clear: by a
 //!   line that it read, by the app's floor where the line is absent or denied or says that the
 //!   app is not encrypted, by what it
-//!   kept, by a live node, or by a sealed object that it met.
+//!   kept, by a live node, at the moment on at which it reads that, or by a sealed object that
+//!   it met.
 //! - No node serves the app beside a line that is behind the furthest that it, or a live
 //!   node, checked.
 //! - A node that begins a lease epoch writes under no older number than the line had then,
@@ -76,6 +78,10 @@ enum Mutation {
     DiskBelieved,
     /// A line that says "not encrypted" is believed, whatever the floor said.
     LineBelieved,
+    /// A new lease epoch goes by what was heard of the others before it.
+    OldWords,
+    /// What is heard counts at the next look only.
+    HeardLater,
 }
 
 /// What there is of the line, to somebody who may read it.
@@ -100,6 +106,8 @@ struct Reading {
     told: bool,
     /// The bucket denied it, whatever a mutant made of that.
     denied: bool,
+    /// The other nodes were heard anew for it.
+    anew: bool,
     /// What the live nodes said that they had checked, asked or not.
     peers: Vec<(Current, String)>,
 }
@@ -123,6 +131,9 @@ enum Story {
     /// It woke beside the older line, and beside nodes that saw the later one. At that time
     /// they are replaced by nodes with an empty disk.
     Woken(u64),
+    /// It wakes then, beside the older line, and knows nothing newer of the others than from
+    /// before it stood still.
+    Wakes(u64),
 }
 
 /// A node's heartbeat in the bucket, which outlives the process that wrote it.
@@ -240,6 +251,7 @@ struct Seen {
     no_key: usize,
     told: usize,
     woken: usize,
+    anew: usize,
 }
 
 fn is_sealed(line: &Current) -> bool {
@@ -348,6 +360,11 @@ impl World {
             let renewed = is_renewed(before, (Some(&beat.process), beat.at));
             process.heard[other] = Some(Heard { beat, renewed });
         }
+        if !matches!(self.mutation, Mutation::HeardLater | Mutation::NoPeers) {
+            let seen = self.peers(node, self.mutation).seen;
+            let process = self.machines[node].runs.as_mut().unwrap();
+            process.standing.hears(&seen);
+        }
     }
 
     /// The heartbeats of nodes that may live, by the bucket.
@@ -394,12 +411,23 @@ impl World {
             _ => None,
         };
         let line = self.line(node, mutation);
-        // Of a line that was read, what the node read at its start; of a denied one, now.
+        // Of a line that was read, what the node read at its start; of a denied one, now. And
+        // now too of one that says that the app is not encrypted, in a new lease epoch.
+        let now = match self.marked {
+            true => Marked::Sealed,
+            false => Marked::Never,
+        };
         let marked = match &line {
             Found::Denied(_) if machine.floor_denied => Marked::Unclear,
             Found::Denied(_) if self.marked => Marked::Sealed,
             Found::Denied(_) => Marked::Never,
             _ if process.marked && self.marked => Marked::Sealed,
+            Found::Absent | Found::NoKey if !process.standing.given_in(process.epoch) => now,
+            Found::Line(line, _)
+                if line.used == Use::Unused && !process.standing.given_in(process.epoch) =>
+            {
+                now
+            }
             _ => Marked::Never,
         };
         let unused = matches!(&line, Found::Line(line, _) if line.used == Use::Unused);
@@ -451,7 +479,13 @@ impl World {
 
     /// `node` asks the bucket, and has the answer some time later.
     fn asks(&mut self, node: usize) {
-        let answer = self.answer(node, self.mutation);
+        self.asks_again(node, false);
+    }
+
+    /// `anew`: it heard the others right before, all that there are.
+    fn asks_again(&mut self, node: usize, anew: bool) {
+        let mut answer = self.answer(node, self.mutation);
+        answer.peers.anew = anew || self.mutation == Mutation::OldWords;
         let right = self.answer(node, Mutation::None);
         // The mark is gone: nobody encrypts the app any more, and the node forgets it.
         let marked = self.marked;
@@ -466,6 +500,7 @@ impl World {
             answer,
             told: tells(&right),
             denied: matches!(right.line, Found::Denied(_)),
+            anew,
             peers: right.peers.seen,
         });
     }
@@ -486,6 +521,7 @@ impl World {
             told,
             peers,
             denied,
+            anew,
             ..
         } = reading;
         process.told = told;
@@ -523,7 +559,13 @@ impl World {
         let no_key = unused && opened.is_none() && process.marked;
         self.seen.no_key += usize::from(no_key);
         let alone = unused && process.marked && process.standing.writes() != Writes::Plain;
-        let verdict: Verdict<&'static str> = process.standing.judge(answer);
+        let verdict: Verdict<&'static str> = process.standing.judge(epoch, answer);
+        if verdict.is_unheard() {
+            assert!(!anew, "it heard them");
+            self.hears(node);
+            self.seen.anew += 1;
+            return self.asks_again(node, true);
+        }
         // As a node keeps the keys that it opened: also of a line that it does not believe.
         let holds = verdict.checked().is_some() || verdict.is_half_way();
         process.held.extend(opened.filter(|_| holds));
@@ -558,7 +600,7 @@ impl World {
         if process.reading.is_some() {
             return;
         }
-        if !known {
+        if !known || process.standing.must_look() {
             return self.asks(node);
         }
         // Its history has a sealed object that the line does not explain.
@@ -596,7 +638,9 @@ impl World {
             .met
             .is_some_and(|n| self.objects.contains(&n) && unexplained(&n));
         let saw = process.standing.furthest().or(self.machines[node].kept);
-        let told = process.told || met || saw.is_some_and(|line| is_sealed(&line));
+        let heard = self.peers(node, Mutation::None).seen;
+        let heard = heard.iter().any(|(line, _)| is_sealed(line));
+        let told = process.told || met || heard || saw.is_some_and(|line| is_sealed(&line));
         match process.standing.writes() {
             Writes::Plain => {
                 // By what is in the bucket alone, whatever anybody knew.
@@ -642,13 +686,15 @@ impl World {
             reading: None,
         });
         // Its lease is there before it serves anything.
-        self.beats(node);
         self.hears(node);
         self.begins(node);
     }
 
-    /// A lease epoch begins: what was known before does not count.
+    /// A lease epoch begins: what was known before does not count. The lease is written first,
+    /// with the heartbeat that is in it, so whoever encrypts the app waits for this node from
+    /// then on.
     fn begins(&mut self, node: usize) {
+        self.beats(node);
         let truth = self.truth();
         let whole = self.shown == Shown::True;
         let machine = &mut self.machines[node];
@@ -764,7 +810,10 @@ impl World {
         if self.machines[node].runs.is_none() {
             return;
         }
-        self.hears(node);
+        // It may write before it reads anything of the others.
+        if self.rng.chance(50) {
+            self.hears(node);
+        }
         self.begins(node);
         // What stays open: no live node is there that saw the app encrypted. It goes on by what
         // it knew, and others take its word, until one starts whose disk knows better.
@@ -806,6 +855,9 @@ impl World {
             Story::Paused if self.converted && self.shown == Shown::True => {
                 let first = self.lines.iter().copied().find(unused);
                 self.shown = Shown::Back(first);
+                self.story = Story::Wakes(self.now + self.rng.below(2 * BEAT));
+            }
+            Story::Wakes(at) if self.now >= at => {
                 self.wakes(0);
                 for machine in &mut self.machines {
                     (machine.denied, machine.given) = (false, Given::Right);
@@ -821,7 +873,10 @@ impl World {
             }
             _ => {}
         }
-        matches!(self.story, Story::Back(_) | Story::Woken(_))
+        matches!(
+            self.story,
+            Story::Back(_) | Story::Woken(_) | Story::Wakes(_)
+        )
     }
 
     fn tick(&mut self) {
@@ -842,6 +897,10 @@ impl World {
                 self.wakes(node);
             }
             self.settles(node);
+            // Right after it woke it has much to do.
+            if node == 0 && matches!(self.story, Story::Woken(until) if self.now + 50 < until) {
+                self.works(node);
+            }
             match self.rng.below(400) {
                 0..=2 => self.machines[node].runs = None,
                 // With an empty data directory.
@@ -924,10 +983,11 @@ impl World {
                 Some(process) => process.reading = None,
             }
             self.hears(node);
-            let answer = self.answer(node, Mutation::None);
+            let mut answer = self.answer(node, Mutation::None);
+            answer.peers.anew = true;
             let (now, truth) = (self.now, self.truth());
             let process = self.machines[node].runs.as_mut().unwrap();
-            let verdict = process.standing.judge(answer);
+            let verdict = process.standing.judge(process.epoch, answer);
             process.standing.settle(process.epoch, now, now, verdict);
             let expected = truth.filter(|line| line.used > Use::Unused);
             (process.told, process.met) = (expected.is_some(), None);
@@ -979,6 +1039,7 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
         all.no_key += seen.no_key;
         all.told += seen.told;
         all.woken += seen.woken;
+        all.anew += seen.anew;
     }
     let reached = [
         all.sealed,
@@ -998,6 +1059,7 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
         all.no_key,
         all.told,
         all.woken,
+        all.anew,
     ];
     assert!(reached.iter().all(|n| *n > 0), "{all:?}");
 }
@@ -1039,7 +1101,7 @@ fn a_node_that_forgets_what_it_saw_is_caught() {
 
 #[test]
 fn a_node_that_forgets_the_object_it_met_is_caught() {
-    // The rarest: about 27 of 1,000 seeds show it. The others do in more than 250.
+    // About 20 of 1,000 seeds show it.
     caught_within(seeds().max(1_000), Mutation::ObjectForgotten, CLEAR);
 }
 
@@ -1051,6 +1113,18 @@ fn a_node_that_takes_what_another_kept_for_its_word_is_caught() {
 #[test]
 fn a_node_that_believes_a_line_against_the_floor_is_caught() {
     caught(Mutation::LineBelieved, PLAIN);
+}
+
+#[test]
+fn a_node_that_goes_by_what_it_heard_before_its_lease_is_caught() {
+    // About 10 of 1,000 seeds show it.
+    caught_within(seeds().max(1_000), Mutation::OldWords, PLAIN);
+}
+
+#[test]
+fn a_node_that_minds_what_it_hears_at_its_next_look_only_is_caught() {
+    // About 20 of 1,000 seeds show it.
+    caught_within(seeds().max(1_000), Mutation::HeardLater, CLEAR);
 }
 
 #[test]
