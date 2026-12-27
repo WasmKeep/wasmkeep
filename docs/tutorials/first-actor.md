@@ -25,7 +25,7 @@ tested it.
 
 <!-- test: download -->
 ```bash
-v=0.23.0
+v=0.23.1
 f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
 for file in "$f" SHA256SUMS; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"
