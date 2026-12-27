@@ -1966,7 +1966,7 @@ pub(crate) const NOT_READY_REASONS: [&str; 28] = [
     "this node holds no lease",
     "the bucket does not enforce conditional writes",
     "the app's restore mark could not be read",
-    "this node's witness store is an older copy of its disk, and could not be set aside",
+    "this node's witness store could not be compared with its lease, or not set aside as an older copy",
     "the app's upgrade floor is not one that this node's version serves, or is unreadable",
     "the app's generation floor does not say `markers none`: run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14",
     "a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized",

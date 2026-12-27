@@ -23,8 +23,8 @@ pub(crate) enum Identity {
     /// The app's restore mark could not be read; why
     /// ([`Cluster::read_restored_to`]).
     NoRestoreMark(String),
-    /// The node's witness store is an older copy of its disk, and could not be set
-    /// aside; why ([`Cluster::compare_witness`]).
+    /// The node's witness store could not be compared with its lease, or is an older
+    /// copy that could not be set aside; why ([`Cluster::compare_witness`]).
     WitnessDisk(String),
     /// The app's upgrade floor is above this binary's minor version, or
     /// unreadable; why, for the operator ([`Cluster::read_floor`]).

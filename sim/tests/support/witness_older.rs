@@ -94,9 +94,14 @@ struct Process {
 }
 
 impl Process {
-    /// Whether its store answers for app `k`.
+    /// Whether its store answers for app `k`: from the comparison on, before the first
+    /// lease is written. Without a beat, there is nothing to wait for but that.
     fn answers(&self, k: usize) -> bool {
-        self.serves[k] && (!self.knows || self.beat.settled())
+        if self.knows {
+            self.heard[k] && self.beat.settled()
+        } else {
+            self.serves[k]
+        }
     }
 }
 
@@ -164,6 +169,8 @@ struct OlderOutcome {
     landed_late: usize,
     /// A start found the lease changed at its first write, and compared again.
     compared_again: usize,
+    /// Writes held for an app whose first lease of that process was not written yet.
+    held_before_lease: usize,
 }
 
 struct Node {
@@ -343,6 +350,21 @@ impl Node {
         if p.beat.heard_all() || self.order == Order::CountedAtOnce {
             self.settle();
         }
+        // The store answers already, and copies are taken.
+        for _ in 0..self.rng.below(3) {
+            match self.rng.below(4) {
+                0 | 1 => {
+                    let before = self.out.acknowledged;
+                    self.append(k);
+                    self.out.held_before_lease += self.out.acknowledged - before;
+                }
+                2 => self.take(k),
+                _ => {
+                    let copy = self.image();
+                    self.copies.push(copy);
+                }
+            }
+        }
         if self.rng.chance(10) {
             self.kill();
             return true;
@@ -508,16 +530,21 @@ impl Node {
     fn said(&self, k: usize, store: StoreId, says: Says) -> Lease {
         let p = self.process.as_ref().unwrap();
         let drawn = says.all(Some(store)).into_iter().map(|said| {
-            // Of a store set aside: as it was asked, or of the disk that this process
-            // changed.
+            // Of a store set aside: as it was asked. Or it names this process's run, for
+            // what the app changed on a disk that another app's lease then spoke
+            // against: no disk is the right one for both.
             let asked = p.asked[k].iter().find(|(a, _)| *a == said);
             let branch = match asked {
-                Some((_, branch)) => Some(branch),
-                None if said.store == store => self.data.drawn.get(&(store, k)),
-                None => self.data.branch.get(&said.store),
+                Some((_, branch)) => branch.clone(),
+                None if said.store == store => self
+                    .data
+                    .drawn
+                    .get(&(store, k))
+                    .cloned()
+                    .unwrap_or_default(),
+                None => vec![usize::MAX],
             };
-            let branch = branch.unwrap_or(const { &Vec::new() });
-            (said, branch.clone())
+            (said, branch)
         });
         Lease {
             store,
@@ -853,6 +880,7 @@ fn an_older_copy_never_serves_less_than_its_lease_said() {
         t.late += out.late;
         t.landed_late += out.landed_late;
         t.compared_again += out.compared_again;
+        t.held_before_lease += out.held_before_lease;
     }
     assert!(
         [
@@ -871,6 +899,7 @@ fn an_older_copy_never_serves_less_than_its_lease_said() {
             t.late,
             t.landed_late,
             t.compared_again,
+            t.held_before_lease,
         ]
         .iter()
         .all(|n| *n > 0),

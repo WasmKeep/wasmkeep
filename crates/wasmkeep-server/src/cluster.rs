@@ -2258,7 +2258,7 @@ impl Cluster {
             }
             Identity::WitnessDisk(_) => {
                 return Some(
-                    "this node's witness store is an older copy of its disk, and could not be set aside",
+                    "this node's witness store could not be compared with its lease, or not set aside as an older copy",
                 );
             }
             Identity::BelowFloor(_) => {

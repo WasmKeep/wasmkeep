@@ -822,8 +822,9 @@ them.
 - **the last two seconds.** The number goes out with the node's lease, every 2 s. If
   the actor's node and the witness both died before the first lease after a write, a
   copy that lacks only such writes, however old it is, passes for the right disk. A
-  lease write that takes long, or fails, makes that time longer by as much. So does a
-  node that dies again right after its start, before its store answers;
+  lease write that takes long, or fails, makes that time longer by as much. After a
+  start, the first number goes out with the second lease write, about 2 s later, or as
+  much later as the first write takes;
 - **a copy whose lease says nothing:** from before the node's first start with 0.25, or
   after the node ran an earlier version in between. That version drops the number;
 - **a store that was replaced eight times since.** The lease goes on naming the last
