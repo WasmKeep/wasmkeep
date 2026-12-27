@@ -36,7 +36,9 @@ wasmkeep --version
 ```
 
 Make an app in Rust ([in TypeScript](docs/tutorials/first-actor.md#2-make-an-app)
-too) and run it:
+too) and run it. Rust needs [rustup](https://rustup.rs) and a C linker (`cc`: `sudo apt install build-essential`, or `sudo dnf install gcc`);
+TypeScript needs Node.js 22 or later, newer than Debian 13 and Ubuntu 24.04 install it; Python
+needs 3.10 or later, on Debian and Ubuntu with `python3-venv`.
 
 <!-- test: new-rust -->
 ```bash

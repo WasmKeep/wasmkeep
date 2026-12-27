@@ -104,11 +104,23 @@ pub fn request_headers(request: &IncomingRequest) -> crate::headers::Headers {
 /// broke off: a stream that ends is a complete body only if its trailers
 /// (`incoming-body.finish`) report no error.
 pub fn read_body(request: &IncomingRequest, limit: usize) -> Option<Vec<u8>> {
+    read_body_or_why(request, limit).ok()
+}
+
+/// Why [`read_body`] gives none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoBody {
+    TooLarge,
+    /// It broke off, or was read before.
+    Broken,
+}
+
+pub(crate) fn read_body_or_why(request: &IncomingRequest, limit: usize) -> Result<Vec<u8>, NoBody> {
     use wasip2::http::types::IncomingBody;
-    let body = request.consume().ok()?;
+    let body = request.consume().map_err(|()| NoBody::Broken)?;
     let Ok(stream) = body.stream() else {
         drop(body);
-        return None;
+        return Err(NoBody::Broken);
     };
     let mut body = Some(body);
     let read = read_checked(stream, limit, |stream| {
@@ -142,12 +154,13 @@ fn read_checked<R: std::io::Read>(
     mut stream: R,
     limit: usize,
     completed: impl FnOnce(R) -> bool,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, NoBody> {
     let mut buf = Vec::new();
     let read = (&mut stream).take(limit as u64 + 1).read_to_end(&mut buf);
     match read {
-        Ok(read) if read <= limit => completed(stream).then_some(buf),
-        _ => None,
+        Ok(read) if read > limit => Err(NoBody::TooLarge),
+        Ok(_) if completed(stream) => Ok(buf),
+        _ => Err(NoBody::Broken),
     }
 }
 
@@ -757,7 +770,7 @@ fn advance(state: &mut State, url: &str, limit: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{body_completed, read_checked};
+    use super::{NoBody, body_completed, read_checked};
     use wasip2::http::types::ErrorCode;
 
     #[test]
@@ -774,8 +787,8 @@ mod tests {
     #[test]
     fn a_body_whose_completion_failed_is_not_returned() {
         let read = |completed: bool| read_checked(&b"partial"[..], 64, |_| completed);
-        assert_eq!(read(true).as_deref(), Some(&b"partial"[..]));
-        assert_eq!(read(false), None);
+        assert_eq!(read(true).as_deref(), Ok(&b"partial"[..]));
+        assert_eq!(read(false), Err(NoBody::Broken));
     }
 
     #[test]
@@ -785,7 +798,7 @@ mod tests {
             asked = true;
             true
         });
-        assert_eq!(read, None);
+        assert_eq!(read, Err(NoBody::TooLarge));
         assert!(!asked);
     }
 }

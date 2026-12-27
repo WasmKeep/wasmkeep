@@ -14,7 +14,8 @@ export default defineActor({
 
   fetch(req) {
     if (req.method === "POST") {
-      // Durable: the caller gets an answer only once the write is safe.
+      // Durable: the caller gets an answer only once the write is safe. With `exec`
+      // the answer comes first, and what it said is lost if the node dies then.
       storage.execDurable("UPDATE counter SET value = value + 1 WHERE id = 1");
     } else if (req.method !== "GET") {
       return { status: 405, body: "use GET or POST\n" };

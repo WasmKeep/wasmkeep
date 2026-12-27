@@ -455,8 +455,15 @@ Use `RoomClient` or implement all of the ADR's client rules:
   jitter (up to 30 seconds); handle 4801, 4802, 1012 and failed opens.
 - Ping after 45 seconds without a frame; reconnect after another 10 seconds
   without a response. Honour HTTP 429/503 and `Retry-After`.
+- Stop when access ended: after a close with 4403, and after a second `401` or `403` in a row from the history. A browser
+  cannot see why a join was refused, so after two failed joins `RoomClient` asks the history: let the front
+  judge the join and the history by the same rule. `onState` then says `signed-out` or `ended`, and `connect()`
+  starts again from the last position.
+- When a page is looked at again, or its network is back, ping at once and do not sit out the pause.
 - Retry an uncertain HTTP publish with the same id while it remains in the
-  history window. Authorization, presence and application state remain the
+  history window. `RoomClient.send` does that: in order, one at a time, for a minute of tries, and never once
+  the room may have forgotten the id. It then rejects with `unknown`: the message may be there.
+  Authorization, presence and application state remain the
   application's responsibility.
 
 The [reconnecting-room harness](benchmarks.md#reconnecting-room-harness)
@@ -466,6 +473,109 @@ real-bucket run, at 3,000 to 6,000 clients with stalled readers, is on
 [0.10.0](benchmarks.md#a-big-room-on-three-nodes-0100). A big room that loses a
 node, and 10,000 clients, are not measured. The older single-actor room trial above is a
 separate workload, not evidence for this pattern's capacity.
+
+### The front's half
+
+A page needs three routes for each room: the join, the history and the publish. The SDK answers them, and you say who
+may do what:
+
+```ts
+import { defineFront, room } from "@wasmkeep/sdk/front";
+export default defineFront({ fetch(req) {
+  const user = session(req);                              // yours
+  const answer = room.serve(req, {
+    path: "/rooms/",                                      // each room: join, history and publish
+    who: name => !user ? 401 : name === "lobby" ? { name: user.id, write: true } : 403,
+    message: (text, name) => JSON.stringify({ by: name, text }),
+  });
+  return answer ?? yours(req);
+} });
+```
+
+```rust
+let rooms = room::Rooms::at("/rooms/").message(|text, name, _| Some(line(name, text)));   // the author is yours
+let Some((request, out)) = rooms.serve(request, out, |name, request| match session(request) {
+    None => room::Access::SignIn,
+    Some(user) if name == "lobby" => room::Access::Write(user),
+    Some(_) => room::Access::Refuse,
+}) else {
+    return;
+};
+```
+
+It is `room.serve` in Python, `room.Serve` in Go, `wk_rooms_serve` in C and `wk.room.serve` in Zig, with the same names
+for what you give it. `who` answers there with `401`, `403` or `{"name": ..., "write": True}` in Python, and with a
+struct of `status`, `name` and `write` in the other three.
+
+- **Refuse a room that your app does not have.** A room is made by the first who gets in, so a front that lets every
+  name in lets anybody fill your bucket with rooms.
+- **The author comes from you,** in `message`, never from what the page wrote.
+- **`who` answers the plain numbers 401 and 403, or a name.** An empty name, or anything else that the language lets you say, is a fault
+  that is logged and answered 500, and the room is not asked. `who` is not `async`, as a front is not: `actors.call`
+  answers at once.
+- The name you give is the one that `disconnect` takes: `room.disconnect("lobby", "ann")`, in Rust
+  `room::Rooms::disconnect`, [closes this client's connections](#take-a-clients-access-away).
+- **Pages of other sites are refused,** as a browser sends your user's cookies with their requests too. `origins`
+  (in Rust `origin`) allows one, and tells its browsers so (CORS). **A page of that site then acts as your user in
+  every room that `who` allows:** list a site that you trust as your own, and never `null`, which any page can be.
+  Your session cookie must then be `SameSite=None; Secure`, or that site's requests come without it. The front
+  compares `Origin` with `Host`: if your proxy does not pass `Host` on, name your own site there as well. Where the
+  proxy says `X-Forwarded-Proto: https`, a page over `http` is another site.
+- **In a channel** ([`acceptChannels`](concepts.md#channels-several-actors-over-one-socket)) `who` sees no cookie
+  unless the front kept it at the handshake, and then it is as old as the handshake: check that the session still
+  stands, not only that it was signed.
+- A publish is JSON and says so (`content-type: application/json`), which `RoomClient` does.
+
+### The page's half
+
+`@wasmkeep/sdk/browser` joins the room, comes back after a lost connection or a sleeping laptop, and fetches what was
+missed. Take the first of these that does what you need. `/rooms/lobby` is where your front serves the room.
+
+**Something changed, load it again.** Keep your data where it is, publish a word into the room after each change, and
+let the pages load what they show:
+
+```ts
+import { live } from "@wasmkeep/sdk/browser";
+const page = live("/rooms/lobby", async () => show(await load()));   // yours; page.close() ends it
+```
+
+- It loads at the start, after each change, and each time that the page comes back to the room. Changes that come close
+  together are one load, and two loads never run at once.
+- It stops when the user is signed out. After a new sign-in of the same user call `page.connect()`; for another one
+  `page.close()`, and begin anew.
+- Every open page hears of a change at the same moment, and loads within a random 250 ms. For a room with thousands of
+  pages give more: `{ spread: 5000 }`.
+- A load that throws is tried again after a pause that grows to 30 s.
+
+**The messages themselves,** for a chat or a feed:
+
+```ts
+import { openRoom } from "@wasmkeep/sdk/browser";
+const lobby = openRoom("/rooms/lobby");                  // shows the last 50, keeps 500
+lobby.subscribe(() => draw(lobby.get().messages, lobby.get().state));
+await lobby.send("hello");                               // waits while the room is away, arrives once
+```
+
+Write a message into the page as text, never as HTML: another user wrote it.
+
+**In React** (18 or later) the same two are hooks, and close with their component:
+
+```tsx
+import { useLive, useRoom } from "@wasmkeep/sdk/react";
+const { data, error, state, refresh, connect } = useLive("/rooms/lobby", load, { user });   // user: who is signed in
+const lobby = useRoom("/rooms/lobby", { user });                     // messages, state, send, connect
+```
+
+- **Name the `user`.** When it changes, the room is closed and opened anew: nothing of the last user shows, and what
+  still waited to be sent does not go out under the new name. Without React, call `close()` yourself when the user
+  changes, and open a new one.
+- `state` is `ready` when the page is up to date. At `signed-out` and `ended` the page has stopped: let the user sign in
+  again, then call `connect()`.
+- What waits to be sent is lost when the page is closed.
+
+The [React guide](build/react.md) builds a page with `useLive`, and
+[`examples/ts-big-room`](../examples/ts-big-room) one with `openRoom`. `RoomClient`, below both, has a callback for
+each event.
 
 ### Take a client's access away
 
@@ -479,8 +589,7 @@ separate workload, not evidence for this pattern's capacity.
 let done = room::Client::new("room/lobby").disconnect("ann")?;   // closed: 2, moved: 0
 ```
 
-- `closed` counts the connections of this client. They end with 4403. `RoomClient` joins
-  again after it as after any close, up to every 30 s, and your front refuses it each time.
+- `closed` counts the connections of this client. They end with 4403, and `RoomClient` stops with `ended`.
 - `moved` counts connections whose client the edge no longer knew, because it had slept since they came. They end with
   4801, whoever they are: they join again within 2 s and miss nothing, and the front refuses the one that you mean.
   At a room that slept this can be a whole edge, up to 500.

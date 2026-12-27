@@ -655,6 +655,8 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["room::Client::publish", "room.Client.publish", "room.Client.publish", "room.Client.Publish", "wk_room_publish", "wk.room.Client.publish"],
         ["room::Client::disconnect", "room.Client.disconnect", "room.Client.disconnect", "room.Client.Disconnect", "wk_room_disconnect", "wk.room.Client.disconnect"],
         ["room::Client::history", "room.Client.history", "room.Client.history", "room.Client.History", "wk_room_history", "wk.room.Client.history"],
+        ["room::Rooms::serve", "room.serve", "room.serve", "room.Serve", "wk_rooms_serve", "wk.room.serve"],
+        ["room::Rooms::disconnect", "room.disconnect", "room.disconnect", "room.Disconnect", "wk_rooms_disconnect", "wk.room.disconnect"],
         ["room::Client::history_json", "room.Client.historyJSON", "room.Client.history_json", "room.Client.HistoryJSON", "wk_room_history_json", "wk.room.Client.historyJson"],
     ]),
     ("Requests out", "languages.md", &[
@@ -684,6 +686,15 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["front::accept_channels", "acceptChannels", "wasmkeep.accept_channels", "wasmkeep.AcceptChannels", "wk_accept_channels", "wk.acceptChannels"],
         ["front::is_channel", "isChannel", "wasmkeep.is_channel", "wasmkeep.Request.IsChannel", "wk_is_channel", "wk.Request.isChannel"],
         ["room::Client::join", "room.Client.join", "room.Client.join", "room.Client.Join", "wk_room_join", "wk.room.Client.join"],
+    ]),
+    ("Tests in which a node dies", "build/testing.md", &[
+        ["test_kit::TestApp", "TestApp", "test_kit.TestApp", "testkit.App", "wk_test_app", "test_kit.App"],
+        ["test_kit::TestApp::start", "TestApp.start", "test_kit.TestApp", "testkit.Start", "wk_test_start", "test_kit.App.start"],
+        ["test_kit::Request::send_until_answered", "TestApp.fetchUntilAnswered", "test_kit.TestApp.send_until_answered", "testkit.App.SendUntilAnswered", "wk_test_send_until_answered", "test_kit.App.sendUntilAnswered"],
+        ["test_kit::TestApp::node_dies", "TestApp.nodeDies", "test_kit.TestApp.node_dies", "testkit.App.NodeDies", "wk_test_node_dies", "test_kit.App.nodeDies"],
+        ["test_kit::TestApp::node_dies_now", "TestApp.nodeDiesNow", "test_kit.TestApp.node_dies_now", "testkit.App.NodeDiesNow", "wk_test_node_dies_now", "test_kit.App.nodeDiesNow"],
+        ["test_kit::TestApp::deaths", "TestApp.deaths", "test_kit.TestApp.deaths", "testkit.App.Deaths", "wk_test_deaths", "test_kit.App.deaths"],
+        ["test_kit::every_death", "everyDeath", "test_kit.every_death", "testkit.EveryDeath", "wk_every_death", "test_kit.everyDeath"],
     ]),
     ("Writing a workflow", "workflows.md#writing-a-workflow", &[
         ["workflow::Run", "workflow.define", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
@@ -725,7 +736,10 @@ const MODULES: &[(&str, &str, &str)] = &[
     ("TypeScript", "contracts", "the typed clients, for code outside an actor"),
     ("TypeScript", "broadcast", "the client of `room`, under its older name"),
     ("TypeScript", "room-client", "for a browser, whose language is JavaScript"),
+    ("TypeScript", "browser", "for a browser, whose language is JavaScript"),
+    ("TypeScript", "react", "for a browser, whose language is JavaScript"),
     ("TypeScript", "channels-client", "for a browser, whose language is JavaScript"),
+    ("TypeScript", "test-kit", "the names of the row Tests in which a node dies, for Node and not for a component"),
     ("Python", "front", "the helpers of the row Fronts, which `wasmkeep` has too"),
     ("Python", "headers", "the type of a request's headers, which each SDK has beside its requests"),
     ("Python", "wire", "the bytes of the clients' requests, for the package itself"),
@@ -753,6 +767,8 @@ const OTHERWISE: &[(&str, &str, &str)] = &[
     ("export_front!", "C", "the hook itself: a front defines it alone, and is built with -DWK_FRONT"),
     ("export_front!", "Zig", "a function that is called, as `wk.actor` is: Zig has no macros"),
     ("export_front!", "Python", "a class, as `Actor` is, whose `exports` the module exports"),
+    ("test_kit::Request::send_until_answered", "TypeScript", "as `fetch`, which it repeats: JavaScript has no request to send"),
+    ("test_kit::TestApp::start", "Python", "the class itself: `with TestApp(...) as app`"),
     ("db::Client::migrations", "TypeScript", "an option of the constructor: `new db.Client(address, { migrations })`"),
     ("db::Client::migrations", "Python", "an option of the constructor: `db.Client(address, migrations=[...])`"),
     ("db::Client::migrations", "C", "fields of the client: `.migrations` and `.migration_count`"),
@@ -1204,7 +1220,11 @@ fn source(directory: &Path, extension: &str, out: &mut String) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             source(&path, extension, out);
-        } else if path.extension().is_some_and(|e| e == extension) {
+        } else if path
+            .extension()
+            // `.d.mts` too: the types of what runs in Node.
+            .is_some_and(|e| e == extension || (extension == "ts" && e == "mts"))
+        {
             out.push_str(&std::fs::read_to_string(&path).unwrap());
         }
     }
@@ -1238,6 +1258,7 @@ fn every_name_is_in_its_sdk() {
                 "redis",
                 "room",
                 "shard",
+                "testkit",
                 "workflow",
             ] {
                 source(

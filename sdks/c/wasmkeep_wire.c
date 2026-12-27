@@ -765,3 +765,194 @@ bool wk_workflow_decode_status(const void *p, size_t len, wk_workflow_status *ou
   *out = st;
   return true;
 }
+
+/* ------------------------------------------------------- a stranger's JSON */
+
+#define JSON_DEPTH 16
+#define JSON_MEMBERS 64
+
+typedef struct json {
+  const char *at, *end;
+  char *to; /* where the next string goes, unescaped: never longer than it was */
+  bool bad;
+} json;
+
+static bool json_value(json *j, int depth, wk_bytes *text);
+
+static char json_peek(const json *j) { return !j->bad && j->at < j->end ? *j->at : 0; }
+/* The next byte is read: at the end there is none, and a pointer may not go further. */
+static void json_step(json *j) {
+  if (j->at < j->end) j->at++;
+}
+
+static void json_space(json *j) {
+  for (char c; (c = json_peek(j)) == ' ' || c == '\t' || c == '\n' || c == '\r';) json_step(j);
+}
+
+static void json_eat(json *j, const char *word) {
+  size_t n = strlen(word);
+  if (j->bad || (size_t)(j->end - j->at) < n || memcmp(j->at, word, n) != 0) {
+    j->bad = true;
+    return;
+  }
+  j->at += n;
+}
+
+static uint32_t json_hex(json *j) {
+  uint32_t v = 0;
+  for (int i = 0; i < 4; i++, json_step(j)) {
+    char c = json_peek(j), low = (char)(c | 0x20);
+    if (c >= '0' && c <= '9')
+      v = v << 4 | (uint32_t)(c - '0');
+    else if (low >= 'a' && low <= 'f')
+      v = v << 4 | (uint32_t)(low - 'a' + 10);
+    else {
+      j->bad = true;
+      return 0;
+    }
+  }
+  return v;
+}
+
+static void json_put(json *j, uint32_t c) {
+  if (c < 0x80) {
+    *j->to++ = (char)c;
+  } else if (c < 0x800) {
+    *j->to++ = (char)(0xc0 | c >> 6);
+    *j->to++ = (char)(0x80 | (c & 0x3f));
+  } else if (c < 0x10000) {
+    *j->to++ = (char)(0xe0 | c >> 12);
+    *j->to++ = (char)(0x80 | (c >> 6 & 0x3f));
+    *j->to++ = (char)(0x80 | (c & 0x3f));
+  } else {
+    *j->to++ = (char)(0xf0 | c >> 18);
+    *j->to++ = (char)(0x80 | (c >> 12 & 0x3f));
+    *j->to++ = (char)(0x80 | (c >> 6 & 0x3f));
+    *j->to++ = (char)(0x80 | (c & 0x3f));
+  }
+}
+
+static wk_bytes json_text(json *j) {
+  static const char marks[] = "\"\\/bfnrt", means[] = "\"\\/\b\f\n\r\t";
+  char *from = j->to;
+  json_eat(j, "\"");
+  while (!j->bad && j->at < j->end) {
+    char c = *j->at++;
+    if (c == '"') return (wk_bytes){from, (size_t)(j->to - from)};
+    if ((unsigned char)c < 0x20) break; /* a raw control character */
+    if (c != '\\') {
+      *j->to++ = c;
+      continue;
+    }
+    c = json_peek(j);
+    json_step(j);
+    const char *mark = c ? strchr(marks, c) : NULL;
+    if (mark) {
+      *j->to++ = means[mark - marks];
+    } else if (c == 'u') {
+      uint32_t u = json_hex(j);
+      if (u >= 0xd800 && u < 0xe000) {
+        /* A high half, and then its low one. */
+        if (u >= 0xdc00) j->bad = true;
+        json_eat(j, "\\u");
+        uint32_t low = j->bad ? 0 : json_hex(j);
+        if (low < 0xdc00 || low >= 0xe000) j->bad = true;
+        u = 0x10000 + ((u - 0xd800) << 10) + (low - 0xdc00);
+      }
+      if (!j->bad) json_put(j, u);
+    } else {
+      break;
+    }
+  }
+  j->bad = true;
+  return (wk_bytes){from, 0};
+}
+
+static bool json_digits(json *j) {
+  const char *from = j->at;
+  for (char c; (c = json_peek(j)) >= '0' && c <= '9';) json_step(j);
+  return j->at > from;
+}
+
+static void json_number(json *j) {
+  if (json_peek(j) == '-') json_step(j);
+  if (json_peek(j) == '0')
+    json_step(j);
+  else if (!json_digits(j))
+    j->bad = true;
+  if (json_peek(j) == '.') {
+    json_step(j);
+    if (!json_digits(j)) j->bad = true;
+  }
+  if (json_peek(j) == 'e' || json_peek(j) == 'E') {
+    json_step(j);
+    if (json_peek(j) == '+' || json_peek(j) == '-') json_step(j);
+    if (!json_digits(j)) j->bad = true;
+  }
+}
+
+/* Whether what begins here has an element; and after one, whether there is one more. */
+static bool json_open(json *j, int depth, char end) {
+  if (depth >= JSON_DEPTH) j->bad = true;
+  json_step(j);
+  json_space(j);
+  if (json_peek(j) != end) return !j->bad;
+  json_step(j);
+  return false;
+}
+static bool json_next(json *j, char end) {
+  json_space(j);
+  char c = json_peek(j);
+  if (c != ',' && c != end) j->bad = true;
+  json_step(j);
+  return !j->bad && c == ',';
+}
+
+static void json_object(json *j, int depth, const char *const *keys, size_t count, wk_bytes *out) {
+  wk_bytes seen[JSON_MEMBERS];
+  size_t members = 0;
+  for (bool more = json_open(j, depth, '}'); more; more = json_next(j, '}')) {
+    json_space(j);
+    wk_bytes key = json_text(j), value;
+    json_space(j);
+    json_eat(j, ":");
+    bool text = json_value(j, depth + 1, &value);
+    for (size_t i = 0; i < members; i++) j->bad |= wk_bytes_compare(seen[i], key) == 0;
+    if (members == JSON_MEMBERS) j->bad = true;
+    if (j->bad) return;
+    seen[members++] = key;
+    for (size_t i = 0; i < count; i++)
+      if (text && key.len == strlen(keys[i]) && memcmp(key.ptr, keys[i], key.len) == 0) out[i] = value;
+  }
+}
+
+/* Any value; true with its text if it is a string. */
+static bool json_value(json *j, int depth, wk_bytes *text) {
+  json_space(j);
+  switch (json_peek(j)) {
+    case '"': *text = json_text(j); return !j->bad;
+    case '{': json_object(j, depth, NULL, 0, NULL); break;
+    case '[':
+      for (bool more = json_open(j, depth, ']'); more; more = json_next(j, ']')) json_value(j, depth + 1, text);
+      break;
+    case 't': json_eat(j, "true"); break;
+    case 'f': json_eat(j, "false"); break;
+    case 'n': json_eat(j, "null"); break;
+    default: json_number(j);
+  }
+  return false;
+}
+
+bool wk_json_texts(const void *text, size_t len, const char *const *keys, size_t count, wk_bytes *out, char **memory) {
+  for (size_t i = 0; i < count; i++) out[i] = (wk_bytes){0};
+  *memory = NULL;
+  if (len == 0 || !wk_utf8_valid(text, len)) return false;
+  *memory = malloc(len);
+  if (!*memory) abort();
+  json j = {.at = text, .end = (const char *)text + len, .to = *memory};
+  json_space(&j);
+  if (json_peek(&j) != '{') return false;
+  json_object(&j, 0, keys, count, out);
+  json_space(&j);
+  return !j.bad && j.at == j.end;
+}

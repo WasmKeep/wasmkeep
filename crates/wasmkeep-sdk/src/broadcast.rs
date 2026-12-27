@@ -42,9 +42,11 @@ mod core;
 #[cfg(feature = "actor")]
 pub use core::{Core, Host, IDLE_EXPIRY, Pull, Store};
 mod protocol;
+mod serve;
 #[cfg(test)]
 pub(crate) use protocol::joined;
 pub use protocol::{Client, Disconnected, pusher_of};
+pub use serve::{Access, Rooms};
 /// The pusher's path for [`Client::disconnect`].
 const DISCONNECT: &str = "/wasmkeep-pusher/v1/disconnect";
 #[cfg(feature = "actor")]

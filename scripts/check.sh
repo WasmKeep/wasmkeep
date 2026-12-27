@@ -154,6 +154,7 @@ for path in "${changed[@]}"; do
     sdks/go/*) sdk_go=true ;;
     sdks/c/*) sdk_c=true ;;
     sdks/zig/*) sdk_zig=true ;;
+    sdks/test-kit-story.txt|sdks/test-kit-fake.py) sdk_ts=true; sdk_py=true; sdk_go=true; sdk_c=true; sdk_zig=true ;;
     sdks/d/*) sdk_d=true ;;
     sdks/moonbit/*) sdk_moonbit=true ;;
     # Read by the tests of each.

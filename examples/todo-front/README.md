@@ -15,6 +15,11 @@ in Python [`py-todo-front`](../py-todo-front), in Go
 [`go-todo-front`](../go-todo-front), in C [`c-todo-front`](../c-todo-front) and in Zig
 [`zig-todo-front`](../zig-todo-front), over this `todos` class.
 
+## When a node dies
+
+[`deaths`](deaths) has one more crate, for tests in which the node dies at every write
+([how](../../docs/build/testing.md)): what alice was told is there, is.
+
 ## Run it
 
 The app is [`wasmkeep.toml`](wasmkeep.toml) (the

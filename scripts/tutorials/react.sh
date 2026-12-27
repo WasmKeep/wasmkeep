@@ -8,7 +8,7 @@
 # Differences from a reader's run: `wasmkeep` is the one built from the
 # clone, and `@wasmkeep/sdk@<version>` (the release the page names) is
 # replaced by the clone's SDK, as `npm install` of a path does (run `npm ci`
-# in sdks/typescript first). Not run: the page in a browser (curl asks for
+# in sdks/typescript first). The room's classes are built from the clone, not fetched. Not run: the page in a browser (curl asks for
 # the same files and the same API).
 
 need cargo curl awk timeout sed node npm
@@ -112,6 +112,17 @@ same src/todos.ts
 run build-actor
 expect_status 0
 [ -s todos.wasm ] || fail "no todos.wasm"
+# The room's classes, built from the clone and not fetched from the release.
+for part in examples/patterns/big-room:patterns_big_room:big-room examples/sharded-kv/directory:sharded_kv_directory:directory; do
+  IFS=: read -r dir built name <<<"$part"
+  (cd "$root/$dir" && cargo build --release --target wasm32-wasip2 --locked) >&2
+  cp "$root/$dir/target/wasm32-wasip2/release/$built.wasm" "$name.wasm"
+done
+run front
+same src/front.ts
+run build-front
+expect_status 0
+[ -s front.wasm ] || fail "no front.wasm"
 for id in html:web/index.html vite-config:web/vite.config.ts api:web/src/api.ts app:web/src/App.tsx \
   main:web/src/main.tsx styles:web/src/styles.css sdk-types:web/src/sdk-types.d.ts; do
   run "${id%%:*}"
@@ -139,6 +150,9 @@ run pages
 [ "$OUT" = "$(printf '1\n1\n1\n{"id":1,"text":"buy milk","done":false}\n201\n{"todos":[{"id":1,"text":"buy milk","done":false}]}')" ] \
   || fail "pages: not the output the page shows"
 echo "  ok: the page at 5173 and 8080, the actor through the proxy"
+run live
+[ "$OUT" = '"body":"changed"' ] || fail "live: not the output the page shows"
+echo "  ok: the room was told of the change, through the front and the proxy"
 run spa
 [ "$OUT" = 404 ] || fail "a missing script is not a 404"
 echo "  ok: a missing script is a 404"
@@ -159,6 +173,8 @@ expect_status 0
 run deploy
 expect_status 0
 expect '^acme/react-todos from wasmkeep.toml, before switching:$'
+expect '^  front: added$'
+for class in directory edge pusher relay room; do expect "^  class $class: added \\(internal\\)\$"; done
 expect '^  class todos: added \(open\)$'
 expect '^  asset assets/index-[A-Za-z0-9_-]+\.js: [0-9]+ bytes, text/javascript;charset=utf-8$'
 expect '^  asset assets/index-[A-Za-z0-9_-]+\.css: [0-9]+ bytes, text/css;charset=utf-8$'

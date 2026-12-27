@@ -10,7 +10,7 @@ int fake_calls;
 char fake_address[256], fake_path[64], fake_body[512];
 uint16_t fake_status = 404;
 const char *fake_answer = "";
-const char *fake_upgrade;
+const char *fake_upgrade, *fake_content, *fake_sent = "";
 char fake_header[512];
 
 const char *wk_error(void) { return ""; }
@@ -23,7 +23,9 @@ bool wk_call_with_headers(const char *address, const char *method, const char *p
   fake_calls++;
   snprintf(fake_address, sizeof fake_address, "%s", address);
   snprintf(fake_path, sizeof fake_path, "%s", path);
-  snprintf(fake_body, sizeof fake_body, "%.*s", (int)body_len, body ? (const char *)body : "");
+  /* As it is, NULs and all, and zeros after it. */
+  memset(fake_body, 0, sizeof fake_body);
+  if (body) memcpy(fake_body, body, body_len < sizeof fake_body ? body_len : sizeof fake_body - 1);
   memset(out, 0, sizeof *out);
   out->status = fake_status;
   out->body = wk_bytes_dup(fake_answer, strlen(fake_answer));
@@ -57,7 +59,15 @@ bool wk_call_response_header(const wk_call_response *r, size_t i, wk_bytes *name
  * tests here do not use it. */
 const char *wk_request_header(wk_request *req, const char *name) {
   (void)req;
+  if (strcmp(name, "content-type") == 0) return fake_content;
   return strcmp(name, "x-wasmkeep-upgrade") == 0 ? fake_upgrade : NULL;
+}
+const char *wk_host(wk_request *req) { return (void)req, "h"; }
+const char *wk_scheme(wk_request *req) { return (void)req, "http"; }
+bool wk_request_body_read_up_to(wk_request *req, size_t limit, wk_bytes *out) {
+  (void)req, (void)limit;
+  *out = wk_str(fake_sent);
+  return true;
 }
 /* The last header that a response was given. */
 void wk_response_header_n(wk_response *r, const char *name, const char *value, size_t len) {

@@ -38,6 +38,8 @@ struct Log {
     slow_put: Option<String>,
     /// Every PUT under this prefix waits to be let go.
     hold: Option<String>,
+    /// The same, but each has landed: its answer waits.
+    hold_answers: Option<String>,
     /// How many wait, and how many times those that did were let go.
     held: usize,
     let_go: u64,
@@ -70,6 +72,7 @@ pub struct S3 {
     /// What the bucket holds, without the server.
     pub store: Arc<dyn ObjectStore>,
     log: Mutex<Log>,
+    said: std::sync::OnceLock<fn(&str) -> Option<String>>,
 }
 
 type Reply = (&'static str, String, Vec<u8>);
@@ -77,18 +80,30 @@ type Reply = (&'static str, String, Vec<u8>);
 impl S3 {
     /// Serves `bucket` in `region` on the current runtime.
     pub async fn start(bucket: &'static str, region: &'static str) -> Arc<Self> {
+        let key_id = format!("AK{}", bucket.to_ascii_uppercase());
+        Self::start_with(bucket, region, key_id, format!("test-secret-of-{bucket}")).await
+    }
+
+    /// [`Self::start`] with these credentials.
+    pub async fn start_with(
+        bucket: &'static str,
+        region: &'static str,
+        key_id: String,
+        secret: String,
+    ) -> Arc<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let late = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = Arc::new(Self {
             bucket,
-            key_id: format!("AK{}", bucket.to_ascii_uppercase()),
-            secret: format!("test-secret-of-{bucket}"),
+            key_id,
+            secret,
             region,
             addr: listener.local_addr().unwrap(),
             late: late.local_addr().unwrap(),
             version: Mutex::default(),
             store: Arc::new(object_store::memory::InMemory::new()),
             log: Mutex::default(),
+            said: std::sync::OnceLock::new(),
         });
         for (listener, late) in [(listener, false), (late, true)] {
             let serving = Arc::clone(&server);
@@ -156,6 +171,15 @@ impl S3 {
             .collect()
     }
 
+    /// Answers a GET of a key by this, where it gives something.
+    pub fn say(&self, what: fn(&str) -> Option<String>) {
+        let _ = self.said.set(what);
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
     pub fn taken(&self) -> Vec<String> {
         self.log.lock().unwrap().taken.clone()
     }
@@ -198,6 +222,13 @@ impl S3 {
         self.log.lock().unwrap().slow_put = Some(prefix.to_owned());
     }
 
+    /// Lets every PUT under `prefix` land from now on, and holds its answer
+    /// ([`Self::held`]), until `None`.
+    pub fn hold_answers(&self, prefix: Option<&str>) {
+        let mut log = self.log.lock().unwrap();
+        log.hold_answers = prefix.map(str::to_owned);
+        log.held = 0;
+    }
     /// Holds every PUT under `prefix` from now on: [`Self::held`],
     /// [`Self::let_go`]. `None`: no longer, and those that wait are refused.
     pub fn hold_puts(&self, prefix: Option<&str>) {
@@ -316,6 +347,7 @@ impl S3 {
         if most == Some(false) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        let landing = key.clone();
         let (status, extra, reply) = match key {
             _ if most == Some(true) => error("503 Slow Down", "SlowDown"),
             Some(key) if signed && !failing => {
@@ -326,6 +358,7 @@ impl S3 {
             _ => error("403 Forbidden", "AccessDenied"),
         };
         self.log.lock().unwrap().now -= 1;
+        self.landed_and_waits(&method, landing.as_deref()).await;
         // A HEAD's length is its object's; it has no body.
         let mut out = format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
@@ -336,6 +369,24 @@ impl S3 {
             out.extend_from_slice(&reply);
         }
         let _ = sock.write_all(&out).await;
+    }
+
+    /// Waits while the answer to a PUT of `key` is held.
+    async fn landed_and_waits(&self, method: &str, key: Option<&str>) {
+        let names = |log: &Log| {
+            let hold = log.hold_answers.as_ref().zip(key);
+            method == "PUT" && hold.is_some_and(|(prefix, key)| key.starts_with(prefix))
+        };
+        {
+            let mut log = self.log.lock().unwrap();
+            if !names(&log) {
+                return;
+            }
+            log.held += 1;
+        }
+        while names(&self.log.lock().unwrap()) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// Waits while a PUT of `key` is held. Whether it is refused then.
@@ -377,6 +428,10 @@ impl S3 {
         let tag = |name: &str| headers.get(name).cloned();
         if query.contains("uploadId=") || query == "uploads" || query == "uploads=" {
             return self.multipart(method, key, query, body).await;
+        }
+        if let Some(said) = self.said.get().and_then(|say| say(key)) {
+            let extra = "ETag: \"said\"\r\nLast-Modified: Sat, 26 Dec 2026 00:00:00 GMT\r\n";
+            return ("200 OK", extra.to_owned(), said.into_bytes());
         }
         match method {
             "GET" if key.is_empty() => self.list(query).await,

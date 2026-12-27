@@ -85,8 +85,8 @@ async fn an_open_page_of_a_room_put_back(rust: bool) {
     }
     let mut app = App::start(&classes, Some(class("front"))).await;
     let write = |app: &App, text: &str| {
-        let body = format!(r#"{{"text":"{text}","id":"{text}"}}"#);
-        let (status, said) = app.ask("POST", "/publish?name=writer", &body);
+        let body = format!(r#"{{"body":"{text}","id":"{text}"}}"#);
+        let (status, said) = app.ask("POST", "/rooms/lobby/publish?name=writer", &body);
         assert_eq!(status, 200, "{said}");
     };
     write(&app, "first");

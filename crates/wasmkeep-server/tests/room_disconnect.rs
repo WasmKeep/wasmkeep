@@ -10,7 +10,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_server::{Access, ActorConfig, ActorService, App, HttpComponent, ServeLimits};
 #[path = "support/guests.rs"]
@@ -114,6 +117,16 @@ impl Node {
             body
         };
         (status, body.to_owned())
+    }
+    /// The answer's status line and headers, names in lower case.
+    async fn head(&self, method: &str, path: &str, headers: &str) -> String {
+        let mut s = TcpStream::connect(self.addr).await.unwrap();
+        let request =
+            format!("{method} {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n{headers}\r\n");
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        raw.split_once("\r\n\r\n").unwrap().0.to_owned() + "\r\n"
     }
     /// A route of the test front, once it answers 200.
     async fn ask(&self, route: &str) -> String {
@@ -425,5 +438,119 @@ async fn in_the_middle_of_a_split_both_edges_are_asked() {
     assert_eq!(others.remove(0).closed().await, 4403);
     node.ask(&format!("/r6/refuse-range?room=quiet&edge={one}&on=0"))
         .await;
+    node.stop().await;
+}
+
+/// The three routes of a page, by `room::Rooms`: what it decides is in serve-vectors.txt, and
+/// here that the front does it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_uses_a_room_as_its_front_lets_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::start(
+        dir.path(),
+        &released(),
+        Duration::from_secs(60),
+        Access::Internal,
+    )
+    .await;
+    node.publish().await;
+    let ask = async |method: &str, route: &str, headers: &str, body: &str| {
+        let route = format!("/rooms/{route}");
+        let headers = format!("Content-Type: application/json\r\n{headers}");
+        node.request(method, &route, &headers, body.as_bytes())
+            .await
+    };
+    let sent = r#"{"id":"k1","body":"hello"}"#;
+    let (status, at) = ask("POST", "quiet/publish?name=ann", "", sent).await;
+    assert_eq!((status, at.as_str()), (200, r#"{"e":1,"n":2}"#));
+    assert_eq!(
+        ask("POST", "quiet/publish?name=ann", "", sent).await,
+        (200, at),
+        "once"
+    );
+    let (status, page) = ask("GET", "quiet/history?name=reader&after=1.1", "", "").await;
+    assert_eq!(status, 200);
+    assert!(page.contains(r#""body":"ann@quiet: hello""#), "{page}");
+
+    // Who may not: nobody, one who only reads, one of another room, a page of another site.
+    let other = "Origin: https://evil.example\r\n";
+    for (method, route, headers, body, want) in [
+        ("GET", "quiet/history", "", "", 401),
+        ("POST", "quiet/publish?name=reader", "", sent, 403),
+        ("GET", "other/history?name=ann", "", "", 403),
+        ("GET", "quiet/history?name=ann", other, "", 403),
+        (
+            "POST",
+            "quiet/publish?name=ann",
+            other,
+            r#"{"id":"k2","body":"b"}"#,
+            403,
+        ),
+        (
+            "POST",
+            "quiet/publish?name=ann",
+            "",
+            r#"{"id":"k3","body":"no"}"#,
+            422,
+        ),
+        ("POST", "quiet/publish?name=ann", "", "no JSON", 400),
+        ("GET", "quiet/join?name=ann", "", "", 426),
+    ] {
+        let (status, said) = ask(method, route, headers, body).await;
+        assert_eq!(status, want, "{method} {route} {headers}: {said}");
+    }
+    let (_, page) = ask("GET", "quiet/history?name=ann&after=1.2", "", "").await;
+    assert!(
+        page.contains(r#""messages":[]"#),
+        "one of them was published: {page}"
+    );
+
+    // Where the page comes from counts for a socket too, and an allowed site's browser is told.
+    let url = format!("ws://{}/rooms/quiet/join?name=reader&e=1&n=1", node.addr);
+    let mut foreign = url.as_str().into_client_request().unwrap();
+    let evil = "https://evil.example".parse().unwrap();
+    foreign.headers_mut().insert("origin", evil);
+    let refused = tokio_tungstenite::connect_async(foreign).await.unwrap_err();
+    assert!(refused.to_string().contains("403"), "{refused}");
+    let app = "Origin: https://app.example\r\n";
+    let head = node.head("OPTIONS", "/rooms/quiet/publish", app).await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    assert!(head.contains("access-control-allow-origin: https://app.example\r\n"));
+    assert!(head.contains("access-control-allow-methods: POST\r\n"));
+    let head = node.head("GET", "/rooms/quiet/history?name=ann", app).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(head.contains("access-control-allow-credentials: true\r\n"));
+    assert!(head.contains("x-content-type-options: nosniff\r\n"));
+
+    let begun = Instant::now();
+    let mut page = loop {
+        match tokio_tungstenite::connect_async(&url).await {
+            Ok((page, _)) => break page,
+            Err(e) => assert!(begun.elapsed().as_secs() < 20, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    // It reads on: what came before the join, a page asks from the history.
+    let (status, _) = ask(
+        "POST",
+        "quiet/publish?name=ann",
+        "",
+        r#"{"id":"k4","body":"on"}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let hears = async {
+        loop {
+            let frame = page.next().await.unwrap().unwrap().to_string();
+            if frame.contains("ann@quiet: on") {
+                break;
+            }
+        }
+    };
+    let heard = tokio::time::timeout(Duration::from_secs(20), hears).await;
+    heard.expect("the room is not heard");
+    let ends = node.disconnect("reader").await;
+    assert_eq!(ends, Ok("1,0".into()), "the name is the one the front gave");
+    drop(page);
     node.stop().await;
 }

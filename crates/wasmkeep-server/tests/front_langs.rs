@@ -238,6 +238,7 @@ async fn script(lang: &str, front: &[u8]) {
     sockets(&mut asked).await;
     channels(&mut asked).await;
     big_room(&mut asked).await;
+    page_rooms(&mut asked).await;
     drop(stop);
     let _ = tokio::time::timeout(Duration::from_secs(20), serving).await;
     assert!(
@@ -462,6 +463,249 @@ async fn big_room(asked: &mut Asked) {
     asked.get("/join?room=new&c=", "", 503, nameless).await;
     let past = "/join?room=new&c=a&e=9007199254740992&n=1";
     asked.get(past, "", 503, "invalid browser position").await;
+}
+
+/// A page's room by the ready handler of the SDK (`Rooms::serve`, `room.serve`), as a browser
+/// or anybody else asks. What it decides is in serve-vectors.txt; here, that the request gets
+/// there as it was sent, and the answer back. The front's `who` goes by `?name=`.
+async fn page_rooms(asked: &mut Asked) {
+    const JSON: &str = "Content-Type: application/json\r\n";
+    const APP: &str = "Origin: https://app.example\r\n";
+    let history = "/rooms/new/history?after=1.0&name=";
+    let publish = "/rooms/new/publish?name=";
+    let of = |r: &Answer, name: &str| -> Vec<String> {
+        let lines = r.head.lines().filter_map(|l| l.split_once(": "));
+        let values = lines.filter(|(n, _)| *n == name).map(|(_, v)| v.to_owned());
+        values.collect()
+    };
+    let shared = "access-control-allow-origin";
+
+    // Who asks, and from where; the names of headers in any case.
+    let reads = format!("{history}reader");
+    let http = "Origin: http://shop.example\r\n";
+    let proxied = format!("X-Forwarded-Proto: https\r\n{http}");
+    for (path, headers, status, site) in [
+        ("/rooms/new/history", "", 401, None),
+        (reads.as_str(), "", 200, None),
+        ("/rooms/other/history?name=ann", "", 403, None),
+        ("/rooms/-/history?name=ann", "", 404, None),
+        ("/rooms/new/history?after=1&name=ann", "", 400, None),
+        (&reads, "Origin: https://shop.example\r\n", 200, None),
+        (&reads, "oRIGIN: HTTPS://Shop.Example\r\n", 200, None),
+        (&reads, "ORIGIN: https://evil.example\r\n", 403, None),
+        (&reads, "origin: https://evil.example\r\n", 403, None),
+        (&reads, "Origin: null\r\n", 403, None),
+        (&reads, http, 200, None),
+        (&reads, &proxied, 403, None),
+        (
+            &reads,
+            "ORIGIN: https://app.example\r\n",
+            200,
+            Some("https://app.example"),
+        ),
+        ("/rooms/new/history", APP, 401, Some("https://app.example")),
+    ] {
+        let r = asked.ask("GET", path, headers, "").await;
+        let what = format!("GET {path} {}", headers.trim_end().replace("\r\n", ", "));
+        asked.check(&what, r.status, status);
+        let site: Vec<_> = site.into_iter().map(str::to_owned).collect();
+        asked.check(&format!("{what}: {shared}"), of(&r, shared), site.clone());
+        let with = of(&r, "access-control-allow-credentials");
+        asked.check(&format!("{what}: credentials"), with.len(), site.len());
+        asked.check(
+            &format!("{what}: vary"),
+            of(&r, "vary"),
+            vec!["origin".into()],
+        );
+        let sniff = of(&r, "x-content-type-options");
+        asked.check(&format!("{what}: nosniff"), sniff, vec!["nosniff".into()]);
+        let kept = of(&r, "cache-control");
+        asked.check(&format!("{what}: cache"), kept, vec!["no-store".into()]);
+    }
+    let r = asked.ask("GET", &reads, "", "").await;
+    asked.check(
+        "a page's type",
+        of(&r, "content-type"),
+        vec!["application/json".into()],
+    );
+    let r = asked.ask("OPTIONS", "/rooms/new/publish", APP, "").await;
+    let methods = of(&r, "access-control-allow-methods");
+    let headers = of(&r, "access-control-allow-headers");
+    asked.check(
+        "a preflight",
+        (r.status, r.body.as_str(), methods, headers),
+        (204, "", vec!["post".into()], vec!["content-type".into()]),
+    );
+    let evil = "Origin: https://evil.example\r\n";
+    let r = asked.ask("OPTIONS", "/rooms/new/publish", evil, "").await;
+    asked.check(
+        "another site's preflight",
+        (r.status, of(&r, shared)),
+        (405, vec![]),
+    );
+
+    // Not the handler's: the front goes on.
+    asked.get("/rooms/new/settings", "", 404, "not found").await;
+
+    // Published once each, with the author that the front knows; and by nobody else.
+    let send = |id: &str, body: &str| json!({"id": id, "body": body}).to_string();
+    let (long, longer) = ("x".repeat(65_536), "x".repeat(400_000));
+    let app_json = format!("{JSON}{APP}");
+    let evil_json = format!("{JSON}{evil}");
+    for (name, headers, body, status) in [
+        ("ann", JSON, send("p1", "hello"), 200),
+        ("ann", JSON, send("p1", "hello"), 200),
+        (
+            "ann",
+            &app_json,
+            send("p2", "h\u{e9} \u{1f600}\n\"\\\u{0}"),
+            200,
+        ),
+        ("ann", &evil_json, send("n1", "never"), 403),
+        ("ann", "", send("n2", "never"), 415),
+        ("reader", JSON, send("n3", "never"), 403),
+        ("nothing", JSON, send("n4", "never"), 500),
+        ("fails", JSON, send("n5", "never"), 500),
+        ("bob", JSON, send("n6", "never"), 403),
+        ("ann", JSON, send("n7", "no"), 422),
+        (
+            "ann",
+            JSON,
+            r#"{"id":"n8","id":"n9","body":"never"}"#.into(),
+            400,
+        ),
+        ("ann", JSON, "never".into(), 400),
+        // As long as a text may be, and then the author comes to it; and more than is read.
+        ("ann", JSON, send("n10", &long), 413),
+        ("ann", JSON, send("n11", &longer), 413),
+    ] {
+        let r = asked
+            .ask("POST", &format!("{publish}{name}"), headers, &body)
+            .await;
+        let start: String = body.chars().take(60).collect();
+        let what = format!(
+            "POST {name} {} {start}",
+            headers.trim_end().replace("\r\n", ", ")
+        );
+        asked.check(&what, r.status, status);
+        if status == 200 {
+            let at: Value = serde_json::from_str(&r.body).unwrap_or_default();
+            let n = if body.contains("p2") { 2 } else { 1 };
+            asked.check(&what, at, json!({"e": 1, "n": n}));
+        }
+    }
+    // A body that ends before it is whole: nobody asks for less of it.
+    let whole = send("n12", "never");
+    let mut s = TcpStream::connect(asked.addr).await.unwrap();
+    let head = format!(
+        "POST {publish}ann HTTP/1.1\r\nHost: shop.example\r\n{JSON}Connection: close\r\n\
+         Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{whole}\r\n",
+        whole.len()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw).await;
+    let status = raw.split_whitespace().nth(1).unwrap_or("none");
+    asked.check("a body that breaks off", status, "400");
+    for name in ["nothing", "fails"] {
+        let r = asked.ask("GET", &format!("{history}{name}"), "", "").await;
+        asked.check(&format!("GET {name}"), r.status, 500);
+        asked.check(
+            name,
+            r.body.contains("secret") || r.body.contains("head"),
+            false,
+        );
+    }
+    let r = asked.ask("GET", &format!("{history}ann"), "", "").await;
+    let page: Value = serde_json::from_str(&r.body).unwrap_or_default();
+    let messages = page["messages"].as_array().cloned().unwrap_or_default();
+    let texts: Vec<_> = messages.iter().map(|m| m["body"].clone()).collect();
+    let want = [
+        json!("ann@new: hello"),
+        json!("ann@new: h\u{e9} \u{1f600}\n\"\\\u{0}"),
+    ];
+    asked.check("what was published", texts, want.to_vec());
+    let r = asked
+        .ask(
+            "GET",
+            "/rooms/new/history?after=1.0&limit=1&name=ann",
+            "",
+            "",
+        )
+        .await;
+    let page: Value = serde_json::from_str(&r.body).unwrap_or_default();
+    asked.check(
+        "a page of one",
+        (
+            page["messages"].as_array().map(Vec::len),
+            page["more"] == true,
+        ),
+        (Some(1), true),
+    );
+
+    // The join: only what the node calls a WebSocket, and from the same places.
+    let join = "/rooms/new/join?e=1&n=2&name=";
+    let forged = "x-wasmkeep-upgrade: websocket\r\n";
+    let r = asked.ask("GET", &format!("{join}ann"), forged, "").await;
+    asked.check("a forged upgrade", r.status, 426);
+    for (name, origin, want) in [
+        ("ann", Some("https://evil.example"), 403),
+        ("bob", None, 403),
+        ("nothing", None, 500),
+        ("fails", None, 500),
+    ] {
+        let headers: Vec<_> = origin.map(|o| ("origin", o)).into_iter().collect();
+        let got = asked
+            .open(&format!("{join}{name}"), &headers)
+            .await
+            .map(|_| ());
+        asked.check(&format!("a join of {name} from {origin:?}"), got, Err(want));
+    }
+    // A channel of a socket that a page of another site opened, with the user's cookies.
+    let own = format!("http://{}", asked.addr);
+    for (origin, want) in [("https://evil.example", "refused"), (own.as_str(), "open")] {
+        let handshake = [
+            ("sec-websocket-protocol", "wasmkeep.channels.v1"),
+            ("cookie", "session=1"),
+            ("origin", origin),
+        ];
+        let (mut socket, _) = asked.open("/channels", &handshake).await.unwrap();
+        next(&mut socket).await;
+        let sub = json!({"t": "sub", "c": 1, "p": format!("{join}reader")}).to_string();
+        socket.send(Message::Text(sub.into())).await.unwrap();
+        let said = loop {
+            let Message::Text(text) = next(&mut socket).await else {
+                continue;
+            };
+            let said: Value = serde_json::from_str(&text).unwrap();
+            if said["c"] == 1 {
+                break said;
+            }
+        };
+        let status = (want == "refused").then_some(403);
+        let what = format!("a channel's join from {origin}");
+        asked.check(
+            &what,
+            (said["t"].as_str(), said["s"].as_u64()),
+            (Some(want), status),
+        );
+    }
+    let site = [("origin", "https://app.example")];
+    let mut socket = match asked.open(&format!("{join}reader"), &site).await {
+        Ok((socket, _)) => socket,
+        Err(e) => return asked.faults.push(format!("a join: {e}")),
+    };
+    let ready: Value = serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
+    asked.check("a join", ready["t"].as_str(), Some("ready"));
+    // The room is the one that `serve` serves, and the name the one that `who` gave.
+    asked.get("/disconnect?name=reader", "", 200, "1,0").await;
+    loop {
+        if let Message::Close(close) = next(&mut socket).await {
+            asked.check("its end", close.map(|c| u16::from(c.code)), Some(4403));
+            break;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

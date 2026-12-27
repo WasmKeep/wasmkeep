@@ -7,8 +7,13 @@ from start to end, and nothing to clone.
 
 You need Linux (x86_64 or aarch64, glibc 2.28 or newer) and `curl`, then:
 
-- for an app in Rust, [rustup](https://rustup.rs) with Rust 1.97 or later;
-- for an app in TypeScript, Node.js 22 or later;
+- for an app in Rust, [rustup](https://rustup.rs) with Rust 1.97 or later, and a C
+  linker, `cc`: `sudo apt install build-essential` on Debian and Ubuntu, `sudo dnf
+  install gcc` on Fedora;
+- for an app in TypeScript, [Node.js](https://nodejs.org/en/download) 22 or later: the
+  one that Debian 13 and Ubuntu 24.04 install is older;
+- for an app in Python (`--lang python`, not on this page), Python 3.10 or later, and on
+  Debian and Ubuntu `sudo apt install python3-venv`;
 - from step 6, [uv](https://docs.astral.sh/uv/) or `pip`, for a local bucket.
 
 On macOS there is no binary yet: do steps 2 to 5 with [the toolchain
@@ -68,7 +73,8 @@ its own SQLite database, that handles one request at a time.
 wasmkeep dev
 ```
 
-It builds the app and serves it on port 8080. The first build takes a minute or
+It builds the app and serves it on port 8080. If a tool is missing or too old, it says
+which, and what to type. The first build takes a minute or
 so. Leave it running, and open a **second terminal** in the same directory (run
 the `export PATH` line of step 1 there too, if it does not find `wasmkeep`):
 

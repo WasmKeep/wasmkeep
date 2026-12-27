@@ -7,9 +7,12 @@ upgrading page of the release you move to says
 ([0.15.0](deploy/upgrading-to-0.15.md), [0.16.0](deploy/upgrading-to-0.16.md),
 [0.17](deploy/upgrading-to-0.17.md), [0.18](deploy/upgrading-to-0.18.md),
 [0.19](deploy/upgrading-to-0.19.md), [0.20](deploy/upgrading-to-0.20.md), [0.21](deploy/upgrading-to-0.21.md),
-[0.22](deploy/upgrading-to-0.22.md)):
+[0.22](deploy/upgrading-to-0.22.md), [0.23](deploy/upgrading-to-0.23.md)):
 it is the rule for that release, and this page does not override it.
 
+- **From 0.22 to 0.23: one node at a time**, with each app finalized at 0.22 first.
+  [Upgrading to 0.23](deploy/upgrading-to-0.23.md) has the order, and what cannot be undone
+  from which moment.
 - **From 0.21 to 0.22: one node at a time**, with each app finalized at 0.21 first.
   [Upgrading to 0.22](deploy/upgrading-to-0.22.md) has the order, what is gone from the SDKs, and what cannot be undone
   from which moment.

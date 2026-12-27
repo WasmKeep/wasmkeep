@@ -2974,3 +2974,44 @@ fn accept_loss_stops_at_a_failing_output() {
     assert_ne!(read("a"), record, "a's loss was accepted");
     assert_eq!(read("b"), record, "b was not reached");
 }
+
+/// The test kit's leases of a second cannot be asked for: no option of any command, the
+/// hidden ones too, and no key of a node file names a lease's length. `test-kit-node` is in
+/// no help, and takes what `serve` takes.
+#[test]
+fn no_option_and_no_file_shortens_a_lease() {
+    use clap::CommandFactory as _;
+    fn options(command: &clap::Command, found: &mut Vec<String>) {
+        let named = |a: &clap::Arg| format!("{} {}", command.get_name(), a.get_id());
+        found.extend(command.get_arguments().map(named));
+        command.get_subcommands().for_each(|c| options(c, found));
+    }
+    let cli = super::Cli::command();
+    let mut found = Vec::new();
+    options(&cli, &mut found);
+    found.retain(|o| {
+        ["lease", "ttl", "heartbeat", "kit"]
+            .iter()
+            .any(|w| o.contains(w))
+    });
+    found.retain(|o| !o.starts_with("test-kit"));
+    // Whether released leases are removed, and which file of a key.
+    assert_eq!(found, ["serve no_lease_removal"], "{found:?}");
+    let of = |name: &str| {
+        let mut found = Vec::new();
+        options(cli.find_subcommand(name).unwrap(), &mut found);
+        let bare = |o: &String| o.split_once(' ').unwrap().1.to_owned();
+        found.iter().map(bare).collect::<Vec<_>>()
+    };
+    assert_eq!(of("serve"), of("test-kit-node"));
+    assert!(cli.find_subcommand("test-kit-node").unwrap().is_hide_set());
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("wasmkeep-node.toml");
+    for key in ["lease-ttl-ms", "lease", "heartbeat-ms", "test-kit"] {
+        let text = format!("[process]\n{key} = 1000\n[[app]]\napp = \"a/b\"\n");
+        std::fs::write(&file, text).unwrap();
+        let e = super::node_file::read(&file).unwrap_err();
+        assert!(format!("{e:#}").contains(key), "{e:#}");
+    }
+}

@@ -33,7 +33,8 @@ impl http::Guest for Counter {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
         let written = match request.method() {
             Method::Get => Ok(0),
-            // Durable: the caller gets an answer only once the write is safe.
+            // Durable: the caller gets an answer only once the write is safe. With
+            // `exec` the answer comes first, and what it said is lost if the node dies then.
             Method::Post => {
                 storage::exec_durable("UPDATE counter SET value = value + 1 WHERE id = 1", &[])
             }

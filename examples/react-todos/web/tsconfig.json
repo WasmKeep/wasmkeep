@@ -5,6 +5,7 @@
     "moduleResolution": "Bundler",
     "lib": ["ES2022", "ESNext.Disposable", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
+    "preserveSymlinks": true,
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,

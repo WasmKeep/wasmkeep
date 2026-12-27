@@ -141,6 +141,7 @@ and `wasmkeep_front.c` with the other files
 | `wk_is_websocket(req)`, `wk_hand_off(class_name, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `wk_is_channel_handshake(req)`, `wk_accept_channels(req, paths, n, keep, m)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `wk_is_channel(req)` | One channel of it, to `wk_hand_off` or refuse. `wk_is_websocket` is false for it |
+| `wk_rooms_serve(req, &rooms, &out)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](../../docs/designing-for-hot-actors.md#the-fronts-half)) |
 | `wk_room_join(&room, directory, client, after, &out, &err)` | The answer that hands a client to the edge of a big room that has it |
 
 A front has every client of the SDK. Each request gets a new instance, so it has no
@@ -281,6 +282,15 @@ order routes use it.
 
 Examples: [counter](../../examples/c-counter), [chat room](../../examples/c-chat-room), [jobs](../../examples/c-jobs), [sharded key-value](../../examples/c-sharded-kv).
 For Zig, see the [Zig SDK](../zig), built on this one.
+
+## Tests in which a node dies
+
+[`wasmkeep_test_kit.h`](wasmkeep_test_kit.h) runs your project on a real node and kills the node
+before or after a save of an actor that you name: `wk_with_app`, `wk_test_node_dies`,
+`wk_test_send_until_answered`, and `wk_every_death`, which tries each. It is for your machine
+(Linux, macOS), not for a component: compile `wasmkeep_test_kit.c` with your tests, and leave it
+out of your actor. The kit of any other SDK tests an app in C as well. See
+[test what a death leaves](../../docs/build/testing.md).
 
 ## License
 

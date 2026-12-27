@@ -49,6 +49,9 @@ In its `Cargo.toml`, the library is a `cdylib`:
 crate-type = ["cdylib"]
 ```
 
+With [rustup](https://rustup.rs) and a C linker (`cc`: `build-essential` on Debian and Ubuntu,
+`gcc` on Fedora):
+
 ```bash
 rustup target add wasm32-wasip2
 cargo build --release --target wasm32-wasip2
@@ -472,6 +475,13 @@ class that checks `caller()`.
 Without the `actor` feature the crate has `front`, `actors`, `env`,
 `caller`, `http` and `wasi`; `storage`, `alarms`, `websockets`, `Actor`,
 `export!`, `params!`, `db`, `kv`, `queue` and `workflow` need it.
+
+## Tests in which a node dies
+
+With the feature `test-kit`, `test_kit` runs your project on a real node, in `cargo test`, and
+kills the node before or after a save of an actor that you name: `TestApp::start`, `node_dies`,
+`send_until_answered`, and `every_death`, which tries each. See
+[test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.22.0/docs/build/testing.md).
 
 ## Versions
 

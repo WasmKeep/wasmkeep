@@ -11,7 +11,7 @@ component, with
 ## Install
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
+python3 -m venv .venv && . .venv/bin/activate   # Debian, Ubuntu: sudo apt install python3-venv
 pip install wasmkeep
 ```
 
@@ -366,6 +366,7 @@ wasmkeep serve front.wasm --actor todos=todos.wasm --front-env front.env
 | `is_websocket(req)`, `hand_off(class_name, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `is_channel_handshake(req)`, `accept_channels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `is_channel(req)` | One channel of it, to `hand_off` or refuse. `is_websocket` is False for it |
+| `room.serve(req, path, who, message, origins)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.22.0/docs/designing-for-hot-actors.md#the-fronts-half)) |
 | `room.Client(address).join(directory, client, after)` | The answer that hands a client to the edge of a big room that has it |
 
 A front also has `env`, `http`, `caller`, `host`, `scheme`, and the clients: `kv`,
@@ -375,6 +376,13 @@ modules. Each request gets a new instance, so it has no `storage`, `alarms` or
 too: [which language to take for a front](https://github.com/WasmKeep/wasmkeep/blob/v0.22.0/docs/languages.md#which-language-for-a-front).
 [`examples/py-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.22.0/examples/py-todo-front)
 is a whole one.
+
+## Tests in which a node dies
+
+`wasmkeep.test_kit` runs your project on a real node, in unittest, pytest or another, and kills
+the node before or after a save of an actor that you name: `TestApp`, `node_dies`,
+`send_until_answered`, and `every_death`, which tries each. It is for your machine, not for a
+component. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.22.0/docs/build/testing.md).
 
 ## From a clone
 

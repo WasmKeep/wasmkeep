@@ -7,6 +7,7 @@ mod actor_groups;
 pub mod backup;
 pub mod blob_links;
 pub mod feed;
+pub mod test_kit;
 pub mod verify;
 pub mod waiting;
 

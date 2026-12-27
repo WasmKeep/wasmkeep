@@ -200,6 +200,48 @@ jobs:
       # as a plain build.
       - run: WASMKEEP_C_SANITIZERS=required sdks/c/test/run.sh
 
+  install:
+    # scripts/install.sh: against releases made here, in the systems that people have, and
+    # then a real one from GitHub, on this machine with its systemd, its sudo and an app. The
+    # version there is one that stays released; this commit's own is not yet.
+    name: install.sh
+    timeout-minutes: 10
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    runs-on: ubuntu-24.04
+    env:
+      RELEASED: 0.20.2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: shellcheck scripts/install.sh scripts/test-install.sh
+      - name: Debian, Ubuntu and Fedora
+        run: |
+          for image in debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 fedora:44; do
+            echo "== $image"
+            docker run --rm -v "$PWD:/src:ro" "$image" sh -c 'touch /disposable && sh /src/scripts/test-install.sh'
+          done
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: A released binary, with its signature
+        run: |
+          sh scripts/install.sh --version "$RELEASED" --dir "$RUNNER_TEMP/bin" | tee said
+          grep "its signature says" said
+      - name: A server, from nothing to an answer, and once more
+        run: |
+          sh scripts/install.sh --server --yes --version "$RELEASED"
+          curl -fsSL --retry 3 -o counter.wasm "https://github.com/WasmKeep/wasmkeep/releases/download/v$RELEASED/counter.wasm"
+          printf '[app]\ntenant = "my-team"\nname = "hits"\n\n[classes.counter]\ncomponent = "counter.wasm"\naccess = "open"\n' > wasmkeep.toml
+          sudo install -m 644 counter.wasm wasmkeep.toml /var/lib/wasmkeep/app/
+          sudo systemctl enable --now wasmkeep
+          curl -fsS --retry 30 --retry-delay 1 --retry-connrefused localhost:8080/_wasmkeep/ready
+          [ "$(curl -fsS -X POST localhost:8080/actor/counter/hello)" = 1 ]
+          sh scripts/install.sh --server --version "$RELEASED" | tee said
+          grep "none: all of it is there" said
+          [ "$(curl -fsS -X POST localhost:8080/actor/counter/hello)" = 2 ]
+      - if: ${{ failure() }}
+        run: sudo journalctl -u wasmkeep --no-pager | tail -n 50
+
   sdk-tests:
     # The SDKs' native unit tests and the shared vectors they read. On a pull
     # request or a merge queue entry only if it touches an SDK, a vector file or
@@ -1216,6 +1258,15 @@ jobs:
         run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --test connect_redis --locked -E 'not binary(=connect_redis) | test(=the_example_counts_a_visit_once_per_key)'
       - name: the todo front in the languages built here, with its actor
         run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
+      - name: apps whose node dies at every write, from Python, Go, C and Zig
+        env:
+          WASMKEEP_BIN: ${{ github.workspace }}/target/debug/wasmkeep
+        run: |
+          cargo build -p wasmkeep-cli --locked
+          sdks/python/test/run.sh -k test_kit
+          (cd sdks/go && go test -count=1 ./testkit)
+          sdks/c/test/run.sh
+          ZIG="python -m ziglang" sdks/zig/test/run.sh
       - name: the projects wasmkeep new writes
         run: cargo nextest run -p wasmkeep-cli --test new_project --locked
       - name: the sharded examples from their project files, with the components as a release names them
@@ -1295,6 +1346,11 @@ jobs:
           (cd crates/wasmkeep-server/tests/guests/ts-released && npm ci && npm run build)
           # The channels bench app (bench/channels-room): built, not run.
           (cd bench/channels-room && npm ci && npm run build)
+      # The runner's own Chrome and its driver (CHROMEWEBDRIVER). Firefox: nightly.yml.
+      - name: live data in a page, in Chrome
+        run: |
+          cargo build -p wasmkeep-cli --locked
+          node scripts/browser-test.mjs chrome
       - name: a sharded map, a counting tree and a database whose classes are those of released TypeScript SDKs, moved to the Rust ones
         run: cargo nextest run -p wasmkeep-server --test typescript_to_rust_maps --test db_component --test aggregate --locked --no-fail-fast -E 'not binary(aggregate) | test(/^typescript_/)'
       # Alone, after the others: its fuel tests run events of up to 10 s.
@@ -1302,6 +1358,16 @@ jobs:
         run: cargo nextest run -p wasmkeep-server --test big_room --locked
       - name: the todo front, in Rust and in TypeScript, with its actor
         run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'not test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
+      # The test kit as a developer has it: its tests start the command, build the app and
+      # kill its node. The tests of the SDKs skip themselves
+      # where WASMKEEP_BIN is not set.
+      - name: apps whose node dies at every write, from Rust and from TypeScript
+        env:
+          WASMKEEP_BIN: ${{ github.workspace }}/target/debug/wasmkeep
+        run: |
+          cargo build -p wasmkeep-cli --locked
+          for dir in examples/orders examples/todo-front/deaths examples/agent; do (cd "$dir" && cargo test --locked); done
+          (cd sdks/typescript && npm test -- test-kit)
       - name: a sharded map whose shards are TypeScript, repaired by the released operator, then moved to the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
       - name: big rooms that are put back, and an app that moves from TypeScript's classes to the released ones
@@ -1351,6 +1417,7 @@ jobs:
           workspaces: |
             examples/hello
             examples/counter
+            examples/orders
             examples/rate-limiter
             examples/chat-room
             examples/watch/monitor
@@ -1408,6 +1475,7 @@ jobs:
       - deny
       - clippy
       - c-sdk
+      - install
       - test-linux
       - test-linux-result
       - test-linux-arm

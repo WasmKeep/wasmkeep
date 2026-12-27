@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { MAX_TEXT, type Todo } from "../../src/contract";
+import { useState, type FormEvent } from "react";
+import { useLive } from "@wasmkeep/sdk/react";
+import { MAX_TEXT } from "../../src/contract";
 import { describe, todoList } from "./api";
 
 /** The list is the last part of `/l/<name>`; the page is served at any such
@@ -11,28 +12,23 @@ function listName(path: string): string {
 
 export function App() {
   const name = listName(window.location.pathname);
-  const [todos, setTodos] = useState<Todo[] | undefined>();
   const [text, setText] = useState("");
   const [error, setError] = useState<string | undefined>();
   const api = todoList(name);
 
-  const load = useCallback(async () => {
-    const r = await todoList(name).list();
-    if (r.ok) {
-      setTodos(r.value.todos);
-      setError(undefined);
-    } else setError(describe(r.failure));
-  }, [name]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  // Loaded at the start, and again each time that somebody changes the list, here or elsewhere.
+  const live = useLive(`/rooms/${name}`, async () => {
+    const r = await api.list();
+    if (!r.ok) throw new Error(describe(r.failure));
+    return r.value.todos;
+  });
+  const todos = live.data;
 
   async function run(done: () => Promise<{ ok: boolean; failure?: Parameters<typeof describe>[0] }>) {
     const r = await done();
     if (r.ok) setError(undefined);
     else if (r.failure) setError(describe(r.failure));
-    await load();
+    live.refresh();
     return r.ok;
   }
 
@@ -58,9 +54,9 @@ export function App() {
         <input id="new-todo" value={text} maxLength={MAX_TEXT} onChange={(e) => setText(e.target.value)} autoFocus />
         <button type="submit">Add</button>
       </form>
-      {error && <p role="alert" className="error">{error}</p>}
+      {(error ?? live.error) !== undefined && <p role="alert" className="error">{error ?? (live.error as Error).message}</p>}
       {todos === undefined ? (
-        !error && <p>Loading</p>
+        live.error === undefined && <p>Loading</p>
       ) : todos.length === 0 ? (
         <p>Nothing to do.</p>
       ) : (

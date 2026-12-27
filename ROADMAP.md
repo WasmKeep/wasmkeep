@@ -51,9 +51,8 @@ what nearly every application needs; each starts with its design:
 
 - **Easier install.**
 - **A test kit for app developers,** with "the node dies here".
-- **A ready-made browser client** with live updates and reconnection. Today there is
-  a client for a room, which reconnects but does not send; the
-  [React guide](docs/build/react.md) has no live update.
+- **A ready-made browser client** with live updates and reconnection
+  ([in the React guide](docs/build/react.md)).
 - **A connector for external buckets** (S3 API), beside PostgreSQL, MySQL, Redis and
   NATS: an app reads, writes, lists and signs links in a bucket of its own.
 - **APIs outside:** a guide (retries, timeouts, keys against doubles, webhooks, sending

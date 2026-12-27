@@ -261,9 +261,22 @@ bool wk_call_response_header(const wk_call_response *r, size_t i, wk_bytes *name
 
 /* wasmkeep_kv.c's delivery handler links against these; unused here. */
 static const char *upgrade_header; /* what a request says of its upgrade */
+/* And of the rest, for a page's room. */
+static const char *origin_header, *content_header, *host_header, *scheme_header;
+static wk_bytes request_body;
 const char *wk_request_header(wk_request *req, const char *name) {
   (void)req;
+  if (strcmp(name, "origin") == 0) return origin_header;
+  if (strcmp(name, "content-type") == 0) return content_header;
   return strcmp(name, "x-wasmkeep-upgrade") == 0 ? upgrade_header : NULL;
+}
+const char *wk_host(wk_request *req) { return (void)req, host_header; }
+const char *wk_scheme(wk_request *req) { return (void)req, wk_scheme_parse(scheme_header); }
+bool wk_request_body_read_up_to(wk_request *req, size_t limit, wk_bytes *out) {
+  (void)req;
+  error_kind = "too-large";
+  *out = request_body.len <= limit ? request_body : (wk_bytes){0};
+  return request_body.len <= limit;
 }
 /* The headers of the last response that was made, as front-vectors.txt writes them. */
 static char response_headers[2048];
@@ -2562,8 +2575,227 @@ static void test_join(void) {
   fake_reset(NULL, NULL);
 }
 
+/* ------------------------------------------------ the rooms of a page */
+
+/* What a line's WHO says, and how often it was asked. The words that no wk_room_access can say
+ * are for the languages that can: pending, name:7, write:ann:yes. */
+static struct {
+  char *who;
+  int asked;
+  char **gone;
+} says;
+static wk_room_access says_who(const char *room, wk_request *req, void *context) {
+  (void)room, (void)req, (void)context;
+  says.asked++;
+  /* A name that lives no longer than the function, as an app's own buffer may. */
+  if (strcmp(says.who, "gone") == 0) {
+    static char *name;
+    free(name);
+    name = strdup("ann");
+    wk_room_access access = {.name = name};
+    says.gone = &name;
+    return access;
+  }
+  if (strncmp(says.who, "read:", 5) == 0) return (wk_room_access){.name = says.who + 5};
+  if (strncmp(says.who, "write:", 6) == 0) return (wk_room_access){.name = says.who + 6, .write = true};
+  if (strcmp(says.who, "nothing") == 0) return (wk_room_access){0};
+  return (wk_room_access){.status = (uint16_t)atoi(strncmp(says.who, "other:", 6) == 0 ? says.who + 6 : says.who)};
+}
+static const char *const app_site[] = {"https://app.example"};
+static const char *given(const char *s) { return strcmp(s, "-") == 0 ? NULL : strcmp(s, "(empty)") == 0 ? "" : s; }
+
+static void decided(char *request, char *got, size_t size) {
+  const char *w[8];
+  size_t n = words(request, w);
+  wk_serve_facts f = {.method = w[0], .target = w[1], .upgrade = given(w[2]), .origin = given(w[3]), .host = given(w[4]), .content = "application/json"};
+  for (size_t i = 5; i < n; i++) {
+    if (strcmp(w[i], "proto=https") == 0) f.https = true;
+    if (strncmp(w[i], "type=", 5) == 0) f.content = given(w[i] + 5);
+  }
+  const wk_rooms rooms = {.path = "/rooms/", .who = says_who, .origins = app_site, .origin_count = 1};
+  wk_serve_decision d = wk_serve_decide(&rooms, &f, NULL);
+  *got = 0;
+  if (d.what == WK_SERVE_ELSE) cat(got, size, "none");
+  if (d.what == WK_SERVE_STATUS) cat(got, size, "%u", (unsigned)d.status);
+  if (d.what == WK_SERVE_PREFLIGHT) cat(got, size, "preflight %s", d.method);
+  if (d.what == WK_SERVE_ASK) {
+    if (d.op == WK_SERVE_HISTORY) cat(got, size, "history %s %u", d.room, (unsigned)d.limit);
+    if (d.op == WK_SERVE_JOIN) cat(got, size, "join %s %s", d.room, d.name);
+    if (d.op == WK_SERVE_PUBLISH) cat(got, size, "publish %s %s", d.room, d.name);
+    if (d.has_after) cat(got, size, " %" PRIu64 ".%" PRIu64, d.after.e, d.after.n);
+  }
+  if (d.shared) cat(got, size, " shared");
+  wk_serve_decision_free(&d);
+}
+
+/* A copy that ends where it ends, for the sanitizer. */
+static bool message_of(const char *sent, size_t len, char *got, size_t size) {
+  char *exact = malloc(len ? len : 1), *memory;
+  memcpy(exact, sent, len);
+  wk_bytes id, text;
+  bool ok = wk_serve_message((wk_bytes){exact, len}, &id, &text, &memory);
+  if (got) snprintf(got, size, "400");
+  if (got && ok) snprintf(got, size, "%.*s %.*s", (int)id.len, id.ptr, (int)text.len, text.ptr);
+  free(memory);
+  free(exact);
+  return ok;
+}
+
+static void test_serve_vectors(void) {
+  lines l = vectors("broadcast/serve-vectors.txt");
+  int asks = 0, bodies = 0, skipped = 0;
+  for (size_t i = 0; i < l.count; i++) {
+    char *line = strdup(l.at[i]), got[1024], *last = strrchr(line, '|');
+    *last = 0;
+    if (strncmp(line, "body|", 5) == 0) {
+      bodies++;
+      message_of(line + 5, strlen(line + 5), got, sizeof got);
+      /* Cut anywhere, nothing past its end is read (the sanitizer), and what was a message is none. */
+      size_t whole = strlen(line + 5);
+      while (whole && line[5 + whole - 1] == ' ') whole--;
+      bool message = strcmp(got, "400") != 0;
+      for (size_t cut = 0; cut < whole; cut++) CHECK_LINE(!message_of(line + 5, cut, NULL, 0) || !message, l.at[i]);
+    } else {
+      char *who = strrchr(line, '|');
+      *who++ = 0;
+      if (strcmp(who, "pending") == 0 || strcmp(who, "name:7") == 0 || strcmp(who, "write:ann:yes") == 0) {
+        skipped++;
+        free(line);
+        continue;
+      }
+      asks++;
+      says.who = who, says.asked = 0;
+      decided(line + 4, got, sizeof got);
+      CHECK_LINE(says.asked == (strcmp(who, "-") != 0), l.at[i]);
+    }
+    CHECK_STR(got, last + 1, l.at[i]);
+    free(line);
+  }
+  CHECK(asks == 157 && bodies == 39 && skipped == 7);
+  lines_free(&l);
+}
+
+/* The decision has the name for itself: the app may write over its own once `who` has returned. */
+static void test_the_name_is_copied(void) {
+  char gone[] = "gone";
+  says.who = gone;
+  const wk_rooms rooms = {.path = "/rooms/", .who = says_who};
+  const wk_serve_facts f = {.method = "GET", .target = "/rooms/a/history", .host = "h"};
+  wk_serve_decision d = wk_serve_decide(&rooms, &f, NULL);
+  memcpy(*says.gone, "xxx", 3);
+  CHECK_STR(d.name, "ann", "the name");
+  free(*says.gone);
+  *says.gone = NULL;
+  CHECK_STR(d.name, "ann", "the name");
+  wk_serve_decision_free(&d);
+}
+
+static void test_what_is_no_text(void) {
+  static const struct {
+    const char *sent;
+    bool ok;
+  } all[] = {
+      {"{\"id\":\"k\",\"body\":\"\xff\"}", false},
+      {"{\"id\":\"k\",\"body\":\"a\nb\"}", false},
+      {"{\"id\":\"k\",\"body\":\"a\",\"n\":-0.5e+3}", true},
+      {"{\"id\":\"k\",\"body\":\"a\",\"n\":01}", false},
+      {"{\"id\":\"k\",\"body\":\"a\",\"n\":1.}", false},
+      {"{\"id\":\"k\",\"body\":\"a\",\"n\":+1}", false},
+      {"{\"id\":\"k\",\"body\":\"a\",\"n\":}", false},
+      {"{\"id\":\"k\",\"body\":\"a\",\"n\":[1,]}", false},
+      {"{\"id\":\"k\",\"body\":\"\\u12\"}", false},
+      {"{\"id\":\"k\",\"body\":\"\\x\"}", false},
+  };
+  for (size_t i = 0; i < sizeof all / sizeof *all; i++)
+    CHECK_LINE(message_of(all[i].sent, strlen(all[i].sent), NULL, 0) == all[i].ok, all[i].sent);
+  /* The bound is in bytes; a NUL that was escaped is one of them. */
+  static char sent[70000];
+  for (size_t more = 0; more < 2; more++) {
+    strcpy(sent, "{\"id\":\"k\",\"body\":\"");
+    size_t at = strlen(sent);
+    for (size_t i = 0; i < 32768; i++, at += 2) memcpy(sent + at, "\xc3\xa9", 2);
+    strcpy(sent + at, more ? "x\"}" : "\"}");
+    CHECK(message_of(sent, strlen(sent), NULL, 0) == !more);
+  }
+  wk_bytes id, text;
+  char *memory;
+  CHECK(wk_serve_message(wk_str("{\"id\":\"k\",\"body\":\"a\\u0000b\"}"), &id, &text, &memory) && text.len == 3 && memcmp(text.ptr, "a\0b", 3) == 0);
+  free(memory);
+}
+
+static void page_answer(int index, const call_seen *c, reply *r) {
+  (void)index, (void)c;
+  r->status = *(const uint16_t *)fake.ctx;
+  if (r->status == 200) text_body(r, "{}");
+}
+/* `no` is refused; the author comes to the rest. */
+static bool with_author(wk_bytes text, const char *name, const char *room, void *context, wk_bytes *out) {
+  (void)room, (void)context;
+  if (text.len == 2 && memcmp(text.ptr, "no", 2) == 0) return false;
+  size_t len = strlen(name) + 2 + text.len;
+  char *said = malloc(len + 1);
+  snprintf(said, len + 1, "%s: %.*s", name, (int)text.len, text.ptr);
+  *out = (wk_bytes){said, len};
+  return true;
+}
+
+static void test_serve_asks_the_room(void) {
+  char ann[] = "write:ann", nobody[] = "nothing";
+  const wk_rooms rooms = {.path = "/rooms/", .who = says_who, .message = with_author, .origins = app_site, .origin_count = 1};
+  wk_request history = {.method = "GET", .path = "/rooms/a/history"}, publish = {.method = "POST", .path = "/rooms/a/publish"}, other = {.method = "GET", .path = "/x"};
+  wk_response out;
+  says.who = ann;
+  host_header = "h";
+  content_header = "application/json";
+  request_body = wk_str("{\"id\":\"k\",\"body\":\"a\"}");
+  uint16_t status = 400;
+  fake_reset(page_answer, &status);
+  CHECK(wk_rooms_serve(&history, &rooms, &out) && out.status == 400 && !strstr(response_headers, "retry-after"));
+  CHECK(wk_rooms_serve(&publish, &rooms, &out) && out.status == 400);
+  status = 503;
+  CHECK(wk_rooms_serve(&history, &rooms, &out) && out.status == 503 && strstr(response_headers, "retry-after: 1"));
+  CHECK(wk_rooms_serve(&publish, &rooms, &out) && out.status == 503);
+  wk_bytes asked = fake.calls[3].body;
+  CHECK(asked.len > 6 && memcmp(asked.ptr + asked.len - 6, "ann: a", 6) == 0);
+  status = 200;
+  fake_reset(page_answer, &status);
+  origin_header = app_site[0];
+  CHECK(wk_rooms_serve(&history, &rooms, &out) && out.status == 200 && out.body.len == 2);
+  CHECK_STR(fake.calls[0].path, "/wasmkeep-room/v1/history-json", "a page");
+  CHECK_STR(response_headers,
+            "cache-control: no-store ;; x-content-type-options: nosniff ;; vary: origin ;; "
+            "access-control-allow-origin: https://app.example ;; access-control-allow-credentials: true ;; "
+            "access-control-expose-headers: retry-after", "an allowed site");
+  origin_header = "http://h";
+  CHECK(wk_rooms_serve(&history, &rooms, &out) && out.status == 200 && !strstr(response_headers, "allow-origin") && strstr(response_headers, "vary: origin"));
+  scheme_header = "https";
+  CHECK(wk_rooms_serve(&history, &rooms, &out) && out.status == 403);
+  scheme_header = origin_header = NULL;
+  /* Refused by the app, too long with the author's name, too long to be read, and nobody. */
+  int before = fake.count;
+  request_body = wk_str("{\"id\":\"k\",\"body\":\"no\"}");
+  CHECK(wk_rooms_serve(&publish, &rooms, &out) && out.status == 422);
+  static char sent[400000];
+  strcpy(sent, "{\"id\":\"k\",\"body\":\"");
+  memset(sent + strlen(sent), 'x', 65536);
+  strcat(sent, "\"}");
+  request_body = wk_str(sent);
+  CHECK(wk_rooms_serve(&publish, &rooms, &out) && out.status == 413);
+  request_body.len = 400000;
+  CHECK(wk_rooms_serve(&publish, &rooms, &out) && out.status == 413);
+  says.who = nobody;
+  CHECK(wk_rooms_serve(&history, &rooms, &out) && out.status == 500 && wk_rooms_serve(&publish, &rooms, &out) && out.status == 500);
+  CHECK(!wk_rooms_serve(&other, &rooms, &out) && fake.count == before);
+  content_header = host_header = NULL;
+  fake_reset(NULL, NULL);
+}
+
 int main(void) {
   test_front_vectors();
+  test_serve_vectors();
+  test_the_name_is_copied();
+  test_what_is_no_text();
+  test_serve_asks_the_room();
   test_join();
   test_request_vectors();
   test_room();

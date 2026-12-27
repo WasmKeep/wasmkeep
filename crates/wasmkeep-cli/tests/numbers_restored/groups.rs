@@ -83,8 +83,8 @@ const LEGACY: Room = Room {
 /// The TypeScript example's, at most 150.
 const LOBBY: Room = Room {
     name: "lobby",
-    join: "/join?name=",
-    publish: ("POST", "/publish?name=writer"),
+    join: "/rooms/lobby/join?name=",
+    publish: ("POST", "/rooms/lobby/publish?name=writer"),
     edges: "/stats?name=reader",
     two: |stats| stats.contains(r#""edges":2"#),
 };
@@ -94,7 +94,7 @@ impl Room {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (method, path) = self.publish;
-        let body = format!(r#"{{"text":"m","id":"m{id}"}}"#);
+        let body = format!(r#"{{"body":"m","id":"m{id}"}}"#);
         let (status, said) = app.ask(method, path, &body);
         assert_eq!(status, 200, "{said}");
         // The number, or the positions as JSON.

@@ -16,6 +16,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_server::{ActorConfig, ActorService, App, HttpComponent};
 #[path = "support/fuel.rs"]
@@ -104,7 +105,7 @@ async fn example(suffix: &str) {
     let (addr, stop, server) = node(data.path(), &front, None, "", budget).await;
     let request = |method: &str, path: &str, body: &str| {
         let raw = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         async move {
@@ -120,9 +121,9 @@ async fn example(suffix: &str) {
     let script = request("GET", "/client.js", "").await;
     assert!(script.contains("RoomClient") && !script.contains("wasmkeep:actor"));
     assert!(
-        request("GET", "/join?name=bad%20name", "")
+        request("GET", "/rooms/lobby/join?name=bad%20name", "")
             .await
-            .starts_with("HTTP/1.1 400")
+            .starts_with("HTTP/1.1 401")
     );
     assert!(
         request("GET", "/actor/room/lobby", "")
@@ -132,7 +133,8 @@ async fn example(suffix: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut ws = loop {
         if let Ok((ws, _)) =
-            tokio_tungstenite::connect_async(format!("ws://{addr}/join?name=alice")).await
+            tokio_tungstenite::connect_async(format!("ws://{addr}/rooms/lobby/join?name=alice"))
+                .await
         {
             break ws;
         }
@@ -145,10 +147,18 @@ async fn example(suffix: &str) {
     };
     let ready = ws.next().await.unwrap().unwrap();
     assert!(ready.to_text().unwrap().contains("ready"));
+    // A page of another site has this user's cookies, and is refused before anybody is asked.
+    let mut foreign = format!("ws://{addr}/rooms/lobby/join?name=alice")
+        .into_client_request()
+        .unwrap();
+    let evil = "https://evil.example".parse().unwrap();
+    foreign.headers_mut().insert("origin", evil);
+    let refused = tokio_tungstenite::connect_async(foreign).await.unwrap_err();
+    assert!(refused.to_string().contains("403"), "{refused}");
     let published = request(
         "POST",
-        "/publish?name=alice",
-        r#"{"text":"hello <world>","id":"retry-1"}"#,
+        "/rooms/lobby/publish?name=alice",
+        r#"{"body":"hello <world>","id":"retry-1"}"#,
     )
     .await;
     assert!(published.starts_with("HTTP/1.1 200"), "{published}");
@@ -162,12 +172,12 @@ async fn example(suffix: &str) {
     assert_eq!(live["m"][0]["d"], "alice: hello <world>");
     let repeated = request(
         "POST",
-        "/publish?name=alice",
-        r#"{"text":"hello <world>","id":"retry-1"}"#,
+        "/rooms/lobby/publish?name=alice",
+        r#"{"body":"hello <world>","id":"retry-1"}"#,
     )
     .await;
     assert!(repeated.contains("\"n\":1"), "{repeated}");
-    let history = request("GET", "/history?name=alice&after=1.0", "").await;
+    let history = request("GET", "/rooms/lobby/history?name=alice&after=1.0", "").await;
     assert!(
         history.contains("alice: hello <world>") && history.contains("\"more\":false"),
         "{history}"
@@ -193,7 +203,7 @@ static ANSWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 async fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> String {
     let raw = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let mut s = TcpStream::connect(addr).await.unwrap();
@@ -228,10 +238,10 @@ async fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) 
 /// A 429 or 503 is retried under the same id, as clients do (ADR 0040,
 /// section 6), for at most 10 s.
 async fn publish(addr: std::net::SocketAddr, id: &str, text: &str) -> Result<(u64, u64), String> {
-    let body = serde_json::json!({ "text": text, "id": id }).to_string();
+    let body = serde_json::json!({ "body": text, "id": id }).to_string();
     let until = std::time::Instant::now() + Duration::from_secs(10);
     let out = loop {
-        let out = http(addr, "POST", "/publish?name=alice", &body).await;
+        let out = http(addr, "POST", "/rooms/lobby/publish?name=alice", &body).await;
         let retry = out.starts_with("HTTP/1.1 503") || out.starts_with("HTTP/1.1 429");
         if !retry || std::time::Instant::now() > until {
             break out;
@@ -241,10 +251,10 @@ async fn publish(addr: std::net::SocketAddr, id: &str, text: &str) -> Result<(u6
     if !out.starts_with("HTTP/1.1 200") {
         return Err(out);
     }
-    // Plain or chunked: the JSON array is the body's only bracketed span.
-    let json = &out[out.find('[').ok_or(out.clone())?..=out.rfind(']').ok_or(out.clone())?];
+    // Plain or chunked: the position is the body's only object.
+    let json = &out[out.find('{').ok_or(out.clone())?..=out.rfind('}').ok_or(out.clone())?];
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("{e}: {out}"))?;
-    Ok((v[0]["e"].as_u64().unwrap(), v[0]["n"].as_u64().unwrap()))
+    Ok((v["e"].as_u64().unwrap(), v["n"].as_u64().unwrap()))
 }
 
 /// The front's fuel so far: the sum and count of `wasmkeep_front_fuel`,
@@ -301,7 +311,11 @@ async fn walk(addr: std::net::SocketAddr) -> (Vec<usize>, u64) {
     let (mut rows, mut most) = (vec![], 0);
     let mut after = "1.0".to_owned();
     loop {
-        let (out, fuel) = measured(addr, &format!("/history?name=alice&after={after}")).await;
+        let (out, fuel) = measured(
+            addr,
+            &format!("/rooms/lobby/history?name=alice&after={after}"),
+        )
+        .await;
         assert!(
             out.starts_with("HTTP/1.1 200"),
             "{}",
@@ -418,7 +432,11 @@ async fn member(addr: SocketAddr, name: String, at: Arc<AtomicU64>) {
     let fetch = async || {
         loop {
             let last = at.load(Ordering::SeqCst);
-            let h = page(addr, &format!("/history?name={name}&after=1.{last}")).await;
+            let h = page(
+                addr,
+                &format!("/rooms/lobby/history?name={name}&after=1.{last}"),
+            )
+            .await;
             assert!(h["reset"].is_null(), "{name}: {h}");
             for (i, m) in (last + 1..).zip(h["messages"].as_array().unwrap()) {
                 assert_eq!(m["position"]["n"], i, "{name}: {h}");
@@ -431,7 +449,7 @@ async fn member(addr: SocketAddr, name: String, at: Arc<AtomicU64>) {
     };
     loop {
         let last = at.load(Ordering::SeqCst);
-        let url = format!("ws://{addr}/join?name={name}&e=1&n={last}");
+        let url = format!("ws://{addr}/rooms/lobby/join?name={name}&e=1&n={last}");
         if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(url).await {
             while let Some(Ok(frame)) = ws.next().await {
                 if let Some(close) = frame.is_close().then(|| frame.to_string()) {

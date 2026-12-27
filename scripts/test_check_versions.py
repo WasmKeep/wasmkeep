@@ -29,6 +29,12 @@ class Versions(unittest.TestCase):
         self.python('1.2.3')
         self.header('1.2.3')
         self.zig('1.2.3')
+        self.installer('1.2.3')
+
+    def installer(self, version):
+        path = self.root / 'scripts/install.sh'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'#!/bin/sh\nother=9.9.9\nversion={version}\nmain "$@"\n')
 
     def header(self, version):
         # Another string constant comes first: only the SDK's version counts.
@@ -114,6 +120,10 @@ class Versions(unittest.TestCase):
     def test_a_c_header_without_the_version_fails(self):
         (self.root / 'sdks/c/wasmkeep.h').write_text('#define OTHER "1.2.3"\n')
         self.fails('sdks/c/wasmkeep.h: no version at WASMKEEP_SDK_VERSION')
+
+    def test_another_version_of_the_installer_fails(self):
+        self.installer('1.2.4')
+        self.fails('scripts/install.sh: version is 1.2.4')
 
     def test_another_zig_version_fails(self):
         self.zig('1.2.4')

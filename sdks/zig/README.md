@@ -115,6 +115,7 @@ the C SDK's `wasmkeep_front.c`
 | `req.isWebSocket()`, `wk.handOff(class, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `req.isChannelHandshake()`, `wk.acceptChannels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `req.isChannel()` | One channel of it, to `wk.handOff` or refuse. `isWebSocket` is false for it |
+| `wk.room.serve(req, rooms)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](https://github.com/WasmKeep/wasmkeep/blob/main/docs/designing-for-hot-actors.md#the-fronts-half)) |
 | `wk.room.Client.join(directory, client, after)` | The answer that hands a client to the edge of a big room that has it |
 
 A front has every client of the SDK. Each request gets a new instance, so it has no
@@ -226,6 +227,14 @@ Examples: [counter](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-
 [chat room](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-chat-room),
 [jobs](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-jobs),
 [sharded key-value](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-sharded-kv).
+
+## Tests in which a node dies
+
+[`test_kit.zig`](test_kit.zig) runs your project on a real node, in `zig test`, and kills the node
+before or after a save of an actor that you name: `withApp`, `nodeDies`, `sendUntilAnswered`,
+and `everyDeath`, which tries each. It is for your machine, not for a component, and a module of
+its own: `zig test --dep test_kit -Mroot=deaths.zig -Mtest_kit=PATH/test_kit.zig`. See
+[test what a death leaves](../../docs/build/testing.md).
 
 ## License
 

@@ -1,0 +1,91 @@
+# What the test kit of each SDK is asked, on examples/orders, and what comes of it. Each has
+# a test that does these things in its own words, notes what came, and compares it with this
+# file: an SDK that kills the node elsewhere, says it otherwise or stops too early differs.
+#
+# Orders are written with `,` between them. A line that repeats the one before it is noted
+# once: a run is made again where the machine stood still.
+
+# POST tea with the idempotency-key k1, and the node dies after it was saved; GET; the same
+# POST; GET. POST milk without a key, and the node dies before it is saved; GET. The node
+# dies now. How many died.
+[an order sent again]
+after-save: no answer
+orders: tea
+sent again: 200
+orders: tea
+before-save: no answer
+orders: tea
+deaths: 3
+
+# A death at a save of x/y (up to " in "). One after a save of orders/other, asked for with
+# a value and a flag of serve; then POST tea to orders/main, and the end of the app.
+[a death that does not come]
+refused: no class x
+sent: 200
+fails: the node was to die at a write of orders/other, and that actor saved nothing since
+
+# Every death of a test that sends POST tea until it is answered, with the key k1, and then
+# reads the orders: at the end of each run, whether a node died in it, and what is there.
+[every death, with a key]
+no death: tea
+a death: tea
+passes
+
+# The same without the key. The test fails where the orders are not one tea.
+[every death, without a key]
+no death: tea
+a death: tea
+a death: tea,tea
+fails
+
+# What it says beside the test's own failure (Rust's goes to the captured output, which its
+# own test cannot read).
+[where it was]
+the node died after save 1 of 1 was in the bucket, one of orders/main
+
+# Every death of a test that does nothing.
+[every death, nothing saved]
+fails: the app saved nothing in this test, so no node died
+
+# Every death of a test that sends one order in its first run, and two in its second.
+[every death, otherwise each time]
+fails: this test does not save the same each time it runs: [orders/main], and then [orders/main, orders/main]
+
+# WASMKEEP_BIN names no program (up to the bracket).
+[without the command]
+fails: the test kit needs the wasmkeep command, on PATH or named by WASMKEEP_BIN
+
+# From here on WASMKEEP_BIN names sdks/test-kit-fake.py, and the project is the word in the
+# name's brackets: what a real node cannot be brought to.
+#
+# GET /refused once, and until it is answered: two connections in three end without an
+# answer. GET /cut in the same way: two in three end within the body, one that has its length
+# and one in chunks. The bytes 00 ff 41 to /echo. How many died, where the words of a death
+# are in other places too.
+[an answer that does not come whole (plain)]
+refused, once: no answer
+refused, until answered: tea
+cut, once: no answer
+cut, until answered: tea
+echo: 00ff41
+deaths: 2
+
+# A death is asked for, and the test ends without a look at it, in the form that the page
+# shows first: a scope, or a function that the test is handed to.
+[a forgotten last step (plain)]
+fails: the node was to die at a write of orders/main, and that actor saved nothing since
+
+# The same test, and nothing asked for; but the kit ends when it is asked how it went.
+[a kit that cannot be asked (gone)]
+fails: the test kit ended: its log is above
+
+# Every death of a test that passes; the end comes without the count of deaths.
+[every death, without a count (no-count)]
+fails: this SDK and the wasmkeep command do not fit each other: use the same version
+
+# Every death of a test that fails; the kit says neither where, nor why not, nor once more.
+[every death, no word on a failure (plain)]
+fails: this SDK and the wasmkeep command do not fit each other: use the same version
+
+# What this file cannot see: that a request ends after a minute, whatever comes of it, and
+# that there are 10 ms between two tries.

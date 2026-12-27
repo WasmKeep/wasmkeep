@@ -1,0 +1,13 @@
+[package]
+name = "todo-deaths"
+description = "Tests of the todo app in which its node dies at every write."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# For the machine that runs the tests, beside the components of the app.
+[workspace]
+
+[dev-dependencies]
+wasmkeep-sdk = { path = "../../../crates/wasmkeep-sdk", features = ["test-kit"] }

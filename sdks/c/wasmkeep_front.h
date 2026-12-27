@@ -76,6 +76,62 @@ bool wk_room_join(const wk_room *room, const char *directory, const char *client
 bool wk_room_joined(const char *client, const char *target, const wk_room_position *after, wk_response *out,
                     wk_room_error *err);
 
+/* ------------------------------------------------ the rooms of a page */
+
+/* What the app says of a request to a room: a status, or the client's name. */
+typedef struct wk_room_access {
+  /* 401 for nobody signed in, 403 for one who is not in this room, as for a room that the
+   * app does not have. The page's client then stops. 0: name may read. */
+  uint16_t status;
+  const char *name; /* the user's, as wk_room_disconnect takes it; copied, not freed */
+  bool write;       /* publishes too */
+} wk_room_access;
+
+/* How wk_rooms_serve serves the app's rooms to its pages. Zero every field you do not set. */
+typedef struct wk_rooms {
+  /* Where they are: "/rooms/" for /rooms/<room>/join, history and publish. */
+  const char *path;
+  /* Who asks, and what they may do in room. Answer 403 for a room that your app does not have,
+   * as a room is made by the first who gets in. Read the session here; the page's cookies come
+   * with every one of the three. An access with neither a name nor one of the two statuses is a
+   * fault of the app: it is logged, the page gets 500, and the room is not asked. */
+  wk_room_access (*who)(const char *room, wk_request *req, void *context);
+  /* What is published for a text that the page sent, in *out: put the author in here, never trust
+   * one that the page writes. out->ptr is from malloc, and the SDK frees it. False refuses the
+   * text (422). NULL: as it came. */
+  bool (*message)(wk_bytes text, const char *name, const char *room, void *context, wk_bytes *out);
+  /* Other sites whose pages may use the rooms ("https://app.example"), with their user's
+   * cookies: their browsers are told so (CORS). Such a page then acts as that user in every room
+   * that `who` allows. Never "null", which any page can be. The front's own may always; without
+   * Host from your proxy, name it here. */
+  const char *const *origins;
+  size_t origin_count;
+  void *context; /* for the two functions */
+} wk_rooms;
+
+/* Answers a page's request to a room, in *out: the join, the history and the publish of
+ * `@wasmkeep/sdk/browser`. False if the request is not for one: go on with yours.
+ *
+ *     static wk_room_access who(const char *room, wk_request *req, void *context) {
+ *       const char *user = session(req);                        // yours
+ *       if (!user) return (wk_room_access){.status = 401};
+ *       if (strcmp(room, "lobby") != 0) return (wk_room_access){.status = 403};
+ *       return (wk_room_access){.name = user, .write = true};
+ *     }
+ *     // The author is who you say, not who the page says.
+ *     static const wk_rooms rooms = {.path = "/rooms/", .who = who, .message = line};
+ *
+ *     wk_response answer;
+ *     if (wk_rooms_serve(req, &rooms, &answer)) return answer;
+ *
+ * The room "lobby" is room/lobby, with its map at directory/bg:lobby, as a release's
+ * big-room.wasm has them by default. */
+bool wk_rooms_serve(wk_request *req, const wk_rooms *rooms, wk_response *out);
+
+/* Closes every connection that name has to the room of wk_rooms_serve: see wk_room_disconnect,
+ * and let `who` refuse them first. */
+bool wk_rooms_disconnect(const char *room, const char *name, wk_room_disconnected *out, wk_room_error *err);
+
 #ifdef __cplusplus
 }
 #endif

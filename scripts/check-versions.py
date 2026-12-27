@@ -35,6 +35,7 @@ MANIFESTS = [
     ('sdks/python/pyproject.toml', 'toml', ('project', 'version')),
     ('sdks/c/wasmkeep.h', 'c', ('WASMKEEP_SDK_VERSION',)),
     ('sdks/zig/wasmkeep.zig', 'zig', ('version',)),
+    ('scripts/install.sh', 'sh', ('version',)),
     ('examples/ts-counter/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('examples/ts-chat-room/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('examples/ts-big-room/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
@@ -68,6 +69,8 @@ def load(path, kind):
         return dict(re.findall(r'^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+"([^"\n]*)"', path.read_text(), re.M))
     if kind == 'zig':
         return dict(re.findall(r'^pub const (\w+)(?: *: *\[\]const u8)? *= *"([^"\n]*)";', path.read_text(), re.M))
+    if kind == 'sh':
+        return dict(re.findall(r'^(\w+)=(\d+\.\d+\.\d+)$', path.read_text(), re.M))
     raise ValueError(f'unknown format {kind}')
 
 

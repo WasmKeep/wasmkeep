@@ -1,0 +1,334 @@
+# Vectors for a client of a big room (ADR 0040, section 6): what comes in, and what the app
+# sees and the server gets. The browser's client is held to them, and any other one.
+# Scenarios are separated by blank lines; each is a new client. Random waits are at their
+# middle: half of the pause's bound. Events:
+#   start [E N]        the app connects, with its position if it has one
+#   open               the socket opened
+#   {...}              a frame from the edge
+#   close CODE         the socket closed
+#   refused            the socket never opened (a browser learns no more)
+#   page {...}         the answer to the oldest history request
+#   status N           the same, without a page
+#   wait MS            time passes
+#   wake               somebody looks at the page again
+#   send ID BODY       the app sends
+#   took E N           the answer to the publish: its position
+#   publish N | none   the answer without one, or none at all
+#   stop               the app closes the client
+# Each event is followed by what it led to, in order:
+#   > join [E N]       a socket is opened, with this position
+#   > ping
+#   > get [E.N] [limit=N]        a history request, after this position
+#   > post ID BODY
+#   > message E N BODY [ID] | > repeat E N | > lost FIRST LAST | > reset E N
+#   > sent ID E N | > failed ID OUTCOME
+#   > STATE            connecting, ready, disconnected, signed-out, ended, closed
+
+# Rule 1: a repeat is dropped. A new client starts at the head.
+start
+> connecting
+> join
+open
+{"t":"ready","e":1,"n":4}
+> ready
+{"t":"m","e":1,"b":0,"n":5,"m":[{"a":9,"i":"k5","d":"five"},{"a":9,"d":"six"}]}
+> message 1 5 five k5
+> message 1 6 six
+{"t":"m","e":1,"b":0,"n":6,"m":[{"a":9,"d":"six"},{"a":9,"d":"seven"}]}
+> repeat 1 6
+> message 1 7 seven
+
+# Rule 2: the next epoch's base is below what was read: those messages are void.
+start 1 9
+> connecting
+> join 1 9
+open
+{"t":"ready","e":1,"n":9}
+> ready
+{"t":"m","e":2,"b":7,"n":8,"m":[{"a":9,"d":"new eight"}]}
+> lost 8 9
+> message 2 8 new eight
+
+# Rule 3: a gap is fetched, page by page, while live frames wait.
+start 1 2
+> connecting
+> join 1 2
+open
+{"t":"ready","e":1,"n":2}
+> ready
+{"t":"m","e":1,"b":0,"n":6,"m":[{"a":9,"d":"six"}]}
+> get 1.2
+{"t":"m","e":1,"b":0,"n":7,"m":[{"a":9,"d":"seven"}]}
+page {"head":{"e":1,"n":7},"more":true,"messages":[{"position":{"e":1,"n":3},"at":9,"body":"three"}]}
+> message 1 3 three
+> get 1.3
+page {"head":{"e":1,"n":7},"more":false,"messages":[{"position":{"e":1,"n":4},"at":9,"body":"four"},{"position":{"e":1,"n":5},"at":9,"body":"five"},{"position":{"e":1,"n":6},"at":9,"body":"six"}]}
+> message 1 4 four
+> message 1 5 five
+> message 1 6 six
+> repeat 1 6
+> message 1 7 seven
+
+# More than one epoch ahead is a gap: the page tells the lowest base in between.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"behind","e":4,"n":4}
+> get 1.5
+page {"head":{"e":4,"n":4},"lost":{"e":3,"base":1},"more":false,"messages":[{"position":{"e":3,"n":2},"at":9,"body":"2"},{"position":{"e":4,"n":3},"at":9,"body":"3"},{"position":{"e":4,"n":4},"at":9,"body":"4"}]}
+> lost 2 5
+> message 3 2 2
+> message 4 3 3
+> message 4 4 4
+
+# Away for longer than the room keeps messages: the app loads its state again.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"ready","e":2,"n":null}
+> ready
+> get 1.5
+page {"head":{"e":2,"n":90},"reset":{"e":2,"n":90},"more":false,"messages":[{"position":{"e":2,"n":90},"at":9,"body":"ninety"}]}
+> reset 2 90
+> message 2 90 ninety
+
+# An edge that woke says where it is: no request if nothing is missing. A pong without a
+# head says only that somebody is there.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"ready","e":1,"n":5}
+> ready
+{"t":"ready","e":2,"b":5,"n":5}
+{"t":"pong","e":0,"n":null}
+{"t":"pong","e":2,"n":6}
+> get 2.5
+page {"head":{"e":2,"n":6},"more":false,"messages":[{"position":{"e":2,"n":6},"at":9,"body":"six"}]}
+> message 2 6 six
+
+# Rule 4: silence. A ping after 45 s, and after 10 s more the client joins again.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"ready","e":1,"n":5}
+> ready
+wait 45000
+> ping
+{"t":"pong","e":1,"n":5}
+wait 45000
+> ping
+wait 10000
+> disconnected
+wait 250
+> connecting
+> join 1 5
+
+# Rule 5: the pause doubles, to 30 s at most, and starts anew after 10 s of quiet. After
+# 4801 and 1012 the first one is 2 s at most.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"ready","e":1,"n":5}
+> ready
+wait 10000
+close 4801
+> disconnected
+wait 999
+wait 1
+> connecting
+> join 1 5
+open
+close 1006
+> disconnected
+wait 499
+wait 1
+> connecting
+> join 1 5
+open
+close 1006
+> disconnected
+wait 999
+wait 1
+> connecting
+> join 1 5
+
+# Rule 6: the history is asked again after Retry-After and a pause, on the same socket. After
+# a 5xx that is no 503, for half a page.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"behind","e":1,"n":6}
+> get 1.5
+status 503
+wait 250
+> get 1.5
+status 500
+wait 500
+> get 1.5 limit=128
+page {"head":{"e":1,"n":6},"more":false,"messages":[{"position":{"e":1,"n":6},"at":9,"body":"six"}]}
+> message 1 6 six
+
+# Rule 7: 4403 is the end.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"ready","e":1,"n":5}
+> ready
+close 4403
+> ended
+wait 600000
+start
+> connecting
+> join 1 5
+
+# Rule 7: a join refused twice, and the history tells why.
+start 1 5
+> connecting
+> join 1 5
+refused
+> disconnected
+wait 250
+> connecting
+> join 1 5
+refused
+> disconnected
+> get limit=1
+status 401
+wait 500
+> connecting
+> join 1 5
+wait 1500
+> get limit=1
+status 403
+> signed-out
+wait 600000
+
+# Once is not enough: a proxy can say so to somebody who is signed in.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"behind","e":1,"n":6}
+> get 1.5
+status 403
+wait 2000
+> get 1.5
+page {"head":{"e":1,"n":6},"more":false,"messages":[{"position":{"e":1,"n":6},"at":9,"body":"six"}]}
+> message 1 6 six
+
+# The same, with a server that is not there.
+start
+> connecting
+> join
+refused
+> disconnected
+wait 250
+> connecting
+> join
+refused
+> disconnected
+> get limit=1
+status 503
+wait 500
+> connecting
+> join
+
+# Rule 8: a page that is looked at again.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"ready","e":1,"n":5}
+> ready
+wait 9999
+wake
+wait 1
+wake
+> ping
+wait 10000
+> disconnected
+wake
+wait 999
+wait 1
+> connecting
+> join 1 5
+
+# Sending: in order, one at a time, once the room is there.
+start
+> connecting
+> join
+send a one
+send b two
+open
+{"t":"ready","e":1,"n":4}
+> ready
+> post a one
+took 1 5
+> sent a 1 5
+> post b two
+{"t":"m","e":1,"b":0,"n":5,"m":[{"a":9,"i":"a","d":"one"},{"a":9,"i":"b","d":"two"}]}
+> message 1 5 one a
+> message 1 6 two b
+> sent b 1 6
+
+# No answer: again under the same id. A refusal is then not sure.
+start
+> connecting
+> join
+send a one
+send b two
+open
+{"t":"ready","e":1,"n":4}
+> ready
+> post a one
+publish none
+wait 250
+> post a one
+publish 400
+> failed a unknown
+> post b two
+publish 429
+wait 250
+> post b two
+publish 403
+> failed b not-sent
+
+# A sign-out: nothing waits for the next one who signs in.
+start
+> connecting
+> join
+send a one
+send b two
+open
+{"t":"ready","e":1,"n":4}
+> ready
+> post a one
+publish 401
+wait 2000
+> post a one
+publish 401
+> signed-out
+> failed a not-sent
+> failed b not-sent
+
+# The app closes it while a message is on its way.
+start
+> connecting
+> join
+send a one
+send b two
+open
+{"t":"ready","e":1,"n":4}
+> ready
+> post a one
+stop
+> closed
+> failed a unknown
+> failed b not-sent

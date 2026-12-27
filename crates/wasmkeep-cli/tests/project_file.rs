@@ -469,3 +469,65 @@ fn a_deploy_refuses_the_dev_env_file_among_the_assets() {
     let (ok, out) = wasmkeep(dir.path(), &["deploy", "--bucket", NO_BUCKET]);
     assert!(!ok && reached_the_bucket(&out), "{out}");
 }
+
+/// `wasmkeep` with no program to be found but `sh` and these, each a script.
+fn on_a_machine_with(dir: &Path, programs: &[(&str, &str)], args: &[&str]) -> (bool, String) {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let bin = tempfile::tempdir().unwrap();
+    symlink("/bin/sh", bin.path().join("sh")).unwrap();
+    for (name, script) in programs {
+        let program = bin.path().join(name);
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+        .current_dir(dir)
+        .args(args)
+        .env("PATH", bin.path())
+        .env_remove("CARGO")
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
+}
+
+/// A failed build is followed by what the machine lacks for it and what to type, in `dev`
+/// and in `deploy`; `new` says so before the first build (src/needs.rs has every line).
+#[test]
+fn what_is_missing_is_said_with_what_to_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let node = ("node", "echo v18.19.0");
+    let npm = ("npm", "echo 'sh: 1: wasmkeep-ts: not found'; exit 127");
+    let new = ["new", "hits", "--lang", "typescript"];
+    let (ok, out) = on_a_machine_with(temp.path(), &[node], &new);
+    assert!(ok, "{out}");
+    let (next, lacks) = out.split_once("\nbefore that, on this machine:\n").unwrap();
+    assert!(next.contains("  npm install\n  wasmkeep dev\n"), "{out}");
+    let old = "Node.js is too old: 18.19.0 is here, and this needs 22 or later. Type:\n  nvm";
+    assert!(lacks.contains(old), "{out}");
+    assert!(lacks.contains("npm is not installed. Type:\n  "), "{out}");
+
+    let hits = temp.path().join("hits");
+    let deploy = ["deploy", "--bucket", NO_BUCKET];
+    for args in [&["dev"][..], &deploy] {
+        let (ok, out) = on_a_machine_with(&hits, &[node, npm], args);
+        assert!(!ok && !reached_the_bucket(&out), "{out}");
+        assert!(
+            out.contains("class counter failed (exit status: 127)"),
+            "{out}"
+        );
+        assert!(out.contains(old), "{out}");
+        let packages = "/hits are not installed. Type:\n  npm install\n";
+        assert!(out.ends_with(packages), "{out}");
+    }
+
+    // `dev` of a crate alone, without a project file.
+    std::fs::write(temp.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let (ok, out) = on_a_machine_with(temp.path(), &[], &["dev", "."]);
+    assert!(!ok, "{out}");
+    let rust = "Rust is not installed (1.97 or later). Type:\n  curl ";
+    assert!(out.contains(rust), "{out}");
+}

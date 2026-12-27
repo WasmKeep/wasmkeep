@@ -7,9 +7,8 @@
 <p>Choose a name to join the public lobby. Names are labels, not accounts.</p>
 <form id="signin"><label>Name <input id="name" required pattern="[a-zA-Z0-9_-]{1,24}" maxlength="24" autocomplete="nickname"></label><button>Join</button></form>
 <p>Connection: <strong id="state" role="status">closed</strong> <button id="drop" disabled>Drop connection</button></p>
-<output id="counters" aria-label="Delivery counters"></output>
 <ol id="messages" aria-label="Messages"></ol>
 <form id="send"><label for="text">Message</label><input id="text" required maxlength="2000" disabled><button id="submit" disabled>Send</button></form>
-<p id="error" role="alert"></p><output id="stats" aria-label="Room topology"></output>
+<p id="error" role="alert"></p>
 <script type="module" src="/client.js"></script>
 </html>

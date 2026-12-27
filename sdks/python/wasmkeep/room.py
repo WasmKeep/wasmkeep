@@ -23,19 +23,23 @@ if is_websocket(req):
     # Authorize the client first.
     return lobby.join("directory/bg:lobby", client)
 ```
+
+`serve` answers all three requests of a page (`@wasmkeep/sdk/browser`): the join,
+the history and the publish.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Union
+from typing import Any, Callable, List, Optional, Sequence, Union
 
-from . import Response, actors
+from . import Request, Response, actors
+from . import _room_serve as _serve
 from ._call import CallFailed, call, one_of_many
-from ._request import encode_name
+from ._request import encode_name, host, scheme
 from .directory import DirectoryError, decode_lookup_reply, point
 from .front import hand_off
 from .wire import Reader, Writer
 
-__all__ = ["CallFailed", "Client", "Disconnected", "Epoch", "History", "Message", "Position", "Publish", "RoomError", "joined", "pusher_of"]
+__all__ = ["CallFailed", "Client", "Disconnected", "Epoch", "History", "Message", "Position", "Publish", "RoomError", "disconnect", "joined", "pusher_of", "serve"]
 
 PREFIX = "/wasmkeep-room/v1/"
 POKE = "/wasmkeep-pusher/v1/poke"
@@ -297,3 +301,133 @@ class Client:
         browser, to answer unread: the room renders it, at most 256 messages and
         about 64 KiB of bodies. Raises `RoomError` or `CallFailed`."""
         return self._call("history-json", _after(Writer(), after).u64(limit))
+
+
+def serve(
+    req: Request,
+    path: str,
+    who: Callable[[str, Request], Any],
+    message: Optional[Callable[[str, str, str], Optional[str]]] = None,
+    origins: Sequence[str] = (),
+) -> Optional[Response]:
+    """Answers a page's request to a room: the join, the history and the publish
+    of `@wasmkeep/sdk/browser`. None if the request is not for one: go on with
+    yours.
+
+    ```python
+    def who(name, req):
+        user = session(req)  # yours
+        if not user:
+            return 401
+        return {"name": user, "write": True} if name == "lobby" else 403
+
+    # The author is who you say, not who the page says.
+    answer = room.serve(req, "/rooms/", who, message=lambda text, name, _: line(name, text))
+    if answer is not None:
+        return answer
+    ```
+
+    - `path`: where the rooms are, `/rooms/` for `/rooms/<room>/join`, `history`
+      and `publish`.
+    - `who(room, req)`: who asks. The plain number 401 for nobody signed in, 403
+      for one who is not in this room (the page's client then stops), or
+      `{"name": ...}`, the user's as `disconnect` takes it: they read, and publish
+      only with `"write": True`. **Answer 403 for a room that your app does not
+      have,** as a room is made by the first who gets in. The page's cookies come
+      with every one of the three. Not `async`, as a front is not. Anything else is
+      a fault of the app: it is logged, the page gets 500, and the room is not
+      asked.
+    - `message(text, name, room)`: what is published for a text that the page
+      sent: put the author in here, never trust one that the page writes. None
+      refuses it (422). As it came, without this.
+    - `origins`: other sites whose pages may use the rooms
+      (`https://app.example`), with their user's cookies: their browsers are told
+      so (CORS). **Such a page then acts as that user in every room that `who`
+      allows.** Never `null`, which any page can be. The front's own may always;
+      without `Host` from your proxy, name it here.
+
+    The room `lobby` is `room/lobby`, with its map at `directory/bg:lobby`, as a
+    release's `big-room.wasm` has them by default."""
+    if isinstance(origins, (str, bytes)):
+        # `in` finds a part of a text, and would let that site in.
+        raise TypeError("`origins` is a list of sites, not one text")
+    origin = req.fields.get("origin")
+    facts = _serve.Facts(
+        req.method, req.path, req.fields.get("x-wasmkeep-upgrade"), origin, host(req), scheme(req) == "https", req.fields.get("content-type")
+    )
+    d = _serve.decide(path, origins, facts, lambda room: who(room, req))
+    if d.do == "else":
+        return None
+    if d.do == "status":
+        if d.fault:
+            _serve.log(f"{req.path.split('?', 1)[0]}: {d.fault}")
+        r = _answer(d.status, d.why)
+    elif d.do == "preflight":
+        r = _answer(204)
+        r.headers += [
+            ("access-control-allow-methods", d.method),
+            ("access-control-allow-headers", "content-type"),
+            ("access-control-max-age", "600"),
+        ]
+    else:
+        assert d.ask is not None
+        try:
+            r = _run(d.ask, req, message)
+        except (CallFailed, RoomError) as e:
+            _serve.log(f"room {d.ask.room}: {e}")
+            # A room that was not reached is asked again; one that refuses says the
+            # same each time.
+            if str(e) == "room answered 400":
+                r = _answer(400, "the room refuses this\n")
+            else:
+                r = _answer(503, "room unavailable, retry\n")
+    if origins:
+        r.headers.append(("vary", "origin"))
+    # Never `*`: the request came with the user's cookies.
+    if d.shared and origin is not None:
+        r.headers += [
+            ("access-control-allow-origin", origin),
+            ("access-control-allow-credentials", "true"),
+            ("access-control-expose-headers", "retry-after"),
+        ]
+    return r
+
+
+def _answer(status: int, body: Union[str, bytes] = "", content_type: str = "text/plain; charset=utf-8") -> Response:
+    headers = [("content-type", content_type), ("cache-control", "no-store"), ("x-content-type-options", "nosniff")]
+    if status == 503:
+        headers.append(("retry-after", "1"))
+    return Response(body, status, headers)
+
+
+def _run(ask: Any, req: Request, message: Optional[Callable[[str, str, str], Optional[str]]]) -> Response:
+    client = Client(f"room/{ask.room}")
+    after = None if ask.after is None else Position(*ask.after)
+    if ask.op == "join":
+        return client.join(f"directory/bg:{ask.room}", ask.name, after)
+    if ask.op == "history":
+        return _answer(200, client.history_json(after, ask.limit), "application/json")
+    # Every byte of a text can be six in JSON.
+    try:
+        body = req.bytes(6 * _serve.TEXT + 1024)
+    except Exception:  # noqa: BLE001 - the host's own error, or that its end is missing
+        return _answer(400, "the body broke off\n")
+    if body is None:
+        return _answer(413)
+    sent = _serve.message(body)
+    if sent is None:
+        return _answer(400, "an id of 1 to 64 bytes and a body of 1 to 65536\n")
+    id, text = sent
+    said = message(text, ask.name, ask.room) if message else text
+    if said is None:
+        return _answer(422)
+    if len(said.encode()) > _serve.TEXT:
+        return _answer(413)
+    [at] = client.publish([Publish(said, id)])
+    return _answer(200, f'{{"e":{at.e},"n":{at.n}}}', "application/json")
+
+
+def disconnect(room: str, name: str) -> Disconnected:
+    """Closes every connection that `name` has to the room `room` of `serve`: see
+    `Client.disconnect`, and let `who` refuse them first."""
+    return Client(f"room/{room}").disconnect(name)

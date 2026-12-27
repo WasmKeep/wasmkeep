@@ -177,7 +177,7 @@ export const MAX_JSON_DEPTH = 16;
  * would win and could hide a bad value), or a lone surrogate in a string or
  * key. A scan of the text with an explicit stack: no recursion, one pass.
  * It does not check the syntax; `JSON.parse` does, afterwards. */
-function textFault(text: string): string | undefined {
+export function textFault(text: string): string | undefined {
   const stack: Array<{ object: boolean; keys: Set<string>; expectKey: boolean }> = [];
   const n = text.length;
   for (let i = 0; i < n; i++) {
@@ -194,15 +194,24 @@ function textFault(text: string): string | undefined {
       const top = stack[stack.length - 1];
       if (top) top.expectKey = false;
     } else if (c === 0x22 /* " */) {
-      let j = i + 1;
-      while (j < n && text.charCodeAt(j) !== 0x22) j += text.charCodeAt(j) === 0x5c ? 2 : 1;
-      if (j >= n) return undefined; // unterminated: JSON.parse reports it
-      let value: string;
-      try {
-        value = JSON.parse(text.slice(i, j + 1)) as string;
-      } catch {
-        return undefined; // a bad escape: JSON.parse reports it
+      // The end of the string by the engine's own search: a character at a time, 64 KiB take
+      // 14 ms on QuickJS. A quote after an odd number of backslashes is one of the string's.
+      let j = i, escapes = 0;
+      do {
+        j = text.indexOf('"', j + 1);
+        if (j < 0) return undefined; // unterminated: JSON.parse reports it
+        escapes = 0;
+        while (text.charCodeAt(j - 1 - escapes) === 0x5c) escapes++;
+      } while (escapes % 2 === 1);
+      let value = text.slice(i + 1, j);
+      if (value.includes("\\")) {
+        try {
+          value = JSON.parse(text.slice(i, j + 1)) as string;
+        } catch {
+          return undefined; // a bad escape: JSON.parse reports it
+        }
       }
+      // Without an escape too: a text that did not come from bytes can have one as it is.
       if (LONE.test(value)) return "a string is not valid Unicode";
       const top = stack[stack.length - 1];
       if (top?.object && top.expectKey) {

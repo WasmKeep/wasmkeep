@@ -2,6 +2,8 @@
 import type { Position, Item } from "./room-history";
 export type { Position } from "./room-history";
 import type { History } from "./room-history";
+import { Outbox, type Outgoing } from "./room-outbox";
+export { SendError, type Outgoing } from "./room-outbox";
 export { historyJSON, type History } from "./room-history";
 export type Frame = {
     t: "m";
@@ -15,6 +17,8 @@ export type Frame = {
     /** Set when an edge woken from hibernation announces where its stream
      * starts to a socket already open: the epoch's base, as in an `m` frame. */
     b?: number;
+    /** `null` from an edge that has had no push yet, as one that has just started in a quiet
+     * room: the client asks the history, a new one from its beginning. */
     n: number | null;
 } | {
     t: "behind";
@@ -247,16 +251,52 @@ export interface Socket {
     send(s: string): void;
     close(): void;
 }
+/** `signed-out`: the front does not let this page in, or no longer. `ended`: the app closed
+ * the connection because its access was taken away (4403). Both are final until `connect()`. */
+export type State = "connecting" | "ready" | "disconnected" | "signed-out" | "ended" | "closed";
+/** The close code of an app that takes access away (ADR 0050, section 3). */
+export const REVOKED = 4403;
+/** Calls `wake` when the page is looked at again, or its network is back: a page that
+ * slept has a socket that may be long dead. Returns what stops it; outside a page nothing. */
+export function pageWakes(wake: () => void): () => void {
+    const page = typeof document === "undefined" ? undefined : document;
+    const seen = () => { if (page?.visibilityState === "visible") wake(); };
+    page?.addEventListener("visibilitychange", seen);
+    globalThis.addEventListener?.("online", wake);
+    return () => {
+        page?.removeEventListener("visibilitychange", seen);
+        globalThis.removeEventListener?.("online", wake);
+    };
+}
+/** The front answered 401 or 403, twice. */
+class SignedOut extends Error {
+}
+const denied = (status: number) => status === 401 || status === 403;
+/** How long until it is asked again: once, a proxy or a firewall can say so to somebody
+ * who is signed in. */
+const confirm = (random: () => number) => 1000 + random() * 2000;
 export interface ClientOptions extends Omit<ReceiverOptions, "history"> {
     join: string;
     history: string;
+    /** For `send`: where a message goes, as `POST` with `{"id": ..., "body": ...}`; the front
+     * answers its position. Or a function, for a front with routes of its own: only the status
+     * of what it answers counts. It gives the room the same id at each call. */
+    publish?: string | ((message: Outgoing, signal: AbortSignal) => Promise<Response>);
     last?: Position;
     random?: () => number;
     clock?: Clock;
     socket?: (url: string) => Socket;
     fetch?: typeof fetch;
-    onState?: (state: "connecting" | "ready" | "disconnected" | "closed") => void;
+    /** When to look whether the connection still lives: `pageWakes` if not given. */
+    wakes?: (wake: () => void) => () => void;
+    onState?: (state: State) => void;
+    /** After each join: all until `last` was read. What is published later comes by `onMessage`. */
+    onCaughtUp?: (last: Position) => void;
     onError?: (error: unknown) => void;
+}
+/** An id nobody guesses. `crypto.randomUUID` is only there on https and localhost. */
+function newId(): string {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 }
 /** Call connect() to start and close() to cancel transport and pending retries. */
 export class RoomClient {
@@ -267,14 +307,42 @@ export class RoomClient {
     private timers = new Set<unknown>();
     private heartbeat?: unknown;
     private stable?: unknown;
+    /** The next attempt, while it waits, and when it comes. */
+    private retry?: { id: unknown; at: number };
+    /** When the page was last looked at again. */
+    private woke = -Infinity;
+    /** Asks the open socket whether it lives, unless it just said so. */
+    private ask?: () => void;
+    private unwatch?: () => void;
+    private opened = false;
+    /** Joins in a row that did not open, and whether the front is asked why. */
+    private refused = 0;
+    private asking = false;
     private stopped = true;
     private attempt = 0;
     private generation = 0;
     private abort = new AbortController();
+    private outbox: Outbox;
     constructor(private options: ClientOptions) {
         this.clock = options.clock ?? { now: Date.now, set: (fn, ms) => setTimeout(fn, ms), clear: id => clearTimeout(id as ReturnType<typeof setTimeout>) };
         this.random = options.random ?? Math.random;
-        this.receiver = new Receiver({ ...options, history: (p, signal) => this.history(p, signal) }, options.last);
+        this.receiver = new Receiver({ ...options, history: (p, signal) => this.history(p, signal),
+            onMessage: (p, body, id, at) => {
+                options.onMessage?.(p, body, id, at);
+                this.outbox.arrived(p, body, id);
+            },
+            onReset: p => {
+                options.onReset?.(p);
+                this.outbox.reset();
+            },
+        }, options.last);
+        this.outbox = new Outbox({
+            post: message => this.post(message),
+            later: (fn, ms) => { this.later(fn, ms); },
+            pause: tries => backoff(tries, this.random),
+            confirm: () => confirm(this.random),
+            signedOut: () => this.stop("signed-out", 401),
+        });
     }
     get last() { return this.receiver.last; }
     private later(fn: () => void, ms: number) {
@@ -288,9 +356,42 @@ export class RoomClient {
             return;
         this.stopped = false;
         this.abort = new AbortController();
+        this.attempt = this.refused = 0;
+        this.asking = false;
+        this.unwatch = (this.options.wakes ?? pageWakes)(() => this.wake());
         this.open();
     }
-    close() {
+    close() { this.stop("closed"); }
+    /** Sends `body` once the room is there, after what was sent before it. Again under the same
+     * `id` until there is an answer, so the room has it once. Resolves with its position, if
+     * the front tells it. Rejects with a `SendError`: with `unknown` the room may have it, and
+     * the same id is safe to use again for as long as the room keeps the message.
+     *
+     * While the room is away a message waits, however long that takes. Nothing waits across
+     * `close()`, a sign-out, or a reload of the page. **When another user signs in, call
+     * `close()` first and make a new client:** what waits would go out as that user. */
+    send(body: string, id = newId()): Promise<Position | undefined> {
+        if (this.options.publish === undefined)
+            throw Error("`publish` is not set");
+        const sent = this.outbox.send({ id, body });
+        if (this.stopped)
+            this.outbox.stop();
+        return sent;
+    }
+    private async post(message: Outgoing) {
+        const to = this.options.publish!, { signal } = this.abort;
+        const send = typeof to === "function" ? (cut: AbortSignal) => to(message, cut) : (cut: AbortSignal) =>
+            (this.options.fetch ?? fetch)(to, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(message), signal: cut });
+        const { status, retry, text } = await this.request(send, signal);
+        let said: any;
+        try {
+            said = JSON.parse(text ?? "");
+        }
+        catch { /* a front that does not tell */ }
+        const at = Array.isArray(said) ? said[0] : said;
+        return { status, retry, position: position(at) ? { e: at.e, n: at.n } : undefined };
+    }
+    private stop(state: State, status?: number) {
         this.stopped = true;
         this.generation++;
         this.abort.abort();
@@ -298,8 +399,50 @@ export class RoomClient {
         for (const id of this.timers)
             this.clock.clear(id);
         this.timers.clear();
+        this.unwatch?.();
+        this.unwatch = this.retry = this.ask = undefined;
+        this.opened = false;
         this.socket?.close();
-        this.options.onState?.("closed");
+        this.outbox.stop(status);
+        this.options.onState?.(state);
+    }
+    private wake() {
+        if (this.stopped)
+            return;
+        this.woke = this.clock.now();
+        this.ask?.();
+        const at = this.clock.now() + this.random() * 2000;
+        if (this.retry && at < this.retry.at) {
+            this.cancel(this.retry.id);
+            this.again(at);
+        }
+    }
+    private again(at: number) {
+        const id = this.later(() => { this.retry = undefined; this.open(); }, at - this.clock.now());
+        this.retry = { id, at };
+    }
+    /** A browser sees 1006 for a join that the front refused and for a server that is not
+     * there. The history is behind the same door and tells. Not at the first failure: a
+     * node that restarts would get twice the requests. */
+    private async why() {
+        if (++this.refused < 2 || this.asking)
+            return;
+        this.asking = true;
+        const { signal } = this.abort;
+        try {
+            const url = new URL(this.options.history);
+            url.searchParams.set("limit", "1");
+            for (let times = 0; !signal.aborted && !this.opened && denied((await this.get(url, signal)).status);) {
+                if (++times === 2 && !signal.aborted && !this.opened)
+                    return this.stop("signed-out");
+                await this.wait(confirm(this.random), signal);
+            }
+        }
+        catch { /* not there: the next join tells */ }
+        finally {
+            if (!signal.aborted)
+                this.asking = false;
+        }
     }
     private open() {
         if (this.stopped)
@@ -311,31 +454,55 @@ export class RoomClient {
             if (ended || generation !== this.generation || this.stopped)
                 return;
             ended = true;
+            this.ask = undefined;
+            if (code === REVOKED)
+                return this.stop("ended");
+            const wasOpen = this.opened;
+            this.opened = false;
+            this.outbox.pause();
             this.receiver.cancel();
             this.cancel(this.heartbeat);
             this.cancel(this.stable);
             this.options.onState?.("disconnected");
-            this.later(() => this.open(), backoff(this.attempt++, this.random, code));
+            // Tabs that wake together find their sockets dead together: spread like the
+            // clients of an edge that moved.
+            const now = this.clock.now();
+            this.again(now + backoff(this.attempt++, this.random, now - this.woke < 15000 ? 4801 : code));
+            if (!wasOpen)
+                void this.why();
         };
         try {
             const ws = this.socket = (this.options.socket ?? (url => new WebSocket(url) as unknown as Socket))(joinURL(this.options.join, this.last));
-            const keepalive = () => {
+            let heard = 0, asked = false;
+            const ping = () => {
                 this.cancel(this.heartbeat);
-                this.heartbeat = this.later(() => {
-                    try {
-                        ws.send('{"t":"ping"}');
-                    }
-                    catch {
-                        disconnected(1006);
-                        ws.close();
-                        return;
-                    }
-                    this.heartbeat = this.later(() => { disconnected(1006); ws.close(); }, 10000);
-                }, 45000);
+                try {
+                    ws.send('{"t":"ping"}');
+                }
+                catch {
+                    disconnected(1006);
+                    ws.close();
+                    return;
+                }
+                asked = true;
+                this.heartbeat = this.later(() => { disconnected(1006); ws.close(); }, 10000);
+            };
+            const keepalive = () => {
+                heard = this.clock.now();
+                asked = false;
+                this.cancel(this.heartbeat);
+                this.heartbeat = this.later(ping, 45000);
             };
             ws.onopen = () => {
-                if (!ended && generation === this.generation && !this.stopped)
-                    keepalive();
+                if (ended || generation !== this.generation || this.stopped)
+                    return;
+                this.opened = true;
+                this.refused = 0;
+                this.ask = () => {
+                    if (!asked && this.clock.now() - heard >= 10000)
+                        ping();
+                };
+                keepalive();
             };
             ws.onmessage = event => {
                 if (ended || generation !== this.generation)
@@ -355,6 +522,9 @@ export class RoomClient {
                         // never while it is still behind.
                         void work.then(() => {
                             if (!ended && generation === this.generation && !this.stopped) {
+                                this.outbox.open(this.last);
+                                if (this.last)
+                                    this.options.onCaughtUp?.(this.last);
                                 this.cancel(this.stable);
                                 this.stable = this.later(() => { this.attempt = 0; }, 10000);
                             }
@@ -363,6 +533,8 @@ export class RoomClient {
                     void work.catch(e => {
                         if (ended || generation !== this.generation || this.stopped)
                             return;
+                        if (e instanceof SignedOut)
+                            return this.stop("signed-out");
                         this.options.onError?.(e);
                         disconnected(1006);
                         ws.close();
@@ -390,50 +562,66 @@ export class RoomClient {
         const signal = AbortSignal.any([this.abort.signal, ...(recovery ? [recovery] : [])]);
         return this.fetchHistory(p, signal);
     }
+    /** One request, cut after 30 s. The body is read within that time too. */
+    private async request(send: (cut: AbortSignal) => Promise<Response>, signal: AbortSignal): Promise<{ status: number; retry: number; text?: string }> {
+        const deadline = new AbortController();
+        const timer = this.later(() => deadline.abort(Error("no answer within 30 s")), 30000);
+        try {
+            const attempt = AbortSignal.any([signal, deadline.signal]);
+            const response = await send(attempt);
+            attempt.throwIfAborted();
+            const text = response.ok ? await response.text() : undefined;
+            attempt.throwIfAborted();
+            const retry = response.headers.get("Retry-After") ?? "0", seconds = Number(retry);
+            const wait = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retry) - this.clock.now();
+            return { status: response.status, retry: Math.max(0, wait || 0), text };
+        }
+        finally {
+            this.cancel(timer);
+        }
+    }
+    private wait(ms: number, signal: AbortSignal) {
+        return new Promise<void>((resolve, reject) => {
+            const aborted = () => { this.cancel(id); reject(Error("closed")); };
+            const id = this.later(() => { signal.removeEventListener("abort", aborted); resolve(); }, ms);
+            signal.addEventListener("abort", aborted, { once: true });
+            if (signal.aborted)
+                aborted();
+        });
+    }
+    private get(url: URL, signal: AbortSignal) {
+        return this.request(cut => (this.options.fetch ?? fetch)(url.toString(), { signal: cut }), signal);
+    }
     /** Rule 6: a 429 or any 5xx is retried, the socket kept, after
      * `Retry-After` plus full jitter; only a 4xx is an error. Each request
      * has a 30 s deadline; the waits between them do not count. */
     private async fetchHistory(p: Position | undefined, signal: AbortSignal): Promise<History> {
-        for (let k = 0;; k++) {
+        for (let k = 0, times = 0;; k++) {
             signal.throwIfAborted();
             const url = new URL(this.options.history);
             if (p)
                 url.searchParams.set("after", `${p.e}.${p.n}`);
             if (this.limit < HISTORY_PAGE)
                 url.searchParams.set("limit", String(this.limit));
-            const deadline = new AbortController();
-            const timer = this.later(() => deadline.abort(Error("history deadline exceeded")), 30000);
-            let response: Response, h: History | undefined;
-            try {
-                const attempt = AbortSignal.any([signal, deadline.signal]);
-                response = await (this.options.fetch ?? fetch)(url.toString(), { signal: attempt });
-                attempt.throwIfAborted();
-                if (response.ok)
-                    h = await response.json() as History;
-                attempt.throwIfAborted();
-            }
-            finally {
-                this.cancel(timer);
-            }
-            if (h) {
+            const response = await this.get(url, signal);
+            if (response.status < 300) {
                 this.limit = Math.min(HISTORY_PAGE, this.limit * 2);
-                return h;
+                return JSON.parse(response.text!) as History;
             }
+            if (denied(response.status)) {
+                if (++times === 2)
+                    throw new SignedOut(`history answered ${response.status}`);
+                await this.wait(confirm(this.random), signal);
+                continue;
+            }
+            times = 0;
             if (response.status !== 429 && response.status < 500)
                 throw Error(`history answered ${response.status}`);
             // A 503 is the room unavailable (a takeover), not a page too
             // big for the front: it keeps the page.
             if (response.status >= 500 && response.status !== 503)
                 this.limit = Math.max(1, Math.floor(this.limit / 2));
-            const retry = response.headers.get("Retry-After") ?? "0";
-            const seconds = Number(retry), delay = Number.isFinite(seconds) ? seconds * 1000 : Math.max(0, Date.parse(retry) - this.clock.now());
-            await new Promise<void>((resolve, reject) => {
-                const aborted = () => { this.cancel(id); reject(Error("closed")); };
-                const id = this.later(() => { signal.removeEventListener("abort", aborted); resolve(); }, Math.max(0, delay || 0) + backoff(k, this.random));
-                signal.addEventListener("abort", aborted, { once: true });
-                if (signal.aborted)
-                    aborted();
-            });
+            await this.wait(response.retry + backoff(k, this.random), signal);
         }
     }
 }

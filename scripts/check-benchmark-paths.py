@@ -73,13 +73,13 @@ PUBLIC_DOC_ROUTES = {"/metrics"}
 # complete candidates rather than exempting a whole line, directory, or /var.
 REVIEWED_PATHS = {
     # HTTP routes of the examples, and the user of a `mysql://` URL.
-    CHANGELOG: {"/setup", "/user", "/api/live", "/api/team", "/history"},
+    CHANGELOG: {"/setup", "/user", "/api/live", "/api/team", "/history", "/rooms/lobby", "/rooms/lobby/join"},
     # Public ingress-policy grammar and literal HTTP route examples (ADR 0036).
     "docs/adr/0036-per-node-ingress-rate-limits.md": {"/api/*", "/api/", "/api", "/s", "/m", "/h"},
     # Addresses of pages that went, redirected by the site.
     "docs/book.toml": {"/dogfood.html", *(f"/deploy/upgrading-to-0.{v}.html" for v in range(4, 15))},
     "docs/adr/0029-a-database-client-as-an-sdk-pattern.md": {"/wasmkeep-db/v1/migrate"},
-    "docs/designing-for-hot-actors.md": {"/stats"},
+    "docs/designing-for-hot-actors.md": {"/stats", "/rooms/", "/rooms/lobby", "/rooms/lobby/join"},
     "docs/project-file.md": {"/signin", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
     "bench/compare/src/main.rs": {"/actor/counter/{name}", "/counter/{name}", "/work"},
     "bench/compare/src/cluster.rs": {
@@ -144,10 +144,13 @@ REVIEWED_PATHS = {
     },
     # A route of the page as it was before 0.19 (--range reads old commits too).
     "docs/tutorials/first-actor.md": {"/?who=alice"},
+    # The route of the example that the test kit's page tests.
+    "docs/build/testing.md": {"/orders"},
     # The React tutorial's source files: URL paths and a regular expression
     # literal, and the dev server's proxy address, none of them files.
     "docs/build/react.md": {
         "/${input.id}", "/input.id/toggle", "/src/main.tsx", "/actor", "/l/groceries", "/l/{name}", "/assets/",
+        "/rooms", "/rooms/", "/rooms/...", "/rooms/${name}", "/rooms/{name}",
         "/^/", "/.exec", "/toggle$/.exec", "/?$/.exec", "/^/l/",
     },
 
@@ -174,6 +177,8 @@ if os.path.exists(_LOCAL):
 REVIEWED_LITERALS = {
     # A tool's default folder, in anyone's home directory (0.16.1).
     CHANGELOG: ("`~/.wasi-sdk`",),
+    # The names that a front lets in, as a pattern.
+    "docs/build/react.md": ("(/^[a-z0-9-]{1,32}$/.test(list)",),
     # A Redis URL's database index, not a filename.
     "docs/connect-redis.md": ("`/0` to `/9999`",),
     # Where the first hour installs the binary: a common place in anyone's home.

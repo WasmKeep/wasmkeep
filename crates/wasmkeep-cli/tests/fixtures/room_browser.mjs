@@ -10,8 +10,8 @@ const bundle = await build({ entryPoints: [join(sdk, "src/room-client.ts")], bun
 const { RoomClient } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`);
 const say = (...line) => console.log(line.join(" "));
 new RoomClient({
-    join: `ws://${host}/join?name=browser`,
-    history: `http://${host}/history?name=browser`,
+    join: `ws://${host}/rooms/lobby/join?name=browser`,
+    history: `http://${host}/rooms/lobby/history?name=browser`,
     onState: state => say("state", state),
     // The example writes "NAME: TEXT".
     onMessage: (_, body) => say("message", body.replace(/^writer: /, "")),

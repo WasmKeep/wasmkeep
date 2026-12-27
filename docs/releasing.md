@@ -281,7 +281,7 @@ how nodes behave in a cluster (step 7 above), and it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from v0.21.1 to this checkout's version
+./scripts/mixed-version.sh            # from v0.22.0 to this checkout's version
 ./scripts/mixed-version.sh v0.18.2    # or OLD_VERSION=v0.18.2
 ```
 

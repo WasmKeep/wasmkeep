@@ -22,6 +22,7 @@ mod dev_project;
 mod diagnose;
 mod map_cmd;
 mod map_operator;
+mod needs;
 mod new_cmd;
 mod node_file;
 mod project;
@@ -35,6 +36,7 @@ mod serve_many;
 mod serve_project;
 mod state_cmd;
 mod status;
+mod test_kit_cmd;
 mod upgrade_cmd;
 mod usage;
 
@@ -120,6 +122,14 @@ enum Command {
     /// Act on a whole app, through its bucket.
     #[command(subcommand)]
     App(AppCommand),
+    /// An app of a project file on a node that can be killed at a write, for the tests of
+    /// a developer: the libraries of the SDKs start it ([`test_kit_cmd`]).
+    #[command(hide = true)]
+    TestKit(test_kit_cmd::Args),
+    /// A node of the test kit, which starts it: `serve` on the kit's own bucket, with
+    /// leases of a second ([`wasmkeep_cli::test_kit`]).
+    #[command(hide = true)]
+    TestKitNode(Box<ServeArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -787,6 +797,8 @@ fn main() -> anyhow::Result<()> {
         Command::Inspect(args) => inspect::run(args),
         Command::Assets(AssetsCommand::Collect(args)) => assets_collect(args),
         Command::Serve(args) => serve(*args),
+        Command::TestKit(args) => test_kit_cmd::run(args),
+        Command::TestKitNode(args) => serve_for_the_test_kit(*args),
         Command::Deploy(args) => deploy(args),
         Command::Build(args) => build_cmd::run(&args),
         Command::Cluster(ClusterCommand::Status(args)) => cluster_status(args),

@@ -7,6 +7,10 @@ const wk = @import("wasmkeep");
 
 extern var fake_calls: c_int;
 extern var fake_address: [256]u8;
+extern var fake_body: [512]u8;
+extern var fake_status: u16;
+extern var fake_content: ?[*:0]const u8;
+extern var fake_sent: [*:0]const u8;
 
 fn address() []const u8 {
     return std.mem.sliceTo(&fake_address, 0);
@@ -135,6 +139,68 @@ test "a join that cannot be made says why" {
     try std.testing.expectEqualStrings("join lookup answered 404", wk.room.lastError());
     // The lookup and the poke, and the lookup once more.
     try std.testing.expectEqual(@as(c_int, 3), fake_calls);
+}
+
+fn pageWho(room: [:0]const u8, req: *wk.Request) wk.room.Access {
+    std.debug.assert(std.mem.eql(u8, room, "a"));
+    if (std.mem.endsWith(u8, req.path, "nobody")) return .{};
+    if (std.mem.endsWith(u8, req.path, "out")) return .{ .status = 401 };
+    // C reads a name to its first zero byte: this would be served as `ann`.
+    if (std.mem.endsWith(u8, req.path, "zero")) return .{ .name = "ann\x00x", .write = true };
+    return .{ .name = "ann", .write = true };
+}
+fn pageLine(text: []const u8, name: [:0]const u8, room: [:0]const u8) ?[]const u8 {
+    if (std.mem.eql(u8, text, "no")) return null;
+    const S = struct {
+        var line: [64]u8 = undefined;
+    };
+    return std.fmt.bufPrint(&S.line, "{s}@{s}: {s}", .{ name, room, text }) catch null;
+}
+
+// The C SDK's tests run the shared vectors; here, that a front's functions are asked, and
+// what they say arrives.
+test "a front serves a page's room" {
+    defer {
+        fake_content = null;
+        fake_sent = "";
+        fake_status = 404;
+    }
+    var raw = std.mem.zeroes(wk.c.wk_request);
+    const Case = struct { [:0]const u8, [:0]const u8, [*:0]const u8, u16, c_int };
+    for ([_]Case{
+        .{ "GET", "/rooms/a/history", "", 200, 1 },
+        .{ "GET", "/rooms/a/history?out", "", 401, 0 },
+        .{ "GET", "/rooms/a/history?nobody", "", 500, 0 },
+        .{ "GET", "/rooms/a/history?zero", "", 500, 0 },
+        .{ "POST", "/rooms/a/publish", "{\"id\":\"k\",\"body\":\"no\"}", 422, 0 },
+        .{ "POST", "/rooms/a/publish", "{\"id\":\"k\"}", 400, 0 },
+        // The fake's answer is no position: as a room that is not there.
+        .{ "POST", "/rooms/a/publish", "{\"id\":\"k\",\"body\":\"hello\"}", 503, 1 },
+    }) |case| {
+        const method, const path, const sent, const status, const calls = case;
+        raw.method = method.ptr;
+        raw.path = path.ptr;
+        var req = wk.Request{ .raw = &raw, .method = method, .path = path };
+        fake_calls = 0;
+        fake_status = 200;
+        fake_content = "application/json";
+        fake_sent = sent;
+        const rooms = wk.room.Rooms{ .path = "/rooms/", .who = pageWho, .message = pageLine, .origins = &.{"https://app.example"} };
+        const answer = wk.room.serve(&req, rooms) orelse return error.NotServed;
+        try std.testing.expectEqual(status, answer.status);
+        try std.testing.expectEqual(calls, fake_calls);
+        try std.testing.expectEqualStrings("vary: origin", std.mem.sliceTo(&fake_header, 0));
+        if (calls == 1) try std.testing.expectEqualStrings("room/a", address());
+    }
+    // The author came to the text.
+    const body = fake_body[0..];
+    try std.testing.expect(std.mem.indexOf(u8, body, "ann@a: hello") != null);
+    raw.path = "/x";
+    var other = wk.Request{ .raw = &raw, .method = "GET", .path = "/x" };
+    try std.testing.expect(wk.room.serve(&other, .{ .path = "/rooms/", .who = pageWho }) == null);
+    fake_status = 404;
+    try std.testing.expectError(error.Refused, wk.room.disconnect("a", "ann"));
+    try std.testing.expectEqualStrings("pusher/a", address());
 }
 
 test "every declaration compiles" {

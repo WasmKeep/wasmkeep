@@ -91,6 +91,20 @@ export default defineFront({
   fetch(req) {
     const [path, query = ""] = req.path.split("?");
     const { fields } = req;
+    // Who asks for a room of a page: `?name=`.
+    const page = room.serve(req, {
+      path: "/rooms/",
+      origins: ["https://app.example"],
+      who(of) {
+        const name = param(query, "name");
+        if (name === "fails") throw new Error("sdk-test-secret");
+        if (name === "nothing") return undefined as unknown as 401;
+        if (name === undefined) return 401;
+        return of === "new" && ["reader", "ann"].includes(name) ? { name, write: name === "ann" } : 403;
+      },
+      message: (text, name, of) => (text === "no" ? undefined : `${name}@${of}: ${text}`),
+    });
+    if (page) return page;
     if (path.startsWith("/ws/")) {
       const name = decodeURIComponent(path.slice("/ws/".length));
       if (!isWebSocket(req)) return { status: 404, body: "no websocket" };
@@ -146,7 +160,9 @@ export default defineFront({
       case "/hand-off-anything":
         return handOff("r", "x", "/ws");
       case "/channels":
-        return acceptChannels(req, ["/sub/*"], ["cookie"]);
+        return acceptChannels(req, ["/sub/*", "/rooms/*"], ["cookie"]);
+      case "/disconnect":
+        return failure(() => { const { closed, moved } = room.disconnect("new", param(query, "name") ?? ""); return `${closed},${moved}`; }).replace("ran: ", "");
       case "/join":
         return join(query);
       default:

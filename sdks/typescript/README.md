@@ -581,6 +581,12 @@ on a node compiles it (cached afterwards). See
 [TypeScript engines](https://github.com/WasmKeep/wasmkeep/blob/v0.22.0/docs/languages.md#typescript-on-quickjs) for the
 measurements and the full list.
 
+## Tests in which a node dies
+
+`@wasmkeep/sdk/test-kit` runs your project on a real node, in Node's test runner or another, and
+kills the node before or after a save of an actor that you name: `TestApp.start`, `nodeDies`,
+`fetchUntilAnswered`, and `everyDeath`, which tries each. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.22.0/docs/build/testing.md).
+
 ## Type-checking your actor
 
 The package ships its TypeScript sources and the declarations of the host
@@ -728,6 +734,32 @@ cut). Clamp a `limit` query parameter to 1..256 and pass it on: the
 browser's `RoomClient` halves it after a 5xx. A room of an earlier release
 has no such operation; the front then converts the binary page itself.
 Numbers above 2^53 - 1 are refused rather than rounded.
+
+Let `/history` refuse whom `/join` refuses, with `401` or `403`: a browser cannot see the status of a refused
+WebSocket, so `RoomClient` asks the history, twice, and then stops, with the state `signed-out`. A close with 4403,
+as `disconnect` makes it, ends it too (`ended`). `connect()` starts again.
+
+`room.serve(req, { path: "/rooms/", who })` answers all three routes of a page for you
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.22.0/docs/designing-for-hot-actors.md#the-fronts-half)).
+
+In the page, `@wasmkeep/sdk/browser` has `live(url, load)`, which loads again after each change, and `openRoom(url)`,
+with the messages and `send`; `@wasmkeep/sdk/react` has them as the hooks `useLive` and `useRoom`
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.22.0/docs/designing-for-hot-actors.md#the-pages-half)). Both are over
+`RoomClient`.
+
+`RoomClient` also sends, if you give it `publish`, the address of your front's route:
+
+```ts
+const at = await client.send("hello");   // its position; rejects with a SendError
+```
+
+It posts `{"id": "...", "body": "..."}`. Publish the body under that id, and answer the position that
+the room gives. (A function in the place of the address serves a front with routes of its own.) Messages go one at a time, in order,
+while the room is there. One without an answer goes again under the same id, so the room has it once.
+A `SendError` says `not-sent`, or `unknown` where a try had no answer. What waits is lost with the page, and
+given up at `close()` and at a sign-out; while the room is away it waits, however long that takes. A `403` refuses
+that one message; two `401` in a row sign the page out. **When another user signs in, call `close()` and make a
+new client:** what waits would go out as that user.
 
 Deploy the pusher batched. The room records one durable epoch boundary at the
 first operation after each cold start, history included, so reconnects learn

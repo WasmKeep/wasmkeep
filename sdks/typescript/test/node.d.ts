@@ -1,6 +1,7 @@
 // The parts of node's test runner the tests use (no @types/node needed).
 declare module "node:test" {
   export function test(name: string, fn: () => void): void;
+  export function test(name: string, options: { skip?: string | boolean }, fn: () => Promise<void>): void;
 }
 declare module "node:assert/strict" {
   const assert: {
@@ -8,6 +9,8 @@ declare module "node:assert/strict" {
     equal(actual: unknown, expected: unknown, message?: string): void;
     deepEqual(actual: unknown, expected: unknown, message?: string): void;
     doesNotThrow(fn: () => unknown, message?: string): void;
+    fail(message?: string): never;
+    rejects(what: Promise<unknown>, expected?: RegExp | (new () => Error)): Promise<void>;
     throws(fn: () => unknown, expected?: object | ((e: unknown) => boolean), message?: string): void;
   };
   export default assert;
@@ -25,6 +28,7 @@ declare module "node:sqlite" {
 declare module "node:fs" {
  export function mkdtempSync(prefix:string):string;
  export function rmSync(path:string,options:{recursive:boolean;force:boolean}):void;
+ export function chmodSync(path:string,mode:number):void;
  export function mkdirSync(path:string):void;
  export function readdirSync(path:string):string[];
  export function writeFileSync(path:string,data:string):void;

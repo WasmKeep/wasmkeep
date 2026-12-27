@@ -327,9 +327,11 @@ Environment=AWS_ENDPOINT=https://<account>.r2.cloudflarestorage.com
 Secrets can then live in the bucket too, sealed
 ([Secrets in the bucket](../cluster-deploying.md#secrets-in-the-bucket)), and the
 node needs their key. The key file is `0600` and owned by the service's
-user, or, from 0.18, root's as an env file is (`0640`):
+user, or, from 0.18, root's as an env file is (`0640`). If `/etc/wasmkeep` is not there yet
+([step 2](#2-copy-the-project) makes it, and `install.sh --server` does not), make it first:
 
 ```bash
+sudo install -d -m 750 -o root -g wasmkeep /etc/wasmkeep
 sudo wasmkeep secrets new-key --out /etc/wasmkeep/secrets.key
 sudo chown wasmkeep:wasmkeep /etc/wasmkeep/secrets.key   # stays 0600
 ```

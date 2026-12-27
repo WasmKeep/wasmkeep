@@ -6,6 +6,11 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **A test kit:** your app on a real node that dies at the write you choose, in your own test runner, from Rust, TypeScript, Python, Go, C and Zig. `every_death` tries each write.
+- **An easier start:** a build that fails for want of a tool says which, and what to type; `install.sh` puts a release's binary on Linux in place, or with `--server` a node with its user and unit.
+- **Live data in a page:** `live` and `openRoom` in `@wasmkeep/sdk/browser`, with React hooks, over a big room; and a front in any language serves the rooms of its page with one call.
+- The page's client of a big room stops when its access has ended, and says so. It tried for ever.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.22.0 (2026-12-27)

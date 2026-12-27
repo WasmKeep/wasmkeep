@@ -251,11 +251,11 @@ async fn rolls(at_the_late_one: bool) {
     // Each at both nodes, one after the other.
     let stop = Arc::new(AtomicBool::new(false));
     let ask = |addr, method: &str, path: &str, body: &str| {
-        support::request(addr, method, path, "", body).unwrap_or((0, "no answer".into()))
+        support::request(addr, method, path, JSON, body).unwrap_or((0, "no answer".into()))
     };
     let (room_written, room_thread) = writer(&stop, nodes, move |addr, n| {
-        let body = format!(r#"{{"text":"m{n}","id":"m{n}"}}"#);
-        match ask(addr, "POST", "/publish?name=writer", &body) {
+        let body = format!(r#"{{"body":"m{n}","id":"m{n}"}}"#);
+        match ask(addr, "POST", "/rooms/lobby/publish?name=writer", &body) {
             (200, _) => Ok(()),
             (status, said) => Err((false, format!("{status} {said}"))),
         }
@@ -297,8 +297,8 @@ async fn rolls(at_the_late_one: bool) {
         b.start(&live, dir.path());
     }
     let clients = [
-        super::groups::Clients::at(a.addr, "/join?name=", 0..10),
-        super::groups::Clients::at(b.addr, "/join?name=", 10..20),
+        super::groups::Clients::at(a.addr, "/rooms/lobby/join?name=", 0..10),
+        super::groups::Clients::at(b.addr, "/rooms/lobby/join?name=", 10..20),
     ];
     all_write(&written, 20, "both have the old version");
 
@@ -410,9 +410,9 @@ async fn rolls(at_the_late_one: bool) {
     let (_, said) = support::request(
         b.addr,
         "POST",
-        "/publish?name=writer",
-        "",
-        r#"{"text":"end","id":"end"}"#,
+        "/rooms/lobby/publish?name=writer",
+        JSON,
+        r#"{"body":"end","id":"end"}"#,
     )
     .unwrap();
     let last: u64 = last(&said).unwrap_or_else(|| panic!("{said}"));
@@ -431,7 +431,7 @@ async fn rolls(at_the_late_one: bool) {
     let mut texts = std::collections::BTreeSet::new();
     let mut after = "&after=1.0".to_owned();
     loop {
-        let path = format!("/history?name=reader&limit=256{after}");
+        let path = format!("/rooms/lobby/history?name=reader&limit=256{after}");
         let (status, page) = support::request(b.addr, "GET", &path, "", "").unwrap();
         assert_eq!(status, 200, "{page}");
         let page: serde_json::Value = serde_json::from_str(&page).unwrap();

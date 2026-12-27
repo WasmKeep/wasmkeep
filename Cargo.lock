@@ -3955,6 +3955,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-postgres",
  "toml",

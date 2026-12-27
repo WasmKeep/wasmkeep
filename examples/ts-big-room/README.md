@@ -4,10 +4,10 @@ A public lobby over the room, pusher, edge, relay and directory classes that a r
 carries ready to deploy ([ADR 0040](../../docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)).
 The room numbers messages and keeps the history; the pusher pulls from it and
 delivers to the edges, so a slow delivery round never holds a publish.
-The front serves a plain HTML page and bundles `@wasmkeep/sdk/room-client`:
-messages, send box, connection state, delivery counters and a button that drops
-the socket. Rejoining always goes through the front and directory; missing
-messages come back over HTTP. No framework or external browser assets.
+The front serves a plain HTML page, and answers the room's three routes with `room.serve`. The page opens the room with
+`openRoom` of `@wasmkeep/sdk/browser`: it shows the last messages, comes back by itself after a lost
+connection, and sends each message once. A button drops the socket to show it. No framework or
+external browser assets.
 
 You write the front alone. Build it, and fetch the two components (`$v` is the version of your
 `wasmkeep`, 0.21.0 or later):
@@ -34,30 +34,17 @@ move before the next round; everything it must keep across a crash (its
 children, relays and scaling operation) is committed durably either way,
 and child positions are never stored.
 
-Open <http://localhost:8080> in two tabs and choose different names. Send a
-message, drop a connection and send another while it reconnects. The message
-list uses text nodes, including for names and message bodies. A failed send
-keeps its id for a retry. A new sign-in starts a new view at the current head.
-Names are public labels, **not authentication**; this example has no accounts,
-presence or private rooms. Add real authorization in the front before exposing
-private content.
+Open <http://localhost:8080> in two browsers and choose different names. Send a message, drop the connection and send another
+while it reconnects: it waits, and goes out once. The page writes text nodes, including for names. The name is in a
+cookie and is a label, **not an account**; in your app, check a session in `who` instead.
 
 `npm run build:starlingmonkey` builds the front as `front-starlingmonkey.wasm`. Both builds run `npm test` first and are picked up
 by CI and `scripts/languages.sh` through their `examples/ts-*/` loop. The browser
 bundle and HTML are embedded in the front; `src/assets.ts` is generated.
 
-The front accepts `GET /join`, `POST /publish`, `GET /history` and `GET /stats`,
-with `?name=<chosen name>`. Publish takes `{ "text": "hello", "id": "retry-id" }`;
-history accepts `after=<epoch>.<number>` and `limit` (1 to 256, the default),
-and answers the JSON the room renders, at most 256 messages and about 64 KiB
-of bodies a page; the browser client halves `limit` after a 5xx and keeps its
-socket. Stats reports the head (from the room)
-and persisted edge/relay counts (from the pusher); it does not claim to expose
-the full ADR's runtime metrics.
-The browser counters show delivered messages, repeated items discarded,
-reconnect attempts, HTTP history requests, void numbers and resets. A reset
-clears the view; void numbers are removed from it. Only 2,000 displayed messages
-are retained.
+`/rooms/lobby/join`, `/rooms/lobby/history` and `/rooms/lobby/publish` are the room's routes, for the name in the cookie or
+in `?name=`; another room is refused ([the front's half](../../docs/designing-for-hot-actors.md#the-fronts-half)). `/stats`
+answers the head and how many edges and relays there are.
 
 Capacity is 150 per edge, with the SDK's normal minute hysteresis. A room grows
 by splitting ranges and closing moved sockets with 4801. Relay fan-out begins
