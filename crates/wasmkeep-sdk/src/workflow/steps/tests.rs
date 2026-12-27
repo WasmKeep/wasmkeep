@@ -17,6 +17,12 @@ fn response((status, body): (u16, Vec<u8>)) -> actors::Response {
     }
 }
 
+fn marked(answer: (u16, Vec<u8>)) -> actors::Response {
+    let mut reply = response(answer);
+    reply.headers = vec![(protocol::HEADER.into(), protocol::limits())];
+    reply
+}
+
 fn next(name: &str, input: &[u8]) -> Next {
     Next {
         name: name.into(),
@@ -186,7 +192,7 @@ fn frame_queue_and_run_limits_have_explicit_outcomes() {
                 after: After::Now,
             },
         ] {
-            let decoded = outcome(Ok(response((200, answer.encode()))));
+            let decoded = outcome(Ok(marked((200, answer.encode()))));
             if size == MAX_BYTES {
                 assert_eq!(decoded, answer);
             } else {
@@ -195,7 +201,7 @@ fn frame_queue_and_run_limits_have_explicit_outcomes() {
         }
     }
     assert!(matches!(
-        outcome(Ok(response((200, b"broken".to_vec())))),
+        outcome(Ok(marked((200, b"broken".to_vec())))),
         Move::Fail(_)
     ));
     let mut run = fresh();
@@ -518,7 +524,7 @@ fn story(die: usize, cancel: bool) -> Vec<String> {
                     assert_eq!(class, "handlers");
                     if path == protocol::DELETE {
                         assert!(ended);
-                        return store::forget(&mut handler, &body).map(response);
+                        return store::forget(&mut handler, &body).map(marked);
                     }
                     assert_eq!(path, protocol::RUN);
                     let work = Step::decode(&body).unwrap();
@@ -581,7 +587,7 @@ fn story(die: usize, cancel: bool) -> Vec<String> {
                         }
                         Ok(Some(m))
                     })
-                    .map(response)
+                    .map(marked)
                 },
             )
             .unwrap();
@@ -652,7 +658,7 @@ fn a_cancel_that_arrives_during_a_call_runs_after_its_save() {
                 clock.set(101);
                 mailbox = Some(Command::Cancel);
                 clock.set(102);
-                Ok(response((200, answer.encode())))
+                Ok(marked((200, answer.encode())))
             },
         )
         .unwrap();
@@ -694,7 +700,7 @@ fn a_lost_handler_answer_is_recovered_from_its_log() {
                 if now == 100 {
                     return Err("answer lost".into());
                 }
-                Ok(response(reply))
+                Ok(marked(reply))
             },
         )
         .unwrap();
@@ -763,7 +769,7 @@ fn start_is_idempotent_during_a_rollout_and_cleanup_waits_for_both_actors() {
             assert_eq!(step.definition, "v1");
             assert_eq!(step.input, b"original");
             assert_eq!(step.key, format!("{ID}-0"));
-            Ok(response((200, Move::Done(vec![]).encode())))
+            Ok(marked((200, Move::Done(vec![]).encode())))
         },
     )
     .unwrap();
@@ -782,7 +788,7 @@ fn start_is_idempotent_during_a_rollout_and_cleanup_waits_for_both_actors() {
         |_, path, body| {
             assert_eq!(path, protocol::DELETE);
             assert_eq!(body, ID.as_bytes());
-            Ok(response((200, vec![])))
+            Ok(marked((200, vec![])))
         },
     )
     .unwrap();
@@ -818,6 +824,20 @@ fn callback_panics_and_errors_roll_back_with_their_reason() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn a_reply_of_a_later_handler_is_asked_for_again() {
+    let done = Move::Done(b"paid".to_vec());
+    let mut reply = marked((200, done.encode()));
+    assert_eq!(outcome(Ok(reply.clone())), done);
+    for body in [done.encode(), b"a later form".to_vec()] {
+        reply.body = body;
+        for headers in [vec![], vec![(protocol::HEADER.into(), "2;input=1".into())]] {
+            reply.headers = headers;
+            assert!(matches!(outcome(Ok(reply.clone())), Move::Retry { .. }));
+        }
+    }
 }
 
 #[test]
@@ -929,7 +949,7 @@ fn a_call_sent_before_a_crash_cannot_arrive_after_cleanup() {
     apply(&mut engine, Command::Cancel, 101, |_, _| unreachable!()).unwrap();
     let deliver = |_: &str, path: &str, body: Vec<u8>| {
         assert_eq!(path, protocol::DELETE);
-        store::forget(&mut handler, &body).map(response)
+        store::forget(&mut handler, &body).map(marked)
     };
     wake(&mut engine, || 25_100, deliver).unwrap();
     assert!(
@@ -957,7 +977,7 @@ fn a_call_sent_before_a_crash_cannot_arrive_after_cleanup() {
     wake(
         &mut engine,
         || 60_101,
-        |_, _, body| store::forget(&mut handler, &body).map(response),
+        |_, _, body| store::forget(&mut handler, &body).map(marked),
     )
     .unwrap();
     assert!(engine.run().is_none());

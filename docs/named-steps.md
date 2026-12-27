@@ -299,7 +299,8 @@ and stops after 1,024 positions.
 Signal 0 means no wait. Signal 1 carries a payload, which can be empty.
 Signal 2 means timeout. A handler refuses trailing fields with `400`
 before doing any work. A new field could change what a payment means.
-Use a new protocol version for new request fields.
+Use a new protocol version, on its own route, for new request fields.
+The version 1 frame never changes.
 
 Every handler reply includes this header once, even on errors and cleanup.
 
@@ -315,7 +316,8 @@ whole key. All three text fields exclude LF and NUL. `input` and
 parameters. Ignore unknown parameters. A future engine must respect
 the limits the handler advertises.
 
-A successful reply has status `200`. Its first field is a text tag.
+A successful reply has status `200` and the version 1 header. Without
+the header the engine retries. Its first field is a text tag.
 
 | Tag | Remaining fields in order |
 | --- | --- |
@@ -333,7 +335,8 @@ statuses. Without the marker the engine retries. Other non-200 answers
 also request a retry.
 
 Cleanup uses a POST to `wasmkeep-steps/v1/delete`. Send `RUN` alone.
-Allow up to 126 bytes for `RUN` to leave room for `-0` in a key. The
+Allow up to 126 bytes for `RUN` to leave room for `-0` in a key. A run
+id that long has no room for position 10. The
 handler deletes its database only if every saved key belongs to that
 exact run. A late delete leaves another run's replies intact.
 

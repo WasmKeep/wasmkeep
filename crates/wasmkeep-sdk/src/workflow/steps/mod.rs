@@ -246,8 +246,10 @@ fn apply(
 fn outcome(answer: Result<actors::Response, String>) -> Move {
     let error = match answer {
         Ok(actors::Response {
-            status: 200, body, ..
-        }) => {
+            status: 200,
+            headers,
+            body,
+        }) if protocol::marked(&headers) => {
             return Move::decode(&body)
                 .unwrap_or_else(|| Move::Fail("invalid or oversized step reply".into()));
         }
@@ -262,6 +264,10 @@ fn outcome(answer: Result<actors::Response, String>) -> Move {
         }
         Ok(actors::Response { status: 404, .. }) => {
             "handler missing for the pinned definition or step".into()
+        }
+        // A later handler did the work and stored a reply that this engine cannot read.
+        Ok(actors::Response { status: 200, .. }) => {
+            "handler answered without the version 1 header".into()
         }
         Ok(actors::Response { status, .. }) => format!("handler answered {status}"),
         Err(_) => "handler call failed".into(),
@@ -330,7 +336,8 @@ fn respond(out: ResponseOutparam, answer: Answer, handler: bool) {
 }
 
 // A refused first request still ran on_init. Leave no empty database.
-// A failed read or any saved row keeps the actor.
+// A failed read or any saved row keeps the actor. Later forms must keep
+// their replies in wasmkeep_step_reply, or this build deletes them.
 fn discard_if_empty(sql: &str) {
     if storage::query(sql, &[]).is_ok_and(|rows| rows.values.is_empty()) {
         storage::delete_self();
