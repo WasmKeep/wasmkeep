@@ -76,6 +76,19 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
         return;
     };
     let mut stop = c.lease_stop.subscribe();
+    // The app's start opens the witness store beside this task, and the check below
+    // can take no time at all: a node that was away for long. Nothing is held
+    // meanwhile, so a start that fails ends this one.
+    let mut known = c.witness_known.subscribe();
+    drop(c);
+    let known = tokio::select! {
+        biased;
+        _ = stop.wait_for(|s| *s) => false,
+        known = known.wait_for(|k| *k) => known.is_ok(),
+    };
+    let Some(c) = cluster.upgrade().filter(|_| known) else {
+        return;
+    };
     let mut lease = NodeLease::new(
         c.control_keys.clone(),
         SystemClock,

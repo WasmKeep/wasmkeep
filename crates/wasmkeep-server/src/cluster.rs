@@ -619,6 +619,9 @@ pub(crate) struct Cluster {
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
+    /// Whether the node's witness store is open, or it opens none: the lease task
+    /// waits for it, since the first lease write destroys what tells an older copy.
+    witness_known: tokio::sync::watch::Sender<bool>,
     /// What the lease that this start replaces says of the node's witness stores,
     /// as the start check read it last ([`Self::compare_witness`]).
     witness_said: std::sync::Mutex<Vec<wasmkeep_cluster::witness::beat::Said>>,
@@ -1287,7 +1290,8 @@ impl Cluster {
         // Writes held by a witness (ADR 0046): the witness answers on the
         // cluster port only, so only a node with one announces the word,
         // unless its configuration withholds it.
-        if !config.withhold_witness && transport.tls.is_some() {
+        let opens_witness = !config.withhold_witness && transport.tls.is_some();
+        if opens_witness {
             membership.set_witness_enabled(true);
         }
         let sealing = Arc::new(sealing::Sealing::new(
@@ -1328,6 +1332,7 @@ impl Cluster {
             .with_report(report_owners_event),
             witness_gate: Mutex::new(None),
             local_witness: std::sync::OnceLock::new(),
+            witness_known: tokio::sync::watch::Sender::new(!opens_witness),
             witness_said: std::sync::Mutex::default(),
             restored_to: std::sync::OnceLock::new(),
             #[cfg(test)]

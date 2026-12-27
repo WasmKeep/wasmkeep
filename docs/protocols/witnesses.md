@@ -131,7 +131,7 @@ the node tells it from the right one by a number, the store's **beat**.
   process is killed. If the disk takes longer than 0.5 s or refuses, the lease is
   written with the number before: it is never late for this.
 - **Comparing.** At an app's start, before the first write of its lease, which would destroy
-  the evidence, the node reads what that lease says. A number for this store above the
+  the evidence, the node opens the store and reads what that lease says. A number for this store above the
   app's own line: the disk is older. A missing file or line is 0. The store answers `503`,
   and draws no number, until every app that it has a line for was compared, or for 20 s
   after it was opened. An app that the node no longer serves is the one case that takes

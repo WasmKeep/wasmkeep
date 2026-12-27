@@ -2564,3 +2564,73 @@ fn a_beat_that_cannot_be_read_stops_the_start() {
     let why = Witness::open_at(dir.path(), "t/shop", None).unwrap_err();
     assert!(why.to_string().contains(&name), "{why}");
 }
+
+/// A node that was away for long has nothing to wait for in its start check, so its
+/// lease task is ahead of the store's opening: the lease it finds stays as it is
+/// until the store was compared with it.
+#[tokio::test(start_paused = true)]
+async fn no_lease_is_written_before_the_store_is_open_and_compared() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState};
+    let dir = tempfile::tempdir().unwrap();
+    let id = Witness::open(dir.path(), "acme/shop").unwrap().id();
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let info = |beat| {
+        let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&store),
+            String::new(),
+        );
+        let m = wasmkeep_cluster::membership::Membership::new(
+            bucket,
+            crate::cluster::SystemClock,
+            "n",
+            "http://n",
+            9_000,
+            1_000,
+        );
+        let m = m.unwrap().with_app("acme/shop");
+        m.set_witness_source(Box::new(move || {
+            let says = Says {
+                beat: Some(beat),
+                ..Says::default()
+            };
+            (Some(id), says)
+        }));
+        m.lease_payload()
+    };
+    let before = NodeLeaseObject {
+        state: NodeState::Fenced,
+        instance: Some("beef".into()),
+        written_at_ms: 1,
+    }
+    .encode_with(&info(9));
+    let key = object_store::path::Path::from("nodes/n");
+    store.put(&key, before.clone().into()).await.unwrap();
+    let floor = object_store::path::Path::from("formats/acme/shop/floor");
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    let this = wasmkeep_cluster::app_format::floor::encode(this);
+    store.put(&floor, this.into()).await.unwrap();
+    let read = async || store.get(&key).await.unwrap().bytes().await.unwrap();
+
+    let mut config =
+        super::super::ClusterConfig::over_one_client("n", "http://n", Arc::clone(&store));
+    config.cluster_tls = Some(super::super::ClusterTlsConfig::new("https://n.test:7443"));
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "acme", "shop");
+    let c = Cluster::new(&config, &root).unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(read().await, before, "written without the store");
+
+    let w = Arc::new(Witness::open_at(dir.path(), "acme/shop", None).unwrap());
+    c.witness_started(&w);
+    for _ in 0..6_000 {
+        if read().await != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(w.id(), id, "the lease said a later change");
+    let now = super::super::NodeInfo::decode(&read().await).unwrap();
+    assert_eq!(now.witness_store, Some(w.id()));
+    assert_eq!(now.witness_says.past, [Said { store: id, beat: 9 }]);
+    assert_eq!(now.witness_says.older, [id]);
+}

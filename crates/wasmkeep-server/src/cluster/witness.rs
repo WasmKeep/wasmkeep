@@ -2199,6 +2199,7 @@ impl Cluster {
             }
             (Some(last.0), last.1.clone())
         }));
+        self.witness_known.send_replace(true);
     }
 
     /// Before each write of this node's lease: [`Witness::beat`].
@@ -2218,6 +2219,11 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let Some(witness) = self.local_witness() else {
+            if self.witness_enabled() {
+                return Err("this node's witness store was closed before its lease was \
+                            written"
+                    .to_owned());
+            }
             let says = Says {
                 past: said,
                 ..Says::default()

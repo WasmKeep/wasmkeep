@@ -1261,6 +1261,11 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
     config.lease = LeaseConfig::new(1_800, 200, 200, 100).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    // Its lease waits for its witness store.
+    let dir = tempfile::tempdir().unwrap();
+    let witness = super::witness::Witness::open_at(dir.path(), "t/default", None).unwrap();
+    let witness = Arc::new(witness);
+    a.witness_started(&witness);
     let tls = Arc::clone(a.tls().unwrap());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while a.published_ms.load(std::sync::atomic::Ordering::Relaxed) == 0 {
