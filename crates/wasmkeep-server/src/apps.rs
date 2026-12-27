@@ -226,6 +226,8 @@ fn stamp_ms(meta: &object_store::ObjectMeta) -> u64 {
 /// Where an app lives in the bucket.
 #[derive(Debug, Clone)]
 pub struct AppRef {
+    recorder: Option<Arc<dyn crate::operator::Recorder>>,
+    recreate_on_deploy: bool,
     store: Arc<dyn ObjectStore>,
     /// `<prefix>apps/<tenant>/<app>/`
     base: String,
@@ -364,6 +366,8 @@ impl AppRef {
         // Counted for the metrics page while `serve` follows the app.
         let store = crate::counted_store::counted(store);
         Self {
+            recorder: None,
+            recreate_on_deploy: false,
             deletes: Arc::clone(&store),
             store,
             base: format!("{prefix}apps/{tenant}/{app}/"),
@@ -372,6 +376,25 @@ impl AppRef {
             app: app.to_owned(),
             writer: None,
             will_record_heads: false,
+        }
+    }
+
+    /// Attach a recorder for one operator deploy. When asked to recreate,
+    /// leave the tombstone in place until the plan has been accepted.
+    #[must_use]
+    pub fn for_operator(
+        mut self,
+        recorder: Arc<dyn crate::operator::Recorder>,
+        recreate: bool,
+    ) -> Self {
+        self.recorder = Some(recorder);
+        self.recreate_on_deploy = recreate;
+        self
+    }
+
+    fn step(&self, step: crate::operator::Step) {
+        if let Some(recorder) = &self.recorder {
+            recorder.step(step);
         }
     }
 
@@ -698,10 +721,12 @@ impl AppRef {
             .map_err(bucket)?;
         // Sent once: a repeat of one that took effect would remove the tombstone of an
         // `app delete` since. Without an answer, `--recreate` run again looks first.
+        self.step(crate::operator::Step::Switching);
         match self.deletes.delete(&self.path(TOMBSTONE)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(bucket(e)),
         }
+        self.step(crate::operator::Step::Recreated);
         self.announce_change().await.map_err(|e| {
             DeployError::Bucket(format!(
                 "{}: created again (its tombstone removed); only the write of the app's change \
@@ -912,7 +937,7 @@ impl AppRef {
     pub async fn announce_change(&self) -> Result<(), DeployError> {
         announce_change(self.store.as_ref(), &self.prefix, &self.tenant, &self.app)
             .await
-            .map_err(bucket)
+            .map_err(|e| bucket(crate::secret_store::bucket_description(&e)))
     }
 
     /// The app's change marker as read now (`None`: absent), for the

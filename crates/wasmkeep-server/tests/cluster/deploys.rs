@@ -1357,6 +1357,10 @@ async fn a_slow_compile_holds_back_no_event_and_no_lease() {
 /// every later read of the tombstone fail (`tombstone_gets` counts them).
 #[derive(Debug, Default)]
 struct AtSwap {
+    deny_end: Option<bool>,
+    lose_answer: bool,
+    switches: Option<tokio::sync::Barrier>,
+    old_tombstone: bool,
     inner: InMemory,
     delete: AtomicBool,
     fail_tombstone: AtomicBool,
@@ -1377,7 +1381,28 @@ impl ObjectStore for AtSwap {
         o: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
         use object_store::ObjectStoreExt as _;
+        if p.as_ref().starts_with("changes/") {
+            assert_eq!(o.mode, object_store::PutMode::Create);
+            if self.deny_end == Some(p.as_ref().ends_with(".end")) {
+                return Err(object_store::Error::PermissionDenied {
+                    path: p.to_string(),
+                    source: "planted-provider-token".into(),
+                });
+            }
+        }
+        if p.as_ref() == "apps/default/shop/current"
+            && let Some(both) = &self.switches
+        {
+            both.wait().await;
+        }
         let put = self.inner.put_opts(p, b, o).await?;
+        if self.lose_answer && p.as_ref() == "apps/default/shop/current" {
+            self.failing.store(true, Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "planted-provider-token".into(),
+            });
+        }
         if p.as_ref() == "apps/default/shop/current"
             && self.fail_tombstone.swap(false, Ordering::SeqCst)
         {
@@ -1412,7 +1437,20 @@ impl ObjectStore for AtSwap {
                 source: "tombstone read refused".into(),
             });
         }
-        self.inner.get_opts(p, o).await
+        if self.lose_answer
+            && self.failing.load(Ordering::SeqCst)
+            && p.as_ref() == "apps/default/shop/current"
+        {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "planted-provider-token".into(),
+            });
+        }
+        let mut got = self.inner.get_opts(p, o).await?;
+        if self.old_tombstone && p.as_ref() == "apps/default/shop/deleted" {
+            got.meta.last_modified -= Duration::from_secs(120);
+        }
+        Ok(got)
     }
     fn delete_stream(
         &self,
@@ -1978,4 +2016,224 @@ async fn a_lost_configuration_is_given_again_and_the_rest_kept() {
         app.rollback(true).await.unwrap().copy_of,
         Some(before.version)
     );
+}
+
+mod changes_recorded {
+    use super::*;
+    use futures_util::TryStreamExt as _;
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cli::changes::{Change, Operation};
+    use wasmkeep_server::apps::{DeleteApp, Deployed, delete_app};
+
+    async fn publish(
+        bucket: &Arc<dyn ObjectStore>,
+        body: &[u8],
+        recreate: bool,
+        accept: bool,
+    ) -> Result<Deployed, String> {
+        let op = if recreate {
+            Operation::Recreate
+        } else {
+            Operation::Deploy
+        };
+        let change = Change::new(bucket, "", Some(("default", "shop")), op, Some("release"));
+        let app = AppRef::new(bucket.clone(), "", "default", "shop")
+            .for_operator(change.clone(), recreate);
+        let result = app
+            .deploy_changes_with(&deploy_runtime(), assets::changes(body), |_| accept)
+            .await
+            .map_err(Into::into);
+        change.finish(&result).await;
+        result.map_err(|e| e.to_string())
+    }
+
+    async fn lines(bucket: &Arc<dyn ObjectStore>) -> Vec<String> {
+        let mut listed = bucket.list(Some(&"changes/default/shop".into()));
+        let mut records = Vec::new();
+        while let Some(key) = listed.try_next().await.unwrap() {
+            let body = bucket
+                .get(&key.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(!text.contains("planted-provider-token"));
+            records.push(text);
+        }
+        records.sort();
+        records
+    }
+
+    #[tokio::test]
+    async fn refused_intent_stops_every_write_but_refused_outcome_keeps_the_switch() {
+        for end in [false, true] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+                deny_end: Some(end),
+                ..Default::default()
+            });
+            let result = publish(&bucket, b"first", false, true).await;
+            if end {
+                let current = result.unwrap().current;
+                let records = lines(&bucket).await;
+                assert_eq!(records.len(), 1);
+                assert!(records[0].contains(&current.version));
+            } else {
+                let why = result.unwrap_err();
+                assert!(why.contains("PutObject") && !why.contains("planted-provider-token"));
+                assert!(bucket.list(None).try_next().await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_intent_stops_the_sealed_object() {
+        use wasmkeep_server::secret_store::SecretStore;
+        use wasmkeep_server::secrets::{SecretSet, SecretsKey};
+        let key = SecretsKey::generate().unwrap();
+        let mut set = SecretSet::default();
+        set.set("cart", "TOKEN", "planted-provider-token").unwrap();
+        for end in [false, true] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+                deny_end: Some(end),
+                ..Default::default()
+            });
+            let change = Change::new(
+                &bucket,
+                "",
+                Some(("default", "shop")),
+                Operation::Reset(set.names()),
+                Some("release"),
+            );
+            let store = SecretStore::new(bucket.clone(), "", "default", "shop")
+                .for_operator(change.clone());
+            let result = store.reset(&key, &set).await.map_err(Into::into);
+            change.finish(&result).await;
+            if end {
+                assert_eq!(result.unwrap(), 1);
+                let current = store
+                    .read_current(std::slice::from_ref(&key))
+                    .await
+                    .unwrap();
+                assert_eq!(current.0, Some(1));
+                let records = lines(&bucket).await;
+                assert_eq!(records.len(), 1);
+                assert!(records[0].contains("secret cart/TOKEN"));
+            } else {
+                let why = result.unwrap_err().to_string();
+                assert!(why.contains("PutObject") && !why.contains("planted-provider-token"));
+                assert!(bucket.list(None).try_next().await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_switch_answer_and_failure_after_switch_have_distinct_outcomes() {
+        for lost in [true, false] {
+            let fault = Arc::new(AtSwap {
+                lose_answer: lost,
+                fail_tombstone: AtomicBool::new(!lost),
+                ..Default::default()
+            });
+            let bucket: Arc<dyn ObjectStore> = fault.clone();
+            let why = publish(&bucket, b"first", false, true).await.unwrap_err();
+            assert!(!why.contains("planted-provider-token"));
+            assert!(
+                fault
+                    .inner
+                    .head(&"apps/default/shop/current".into())
+                    .await
+                    .is_ok()
+            );
+            let records = lines(&bucket).await;
+            assert_eq!(records.len(), 2);
+            let end = records.iter().find(|s| s.contains("outcome ")).unwrap();
+            assert!(
+                end.contains(if lost {
+                    "outcome unknown"
+                } else {
+                    "outcome switched, then failed at delete-check"
+                }),
+                "{end}"
+            );
+            assert!(end.contains("error bucket"));
+        }
+    }
+
+    #[tokio::test]
+    async fn racing_deploys_keep_both_intents_and_pair_the_winner() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            switches: Some(tokio::sync::Barrier::new(2)),
+            ..Default::default()
+        });
+        let (a, b) = tokio::join!(
+            Box::pin(publish(&bucket, b"a", false, true)),
+            Box::pin(publish(&bucket, b"b", false, true))
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let won = a.or(b).unwrap().current.version;
+        let records = lines(&bucket).await;
+        assert_eq!(records.len(), 4);
+        assert_eq!(records.iter().filter(|r| r.contains(&won)).count(), 2);
+        assert!(
+            records
+                .iter()
+                .any(|r| r.contains("outcome ok") && r.contains(&won))
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.contains("error conflict") && !r.contains(&won))
+        );
+    }
+
+    #[tokio::test]
+    async fn deletion_and_recreation_keep_history_and_declining_keeps_the_tombstone() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            old_tombstone: true,
+            ..Default::default()
+        });
+        let first = publish(&bucket, b"first", false, true).await.unwrap();
+        let before = lines(&bucket).await;
+        let ask = DeleteApp {
+            resume: None,
+            wait: Duration::ZERO,
+            force: false,
+            who: "test".into(),
+            late: Duration::ZERO,
+        };
+        delete_app(
+            bucket.clone(),
+            "",
+            "default",
+            "shop",
+            &ask,
+            &mut |_| {},
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(
+            publish(&bucket, b"second", true, false)
+                .await
+                .unwrap_err()
+                .contains("stopped")
+        );
+        assert!(
+            bucket
+                .head(&"apps/default/shop/deleted".into())
+                .await
+                .is_ok()
+        );
+        assert_eq!(lines(&bucket).await, before);
+        let new = publish(&bucket, b"second", true, true).await.unwrap();
+        assert_ne!(new.current.version, first.current.version);
+        assert_eq!(new.current.seq, 1);
+        let records = lines(&bucket).await;
+        assert_eq!(records.len(), 4);
+        assert!(before.iter().all(|old| records.contains(old)));
+        assert!(records.iter().any(|r| r.contains("recreated yes")));
+    }
 }

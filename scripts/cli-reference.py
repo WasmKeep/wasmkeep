@@ -194,7 +194,7 @@ def generate(binary):
     for forbidden in ('/home/', '/Users/'):
         if forbidden in body:
             sys.exit(f'generated page contains {forbidden}: a default depends on the machine')
-    return HEADER + 'Options before the command (`--malloc-arena-max`) apply to every command and are listed once, under `wasmkeep`.\n\n' + body.rstrip() + '\n'
+    return HEADER + 'Global options are listed once under `wasmkeep`. Only commands that record changes use `--operator`.\n\n' + body.rstrip() + '\n'
 
 
 def main():

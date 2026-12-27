@@ -51,6 +51,23 @@ under `probe/`, and refuses to run on a store that ignores them. It asks for [th
 conditions of files](#the-conditions-of-files) there too, and runs without them. `cluster
 diagnose` goes further, and measures what the start check cannot.
 
+### Change history
+
+From 0.25, grant the following rights under the configured bucket prefix
+for [operator changes](changes.md). Scope them to `changes/TENANT/APP/`
+where possible. A node needs none of them to serve an app.
+
+| Role | Rights on history |
+| --- | --- |
+| Deploy, collect assets or change secrets | Create objects with `s3:PutObject` and `If-None-Match: *`. The first create is required. The second saves the result. |
+| Read one app | `s3:ListBucket` for that prefix and `s3:GetObject` on its objects |
+| Read all apps | The same under `changes/`. For cluster changes alone use `changes/_cluster/`. |
+| Remove expired records | Optional `s3:ListBucket` for the scope and `s3:DeleteObject` on its objects |
+
+A writer without list or delete rights leaves expired objects in place.
+Plain write permission can allow replacement. Enforce the create condition
+in the bucket policy if supported. See [operator history](../security.md#operator-history).
+
 ## Running `cluster diagnose`
 
 Run it from a node, or any machine with the nodes' `AWS_*` settings

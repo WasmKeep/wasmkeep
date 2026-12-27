@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
+use wasmkeep_cli::changes::{Change, Operation};
+use wasmkeep_server::operator::{Recorder, Step, Target};
 use wasmkeep_server::secret_store::{self, SecretStore};
 use wasmkeep_server::secrets::{SecretSet, SecretsKey};
 use wasmkeep_server::state_keys::{self, Kept, StateKeyError, StateKeys};
@@ -240,18 +242,50 @@ fn store_for(bucket: &str, tenant: &str, app: &str) -> anyhow::Result<SecretStor
 
 /// After a write: the app deleted meanwhile (ADR 0028) leaves what was
 /// written in the bucket until `app delete` runs again; say so.
-fn deleted_meanwhile(bucket: &str, tenant: &str, app: &str) -> anyhow::Result<()> {
-    let (store, prefix) = crate::open_bucket(bucket)?;
-    crate::refuse_deleted(&store, &prefix, tenant, app).map_err(|e| {
-        anyhow::anyhow!(
-            "{e} (it was deleted while this wrote: run `wasmkeep app delete --app \
+async fn deleted_meanwhile(
+    bucket: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    tenant: &str,
+    app: &str,
+) -> anyhow::Result<()> {
+    crate::refuse_deleted_async(bucket, prefix, tenant, app)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{e} (it was deleted while this wrote: run `wasmkeep app delete --app \
              {tenant}/{app}` again to remove what was written)"
-        )
+            )
+        })
+}
+
+// The secret store starts the record when it knows the conditional
+// write's real sequence. Keep it open through the final check.
+fn mutate<T>(
+    url: &str,
+    (tenant, app): (&str, &str),
+    operation: Operation,
+    operator: Option<&str>,
+    write: impl AsyncFnOnce(&SecretStore, &Change) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let (bucket, prefix) = crate::open_bucket(url)?;
+    let change = Change::new(&bucket, &prefix, Some((tenant, app)), operation, operator);
+    let store =
+        SecretStore::new(Arc::clone(&bucket), &prefix, tenant, app).for_operator(change.clone());
+    runtime()?.block_on(async {
+        crate::refuse_deleted_async(&bucket, &prefix, tenant, app).await?;
+        let result = async {
+            let value = write(&store, &change).await?;
+            tidy(&store).await;
+            change.step(Step::Switched("delete-check"));
+            deleted_meanwhile(&bucket, &prefix, tenant, app).await?;
+            Ok(value)
+        }
+        .await;
+        change.finish(&result).await;
+        result
     })
 }
 
-/// Live nodes serving `tenant/app` that do not read secrets from the
-/// bucket (older versions, which say nothing on heartbeat line 10).
 fn nodes_without_secrets(bucket: &str, tenant: &str, app: &str) -> anyhow::Result<Vec<String>> {
     Ok(readers(bucket, tenant, app)?
         .live()
@@ -506,6 +540,7 @@ fn what_to_do((tenant, app): (&str, &str), why: &StateKeyError, key: &SecretsKey
 /// The keys of a `--finish`.
 #[derive(Clone, Copy)]
 struct Finish<'a> {
+    operator: Option<&'a str>,
     keep: &'a SecretsKey,
     /// Its file, to name.
     file: &'a Path,
@@ -527,8 +562,7 @@ async fn finish(
     let mut unfinished = 0;
     for one in &apps {
         match finish_one(store, prefix, one, keys, now_ms).await {
-            Ok(true) => {}
-            Ok(false) => unfinished += 1,
+            Ok(()) => {}
             Err(e) => {
                 eprintln!("error: {}/{}: {e:#}", one.tenant, one.app);
                 unfinished += 1;
@@ -565,19 +599,15 @@ async fn finish(
     Ok(())
 }
 
-/// Whether nothing is left in the app that another key than `key` opens. What
-/// it had to leave is printed.
+/// Check the upgrade floor and the copies before accepting any work.
 async fn finish_one(
     store: &Arc<dyn object_store::ObjectStore>,
     prefix: &str,
     one: &Visited,
-    Finish {
-        keep: key,
-        file,
-        old,
-    }: Finish<'_>,
+    finish: Finish<'_>,
     now_ms: u64,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
+    let Finish { keep: key, old, .. } = finish;
     let (tenant, app) = (&one.tenant, &one.app);
     // As every other writer: a `wasmkeep` older than the app may not know all
     // that is under the old key.
@@ -596,6 +626,31 @@ async fn finish_one(
             key,
         )?;
     }
+    Change::new(
+        store,
+        prefix,
+        Some((tenant, app)),
+        Operation::FinishRotation,
+        finish.operator,
+    )
+    .run(retire(store, prefix, one, finish, now_ms, keys))
+    .await
+}
+
+async fn retire(
+    store: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    one: &Visited,
+    Finish {
+        keep: key,
+        file,
+        old,
+        ..
+    }: Finish<'_>,
+    now_ms: u64,
+    keys: StateKeys,
+) -> anyhow::Result<()> {
+    let (tenant, app) = (&one.tenant, &one.app);
     let mut finished = true;
     if one.secrets || !one.data_keys {
         let retired = SecretStore::new(Arc::clone(store), prefix, tenant, app)
@@ -664,7 +719,8 @@ async fn finish_one(
              it. Run rotate-key without --finish again"
         );
     }
-    Ok(finished)
+    anyhow::ensure!(finished, "rotation incomplete");
+    Ok(())
 }
 
 /// `e`, with what an operator can do about it.
@@ -736,7 +792,7 @@ fn finish_with_this(data_keys: bool) -> String {
     out
 }
 
-pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
+pub(crate) fn run(command: SecretsCommand, operator: Option<&str>) -> anyhow::Result<()> {
     match command {
         SecretsCommand::NewKey { out } => {
             SecretsKey::generate()?.write_new(&out)?;
@@ -781,43 +837,51 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             check_nodes(&args.app)?;
             let keys = load_keys(&args.app.common.keys)?;
             let (tenant, app) = &args.app.common.app;
-            let store = store_for(&args.app.common.bucket, tenant, app)?;
-            let seq = runtime()?.block_on(async {
-                first_key_is_current(&store, &keys, args.app.nodes_have_new_key).await?;
-                for (scope, names) in changes.names() {
-                    if scope != wasmkeep_server::secrets::CONNECTION_SCOPE {
-                        continue;
-                    }
-                    for name in names {
-                        let Some(url) = changes.connection(&name) else {
+            let seq = mutate(
+                &args.app.common.bucket,
+                (tenant, app),
+                Operation::Set(changes.names()),
+                operator,
+                async |store, change| {
+                    first_key_is_current(store, &keys, args.app.nodes_have_new_key).await?;
+                    for (scope, names) in changes.names() {
+                        if scope != wasmkeep_server::secrets::CONNECTION_SCOPE {
                             continue;
-                        };
-                        if url.starts_with("s3://") || url.starts_with("s3+http://") {
-                            let bucket = &args.app.common.bucket;
-                            let (client, prefix) = wasmkeep_cli::open_bucket_unchecked(bucket)?;
-                            if !wasmkeep_server::connect::check_bucket(
-                                &name,
-                                url,
-                                client,
-                                &prefix,
-                                wasmkeep_cli::bucket_identity(bucket)?,
-                            )
-                            .await?
-                            {
-                                eprintln!(
-                                    "connection {name}: bucket check deferred to serving nodes"
-                                );
+                        }
+                        for name in names {
+                            let Some(url) = changes.connection(&name) else {
+                                continue;
+                            };
+                            if url.starts_with("s3://") || url.starts_with("s3+http://") {
+                                // This check can create the cluster bucket marker.
+                                change
+                                    .before(Target::Other)
+                                    .await
+                                    .map_err(anyhow::Error::msg)?;
+                                let bucket = &args.app.common.bucket;
+                                let (client, prefix) = wasmkeep_cli::open_bucket_unchecked(bucket)?;
+                                if !wasmkeep_server::connect::check_bucket(
+                                    &name,
+                                    url,
+                                    client,
+                                    &prefix,
+                                    wasmkeep_cli::bucket_identity(bucket)?,
+                                )
+                                .await?
+                                {
+                                    eprintln!(
+                                        "connection {name}: bucket check deferred to serving nodes"
+                                    );
+                                }
                             }
                         }
                     }
-                }
-                let seq = store
-                    .change(&keys, &keys[0], |set| set.set_all(&changes))
-                    .await??;
-                tidy(&store).await;
-                anyhow::Ok(seq)
-            })?;
-            deleted_meanwhile(&args.app.common.bucket, tenant, app)?;
+                    let seq = store
+                        .change(&keys, &keys[0], |set| set.set_all(&changes))
+                        .await??;
+                    anyhow::Ok(seq)
+                },
+            )?;
             let count: usize = changes.names().iter().map(|(_, n)| n.len()).sum();
             println!("Set {count} secret(s) for {tenant}/{app}: seq {seq}.");
             Ok(())
@@ -833,21 +897,25 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             };
             // Removing adds no `_front` entry: no front check (ADR 0023);
             // removing the last one is the way out.
-            let store = store_for(&args.app.common.bucket, tenant, app)?;
-            let (seq, removed) = runtime()?.block_on(async {
-                first_key_is_current(&store, &keys, args.app.nodes_have_new_key).await?;
-                let mut removed = 0;
-                let seq = store
-                    .change(&keys, &keys[0], |set| {
-                        removed = args.names.iter().filter(|n| set.unset(scope, n)).count();
-                        Ok::<(), std::convert::Infallible>(())
-                    })
-                    .await?
-                    .unwrap_or_else(|never| match never {});
-                tidy(&store).await;
-                anyhow::Ok((seq, removed))
-            })?;
-            deleted_meanwhile(&args.app.common.bucket, tenant, app)?;
+            let names = vec![(scope.to_owned(), args.names.clone())];
+            let (seq, removed) = mutate(
+                &args.app.common.bucket,
+                (tenant, app),
+                Operation::Unset(names),
+                operator,
+                async |store, _| {
+                    first_key_is_current(store, &keys, args.app.nodes_have_new_key).await?;
+                    let mut removed = 0;
+                    let seq = store
+                        .change(&keys, &keys[0], |set| {
+                            removed = args.names.iter().filter(|n| set.unset(scope, n)).count();
+                            Ok::<(), std::convert::Infallible>(())
+                        })
+                        .await?
+                        .unwrap_or_else(|never| match never {});
+                    anyhow::Ok((seq, removed))
+                },
+            )?;
             println!(
                 "Removed {removed} of {} name(s) from {scope}: seq {seq}.",
                 args.names.len(),
@@ -883,6 +951,7 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             let (store, prefix) = crate::open_bucket(&args.bucket)?;
             let app = args.app.clone();
             let keys = Finish {
+                operator,
                 keep: &new,
                 file: &args.new_key,
                 old: &old,
@@ -907,27 +976,42 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 let keys = [old.clone(), new.clone()];
                 // First, and for a deleted app or one being restored too: a
                 // backup may need them, and nothing but copies is added.
-                let wrapped = if one.data_keys {
-                    rt.block_on(wrap_data_keys(&store, &prefix, (tenant, app), &keys, &new))
-                } else {
-                    Ok(())
-                };
-                if one.data_keys && !one.secrets {
-                    return wrapped;
-                }
-                let one = store_for(&args.bucket, tenant, app)?;
-                // Re-sealing adds no entry: no front check (ADR 0023).
-                let seq = rt.block_on(async {
-                    let seq = one
+                let change = Change::new(
+                    &store,
+                    &prefix,
+                    Some((tenant, app)),
+                    Operation::RotateKey,
+                    operator,
+                );
+                let result = rt.block_on(async {
+                    let wrapped = if one.data_keys {
+                        change
+                            .before(Target::Other)
+                            .await
+                            .map_err(anyhow::Error::msg)?;
+                        wrap_data_keys(&store, &prefix, (tenant, app), &keys, &new).await
+                    } else {
+                        Ok(())
+                    };
+                    if one.data_keys && !one.secrets {
+                        return wrapped;
+                    }
+                    crate::refuse_deleted_async(&store, &prefix, tenant, app).await?;
+                    let secrets = SecretStore::new(Arc::clone(&store), &prefix, tenant, app)
+                        .for_operator(change.clone());
+                    let seq = secrets
                         .change(&keys, &new, |_| Ok::<(), std::convert::Infallible>(()))
                         .await?
                         .unwrap_or_else(|never| match never {});
-                    tidy(&one).await;
-                    anyhow::Ok(seq)
-                })?;
-                deleted_meanwhile(&args.bucket, tenant, app)?;
-                println!("{tenant}/{app}: sealed with key {} at seq {seq}.", new.id());
-                wrapped
+                    tidy(&secrets).await;
+                    change.step(Step::Switched("delete-check"));
+                    deleted_meanwhile(&store, &prefix, tenant, app).await?;
+                    println!("{tenant}/{app}: sealed with key {} at seq {seq}.", new.id());
+                    change.step(Step::Switched("data-keys"));
+                    wrapped
+                });
+                rt.block_on(change.finish(&result));
+                result
             })?;
             println!("{}", finish_with_this(apps.iter().any(|one| one.data_keys)));
             Ok(())
@@ -949,12 +1033,13 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             let set = read_set(&args.from, warn)?;
             set.check_connections()?;
             let (tenant, app) = &args.app;
-            let store = store_for(&args.bucket, tenant, app)?;
-            let seq = runtime()?.block_on(async {
-                let seq = store.reset(&new, &set).await?;
-                tidy(&store).await;
-                anyhow::Ok(seq)
-            })?;
+            let seq = mutate(
+                &args.bucket,
+                (tenant, app),
+                Operation::Reset(set.names()),
+                operator,
+                async |store, _| Ok(store.reset(&new, &set).await?),
+            )?;
             println!(
                 "Reset {tenant}/{app}'s secrets under key {}: seq {seq}.",
                 new.id()

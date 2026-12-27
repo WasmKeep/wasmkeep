@@ -390,7 +390,11 @@ pub(super) fn asset_plan(
 }
 
 /// `wasmkeep deploy`: validate, upload, switch (or roll back).
-pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
+pub(super) fn deploy(
+    args: DeployArgs,
+    operator: Option<&str>,
+    kit: Option<wasmkeep_cli::WatchedBucket>,
+) -> anyhow::Result<()> {
     let project = project::discover(args.project.as_deref(), args.no_project, args.rollback)?;
     anyhow::ensure!(
         project.is_some() || !args.no_build,
@@ -451,33 +455,39 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
     }
     refuse_front_scope(&args)?;
     let (tenant, name) = &app;
-    let (store, prefix) = open_bucket(&args.bucket)?;
-    let app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name)
-        .with_collector_store(wasmkeep_cli::open_bucket_once(&args.bucket)?);
+    let (store, prefix, deletes, change) = match kit {
+        Some(kit) => (kit.store, kit.prefix, kit.once, None),
+        None => {
+            let (store, prefix) = open_bucket(&args.bucket)?;
+            let operation = if args.rollback {
+                Operation::Rollback
+            } else if args.recreate {
+                Operation::Recreate
+            } else if args.replace_lost_version {
+                Operation::ReplaceLostVersion
+            } else {
+                Operation::Deploy
+            };
+            let change = Change::new(&store, &prefix, Some((tenant, name)), operation, operator);
+            (
+                store,
+                prefix,
+                wasmkeep_cli::open_bucket_once(&args.bucket)?,
+                Some(change),
+            )
+        }
+    };
+    let mut app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name)
+        .with_collector_store(deletes);
+    if let Some(change) = &change {
+        app_ref = app_ref.for_operator(change.clone(), args.recreate);
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let named = |e: wasmkeep_server::apps::DeployError| {
-        anyhow::anyhow!(e.to_string().replace("<this bucket>", &args.bucket))
-    };
     let from_file = file_changes.is_some();
-    if args.recreate
-        && rt
-            .block_on(app_ref.recreate(wasmkeep_server::apps::LATE_WRITES))
-            .map_err(named)?
-    {
-        println!("{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew");
-        // The app is there again: a bucket that does not answer this stops nothing.
-        if let Ok(Some(older)) = rt.block_on(app_ref.left_below_the_floor()) {
-            eprintln!(
-                "warning: these nodes had the app before and are of an older version than it takes \
-                 now: {older}. One that still runs does not serve it again until it is upgraded"
-            );
-        }
-    }
-    let deployed = if args.rollback {
+    let result = if args.rollback {
         rt.block_on(app_ref.rollback_lifting(args.allow_reopen, &lift_hold))
-            .map_err(named)?
     } else if let (Some(changes), Some(p)) = (file_changes, &project) {
         let operator = map_operator(&changes);
         // Reads components of either world: the live nodes decide (`wasi3`).
@@ -492,7 +502,6 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             project::print_plan(&shown, tenant, name, diff);
             asset_plan(diff, asset_scan.as_ref(), args.yes)
         }))
-        .map_err(named)?
     } else {
         anyhow::ensure!(
             !(args.actors.is_empty()
@@ -617,8 +626,24 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             print_exposed(operator, diff);
             asset_plan(diff, asset_scan.as_ref(), args.yes)
         }))
-        .map_err(named)?
     };
+    let result = result.map_err(anyhow::Error::from);
+    if let Some(change) = &change {
+        if result.is_err() {
+            rt.block_on(change.finish(&result));
+        }
+        if change.recreated() {
+            println!("{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew");
+            if let Ok(Some(older)) = rt.block_on(app_ref.left_below_the_floor()) {
+                eprintln!(
+                    "warning: these nodes had the app before and are of an older version than it takes \
+                     now: {older}. One that still runs does not serve it again until it is upgraded"
+                );
+            }
+        }
+    }
+    let deployed = result
+        .map_err(|e| anyhow::anyhow!(e.to_string().replace("<this bucket>", &args.bucket)))?;
     // From the file, the plan (and its warnings) was printed before the
     // switch; a deploy that changes nothing says so on its last line.
     let lines = if args.rollback {
@@ -655,15 +680,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
     // done either way: a failure here only leaves them for next time.
     let retention = std::time::Duration::from_secs(args.version_retention_secs);
     // Its deletes through a client that never resends one (#577).
-    let collected = match wasmkeep_cli::open_bucket_once(&args.bucket) {
-        Ok(deletes) => rt.block_on(
-            app_ref
-                .clone()
-                .with_collector_store(deletes)
-                .collect(wasmkeep_server::apps::KEEP_PREVIOUS, retention),
-        ),
-        Err(e) => Err(wasmkeep_server::apps::DeployError::Bucket(format!("{e:#}"))),
-    };
+    let collected = rt.block_on(app_ref.collect(wasmkeep_server::apps::KEEP_PREVIOUS, retention));
     match collected {
         Ok((0, 0)) => {}
         Ok((versions, assets)) => println!(
@@ -672,6 +689,9 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
         Err(e) => {
             eprintln!("warning: collection failed (the next deploy tries again): {e}")
         }
+    }
+    if let Some(change) = change {
+        rt.block_on(change.finish(&Ok(())));
     }
     Ok(())
 }

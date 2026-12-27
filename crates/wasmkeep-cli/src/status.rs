@@ -3147,6 +3147,14 @@ mod discovery_requests {
     async fn reverse_reads_keep_all_status_and_directory_outputs_sorted() {
         use wasmkeep_cluster::membership::Directory;
         let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        // A history beside the old two-field current and format 1 manifest.
+        inner
+            .put(
+                &StorePath::from("changes/t/gone/00000000000000000010-0123456789abcdef"),
+                "unreadable".into(),
+            )
+            .await
+            .unwrap();
         for id in ["a", "b", "c"] {
             for (key, body) in [
                 (

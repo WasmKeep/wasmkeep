@@ -148,6 +148,7 @@ impl AppRef {
                  ({e}): check what `current` names before deploying again"
             ),
             Ok(Some((now, _))) if now.version == version && now.seq == seq => {
+                self.step(crate::operator::Step::Switched("assets-marker"));
                 format!(
                     "`current` already names the new version {version} (seq {seq}): the deploy took effect"
                 )

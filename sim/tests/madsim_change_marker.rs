@@ -331,3 +331,38 @@ fn the_unsafe_marker_rules_are_caught() {
         assert_eq!(bound, breaks, "{broken:?}, first caught at seed {seed}");
     }
 }
+
+/// ADR 0060. A writer dies with an unanswered intent. A follower must
+/// still pick up a switch, even when the writer never sent the marker.
+/// The other writer's marker can arrive on either side of that switch.
+#[test]
+fn an_unanswered_intent_neither_announces_nor_hides_a_switch() {
+    for seed in 0..seeds() {
+        let mut rng = Rng::new(seed);
+        for (switched, announced) in [(false, false), (true, false), (true, true)] {
+            let at = 10_000 + rng.below(20_000);
+            let mut writes = vec![Write {
+                at: 5_000,
+                marker: Some(5_001 + rng.below(30_000)),
+            }];
+            if switched {
+                writes.push(Write {
+                    at,
+                    marker: announced.then_some(at + 1),
+                });
+            }
+            let markers = writes.iter().filter_map(|w| w.marker).collect();
+            let bucket = Bucket {
+                writes,
+                markers,
+                removals: Vec::new(),
+            };
+            let (views, _) = run(&mut rng, &bucket, Broken::None);
+            assert_eq!(check(&bucket, &views), None, "seed {seed}");
+            assert_eq!(
+                views.iter().rev().find_map(|(_, v)| *v),
+                Some(1 + usize::from(switched))
+            );
+        }
+    }
+}

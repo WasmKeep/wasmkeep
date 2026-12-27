@@ -53,6 +53,7 @@
 - [One server (VPS)](deploy/single-node.md)
 - [Three nodes](deploy/three-nodes.md)
 - [Buckets: what WasmKeep needs](deploy/buckets.md)
+- [Who changed an app?](deploy/changes.md)
 - [Before you encrypt an app's state](deploy/encrypted-state.md)
 - [Encrypting an app's state, from start to end](deploy/encrypting-an-app.md)
 - [Load balancer, WAF and routing](deploy/front-door.md)
@@ -256,4 +257,5 @@ are designs, not available capabilities. -->
 - [0056 Storage efficiency: objects and bucket requests (partly shipped; later work planned)](adr/0056-storage-efficiency.md)
 - [0057 Moving running actors by load (shipped in 0.17; off by default)](adr/0057-moving-running-actors-by-load.md)
 - [0058 A restore brings back rows, not the right to act (0.19; sharded maps are a preview)](adr/0058-a-restore-brings-back-rows-not-rights.md)
+- [0060 Operator changes (0.25)](adr/0060-operator-changes.md)
 

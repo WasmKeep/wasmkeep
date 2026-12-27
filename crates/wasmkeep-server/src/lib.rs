@@ -34,6 +34,7 @@ mod local_layout;
 mod logging;
 pub mod map_state;
 pub mod metrics;
+pub mod operator;
 mod own_addresses;
 mod rate_limit;
 mod replica;

@@ -49,7 +49,7 @@ pub struct Contents(BTreeMap<String, Object>);
 /// At which write the node is to die: a segment of an actor's history.
 #[derive(Debug, Clone)]
 pub struct Trap {
-    /// The folder of the actor's history, or of all actors', ending in `/`.
+    /// A history folder ending in `/`, or an exact key for a command test.
     pub folder: String,
     /// How many such writes go by first.
     pub skip: u64,
@@ -196,7 +196,7 @@ impl Server {
             lock(&self.saves).push(key.to_owned());
         }
         let here = |trap: &mut Trap| {
-            let mine = key.strip_prefix(&trap.folder).is_some_and(segment);
+            let mine = key == trap.folder || key.strip_prefix(&trap.folder).is_some_and(segment);
             let now = mine && trap.skip == 0;
             trap.skip -= u64::from(mine && !now);
             now

@@ -12,7 +12,7 @@ For how the flags fit together, see [Running a cluster](../cluster.md),
 [Going to production](../tutorials/going-to-production.md). For what to do when a node refuses to
 start, see [Troubleshooting](../troubleshooting.md).
 
-Options before the command (`--malloc-arena-max`) apply to every command and are listed once, under `wasmkeep`.
+Global options are listed once under `wasmkeep`. Only commands that record changes use `--operator`.
 
 ## `wasmkeep`
 
@@ -22,6 +22,7 @@ Usage: `wasmkeep [OPTIONS] <COMMAND>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--operator <NAME>` |  | Declare who makes a recorded change. |
 | `--malloc-arena-max <MALLOC_ARENA_MAX>` | `cores, clamped to 2..8` | glibc arena cap before threads start; 0 preserves glibc/environment defaults. |
 
 ### `wasmkeep inspect`
@@ -850,6 +851,23 @@ Usage: `wasmkeep new [OPTIONS] --lang <LANG> <DIR>`
 Act on a whole app, through its bucket
 
 Usage: `wasmkeep app [OPTIONS] <COMMAND>`
+
+#### `wasmkeep app changes`
+
+Read operator changes, newest first.
+
+Usage: `wasmkeep app changes [OPTIONS] --bucket <BUCKET> <--app <TENANT/APP>|--all|--cluster>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster, s3://BUCKET[/PREFIX] |
+| `--app <TENANT/APP>` |  | One app, including earlier uses of its name |
+| `--all` |  | Every app, including deleted apps |
+| `--cluster` |  | Only changes outside any app |
+| `--since <TIME>` |  | From this instant, inclusive (RFC 3339 or YYYY-MM-DD in UTC) |
+| `--until <TIME>` |  | Through this instant or UTC day, inclusive |
+| `--json` |  | Print an array of records |
+| `--csv` |  | Print a header and one row per record |
 
 #### `wasmkeep app delete`
 

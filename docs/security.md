@@ -425,6 +425,22 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   so it is refused: the node stays not ready and `serve` exits
   (`wasmkeep_cluster::bucket_check`).
 
+## Operator history
+
+[Change history](deploy/changes.md) records a declared operator. A shared
+bucket key proves no human identity. Anyone with unrestricted bucket keys
+can write anything here, including a false name or a fabricated outcome.
+
+A policy that enforces create only and denies deletion under `changes/`
+preserves existing objects against that writer. It still allows invented
+requests and a false answer beside an unanswered intent. It also prevents
+the command from removing expired records. Give retention to a separate
+role if needed. Keep an independent copy for stronger evidence.
+
+Restrict reads too. App names, machine names, operator names and the names
+of secrets are visible. Keep credentials out of those fields. Values,
+key material, signed links and raw errors have no place in the record.
+
 ## Configuration and secrets
 
 `--env CLASS=FILE` (`NAME=value` files, readable only by the server: on

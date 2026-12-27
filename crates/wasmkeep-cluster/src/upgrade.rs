@@ -188,6 +188,13 @@ const fn row(name: &'static str, since: Minor, rule: Rule, unknown: &'static str
 /// A manifest number inherits the words of those below it; they are
 /// listed highest first, the order a refusal names them in.
 pub const FORMATS: &[Format] = &[
+    // ADR 0060. Only operator commands use this separate prefix.
+    row(
+        "wasmkeep-change 1",
+        m(0, 25),
+        Rule::CliOnly,
+        "later_change_lines_do_not_redefine_known_fields",
+    ),
     // The heartbeat and the node lease: they carry the gates.
     row(
         "wasmkeep-node 3",

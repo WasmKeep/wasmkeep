@@ -221,6 +221,19 @@ async fn a_whole_bucket_under_a_prefix_passes_and_is_counted() {
     assert!(other.to_text().contains("stopped: nothing of a cluster"));
 }
 
+#[tokio::test]
+async fn changes_do_not_count_as_apps_or_actor_history() {
+    let store = whole_bucket().await;
+    let before = check(&store, true).await;
+    for scope in ["acme/shop", "gone/app", "_cluster"] {
+        let key = format!("p/q/changes/{scope}/00000000000000000010-0123456789abcdef");
+        put(&store, &key, b"unreadable".to_vec()).await;
+    }
+    let after = check(&store, true).await;
+    assert!(after.whole(), "{}", after.to_text());
+    assert_eq!(after.to_json()["apps"], before.to_json()["apps"]);
+}
+
 /// The data keys of an app that is not encrypted yet (ADR 0051) are neither a
 /// problem nor another app.
 #[tokio::test]
