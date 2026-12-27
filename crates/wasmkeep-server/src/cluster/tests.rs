@@ -3565,6 +3565,7 @@ async fn a_fenced_node_s_pins_are_not_trusted() {
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
+    config.withhold_witness = true;
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     a.identity().await.unwrap();
     let pin = "ab".repeat(32);
