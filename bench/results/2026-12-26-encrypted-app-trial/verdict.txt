@@ -1,0 +1,33 @@
+valid the cell went to its end: yes: it did
+gate no node stopped by itself: PASS: none
+gate no node refused the app or kept an actor closed: PASS: none
+gate no panic: PASS: none
+valid the actors: yes: 300 made, 300 wanted
+gate `wide-finish` ended with 0: PASS: exit 0
+soak_metric wide/wide-finish/seconds 129 count
+soak_metric wide/wide-finish/memory 32356 KiB
+gate `wide-rotate` ended with 0: PASS: exit 0
+soak_metric wide/wide-rotate/seconds 8 count
+soak_metric wide/wide-rotate/memory 32484 KiB
+gate `wide-finish-refused` ended with 1: PASS: exit 1
+gate `wide-finish-refused` wrote nothing, and says why: PASS: Nothing written
+soak_metric wide/wide-finish-refused/seconds 152 count
+soak_metric wide/wide-finish-refused/memory 32484 KiB
+gate `wide-finish-refused-again` ended with 1: PASS: exit 1
+gate `wide-finish-refused-again` wrote nothing, and says why: PASS: Nothing written
+soak_metric wide/wide-finish-refused-again/seconds 147 count
+soak_metric wide/wide-finish-refused-again/memory 32740 KiB
+gate `verify` ended with 0: PASS: exit 0
+soak_metric wide/verify/seconds 3 count
+soak_metric wide/verify/memory 32872 KiB
+soak_metric wide/pass/actors_per_1000_seconds 0 count
+valid the pass went on: yes: it was over before it was counted
+soak_metric seal/requests/copy 0 count
+soak_metric seal/requests/delete 9 count
+soak_metric seal/requests/get 14694 count
+soak_metric seal/requests/head 38 count
+soak_metric seal/requests/list 2836 count
+soak_metric seal/requests/multipart 3 count
+soak_metric seal/requests/put 3787 count
+soak_metric seal/requests/rename 0 count
+RESULT PASS

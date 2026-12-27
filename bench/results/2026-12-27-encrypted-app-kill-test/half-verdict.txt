@@ -1,0 +1,21 @@
+valid the cell went to its end: yes: it did
+gate no node stopped by itself: PASS: none
+gate no panic: PASS: none
+valid the command was cut between the mark and the line: yes: 0000000000000000 0000000000000000 unused
+gate every node that begins half way refuses the app: PASS: {'a': 4, 'b': 4, 'c': 4}
+gate nothing is acknowledged meanwhile: PASS: 0
+gate the command goes on from there: PASS: exit 0
+gate and the app is served: PASS: 1020 writes
+gate an older line put back shuts the app on every node: PASS: {'b': 30, 'c': 32, 'a': 34}
+gate nothing is acknowledged beside it: PASS: 0
+gate nor by a node that begins: PASS: {'a': 0, 'b': 0, 'c': 0}
+gate with the right line it is served again: PASS: 953 writes
+gate nothing in the clear is written after the line: PASS: 1058 objects since, 0 plain: []
+gate nothing in the clear is written with the older line put back: PASS: 2984 objects since, 0 plain: []
+valid the request was made the first time, and answered the second: yes: {'at_ms': 1798337402637, 'step': 'asked-again', 'put_ms': 1798337387120, 'answers': 3, 'refused': 3, 'calls_before': 1, 'calls_after': 0}
+gate a request that is put back is not made again: PASS: {'at_ms': 1798337402637, 'step': 'asked-again', 'put_ms': 1798337387120, 'answers': 3, 'refused': 3, 'calls_before': 1, 'calls_after': 0}
+gate ledger, bucket after the stop: PASS: 5234 acknowledged, 0 missing, 0 twice
+gate ledgerb, bucket after the stop: PASS: 5224 acknowledged, 0 missing, 0 twice
+gate ledgerh, bucket after the stop: PASS: 5757 acknowledged, 0 missing, 0 twice
+gate `cluster verify --deep` ends with 0: PASS: 0
+RESULT PASS

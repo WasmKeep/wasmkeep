@@ -1,0 +1,118 @@
+valid the cell went to its end: yes: it did
+gate no node stopped by itself: PASS: none
+gate no node refused the app or kept an actor closed: PASS: none
+gate no panic: PASS: none
+valid ledger, the restore of one actor took something away: yes: 7 acknowledged writes were given up by the operator
+gate ledger, one more write through every node: PASS: 30 of 30 acknowledged
+gate ledger answers, bucket at once: PASS: every actor
+gate ledger, bucket at once: PASS: 15462 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledger answers, nodes a: PASS: every actor
+gate ledger, nodes a: PASS: 15462 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledger answers, nodes b: PASS: every actor
+gate ledger, nodes b: PASS: 15462 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledger answers, nodes c: PASS: every actor
+gate ledger, nodes c: PASS: 15462 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledger answers, bucket after the stop: PASS: every actor
+gate ledger, bucket after the stop: PASS: 15492 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledger answers, restored elsewhere with the copy of the key: PASS: every actor
+gate ledger, restored elsewhere with the copy of the key: PASS: 15492 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledger, every write is acknowledged within 120 s: PASS: the longest took 27 s
+soak_metric seal/strict/acked 15469 count
+valid ledgerb, the restore of one actor took something away: yes: 7 acknowledged writes were given up by the operator
+gate ledgerb, one more write through every node: PASS: 30 of 30 acknowledged
+gate ledgerb answers, bucket at once: PASS: every actor
+gate ledgerb, bucket at once: PASS: 15365 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerb answers, nodes a: PASS: every actor
+gate ledgerb, nodes a: PASS: 15365 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerb answers, nodes b: PASS: every actor
+gate ledgerb, nodes b: PASS: 15365 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerb answers, nodes c: PASS: every actor
+gate ledgerb, nodes c: PASS: 15365 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerb answers, bucket after the stop: PASS: every actor
+gate ledgerb, bucket after the stop: PASS: 15395 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerb answers, restored elsewhere with the copy of the key: PASS: every actor
+gate ledgerb, restored elsewhere with the copy of the key: PASS: 15395 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerb, every write is acknowledged within 120 s: PASS: the longest took 31 s
+soak_metric seal/batched/acked 15372 count
+valid ledgerh, the restore of one actor took something away: yes: 8 acknowledged writes were given up by the operator
+gate ledgerh, one more write through every node: PASS: 30 of 30 acknowledged
+gate ledgerh answers, nodes a: PASS: every actor
+gate ledgerh, nodes a: PASS: 16910 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerh answers, nodes b: PASS: every actor
+gate ledgerh, nodes b: PASS: 16910 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerh answers, nodes c: PASS: every actor
+gate ledgerh, nodes c: PASS: 16910 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerh answers, bucket after the stop: PASS: every actor
+gate ledgerh, bucket after the stop: PASS: 16940 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerh answers, restored elsewhere with the copy of the key: PASS: every actor
+gate ledgerh, restored elsewhere with the copy of the key: PASS: 16940 acknowledged, 0 missing, 0 twice, 0 with another number, 0 never sent or given up, 0 holes
+gate ledgerh, every write is acknowledged within 120 s: PASS: the longest took 25 s
+soak_metric seal/peer-held/acked 16918 count
+gate `seal` ended with 0: PASS: exit 0
+soak_metric seal/seal/seconds 26 count
+gate `seal-finish` ended with 0: PASS: exit 0
+soak_metric seal/seal-finish/seconds 170 count
+gate `rotate` ended with 0: PASS: exit 0
+soak_metric seal/rotate/seconds 11 count
+gate `rotate-finish` ended with 0: PASS: exit 0
+soak_metric seal/rotate-finish/seconds 162 count
+gate `actor-restore-ledger` ended with 0: PASS: exit 0
+soak_metric seal/actor-restore-ledger/seconds 19 count
+gate `actor-restore-ledgerb` ended with 0: PASS: exit 0
+soak_metric seal/actor-restore-ledgerb/seconds 44 count
+gate `actor-restore-ledgerh` ended with 0: PASS: exit 0
+soak_metric seal/actor-restore-ledgerh/seconds 23 count
+gate `backup-create` ended with 0: PASS: exit 0
+soak_metric seal/backup-create/seconds 29 count
+gate `backup-restore-in-place` ended with 0: PASS: exit 0
+soak_metric seal/backup-restore-in-place/seconds 165 count
+gate `backup-create-last` ended with 0: PASS: exit 0
+soak_metric seal/backup-create-last/seconds 16 count
+gate `format-elsewhere` ended with 0: PASS: exit 0
+soak_metric seal/format-elsewhere/seconds 0 count
+gate `restore-elsewhere` ended with 0: PASS: exit 0
+soak_metric seal/restore-elsewhere/seconds 19 count
+gate `verify` ended with 0: PASS: exit 0
+soak_metric seal/verify/seconds 13 count
+gate `verify-elsewhere` ended with 0: PASS: exit 0
+soak_metric seal/verify-elsewhere/seconds 7 count
+gate a --finish that comes too early is refused: PASS: exit 1
+valid a node died while each command ran: yes: seal: a, actor-restore-ledger: b, actor-restore-ledgerh: c, seal-finish: c, rotate: b, rotate-finish: a
+valid deaths: yes: 9 by SIGKILL, 9 wanted
+soak_metric seal/pass/seconds 719 count
+soak_metric seal/pass/seconds 889 count
+gate history: nothing is missing or damaged: PASS: []
+gate history: the app takes encrypted objects only, and none under the first key: PASS: {'authentic': True, 'data_key': 1, 'oldest_accepted': 1, 'use': 'sealed-only'}
+gate history: nothing in the clear, or under the key before: PASS: 10425 objects, 0 plain, 0 unreadable, under [1]
+gate history-elsewhere: nothing is missing or damaged: PASS: []
+gate history-elsewhere: the app takes encrypted objects only, and none under the first key: PASS: {'authentic': True, 'data_key': 2, 'oldest_accepted': 1, 'use': 'sealed-only'}
+gate history-elsewhere: nothing in the clear, or under the key before: PASS: 1011 objects, 0 plain, 0 unreadable, under [1]
+valid the scan can find what is in the clear: yes: before: 2979 plain objects, 2946 with a word of the load
+gate nothing in the clear, nor a key, in kill-0220-seal: PASS: 10486 objects read whole, 10425 encrypted, 0 plain, 0 with a word of the load, 0 with a key: []
+soak_metric seal/stored/kill-0220-seal 67603780 bytes
+gate nothing in the clear, nor a key, in kill-0220-sealarchive: PASS: 2393 objects read whole, 2272 encrypted, 0 plain, 0 with a word of the load, 0 with a key: []
+soak_metric seal/stored/kill-0220-sealarchive 17688302 bytes
+gate nothing in the clear, nor a key, in kill-0220-sealelsewhere: PASS: 1032 objects read whole, 1011 encrypted, 0 plain, 0 with a word of the load, 0 with a key: []
+soak_metric seal/stored/kill-0220-sealelsewhere 7872823 bytes
+soak_metric seal/requests/copy 0 count
+soak_metric seal/requests/delete 28898 count
+soak_metric seal/requests/get 141384 count
+soak_metric seal/requests/head 113 count
+soak_metric seal/requests/list 3335 count
+soak_metric seal/requests/multipart 3 count
+soak_metric seal/requests/put 53115 count
+soak_metric seal/requests/rename 0 count
+gate batched, segments to replay: PASS: 69 restores, 0 over 64, at most 63 (ledgerb/a5 on c)
+soak_metric restores/batched/count 69 count
+soak_metric restores/batched/over_64 0 count
+soak_metric restores/batched/slowest 1652466268 ns
+gate peer-held, segments to replay: PASS: 75 restores, 0 over 64, at most 61 (ledgerh/a3 on c)
+soak_metric restores/peer-held/count 75 count
+soak_metric restores/peer-held/over_64 0 count
+soak_metric restores/peer-held/slowest 2053884771 ns
+gate strict, segments to replay: PASS: 69 restores, 0 over 64, at most 59 (ledger/a8 on a)
+soak_metric restores/strict/count 69 count
+soak_metric restores/strict/over_64 0 count
+soak_metric restores/strict/slowest 1275791727 ns
+valid restores in every mode: yes: {'strict': 69, 'batched': 69, 'peer-held': 75}
+RESULT PASS
