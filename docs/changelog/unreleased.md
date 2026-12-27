@@ -12,6 +12,13 @@
 
 ### Added
 
+- [Stream an HTTP answer](../reference/api.md#stream-an-answer) in all six
+  SDKs. Read bytes or complete server-sent events in groups of up to
+  200 ms. A failed read reports the kind, whether the request may have
+  left and how many bytes the host read.
+- The [agent](../../examples/agent) streams each numbered attempt into a
+  big room. It saves the final answer for readers who return later.
+
 - [Outgoing HTTP](../reference/api.md#outgoing-http) reports the failure
   kind and whether this attempt may have been sent. All six SDKs flag
   replies cut at the byte limit. The [shop](../../examples/shop) checks both.

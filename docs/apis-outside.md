@@ -211,15 +211,32 @@ acting on a late notice.
 
 ## Ask a model
 
-Give each question its own actor. The alarm posts the question and saves
-the whole answer. `fetch` gives you the body at the end. It has
-no stream of tokens and no way to resume a reply after a death. A new
-attempt can cost money and produce different text.
+The [agent](../examples/agent) posts a question from an alarm. Its
+[`answer` actor](../examples/agent/src/answer.rs) sends each group of
+words to a [big room](designing-for-hot-actors.md). Join the room before
+posting. Every tab can read along. Fetch the saved text from
+`GET /actor/answer/<id>/result` when the room says `done`.
 
-Check `truncated` before parsing a successful reply. It is true if
-`fetch` stopped at the byte limit without confirming the end. The SDK
-default is 16 MiB. The shop asks for 64 KiB and rejects a cut answer.
-Choose a model and an answer size that fit in one event.
+Give each question a new actor name. A second request to the same actor
+waits behind its alarm. The actor saves its attempt number before it
+calls the model. A dead actor cannot resume a provider's reply. The next
+attempt can cost money and produce different text. Clear the old text
+when a higher attempt arrives. Ignore lower attempts.
+
+Use [`http.open`](reference/api.md#stream-an-answer) to see the status
+and headers first. Ask for server-sent events. The host collects up to
+200 ms of input at a time. It keeps partial lines, characters and events
+between reads. Parse the provider's JSON in the guest. Check the provider's
+end marker before saving the text. A closed socket alone proves little.
+
+The event still ends after 30 s. Waiting counts toward that time.
+Parsing and publishing share the default 50 ms of guest CPU. Choose a
+model and an answer size that fit both limits. Close early to give the
+connection back. The host closes any reader left open at event end.
+
+For a whole reply use `fetch` and check `truncated` before parsing.
+The SDK default is 16 MiB. The shop asks for 64 KiB and rejects a cut
+answer.
 
 ## Test the gap between charge and save
 

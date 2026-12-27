@@ -940,6 +940,131 @@ fn advance(state: &mut State, url: &str, limit: usize) {
     }
 }
 
+use crate::front::bindings::wasmkeep::actor::http_stream as stream;
+pub use stream::ServerEvent;
+
+/// A failed open or read. The byte count includes incomplete events.
+#[derive(Debug)]
+pub struct StreamError {
+    pub kind: FetchKind,
+    pub sent: Sent,
+    pub bytes_read: u32,
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?} after {} bytes (sent {:?})",
+            self.kind, self.bytes_read, self.sent
+        )
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+impl From<stream::Failure> for StreamError {
+    fn from(error: stream::Failure) -> Self {
+        use stream::Kind::*;
+        Self {
+            kind: match error.kind {
+                NotAllowed => FetchKind::NotAllowed,
+                Unavailable => FetchKind::Unavailable,
+                Timeout => FetchKind::Timeout,
+                UnknownOutcome => FetchKind::UnknownOutcome,
+                InvalidRequest => FetchKind::InvalidRequest,
+                TooLarge => FetchKind::TooLarge,
+            },
+            sent: match error.sent {
+                stream::Sent::No => Sent::No,
+                stream::Sent::Maybe => Sent::Maybe,
+            },
+            bytes_read: error.bytes_read,
+        }
+    }
+}
+
+/// A response head and a reader owned by this event. Drop to close early.
+#[derive(Debug)]
+pub struct Answer {
+    pub status: u16,
+    pub headers: crate::headers::Headers,
+    handle: Option<u64>,
+}
+
+/// Wait for the head. Zero selects 10 seconds per wait and 16 MiB total.
+/// Choose either [Answer::read] or [Answer::events] for the whole body.
+pub fn open(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: std::time::Duration,
+    limit: usize,
+) -> Result<Answer, StreamError> {
+    let headers: Vec<_> = headers
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let ms = if timeout.is_zero() {
+        0
+    } else {
+        u32::try_from(timeout.as_millis().max(1)).unwrap_or(u32::MAX)
+    };
+    let head = stream::open(
+        method,
+        url,
+        &headers,
+        body,
+        ms,
+        u32::try_from(limit).unwrap_or(u32::MAX),
+    )?;
+    Ok(Answer {
+        status: head.status,
+        headers: head.headers.into(),
+        handle: Some(head.handle),
+    })
+}
+
+impl Answer {
+    fn next_batch<T>(
+        &mut self,
+        read: impl FnOnce(u64) -> Result<Option<T>, stream::Failure>,
+    ) -> Result<Option<T>, StreamError> {
+        let Some(handle) = self.handle else {
+            return Ok(None);
+        };
+        let result = read(handle);
+        if !matches!(result, Ok(Some(_))) {
+            self.handle = None;
+        }
+        Ok(result?)
+    }
+
+    /// Up to 200 ms of bytes. An empty batch means idle. None means EOF.
+    pub fn read(&mut self) -> Result<Option<Vec<u8>>, StreamError> {
+        self.next_batch(stream::read)
+    }
+
+    /// One batch of complete events. The same idle and EOF rules apply.
+    pub fn events(&mut self) -> Result<Option<Vec<ServerEvent>>, StreamError> {
+        self.next_batch(stream::events)
+    }
+
+    /// Discard the unread body.
+    pub fn close(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            stream::close(handle);
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{NoBody, body_completed, read_checked};

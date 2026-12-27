@@ -18,6 +18,7 @@
 // /mysql/..., /redis/... and /nats/... the connectors' questions (pg.ts, ...),
 // and /room/... a big room's (room.ts).
 
+import * as streams from "@wasmkeep/sdk/http-stream";
 import { defineActor, http, storage } from "@wasmkeep/sdk";
 import * as mysql from "./mysql";
 import * as nats from "./nats";
@@ -70,6 +71,25 @@ export default defineActor({
     if (path === "/count") return String(++count);
     if (path === "/large") return new Uint8Array(16 * 1024 * 1024);
     if (path === "/throw") throw { message: "refused", token: "secret-token-1234" };
+    if (path === "/stream") {
+      const url = params(req.path, "url")[0];
+      try {
+        const r = streams.open(url, { timeoutMs: 350, limit: 4096 });
+        try {
+          if (url.endsWith("/events")) {
+            let text = `${r.status}:${r.headers.get("x-test")}:`;
+            for (const e of r.events()) text += `${e.event}|${e.data}|${e.id}|${e.retry};`;
+            return text;
+          }
+          let length = 0;
+          for (let b; (b = r.read()); ) length += b.length;
+          return String(length);
+        } finally { r.close(); }
+      } catch (err) {
+        const e = err as streams.StreamError;
+        return `${e.kind} ${e.sent} ${e.bytesRead}`;
+      }
+    }
     if (path === "/fetch") {
       const send = Number(params(req.path, "send")[0] ?? "0");
       const r = request(send, params(req.path, "url")[0] ?? "");

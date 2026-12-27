@@ -21,6 +21,8 @@
 //! The sender follows `wasmtime_wasi_http::default_send_request` (Apache-2.0)
 //! for everything after the connection.
 
+pub(crate) mod http_stream;
+
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -564,6 +566,7 @@ pub(crate) fn guest_wasi_builder() -> wasmtime_wasi::WasiCtxBuilder {
 /// long as the actor stays resident.
 #[derive(Debug, Clone)]
 pub struct EgressHooks {
+    readers: Arc<Mutex<http_stream::Readers>>,
     pub(crate) replica_stop: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
     policy: Arc<EgressPolicy>,
     requests: Arc<tokio::sync::Semaphore>,
@@ -650,6 +653,7 @@ impl EgressHooks {
     pub fn new(policy: Arc<EgressPolicy>) -> Self {
         Self {
             policy,
+            readers: Arc::default(),
             replica_stop: None,
             requests: Arc::new(tokio::sync::Semaphore::new(PER_ACTOR_REQUESTS)),
             lookups: Arc::new(tokio::sync::Semaphore::new(PER_ACTOR_LOOKUPS)),
@@ -669,6 +673,10 @@ impl EgressHooks {
         // refused for permits that only look held. The connections close
         // as soon as their workers run, woken by the same end, so a
         // socket can briefly outlive its permit.
+        self.readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let held = std::mem::take(&mut open_requests(&self.open).held);
         self.events.send_modify(|n| *n = n.wrapping_add(1));
         drop(held);
@@ -688,6 +696,17 @@ impl EgressHooks {
         async move {
             let _ = events.wait_for(|n| *n != event).await;
         }
+    }
+
+    fn reserve(&self) -> Result<OpenRequest, tokio::sync::TryAcquireError> {
+        Arc::clone(&self.requests)
+            .try_acquire_owned()
+            .and_then(|mine| {
+                let app = Arc::clone(&self.policy.app.requests).try_acquire_owned()?;
+                let node = Arc::clone(&self.policy.limits.requests).try_acquire_owned()?;
+                Ok((mine, app, node))
+            })
+            .map(|permits| self.open(permits))
     }
 
     /// Records `permits` as held by a request open in this event.
@@ -755,14 +774,7 @@ impl WasiHttpHooks for EgressHooks {
         // that order, or the request fails at once; they are held until the
         // connection is done (the response body read or dropped, or the
         // event over), not just until the response head arrives.
-        let open = Arc::clone(&self.requests)
-            .try_acquire_owned()
-            .and_then(|mine| {
-                let app = Arc::clone(&policy.app.requests).try_acquire_owned()?;
-                let node = Arc::clone(&policy.limits.requests).try_acquire_owned()?;
-                Ok((mine, app, node))
-            })
-            .map(|permits| self.open(permits));
+        let open = self.reserve();
         let lookups = Arc::clone(&self.lookups);
         let sent_in = self.sent_in();
         // Both the wait for the head and the connection's worker end with

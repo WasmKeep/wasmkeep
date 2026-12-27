@@ -1,3 +1,6 @@
+//! The answer class streams into a big room from an alarm. See answer.rs.
+//! The conversation class keeps its tool calls and reminders.
+//!
 //! An AI agent: one actor per conversation (`/actor/agent/<conversation>`).
 //!
 //! - `POST /message` with a text body: the message joins the history, the
@@ -22,6 +25,8 @@
 //! (one with a tool round), within a 25 s budget, and every step is stored
 //! before the next call, so a cut turn leaves a history the next message
 //! continues from.
+
+mod answer;
 
 use std::time::Duration;
 
@@ -446,6 +451,9 @@ fn turn(text: &str) -> Result<String, Failure> {
 
 impl Actor for Agent {
     fn on_init() -> Result<(), String> {
+        if answer::here() {
+            return answer::init();
+        }
         for sql in [
             "CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY,
@@ -470,6 +478,9 @@ impl Actor for Agent {
     /// Delivers every due reminder. Delivered at least once: a retry after
     /// the commit finds nothing left to deliver.
     fn on_alarm() -> Result<(), String> {
+        if answer::here() {
+            return answer::alarm();
+        }
         let deliver = || -> Result<Vec<Json>, Failure> {
             storage::exec("BEGIN", &[])?;
             let due = storage::query(
@@ -499,6 +510,9 @@ impl Actor for Agent {
     }
 
     fn on_websocket_open(_conn: u64, _path: String) -> Result<(), String> {
+        if answer::here() {
+            return Err("join the room".into());
+        }
         Ok(())
     }
 
@@ -521,6 +535,9 @@ impl Actor for Agent {
 
 impl http::Guest for Agent {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
+        if answer::here() {
+            return answer::handle(&request, out);
+        }
         let path = request.path_with_query().unwrap_or_default();
         let path = path.split('?').next().unwrap_or("/").to_owned();
         match (request.method(), path.as_str()) {

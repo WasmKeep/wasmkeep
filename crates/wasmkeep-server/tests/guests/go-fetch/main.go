@@ -18,6 +18,8 @@
 package main
 
 import (
+	"fmt"
+	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -43,8 +45,55 @@ func init() {
 	})
 }
 
+func stream(url string) string {
+	r, err := wasmkeep.Open(url, wasmkeep.FetchOptions{Timeout: 350 * time.Millisecond, Limit: 4096})
+	if err == nil {
+		defer r.Close()
+		if strings.HasSuffix(url, "/events") {
+			text := fmt.Sprintf("%d:", r.Status)
+			for _, h := range r.Headers {
+				if h[0] == "x-test" {
+					text += h[1] + ":"
+				}
+			}
+			for {
+				batch, e := r.Events()
+				if e == io.EOF {
+					return text
+				}
+				if e != nil {
+					err = e
+					break
+				}
+				for _, event := range batch {
+					text += fmt.Sprintf("%s|%s|%s|%d;", event.Event, event.Data, event.ID, *event.Retry)
+				}
+			}
+		} else {
+			n := 0
+			for {
+				b, e := r.Read()
+				if e == io.EOF {
+					return strconv.Itoa(n)
+				}
+				if e != nil {
+					err = e
+					break
+				}
+				n += len(b)
+			}
+		}
+	}
+	f := err.(*wasmkeep.StreamError)
+	return fmt.Sprintf("%s %s %d", f.Kind, f.Sent, f.BytesRead)
+}
+
 func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	path, query, _ := strings.Cut(req.Path, "?")
+	if path == "/stream" {
+		q, _ := url.ParseQuery(query)
+		return wasmkeep.Text(200, stream(q.Get("url")))
+	}
 	if route, ok := strings.CutPrefix(path, "/sdk/"); ok {
 		return script(req, route, strings.TrimPrefix(query, "url="))
 	}

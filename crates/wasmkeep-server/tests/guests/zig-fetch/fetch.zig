@@ -100,6 +100,11 @@ fn line(r: *const wk.Fetched) void {
     put(r.body());
 }
 
+fn failedStream() wk.Response {
+    const e = wk.lastStreamError().?;
+    return wk.reply(200, "{s} {s} {d}", .{ e.kind, e.sent, e.bytes_read });
+}
+
 pub fn fetch(req: *wk.Request) !wk.Response {
     out_len = 0;
     decoded_count = 0;
@@ -120,6 +125,24 @@ pub fn fetch(req: *wk.Request) !wk.Response {
     if (std.mem.cutPrefix(u8, path, "/room/")) |question| return room.answer(question, query);
     if (files.serve(req, path, query)) |r| return r;
     if (!std.mem.eql(u8, req.method, "GET")) return wk.reply(404, "GET /fetch?url=...\n", .{});
+    if (std.mem.eql(u8, path, "/stream")) {
+        var url: [1][:0]const u8 = .{""};
+        _ = params(query, "url", &url);
+        var r = wk.open(url[0].ptr, .{ .timeout_ms = 350, .limit = 4096 }) catch return failedStream();
+        defer r.deinit();
+        if (std.mem.endsWith(u8, url[0], "/events")) {
+            var buf: [128]u8 = undefined;
+            put(try std.fmt.bufPrint(&buf, "{d}:{s}:", .{ r.status(), r.header("x-test") orelse "" }));
+            while (r.events() catch return failedStream()) |group| {
+                var batch = group;
+                while (batch.next()) |e| put(try std.fmt.bufPrint(&buf, "{s}|{s}|{s}|{d};", .{ e.event, e.data, e.id, e.retry orelse 0 }));
+            }
+            return wk.replyBytes(200, null, out_buf[0..out_len]);
+        }
+        var n: usize = 0;
+        while (r.read() catch return failedStream()) |b| n += b.len;
+        return wk.reply(200, "{d}", .{n});
+    }
     if (std.mem.eql(u8, path, "/fetch")) {
         var url: [1][:0]const u8 = .{""};
         var send: [1][:0]const u8 = .{"0"};

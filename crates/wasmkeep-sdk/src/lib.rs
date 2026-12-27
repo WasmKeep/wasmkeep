@@ -60,6 +60,7 @@ pub mod bindings {
             "wasmkeep:actor/env@0.2.0": crate::front::env,
             "wasmkeep:actor/types@0.2.0": crate::front::bindings::wasmkeep::actor::types,
             "wasmkeep:actor/webhook@0.2.0": crate::front::bindings::wasmkeep::actor::webhook,
+            "wasmkeep:actor/http-stream@0.2.0": crate::front::bindings::wasmkeep::actor::http_stream,
             "wasmkeep:actor/blobs@0.2.0": crate::front::bindings::wasmkeep::actor::blobs,
             "wasmkeep:connect/types@0.1.0": crate::front::bindings::wasmkeep::connect::types,
             "wasmkeep:connect/postgres@0.1.0": crate::front::bindings::wasmkeep::connect::postgres,

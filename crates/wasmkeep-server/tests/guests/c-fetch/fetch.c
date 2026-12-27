@@ -144,7 +144,43 @@ wk_response wk_fetch(wk_request *req) {
   if (strcmp(req->method, "GET") != 0) return wk_reply(404, "GET /fetch?url=...\n");
   text out = {0};
   put(&out, "", 0);
-  if (path_len == 6 && strncmp(req->path, "/fetch", 6) == 0) {
+  if (path_len == 7 && strncmp(req->path, "/stream", 7) == 0) {
+    char *url[1] = {0};
+    params(query, "url", url, 1);
+    wk_http_stream s;
+    wk_http_request r = {.url = url[0], .timeout_ms = 350, .limit = 4096};
+    char buf[128];
+    if (wk_http_open(&r, &s)) {
+      if (url[0] && strstr(url[0], "/events")) {
+        snprintf(buf, sizeof buf, "%u:%s:", s.head.status, wk_http_header(&s.head, "x-test"));
+        put(&out, buf, strlen(buf));
+        while (wk_http_events(&s) && !s.done) {
+          for (size_t i = 0; i < s.count; i++) {
+            wk_server_event e = s.events[i];
+            put(&out, e.event.ptr, e.event.len);
+            put(&out, "|", 1);
+            put(&out, e.data.ptr, e.data.len);
+            put(&out, "|", 1);
+            put(&out, e.id.ptr, e.id.len);
+            snprintf(buf, sizeof buf, "|%u;", e.retry);
+            put(&out, buf, strlen(buf));
+          }
+        }
+      } else {
+        size_t n = 0;
+        while (wk_http_read(&s) && !s.done) n += s.bytes.len;
+        snprintf(buf, sizeof buf, "%zu", n);
+        put(&out, buf, strlen(buf));
+      }
+    }
+    if (s.kind) {
+      out.len = 0;
+      snprintf(buf, sizeof buf, "%s %s %u", s.kind, s.sent, s.bytes_read);
+      put(&out, buf, strlen(buf));
+    }
+    wk_http_stream_free(&s);
+    free(url[0]);
+  } else if (path_len == 6 && strncmp(req->path, "/fetch", 6) == 0) {
     char *url[1] = {0}, *send[1] = {0};
     params(query, "url", url, 1);
     params(query, "send", send, 1);

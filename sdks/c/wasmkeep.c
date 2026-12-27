@@ -2059,3 +2059,102 @@ void wk_http_response_free(wk_http_response *response) {
   free((char *)response->error);
   *response = (wk_http_response){0};
 }
+
+static bool stream_failure(wk_http_stream *s, wasmkeep_actor_http_stream_failure_t f) {
+  static const char *const kinds[] = {
+    "not-allowed", "unavailable", "timeout", "unknown-outcome", "invalid-request", "too-large"
+  };
+  s->kind = kinds[f.kind];
+  s->sent = f.sent == WASMKEEP_ACTOR_HTTP_STREAM_SENT_NO ? "no" : "maybe";
+  s->bytes_read = f.bytes_read;
+  s->done = true;
+  fail_with("fetch", s->kind);
+  return false;
+}
+
+bool wk_http_open(const wk_http_request *request, wk_http_stream *s) {
+  *s = (wk_http_stream){0};
+  actor_string_t method = str(request->method ? request->method : "GET");
+  actor_string_t url = str(request->url ? request->url : "");
+  actor_list_tuple2_string_string_t pairs = {
+    header_pairs(request->headers, request->header_count), request->headers ? request->header_count : 0
+  };
+  actor_list_u8_t body = {(uint8_t *)request->body, request->body ? request->body_len : 0};
+  wasmkeep_actor_http_stream_head_t head;
+  wasmkeep_actor_http_stream_failure_t f;
+  bool ok = wasmkeep_actor_http_stream_open(&method, &url, &pairs, &body, request->timeout_ms,
+                                            request->limit, &head, &f);
+  free(pairs.ptr);
+  if (!ok) return stream_failure(s, f);
+  s->handle = head.handle;
+  wk_header *headers = calloc(head.headers.len, sizeof *headers);
+  if (!headers && head.headers.len) abort();
+  for (size_t i = 0; i < head.headers.len; i++) {
+    headers[i].name = dup_str(&head.headers.ptr[i].f0);
+    headers[i].value = dup_str(&head.headers.ptr[i].f1);
+  }
+  s->head = (wk_http_response){.ok = true, .status = head.status,
+                              .headers = headers, .header_count = head.headers.len};
+  wasmkeep_actor_http_stream_head_free(&head);
+  return true;
+}
+
+static void stream_clear(wk_http_stream *s) {
+  if (s->batch) {
+    wasmkeep_actor_http_stream_list_server_event_t batch = {s->batch, s->count};
+    wasmkeep_actor_http_stream_list_server_event_free(&batch);
+  }
+  free((void *)s->events);
+  if (s->bytes.len) free((void *)s->bytes.ptr);
+  s->events = NULL;
+  s->count = 0;
+  s->batch = NULL;
+  s->bytes = (wk_bytes){0};
+}
+
+bool wk_http_read(wk_http_stream *s) {
+  stream_clear(s);
+  if (s->done) return true;
+  actor_option_list_u8_t result;
+  wasmkeep_actor_http_stream_failure_t f;
+  if (!wasmkeep_actor_http_stream_read(s->handle, &result, &f)) return stream_failure(s, f);
+  s->done = !result.is_some;
+  if (!s->done) s->bytes = (wk_bytes){(const char *)result.val.ptr, result.val.len};
+  return true;
+}
+
+static wk_bytes event_text(actor_string_t field) {
+  return (wk_bytes){(const char *)field.ptr, field.len};
+}
+
+bool wk_http_events(wk_http_stream *s) {
+  stream_clear(s);
+  if (s->done) return true;
+  wasmkeep_actor_http_stream_option_list_server_event_t result;
+  wasmkeep_actor_http_stream_failure_t f;
+  if (!wasmkeep_actor_http_stream_events(s->handle, &result, &f)) return stream_failure(s, f);
+  s->done = !result.is_some;
+  if (s->done || !result.val.len) return true;
+  s->batch = result.val.ptr;
+  s->count = result.val.len;
+  wk_server_event *events = calloc(s->count, sizeof *events);
+  if (!events) abort();
+  for (size_t i = 0; i < s->count; i++) {
+    wasmkeep_actor_http_stream_server_event_t *e = &result.val.ptr[i];
+    events[i] = (wk_server_event){event_text(e->event), event_text(e->data), event_text(e->id),
+                                  e->retry.is_some, e->retry.is_some ? e->retry.val : 0};
+  }
+  s->events = events;
+  return true;
+}
+
+void wk_http_close(wk_http_stream *s) {
+  if (!s->done) wasmkeep_actor_http_stream_close(s->handle);
+  s->done = true;
+}
+
+void wk_http_stream_free(wk_http_stream *s) {
+  wk_http_close(s);
+  stream_clear(s);
+  wk_http_response_free(&s->head);
+}

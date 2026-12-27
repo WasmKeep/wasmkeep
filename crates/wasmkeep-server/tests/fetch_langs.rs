@@ -31,6 +31,8 @@ use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
 mod guests;
 #[path = "support/skips.rs"]
 mod skips;
+#[path = "support/stream_vectors.rs"]
+mod stream_vectors;
 
 fn rust_guest() -> Vec<u8> {
     guests::build_guest("tests/guests/test-actor", "test_actor")
@@ -125,6 +127,18 @@ async fn server_counting() -> (SocketAddr, Arc<InFlight>) {
                 let open = flight.now.fetch_add(1, Ordering::SeqCst) + 1;
                 flight.peak.fetch_max(open, Ordering::SeqCst);
                 let reply = match path.as_str() {
+                    "/events" => {
+                        let _ = tcp
+                            .write_all(
+                                b"HTTP/1.1 203 OK\r\nX-Test: yes\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        for piece in stream_vectors::PIECES {
+                            let _ = tcp.write_all(piece).await;
+                            tokio::time::sleep(Duration::from_millis(215)).await;
+                        }
+                        Vec::new()
+                    }
                     "/slow" => {
                         tokio::time::sleep(SLOW).await;
                         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow"
@@ -507,6 +521,27 @@ async fn check_batches(lang: &str, wasm: &[u8]) {
         ("ftp://example.com/".into(), "invalidrequest no"),
     ] {
         assert_eq!(outcome(addr, &url, 0).await, want, "{lang}: {url}");
+    }
+    for (url, want) in [
+        ("http://127.0.0.1:25/", "notallowed no 0"),
+        ("ftp://example.com/", "invalidrequest no 0"),
+    ] {
+        let got = get_from_guest(addr, &format!("/stream?url={}", encode(url)))
+            .await
+            .0;
+        assert_eq!(got.trim().replace('-', ""), want, "{lang}: {url}");
+    }
+    for (path, want) in [
+        ("events", format!("203:yes:{}", stream_vectors::EXPECTED)),
+        ("ok", "5".into()),
+        ("exact", "4096".into()),
+        ("short", "unknownoutcome maybe 3".into()),
+        ("big", "toolarge maybe 4096".into()),
+        ("slow-body", "timeout maybe 0".into()),
+    ] {
+        let url = encode(&format!("http://{server}/{path}"));
+        let got = get_from_guest(addr, &format!("/stream?url={url}")).await.0;
+        assert_eq!(got.trim().replace('-', ""), want, "{lang}: {path}");
     }
     let closed = REFUSING;
     let batch = vec![

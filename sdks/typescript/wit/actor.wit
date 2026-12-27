@@ -283,6 +283,37 @@ interface env {
     get: func(name: string) -> option<string>;
 }
 
+/// Read an outbound answer during this event. Choose bytes or events once.
+interface http-stream {
+    enum kind { not-allowed, unavailable, timeout, unknown-outcome, invalid-request, too-large }
+    enum sent { no, maybe }
+    record failure {
+        kind: kind,
+        sent: sent,
+        /// Body bytes consumed, including partial events.
+        bytes-read: u32,
+    }
+    record head {
+        handle: u64,
+        status: u16,
+        headers: list<tuple<string, string>>,
+    }
+    record server-event {
+        event: string,
+        data: string,
+        id: string,
+        retry: option<u32>,
+    }
+    /// Zero selects 10 seconds per wait and 16 MiB total. The limit can only be lowered.
+    open: func(method: string, url: string, headers: list<tuple<string, string>>, body: list<u8>, timeout-ms: u32, limit: u32) -> result<head, failure>;
+    /// Collect up to 200 ms or 64 KiB. An empty list is idle. None ends the stream.
+    read: func(handle: u64) -> result<option<list<u8>>, failure>;
+    /// Same wait. Return whole events. A block over 64 KiB fails with too-large.
+    events: func(handle: u64) -> result<option<list<server-event>>, failure>;
+    /// Release the connection and discard any unread data. Safe to repeat.
+    close: func(handle: u64);
+}
+
 /// Authenticate a webhook before parsing its body. Actors and fronts can
 /// use this interface. It keeps no record of earlier deliveries.
 interface webhook {
@@ -513,6 +544,7 @@ world actor-base {
 world actor-core {
     include actor-base;
     import webhook;
+    import http-stream;
     import blobs;
     import wasmkeep:connect/postgres@0.1.0;
     import wasmkeep:connect/redis@0.1.0;
@@ -643,6 +675,7 @@ world front-base {
 world front-core {
     include front-base;
     import webhook;
+    import http-stream;
     import blobs;
     import wasmkeep:connect/postgres@0.1.0;
     import wasmkeep:connect/redis@0.1.0;

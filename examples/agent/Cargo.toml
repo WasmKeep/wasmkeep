@@ -25,3 +25,8 @@ opt-level = "s"
 strip = true
 lto = true
 codegen-units = 1
+
+[[example]]
+name = "rooms"
+path = "src/rooms.rs"
+crate-type = ["cdylib"]

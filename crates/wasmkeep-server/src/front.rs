@@ -83,6 +83,7 @@ struct FrontHost {
 
 crate::blobs::host::impl_blobs_host!(FrontHost);
 crate::webhook::impl_webhook_host!(FrontHost);
+crate::egress::http_stream::impl_http_stream_host!(FrontHost);
 crate::connect::pg_tx::impl_pg_transactions_host!(FrontHost);
 
 impl crate::connect::pg_tx::TxHost for FrontHost {
@@ -731,6 +732,11 @@ impl FrontVersion {
                 &mut linker,
                 get,
             )
+            .map_err(Error::linker)?;
+            wasmkeep_wit::wasmkeep::actor::http_stream::add_to_linker::<
+                FrontHost,
+                HasSelf<FrontHost>,
+            >(&mut linker, get)
             .map_err(Error::linker)?;
             blobs::add_to_linker::<FrontHost, HasSelf<FrontHost>>(&mut linker, get)
                 .map_err(Error::linker)?;

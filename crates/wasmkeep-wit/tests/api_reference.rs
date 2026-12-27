@@ -515,6 +515,50 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         ],
     ),
     (
+        "http-stream.open",
+        [
+            "http::open",
+            "http.open",
+            "http_stream.open",
+            "wasmkeep.Open",
+            "wk_http_open",
+            "wk.open",
+        ],
+    ),
+    (
+        "http-stream.read",
+        [
+            "http::Answer::read",
+            "http.Answer.read",
+            "http_stream.Answer.read",
+            "wasmkeep.Answer.Read",
+            "wk_http_read",
+            "wk.Answer.read",
+        ],
+    ),
+    (
+        "http-stream.events",
+        [
+            "http::Answer::events",
+            "http.Answer.events",
+            "http_stream.Answer.events",
+            "wasmkeep.Answer.Events",
+            "wk_http_events",
+            "wk.Answer.events",
+        ],
+    ),
+    (
+        "http-stream.close",
+        [
+            "http::Answer::close",
+            "http.Answer.close",
+            "http_stream.Answer.close",
+            "wasmkeep.Answer.Close",
+            "wk_http_close",
+            "wk.Answer.close",
+        ],
+    ),
+    (
         "webhook.verify",
         [
             "webhook::verify",
@@ -742,6 +786,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
 #[rustfmt::skip]
 const MODULES: &[(&str, &str, &str)] = &[
     ("Rust", "headers", "the type of a request's headers, which each SDK has beside its requests"),
+    ("TypeScript", "http-stream", "imported as `http` for streaming answers"),
     ("TypeScript", "front", "the helpers of the row Fronts, for a front's build"),
     ("TypeScript", "pg-transactions", "`Transaction` of `pg`, apart because it needs a later node"),
     ("TypeScript", "contracts", "the typed clients, for code outside an actor"),
@@ -1196,6 +1241,44 @@ WasmKeep. Local validation and synchronous rejection happen before any
 send. Body and trailer failures are always uncertain. For privacy, a
 name with only blocked addresses looks like a failed lookup.
 
+### Stream an answer
+
+Call `open` with the same request options as `fetch`. Check the status
+and headers first. Choose raw bytes or server-sent events once. Each call
+waits up to 200 ms and takes at most 64 KiB of input. An empty batch means
+idle. Only the end marker means the body ended cleanly. Use `fetch` for a
+whole answer.
+
+| SDK | Open | One batch | End and cleanup | Failure |
+| --- | --- | --- | --- | --- |
+| Rust | `http::open(method, url, headers, body, timeout, limit)` | `answer.read()?`, `answer.events()?` | `None`, drop or `close()` | `http::StreamError.bytes_read` |
+| TypeScript | Import `* as http` from `@wasmkeep/sdk/http-stream`. Call `http.open(url, options)` | `read()`, `eventBatch()` | `undefined`, `close()` | `StreamError.bytesRead` |
+| Python | `from wasmkeep import http_stream as http`, then `http.open(url, ...)` | `read()`, `event_batch()` | `None`, `with` or `close()` | `StreamError.bytes_read` |
+| Go | `wasmkeep.Open(url, opts)` | `Read()`, `Events()` | `io.EOF`, defer `Close()` | `*wasmkeep.StreamError` with `BytesRead` |
+| C | `wk_http_open(&request, &s)` gives `s.head` | `wk_http_read(&s)`, `wk_http_events(&s)` | `s.done`, `wk_http_close`, always `wk_http_stream_free` | false and `s.bytes_read` |
+| Zig | `wk.open(url, options)` | `read()`, `events()` then `batch.next()` | null, `close()`, defer `deinit()` | `error.Fetch`, `wk.lastStreamError().?.bytes_read` |
+
+TypeScript and Python also have synchronous `events()` iterators. C and
+Zig borrow the current batch until the next read or free. The host closes
+all remaining readers at event end. The 30 s wall and CPU budget still
+apply. Deploy readers only once all nodes link `http-stream`.
+
+The host reads UTF-8, skips an initial BOM and comments, and joins data
+lines with a newline. A blank line dispatches a block with data. The
+default event name is `message`. The last valid `id` (initially empty)
+and decimal `retry` in milliseconds (optional u32) carry forward.
+There is no reconnect. EOF discards a block without its blank line.
+A batch stops at 256 events or about 64 KiB of output.
+
+The request body and the response body each have a 16 MiB cap. A positive
+`limit` can lower the response cap. A block can take 64 KiB including
+line endings and the blank line. CRLF counts as one byte for this check.
+A larger block or body fails with `too-large`. An exact fit can reach EOF.
+A failed read closes the stream and drops that batch. Check `kind` and
+`sent` as for fetch. The count includes consumed body bytes in that
+batch, up to the total limit. A read failure always gives `maybe`.
+Switching modes gives `invalid-request`.
+
 ",
     );
     out.push_str(
@@ -1541,7 +1624,7 @@ fn items(resolve: &Resolve, world: &str) -> (BTreeSet<String>, BTreeSet<String>)
     )
 }
 
-/// The narrow worlds omit `webhook`. They can also omit `blobs` (and, in the core
+/// The narrow worlds omit `webhook` and `http-stream`. They can also omit `blobs` (and, in the core
 /// worlds, the `wasi:io` interfaces only `blobs` brings), less one
 /// connector or both (`wasmkeep:connect/types` goes with the last), or
 /// less files and connectors: what TypeScript and Python builds target
@@ -1552,7 +1635,7 @@ fn items(resolve: &Resolve, world: &str) -> (BTreeSet<String>, BTreeSet<String>)
 /// came, and one that uses files, PostgreSQL and Redis imports exactly
 /// what it imported before MySQL and NATS came.
 #[test]
-fn the_narrow_worlds_lack_only_files_connectors_and_webhook() {
+fn the_narrow_worlds_lack_only_files_connectors_webhook_and_http_stream() {
     let (resolve, _) = load();
     let blobs = ["wasmkeep:actor/blobs@0.2.0"];
     let io = [
@@ -1625,6 +1708,7 @@ fn the_narrow_worlds_lack_only_files_connectors_and_webhook() {
         ("actor-core", "actor-base", set(&[&blobs, &io, &connect])),
         ("front-core", "front-base", set(&[&blobs, &io, &connect])),
     ] {
+        gone.insert("wasmkeep:actor/http-stream@0.2.0".into());
         gone.insert("wasmkeep:actor/webhook@0.2.0".into());
         let (imports, exports) = items(&resolve, with);
         let (imports_without, exports_without) = items(&resolve, without);

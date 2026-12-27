@@ -1972,6 +1972,7 @@ struct ActorHost {
 
 crate::blobs::host::impl_blobs_host!(ActorHost);
 crate::webhook::impl_webhook_host!(ActorHost);
+crate::egress::http_stream::impl_http_stream_host!(ActorHost);
 crate::connect::pg_tx::impl_pg_transactions_host!(ActorHost);
 
 /// What a batched hold's event gives its `flush` (ADR 0034, section 4).

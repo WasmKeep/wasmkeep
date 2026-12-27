@@ -10,3 +10,38 @@ build = "cargo build --release --locked --target wasm32-wasip2"
 watch = ["src", "Cargo.toml"]
 access = "open"
 requires = ["MODEL_URL", "MODEL"]
+
+[classes.answer]
+component = "target/wasm32-wasip2/release/agent.wasm"
+build = "cargo build --release --locked --target wasm32-wasip2"
+watch = ["src", "Cargo.toml"]
+access = "open"
+requires = ["MODEL_URL", "MODEL"]
+
+[front]
+component = "target/wasm32-wasip2/release/examples/rooms.wasm"
+build = "cargo build --release --locked --target wasm32-wasip2 --example rooms"
+watch = ["src/rooms.rs"]
+
+[classes.room]
+component = "../patterns/big-room/target/wasm32-wasip2/release/patterns_big_room.wasm"
+build = "cd ../patterns/big-room && cargo build --release --locked --target wasm32-wasip2"
+access = "internal"
+
+[classes.pusher]
+component = "../patterns/big-room/target/wasm32-wasip2/release/patterns_big_room.wasm"
+access = "internal"
+writes = "batched"
+
+[classes.edge]
+component = "../patterns/big-room/target/wasm32-wasip2/release/patterns_big_room.wasm"
+access = "internal"
+
+[classes.relay]
+component = "../patterns/big-room/target/wasm32-wasip2/release/patterns_big_room.wasm"
+access = "internal"
+
+[classes.directory]
+component = "../sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm"
+build = "cd ../sharded-kv/directory && cargo build --release --locked --target wasm32-wasip2"
+access = "internal"
