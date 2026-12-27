@@ -629,15 +629,12 @@ async fn a_repair_refuses_an_older_node_and_a_restore_that_waits() {
     lines[5] = "0.20.3";
     let old = format!("{}\n", lines.join("\n"));
     store.put(&of("old"), old.into()).await.unwrap();
+    // Every version that this one runs beside answers a command, so an older node is refused
+    // for its version.
     let out = shop.repaired(1, &[]);
-    assert!(
-        out.contains("node old (0.20.3) does not. Upgrade it"),
-        "{out}"
-    );
-    assert!(
-        out.contains("cluster fence old --bucket s3://live/prod"),
-        "{out}"
-    );
+    for words in ["node `old` runs `0.20.3`", "Nothing was asked"] {
+        assert!(out.contains(words), "{out}");
+    }
     store.put(&of("old"), "what is this".into()).await.unwrap();
     let out = shop.repaired(1, &[]);
     assert!(

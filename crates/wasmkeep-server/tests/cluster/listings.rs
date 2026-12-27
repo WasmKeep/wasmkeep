@@ -211,6 +211,8 @@ struct Rates {
     get_nodes: usize,
     get_marker: usize,
     get_other: usize,
+    looks: usize,
+    counts: usize,
 }
 
 fn rates(id: &str, entries: &[Logged]) -> Rates {
@@ -233,6 +235,13 @@ fn rates(id: &str, entries: &[Logged]) -> Rates {
                 r.list_control += 1;
             }
             Op::List if l.key.contains("alarms") => r.list_alarms += 1,
+            // Once after a start, on a slow machine inside what is counted: the look at how the
+            // app's encryption stands (some 45 s after it), and one node's count of the app's
+            // files (some 60 s).
+            Op::List if l.key.ends_with("/state-keys") => r.looks += 1,
+            Op::List if l.key.ends_with("/blob-sweeps") => r.counts += 1,
+            Op::Get if l.key.ends_with("/state-keys/current") || l.key.ends_with("/blob-usage") => {
+            }
             Op::List => r.list_other += 1,
             Op::Get if l.key == own => {
                 if listed_own > 0 {
@@ -324,6 +333,7 @@ async fn an_idle_node_lists_and_reads_what_its_cadences_say() {
             r.list_alarms
         );
         assert_eq!(r.list_other, 0, "{id}: {r:?}");
+        assert!(r.looks <= 1 && r.counts <= 1, "{id}: {r:?}");
         total.periods += r.periods;
         total.list_nodes += r.list_nodes;
         total.list_control += r.list_control;
