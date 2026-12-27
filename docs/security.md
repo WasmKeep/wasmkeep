@@ -437,6 +437,11 @@ requests and a false answer beside an unanswered intent. It also prevents
 the command from removing expired records. Give retention to a separate
 role if needed. Keep an independent copy for stronger evidence.
 
+An operator can use [`--without-record`](deploy/changes.md#emergency-rollback-or-change)
+for an urgent deploy, rollback or change to secrets. This leaves a gap
+even with a create-only policy. Keep the incident log separately. Use
+bucket access logs if you need evidence of writes outside this history.
+
 Restrict reads too. App names, machine names, operator names and the names
 of secrets are visible. Keep credentials out of those fields. Values,
 key material, signed links and raw errors have no place in the record.

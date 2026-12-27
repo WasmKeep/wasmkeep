@@ -131,6 +131,7 @@ async fn secrets_and_deploys_leave_only_names_and_declared_identity() {
             .all(|pair| pair[0]["time"].as_str() >= pair[1]["time"].as_str())
     );
     assert_eq!(rows[0]["operation"], "assets-collect");
+    assert!(rows[1]["outcome_time"].is_string());
     assert_eq!(rows[1]["operation"], "rollback");
     assert_eq!(rows[1]["copy_of"], rows[3]["version_to"]);
     assert_eq!(rows[1]["version_from"], rows[2]["version_to"]);
@@ -211,32 +212,49 @@ async fn a_kit_deploy_skips_history_only_on_the_proven_kit_bucket() {
     let (bucket, _) = Server::start(CREDENTIAL.into()).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("index.html"), "hi").unwrap();
-    let mut child = command(
-        &bucket,
-        &[
-            "test-kit-deploy",
-            "--app",
-            "shop/web",
-            "--no-project",
-            "--yes",
-        ],
-    )
-    .arg("--assets")
-    .arg(dir.path())
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(wasmkeep_cli::test_kit::handoff(bucket.port(), CREDENTIAL).as_bytes())
+    let deploy = |recreate: bool| {
+        let mut child = command(
+            &bucket,
+            &[
+                "test-kit-deploy",
+                "--app",
+                "shop/web",
+                "--no-project",
+                "--yes",
+            ],
+        )
+        .args(recreate.then_some("--recreate"))
+        .arg("--assets")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let result = child.wait_with_output().unwrap();
-    clean(&String::from_utf8_lossy(&result.stdout));
-    clean(&String::from_utf8_lossy(&result.stderr));
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(wasmkeep_cli::test_kit::handoff(bucket.port(), CREDENTIAL).as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        clean(&String::from_utf8_lossy(&result.stdout));
+        clean(&String::from_utf8_lossy(&result.stderr));
+        result
+    };
+    let tombstone = "apps/shop/web/deleted".into();
+    client(&bucket)
+        .put(&tombstone, "just deleted".into())
+        .await
+        .unwrap();
+    let early = deploy(true);
+    let why = String::from_utf8_lossy(&early.stderr);
+    assert!(
+        !early.status.success() && why.contains("moments ago"),
+        "{why}"
+    );
+    client(&bucket).delete(&tombstone).await.unwrap();
+    let result = deploy(false);
     assert!(
         result.status.success(),
         "{}",
@@ -292,5 +310,353 @@ async fn kill_before_or_after_current_leaves_an_unanswered_intent() {
         ));
         assert!(report.contains("unfinished or unknown"));
         assert!(!report.contains("failed"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deploy_keeps_an_old_app_name() {
+    let (bucket, _) = Server::start(CREDENTIAL.into()).await.unwrap();
+    let store = client(&bucket);
+    let app = "_cluster/-Shop_~#%7E";
+    for (key, body) in [
+        ("current", "-v1~#% 1 3\n"),
+        ("-v1~#%/manifest", "wasmkeep-manifest 1\n"),
+    ] {
+        store
+            .put(&format!("apps/{app}/{key}").into(), body.into())
+            .await
+            .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "hi").unwrap();
+    output(
+        command(&bucket, &["deploy", "--app", app, "--no-project", "--yes"])
+            .arg("--assets")
+            .arg(dir.path()),
+    );
+    let table = output(&mut command(&bucket, &["app", "changes", "--app", app]));
+    assert!(table.contains(app), "{table}");
+    assert!(table.contains("version_from -v1~#%"), "{table}");
+    assert!(output(&mut command(&bucket, &["app", "changes", "--all"])).contains(app));
+    assert_eq!(
+        output(&mut command(
+            &bucket,
+            &["app", "changes", "--cluster", "--json"]
+        ))
+        .trim(),
+        "[]"
+    );
+    let intent = records(&bucket)
+        .await
+        .into_iter()
+        .find(|s| s.contains("operation deploy\n"))
+        .unwrap();
+    assert!(
+        intent.contains("\napp %5Fcluster/-Shop_%7E%23%257E\n"),
+        "{intent}"
+    );
+    assert!(intent.contains("\nsequence_to 2\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_explicit_operator_names_can_stop_a_change() {
+    let (bucket, _) = Server::start(CREDENTIAL.into()).await.unwrap();
+    let collect = || command(&bucket, &["assets", "collect", "--app", "shop/web"]);
+    let invalid = r"DOMAIN\user";
+    for result in [
+        collect().args(["--operator", invalid]).output().unwrap(),
+        collect()
+            .env("WASMKEEP_OPERATOR", invalid)
+            .output()
+            .unwrap(),
+    ] {
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid operator"));
+    }
+    assert!(records(&bucket).await.is_empty());
+    for (login, expected) in [(invalid, "unknown"), ("André", "André")] {
+        output(collect().env("LOGNAME", login));
+        let table = output(&mut command(&bucket, &["app", "changes", "--all"]));
+        assert!(table.contains(&format!("{expected} (login)")), "{table}");
+    }
+}
+
+#[path = "../src/backup/tests/s3.rs"]
+mod s3;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denied_intent_names_the_key_and_stops_before_upload() {
+    let bucket = s3::S3::start("example", "us-east-1").await;
+    bucket.fail_puts(Some("prod/changes/"));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("public")).unwrap();
+    std::fs::write(
+        dir.path().join("wasmkeep.toml"),
+        "[app]\ntenant='shop'\nname='web'\n[assets]\ndir='public'\nbuild='echo hi > public/index.html'\n",
+    ).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+        .env_clear()
+        .envs(bucket.settings())
+        .current_dir(dir.path())
+        .args(["deploy", "--bucket", "s3://example/prod", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(dir.path().join("public/index.html").is_file(), "{error}");
+    let writes: Vec<_> = bucket
+        .taken()
+        .into_iter()
+        .filter(|s| s.starts_with("PUT "))
+        .collect();
+    assert_eq!(writes.len(), 1, "{writes:?} {error}");
+    let key = writes[0].strip_prefix("PUT ").unwrap();
+    assert!(key.starts_with("prod/changes/shop/web/"), "{key}");
+    assert!(error.contains(key), "{error}");
+    assert!(error.contains("--without-record"), "{error}");
+    assert!(error.contains("s3:PutObject") && error.contains("If-None-Match: *"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_objects_name_the_key_and_leave_other_rows_in_every_format() {
+    let (bucket, _) = Server::start(CREDENTIAL.into()).await.unwrap();
+    let store = client(&bucket);
+    let id = "0123456789abcdef";
+    let path = |ms| format!("changes/shop/web/{ms:020}-{id}");
+    for ms in 1..=5 {
+        let body = format!(
+            "wasmkeep-change 2\ntime {ms}\nrequest {id}\napp shop/web\noperation deploy\noperator Jo\nsource pipeline\nmachine m\ncli 1.2.3\n"
+        );
+        let body = match ms {
+            2 => VALUE.as_bytes().to_vec(),
+            3 => vec![0xff],
+            4 => vec![b'x'; (4 << 20) + 1],
+            _ => body.into_bytes(),
+        };
+        store.put(&path(ms).into(), body.into()).await.unwrap();
+    }
+    let end = format!("{}.end", path(5));
+    store
+        .put(
+            &end.clone().into(),
+            "wasmkeep-change 1\noutcome =bad\n".into(),
+        )
+        .await
+        .unwrap();
+    for format in [None, Some("--json"), Some("--csv")] {
+        let mut cmd = command(&bucket, &["app", "changes", "--all"]);
+        let report = output(cmd.args(format));
+        for key in [path(2), path(3), path(4), end.clone()] {
+            assert!(report.contains(&key), "{report}");
+        }
+        assert_eq!(report.matches("unreadable").count(), 4);
+        assert!(report.contains("pipeline"), "{report}");
+        if format == Some("--json") {
+            let rows: serde_json::Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(rows[0]["key"], end);
+            assert_eq!(rows[4]["source"], "pipeline");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_outcome_precedes_collection_and_only_a_flag_skips_history() {
+    let bucket = s3::S3::start("example", "us-east-1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir(&web).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
+        cmd.env_clear()
+            .envs(bucket.settings())
+            .env("WASMKEEP_WITHOUT_RECORD", "true")
+            .args(args)
+            .args(["--bucket", "s3://example", "--app", "shop/web"]);
+        cmd
+    };
+    let deploy = || run(&["deploy", "--no-project", "--yes"]);
+    std::fs::write(web.join("index.html"), "one").unwrap();
+    output(deploy().arg("--assets").arg(&web));
+    let requests = bucket.taken();
+    let end = requests
+        .iter()
+        .position(|s| s.starts_with("PUT changes/") && s.ends_with(".end"))
+        .unwrap();
+    let collect = requests
+        .iter()
+        .position(|s| s.starts_with("PUT apps/shop/web/_assets/collecting/"))
+        .unwrap();
+    assert!(end < collect, "{requests:?}");
+
+    bucket.fail_puts(Some("changes/"));
+    let emergency = |cmd: &mut Command| {
+        let out = cmd.arg("--without-record").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{err}");
+        assert!(
+            err.contains("WARNING") && err.contains("no record"),
+            "{err}"
+        );
+        assert!(text.lines().last().unwrap().contains("no record"), "{text}");
+    };
+    std::fs::write(web.join("index.html"), "two").unwrap();
+    emergency(deploy().arg("--assets").arg(&web));
+    emergency(deploy().arg("--rollback"));
+    let key = dir.path().join("key");
+    let new = dir.path().join("new");
+    for path in [&key, &new] {
+        wasmkeep_server::secrets::SecretsKey::generate()
+            .unwrap()
+            .write_new(path)
+            .unwrap();
+    }
+    let mut set = wasmkeep_server::secrets::SecretSet::default();
+    set.set("cart", "TOKEN", VALUE).unwrap();
+    let file = dir.path().join("set");
+    std::fs::write(&file, set.encode()).unwrap();
+    emergency(
+        run(&["secrets", "set"])
+            .arg("--key")
+            .arg(&key)
+            .arg("--file")
+            .arg(&file),
+    );
+    emergency(
+        run(&["secrets", "unset", "--class", "cart", "TOKEN"])
+            .arg("--key")
+            .arg(&key),
+    );
+    emergency(
+        run(&["secrets", "reset", "--nodes-have-new-key"])
+            .arg("--new-key")
+            .arg(&key)
+            .arg("--from")
+            .arg(&file),
+    );
+    emergency(
+        run(&["secrets", "rotate-key", "--nodes-have-new-key"])
+            .arg("--key")
+            .arg(&key)
+            .arg("--new-key")
+            .arg(&new),
+    );
+    let finish = run(&["secrets", "rotate-key", "--finish", "--without-record"])
+        .arg("--new-key")
+        .arg(&new)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&finish.stderr);
+    assert!(
+        err.contains("WARNING") && err.contains("no record"),
+        "{err}"
+    );
+    let last = if finish.status.success() {
+        String::from_utf8_lossy(&finish.stdout)
+    } else {
+        err
+    };
+    assert!(last.lines().last().unwrap().contains("no record"), "{last}");
+    assert_eq!(
+        bucket
+            .taken()
+            .iter()
+            .filter(|s| s.starts_with("PUT changes/"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recreate_after_a_lost_delete_reply_warns_about_older_nodes() {
+    let (bucket, _) = Server::start(CREDENTIAL.into()).await.unwrap();
+    let store = client(&bucket);
+    let lease = "wasmkeep-node 3\nreleased beef\n1000\ngone\nhttp://127.0.0.1:9\n0.17.6\nshop/web\n\n\nserving\n\ntake ends\n";
+    store.put(&"nodes/gone".into(), lease.into()).await.unwrap();
+    store
+        .put(&"apps/shop/web/recreated".into(), "old tombstone".into())
+        .await
+        .unwrap();
+    let floor = wasmkeep_cluster::app_format::floor::encode(
+        wasmkeep_cluster::upgrade::lowest_floor().unwrap(),
+    );
+    store
+        .put(&"formats/shop/web/floor".into(), floor.into())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "hi").unwrap();
+    let result = command(
+        &bucket,
+        &[
+            "deploy",
+            "--app",
+            "shop/web",
+            "--no-project",
+            "--yes",
+            "--recreate",
+        ],
+    )
+    .arg("--assets")
+    .arg(dir.path())
+    .output()
+    .unwrap();
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{err}");
+    assert!(
+        err.contains("gone") && err.contains("older version"),
+        "{err}"
+    );
+    assert!(!records(&bucket).await.join("").contains("recreated yes"));
+}
+
+#[tokio::test]
+async fn intent_errors_distinguish_timeout_and_503_from_denial() {
+    use std::sync::Arc;
+    use wasmkeep_cli::changes::{Change, Operation};
+    use wasmkeep_server::operator::{Recorder as _, Target};
+    for (failure, expected) in [
+        ("timeout", "timed out"),
+        ("slow", "HTTP 503"),
+        ("deny", "s3:PutObject"),
+    ] {
+        let bucket =
+            s3::S3::start_with("example", "us-east-1", "access".into(), CREDENTIAL.into()).await;
+        match failure {
+            "timeout" => bucket.stall_next_put("changes/"),
+            "slow" => bucket.throttle(0),
+            _ => bucket.fail_puts(Some("changes/")),
+        }
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(
+            object_store::aws::AmazonS3Builder::new()
+                .with_endpoint(format!("http://127.0.0.1:{}", bucket.port()))
+                .with_bucket_name("example")
+                .with_region("us-east-1")
+                .with_access_key_id("access")
+                .with_secret_access_key(CREDENTIAL)
+                .with_retry(object_store::RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                })
+                .with_client_options(
+                    object_store::ClientOptions::new()
+                        .with_allow_http(true)
+                        .with_timeout(std::time::Duration::from_millis(500)),
+                )
+                .build()
+                .unwrap(),
+        );
+        let change = Change::new(
+            &store,
+            "",
+            Some(("shop", "web")),
+            Operation::Rollback,
+            Some("test"),
+        );
+        let why = change.before(Target::Other).await.unwrap_err();
+        clean(&why);
+        assert!(why.contains(expected), "{why}");
+        assert_eq!(why.contains("s3:PutObject"), failure == "deny");
+        assert_eq!(why.contains("--without-record"), failure == "deny");
     }
 }

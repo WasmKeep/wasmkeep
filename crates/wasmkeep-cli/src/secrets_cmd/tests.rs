@@ -65,7 +65,7 @@ mod finish {
     fn keeping(keep: &SecretsKey) -> Finish<'_> {
         let file = std::path::Path::new("new.key");
         Finish {
-            operator: None,
+            recording: wasmkeep_cli::changes::Recording::Operator(None),
             keep,
             file,
             old: &[],

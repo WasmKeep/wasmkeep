@@ -47,7 +47,7 @@ pub enum Step {
 #[async_trait::async_trait]
 pub trait Recorder: std::fmt::Debug + Send + Sync {
     /// Refuse the first write unless the intent is durable.
-    async fn before(&self, target: Target<'_>) -> Result<(), &'static str>;
+    async fn before(&self, target: Target<'_>) -> Result<(), String>;
     /// Remember progress even when a pending write is cancelled.
     fn step(&self, step: Step);
 }

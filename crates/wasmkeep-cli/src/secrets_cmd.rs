@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
-use wasmkeep_cli::changes::{Change, Operation};
+use wasmkeep_cli::changes::{Change, Operation, Recording};
 use wasmkeep_server::operator::{Recorder, Step, Target};
 use wasmkeep_server::secret_store::{self, SecretStore};
 use wasmkeep_server::secrets::{SecretSet, SecretsKey};
@@ -58,6 +58,8 @@ pub(crate) struct AppArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct MutationArgs {
+    #[command(flatten)]
+    record: crate::RecordArgs,
     #[command(flatten)]
     common: AppArgs,
     /// Change the secrets even while a live node of the app does not read
@@ -126,6 +128,8 @@ pub(crate) struct UnsetArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct RotateArgs {
+    #[command(flatten)]
+    record: crate::RecordArgs,
     /// Bucket shared by the cluster: s3://BUCKET[/PREFIX].
     #[arg(long)]
     bucket: String,
@@ -163,6 +167,8 @@ pub(crate) struct RotateArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ResetArgs {
+    #[command(flatten)]
+    record: crate::RecordArgs,
     /// Bucket shared by the cluster: s3://BUCKET[/PREFIX].
     #[arg(long)]
     bucket: String,
@@ -264,11 +270,11 @@ fn mutate<T>(
     url: &str,
     (tenant, app): (&str, &str),
     operation: Operation,
-    operator: Option<&str>,
+    recording: Recording<'_>,
     write: impl AsyncFnOnce(&SecretStore, &Change) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let (bucket, prefix) = crate::open_bucket(url)?;
-    let change = Change::new(&bucket, &prefix, Some((tenant, app)), operation, operator);
+    let change = recording.change(&bucket, &prefix, Some((tenant, app)), operation);
     let store =
         SecretStore::new(Arc::clone(&bucket), &prefix, tenant, app).for_operator(change.clone());
     runtime()?.block_on(async {
@@ -540,7 +546,7 @@ fn what_to_do((tenant, app): (&str, &str), why: &StateKeyError, key: &SecretsKey
 /// The keys of a `--finish`.
 #[derive(Clone, Copy)]
 struct Finish<'a> {
-    operator: Option<&'a str>,
+    recording: Recording<'a>,
     keep: &'a SecretsKey,
     /// Its file, to name.
     file: &'a Path,
@@ -626,15 +632,16 @@ async fn finish_one(
             key,
         )?;
     }
-    Change::new(
-        store,
-        prefix,
-        Some((tenant, app)),
-        Operation::FinishRotation,
-        finish.operator,
-    )
-    .run(retire(store, prefix, one, finish, now_ms, keys))
-    .await
+    finish
+        .recording
+        .change(
+            store,
+            prefix,
+            Some((tenant, app)),
+            Operation::FinishRotation,
+        )
+        .run(retire(store, prefix, one, finish, now_ms, keys))
+        .await
 }
 
 async fn retire(
@@ -793,6 +800,17 @@ fn finish_with_this(data_keys: bool) -> String {
 }
 
 pub(crate) fn run(command: SecretsCommand, operator: Option<&str>) -> anyhow::Result<()> {
+    let flag = match &command {
+        SecretsCommand::Set(args) => args.app.record,
+        SecretsCommand::Unset(args) => args.app.record,
+        SecretsCommand::RotateKey(args) => args.record,
+        SecretsCommand::Reset(args) => args.record,
+        SecretsCommand::List(_) | SecretsCommand::NewKey { .. } => crate::RecordArgs::default(),
+    };
+    flag.run(operator, |recording| execute(command, recording))
+}
+
+fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<()> {
     match command {
         SecretsCommand::NewKey { out } => {
             SecretsKey::generate()?.write_new(&out)?;
@@ -841,7 +859,7 @@ pub(crate) fn run(command: SecretsCommand, operator: Option<&str>) -> anyhow::Re
                 &args.app.common.bucket,
                 (tenant, app),
                 Operation::Set(changes.names()),
-                operator,
+                recording,
                 async |store, change| {
                     first_key_is_current(store, &keys, args.app.nodes_have_new_key).await?;
                     for (scope, names) in changes.names() {
@@ -902,7 +920,7 @@ pub(crate) fn run(command: SecretsCommand, operator: Option<&str>) -> anyhow::Re
                 &args.app.common.bucket,
                 (tenant, app),
                 Operation::Unset(names),
-                operator,
+                recording,
                 async |store, _| {
                     first_key_is_current(store, &keys, args.app.nodes_have_new_key).await?;
                     let mut removed = 0;
@@ -951,7 +969,7 @@ pub(crate) fn run(command: SecretsCommand, operator: Option<&str>) -> anyhow::Re
             let (store, prefix) = crate::open_bucket(&args.bucket)?;
             let app = args.app.clone();
             let keys = Finish {
-                operator,
+                recording,
                 keep: &new,
                 file: &args.new_key,
                 old: &old,
@@ -976,13 +994,8 @@ pub(crate) fn run(command: SecretsCommand, operator: Option<&str>) -> anyhow::Re
                 let keys = [old.clone(), new.clone()];
                 // First, and for a deleted app or one being restored too: a
                 // backup may need them, and nothing but copies is added.
-                let change = Change::new(
-                    &store,
-                    &prefix,
-                    Some((tenant, app)),
-                    Operation::RotateKey,
-                    operator,
-                );
+                let change =
+                    recording.change(&store, &prefix, Some((tenant, app)), Operation::RotateKey);
                 let result = rt.block_on(async {
                     let wrapped = if one.data_keys {
                         change
@@ -1037,7 +1050,7 @@ pub(crate) fn run(command: SecretsCommand, operator: Option<&str>) -> anyhow::Re
                 &args.bucket,
                 (tenant, app),
                 Operation::Reset(set.names()),
-                operator,
+                recording,
                 async |store, _| Ok(store.reset(&new, &set).await?),
             )?;
             println!(

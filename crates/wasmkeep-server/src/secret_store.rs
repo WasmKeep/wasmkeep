@@ -57,7 +57,7 @@ fn bucket(e: object_store::Error) -> SecretStoreError {
 /// Provider errors can contain response bodies, URLs and credential-provider
 /// diagnostics. Keep the typed category without retaining their payloads,
 /// including in Debug output and the follower's direct Bucket logging.
-pub(crate) fn bucket_description(e: &object_store::Error) -> String {
+pub fn bucket_description(e: &object_store::Error) -> String {
     let category = match e {
         object_store::Error::NotFound { .. } => "object not found",
         object_store::Error::InvalidPath { .. } => "invalid object path",
@@ -346,7 +346,7 @@ impl SecretStore {
                     to: next,
                 })
                 .await
-                .map_err(|why| SecretStoreError::Bucket(why.into()))?;
+                .map_err(SecretStoreError::Bucket)?;
         }
         let create = PutOptions {
             mode: PutMode::Create,
@@ -382,36 +382,36 @@ impl SecretStore {
         };
         step(Step::Switching);
         match self.store.put_opts(&self.path("current"), body, swap).await {
-            // Then the app's change marker: nodes on it read
-            // `secrets/current` when it changes.
-            Ok(_) => {
-                step(Step::Switched("change-marker"));
-                match crate::apps::announce_change(
-                    self.store.as_ref(),
-                    &self.prefix,
-                    &self.tenant,
-                    &self.app,
-                )
-                .await
-                {
-                    Ok(()) => Ok(Some(next)),
-                    Err(e) => Err(SecretStoreError::Bucket(format!(
-                        "seq {next} is current; only the write of the app's change marker failed \
-                     ({}), so its nodes may take up to a minute to open it",
-                        bucket_description(&e)
-                    ))),
-                }
-            }
-            // The new object stays as an orphan, skipped by the next `seq`
-            // and deleted after the retention window.
+            Ok(_) => {}
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
             ) => {
-                step(Step::Conflict);
-                Ok(None)
+                // The client may have resent a switch that landed. Only
+                // this writer created next. A failed read settles nothing.
+                if self.current().await?.map(|(seq, _)| seq) != Some(next) {
+                    step(Step::Conflict);
+                    return Ok(None);
+                }
             }
-            Err(e) => Err(bucket(e)),
+            Err(e) => return Err(bucket(e)),
+        }
+        // Nodes read secrets/current when the app's marker changes.
+        step(Step::Switched("change-marker"));
+        match crate::apps::announce_change(
+            self.store.as_ref(),
+            &self.prefix,
+            &self.tenant,
+            &self.app,
+        )
+        .await
+        {
+            Ok(()) => Ok(Some(next)),
+            Err(e) => Err(SecretStoreError::Bucket(format!(
+                "seq {next} is current; only the write of the app's change marker failed \
+                     ({}), so its nodes may take up to a minute to open it",
+                bucket_description(&e)
+            ))),
         }
     }
 

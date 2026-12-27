@@ -19,18 +19,38 @@ place of the app folder for work outside an app. Time is Unix milliseconds
 in UTC, padded to 20 decimal digits. The request id is 16 random hex digits.
 Append `.end` to the same key for the outcome.
 
-Write intent after approval and before the first mutation. Without an
-acknowledgement stop. Never replace an object, even after a lost answer.
-Append the outcome after the command. Failure here warns and leaves the
-command's result alone. A reader joins by key. It cannot infer failure
-from an absent outcome. A lost reply to a switch can be settled by reading
-back the unique version. If still in doubt, write `unknown`.
+Escape the tenant and app as in their object keys. Use the same spelling
+in the key and the `app` line. For a tenant named `_cluster`, escape the
+first underscore as `%5F` in both places. Read the name back for display.
 
-The CLI supplies the recorder. A deploy proposes the directory and sequence
-from the read used in its conditional write. A rollback also names its source.
+Write the intent after approval and before changing the app. Only this
+request uses the key. If a retry finds it already exists, the intent is
+saved. Stop on any other create error. Never replace either object.
+Write the outcome as soon as the command returns, before collecting old
+versions. A failure here gives a warning and leaves the result alone.
+An absent outcome proves nothing about the switch.
+
+A role from 0.24 may lack the right to create the intent. In an emergency
+an operator can pass `--without-record` to deploy, roll back or change
+secrets. Skip both objects and pruning. Warn on stderr and repeat the
+warning on the last line. No setting or environment variable enables this.
+
+Before a recreate plan, check the restore fence, floor, wait and remaining
+keys. The wait uses a temporary clock probe outside the app. Repeat the
+checks after approval before raising the floor or removing the tombstone.
+If a retry finds the marker and no tombstone, warn about older nodes again.
+
+A deploy proposes a fresh directory and sequence from the read used for
+its conditional write. A rollback also names its source. A repair keeps
+the current id. If the app was recreated during a first switch, a new
+proposal gets a new id and starts with no step.
+
 A secret writer chooses a sequence above both current and any orphan.
-A retry keeps the intent and gives its last target in the outcome. A
-connection check or data key wrap can write before a sequence is known.
+A retry of a successful switch can get HTTP 412. Read `secrets/current`
+back. If it names this writer's object, announce the change. If it names
+another or is absent, start over. If the read fails, report `unknown`.
+Keep one intent across retries. Give the last target in the outcome.
+A connection check or data key wrap can write before a sequence is known.
 In that case only the outcome carries the target.
 
 ## Stored form
@@ -50,24 +70,27 @@ source flag
 machine builder
 cli 0.25.0
 request 7860d4a3e87fc911
-secret cart/TOKEN
 sequence_from 3
 sequence_to 5
+secret cart/TOKEN
 ```
 
 Its neighbour ends the same request.
 
 ```text
 wasmkeep-change 1
-outcome switched, then failed at change-marker
+time 1796083200420
+outcome switched-then-failed
+step change-marker
 sequence_from 3
 sequence_to 5
 error bucket
 ```
 
 The first eight fields of the intent are required. `app` can be `_cluster`.
-The sources are `flag`, `environment` and `login`. Only `secret` repeats.
-The writer takes the following fields from typed inputs.
+Only `secret` repeats. A source can be any valid label. Today the writer
+uses `flag`, `environment` and `login`. Use the [operator name rules](../deploy/changes.md)
+for labels. Write `unknown` for an invalid machine name or CLI version.
 
 | Operation | Other fields when known |
 | --- | --- |
@@ -76,20 +99,29 @@ The writer takes the following fields from typed inputs.
 | `secrets-set`, `secrets-unset`, `secrets-reset` | `secret` per supplied scope and name, `sequence_from`, `sequence_to` |
 | `secrets-rotate-key`, `secrets-rotate-finish` | Sequences if the command writes a new set |
 
-When the command removed a tombstone, the outcome adds `recreated yes`.
+Escape each version id as one object key segment. Both the old hashes and
+the random ids are 16 lowercase hex digits and pass through unchanged.
+If a secret name is invalid or does not fit, count it in `secrets_omitted`.
 Numbers are decimal. No previous object means no `_from` field.
-`outcome` is `ok`, `failed`, `unknown` or `switched, then failed at`
-followed by the step. An error contributes its kind only. No input values,
-command lines, connection strings, environment dumps or provider messages
-are copied. Names are public to a reader of this prefix.
+
+Both objects carry their own `time`. An outcome is `ok`, `failed`,
+`unknown` or `switched-then-failed`. The last names the `step` that failed.
+When the command removed a tombstone, the outcome adds `recreated yes`.
+An error contributes its kind only. Leave out values, command lines,
+connection strings, environment dumps and provider messages.
+
+Join by key. If either object cannot be parsed, show `unreadable` with
+that object's key and continue. Never display the broken text.
 
 ## Consequences
 
-The record costs two creates, plus a listing and best effort removal of up
-to 100 objects older than 13 months in the same scope. Listing or removal
-can fail without failing the change. A reader may race a removal.
+The record costs two creates and a listing. Compare the bucket's
+`Last-Modified` on the new intent with each object's stamp in that scope.
+Try to delete up to 100 objects older than 13 calendar months. Skip removal
+if the new stamp is missing. A listing or delete failure leaves the change
+alone. A reader may race a removal.
 
 This is a CLI-only form. It needs no floor or capability word. Older
 commands ignore the prefix. App deletion, backup and restore operate
-elsewhere. A bucket writer can invent a record. A separate protected copy
-is needed if the operator must be unable to rewrite history.
+elsewhere. A bucket writer can invent a record. Keep a separate protected
+copy if the operator must be unable to rewrite history.

@@ -10,7 +10,7 @@ mod app_delete;
 mod app_format_cmd;
 mod inspect;
 use wasmkeep_cli::backup;
-use wasmkeep_cli::changes::{Change, Operation};
+use wasmkeep_cli::changes::{Change, Operation, Recording};
 use wasmkeep_cli::{open_bucket_unchecked, parse_app, parse_bucket};
 mod actor_cmd;
 mod assets;
@@ -55,6 +55,34 @@ use actor_cmd::*;
 use cluster_cmd::*;
 use deploy::*;
 use serve::*;
+
+#[derive(Debug, Clone, Copy, Default, Args)]
+struct RecordArgs {
+    /// In an emergency, make this change without a record. Use only when history cannot be written.
+    #[arg(long)]
+    without_record: bool,
+}
+
+impl RecordArgs {
+    fn run(
+        self,
+        operator: Option<&str>,
+        command: impl FnOnce(Recording<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if !self.without_record {
+            return command(Recording::Operator(operator));
+        }
+        const NOTICE: &str = "--without-record leaves no record of this change.";
+        eprintln!("WARNING: {NOTICE}");
+        match command(Recording::WithoutRecord) {
+            Ok(()) => {
+                println!("{NOTICE}");
+                Ok(())
+            }
+            Err(error) => anyhow::bail!("{error:#}\n{NOTICE}"),
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -821,12 +849,14 @@ fn main() -> anyhow::Result<()> {
         Command::Serve(args) => serve(*args),
         Command::TestKit(args) => test_kit_cmd::run(args),
         Command::TestKitNode(args) => serve_for_the_test_kit(*args),
-        Command::Deploy(args) => deploy(args, operator, None),
+        Command::Deploy(args) => args
+            .record
+            .run(operator, |recording| deploy(args, recording, None)),
         Command::TestKitDeploy(args) => {
             let mut line = String::new();
             std::io::stdin().read_line(&mut line)?;
             let kit = wasmkeep_cli::test_kit::KitBucket::open(&line)?;
-            deploy(args, None, Some(kit.watched()?))
+            deploy(args, Recording::WithoutRecord, Some(kit.watched()?))
         }
         Command::Build(args) => build_cmd::run(&args),
         Command::Cluster(ClusterCommand::Status(args)) => cluster_status(args),

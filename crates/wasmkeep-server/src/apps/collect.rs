@@ -110,7 +110,7 @@ use std::time::Duration;
 use futures_util::TryStreamExt;
 use object_store::ObjectStoreExt;
 
-use super::{AppRef, DeployError, bucket};
+use super::{AppRef, DeployError, provider};
 
 /// Versions kept before the current one, for rollbacks. A pass keeps at
 /// least one: a rollback under way copies it (the module's "Versions
@@ -248,7 +248,7 @@ impl AppRef {
                     let present = match self.store.head(&self.manifest_path(&version)).await {
                         Ok(_) => true,
                         Err(object_store::Error::NotFound { .. }) => false,
-                        Err(e) => return Err(bucket(e)),
+                        Err(e) => return Err(provider(e)),
                     };
                     if present {
                         break; // unreadable, not missing: keep it
@@ -274,7 +274,7 @@ impl AppRef {
                 match self.store.head(&self.manifest_path(successor)).await {
                     Ok(meta) if meta.last_modified.timestamp_millis() <= cutoff => {}
                     Ok(_) | Err(object_store::Error::NotFound { .. }) => continue,
-                    Err(e) => return Err(bucket(e)),
+                    Err(e) => return Err(provider(e)),
                 }
             }
             let manifest = self.manifest_path(version);
@@ -283,7 +283,7 @@ impl AppRef {
                 // A pass that stopped after the manifest: no node can load
                 // this version, so finishing its deletion is safe.
                 Err(object_store::Error::NotFound { .. }) => false,
-                Err(e) => return Err(bucket(e)),
+                Err(e) => return Err(provider(e)),
             };
             // The manifest first: from here on no node loads this version.
             // Another deploy, a rollback, a delete or a restore since the
@@ -300,7 +300,7 @@ impl AppRef {
                 .list(Some(&self.path(version)))
                 .try_collect()
                 .await
-                .map_err(bucket)?;
+                .map_err(provider)?;
             if !had_manifest && rest.is_empty() {
                 continue; // already gone
             }
@@ -335,7 +335,7 @@ impl AppRef {
             .list(Some(&self.path(lost)))
             .try_collect()
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let manifest = self.manifest_path(lost);
         if !watch.quiet()
             || watch.current.as_ref() != Some(now)
@@ -379,7 +379,7 @@ impl AppRef {
             .store
             .list_with_delimiter(Some(&self.path("")))
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let mut orphans: Vec<String> = listed
             .common_prefixes
             .iter()
@@ -397,7 +397,7 @@ impl AppRef {
                 .list(Some(&self.path(&version)))
                 .try_collect()
                 .await
-                .map_err(bucket)?;
+                .map_err(provider)?;
             let parent = self.parent_of(&version, &objects).await?;
             dirs.push(Directory {
                 version,
@@ -569,7 +569,7 @@ impl AppRef {
                         Ok(_) | Err(object_store::Error::NotFound { .. }) => {
                             return Ok(Outcome::Kept);
                         }
-                        Err(e) => return Err(bucket(e)),
+                        Err(e) => return Err(provider(e)),
                     }
                     match watch {
                         // The app is read last, right before the delete.
@@ -600,8 +600,9 @@ impl AppRef {
                     return Ok(Outcome::Deleted);
                 }
                 Some(Err(e)) => {
-                    eprintln!("{path}: delete failed, read again before another: {e}");
-                    failure = Some(bucket(e));
+                    let error = provider(e);
+                    eprintln!("{path}: delete failed, read again before another: {error}");
+                    failure = Some(error);
                 }
                 None => {
                     let e = format!(
@@ -653,7 +654,7 @@ impl AppRef {
         match self.store.head(&self.path(key)).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
-            Err(e) => Err(bucket(e)),
+            Err(e) => Err(provider(e)),
         }
     }
 
@@ -686,7 +687,7 @@ impl AppRef {
                             return Ok(None);
                         }
                         Err(object_store::Error::NotFound { .. }) => None,
-                        Err(e) => return Err(bucket(e)),
+                        Err(e) => return Err(provider(e)),
                     }
                 }
                 Err(e) => return Err(e),
@@ -850,7 +851,7 @@ impl AppRef {
                 .list(Some(&prefix))
                 .try_next()
                 .await
-                .map_err(bucket)?
+                .map_err(provider)?
                 .is_none()
         {
             let versions = match keep {
@@ -878,13 +879,13 @@ impl AppRef {
                 },
             )
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let result = async {
             let tc = self
                 .store
                 .head(&key)
                 .await
-                .map_err(bucket)?
+                .map_err(provider)?
                 .last_modified
                 .timestamp_millis();
             let deploying: Vec<_> = self
@@ -892,7 +893,7 @@ impl AppRef {
                 .list(Some(&self.path("_assets/deploying")))
                 .try_collect()
                 .await
-                .map_err(bucket)?;
+                .map_err(provider)?;
             let mut active = false;
             for marker in deploying {
                 // Unknown marker keys are never deleted, and conservatively block.
@@ -921,7 +922,7 @@ impl AppRef {
                     .list(Some(&prefix))
                     .try_collect()
                     .await
-                    .map_err(bucket)?;
+                    .map_err(provider)?;
                 candidates.extend(
                     objects
                         .into_iter()
@@ -934,7 +935,7 @@ impl AppRef {
                 .list(Some(&prefix))
                 .try_collect()
                 .await
-                .map_err(bucket)?;
+                .map_err(provider)?;
             for marker in markers {
                 if marker.location != key
                     && direct_hex(&marker.location, &prefix, 16)
@@ -982,7 +983,7 @@ impl AppRef {
             Ok((versions, deleted))
         }
         .await;
-        let cleanup = self.store.delete(&key).await.map_err(bucket);
+        let cleanup = self.store.delete(&key).await.map_err(provider);
         match result {
             Err(e) => Err(e),
             Ok(value) => {
@@ -1000,7 +1001,7 @@ impl AppRef {
             .list(Some(&prefix))
             .try_collect()
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let mut lineage = HashSet::new();
         let mut at = current.as_ref().map(|c| c.version.clone());
         while let Some(version) = at {
@@ -1044,7 +1045,7 @@ impl AppRef {
                     eprintln!("version {version} has lost its assets and cannot be rolled back to");
                     continue;
                 }
-                Err(e) => return Err(bucket(e)),
+                Err(e) => return Err(provider(e)),
                 Ok(_) => {}
             }
             let index = self.read_assets_index(&hash).await?;

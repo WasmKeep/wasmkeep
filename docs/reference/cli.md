@@ -280,6 +280,7 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--app <APP>` |  | The app, as TENANT/APP. |
 | `--project <PATH>` |  | The project file (ADR 0026): a wasmkeep.toml, or a directory holding one. |
 | `--no-project` |  | Ignore ./wasmkeep.toml: deploy with flags only |
@@ -667,6 +668,7 @@ Usage: `wasmkeep secrets set [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEYS
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `[NAME]` | | The secret's name (its value is read from stdin) |
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--key <KEYS>` |  | The secrets key file. |
@@ -686,6 +688,7 @@ Usage: `wasmkeep secrets unset [OPTIONS] --bucket <BUCKET> --app <APP> --key <KE
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<NAMES>...` | | The names to remove |
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--key <KEYS>` |  | The secrets key file. |
@@ -715,6 +718,7 @@ Usage: `wasmkeep secrets rotate-key [OPTIONS] --bucket <BUCKET> --new-key <NEW_K
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] |
 | `--app <APP>` |  | The app, as TENANT/APP (or `--all`) |
 | `--all` |  | Every app under the prefix that has secrets or data keys, deleted apps that still have data keys included |
@@ -731,6 +735,7 @@ Usage: `wasmkeep secrets reset [OPTIONS] --bucket <BUCKET> --app <APP> --new-key
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--new-key <NEW_KEY>` |  | The key to seal with |

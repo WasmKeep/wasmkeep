@@ -3,7 +3,7 @@ use anyhow::{Context as _, ensure};
 use chrono::{NaiveDate, SecondsFormat};
 use serde_json::{Value, json};
 
-const GAP: &str = "Changes by older commands and direct bucket writes are missing.";
+const GAP: &str = "Older commands, --without-record and direct bucket writes leave gaps.";
 const UNANSWERED: &str = "unfinished or unknown";
 
 #[derive(Debug, clap::Args)]
@@ -13,7 +13,7 @@ pub struct Args {
     #[arg(long)]
     bucket: String,
     /// One app, including earlier uses of its name.
-    #[arg(long, value_parser = crate::parse_app, value_name = "TENANT/APP")]
+    #[arg(long, value_parser = crate::parse_app, value_name = "TENANT/APP", allow_hyphen_values = true)]
     app: Option<(String, String)>,
     /// Every app, including deleted apps.
     #[arg(long)]
@@ -78,8 +78,7 @@ async fn list(
 ) -> anyhow::Result<Vec<Value>> {
     let base = root(prefix);
     let folder = if let Some((t, a)) = &args.app {
-        ensure!(valid_scope(&format!("{t}/{a}")), "invalid app name");
-        base.clone().join(t.clone()).join(a.clone())
+        Path::parse(format!("{base}/{}", app_scope(t, a)))?
     } else if args.cluster {
         base.clone().join(CLUSTER)
     } else {
@@ -101,32 +100,41 @@ async fn list(
         else {
             continue;
         };
-        // Path::join encodes non-ASCII bytes. Match the plain name stored
-        // in the intent, but only under its canonical bucket key.
-        let Ok(name) = Path::from_url_path(scope) else {
-            continue;
-        };
-        if !valid_scope(name.as_ref())
-            || (name.as_ref() == CLUSTER) != args.cluster
-            || Path::from(name.as_ref()).as_ref() != scope
-        {
-            continue;
-        }
-        if let Some((ms, id)) = key_parts(file)
+        if (scope == CLUSTER) == args.cluster
+            && let Some((ms, id)) = key_parts(file)
             && range.contains(&ms)
+            && let Some(name) = app_name(scope)
         {
-            keys.push((ms, id.to_owned(), name.to_string(), item.location));
+            keys.push((ms, id.to_owned(), scope.to_owned(), name, item.location));
         }
     }
     keys.sort_unstable_by(|a, b| b.cmp(a));
     let mut rows = Vec::new();
-    for (ms, id, scope, path) in keys {
+    for (ms, id, scope, name, path) in keys {
         let Some(intent) = get(bucket, &path).await? else {
             continue;
         };
-        let end = get(bucket, &Path::parse(format!("{path}.end"))?).await?;
-        let row =
-            parse(&intent, end.as_deref(), ms, &id, &scope).context("unreadable change record")?;
+        let unreadable = |key: &Path| {
+            json!({
+                "outcome": "unreadable", "key": key.as_ref(), "request": id,
+                "time": timestamp(ms),
+            })
+        };
+        let mut row = if let Some(mut row) = parse(&intent, ms, &id, &scope) {
+            let key = Path::parse(format!("{path}.end"))?;
+            match get(bucket, &key).await? {
+                None => row["outcome"] = json!(UNANSWERED),
+                Some(end) => {
+                    if outcome(&end, &mut row).is_none() {
+                        row = unreadable(&key);
+                    }
+                }
+            }
+            row
+        } else {
+            unreadable(&path)
+        };
+        row["app"] = Value::String(name);
         rows.push(row);
     }
     Ok(rows)
@@ -141,15 +149,14 @@ async fn get(bucket: &Arc<dyn ObjectStore>, path: &Path) -> anyhow::Result<Optio
     };
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.try_next().await.map_err(|_| failed())? {
-        ensure!(
-            bytes.len() + chunk.len() <= LIMIT,
-            "change record too large"
-        );
+        // Empty text fails the header check. A malformed object still
+        // has a key, unlike one removed while the reader was listing.
+        if bytes.len() + chunk.len() > LIMIT {
+            return Ok(Some(String::new()));
+        }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(Some(
-        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid change text"))?,
-    ))
+    Ok(Some(String::from_utf8(bytes).unwrap_or_default()))
 }
 
 fn lines(body: &str) -> Option<impl Iterator<Item = (&str, &str)>> {
@@ -180,9 +187,29 @@ const COLUMNS: &[&str] = &[
     "recreated",
     "outcome",
     "error",
+    "outcome_time",
+    "step",
+    "key",
+    "secrets_omitted",
 ];
 
-fn parse(intent: &str, end: Option<&str>, ms: i64, id: &str, scope: &str) -> Option<Value> {
+fn app_name(scope: &str) -> Option<String> {
+    if scope == CLUSTER {
+        return Some(CLUSTER.to_owned());
+    }
+    let name = wasmkeep_server::percent_decode(scope)?;
+    let (tenant, app) = name.split_once('/')?;
+    if tenant.is_empty() || app.is_empty() || app.contains('/') {
+        return None;
+    }
+    (app_scope(tenant, app) == scope).then_some(name)
+}
+
+fn timestamp(ms: i64) -> Option<String> {
+    Some(DateTime::from_timestamp_millis(ms)?.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn parse(intent: &str, ms: i64, id: &str, scope: &str) -> Option<Value> {
     let mut row = json!({"secrets":[]});
     for (key, value) in lines(intent)? {
         match key {
@@ -199,63 +226,65 @@ fn parse(intent: &str, end: Option<&str>, ms: i64, id: &str, scope: &str) -> Opt
                 }
                 row["secrets"].as_array_mut()?.push(json!(value));
             }
-            "retention_seconds" => row[key] = json!(value.parse::<u64>().ok()?),
+            "retention_seconds" | "secrets_omitted" => row[key] = json!(value.parse::<u64>().ok()?),
             _ => {}
         }
     }
     if row["time"].as_str()?.parse::<i64>().ok()? != ms
         || row["app"] != scope
         || row["request"] != id
-        || !matches!(row["source"].as_str()?, "flag" | "environment" | "login")
         || COLUMNS[..8].iter().any(|k| row[*k].is_null())
     {
         return None;
     }
-    row["time"] =
-        json!(DateTime::from_timestamp_millis(ms)?.to_rfc3339_opts(SecondsFormat::Millis, true));
-    // A retry can win on a later sequence. Read its target as a whole.
-    let target = |body: &str, row: &mut Value| -> Option<()> {
-        for (key, value) in lines(body)? {
-            match key {
-                "version_from" | "version_to" | "copy_of" => {
-                    if !label(value) {
-                        return None;
-                    }
-                    row[key] = json!(value);
-                }
-                "sequence_from" | "sequence_to" => row[key] = json!(value.parse::<u64>().ok()?),
-                _ => {}
-            }
-        }
-        Some(())
-    };
+    row["time"] = json!(timestamp(ms)?);
     target(intent, &mut row)?;
-    if let Some(end) = end {
-        for (key, value) in lines(end)? {
-            match key {
-                "outcome"
-                    if label(value)
-                        || value
-                            .strip_prefix("switched, then failed at ")
-                            .is_some_and(label) =>
-                {
-                    row[key] = json!(value)
-                }
-                "recreated" if value == "yes" => row[key] = json!(true),
-                "error" if label(value) => row[key] = json!(value),
-                _ => {}
-            }
-        }
-        target(end, &mut row)?;
-    }
-    if row["outcome"].is_null() {
-        row["outcome"] = json!(UNANSWERED)
-    }
     Some(row)
+}
+
+fn target(body: &str, row: &mut Value) -> Option<()> {
+    for (key, value) in lines(body)? {
+        match key {
+            "version_from" | "version_to" | "copy_of" => {
+                let id = wasmkeep_server::percent_decode(value)?;
+                if id.is_empty() || version_id(&id) != value {
+                    return None;
+                }
+                row[key] = json!(id);
+            }
+            "sequence_from" | "sequence_to" => row[key] = json!(value.parse::<u64>().ok()?),
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+fn outcome(end: &str, row: &mut Value) -> Option<()> {
+    for (key, value) in lines(end)? {
+        match key {
+            "time" if row["outcome_time"].is_null() => {
+                row["outcome_time"] = json!(timestamp(value.parse().ok()?)?);
+            }
+            "outcome" | "step" | "error" if label(value) && row[key].is_null() => {
+                row[key] = json!(value);
+            }
+            "recreated" if value == "yes" && row[key].is_null() => row[key] = json!(true),
+            "time" | "outcome" | "step" | "error" | "recreated" => return None,
+            _ => {}
+        }
+    }
+    if row["outcome"].is_null()
+        || row["outcome_time"].is_null()
+        || (row["outcome"] == "switched-then-failed" && row["step"].is_null())
+    {
+        return None;
+    }
+    target(end, row)
 }
 
 fn field(row: &Value, name: &str) -> String {
     match &row[name] {
+        Value::String(s) if s.chars().any(char::is_control) => s.escape_debug().to_string(),
         Value::String(s) => s.clone(),
         Value::Array(names) => names
             .iter()
@@ -278,7 +307,13 @@ fn render(rows: &[Value], args: &Args) -> String {
             out.push('\n');
             let cells = COLUMNS
                 .iter()
-                .map(|name| format!("\"{}\"", field(row, name).replace('"', "\"\"")))
+                .map(|name| {
+                    let mut cell = field(row, name);
+                    if cell.trim_start().starts_with(['=', '+', '-', '@']) {
+                        cell.insert(0, '\'');
+                    }
+                    format!("\"{}\"", cell.replace('"', "\"\""))
+                })
                 .collect::<Vec<_>>();
             out.push_str(&cells.join(","));
         }
@@ -298,18 +333,24 @@ fn render(rows: &[Value], args: &Args) -> String {
             format!("{} ({})", get("operator"), get("source")),
             get("outcome")
         );
+        if let Some(step) = row["step"].as_str() {
+            line.push_str(&format!(" at {step}"))
+        }
         if let Some(kind) = row["error"].as_str() {
             line.push_str(&format!(" ({kind})"))
         }
         wrap(&mut out, &line, "");
         let mut parts = Vec::new();
         for key in [
+            "key",
+            "outcome_time",
             "version_from",
             "version_to",
             "copy_of",
             "sequence_from",
             "sequence_to",
             "secrets",
+            "secrets_omitted",
             "retention_seconds",
             "recreated",
             "machine",
@@ -365,6 +406,38 @@ mod tests {
     }
 
     #[test]
+    fn app_scopes_are_canonical_and_distinct() {
+        for (tenant, app, scope) in [
+            ("-Team", "A_B~#%", "-Team/A_B%7E%23%25"),
+            ("_cluster", "web", "%5Fcluster/web"),
+            ("%5Fcluster", "web", "%255Fcluster/web"),
+            ("a", "café", "a/caf%C3%A9"),
+            ("a", "..", "a/%2E%2E"),
+            ("a", "x\noperator y", "a/x%0Aoperator y"),
+        ] {
+            assert_eq!(app_scope(tenant, app), scope);
+            assert_eq!(app_name(scope).unwrap(), format!("{tenant}/{app}"));
+        }
+        for alias in ["_cluster/web", "a/%62", "a/b%2Fc", "a/b/c", "a/%FF"] {
+            assert!(app_name(alias).is_none());
+        }
+        let rows = [json!({"app":"-Team/web"}), json!({"app":"a/x\noperator y"})];
+        let table = render(&rows, &args());
+        assert!(table.contains("-Team/web"));
+        assert!(table.contains(r"a/x\noperator y"));
+        assert!(
+            render(
+                &rows,
+                &Args {
+                    csv: true,
+                    ..args()
+                }
+            )
+            .contains("\"'-Team/web\"")
+        );
+    }
+
+    #[test]
     fn later_change_lines_do_not_redefine_known_fields() {
         let id = "0123456789abcdef";
         let later = HEADER.replace('1', "20");
@@ -372,18 +445,18 @@ mod tests {
             "{later}\ntime 10\nrequest {id}\napp t/a\noperation deploy\noperator Jo\nsource login\nmachine m\ncli 1.2.3\nsequence_to 2\nunknown planted-value\n"
         );
         let end = format!(
-            "{later}\noutcome switched, then failed at objects\nother planted-value\nerror bucket\n"
+            "{later}\ntime 123\noutcome switched-then-failed\nstep objects\nother planted-value\nerror bucket\n"
         );
-        let row = parse(&intent, Some(&end), 10, id, "t/a").unwrap();
+        let mut row = parse(&intent, 10, id, "t/a").unwrap();
+        outcome(&end, &mut row).unwrap();
         assert_eq!(row["sequence_to"], 2);
-        assert_eq!(row["outcome"], "switched, then failed at objects");
+        assert_eq!(row["outcome"], "switched-then-failed");
+        assert_eq!(row["step"], "objects");
+        assert_eq!(row["outcome_time"], "1970-01-01T00:00:00.123Z");
+        assert!(render(std::slice::from_ref(&row), &args()).contains("at objects"));
         assert!(!row.to_string().contains("planted"));
-        assert_eq!(
-            parse(&intent, None, 10, id, "t/a").unwrap()["outcome"],
-            UNANSWERED
-        );
-        assert!(parse(&intent, None, 11, id, "t/a").is_none());
-        assert!(parse(&intent.replace(&later, "unrelated 1"), None, 10, id, "t/a").is_none());
+        assert!(parse(&intent, 11, id, "t/a").is_none());
+        assert!(parse(&intent.replace(&later, "unrelated 1"), 10, id, "t/a").is_none());
         assert!(
             render(
                 &[row],
@@ -392,49 +465,167 @@ mod tests {
                     ..args()
                 }
             )
-            .contains("\"switched, then failed at objects\"")
+            .contains("\"objects\"")
         );
     }
 
-    #[tokio::test]
-    async fn distinct_scopes_inclusive_days_and_bounded_collection() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let start = bound("2024-02-29", false).unwrap();
-        let end = bound("2024-02-29", true).unwrap();
-        assert_eq!(end, bound("2024-03-01T00:59:59.999+01:00", true).unwrap());
-        let make = |app| Change::new(&store, "p/", app, Operation::Deploy, Some("a"));
-        let change = make(Some(("t", "a")));
-        let now = DateTime::from_timestamp_millis(bound("2025-03-31", false).unwrap()).unwrap();
-        for i in 0..102 {
-            let key = change
-                .folder
-                .clone()
-                .join(format!("{:020}-{i:016x}", start - 1));
-            store.put(&key, "old".into()).await.unwrap();
+    #[test]
+    fn machine_and_cli_use_the_label_rule() {
+        for valid in ["host-2", "0.25.0-rc.1+build"] {
+            assert_eq!(known_label(valid), valid);
         }
-        let keep = change
-            .folder
-            .clone()
-            .join(format!("{start:020}-0000000000000000"));
-        store.put(&keep, "boundary".into()).await.unwrap();
-        change.prune(now).await.unwrap();
-        assert_eq!(
+        for invalid in ["=value", "host\noperator Jo", "1.0\t", &"a".repeat(256)] {
+            assert_eq!(known_label(invalid), "unknown");
+        }
+    }
+
+    #[test]
+    fn both_generations_of_ids_and_escaped_versions_round_trip() {
+        let old = wasmkeep_server::apps::Current::parse(b"a6d0b3dd3883b630 1 3\n").unwrap();
+        let new = wasmkeep_cluster::control::new_request_id();
+        let copy = "-old~#%/\nstep forged";
+        let text = target_lines(Target::Deploy {
+            from: Some(&old),
+            version: &new,
+            seq: 2,
+            copy_of: Some(copy),
+        });
+        assert!(text.contains("version_from a6d0b3dd3883b630\n"));
+        assert!(text.contains(&format!("version_to {new}\n")));
+        assert!(text.contains("copy_of -old%7E%23%25%2F%0Astep forged\n"));
+        let mut row = json!({});
+        target(&format!("{HEADER}\n{text}"), &mut row).unwrap();
+        assert_eq!(row["copy_of"], copy);
+        assert!(
+            render(
+                &[row],
+                &Args {
+                    csv: true,
+                    ..args()
+                }
+            )
+            .contains("'-old")
+        );
+    }
+
+    #[test]
+    fn a_long_list_leaves_room_for_the_omitted_count() {
+        let mut body = "x".repeat(LIMIT - 60);
+        let op = Operation::Unset(vec![("cart".into(), vec!["TOKEN".into(); 3])]);
+        op.append_details(&mut body);
+        assert!(body.len() <= LIMIT);
+        assert!(body.ends_with("secret cart/TOKEN\nsecrets_omitted 2\n"));
+    }
+
+    #[tokio::test]
+    async fn a_name_that_cannot_be_a_secret_neither_leaks_nor_blocks_the_change() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let op = Operation::Unset(vec![(
+            "cart".into(),
+            vec!["TOKEN".into(), "not=a-name".into()],
+        )]);
+        let change = Change::new(&store, "", Some(("t", "a")), op, Some("a"));
+        change.run(async { Ok(()) }).await.unwrap();
+        let key = change.intent.get().unwrap();
+        let text = store.get(key).await.unwrap().bytes().await.unwrap();
+        assert!(!std::str::from_utf8(&text).unwrap().contains("not=a-name"));
+        let rows = list(&store, "", &args(), 0..=i64::MAX).await.unwrap();
+        assert_eq!(rows[0]["secrets"], json!(["cart/TOKEN"]));
+        assert_eq!(rows[0]["secrets_omitted"], 1);
+        assert_eq!(rows[0]["outcome"], "ok");
+    }
+
+    fn stamp(dir: &std::path::Path, key: &Path, time: DateTime<Utc>) {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(key.as_ref()))
+            .unwrap()
+            .set_modified(time.into())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_clock_fourteen_months_ahead_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let change = Change::new(&store, "", Some(("t", "a")), Operation::Deploy, Some("a"));
+        let fast = DateTime::<Utc>::from(SystemTime::now());
+        let now = fast - Months::new(14);
+        let folder = change.folder().unwrap();
+        let key = |time: DateTime<Utc>| {
+            folder
+                .clone()
+                .join(format!("{:020}-0000000000000000", time.timestamp_millis()))
+        };
+        let recent = key(now);
+        let written = key(fast);
+        for path in [&recent, &written] {
+            store.put(path, "recent".into()).await.unwrap();
+            stamp(dir.path(), path, now);
+        }
+        change.prune(&written).await.unwrap();
+        store.head(&recent).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prune_uses_bucket_stamps_and_keeps_the_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let change = Change::new(&store, "p", Some(("t", "a")), Operation::Deploy, Some("a"));
+        let folder = change.folder().unwrap();
+        let put = async |id: u64, date: &str| {
+            let key = folder.clone().join(format!("{:020}-{id:016x}", 10));
+            store.put(&key, "test".into()).await.unwrap();
+            let time = DateTime::<Utc>::from_timestamp_millis(bound(date, false).unwrap()).unwrap();
+            stamp(dir.path(), &key, time);
+            key
+        };
+        let written = put(0, "2025-03-31").await;
+        let keep = put(1, "2024-02-29").await;
+        for i in 2..104 {
+            put(i, "2024-02-28").await;
+        }
+        let count = async || {
             store
                 .list(None)
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
-                .len(),
-            3
-        );
-        change.prune(now).await.unwrap();
-        store.delete(&keep).await.unwrap();
-        for app in [Some(("t", "a")), Some(("t", "café")), None] {
+                .len()
+        };
+        change.prune(&folder.join("missing")).await.unwrap();
+        assert_eq!(count().await, 104);
+        change.prune(&written).await.unwrap();
+        assert_eq!(count().await, 4);
+        change.prune(&written).await.unwrap();
+        assert_eq!(count().await, 2);
+        store.head(&keep).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn distinct_scopes_and_inclusive_days() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let start = bound("2024-02-29", false).unwrap();
+        let end = bound("2024-02-29", true).unwrap();
+        assert_eq!(end, bound("2024-03-01T00:59:59.999+01:00", true).unwrap());
+        let make = |app| Change::new(&store, "p/", app, Operation::Deploy, Some("a"));
+        for app in [
+            Some(("t", "a")),
+            Some(("t", "café")),
+            Some((CLUSTER, "web")),
+            None,
+        ] {
             let change = make(app);
             change.before(Target::Other).await.unwrap();
+            if app == Some((CLUSTER, "web")) {
+                let key = change.intent.get().unwrap();
+                assert!(key.as_ref().starts_with("p/changes/%5Fcluster/web/"));
+            }
             assert!(
                 change
-                    .create(&change.intent.get().unwrap().path, "overwrite".into())
+                    .create(change.intent.get().unwrap(), "overwrite".into())
                     .await
                     .is_err()
             );
@@ -444,7 +635,8 @@ mod tests {
                 .await;
         }
         let rows = list(&store, "p", &args(), 0..=i64::MAX).await.unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|row| row["app"] == "_cluster/web"));
         assert!(rows.iter().all(|row| row["outcome"] == "ok"));
         assert!(
             list(&store, "p", &args(), start..=end)

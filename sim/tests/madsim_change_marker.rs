@@ -332,14 +332,21 @@ fn the_unsafe_marker_rules_are_caught() {
     }
 }
 
-/// ADR 0060. A writer dies with an unanswered intent. A follower must
-/// still pick up a switch, even when the writer never sent the marker.
-/// The other writer's marker can arrive on either side of that switch.
+/// ADR 0060. A writer can die with just an intent. A resent switch can
+/// also get a 412. Its read back delays the marker or fails altogether.
+/// A follower must still see the switch. The other writer's marker can
+/// arrive on either side of it.
 #[test]
 fn an_unanswered_intent_neither_announces_nor_hides_a_switch() {
     for seed in 0..seeds() {
         let mut rng = Rng::new(seed);
-        for (switched, announced) in [(false, false), (true, false), (true, true)] {
+        let read_back = 1 + rng.below(90_000);
+        for (switched, delay) in [
+            (false, None),
+            (true, None),
+            (true, Some(1)),
+            (true, Some(read_back)),
+        ] {
             let at = 10_000 + rng.below(20_000);
             let mut writes = vec![Write {
                 at: 5_000,
@@ -348,7 +355,7 @@ fn an_unanswered_intent_neither_announces_nor_hides_a_switch() {
             if switched {
                 writes.push(Write {
                     at,
-                    marker: announced.then_some(at + 1),
+                    marker: delay.map(|ms| at + ms),
                 });
             }
             let markers = writes.iter().filter_map(|w| w.marker).collect();

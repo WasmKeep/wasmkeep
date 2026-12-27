@@ -8,7 +8,7 @@ use wasmkeep_runtime::Runtime;
 use super::lost::Lost;
 use super::{
     AppRef, Changes, Current, DeployError, Deployed, Diff, FrontChange, Manifest, Settings,
-    StorageImports, Writes, assets_deploy, bucket, error_chain, format_config, hex, limits,
+    StorageImports, Writes, assets_deploy, error_chain, format_config, hex, limits, provider,
 };
 use crate::ActorService;
 use crate::access::AccessRules;
@@ -79,7 +79,7 @@ impl AppRef {
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
             ) => Err(DeployError::Conflict),
-            Err(e) => Err(bucket(crate::secret_store::bucket_description(&e))),
+            Err(e) => Err(provider(e)),
         }
     }
 
@@ -123,7 +123,7 @@ impl AppRef {
             .map_ok(|o| o.location.to_string())
             .try_collect()
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let mut named = vec!["manifest".to_owned()];
         named.extend(manifest.classes.keys().map(|c| format!("{c}.wasm")));
         if manifest.front.is_some() {
@@ -216,14 +216,9 @@ impl AppRef {
     ) -> Result<Deployed, DeployError> {
         // A declined plan must leave even the tombstone alone. Only plan a
         // first deploy here. Never base it on a partially deleted version.
-        let recreate = self.recreate_on_deploy && self.tombstone().await?.is_some();
-        if recreate {
-            if self.has_keys().await? {
-                return Err(DeployError::Nothing(
-                    "the deleted app still has data in the bucket: run `wasmkeep app delete` again to finish removing it, then --recreate",
-                ));
-            }
-        } else {
+        let recreate =
+            self.recreate_on_deploy && self.check_recreate(super::LATE_WRITES).await?.is_some();
+        if !recreate {
             self.check_not_deleted().await?;
         }
         let every_rule = changes.every_rule;
@@ -953,7 +948,7 @@ impl AppRef {
                     copy_of,
                 })
                 .await
-                .map_err(|why| DeployError::Refused(why.into()))?;
+                .map_err(DeployError::Refused)?;
         }
         Ok(version)
     }
@@ -1019,7 +1014,7 @@ impl AppRef {
                             self.name()
                         )));
                     }
-                    Err(e) => return Err(bucket(e)),
+                    Err(e) => return Err(provider(e)),
                 }
             }
             // This version's manifest is there since the first write above. If the other
@@ -1040,7 +1035,7 @@ impl AppRef {
                             self.name()
                         )));
                     }
-                    Err(e) => return Err(bucket(e)),
+                    Err(e) => return Err(provider(e)),
                 }
             }
             // Deleted and created again since this began: not for this app.
@@ -1259,7 +1254,7 @@ impl AppRef {
                     .await
                 {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(e) => return Err(bucket(e)),
+                    Err(e) => return Err(provider(e)),
                 }
             }
         }

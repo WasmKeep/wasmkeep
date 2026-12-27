@@ -64,7 +64,33 @@ where possible. A node needs none of them to serve an app.
 | Read all apps | The same under `changes/`. For cluster changes alone use `changes/_cluster/`. |
 | Remove expired records | Optional `s3:ListBucket` for the scope and `s3:DeleteObject` on its objects |
 
+Before upgrading the CLI, add this statement to the operator's IAM policy
+for `acme/shop` in `s3://example/prod`. Adjust the bucket, prefix and app.
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "s3:PutObject",
+  "Resource": "arn:aws:s3:::example/prod/changes/acme/shop/*",
+  "Condition": {
+    "StringEquals": { "s3:if-none-match": "*" }
+  }
+}
+```
+
+Use the same escapes as the app's object keys. For a tenant named
+`_cluster`, use `%5Fcluster` under `changes/`.
+
+Only a write can confirm this right. A deploy may finish its build first.
+If the bucket refuses the first record, the CLI stops before uploading the app.
+
+A 0.24 role may lack this grant. If an incident cannot wait, use
+[`--without-record`](changes.md#emergency-rollback-or-change) for one
+deploy, rollback or change to secrets. That command leaves no history.
+Asset collection still needs the grant.
+
 A writer without list or delete rights leaves expired objects in place.
+Pruning uses the bucket stamps in the listing. It needs no read of the bodies.
 Plain write permission can allow replacement. Enforce the create condition
 in the bucket policy if supported. See [operator history](../security.md#operator-history).
 

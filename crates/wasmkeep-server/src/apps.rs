@@ -218,6 +218,11 @@ fn bucket(e: impl std::fmt::Display) -> DeployError {
     DeployError::Bucket(e.to_string())
 }
 
+// Object store diagnostics can include a signed URL or a response body.
+fn provider(e: object_store::Error) -> DeployError {
+    bucket(crate::secret_store::bucket_description(&e))
+}
+
 /// An object's `Last-Modified`, the bucket's clock, in ms since the epoch.
 fn stamp_ms(meta: &object_store::ObjectMeta) -> u64 {
     u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0)
@@ -553,7 +558,7 @@ impl AppRef {
                 .list(Some(&StorePath::from(base.trim_end_matches('/'))))
                 .try_collect()
                 .await
-                .map_err(bucket)?;
+                .map_err(provider)?;
             out.extend(
                 listed
                     .into_iter()
@@ -584,7 +589,7 @@ impl AppRef {
             let mut listed = self
                 .store
                 .list(Some(&StorePath::from(base.trim_end_matches('/'))));
-            while let Some(meta) = listed.try_next().await.map_err(bucket)? {
+            while let Some(meta) = listed.try_next().await.map_err(provider)? {
                 if meta.location != tombstone && meta.location != marker {
                     return Ok(true);
                 }
@@ -621,24 +626,15 @@ impl AppRef {
         results.into_iter().collect()
     }
 
-    /// `deploy --recreate` (ADR 0028): removes the tombstone, only once
-    /// nothing else is left under the app's two prefixes, and leaves the
-    /// marker nodes compare their local files with
-    /// (`apps/<t>/<a>/recreated`, the tombstone's body). `false` if the
-    /// app has no tombstone (nothing to do). Refused until `late` has
-    /// passed since the tombstone and since any of the app's nodes last
-    /// wrote its heartbeat ([`LATE_WRITES`]): a write sent before then may
-    /// still land. Every time is the bucket's (#577): the stamps of those
-    /// writes, against the stamp of a probe this writes plus the time
-    /// elapsed since it was read; no machine's clock is compared with
-    /// another's.
-    ///
-    /// # Errors
-    /// Something is left (run `app delete` again), too soon, or the bucket.
-    pub async fn recreate(&self, late: Duration) -> Result<bool, DeployError> {
+    // Check before showing a plan and again after acceptance. Only the
+    // temporary clock probe is written. Never carry a check over the prompt.
+    async fn check_recreate(
+        &self,
+        late: Duration,
+    ) -> Result<Option<(String, object_store::ObjectMeta)>, DeployError> {
         self.check_not_restoring().await?;
         let Some(body) = self.tombstone().await? else {
-            return Ok(false);
+            return Ok(None);
         };
         // A writer of the tombstone and `recreated` (and of the change
         // marker after them): refused below the app's floor, before
@@ -656,8 +652,8 @@ impl AppRef {
         let seen = match self.store.head(&self.path(TOMBSTONE)).await {
             Ok(meta) => meta,
             // Removed since it was read: another --recreate finished.
-            Err(object_store::Error::NotFound { .. }) => return Ok(false),
-            Err(e) => return Err(bucket(e)),
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(provider(e)),
         };
         let written = stamp_ms(&seen);
         let served = self.name();
@@ -682,13 +678,34 @@ impl AppRef {
                 )));
             }
         }
-        let left = self.app_keys().await?;
-        if !left.is_empty() {
+        if self.has_keys().await? {
             return Err(DeployError::Nothing(
                 "the deleted app still has data in the bucket: run `wasmkeep app delete` again to \
                  finish removing it, then --recreate",
             ));
         }
+        Ok(Some((body, seen)))
+    }
+
+    /// `deploy --recreate` (ADR 0028): removes the tombstone, only once
+    /// nothing else is left under the app's two prefixes, and leaves the
+    /// marker nodes compare their local files with
+    /// (`apps/<t>/<a>/recreated`, the tombstone's body). `false` if the
+    /// app has no tombstone (nothing to do). Refused until `late` has
+    /// passed since the tombstone and since any of the app's nodes last
+    /// wrote its heartbeat ([`LATE_WRITES`]): a write sent before then may
+    /// still land. Every time is the bucket's (#577): the stamps of those
+    /// writes, against the stamp of a probe this writes plus the time
+    /// elapsed since it was read; no machine's clock is compared with
+    /// another's.
+    ///
+    /// # Errors
+    /// Something is left (run `app delete` again), too soon, or the bucket.
+    pub async fn recreate(&self, late: Duration) -> Result<bool, DeployError> {
+        let Some((body, seen)) = self.check_recreate(late).await? else {
+            return Ok(false);
+        };
+        let served = self.name();
         // The old life's floor, or none, stays under `formats/`, and leases of
         // its nodes may too: the new app is not to be taken for an old one that
         // no node of this version starts on (ADR 0043, section 5). Stopped after
@@ -713,18 +730,18 @@ impl AppRef {
                 )));
             }
             Err(object_store::Error::NotFound { .. }) => return Ok(false),
-            Err(e) => return Err(bucket(e)),
+            Err(e) => return Err(provider(e)),
         }
         self.store
             .put(&self.path(RECREATED), PutPayload::from(body.into_bytes()))
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         // Sent once: a repeat of one that took effect would remove the tombstone of an
         // `app delete` since. Without an answer, `--recreate` run again looks first.
         self.step(crate::operator::Step::Switching);
         match self.deletes.delete(&self.path(TOMBSTONE)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(bucket(e)),
+            Err(e) => return Err(provider(e)),
         }
         self.step(crate::operator::Step::Recreated);
         self.announce_change().await.map_err(|e| {
@@ -735,6 +752,11 @@ impl AppRef {
             ))
         })?;
         Ok(true)
+    }
+
+    /// A retry after a lost delete reply can still warn about older nodes.
+    pub async fn was_recreated(&self) -> Result<bool, DeployError> {
+        Ok(self.tombstone().await?.is_none() && self.recreated().await?.is_some())
     }
 
     /// The nodes whose lease of this app is still there and whose version is below what
@@ -794,7 +816,7 @@ impl AppRef {
             .map_ok(|m| (m.location.clone(), stamp_ms(&m)))
             .try_collect()
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let mut out = Vec::with_capacity(ours.len());
         for key in &ours {
             match stamps.get(key) {
@@ -819,12 +841,12 @@ impl AppRef {
         self.store
             .put(&probe, PutPayload::from_static(b"wasmkeep clock probe\n"))
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let read = self.store.head(&probe).await;
         let since = std::time::Instant::now();
         // Best effort: a probe left behind is outside every app.
         let _ = self.store.delete(&probe).await;
-        let stamp = stamp_ms(&read.map_err(bucket)?);
+        let stamp = stamp_ms(&read.map_err(provider)?);
         Ok(stamp.saturating_add(u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)))
     }
 
@@ -937,7 +959,7 @@ impl AppRef {
     pub async fn announce_change(&self) -> Result<(), DeployError> {
         announce_change(self.store.as_ref(), &self.prefix, &self.tenant, &self.app)
             .await
-            .map_err(|e| bucket(crate::secret_store::bucket_description(&e)))
+            .map_err(provider)
     }
 
     /// The app's change marker as read now (`None`: absent), for the
@@ -963,7 +985,7 @@ impl AppRef {
                     version: r.meta.version.clone(),
                 };
                 let bytes = if key.ends_with(".wasm") {
-                    r.bytes().await.map_err(bucket)?.to_vec()
+                    r.bytes().await.map_err(provider)?.to_vec()
                 } else {
                     let limit = if key.ends_with("/manifest") {
                         MAX_MANIFEST
@@ -974,13 +996,13 @@ impl AppRef {
                     };
                     bounded_bytes(r, limit)
                         .await
-                        .map_err(bucket)?
+                        .map_err(provider)?
                         .ok_or_else(|| DeployError::Corrupt(format!("{key} (size)")))?
                 };
                 Ok(Some((bytes, version)))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(bucket(e)),
+            Err(e) => Err(provider(e)),
         }
     }
 
@@ -997,7 +1019,7 @@ impl AppRef {
             .await
         {
             Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
-            Err(e) => Err(bucket(e)),
+            Err(e) => Err(provider(e)),
         }
     }
 

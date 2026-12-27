@@ -17,7 +17,6 @@ pub use read::{Args, run};
 const HEADER: &str = "wasmkeep-change 1";
 const CLUSTER: &str = "_cluster";
 const LIMIT: usize = 4 << 20;
-const DENIED: &str = "cannot save the intent. Need create (s3:PutObject with If-None-Match: *) under changes/. Change refused";
 
 /// Only these operations and their typed fields can be written.
 #[derive(Debug)]
@@ -50,24 +49,34 @@ impl Operation {
         }
     }
 
-    fn details(&self) -> Result<String, &'static str> {
-        let mut out = String::new();
+    fn append_details(&self, out: &mut String) {
         match self {
             Self::AssetsCollect(seconds) => out.push_str(&format!("retention_seconds {seconds}\n")),
             Self::Set(set) | Self::Unset(set) | Self::Reset(set) => {
+                // Unset can include names that match nothing. Do not
+                // copy arbitrary arguments or let them veto a change.
+                const RESERVE: usize =
+                    "secret \nsecrets_omitted \n".len() + usize::MAX.ilog10() as usize + 1;
+                let mut omitted = 0_usize;
                 for (scope, names) in set {
                     for name in names {
                         let qualified = format!("{scope}/{name}");
-                        if !valid_secret(&qualified) {
-                            return Err("invalid secret scope or name. Change refused");
+                        // Reserve room for the count even at the limit.
+                        if valid_secret(&qualified)
+                            && out.len() + qualified.len() + RESERVE <= LIMIT
+                        {
+                            out.push_str(&format!("secret {qualified}\n"));
+                        } else {
+                            omitted += 1;
                         }
-                        out.push_str(&format!("secret {qualified}\n"));
                     }
+                }
+                if omitted > 0 {
+                    out.push_str(&format!("secrets_omitted {omitted}\n"));
                 }
             }
             _ => {}
         }
-        Ok(out)
     }
 }
 
@@ -94,10 +103,15 @@ fn label(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || " ._@+-".contains(c))
 }
 
-fn valid_scope(s: &str) -> bool {
-    s == CLUSTER
-        || s.split_once('/')
-            .is_some_and(|(t, a)| [t, a].iter().all(|s| label(s) && !matches!(*s, "." | "..")))
+// Use the same escaped segments in the key and the intent. Reserve the
+// cluster folder even when an old tenant has that name.
+fn app_scope(tenant: &str, app: &str) -> String {
+    let scope = Path::from_iter([tenant, app]);
+    if tenant == CLUSTER {
+        scope.as_ref().replacen('_', "%5F", 1)
+    } else {
+        scope.to_string()
+    }
 }
 
 fn identity(flag: Option<&str>) -> Result<(String, &'static str), &'static str> {
@@ -108,12 +122,16 @@ fn identity(flag: Option<&str>) -> Result<(String, &'static str), &'static str> 
     } else {
         let name = ["LOGNAME", "USER", "USERNAME"]
             .into_iter()
-            .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
+            .find_map(|k| std::env::var_os(k).filter(|s| !s.is_empty()))
+            .and_then(|s| s.into_string().ok())
+            .filter(|s| label(s))
             .unwrap_or_else(|| "unknown".into());
-        (name, "login")
+        return Ok((name, "login"));
     };
     if !label(&name) {
-        return Err("invalid operator. Give --operator NAME with letters, digits, spaces or ._@+-");
+        return Err(
+            "invalid operator. Use letters, digits, spaces or ._@+- in --operator or WASMKEEP_OPERATOR",
+        );
     }
     Ok((name, source))
 }
@@ -126,7 +144,11 @@ fn machine() -> String {
         .into_owned();
     #[cfg(not(unix))]
     let name = std::env::var("COMPUTERNAME").unwrap_or_default();
-    if label(&name) { name } else { "unknown".into() }
+    known_label(&name).to_owned()
+}
+
+fn known_label(value: &str) -> &str {
+    if label(value) { value } else { "unknown" }
 }
 
 fn root(prefix: &str) -> Path {
@@ -142,17 +164,19 @@ fn key_parts(file: &str) -> Option<(i64, &str)> {
     .then_some((digits.parse().ok()?, id))
 }
 
-fn target_lines(target: Target<'_>) -> Result<String, &'static str> {
+// Both the old content hashes and today's random ids are 16 hex
+// digits. Keep any other spelling as one escaped object key segment.
+fn version_id(value: &str) -> String {
+    Path::from_iter([value]).to_string()
+}
+
+fn target_lines(target: Target<'_>) -> String {
     let mut text = String::new();
-    let mut version = |key: &str, value: &str| -> Result<(), &'static str> {
-        if !label(value) {
-            return Err("invalid version in change. Change refused");
-        }
-        text.push_str(&format!("{key} {value}\n"));
-        Ok(())
+    let mut version = |key: &str, value: &str| {
+        text.push_str(&format!("{key} {}\n", version_id(value)));
     };
     let (from, to) = match target {
-        Target::Other => return Ok(text),
+        Target::Other => return text,
         Target::Deploy {
             from,
             version: to,
@@ -160,11 +184,11 @@ fn target_lines(target: Target<'_>) -> Result<String, &'static str> {
             copy_of,
         } => {
             if let Some(c) = from {
-                version("version_from", &c.version)?;
+                version("version_from", &c.version);
             }
-            version("version_to", to)?;
+            version("version_to", to);
             if let Some(old) = copy_of {
-                version("copy_of", old)?;
+                version("copy_of", old);
             }
             (from.map(|c| c.seq), seq)
         }
@@ -174,7 +198,7 @@ fn target_lines(target: Target<'_>) -> Result<String, &'static str> {
         text.push_str(&format!("sequence_from {from}\n"));
     }
     text.push_str(&format!("sequence_to {to}\n"));
-    Ok(text)
+    text
 }
 
 #[derive(Default)]
@@ -184,19 +208,22 @@ struct Progress {
     step: Option<Step>,
 }
 
-struct Intent {
-    path: Path,
-    time: DateTime<Utc>,
+/// Only an explicit command flag can bypass the record on a real bucket.
+#[derive(Clone, Copy, Debug)]
+pub enum Recording<'a> {
+    Operator(Option<&'a str>),
+    WithoutRecord,
 }
 
 /// A single request. The app is absent for cluster commands.
 pub struct Change {
     bucket: Arc<dyn ObjectStore>,
-    folder: Path,
+    base: Path,
     scope: String,
     operation: Operation,
     operator: Option<String>,
-    intent: OnceCell<Intent>,
+    without_record: bool,
+    intent: OnceCell<Path>,
     progress: Mutex<Progress>,
 }
 
@@ -205,6 +232,32 @@ impl std::fmt::Debug for Change {
         f.debug_struct("Change")
             .field("operation", &self.operation.word())
             .finish_non_exhaustive()
+    }
+}
+
+impl Recording<'_> {
+    #[must_use]
+    pub fn change(
+        self,
+        bucket: &Arc<dyn ObjectStore>,
+        prefix: &str,
+        app: Option<(&str, &str)>,
+        operation: Operation,
+    ) -> Arc<Change> {
+        let scope = app.map_or_else(|| CLUSTER.to_owned(), |(t, a)| app_scope(t, a));
+        Arc::new(Change {
+            bucket: Arc::clone(bucket),
+            base: root(prefix),
+            scope,
+            operation,
+            operator: match self {
+                Self::Operator(name) => name.map(str::to_owned),
+                Self::WithoutRecord => None,
+            },
+            without_record: matches!(self, Self::WithoutRecord),
+            intent: OnceCell::new(),
+            progress: Mutex::default(),
+        })
     }
 }
 
@@ -217,19 +270,7 @@ impl Change {
         operation: Operation,
         operator: Option<&str>,
     ) -> Arc<Self> {
-        let scope = app.map_or_else(|| CLUSTER.to_owned(), |(t, a)| format!("{t}/{a}"));
-        let folder = scope
-            .split('/')
-            .fold(root(prefix), |p, part| p.join(part.to_owned()));
-        Arc::new(Self {
-            bucket: Arc::clone(bucket),
-            folder,
-            scope,
-            operation,
-            operator: operator.map(str::to_owned),
-            intent: OnceCell::new(),
-            progress: Mutex::default(),
-        })
+        Recording::Operator(operator).change(bucket, prefix, app, operation)
     }
 
     fn progress(&self) -> MutexGuard<'_, Progress> {
@@ -254,28 +295,46 @@ impl Change {
         Ok(())
     }
 
-    async fn start(&self, target: &str) -> Result<Intent, &'static str> {
-        if !valid_scope(&self.scope) {
-            return Err("invalid app in change. Change refused");
-        }
+    fn folder(&self) -> object_store::Result<Path> {
+        Ok(Path::parse(format!("{}/{}", self.base, self.scope))?)
+    }
+
+    async fn start(&self, target: &str) -> Result<Path, String> {
         let (operator, source) = identity(self.operator.as_deref())?;
         let time = DateTime::<Utc>::from(SystemTime::now());
         let ms = time.timestamp_millis();
         let id = wasmkeep_cluster::control::new_request_id();
-        let path = self.folder.clone().join(format!("{ms:020}-{id}"));
-        let body = format!(
-            "{HEADER}\ntime {ms}\napp {}\noperation {}\noperator {operator}\nsource {source}\nmachine {}\ncli {}\nrequest {id}\n{}{target}",
+        let folder = self.folder().map_err(|_| "invalid change key")?;
+        let path = folder.join(format!("{ms:020}-{id}"));
+        let mut body = format!(
+            "{HEADER}\ntime {ms}\napp {}\noperation {}\noperator {operator}\nsource {source}\nmachine {}\ncli {}\nrequest {id}\n{target}",
             self.scope,
             self.operation.word(),
             machine(),
-            wasmkeep_server::VERSION,
-            self.operation.details()?
+            known_label(wasmkeep_server::VERSION),
         );
-        if body.len() > LIMIT {
-            return Err("intent too large. Change refused");
+        self.operation.append_details(&mut body);
+        match self.create(&path, body).await {
+            Ok(()) => Ok(path),
+            // This request alone uses the key. A retry can find its own write.
+            Err(object_store::Error::AlreadyExists { path: existing, .. })
+                if existing == path.as_ref() =>
+            {
+                Ok(path)
+            }
+            Err(e) => {
+                let why = wasmkeep_server::secret_store::bucket_description(&e);
+                let mut message = format!("cannot create {path} ({why}). Change refused.");
+                if matches!(e, object_store::Error::PermissionDenied { .. }) {
+                    message.push_str(" Need s3:PutObject with If-None-Match: *.");
+                    if !matches!(self.operation, Operation::AssetsCollect(_)) {
+                        message
+                            .push_str(" In an emergency only, --without-record leaves no record.");
+                    }
+                }
+                Err(message)
+            }
         }
-        self.create(&path, body).await.map_err(|_| DENIED)?;
-        Ok(Intent { path, time })
     }
 
     /// Wrap a command that has no switch of its own. The future is first
@@ -300,13 +359,18 @@ impl Change {
         };
         let body = {
             let progress = self.progress();
-            let outcome = match (result, progress.step) {
-                (Ok(_), _) => "ok".to_owned(),
-                (_, Some(Step::Switching)) => "unknown".to_owned(),
-                (_, Some(Step::Switched(stage))) => format!("switched, then failed at {stage}"),
-                _ => "failed".to_owned(),
+            let time = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
+            let (outcome, step) = match (result, progress.step) {
+                (Ok(_), _) => ("ok", None),
+                (_, Some(Step::Switching)) => ("unknown", None),
+                (_, Some(Step::Switched(stage))) => ("switched-then-failed", Some(stage)),
+                _ => ("failed", None),
             };
-            let mut body = format!("{HEADER}\noutcome {outcome}\n{}", progress.target);
+            let mut body = format!("{HEADER}\ntime {time}\noutcome {outcome}\n");
+            if let Some(stage) = step {
+                body.push_str(&format!("step {}\n", known_label(stage)));
+            }
+            body.push_str(&progress.target);
             if progress.recreated {
                 body.push_str("recreated yes\n");
             }
@@ -315,41 +379,48 @@ impl Change {
             }
             body
         };
-        let saved = match Path::parse(format!("{}.end", intent.path)) {
+        let saved = match Path::parse(format!("{intent}.end")) {
             Ok(end) => self.create(&end, body).await.is_ok(),
             Err(_) => false,
         };
         if !saved {
             eprintln!(
-                "warning: could not save the outcome under changes/. Check create permission. The command result stands."
+                "warning: could not save the outcome under changes/. The command result stands."
             );
         }
-        let _ = self.prune(intent.time).await;
+        let _ = self.prune(intent).await;
     }
 
-    async fn prune(&self, now: DateTime<Utc>) -> object_store::Result<()> {
-        let Some(before) = now.checked_sub_months(Months::new(13)) else {
-            return Ok(());
-        };
-        let mut listed = self.bucket.list(Some(&self.folder));
-        let mut removed = 0;
+    // The listing gives both stamps, even for a role without GetObject.
+    // It can be unordered. Keep just the oldest 100 until we see it all.
+    async fn prune(&self, written: &Path) -> object_store::Result<()> {
+        let folder = self.folder()?;
+        let mut listed = self.bucket.list(Some(&folder));
+        let mut oldest = std::collections::BTreeSet::new();
+        let mut cutoff = None;
         while let Some(meta) = listed.try_next().await? {
+            if meta.location == *written {
+                cutoff = meta.last_modified.checked_sub_months(Months::new(13));
+                continue;
+            }
             let Some(file) = meta
                 .location
                 .as_ref()
-                .strip_prefix(self.folder.as_ref())
+                .strip_prefix(folder.as_ref())
                 .and_then(|s| s.strip_prefix('/'))
             else {
                 continue;
             };
-            if let Some((time, _)) = key_parts(file.strip_suffix(".end").unwrap_or(file))
-                && time < before.timestamp_millis()
-            {
-                self.bucket.delete(&meta.location).await?;
-                removed += 1;
-                if removed == 100 {
-                    break;
+            if key_parts(file.strip_suffix(".end").unwrap_or(file)).is_some() {
+                oldest.insert((meta.last_modified, meta.location));
+                if oldest.len() > 100 {
+                    oldest.pop_last();
                 }
+            }
+        }
+        for (stamp, key) in oldest {
+            if cutoff.is_some_and(|before| stamp < before) {
+                self.bucket.delete(&key).await?;
             }
         }
         Ok(())
@@ -384,10 +455,17 @@ fn kind(e: &anyhow::Error) -> &'static str {
 
 #[async_trait::async_trait]
 impl Recorder for Change {
-    async fn before(&self, target: Target<'_>) -> Result<(), &'static str> {
-        let lines = target_lines(target)?;
+    async fn before(&self, target: Target<'_>) -> Result<(), String> {
+        if self.without_record {
+            return Ok(());
+        }
+        let lines = target_lines(target);
         self.intent.get_or_try_init(|| self.start(&lines)).await?;
-        self.progress().target = lines;
+        // Each proposal has its own progress, even after a first switch
+        // across a recreation. Keep the fact that we removed a tombstone.
+        let mut progress = self.progress();
+        progress.target = lines;
+        progress.step = None;
         Ok(())
     }
 
