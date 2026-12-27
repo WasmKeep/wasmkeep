@@ -1,0 +1,35 @@
+# https://wasmkeep.dev/install.sh is what people pipe into a shell. Every hour: is it, byte for
+# byte, the script of the latest release? If not, this run is red, and GitHub says so by mail.
+name: install script
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  same:
+    name: the website's install.sh is the latest release's
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: |
+          set -euo pipefail
+          # The latest release; and the one before it, while the latest is younger than three
+          # hours: the website follows a release by hand.
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq '
+            [.[] | select(.draft | not) | select(.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$"))]
+            | sort_by(.tag_name | ltrimstr("v") | split(".") | map(tonumber)) | reverse
+            | if (now - (.[0].published_at | fromdate)) < 10800 then .[0:2] else .[0:1] end
+            | .[].tag_name')
+          get() { curl -fsSL --retry 5 --retry-all-errors --max-time 30 -o "$2" "$1"; }
+          get https://wasmkeep.dev/install.sh website.sh
+          for tag in $tags; do
+            get "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$tag/scripts/install.sh" released.sh
+            if cmp released.sh website.sh; then echo "the same as $tag"; exit 0; fi
+          done
+          echo "::error::https://wasmkeep.dev/install.sh is not scripts/install.sh of ${tags//$'\n'/ or }"
+          diff released.sh website.sh | head -n 40 || true
+          exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
