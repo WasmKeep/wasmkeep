@@ -124,6 +124,19 @@
       ]
     },
     {
+      "pattern": "workflow.steps", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_steps", "columns": [["id", "INTEGER"], ["form", "INTEGER"], ["body", "BLOB"]] },
+        { "table": "wasmkeep_steps_result", "columns": [["pos", "INTEGER"], ["name", "TEXT"], ["reply", "BLOB"]] }
+      ]
+    },
+    {
+      "pattern": "workflow.handler", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_step_reply", "columns": [["key", "TEXT"], ["form", "INTEGER"], ["request", "BLOB"], ["reply", "BLOB"]] }
+      ]
+    },
+    {
       "pattern": "workflow", "version": 1, "sdks": ["rust", "typescript"],
       "tables": [
         { "table": "wasmkeep_wf", "columns": [["id", "INTEGER"], ["status", "TEXT"], ["run_id", "TEXT"], ["input", "BLOB"], ["output", "BLOB"], ["error", "TEXT"], ["created_at", "INTEGER"], ["updated_at", "INTEGER"], ["finished_at", "INTEGER"], ["unfinished_runs", "INTEGER"]] },

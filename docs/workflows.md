@@ -9,6 +9,10 @@ TypeScript SDKs have it ([TypeScript](#typescript) below); Go, Python, C,
 Zig, D and MoonBit have the client side ([Go](#go), [Python](#python),
 [C](#c), [Zig](#zig), [D](#d), [MoonBit](#moonbit)).
 
+For a Rust handler that chooses its next step by name, see
+[Workflows with named steps](named-steps.md). It uses a separate
+engine class and the same client. This page covers replay.
+
 ## Writing a workflow
 
 A workflow is a function. The runner calls it from the top every time the
