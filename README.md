@@ -16,7 +16,21 @@ standard Wasm components, on your own machines.**
 
 ## Start here
 
-On Linux, x86_64 or aarch64 (glibc 2.28 or newer). Get the binary:
+On Linux, x86_64 or aarch64 (glibc 2.28 or newer). The latest version, into `~/.local/bin`:
+
+```bash
+curl -fsSL https://wasmkeep.dev/install.sh | sh
+```
+
+It checks the download's checksum, and its signature if you have cosign
+([the script](scripts/install.sh)). One fixed version, with the script of that release:
+
+```bash
+v=0.23.0
+curl -fsSL "https://raw.githubusercontent.com/WasmKeep/wasmkeep/v$v/scripts/install.sh" | sh -s -- --version "$v"
+```
+
+Or by hand:
 
 <!-- test: download -->
 ```bash
