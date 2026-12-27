@@ -690,24 +690,20 @@ async fn the_released_node_is_told_by_configuration() {
     server.stop().await;
 }
 
-/// The third cut: the root took a batch and stopped before its own durable point, so it
-/// has not told the leaf that the batch may go. And the tree was asked to grow while its
-/// directory could not be reached. The released node ends both.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn typescript_root_stopped_before_it_confirms_is_taken_over_by_the_released_node() {
-    let Some([leaf, sum, directory]) = typescript_nodes() else {
-        return;
-    };
-    let node = released_node();
-    let driver = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+/// A tree in TypeScript whose root took a batch and was stopped before its next flush, 2 s
+/// later, which confirms it: where, and how many batches it took and confirmed. On a slow
+/// machine that flush can come first.
+async fn root_stopped_after_a_batch(
+    [leaf, sum, directory, driver]: [&[u8]; 4],
+) -> (tempfile::TempDir, i64, i64) {
     let data = tempfile::tempdir().unwrap();
-    let server = start_classes(data.path(), [&leaf, &sum, &directory, &driver], 16 << 20).await;
+    let server = start_classes(data.path(), [leaf, sum, directory, driver], 16 << 20).await;
     assert_eq!(command(server.addr, "setup/tree/3").await, "ok");
     shape(server.addr, 3).await;
     server.stop().await;
 
     // The directory's class runs the leaf's code, which refuses.
-    let blind: [&[u8]; 4] = [&leaf, &sum, &leaf, &driver];
+    let blind: [&[u8]; 4] = [leaf, sum, leaf, driver];
     let server = start_classes(data.path(), blind, 16 << 20).await;
     assert_eq!(command(server.addr, "setup/tree/8").await, "ok");
     assert_eq!(command(server.addr, "add/tree/10/1").await, "ok");
@@ -721,11 +717,32 @@ async fn typescript_root_stopped_before_it_confirms_is_taken_over_by_the_release
     let (have, durable): (i64, i64) = root
         .query_row(taken, [], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
+    (data, have, durable)
+}
+
+/// The third cut: the root took a batch and stopped before its own durable point, so it
+/// has not told the leaf that the batch may go. And the tree was asked to grow while its
+/// directory could not be reached. The released node ends both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_root_stopped_before_it_confirms_is_taken_over_by_the_released_node() {
+    let Some([leaf, sum, directory]) = typescript_nodes() else {
+        return;
+    };
+    let node = released_node();
+    let driver = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let classes: [&[u8]; 4] = [&leaf, &sum, &directory, &driver];
+    let mut made = root_stopped_after_a_batch(classes).await;
+    for _ in 0..4 {
+        if made.1 > made.2 {
+            break;
+        }
+        made = root_stopped_after_a_batch(classes).await;
+    }
+    let (data, have, durable) = made;
     assert!(
         have > durable,
-        "stopped too late: {have} taken, {durable} confirmed"
+        "stopped too late each time: {have} taken, {durable} confirmed"
     );
-    drop(root);
     assert!(unsent(data.path(), "leaf/tree.0").0 > 0);
 
     let server = start_classes(data.path(), [&node, &node, &directory, &driver], 16 << 20).await;
