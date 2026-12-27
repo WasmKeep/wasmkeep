@@ -359,7 +359,7 @@ label() {
 # every room class from this checkout's SDK.
 # Outside this checkout: inside it, the old crates would inherit this
 # workspace's version (version.workspace) instead of their own.
-old_src=${MIXED_VERSION_OLD_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/wasmkeep-mixed-version/src-$OLD_VERSION}
+old_src=${MIXED_VERSION_OLD_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/wasmkeep-mixed-version/guests-$OLD_VERSION}
 create_old_src() (
   if [ -e "$old_src" ] || [ -L "$old_src" ]; then
     echo "need a new directory for the old source: $old_src" >&2
@@ -371,7 +371,8 @@ create_old_src() (
   trap 'rm -rf -- "$stage"' EXIT
   git archive "$OLD_VERSION" crates/wasmkeep-sdk crates/wasmkeep-wit \
     crates/wasmkeep-server/tests/guests/room-scaling \
-    crates/wasmkeep-server/tests/guests/room-scaling-front rust-toolchain.toml \
+    crates/wasmkeep-server/tests/guests/room-scaling-front \
+    crates/wasmkeep-server/tests/guests/test-actor rust-toolchain.toml \
     | tar -x -C "$stage"
   # The old crates inherit their version and settings from the old
   # workspace root: keep it, with only the members extracted here.
@@ -391,14 +392,16 @@ fi
 guest() { (cd "$1" && cargo build -j 4 --release --locked --target wasm32-wasip2 --target-dir "$PWD/target" -q); }
 guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling"
 guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling-front"
+guest "$old_src/crates/wasmkeep-server/tests/guests/test-actor"
 guest crates/wasmkeep-server/tests/guests/room-scaling
-guest crates/wasmkeep-server/tests/guests/test-actor
 guest bench/ledger
 rel=target/wasm32-wasip2/release
 old_room=$old_src/crates/wasmkeep-server/tests/guests/room-scaling/$rel/room_scaling_guest.wasm
 old_front=$old_src/crates/wasmkeep-server/tests/guests/room-scaling-front/$rel/room_scaling_front.wasm
 new_room=$root/crates/wasmkeep-server/tests/guests/room-scaling/$rel/room_scaling_guest.wasm
-test_actor=$root/crates/wasmkeep-server/tests/guests/test-actor/$rel/test_actor.wasm
+# The old release's, as an app's is before an upgrade: this checkout's may import what
+# the old release does not link, and its nodes and its CLI rightly refuse that.
+test_actor=$old_src/crates/wasmkeep-server/tests/guests/test-actor/$rel/test_actor.wasm
 ledger=$root/bench/ledger/$rel/ledger.wasm
 
 # ---------------------------------------------------------------- the run

@@ -89,3 +89,11 @@ says what stays open.
 - **[Calling outside APIs](../apis-outside.md):** requests that say what happened, streamed answers and checked webhooks, with a
   [shop](../../examples/shop) as an example.
 - **[An external S3 bucket](../connect-s3.md)** for actors and fronts.
+
+## What of this was run
+
+**With the binaries,** the published 0.23.1 and a build of 0.24 before its release, three nodes on one machine and an S3
+server for tests: each node moved to 0.24 while clients read, wrote and stayed connected; one put back to 0.23.1 and
+moved again; nodes killed while a peer held their newest writes; deploys, secrets and backups by the commands of both; the
+finalize, which refuses beside a node of 0.23.1; after it a node of 0.23.1 is refused, and so is one of 0.22.0. The
+components were built with 0.23.1. No app in it was encrypted, and none called an outside service.
