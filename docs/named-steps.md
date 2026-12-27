@@ -65,7 +65,7 @@ deploying your own app. Deploy all three classes together with
 | `HANDLER` | `order-steps` | Class that does the work |
 | `DEFINITION` | `v1` | Version the handler dispatches on |
 | `FIRST` | `reserve` | Initial step |
-| `RETENTION_MS` | `604800000` | Time to keep a finished run. Defaults to seven days. |
+| `RETENTION_MS` | `604800000` | Time to keep a finished run. At least 60 seconds. Defaults to seven days. |
 
 Only retention is optional. Start pins the handler class, definition,
 first step and retention. Access checks always use the current caller
@@ -111,8 +111,8 @@ name again. Each position has a new key.
   deadline. An event can arrive before its wait. An event received at
   the deadline is late and stays for a later wait, even if the alarm
   itself runs late. Receipt time is when the engine handles the event.
-  Each delivery counts. Resending after a lost acknowledgement can
-  queue two events.
+  Sending the same event twice queues two copies. The first wait
+  consumes one. A later wait for the same name can take the other.
 - A cancel queues behind a running call. If the answer commits first,
   its result stays saved. A final answer wins. Otherwise cancellation
   stops the remaining steps when it reaches the mailbox. It cannot
@@ -122,8 +122,8 @@ name again. Each position has a new key.
   deletes itself. Each delete is durable. A failed cleanup leaves the
   name occupied and the alarm retries. Once deleted, status returns
   `404`. A new start gets a fresh random run ID and fresh keys.
-  Events and cancellations address the current run by name. Avoid
-  reusing a name while old client requests can still arrive.
+  Events and cancellations carry no run ID. They act on the current
+  run under that name. Wait for old requests to expire before reuse.
 
 ## Write a handler
 
@@ -155,11 +155,13 @@ messages. A raw Wasm trap can lose its text. The engine still retries.
 The engine saves the attempt and a retry alarm before each call.
 A crash before the answer is saved can repeat that position. It
 keeps the exact input and signal. The first retry waits one second.
-The delay doubles up to five minutes. Missing handlers, failed calls
-and explicit retries share a limit of 12 saved failures per position.
-An attempt interrupted before a failure is saved only grows the delay.
-On the twelfth failure the engine takes the exhaustion step supplied
-in that reply or fails the run. A missing handler alone gets all 12 tries.
+The delay doubles up to five minutes. Each position has a budget of
+12 saved failures. Missing handlers, explicit retries and lost calls
+all count. The provider may have charged the card before a reply was
+lost. The run can still fail after payment. If the engine dies before
+saving a failure, that attempt only increases the delay. On the twelfth
+failure the engine takes the exhaustion step in that reply or fails
+the run.
 
 ## The order in five languages
 
@@ -288,10 +290,32 @@ string with its four-byte length. Text is a byte string in UTF-8.
 Inputs, results and event payloads are opaque bytes.
 
 Send definition, position, name, key, input and signal in that order.
-A key is 32 lowercase hex digits, a hyphen and the zero-based position
-in decimal. Signal 0 means no wait. Signal 1 carries a payload, which
-can be empty. Signal 2 means timeout. A successful reply has status
-`200`. Its first field is a text tag.
+The key is `RUN-POSITION`. Split at the last hyphen. `RUN` is opaque,
+nonempty text. This engine uses 32 lowercase hex digits. `POSITION`
+must match the unsigned 64-bit position in decimal without leading
+zeros. A handler accepts the full range. This engine starts at zero
+and stops after 1,024 positions.
+
+Signal 0 means no wait. Signal 1 carries a payload, which can be empty.
+Signal 2 means timeout. A handler refuses trailing fields with `400`
+before doing any work. A new field could change what a payment means.
+Use a new protocol version for new request fields.
+
+Every handler reply includes this header once, even on errors and cleanup.
+
+```http
+x-wasmkeep-steps: 1;frame=133120;name=128;key=128;input=65536;event=4096
+```
+
+The first value is the protocol version. Each `name=value` after it
+gives a request limit in bytes. `frame` covers the whole body. `name`
+applies to the definition and step name separately. `key` covers the
+whole key. All three text fields exclude LF and NUL. `input` and
+`event` bound the input and event payload. Later handlers can add
+parameters. Ignore unknown parameters. A future engine must respect
+the limits the handler advertises.
+
+A successful reply has status `200`. Its first field is a text tag.
 
 | Tag | Remaining fields in order |
 | --- | --- |
@@ -303,10 +327,15 @@ can be empty. Signal 2 means timeout. A successful reply has status
 | `fail` | Error text |
 
 A malformed reply fails the run. This includes trailing bytes, short
-fields and unknown tags. Handler statuses `400`, `409`, `413` and `422`
-fail it too. Other non-200 answers request a retry. Cleanup uses a POST
-to `wasmkeep-steps/v1/delete` with the 32 lowercase hex digits of the run ID
-alone. A late delete leaves another run's saved replies intact.
+fields and unknown tags. Status `400`, `409`, `413` or `422` fails the
+run only with the version 1 header. The host can return the same
+statuses. Without the marker the engine retries. Other non-200 answers
+also request a retry.
+
+Cleanup uses a POST to `wasmkeep-steps/v1/delete`. Send `RUN` alone.
+Allow up to 126 bytes for `RUN` to leave room for `-0` in a key. The
+handler deletes its database only if every saved key belongs to that
+exact run. A late delete leaves another run's replies intact.
 
 ## Limits
 
@@ -321,9 +350,16 @@ alone. A late delete leaves another run's saved replies intact.
 | Error text, 1 to 1,024 bytes | Invalid reply fails the run. |
 | Delay or timeout, 0 to 365 days | Invalid reply fails the run. |
 
-Retention ranges from one millisecond to 365 days. Bad start settings
-return `500`. An event for a finished run gets `409`. A status, event
-or cancellation for an unknown name gets `404`.
+Retention ranges from 60 seconds to 365 days. The default event limit
+is 30 seconds. The caller stops waiting 5 seconds early. Allow 25
+seconds for delivery and 30 seconds for the handler. If the engine
+dies after sending a call, cancellation can reach it before that call
+reaches the handler. Early deletion could let the old call charge a
+card on a fresh actor. Keep retention longer than the longest call
+if you raise the event limit.
+
+Bad start settings return `500`. An event for a finished run gets
+`409`. A status, event or cancellation for an unknown name gets `404`.
 
 ## Stored form 1
 
@@ -333,12 +369,16 @@ The [schema registry](../conformance/schema/patterns.json) separates
 retention, position, attempt and failure counts, alarm time, current
 work or final state, and queued events. The handler uses
 `wasmkeep_step_reply`. Both rows have a form number. An unknown form
-stops the read with a diagnostic.
+stops the read with a diagnostic. The handler checks all rows before
+it runs work or deletes the log.
 
 The engine inserts the full settled reply in `wasmkeep_steps_result`
 under its position. It updates the run row and sets the alarm inside
 that same transaction. A single durable commit covers the result,
 next name and input, deadline, event consumption and alarm. No earlier
 handler runs to reconstruct the next step. The two actors commit
-separately. Restore the pair together. Restoring just one can separate
-a run from its replies.
+separately.
+
+**Restore the engine and handler together.** Use the same recovery
+point for both. Restoring just one can separate a run from its saved
+replies. Check the provider's records before resuming a payment.

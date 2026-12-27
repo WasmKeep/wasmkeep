@@ -9,6 +9,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 const ID: &str = "0102030405060708090a0b0c0d0e0f10";
 const NEW: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+fn response((status, body): (u16, Vec<u8>)) -> actors::Response {
+    actors::Response {
+        status,
+        headers: vec![],
+        body,
+    }
+}
+
 fn next(name: &str, input: &[u8]) -> Next {
     Next {
         name: name.into(),
@@ -25,7 +33,7 @@ fn new(id: &str, input: Vec<u8>, now: u64) -> Result<Run, String> {
             name: "first".into(),
             input,
         },
-        500,
+        60_000,
         now,
     )
 }
@@ -64,7 +72,7 @@ fn form_one_keeps_the_wait_and_the_unmatched_event() {
     let body = wire::unhex(concat!(
         "000000203031303230333034303530363037303830393061306230633064306530663130",
         "0000000868616e646c657273000000027631",
-        "00000000000001f400000000000000010000000000000000000000000000000000000000000000c8",
+        "000000000000ea6000000000000000010000000000000000000000000000000000000000000000c8",
         "0000000477616974000000046c6f6f7000000005696e707574000000026f6b",
         "0000000000000001000000056f74686572000000000000006400000001ff",
     ))
@@ -137,14 +145,14 @@ fn missing_until_the_last_try_and_an_interrupted_attempt() {
     for seconds in [2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300] {
         let now = run.at;
         assert_eq!(run.begin(now).unwrap(), original);
-        assert!(!run.answer(outcome(Ok((404, vec![]))), now));
+        assert!(!run.answer(outcome(Ok(response((404, vec![])))), now));
         assert_eq!(run.at, now + seconds * 1000);
         run.event("news".into(), vec![], now).unwrap();
         assert!(run.begin(run.at - 1).is_none());
         run = saved(&run);
     }
     for (last, state) in [
-        (outcome(Ok((404, vec![]))), State::Failed),
+        (outcome(Ok(response((404, vec![])))), State::Failed),
         (Move::Done(vec![]), State::Completed),
         (retry(Some(next("undo", b"why"))), State::Running),
     ] {
@@ -178,7 +186,7 @@ fn frame_queue_and_run_limits_have_explicit_outcomes() {
                 after: After::Now,
             },
         ] {
-            let decoded = outcome(Ok((200, answer.encode())));
+            let decoded = outcome(Ok(response((200, answer.encode()))));
             if size == MAX_BYTES {
                 assert_eq!(decoded, answer);
             } else {
@@ -187,7 +195,7 @@ fn frame_queue_and_run_limits_have_explicit_outcomes() {
         }
     }
     assert!(matches!(
-        outcome(Ok((200, b"broken".to_vec()))),
+        outcome(Ok(response((200, b"broken".to_vec())))),
         Move::Fail(_)
     ));
     let mut run = fresh();
@@ -480,7 +488,7 @@ fn story(die: usize, cancel: bool) -> Vec<String> {
                     let reply = Move::decode(row[1].as_bytes().unwrap()).unwrap();
                     assert_eq!(reply, delivered[i].1);
                 }
-                assert_eq!(run.at, now + 500);
+                assert_eq!(run.at, now + 60_000);
                 ended = true;
                 return;
             }
@@ -510,7 +518,7 @@ fn story(die: usize, cancel: bool) -> Vec<String> {
                     assert_eq!(class, "handlers");
                     if path == protocol::DELETE {
                         assert!(ended);
-                        return store::forget(&mut handler, &body);
+                        return store::forget(&mut handler, &body).map(response);
                     }
                     assert_eq!(path, protocol::RUN);
                     let work = Step::decode(&body).unwrap();
@@ -573,6 +581,7 @@ fn story(die: usize, cancel: bool) -> Vec<String> {
                         }
                         Ok(Some(m))
                     })
+                    .map(response)
                 },
             )
             .unwrap();
@@ -643,7 +652,7 @@ fn a_cancel_that_arrives_during_a_call_runs_after_its_save() {
                 clock.set(101);
                 mailbox = Some(Command::Cancel);
                 clock.set(102);
-                Ok((200, answer.encode()))
+                Ok(response((200, answer.encode())))
             },
         )
         .unwrap();
@@ -657,7 +666,7 @@ fn a_cancel_that_arrives_during_a_call_runs_after_its_save() {
             assert_eq!(before, cancelled);
         } else {
             assert_eq!(status.state, State::Cancelled);
-            assert_eq!(cancelled.at, 603);
+            assert_eq!(cancelled.at, 60_103);
         }
         // An old delivery cannot start more work or delete it early.
         wake(&mut engine, || 202, |_, _, _| unreachable!()).unwrap();
@@ -678,14 +687,14 @@ fn a_lost_handler_answer_is_recovered_from_its_log() {
             || now,
             |_, _, body| {
                 requests.push(body.clone());
-                let response = store::handle(&mut handler, &body, |_, _| {
+                let reply = store::handle(&mut handler, &body, |_, _| {
                     assert_eq!(now, 100);
                     Ok(Some(Move::Done(vec![])))
                 })?;
                 if now == 100 {
                     return Err("answer lost".into());
                 }
-                Ok(response)
+                Ok(response(reply))
             },
         )
         .unwrap();
@@ -754,19 +763,26 @@ fn start_is_idempotent_during_a_rollout_and_cleanup_waits_for_both_actors() {
             assert_eq!(step.definition, "v1");
             assert_eq!(step.input, b"original");
             assert_eq!(step.key, format!("{ID}-0"));
-            Ok((200, Move::Done(vec![]).encode()))
+            Ok(response((200, Move::Done(vec![]).encode())))
         },
     )
     .unwrap();
-    assert!(wake(&mut engine, || 1510, |_, _, _| Ok((503, vec![]))).is_err());
-    assert_eq!(engine.run().unwrap().status(1600).state, State::Completed);
+    assert!(
+        wake(
+            &mut engine,
+            || 61_010,
+            |_, _, _| Ok(response((503, vec![])))
+        )
+        .is_err()
+    );
+    assert_eq!(engine.run().unwrap().status(61_100).state, State::Completed);
     wake(
         &mut engine,
-        || 2000,
+        || 62_000,
         |_, path, body| {
             assert_eq!(path, protocol::DELETE);
             assert_eq!(body, ID.as_bytes());
-            Ok((200, vec![]))
+            Ok(response((200, vec![])))
         },
     )
     .unwrap();
@@ -799,6 +815,155 @@ fn callback_panics_and_errors_roll_back_with_their_reason() {
     assert!(
         handler
             .query("SELECT * FROM effects", &[])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_marked_refusals_are_final() {
+    for status in [400, 409, 413, 422] {
+        let mut reply = response((status, vec![]));
+        assert!(
+            matches!(outcome(Ok(reply.clone())), Move::Retry { .. }),
+            "{status}"
+        );
+        for marker in ["1", &protocol::limits(), "1;extra=2"] {
+            reply.headers = vec![("X-WasmKeep-Steps".into(), marker.into())];
+            assert!(
+                matches!(outcome(Ok(reply.clone())), Move::Fail(_)),
+                "{status}"
+            );
+        }
+        reply.headers.push((protocol::HEADER.into(), "1".into()));
+        assert!(matches!(outcome(Ok(reply.clone())), Move::Retry { .. }));
+        for marker in ["", "10", "2;input=1"] {
+            reply.headers = vec![(protocol::HEADER.into(), marker.into())];
+            assert!(
+                matches!(outcome(Ok(reply.clone())), Move::Retry { .. }),
+                "{status}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_key_cannot_write_beside_a_later_form() {
+    let schedule = Schedule::default();
+    let mut handler = Disk::open(&schedule, &HANDLER);
+    handler
+        .exec(
+            "INSERT INTO wasmkeep_step_reply VALUES ('old-0', 2, x'', x'')",
+            &[],
+        )
+        .unwrap();
+    let body = fresh().begin(100).unwrap().encode();
+    let reply = store::handle(&mut handler, &body, |_, _| panic!("called handler"));
+    assert!(reply.unwrap_err().contains("form"));
+    assert_eq!(schedule.boundary.get(), 0);
+}
+
+#[test]
+fn forget_matches_the_whole_run_before_the_last_hyphen() {
+    let schedule = Schedule::default();
+    let mut handler = Disk::open(&schedule, &HANDLER);
+    let mut step = fresh().begin(100).unwrap();
+    step.key = "shop-42-0".into();
+    let body = step.encode();
+    assert_eq!(
+        store::handle(&mut handler, &body, |_, _| Ok(Some(wait())))
+            .unwrap()
+            .0,
+        200
+    );
+    for other in ["shop", "shop-4", "shop-42-0"] {
+        assert_eq!(
+            store::forget(&mut handler, other.as_bytes()).unwrap().0,
+            200
+        );
+        assert_eq!(schedule.boundary.get(), 2);
+    }
+    assert_eq!(store::forget(&mut handler, b"shop-42").unwrap().0, 200);
+    assert_eq!(schedule.boundary.get(), 4);
+}
+
+#[test]
+fn retention_must_outlast_an_in_flight_call() {
+    for ms in [59_999, 1, 0] {
+        let reason = Run::start(
+            ID.into(),
+            "handlers".into(),
+            "v1".into(),
+            next("pay", b""),
+            ms,
+            100,
+        )
+        .unwrap_err();
+        assert!(
+            reason.contains("RETENTION_MS") && reason.contains("60000") && reason.contains("call"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn a_call_sent_before_a_crash_cannot_arrive_after_cleanup() {
+    let schedule = Schedule::default();
+    let mut engine = Disk::open(&schedule, &ENGINE);
+    let mut handler = Disk::open(&schedule, &HANDLER);
+    store::save(&mut engine, &fresh(), None).unwrap();
+    let mut in_flight = None;
+    let death = catch_unwind(AssertUnwindSafe(|| {
+        wake(
+            &mut engine,
+            || 100,
+            |_, _, body| {
+                in_flight = Some(body);
+                std::panic::panic_any(Death);
+            },
+        )
+        .unwrap();
+    }));
+    assert!(death.unwrap_err().is::<Death>());
+    assert_eq!(engine.run().unwrap().at, 1100);
+    apply(&mut engine, Command::Cancel, 101, |_, _| unreachable!()).unwrap();
+    let deliver = |_: &str, path: &str, body: Vec<u8>| {
+        assert_eq!(path, protocol::DELETE);
+        store::forget(&mut handler, &body).map(response)
+    };
+    wake(&mut engine, || 25_100, deliver).unwrap();
+    assert!(
+        engine.run().is_some(),
+        "deleted while the request could still arrive"
+    );
+    assert!(
+        schedule
+            .saves
+            .borrow()
+            .iter()
+            .all(|s| !s.starts_with("delete"))
+    );
+    let body = in_flight.unwrap();
+    assert_eq!(
+        store::handle(&mut handler, &body, |_, _| Ok(Some(Move::Done(
+            b"paid".to_vec()
+        ))))
+        .unwrap()
+        .0,
+        200
+    );
+    wake(&mut engine, || 60_100, |_, _, _| unreachable!()).unwrap();
+    assert_eq!(engine.run().unwrap().at, 60_101);
+    wake(
+        &mut engine,
+        || 60_101,
+        |_, _, body| store::forget(&mut handler, &body).map(response),
+    )
+    .unwrap();
+    assert!(engine.run().is_none());
+    assert!(
+        handler
+            .query("SELECT * FROM wasmkeep_step_reply", &[])
             .unwrap()
             .is_empty()
     );

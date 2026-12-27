@@ -33,15 +33,20 @@ static wk_response success(wk_bytes b) {
   return wk_reply_copy(200, "application/octet-stream", b.ptr, b.len);
 }
 
+static bool known_forms(void) {
+  return check("SELECT EXISTS(SELECT 1 FROM wasmkeep_step_reply WHERE form IS NOT 1)", 0,
+               "unknown workflow row form");
+}
+
 static wk_response forget(wk_bytes id) {
   if (!wk_step_id(id))
     return wk_reply(400, "invalid run id");
-  if (!check("SELECT EXISTS(SELECT 1 FROM wasmkeep_step_reply WHERE form != 1)", 0,
-             "unknown workflow row form"))
+  if (!known_forms())
     return failure();
   int64_t other;
   if (!wk_try_query_int(&other,
-                        "SELECT EXISTS(SELECT 1 FROM wasmkeep_step_reply WHERE substr(key,1,32) != ?)",
+                        "SELECT EXISTS(SELECT 1 FROM wasmkeep_step_reply "
+                        "WHERE rtrim(key,'0123456789') IS NOT ? || '-')",
                         wk_text_n(id.ptr, id.len)))
     return failure();
   if (!other && !wk_delete_self_durable())
@@ -50,14 +55,17 @@ static wk_response forget(wk_bytes id) {
 }
 
 static wk_response replay(wk_rows *rows, wk_bytes body) {
-  wk_value form = wk_get(rows, 0, 0), request = wk_get(rows, 0, 1), reply = wk_get(rows, 0, 2);
-  if (form.type != WK_INTEGER || form.as.integer != 1)
-    return wk_reply(500, "unknown workflow row form");
+  wk_value request = wk_get(rows, 0, 0), reply = wk_get(rows, 0, 1);
   if (request.type != WK_BLOB || wk_bytes_compare(request.as.bytes, body))
     return wk_reply(409, "same key with different work");
   if (reply.type != WK_BLOB || !wk_step_valid(reply.as.bytes, true))
     return wk_reply(500, "invalid saved step reply");
   return success(reply.as.bytes);
+}
+
+static wk_response marked(wk_response response) {
+  wk_response_header(&response, WK_STEP_HEADER, WK_STEP_LIMITS);
+  return response;
 }
 
 /* Only the current callback may report a panic. The mailbox is serial. */
@@ -73,7 +81,7 @@ void wk_step_panic(wk_bytes reason) {
         reason.len--;
       wk_step_reply out = {0};
       wk_step_retry(&out, reason.len ? reason : wk_str("handler failed"), NULL);
-      wk_step_abort_response(req, success((wk_bytes){(const char *)out.frame.ptr, out.frame.len}));
+      wk_step_abort_response(req, marked(success((wk_bytes){(const char *)out.frame.ptr, out.frame.len})));
     }
   }
   abort();
@@ -99,14 +107,21 @@ static wk_response settle(wk_step_reply *out, wk_value key, wk_bytes body) {
   return success(reply);
 }
 
-wk_response wk_step_handle(const char *engine, wk_request *req, wk_step_handler work) {
+static wk_response refused(uint16_t status, const char *why) {
+  int64_t any;
+  if (wk_try_query_int(&any, "SELECT EXISTS(SELECT 1 FROM wasmkeep_step_reply)") && !any)
+    wk_delete_self();
+  return wk_reply(status, "%s", why);
+}
+
+static wk_response handle(const char *engine, wk_request *req, wk_step_handler work) {
   wk_caller caller = wk_get_caller(req);
   if (caller.from != WK_FROM_ACTOR || strcmp(caller.address.class_name, engine) ||
       strcmp(caller.address.name, wk_self_address().name))
-    return wk_reply(403, "step caller refused");
+    return refused(403, "step caller refused");
   bool deleting = !strcmp(req->path, "/wasmkeep-steps/v1/delete");
   if (strcmp(req->method, "POST") || (!deleting && strcmp(req->path, "/wasmkeep-steps/v1/run")))
-    return wk_reply(404, "unknown step route");
+    return refused(404, "unknown step route");
   wk_bytes body;
   if (!wk_request_body_read_up_to(req, 133120, &body))
     return !strcmp(wk_error_kind(), "too-large") ? wk_reply(413, "body exceeds 133120 bytes")
@@ -118,7 +133,7 @@ wk_response wk_step_handle(const char *engine, wk_request *req, wk_step_handler 
     return wk_reply(400, "invalid step");
   wk_value key = wk_text_n(step.key.ptr, step.key.len);
   wk_rows rows;
-  if (!wk_query(&rows, "SELECT form, request, reply FROM wasmkeep_step_reply WHERE key=?", key))
+  if (!known_forms() || !wk_query(&rows, "SELECT request, reply FROM wasmkeep_step_reply WHERE key=?", key))
     return failure();
   if (rows.count) {
     wk_response response = replay(&rows, body);
@@ -135,4 +150,8 @@ wk_response wk_step_handle(const char *engine, wk_request *req, wk_step_handler 
   wk_response response = settle(&out, key, body);
   free(out.frame.ptr);
   return response;
+}
+
+wk_response wk_step_handle(const char *engine, wk_request *req, wk_step_handler work) {
+  return marked(handle(engine, req, work));
 }

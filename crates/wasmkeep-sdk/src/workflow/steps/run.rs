@@ -7,6 +7,9 @@ use crate::wire::{Reader, Writer};
 use crate::workflow::{State, Status};
 
 const FAILURES: u64 = 12;
+// The default event wall is 30 s. actors.call gives up 5 s early.
+// Allow 25 s for delivery and another 30 s for the handler to finish.
+const MIN_RETENTION_MS: u64 = 60_000;
 // The alarm index has 15 decimal digits.
 const LAST: u64 = 999_999_999_999_999;
 
@@ -64,12 +67,17 @@ impl Run {
         retention: u64,
         now: u64,
     ) -> Result<Self, String> {
+        if retention < MIN_RETENTION_MS {
+            return Err(format!(
+                "RETENTION_MS must be at least {MIN_RETENTION_MS} so calls in flight expire before cleanup"
+            ));
+        }
         if !protocol::id(&id)
             || !valid_class(&class)
             || !protocol::name(&definition)
             || !protocol::name(&first.name)
             || first.input.len() > MAX_BYTES
-            || !(1..=MAX_DELAY).contains(&retention)
+            || retention > MAX_DELAY
         {
             return Err("invalid workflow start settings".into());
         }
@@ -295,14 +303,16 @@ impl Run {
         let id = text(&mut r).filter(|s| protocol::id(s))?;
         let class = text(&mut r).filter(|s| valid_class(s))?;
         let definition = text(&mut r)?;
-        let retention = r.u64().filter(|ms| (1..=MAX_DELAY).contains(ms))?;
+        let retention = r
+            .u64()
+            .filter(|ms| (MIN_RETENTION_MS..=MAX_DELAY).contains(ms))?;
         let position = r.u64().filter(|n| *n <= MAX_STEPS)?;
         let attempts = r.u64()?;
         let failures = r.u64().filter(|n| *n <= FAILURES && *n <= attempts)?;
         let at = r.u64().filter(|n| *n <= LAST)?;
         let phase = match r.bytes()? {
             b"ready" if position < MAX_STEPS && failures < FAILURES => {
-                Phase::Ready(Next::read(&mut r)?, Signal::read(&mut r)?)
+                Phase::Ready(Next::read(&mut r)?, Signal::read(&mut r, MAX_EVENT)?)
             }
             b"wait" if position < MAX_STEPS && attempts == 0 => {
                 Phase::Wait(Next::read(&mut r)?, text(&mut r)?)

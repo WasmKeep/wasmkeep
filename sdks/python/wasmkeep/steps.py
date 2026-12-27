@@ -1,12 +1,14 @@
 """Named steps for workflow.wasm. Use Step.key for outside effects."""
 
-import re
 from dataclasses import dataclass
 
 from . import Response, actors, caller, storage
 from .wire import Reader, Writer
 
 _LIMIT = 133120
+_NAME, _KEY, _INPUT, _EVENT = 128, 128, 65536, 4096
+_HEADER = "x-wasmkeep-steps"
+_LIMITS = f"1;frame={_LIMIT};name={_NAME};key={_KEY};input={_INPUT};event={_EVENT}"
 _RUN = "/wasmkeep-steps/v1/run"
 _DELETE = "/wasmkeep-steps/v1/delete"
 
@@ -62,11 +64,14 @@ def fail(error: str) -> Move:
     return Move("fail", error=error)
 
 
-def _name(r):
-    b = r.bytes()
-    if not b or len(b) > 128 or b"\n" in b or b"\0" in b:
+def _text(b, limit):
+    if not b or len(b) > limit or b"\n" in b or b"\0" in b:
         raise ValueError
     return b.decode()
+
+
+def _name(r):
+    return _text(r.bytes(), _NAME)
 
 
 def _data(r, limit=65536):
@@ -79,13 +84,14 @@ def _data(r, limit=65536):
 def _decode(body):
     r = Reader(body)
     try:
-        definition, pos, name, key = _name(r), r.u64(), _name(r), _name(r)
-        if pos is None or pos >= 1024 or not re.fullmatch("[0-9a-f]{32}-" + str(pos), key):
+        definition, pos, name, key = _name(r), r.u64(), _name(r), _text(r.bytes(), _KEY)
+        run, _, suffix = key.rpartition("-")
+        if pos is None or not run or suffix != str(pos):
             return None
-        data, signal = _data(r), r.u64()
+        data, signal = _data(r, _INPUT), r.u64()
         if signal not in (0, 1, 2):
             return None
-        payload = _data(r, 4096) if signal == 1 else b""
+        payload = _data(r, _EVENT) if signal == 1 else b""
         if r.is_empty():
             return Step(definition, pos, name, key, data, ("none", "event", "timeout")[signal], payload)
     except ValueError:
@@ -167,15 +173,19 @@ def _ok(body):
     return Response(body, 200, {"content-type": "application/octet-stream"})
 
 
+def _check_forms():
+    if storage.query("SELECT 1 FROM wasmkeep_step_reply WHERE form IS NOT 1 LIMIT 1"):
+        raise ValueError("unknown workflow row form")
+
+
 def _run(body, work):
     step = _decode(body)
     if step is None:
         return Response("invalid step", 400)
-    rows = storage.query("SELECT form, request, reply FROM wasmkeep_step_reply WHERE key=?", step.key)
+    _check_forms()
+    rows = storage.query("SELECT request, reply FROM wasmkeep_step_reply WHERE key=?", step.key)
     if rows:
         row = rows[0]
-        if row["form"] != 1:
-            raise ValueError("unknown workflow row form")
         if row["request"] != body:
             return Response("same key with different work", 409)
         if not isinstance(row["reply"], bytes) or not _valid(row["reply"], saved=True):
@@ -211,27 +221,41 @@ def _run(body, work):
 
 def handle(engine, req, work):
     """Run work(step) in one transaction. Return None for an unknown step."""
+    try:
+        response = _handle(engine, req, work)
+    except Exception as exc:
+        response = Response(str(exc), 500)
+    response.headers[_HEADER] = _LIMITS
+    return response
+
+
+def _refuse(message, status):
+    if not storage.query("SELECT 1 FROM wasmkeep_step_reply LIMIT 1"):
+        storage.delete_self()
+    return Response(message, status)
+
+
+def _handle(engine, req, work):
     origin = caller(req)
     if (origin.kind != "actor" or origin.address.class_name != engine
             or origin.address.name != actors.self_address().name):
-        return Response("step caller refused", 403)
+        return _refuse("step caller refused", 403)
     if req.method != "POST" or req.path not in (_RUN, _DELETE):
-        return Response("unknown step route", 404)
+        return _refuse("unknown step route", 404)
     try:
         body = req.bytes(_LIMIT)
     except Exception:
         return Response("incomplete body", 400)
     if body is None:
         return Response("body exceeds 133120 bytes", 413)
+    if req.path == _RUN:
+        return _run(body, work)
     try:
-        if req.path == _RUN:
-            return _run(body, work)
-        if not re.fullmatch(b"[0-9a-f]{32}", body):
-            return Response("invalid run id", 400)
-        if storage.query("SELECT form FROM wasmkeep_step_reply WHERE form != 1 LIMIT 1"):
-            raise ValueError("unknown workflow row form")
-        if not storage.query("SELECT 1 FROM wasmkeep_step_reply WHERE substr(key,1,32) != ? LIMIT 1", body.decode()):
-            storage.delete_self_durable()
-        return _ok(b"")
-    except Exception as exc:
-        return Response(str(exc), 500)
+        run = _text(body, _KEY - 2)
+    except ValueError:
+        return Response("invalid run id", 400)
+    _check_forms()
+    other = storage.query("SELECT 1 FROM wasmkeep_step_reply WHERE rtrim(key,'0123456789') IS NOT ? || '-' LIMIT 1", run)
+    if not other:
+        storage.delete_self_durable()
+    return _ok(b"")

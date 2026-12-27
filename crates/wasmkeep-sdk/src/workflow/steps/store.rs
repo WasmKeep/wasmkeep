@@ -94,6 +94,9 @@ fn check(form: &Value) -> Result<(), String> {
     Ok(())
 }
 
+// Later forms must keep the row with id = 1 in wasmkeep_steps and mark
+// its form. Without it this build sees an empty actor. It can delete the
+// database on a request or consume an alarm without setting another.
 pub(super) fn load(db: &mut impl Sql) -> Result<Option<Run>, String> {
     let rows = db.query("SELECT form, body FROM wasmkeep_steps WHERE id = 1", &[])?;
     let Some(row) = rows.first() else {
@@ -137,6 +140,17 @@ pub(super) fn save(
 
 pub(super) type Answer = Result<(u16, Vec<u8>), String>;
 
+fn check_replies(db: &mut impl Sql) -> Result<(), String> {
+    let rows = db.query(
+        "SELECT form FROM wasmkeep_step_reply WHERE form IS NOT ? LIMIT 1",
+        &params![FORM],
+    )?;
+    if !rows.is_empty() {
+        return Err("unknown workflow row form".into());
+    }
+    Ok(())
+}
+
 // The callback may write to this same transaction. Only a final reply
 // commits those writes. A retry must never become a permanent cached answer.
 pub(super) fn handle<D: Durable>(
@@ -147,18 +161,16 @@ pub(super) fn handle<D: Durable>(
     let Some(step) = Step::decode(body) else {
         return Ok((400, b"invalid step".to_vec()));
     };
+    check_replies(db)?;
     let rows = db.query(
-        "SELECT form, request, reply FROM wasmkeep_step_reply WHERE key = ?",
+        "SELECT request, reply FROM wasmkeep_step_reply WHERE key = ?",
         &params![step.key.as_str()],
     )?;
     if let Some(row) = rows.first() {
-        if row[0].as_i64() != Some(FORM) {
-            return Err("unknown workflow row form".into());
-        }
-        if row[1].as_bytes() != Some(body) {
+        if row[0].as_bytes() != Some(body) {
             return Ok((409, b"same key with different work".to_vec()));
         }
-        let reply = row[2].as_bytes().ok_or("invalid saved step reply")?;
+        let reply = row[1].as_bytes().ok_or("invalid saved step reply")?;
         if !matches!(
             Move::decode(reply),
             Some(Move::Next { .. } | Move::Done(_) | Move::Fail(_))
@@ -208,19 +220,17 @@ pub(super) fn handle<D: Durable>(
 
 // A delayed cleanup of a previous run must never delete the next run.
 pub(super) fn forget(db: &mut impl Durable, body: &[u8]) -> Answer {
-    let Some(id) = std::str::from_utf8(body).ok().filter(|s| protocol::id(s)) else {
+    let Some(id) = std::str::from_utf8(body)
+        .ok()
+        .filter(|s| protocol::handler_run_id(s))
+    else {
         return Ok((400, b"invalid run id".to_vec()));
     };
-    let rows = db.query(
-        "SELECT form FROM wasmkeep_step_reply WHERE form != ? LIMIT 1",
-        &params![FORM],
-    )?;
-    if !rows.is_empty() {
-        return Err("unknown workflow row form".into());
-    }
+    check_replies(db)?;
+    // Removing only the decimal position leaves the full run and its last hyphen.
     if db
         .query(
-            "SELECT 1 FROM wasmkeep_step_reply WHERE substr(key, 1, 32) != ? LIMIT 1",
+            "SELECT 1 FROM wasmkeep_step_reply WHERE rtrim(key,'0123456789') IS NOT ? || '-' LIMIT 1",
             &params![id],
         )?
         .is_empty()

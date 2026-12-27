@@ -92,6 +92,9 @@ fn post(app: &TestApp, suffix: &str) -> u16 {
 }
 
 fn until(app: &TestApp, wanted: &str) -> String {
+    if wanted == "deleted" {
+        thread::sleep(Duration::from_secs(60));
+    }
     let started = Instant::now();
     let mut positions = 0;
     loop {
@@ -162,7 +165,7 @@ fn each_save_and_a_lost_payment_reply() {
 #[test]
 fn cancellation_and_expiry_at_every_save() {
     let (project, provider) = provider();
-    every_death(project.value("RETENTION_MS", "4000"), |app| {
+    every_death(project.value("RETENTION_MS", "60000"), |app| {
         start(app);
         assert_eq!(post(app, "/cancel"), 200);
         assert_eq!(
@@ -177,7 +180,7 @@ fn cancellation_and_expiry_at_every_save() {
 #[test]
 fn a_new_run_under_the_same_name_pays_with_a_fresh_key() {
     let (project, provider) = provider();
-    let app = TestApp::start(project.value("RETENTION_MS", "2000"));
+    let app = TestApp::start(project.value("RETENTION_MS", "60000"));
     let too_big = app.post(ORDER).body(vec![0; 65_537]).send_until_answered();
     // The example client wraps Error::Refused in its own 502.
     assert!(too_big.text().contains("refused (413)"), "{too_big:?}");

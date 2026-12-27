@@ -1,13 +1,40 @@
 //! POST /wasmkeep-steps/v1/run. See wire-vectors.txt.
-use super::{After, MAX_BYTES, MAX_DELAY, MAX_EVENT, MAX_STEPS, Move, Next, Signal, Step};
+use super::{After, MAX_BYTES, MAX_DELAY, Move, Next, Signal, Step};
 use crate::wire::{Reader, Writer};
 
 pub(super) const RUN: &str = "/wasmkeep-steps/v1/run";
 pub(super) const DELETE: &str = "/wasmkeep-steps/v1/delete";
-pub(super) const MAX_FRAME: usize = 2 * MAX_BYTES + 2048;
+// These are the handler's request limits. A new engine can have different ones.
+pub(super) const HEADER: &str = "x-wasmkeep-steps";
+pub(super) const MAX_FRAME: usize = 133_120;
+const NAME: usize = 128;
+const KEY: usize = 128;
+const INPUT: usize = 65_536;
+const EVENT: usize = 4096;
+
+pub(super) fn limits() -> String {
+    format!("1;frame={MAX_FRAME};name={NAME};key={KEY};input={INPUT};event={EVENT}")
+}
+
+pub(super) fn marked(headers: &[(String, String)]) -> bool {
+    let mut values = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(HEADER));
+    matches!(values.next(), Some((_, v)) if v.split(';').next() == Some("1"))
+        && values.next().is_none()
+}
+
+pub(super) fn handler_run_id(s: &str) -> bool {
+    // Leave room in the key for "-0".
+    valid_text(s, KEY - 2)
+}
+
+fn valid_text(s: &str, limit: usize) -> bool {
+    !s.is_empty() && s.len() <= limit && !s.contains(['\n', '\0'])
+}
 
 pub(super) fn name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && !s.contains(['\n', '\0'])
+    valid_text(s, 128)
 }
 
 pub(super) fn id(s: &str) -> bool {
@@ -16,14 +43,22 @@ pub(super) fn id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn text(r: &mut Reader<'_>) -> Option<String> {
+fn read_text(r: &mut Reader<'_>, limit: usize) -> Option<String> {
     let s = std::str::from_utf8(r.bytes()?).ok()?;
-    name(s).then(|| s.to_owned())
+    valid_text(s, limit).then(|| s.to_owned())
+}
+
+pub(super) fn text(r: &mut Reader<'_>) -> Option<String> {
+    read_text(r, 128)
+}
+
+fn read_data(r: &mut Reader<'_>, limit: usize) -> Option<Vec<u8>> {
+    let b = r.bytes()?;
+    (b.len() <= limit).then(|| b.to_vec())
 }
 
 pub(super) fn data(r: &mut Reader<'_>) -> Option<Vec<u8>> {
-    let b = r.bytes()?;
-    (b.len() <= MAX_BYTES).then(|| b.to_vec())
+    read_data(r, MAX_BYTES)
 }
 
 pub(super) fn reason(r: &mut Reader<'_>) -> Option<String> {
@@ -56,10 +91,10 @@ impl Signal {
         };
     }
 
-    pub(super) fn read(r: &mut Reader<'_>) -> Option<Self> {
+    pub(super) fn read(r: &mut Reader<'_>, event_limit: usize) -> Option<Self> {
         match r.u64()? {
             0 => Some(Self::None),
-            1 => Some(Self::Event(data(r).filter(|b| b.len() <= MAX_EVENT)?)),
+            1 => Some(Self::Event(read_data(r, event_limit)?)),
             2 => Some(Self::Timeout),
             _ => None,
         }
@@ -81,16 +116,16 @@ impl Step {
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let step = Self {
-            definition: text(&mut r)?,
+            definition: read_text(&mut r, NAME)?,
             position: r.u64()?,
-            name: text(&mut r)?,
-            key: text(&mut r)?,
-            input: data(&mut r)?,
-            signal: Signal::read(&mut r)?,
+            name: read_text(&mut r, NAME)?,
+            key: read_text(&mut r, KEY)?,
+            input: read_data(&mut r, INPUT)?,
+            signal: Signal::read(&mut r, EVENT)?,
         };
-        let (run, pos) = step.key.split_once('-')?;
-        (r.is_empty() && step.position < MAX_STEPS && id(run) && pos == step.position.to_string())
-            .then_some(step)
+        let (run, pos) = step.key.rsplit_once('-')?;
+        // Unknown fields could change the effect. Refuse before calling work.
+        (r.is_empty() && !run.is_empty() && pos == step.position.to_string()).then_some(step)
     }
 }
 
@@ -230,6 +265,11 @@ mod tests {
             let [kind, case, hex] = fields[..] else {
                 panic!("{line}")
             };
+            if kind == "header" {
+                assert_eq!(case, HEADER);
+                assert_eq!(hex, limits());
+                continue;
+            }
             let bytes = unhex(hex).unwrap();
             match kind {
                 "request" if case.starts_with("bad-") => {
@@ -240,17 +280,22 @@ mod tests {
                 }
                 "request" => {
                     let signal = match case {
-                        "none" => Signal::None,
+                        "none" | "later" => Signal::None,
                         "timeout" => Signal::Timeout,
                         "event-empty" => Signal::Event(vec![]),
                         "event-ff" => Signal::Event(vec![255]),
                         _ => panic!("{case}"),
                     };
+                    let (position, key) = if case == "later" {
+                        (u64::MAX, "shop-42-18446744073709551615")
+                    } else {
+                        (2, "0123456789abcdef0123456789abcdef-2")
+                    };
                     let step = Step {
                         definition: "v1".into(),
-                        position: 2,
+                        position,
                         name: next().name,
-                        key: "0123456789abcdef0123456789abcdef-2".into(),
+                        key: key.into(),
                         input: next().input,
                         signal,
                     };

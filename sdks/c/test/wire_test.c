@@ -1097,6 +1097,11 @@ static void test_step_vectors(void) {
     if (*line == '#' || !strncmp(line, "deadline|", 9))
       continue;
     char *kind = strtok(line, "|"), *name = strtok(NULL, "|"), *hex = strtok(NULL, "\r\n");
+    if (!strcmp(kind, "header")) {
+      CHECK_STR(name, WK_STEP_HEADER);
+      CHECK_STR(hex, WK_STEP_LIMITS);
+      continue;
+    }
     bool valid = strncmp(name, "bad-", 4) != 0;
     uint8_t buf[1024];
     wk_bytes body = {(const char *)buf, unhex(buf, hex)};
@@ -1106,10 +1111,11 @@ static void test_step_vectors(void) {
       CHECK(wk_step_decode(body, &s) == valid);
       if (!valid)
         continue;
-      CHECK(same(s.name, B("loop")) && same(s.definition, B("v1")) && s.position == 2 &&
-            same(s.input, input));
-      CHECK(same(s.key, B("0123456789abcdef0123456789abcdef-2")));
-      CHECK(s.signal == (!strcmp(name, "none")      ? WK_STEP_NONE
+      bool later = !strcmp(name, "later");
+      CHECK(same(s.name, B("loop")) && same(s.definition, B("v1")) && same(s.input, input));
+      CHECK(s.position == (later ? UINT64_MAX : 2));
+      CHECK(same(s.key, later ? B("shop-42-18446744073709551615") : B("0123456789abcdef0123456789abcdef-2")));
+      CHECK(s.signal == (later || !strcmp(name, "none") ? WK_STEP_NONE
                          : !strcmp(name, "timeout") ? WK_STEP_TIMEOUT
                                                     : WK_STEP_EVENT));
       CHECK(s.payload.len == (!strcmp(name, "event-ff") ? 1u : 0u));

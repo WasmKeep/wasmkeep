@@ -151,6 +151,8 @@ struct wk_step_reply {
   bool retry, invalid;
 };
 
+#define WK_STEP_HEADER "x-wasmkeep-steps"
+#define WK_STEP_LIMITS "1;frame=133120;name=128;key=128;input=65536;event=4096"
 bool wk_step_id(wk_bytes id);
 bool wk_step_decode(wk_bytes body, wk_step *out);
 bool wk_step_valid(wk_bytes body, bool saved);

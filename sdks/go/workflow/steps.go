@@ -59,21 +59,22 @@ func Retry(reason string, exhausted *Target) *Move {
 }
 func Fail(reason string) *Move { return &Move{tag: "fail", reason: reason} }
 
-func runID(id string) bool {
-	if len(id) != 32 {
-		return false
-	}
-	for _, c := range id {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
+const (
+	stepHeader = "x-wasmkeep-steps"
+	frameLimit = 133120
+	nameLimit  = 128
+	keyLimit   = 128
+	inputLimit = 65536
+	eventLimit = 4096
+)
+
+var stepLimits = fmt.Sprintf("1;frame=%d;name=%d;key=%d;input=%d;event=%d", frameLimit, nameLimit, keyLimit, inputLimit, eventLimit)
+
+func stepText(s []byte, limit int) bool {
+	return len(s) > 0 && len(s) <= limit && utf8.Valid(s) && !bytes.ContainsAny(s, "\n\x00")
 }
 
-func stepName(s []byte) bool {
-	return len(s) > 0 && len(s) <= 128 && utf8.Valid(s) && !bytes.ContainsAny(s, "\n\x00")
-}
+func stepName(s []byte) bool { return stepText(s, nameLimit) }
 
 func decodeStep(body []byte) *Step {
 	r := wire.NewReader(body)
@@ -83,17 +84,17 @@ func decodeStep(body []byte) *Step {
 	key, _ := r.Bytes()
 	input, got := r.Bytes()
 	signal, end := r.U64()
-	if !ok || !got || !end || !stepName(def) || pos >= 1024 || !stepName(name) || len(input) > 65536 || signal > 2 {
+	if !ok || !got || !end || !stepName(def) || !stepName(name) || len(input) > inputLimit || signal > 2 {
 		return nil
 	}
-	id, n, _ := strings.Cut(string(key), "-")
-	if !runID(id) || n != strconv.FormatUint(pos, 10) {
+	dash := bytes.LastIndexByte(key, '-')
+	if !stepText(key, keyLimit) || dash <= 0 || string(key[dash+1:]) != strconv.FormatUint(pos, 10) {
 		return nil
 	}
 	var payload []byte
 	if signal == 1 {
 		payload, ok = r.Bytes()
-		if !ok || len(payload) > 4096 {
+		if !ok || len(payload) > eventLimit {
 			return nil
 		}
 	}
@@ -230,18 +231,25 @@ func invoke(work func(Step) *Move, s Step) (m *Move) {
 func failure(err error) wk.Response { return wk.Text(500, err.Error()) }
 func success(b []byte) wk.Response  { return wk.Bytes(200, "application/octet-stream", b) }
 
-func forget(body []byte) wk.Response {
-	if !runID(string(body)) {
-		return wk.Text(400, "invalid run id")
-	}
-	rows, err := wk.Query("SELECT form FROM wasmkeep_step_reply WHERE form != 1 LIMIT 1")
+func checkForms() error {
+	rows, err := wk.Query("SELECT 1 FROM wasmkeep_step_reply WHERE form IS NOT 1 LIMIT 1")
 	if err != nil {
-		return failure(err)
+		return err
 	}
 	if rows.Len() > 0 {
-		return wk.Text(500, "unknown workflow row form")
+		return errors.New("unknown workflow row form")
 	}
-	rows, err = wk.Query("SELECT 1 FROM wasmkeep_step_reply WHERE substr(key,1,32) != ? LIMIT 1", string(body))
+	return nil
+}
+
+func forget(body []byte) wk.Response {
+	if !stepText(body, keyLimit-2) {
+		return wk.Text(400, "invalid run id")
+	}
+	if err := checkForms(); err != nil {
+		return failure(err)
+	}
+	rows, err := wk.Query("SELECT 1 FROM wasmkeep_step_reply WHERE rtrim(key,'0123456789') IS NOT ? || '-' LIMIT 1", string(body))
 	if err != nil {
 		return failure(err)
 	}
@@ -253,17 +261,26 @@ func forget(body []byte) wk.Response {
 	return success(nil)
 }
 
+func refuseStep(status uint16, why string) wk.Response {
+	rows, err := wk.Query("SELECT 1 FROM wasmkeep_step_reply LIMIT 1")
+	if err == nil && rows.Len() == 0 {
+		wk.DeleteSelf()
+	}
+	return wk.Text(status, why)
+}
+
 // Handle commits plain SQL writes with the reply. A retry rolls them back.
 func Handle(engine string, req *wk.Request, work func(Step) *Move) (response wk.Response) {
+	defer func() { response = response.WithHeader(stepHeader, stepLimits) }()
 	origin, addr := req.Caller()
 	if origin != wk.FromActor || addr.Class != engine || addr.Name != wk.SelfAddress().Name {
-		return wk.Text(403, "step caller refused")
+		return refuseStep(403, "step caller refused")
 	}
 	const del = "/wasmkeep-steps/v1/delete"
 	if req.Method != "POST" || req.Path != "/wasmkeep-steps/v1/run" && req.Path != del {
-		return wk.Text(404, "unknown step route")
+		return refuseStep(404, "unknown step route")
 	}
-	body, err := req.ReadBodyUpTo(133120)
+	body, err := req.ReadBodyUpTo(frameLimit)
 	if err == wk.ErrBodyTooLarge {
 		return wk.Text(413, "body exceeds 133120 bytes")
 	}
@@ -277,19 +294,19 @@ func Handle(engine string, req *wk.Request, work func(Step) *Move) (response wk.
 	if s == nil {
 		return wk.Text(400, "invalid step")
 	}
-	rows, err := wk.Query("SELECT form, request, reply FROM wasmkeep_step_reply WHERE key=?", s.Key)
+	if err := checkForms(); err != nil {
+		return failure(err)
+	}
+	rows, err := wk.Query("SELECT request, reply FROM wasmkeep_step_reply WHERE key=?", s.Key)
 	if err != nil {
 		return failure(err)
 	}
 	if rows.Len() != 0 {
-		if rows.Get(0, 0) != int64(1) {
-			return wk.Text(500, "unknown workflow row form")
-		}
-		request, _ := rows.Get(0, 1).([]byte)
+		request, _ := rows.Get(0, 0).([]byte)
 		if !bytes.Equal(request, body) {
 			return wk.Text(409, "same key with different work")
 		}
-		reply, _ := rows.Get(0, 2).([]byte)
+		reply, _ := rows.Get(0, 1).([]byte)
 		if !validMove(reply, true) {
 			return wk.Text(500, "invalid saved step reply")
 		}

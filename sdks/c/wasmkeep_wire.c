@@ -2,6 +2,7 @@
  * clients, and the workflow status codec: pure, libc only. See wasmkeep_wire.h. */
 #include "wasmkeep_wire.h"
 
+#include <inttypes.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -966,35 +967,31 @@ static bool step_read(wk_reader *r, wk_bytes *b, size_t max) {
   b->ptr = (const char *)p;
   return true;
 }
+static bool step_text(wk_bytes b) {
+  return b.len && !memchr(b.ptr, 0, b.len) && !memchr(b.ptr, '\n', b.len) && wk_utf8_valid(b.ptr, b.len);
+}
 static bool step_name(wk_reader *r, wk_bytes *b) {
-  return step_read(r, b, 128) && b->len && !memchr(b->ptr, 0, b->len) && !memchr(b->ptr, '\n', b->len) &&
-         wk_utf8_valid(b->ptr, b->len);
+  return step_read(r, b, 128) && step_text(*b);
 }
 bool wk_step_id(wk_bytes id) {
-  if (id.len != 32)
-    return false;
-  for (size_t i = 0; i < 32; i++) {
-    char c = id.ptr[i];
-    if (!(('0' <= c && c <= '9') || ('a' <= c && c <= 'f')))
-      return false;
-  }
-  return true;
+  return id.len <= 126 && step_text(id);
 }
 bool wk_step_decode(wk_bytes body, wk_step *s) {
   wk_reader r = wk_reader_of(body.ptr, body.len);
   uint64_t sig;
   *s = (wk_step){0};
-  if (!step_name(&r, &s->definition) || !wk_read_u64(&r, &s->position) || s->position >= 1024 ||
+  if (!step_name(&r, &s->definition) || !wk_read_u64(&r, &s->position) ||
       !step_name(&r, &s->name) || !step_name(&r, &s->key) || !step_read(&r, &s->input, 65536) ||
       !wk_read_u64(&r, &sig) || sig > 2)
     return false;
   s->signal = (wk_step_signal)sig;
   if (sig == 1 && !step_read(&r, &s->payload, 4096))
     return false;
-  char suffix[6];
-  int n = snprintf(suffix, sizeof suffix, "-%u", (unsigned)s->position);
-  return wk_reader_empty(&r) && s->key.len == 32 + (size_t)n && wk_step_id((wk_bytes){s->key.ptr, 32}) &&
-         !memcmp(s->key.ptr + 32, suffix, (size_t)n);
+  /* Match the last hyphen and the full decimal position. */
+  char suffix[22];
+  int n = snprintf(suffix, sizeof suffix, "-%" PRIu64, s->position);
+  return wk_reader_empty(&r) && n > 0 && (size_t)n < sizeof suffix && s->key.len > (size_t)n &&
+         !memcmp(s->key.ptr + s->key.len - n, suffix, (size_t)n);
 }
 bool wk_step_valid(wk_bytes body, bool saved) {
   wk_reader r = wk_reader_of(body.ptr, body.len);

@@ -25,6 +25,12 @@ func TestStepFrames(t *testing.T) {
 			continue
 		}
 		fields := strings.Split(line, "|")
+		if fields[0] == "header" {
+			if fields[1] != stepHeader || fields[2] != stepLimits {
+				t.Fatal(line)
+			}
+			continue
+		}
 		name := fields[1]
 		b, err := hex.DecodeString(fields[2])
 		if err != nil {
@@ -37,10 +43,14 @@ func TestStepFrames(t *testing.T) {
 				t.Fatal(line)
 			}
 			if valid {
-				if s.Definition != "v1" || s.Name != "loop" || s.Position != 2 || s.Key != "0123456789abcdef0123456789abcdef-2" || !bytes.Equal(s.Input, to.Input) {
+				pos, key := uint64(2), "0123456789abcdef0123456789abcdef-2"
+				if name == "later" {
+					pos, key = ^uint64(0), "shop-42-18446744073709551615"
+				}
+				if s.Definition != "v1" || s.Name != "loop" || s.Position != pos || s.Key != key || !bytes.Equal(s.Input, to.Input) {
 					t.Fatal(s)
 				}
-				signals := map[string]Signal{"none": None, "timeout": Timeout, "event-empty": Event, "event-ff": Event}
+				signals := map[string]Signal{"later": None, "none": None, "timeout": Timeout, "event-empty": Event, "event-ff": Event}
 				if s.Signal != signals[name] || !bytes.Equal(s.Payload, map[string][]byte{"event-ff": {255}}[name]) {
 					t.Fatal(s)
 				}

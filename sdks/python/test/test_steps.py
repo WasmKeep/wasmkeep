@@ -26,6 +26,9 @@ class Steps(unittest.TestCase):
             if line.startswith(("#", "deadline|")):
                 continue
             kind, case, text = line.split("|")
+            if kind == "header":
+                self.assertEqual((case, text), (steps._HEADER, steps._LIMITS))
+                continue
             body = bytes.fromhex(text)
             valid = not case.startswith("bad-")
             with self.subTest(case=case):
@@ -34,9 +37,11 @@ class Steps(unittest.TestCase):
                     self.assertEqual(step is not None, valid)
                     if valid:
                         payload = b"\xff" if case == "event-ff" else b""
-                        self.assertEqual(step, steps.Step("v1", 2, "loop",
-                                         "0123456789abcdef0123456789abcdef-2", to.input,
-                                         case.split("-")[0], payload))
+                        position, key = 2, "0123456789abcdef0123456789abcdef-2"
+                        signal = case.split("-")[0]
+                        if case == "later":
+                            position, key, signal = 2**64 - 1, "shop-42-18446744073709551615", "none"
+                        self.assertEqual(step, steps.Step("v1", position, "loop", key, to.input, signal, payload))
                         for i in range(len(body)):
                             self.assertIsNone(steps._decode(body[:i]))
                 else:

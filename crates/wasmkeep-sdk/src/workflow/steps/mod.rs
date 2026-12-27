@@ -243,19 +243,27 @@ fn apply(
     Ok((200, encode_status(&run.status(now))))
 }
 
-fn outcome(answer: Answer) -> Move {
+fn outcome(answer: Result<actors::Response, String>) -> Move {
     let error = match answer {
-        Ok((200, body)) => {
+        Ok(actors::Response {
+            status: 200, body, ..
+        }) => {
             return Move::decode(&body)
                 .unwrap_or_else(|| Move::Fail("invalid or oversized step reply".into()));
         }
-        Ok((400 | 409 | 413 | 422, _)) => {
+        Ok(actors::Response {
+            status: 400 | 409 | 413 | 422,
+            headers,
+            ..
+        }) if protocol::marked(&headers) => {
             return Move::Fail(
                 "handler rejected work or returned an invalid or oversized reply".into(),
             );
         }
-        Ok((404, _)) => "handler missing for the pinned definition or step".into(),
-        Ok((status, _)) => format!("handler answered {status}"),
+        Ok(actors::Response { status: 404, .. }) => {
+            "handler missing for the pinned definition or step".into()
+        }
+        Ok(actors::Response { status, .. }) => format!("handler answered {status}"),
         Err(_) => "handler call failed".into(),
     };
     Move::Retry {
@@ -269,7 +277,7 @@ fn outcome(answer: Answer) -> Move {
 fn wake(
     db: &mut impl Durable,
     clock: impl Fn() -> u64,
-    post: impl FnOnce(&str, &str, Vec<u8>) -> Answer,
+    post: impl FnOnce(&str, &str, Vec<u8>) -> Result<actors::Response, String>,
 ) -> Result<(), String> {
     let Some(mut run) = store::load(db)? else {
         return Ok(());
@@ -279,7 +287,7 @@ fn wake(
         return store::save(db, &run, None);
     }
     if run.finished() {
-        let (status, _) = post(&run.class, protocol::DELETE, run.id.into_bytes())?;
+        let status = post(&run.class, protocol::DELETE, run.id.into_bytes())?.status;
         if status != 200 {
             return Err(format!("handler cleanup answered {status}"));
         }
@@ -302,19 +310,31 @@ impl Actor for Engine {
         wake(&mut Host, now_ms, |class, path, body| {
             let address = format!("{class}/{}", actors::self_address().name);
             wire::call_known(&address, "POST", path.into(), vec![], body)
-                .map(|r| (r.status, r.body))
         })
     }
 }
 
-fn respond(out: ResponseOutparam, answer: Answer) {
+fn respond(out: ResponseOutparam, answer: Answer, handler: bool) {
     let (status, body) = answer.unwrap_or_else(|why| (500, why.into_bytes()));
     let mime = if status == 200 {
         "application/octet-stream"
     } else {
         "text/plain"
     };
-    http::respond(out, status, mime, &body);
+    let mut headers = crate::headers::Headers::new();
+    headers.set("content-type", mime);
+    if handler {
+        headers.set(protocol::HEADER, protocol::limits());
+    }
+    http::respond_headers(out, status, &headers, &body);
+}
+
+// A refused first request still ran on_init. Leave no empty database.
+// A failed read or any saved row keeps the actor.
+fn discard_if_empty(sql: &str) {
+    if storage::query(sql, &[]).is_ok_and(|rows| rows.values.is_empty()) {
+        storage::delete_self();
+    }
 }
 
 impl Guest for Engine {
@@ -326,22 +346,30 @@ impl Guest for Engine {
                 Caller::Actor(a) => allowed != "front" && a.class == allowed,
                 _ => false,
             };
+            const ANY_RUN: &str = "SELECT 1 FROM wasmkeep_steps LIMIT 1";
             if !permit {
+                discard_if_empty(ANY_RUN);
                 return Ok((403, b"workflow caller refused".to_vec()));
             }
             let cmd = match command(&req) {
                 Ok(cmd) => cmd,
-                Err(reply) => return Ok(reply),
+                Err(reply) => {
+                    discard_if_empty(ANY_RUN);
+                    return Ok(reply);
+                }
             };
             let reply = apply(&mut Host, cmd, now_ms(), start)?;
             if reply.0 == 404 {
                 storage::delete_self();
             } else if reply.0 == 200 && alarms::get_alarm().is_none() {
+                if let Some(run) = store::load(&mut Host)? {
+                    alarms::set_alarm(run.at);
+                }
                 return Err("workflow lost its alarm".into());
             }
             Ok(reply)
         };
-        respond(out, answer());
+        respond(out, answer(), false);
     }
 }
 
@@ -370,14 +398,17 @@ pub fn handle(
     #[cfg(all(target_arch = "wasm32", panic = "abort"))]
     let out = std::cell::Cell::new(Some(out));
     let answer = || {
+        const ANY_REPLY: &str = "SELECT 1 FROM wasmkeep_step_reply LIMIT 1";
         let own = actors::self_address();
         if !matches!(caller(&req), Caller::Actor(a) if a.class == engine && a.name == own.name) {
+            discard_if_empty(ANY_REPLY);
             return Ok((403, b"step caller refused".to_vec()));
         }
         let path = req.path_with_query().unwrap_or_default();
         if !matches!(req.method(), Method::Post)
             || !matches!(path.as_str(), protocol::RUN | protocol::DELETE)
         {
+            discard_if_empty(ANY_REPLY);
             return Ok((404, b"unknown step route".to_vec()));
         }
         let body = match read(&req, protocol::MAX_FRAME) {
@@ -399,7 +430,7 @@ pub fn handle(
                     if let Some(out) = OUTPUT.take() {
                         let _ = storage::exec("ROLLBACK", &[]);
                         let reply = Move::exception(info.payload_as_str().unwrap_or_default());
-                        respond(out, Ok((200, reply.encode())));
+                        respond(out, Ok((200, reply.encode())), true);
                     }
                 }));
                 let result = work(step);
@@ -414,7 +445,7 @@ pub fn handle(
     let result = answer();
     #[cfg(all(target_arch = "wasm32", panic = "abort"))]
     let Some(out) = out.take() else { return };
-    respond(out, result);
+    respond(out, result, true);
 }
 
 #[cfg(test)]

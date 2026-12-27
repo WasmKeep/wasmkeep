@@ -44,7 +44,7 @@ fn node(data: &Path, rolled: bool) -> ActorService {
         ));
         settings = settings.replace("DEFINITION=v1", "DEFINITION=v2");
     }
-    settings.push_str("RETENTION_MS=500\n");
+    settings.push_str("RETENTION_MS=60000\n");
     let mut config = ActorConfig::new(data);
     config.config.insert(
         "orders".into(),
@@ -93,11 +93,23 @@ async fn raw(
         .unwrap();
     let reply = sender.send_request(req).await.unwrap();
     let status = reply.status().as_u16();
+    if path.contains("/wasmkeep-steps/") {
+        let header = include_str!("../../wasmkeep-sdk/src/workflow/steps/wire-vectors.txt")
+            .lines()
+            .find_map(|line| line.strip_prefix("header|"))
+            .unwrap();
+        let (name, value) = header.split_once('|').unwrap();
+        let values: Vec<_> = reply.headers().get_all(name).iter().collect();
+        assert_eq!(values, [value], "{path} answered {status}");
+    }
     let bytes = reply.into_body().collect().await.unwrap().to_bytes();
     (status, bytes)
 }
 
 async fn until(svc: &ActorService, expected: &str) -> String {
+    if expected == "deleted" {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
     let start = Instant::now();
     loop {
         let (status, body) = request(svc, "GET", "/orders/one").await;
@@ -151,6 +163,61 @@ async fn a_run_started_before_its_handler_survives_a_restart_and_keeps_its_defin
         "{waiting}"
     );
     second.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_alarm_is_rearmed_at_the_saved_time() {
+    let data = tempfile::tempdir().unwrap();
+    let svc = node(data.path(), false);
+    assert_eq!(request(&svc, "POST", "/orders/one").await.0, 200);
+    assert_eq!(request(&svc, "POST", "/orders/one/cancel").await.0, 200);
+    svc.shutdown(Duration::from_secs(5)).await;
+    drop(svc);
+
+    let path = data
+        .path()
+        .join("state/default/default/actors/orders/one.db");
+    let db = rusqlite::Connection::open(path).unwrap();
+    let at = || {
+        db.query_row("SELECT at FROM _wasmkeep_alarm", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let saved = at();
+    db.execute("DELETE FROM _wasmkeep_alarm", []).unwrap();
+    let svc = node(data.path(), true);
+    let (status, body) = request(&svc, "GET", "/orders/one").await;
+    assert_eq!(status, 502, "{body}");
+    assert!(body.contains("workflow lost its alarm"), "{body}");
+    assert_eq!(request(&svc, "GET", "/orders/one").await.0, 200);
+    assert_eq!(at(), saved);
+    svc.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_leaves_no_empty_engine() {
+    let data = tempfile::tempdir().unwrap();
+    let svc = node(data.path(), false);
+    assert_eq!(
+        raw(
+            &svc,
+            "orders",
+            "POST",
+            "/wasmkeep-workflow/v1/start",
+            Bytes::new()
+        )
+        .await
+        .0,
+        403
+    );
+    svc.shutdown(Duration::from_secs(5)).await;
+    assert!(
+        !data
+            .path()
+            .join("state/default/default/actors/orders/main.db")
+            .exists()
+    );
 }
 
 // Separate cases let a local run omit standard Go when only TinyGo is installed.
@@ -219,7 +286,7 @@ fn orders(data: &Path, app: Vec<u8>, handler: Vec<u8>, provider: Option<&str>) -
     let settings = include_str!("../../../examples/order-steps/orders.env");
     config.config.insert(
         "orders".into(),
-        wasmkeep_server::env::parse(&format!("{settings}\nRETENTION_MS=1500")).unwrap(),
+        wasmkeep_server::env::parse(&format!("{settings}\nRETENTION_MS=60000")).unwrap(),
     );
     if let Some(url) = provider {
         config.egress = wasmkeep_server::EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
@@ -256,15 +323,19 @@ async fn approve_retry_and_cancel(app: Vec<u8>, handler: Vec<u8>) {
 }
 
 fn frame(name: &str, input: &[u8]) -> Bytes {
+    frame_for(name, input, 2, "0123456789abcdef0123456789abcdef-2")
+}
+
+fn frame_for(name: &str, input: &[u8], position: u64, key: &str) -> Bytes {
     let mut b = vec![];
     let field = |b: &mut Vec<u8>, v: &[u8]| {
         b.extend((v.len() as u32).to_be_bytes());
         b.extend(v);
     };
     field(&mut b, b"v1");
-    b.extend(2_u64.to_be_bytes());
+    b.extend(position.to_be_bytes());
     field(&mut b, name.as_bytes());
-    field(&mut b, b"0123456789abcdef0123456789abcdef-2");
+    field(&mut b, key.as_bytes());
     field(&mut b, input);
     b.extend(0_u64.to_be_bytes());
     b.into()
@@ -303,6 +374,18 @@ async fn same_key_requires_the_same_bytes(handler: Vec<u8>) {
         .await,
         (403, "step caller refused".into())
     );
+    assert_eq!(
+        raw(
+            &svc,
+            "orders",
+            "POST",
+            "/relay/wasmkeep-steps/v1/unknown?to=order-steps/main",
+            Bytes::new()
+        )
+        .await
+        .0,
+        404
+    );
     let wrong_name = raw(
         &svc,
         "orders",
@@ -312,7 +395,33 @@ async fn same_key_requires_the_same_bytes(handler: Vec<u8>) {
     )
     .await;
     assert_eq!(wrong_name, (403, "step caller refused".into()));
+    let actors = data.path().join("state/default/default/actors/order-steps");
+    for name in ["main", "other"] {
+        let db = actors.join(format!("{name}.db"));
+        let start = Instant::now();
+        while db.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "left {}",
+                db.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     assert_eq!(run(Bytes::new()).await, (400, "invalid step".into()));
+    for (size, status) in [(128, 404), (129, 400)] {
+        assert_eq!(run(frame(&"a".repeat(size), b"")).await.0, status);
+        let key = format!("{}-0", "k".repeat(size - 2));
+        assert_eq!(run(frame_for("unknown", b"", 0, &key)).await.0, status);
+    }
+    assert_eq!(run(frame("unknown", &vec![0; 65537])).await.0, 400);
+    for (size, status) in [(4096_u32, 404), (4097, 400)] {
+        let mut event = frame("unknown", b"").to_vec();
+        *event.last_mut().unwrap() = 1;
+        event.extend(size.to_be_bytes());
+        event.resize(event.len() + size as usize, 0);
+        assert_eq!(run(event.into()).await.0, status);
+    }
     assert_eq!(
         run(vec![0; 133121].into()).await,
         (413, "body exceeds 133120 bytes".into())
@@ -348,7 +457,7 @@ async fn same_key_requires_the_same_bytes(handler: Vec<u8>) {
         )
     };
     let id = Bytes::from_static(b"0123456789abcdef0123456789abcdef");
-    assert_eq!(delete("bad".into()).await, (400, "invalid run id".into()));
+    assert_eq!(delete(Bytes::new()).await, (400, "invalid run id".into()));
     // The same position with a timeout settles as a permanent failure.
     let mut timeout = frame("charge", b"tea").to_vec();
     *timeout.last_mut().unwrap() = 2;
@@ -386,6 +495,38 @@ async fn same_key_requires_the_same_bytes(handler: Vec<u8>) {
     );
     assert_eq!(delete(id).await.0, 200);
     assert_eq!(run(frame("ship", b"coffee")).await.0, 200);
+    assert_eq!(
+        delete("0123456789abcdef0123456789abcdef".into()).await.0,
+        200
+    );
+    let later = |input| frame_for("ship", input, u64::MAX, "shop-42-18446744073709551615");
+    let mut extended = later(b"tea").to_vec();
+    extended.extend(b"\0\0\0\x03USD");
+    assert_eq!(run(extended.into()).await.0, 400);
+    assert_eq!(run(later(b"tea")).await, answer);
+    // A refusal must not discard saved work.
+    assert_eq!(
+        raw(
+            &svc,
+            "order-steps",
+            "POST",
+            "/wasmkeep-steps/v1/run",
+            Bytes::new()
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(delete("shop".into()).await.0, 200);
+    assert_eq!(run(later(b"coffee")).await.0, 409);
+    assert_eq!(delete("shop-42".into()).await.0, 200);
+    assert_eq!(run(later(b"coffee")).await.0, 200);
+
+    let db = rusqlite::Connection::open(actors.join("main.db")).unwrap();
+    db.execute("UPDATE wasmkeep_step_reply SET form=2", [])
+        .unwrap();
+    assert_eq!(run(frame("ship", b"tea")).await.0, 500);
+    assert_eq!(delete("shop-42".into()).await.0, 500);
     svc.shutdown(Duration::from_secs(5)).await;
 }
 
