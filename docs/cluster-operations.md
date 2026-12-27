@@ -786,7 +786,7 @@ copy of its disk`.
 **What happened.** The node was started from an older copy of its data directory, for
 example because its machine was put back from a snapshot. The witness store in it
 lacks what the node had promised to hold since. The node saw this before it answered
-anybody: its lease in the bucket says a later number than its disk has. It moved the
+anybody: its lease in the bucket says a number that its disk does not have. It moved the
 store to `witness-older-<id>` in the data directory, whole, and started an empty one.
 
 **What is lost.** So far nothing. Most actors do not notice: their writes are in the
@@ -804,10 +804,11 @@ them.
    that data directory back as a whole, and start the node. The right one is
    recognised, and the writes come into the bucket by themselves. One that is still too
    old is set aside as well. If the disk you know to be right is set aside, one app of
-   the node started more than 20 s after the others, and those had writes held on the
-   older copy meanwhile: neither disk has everything. Accept the loss of the waiting
-   actors of the app that the log line names, run `wasmkeep cluster forget` for its node
-   id with the node stopped, put the right disk back again and start.
+   the node started more than 20 s after the others, and those ran on the older copy
+   meanwhile. They may have had writes held on it, and then neither disk has everything;
+   the node cannot always tell. Accept the loss of the waiting actors of the app that the
+   log line names, run `wasmkeep cluster forget` for its node id with the node stopped,
+   put the right disk back again and start.
 4. **The right disk is gone for good:** the last acknowledged writes of those actors
    are lost. Read [the next section](#an-actor-that-waits-for-its-witness) first: the
    actor's own node may still have them. Then give them up with `wasmkeep actor
@@ -825,6 +826,8 @@ them.
   node that dies again right after its start, before its store answers;
 - **a copy whose lease says nothing:** from before the node's first start with 0.25, or
   after the node ran an earlier version in between. That version drops the number;
+- **a store that was replaced eight times since.** The lease goes on naming the last
+  eight stores that the node had before, and forgets the ninth;
 - **`witness/` alone put back,** beside a newer `witness-beat-<id>`. Always put the data
   directory back as a whole. A copy made file by file while the node runs has the
   same weakness for the time that the copying took;
@@ -832,6 +835,9 @@ them.
   happened, for up to 8 s, until it finds its lease gone;
 - **a lease that is gone:** removed by hand, or with `wasmkeep cluster forget`. That
   command refuses while an actor waits for the node.
+
+The other way round, **do not delete `witness-beat-<id>`:** without it the right disk is
+taken for an older one and set aside. Nothing is lost by that, and actors may wait.
 
 Restoring the machine of a node is never needed: start it with an empty data
 directory. Everything but the last seconds of `peer-held` writes is in the bucket.

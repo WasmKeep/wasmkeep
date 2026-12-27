@@ -21,11 +21,11 @@
 //!   one and its number.)
 //!
 //! An older copy that no lease could tell goes on as a **branch** of its store: from
-//! there each of two disks has what the other lacks. Numbers of two branches say
-//! nothing of each other, so a disk of one is not judged by a lease of the other.
+//! there each of two disks has what the other lacks, and a lease of one is evidence
+//! against the other.
 
 use super::*;
-use witness::beat::{Beat, Older, Raised, Said, Says};
+use witness::beat::{Beat, Raised, Said, Says};
 
 const SHORT: &str = "served without a write that a lease was written after";
 const FALSE_ALARM: &str = "the right disk was set aside as an older copy";
@@ -46,6 +46,8 @@ enum Order {
     CoveredBeforeCompare,
     /// The store counts, and answers, once the first app was compared.
     CountedAtOnce,
+    /// No start has a run of its own.
+    RunsAlike,
     /// The lease forgets the store that was set aside.
     PastDropped,
 }
@@ -58,9 +60,9 @@ struct Data {
     /// `witness-beat-<id>`.
     beats: BTreeMap<StoreId, Vec<u8>>,
     /// For the judgement alone: the branches each store went through, and those it
-    /// had when the number of an app was drawn last, with that number.
+    /// had when the number of an app was drawn last.
     branch: BTreeMap<StoreId, Branch>,
-    drawn: BTreeMap<(StoreId, usize), (Branch, u64)>,
+    drawn: BTreeMap<(StoreId, usize), Branch>,
 }
 
 type Branch = Vec<usize>;
@@ -73,7 +75,7 @@ struct Process {
     beat: Beat,
     /// Whether it knows the beat.
     knows: bool,
-    /// The apps that opened the store.
+    /// The apps that it is known to serve from the start on.
     opened: [bool; APPS],
     /// Those whose lease was compared.
     heard: [bool; APPS],
@@ -105,8 +107,8 @@ struct Write {
     append: Append,
     /// Whether a number of the beat was drawn for its app since.
     raised: bool,
-    /// The store's branch when a lease said it, and how many there were.
-    leased: Option<(Branch, usize)>,
+    /// Whether a lease said it.
+    leased: bool,
 }
 
 /// An app's one actor, as its owner and the bucket have it.
@@ -152,8 +154,7 @@ struct Node {
     actors: [Actor; APPS],
     /// The newest state of each branch of each store: its right disk.
     newest: BTreeMap<(StoreId, Branch), State>,
-    /// Each branch: the number that each app had where it went off.
-    branches: Vec<[u64; APPS]>,
+    branches: usize,
     aside: BTreeSet<StoreId>,
     copies: Vec<Data>,
     right: Option<Data>,
@@ -212,9 +213,8 @@ impl Node {
         if older {
             let id = self.state().0.0;
             let branch = self.data.branch.entry(id).or_default();
-            branch.push(self.branches.len());
-            let had = |k| self.data.drawn.get(&(id, k)).map_or(0, |d| d.1);
-            self.branches.push(std::array::from_fn(had));
+            branch.push(self.branches);
+            self.branches += 1;
         }
         older
     }
@@ -237,7 +237,14 @@ impl Node {
         let image = self.data.store.take().unwrap_or_default();
         let (disk, store) = self.open_store(image);
         let file = self.data.beats.get(&store.id()).map(Vec::as_slice);
-        let mut beat = Beat::open(store.id(), file).unwrap();
+        // The others are late: they come once the store settled, or before.
+        let opened: [bool; APPS] = std::array::from_fn(|_| self.rng.chance(90));
+        let serves = (0..APPS).filter(|k| opened[*k]).map(app).collect();
+        let run = match self.order {
+            Order::RunsAlike => 0,
+            _ => self.rng.next_u64(),
+        };
+        let mut beat = Beat::open(store.id(), file, run, serves).unwrap();
         if self.order == Order::CoveredBeforeCompare {
             for k in 0..APPS {
                 beat.compared(&app(k), &[]);
@@ -249,8 +256,7 @@ impl Node {
             store,
             beat,
             knows,
-            // The others are late: they come once the store settled, or before.
-            opened: std::array::from_fn(|_| self.rng.chance(90)),
+            opened,
             heard: [false; APPS],
             serves: [false; APPS],
             late: false,
@@ -296,15 +302,13 @@ impl Node {
         let p = self.process.as_mut().unwrap();
         p.asked[k] = asked.unwrap_or_default();
         let found = p.beat.compare(&app(k), &said);
-        if let Err(Older { lease, disk }) = found {
-            assert!(lease > disk);
+        if found.is_err() {
             self.set_aside(k);
         }
         self.process.as_mut().unwrap().beat.compared(&app(k), &said);
         let p = self.process.as_mut().unwrap();
         p.heard[k] = true;
-        let all = (0..APPS).all(|k| p.heard[k] || !p.opened[k]);
-        if (all && p.beat.heard_all()) || self.order == Order::CountedAtOnce {
+        if p.beat.heard_all() || self.order == Order::CountedAtOnce {
             self.settle();
         }
         if self.rng.chance(10) {
@@ -356,7 +360,7 @@ impl Node {
                 drawn: Vec::new(),
             });
             for w in &mut self.actors[k].owed {
-                w.leased = None;
+                w.leased = false;
             }
             return;
         }
@@ -393,16 +397,17 @@ impl Node {
         }
         let said = says.beat.is_some_and(|n| {
             // A number that was not raised for want of a disk stands for less.
-            n == p.beat.clone().raise(&app(k)).map_or(n, |r| number(&r) - 1)
+            n.number
+                == p.beat
+                    .clone()
+                    .raise(&app(k))
+                    .map_or(n.number, |r| number(&r) - 1)
         });
         let killed = self.rng.chance(10);
         if !killed || self.rng.chance(50) {
             self.leases[k] = Some(self.said(k, store, says));
-            let at = (self.state().0.1, self.branches.len());
             for w in &mut self.actors[k].owed {
-                if said && w.raised && w.leased.is_none() {
-                    w.leased = Some(at.clone());
-                }
+                w.leased |= said && w.raised;
             }
         }
         if killed {
@@ -414,13 +419,15 @@ impl Node {
     fn said(&self, k: usize, store: StoreId, says: Says) -> Lease {
         let p = self.process.as_ref().unwrap();
         let drawn = says.all(Some(store)).into_iter().map(|said| {
-            // Of a store set aside: as it was asked, unless it went on.
+            // Of a store set aside: as it was asked, or of the disk that this process
+            // changed.
             let asked = p.asked[k].iter().find(|(a, _)| *a == said);
-            let now = self.data.drawn.get(&(said.store, k));
             let branch = match asked {
-                Some((_, branch)) if said.store != store => branch,
-                _ => now.map_or(const { &Vec::new() }, |now| &now.0),
+                Some((_, branch)) => Some(branch),
+                None if said.store == store => self.data.drawn.get(&(store, k)),
+                None => self.data.branch.get(&said.store),
             };
+            let branch = branch.unwrap_or(const { &Vec::new() });
             (said, branch.clone())
         });
         Lease {
@@ -437,8 +444,7 @@ impl Node {
         let branch = self.state().0.1;
         let p = self.process.as_ref().unwrap();
         for k in (0..APPS).filter(|k| p.heard[*k]) {
-            let drawn = (branch.clone(), number(raised));
-            self.data.drawn.insert((store, k), drawn);
+            self.data.drawn.insert((store, k), branch.clone());
         }
         let judged = matches!(self.order, Order::AsBuilt | Order::CountedAtOnce);
         if older && judged && (0..APPS).any(|k| p.opened[k] && !p.heard[k]) && !p.late {
@@ -514,7 +520,7 @@ impl Node {
                 self.actors[k].owed.push(Write {
                     append,
                     raised: false,
-                    leased: None,
+                    leased: false,
                 });
                 self.out.acknowledged += 1;
                 self.changed();
@@ -588,21 +594,12 @@ impl Node {
             p.beat.moved(&app(k));
         }
         let knows = p.knows;
-        let drawn = self.data.drawn.get(&(named, k)).cloned();
-        let (drawn, number) = drawn.unwrap_or_default();
         let a = &mut self.actors[k];
         let mut lost = 0;
         for w in &a.owed {
             if !entries.contains(&w.append) {
                 lost += 1;
-                // Its number was drawn once the two had parted, before a lease of the
-                // other one said this write.
-                let apart = |(branch, branches): &(Branch, usize)| {
-                    let mut this = drawn.iter().filter(|b| !branch.contains(b));
-                    let mut other = branch.iter().filter(|b| !drawn.contains(b));
-                    this.any(|b| b < branches) || other.any(|b| number > self.branches[*b][k])
-                };
-                if knows && w.leased.as_ref().is_some_and(|at| !apart(at)) {
+                if knows && w.leased {
                     self.out.violation.get_or_insert(SHORT);
                 }
             }
@@ -720,7 +717,7 @@ fn older_simulate(seed: u64, order: Order) -> OlderOutcome {
             leases: [None, None],
             actors: std::array::from_fn(new),
             newest: BTreeMap::new(),
-            branches: Vec::new(),
+            branches: 0,
             aside: BTreeSet::new(),
             copies: Vec::new(),
             right: None,
@@ -805,16 +802,22 @@ fn a_change_counted_before_it_is_on_disk_is_caught() {
     older_caught(Order::CountedBeforeChange, SHORT);
 }
 
-/// What the first app counts hides what the lease of the later one says.
+/// The line that its lease would be compared with is written over.
 #[test]
 fn an_app_counted_before_its_lease_is_compared_is_caught() {
-    older_caught(Order::CoveredBeforeCompare, SHORT);
+    older_caught(Order::CoveredBeforeCompare, FALSE_ALARM);
 }
 
 /// The right disk would not know that number when it comes back.
 #[test]
 fn a_number_drawn_before_every_app_was_heard_is_caught() {
     older_caught(Order::CountedAtOnce, TOO_SOON);
+}
+
+/// Two disks of one store that parted draw the same numbers.
+#[test]
+fn starts_that_do_not_tell_their_numbers_apart_are_caught() {
+    older_caught(Order::RunsAlike, SHORT);
 }
 
 /// Put back a second time, a copy finds no lease that knows its store.

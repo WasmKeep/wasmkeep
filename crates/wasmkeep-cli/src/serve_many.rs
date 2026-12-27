@@ -137,6 +137,14 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         &store,
         &prefix,
     )?;
+    // A witness store answers once it heard every app that is served from it.
+    let witnessing = entries.iter().filter(|(args, _)| !args.no_witness);
+    supervisor
+        .process()
+        .serve_from(witnessing.filter_map(|(args, _)| {
+            let (tenant, name) = args.app.as_ref()?;
+            Some((args.data_dir.clone(), format!("{tenant}/{name}")))
+        }));
     let shared = Arc::new(Shared {
         presigner,
         assets_cache: wasmkeep_server::assets::Cache::new(base.assets_cache_bytes),

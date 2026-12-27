@@ -1598,7 +1598,8 @@ fn a_store_that_does_not_finish_closing_fails_the_start() {
     let path = dir.path().to_path_buf();
     let w = Witness::open(&path, "t/a").unwrap();
     let (hold, closed) = closing(&path, w);
-    let why = Witness::open_inner(&path, "t/b", Duration::from_millis(100)).unwrap_err();
+    let why =
+        Witness::open_inner(&path, "t/b", Duration::from_millis(100), BTreeSet::new()).unwrap_err();
     let why = why.to_string();
     assert!(
         why.contains("waited 100ms for this process to close"),
@@ -1622,7 +1623,7 @@ fn a_busy_registry_does_not_use_up_the_wait() {
     let (hold, closed) = closing(&path, w);
     let registry = STORES.lock().unwrap();
     let opened = within(move || {
-        Witness::open_inner(&path, "t/b", Duration::from_secs(1))
+        Witness::open_inner(&path, "t/b", Duration::from_secs(1), BTreeSet::new())
             .map(|w| w.id())
             .map_err(|e| e.to_string())
     });
@@ -2347,6 +2348,18 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// A lease's number of `store`, of another run than any here.
+fn said(store: StoreId, number: u64) -> Said {
+    let beat = beat::Mark { number, run: 7 };
+    Said { store, beat }
+}
+
+/// [`Witness::open_at`] in a process that serves `t/a` and `t/b`.
+fn open_of_two(data: &Path, app: &str) -> Witness {
+    let serves = BTreeSet::from(["t/a".to_owned(), "t/b".to_owned()]);
+    Witness::open_among(data, app, None, serves).unwrap()
+}
+
 /// `w`'s lease written: its beat first. What it then says.
 fn leased(w: &Witness) -> Vec<Said> {
     w.raise();
@@ -2423,7 +2436,7 @@ fn an_older_copy_answers_nothing_though_no_fresh_store_can_be_opened() {
     let data = fs::canonicalize(dir.path()).unwrap();
     let w = Witness::open(&data, "t/shop").unwrap();
     let id = w.id();
-    let lease = [Said { store: id, beat: 9 }];
+    let lease = [said(id, 9)];
     *REFUSED.lock().unwrap() = Some(data.join("witness"));
     assert!(w.compare(&lease).is_err());
     assert!(!held(&w));
@@ -2452,10 +2465,10 @@ async fn an_older_copy_found_by_a_later_app_is_set_aside_for_all() {
     drop((a, b));
 
     copy(&copied, &data);
-    let a = Witness::open_at(&data, "t/a", None).unwrap();
+    let a = open_of_two(&data, "t/a");
     a.compare(&a_lease).unwrap();
     assert_eq!(a.id(), id);
-    // It has a number for b, which is waited for, and then not any longer.
+    // This process is to serve b, which is waited for, and then not any longer.
     assert_eq!(
         a.apply(append(id, 1), None),
         Err(StatusCode::SERVICE_UNAVAILABLE)
@@ -2464,7 +2477,7 @@ async fn an_older_copy_found_by_a_later_app_is_set_aside_for_all() {
     tokio::time::advance(HEARD_WAIT).await;
     assert!(held(&a));
     let numbers = leased(&a);
-    let b = Witness::open_at(&data, "t/b", None).unwrap();
+    let b = open_of_two(&data, "t/b");
     b.compare(&b_lease).unwrap();
     let new = b.id();
     assert!(new != id && a.id() == new);
@@ -2475,6 +2488,7 @@ async fn an_older_copy_found_by_a_later_app_is_set_aside_for_all() {
     );
     assert!(held(&a) && held(&b));
     let said = leased(&a);
+    // a held something on the copy: its lease goes on saying so.
     assert!(said.contains(&numbers[0]) && said.iter().any(|s| s.store == new));
     assert!(leased(&b).contains(&b_lease[0]));
 }
@@ -2501,6 +2515,42 @@ fn a_store_answers_once_every_app_that_opened_it_was_compared() {
     assert!(held(&a));
     let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
     assert!(held(&a) && !held(&b));
+}
+
+/// An app that this node serves no more has a line in the beat's file, which stays,
+/// and nobody to compare it: the store answers the others at once.
+#[test]
+fn an_app_that_is_served_no_more_is_not_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Witness::open(dir.path(), "t/a").unwrap();
+    let b = Witness::open(dir.path(), "t/b").unwrap();
+    let b_lease = leased(&b);
+    let a_lease = leased(&a);
+    drop((a, b));
+    let serves = BTreeSet::from(["t/a".to_owned()]);
+    let a = Witness::open_among(dir.path(), "t/a", None, serves).unwrap();
+    let id = a.id();
+    a.compare(&a_lease).unwrap();
+    assert!(held(&a));
+    leased(&a);
+    drop(a);
+    // Served again, later: its lease says its number still, and the disk has it.
+    let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
+    b.compare(&b_lease).unwrap();
+    assert_eq!(b.id(), id);
+}
+
+/// A disk that hangs while another app's number is written keeps no app from its
+/// first lease: the comparison waits for nothing, unless the store is older.
+#[test]
+fn a_comparison_waits_for_no_beat_that_is_being_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Witness::open(dir.path(), "t/a").unwrap();
+    let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
+    let writing = a.node.beating.lock().unwrap();
+    b.compare(&[said(StoreId([9; 16]), 5)]).unwrap();
+    assert!(held(&b));
+    drop(writing);
 }
 
 /// Killed at any step of the beat, the disk is never behind its own lease.
@@ -2545,13 +2595,13 @@ fn a_number_the_disk_refuses_is_not_said() {
     fs::create_dir(&file).unwrap();
     assert_eq!(leased(&w), []);
     fs::remove_dir(&file).unwrap();
-    let first = leased(&w)[0].beat;
+    let first = leased(&w)[0].beat.number;
     assert!(held(&w));
     fs::remove_file(&file).unwrap();
     fs::create_dir(&file).unwrap();
-    assert_eq!(leased(&w)[0].beat, first);
+    assert_eq!(leased(&w)[0].beat.number, first);
     fs::remove_dir(&file).unwrap();
-    assert!(leased(&w)[0].beat > first);
+    assert!(leased(&w)[0].beat.number > first);
 }
 
 /// A beat that is not this store's is refused by name, not taken for none.
@@ -2575,7 +2625,8 @@ async fn no_lease_is_written_before_the_store_is_open_and_compared() {
     let dir = tempfile::tempdir().unwrap();
     let id = Witness::open(dir.path(), "acme/shop").unwrap().id();
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let info = |beat| {
+    let was = said(id, 9);
+    let info = || {
         let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
             Arc::clone(&store),
             String::new(),
@@ -2591,7 +2642,7 @@ async fn no_lease_is_written_before_the_store_is_open_and_compared() {
         let m = m.unwrap().with_app("acme/shop");
         m.set_witness_source(Box::new(move || {
             let says = Says {
-                beat: Some(beat),
+                beat: Some(was.beat),
                 ..Says::default()
             };
             (Some(id), says)
@@ -2603,7 +2654,7 @@ async fn no_lease_is_written_before_the_store_is_open_and_compared() {
         instance: Some("beef".into()),
         written_at_ms: 1,
     }
-    .encode_with(&info(9));
+    .encode_with(&info());
     let key = object_store::path::Path::from("nodes/n");
     store.put(&key, before.clone().into()).await.unwrap();
     let floor = object_store::path::Path::from("formats/acme/shop/floor");
@@ -2631,6 +2682,23 @@ async fn no_lease_is_written_before_the_store_is_open_and_compared() {
     assert_ne!(w.id(), id, "the lease said a later change");
     let now = super::super::NodeInfo::decode(&read().await).unwrap();
     assert_eq!(now.witness_store, Some(w.id()));
-    assert_eq!(now.witness_says.past, [Said { store: id, beat: 9 }]);
+    assert_eq!(now.witness_says.past, [was]);
     assert_eq!(now.witness_says.older, [id]);
+}
+
+/// A store that cannot be opened ends the app's start, and its lease task with it,
+/// which would otherwise keep the node's id in the process for good.
+#[tokio::test(start_paused = true)]
+async fn a_start_without_its_store_leaves_no_lease_task() {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = super::super::ClusterConfig::over_one_client("n", "http://n", store);
+    config.cluster_tls = Some(super::super::ClusterTlsConfig::new("https://n.test:7443"));
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "acme", "shop");
+    let c = Cluster::new(&config, &root).unwrap();
+    let mut done = c.lease_done.subscribe();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(!*done.borrow(), "it waits for the store");
+    c.witness_not_opened();
+    let ended = tokio::time::timeout(Duration::from_secs(60), done.wait_for(|d| *d));
+    assert!(ended.await.unwrap().is_ok());
 }

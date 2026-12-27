@@ -1696,7 +1696,7 @@ mod tests {
             .with_app("acme/shop");
             m.set_witness_source(Box::new(move || {
                 let says = beat::Says {
-                    beat: Some(3),
+                    beat: Some(beat::Mark { number: 3, run: 1 }),
                     older: older.clone(),
                     ..beat::Says::default()
                 };

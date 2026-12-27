@@ -619,9 +619,10 @@ pub(crate) struct Cluster {
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
-    /// Whether the node's witness store is open, or it opens none: the lease task
-    /// waits for it, since the first lease write destroys what tells an older copy.
-    witness_known: tokio::sync::watch::Sender<bool>,
+    /// Whether the node's witness store is open, or it opens none; `Some(false)` if
+    /// it could not be opened, and the start fails. The first lease write waits for
+    /// it: that write destroys what tells an older copy.
+    witness_known: tokio::sync::watch::Sender<Option<bool>>,
     /// What the lease that this start replaces says of the node's witness stores,
     /// as the start check read it last ([`Self::compare_witness`]).
     witness_said: std::sync::Mutex<Vec<wasmkeep_cluster::witness::beat::Said>>,
@@ -1332,7 +1333,7 @@ impl Cluster {
             .with_report(report_owners_event),
             witness_gate: Mutex::new(None),
             local_witness: std::sync::OnceLock::new(),
-            witness_known: tokio::sync::watch::Sender::new(!opens_witness),
+            witness_known: tokio::sync::watch::Sender::new((!opens_witness).then_some(true)),
             witness_said: std::sync::Mutex::default(),
             restored_to: std::sync::OnceLock::new(),
             #[cfg(test)]

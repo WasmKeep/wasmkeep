@@ -16,7 +16,7 @@
 //! lease is written again it is compared with the store's beat ([`beat`]),
 //! and an older store is set aside ([`NodeStore::set_aside`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -116,7 +116,7 @@ pub(crate) struct SweepRead {
     pub(crate) last: Option<bytes::Bytes>,
     /// The segment keys listed, relative to the history (`wal/...`), from
     /// the first held one to the last.
-    pub(crate) keys: std::collections::BTreeSet<String>,
+    pub(crate) keys: BTreeSet<String>,
     /// Why the tenure is over, by the actor's ownership record: the history
     /// was not read.
     pub(crate) over: Option<Over>,
@@ -174,7 +174,7 @@ struct Names {
     at: Option<Search>,
     /// The tenures whose actor had no record, on the ground of a removal,
     /// at the judgment before this one.
-    absent: std::collections::BTreeSet<Looked>,
+    absent: BTreeSet<Looked>,
 }
 
 /// A listing of a class's ownership records for the names of digests, over
@@ -185,7 +185,7 @@ struct Search {
     /// The last key read, as written.
     after: Option<String>,
     /// The tenures looked for since its first key: only these it can miss.
-    looking: std::collections::BTreeSet<Looked>,
+    looking: BTreeSet<Looked>,
     /// A key was met that this version does not read: it may be any
     /// actor's, so the listing proves none missing.
     unread: bool,
@@ -201,11 +201,13 @@ const OLDER: &str = "witness-older-";
 /// How long a lease write waits for the beat's file. A disk slower than that
 /// leaves the lease its last number for that write, and never the lease late.
 pub(super) const BEAT_WAIT: Duration = Duration::from_millis(500);
-/// How long after it was opened a store waits for the apps that it knows before it
-/// answers for one of them: the start check of a node that was killed takes 15 s,
-/// for all its apps at once. One that is not served here any more is not waited
-/// for longer than this.
+/// How long after it was opened a store waits for the apps that this process serves
+/// from it before it answers for one of them: the start check of a node that was
+/// killed takes 15 s, for all its apps at once.
 const HEARD_WAIT: Duration = Duration::from_secs(20);
+/// How long an app's start waits for the comparison, which writes only if the store
+/// is an older copy. A disk that hangs then ends the start, for another try.
+const COMPARE_WAIT: Duration = Duration::from_secs(10);
 
 /// How long an app's start waits for this process to finish closing the
 /// store it opens: closing its files is all that is left by then.
@@ -382,8 +384,8 @@ impl NodeStore {
         self.beat.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Whether the store answers: every app that opened it, or that it has a number
-    /// for, was compared, or [`HEARD_WAIT`] is over. Once for all.
+    /// Whether the store answers: every app that opened it, or that this process is
+    /// to serve from it, was compared, or [`HEARD_WAIT`] is over. Once for all.
     fn settled(&self) -> bool {
         let mut beat = self.beat();
         if !beat.settled() {
@@ -463,11 +465,11 @@ impl NodeStore {
             app = %crate::logging::named(app),
             store = %beat::hex(old),
             new_store = %beat::hex(id),
-            lease_beat = older.lease,
-            disk_beat = older.disk,
+            lease_beat = %older.lease,
+            disk_beat = %older.disk.map_or_else(|| "none".to_owned(), |mark| mark.to_string()),
             bytes = held,
             set_aside = %aside.display(),
-            "this node's witness store is an older copy of its disk: its lease says a later change than the disk has. Nothing of it is used: it is set aside, and an empty store is in its place. Actors whose last writes only the right disk has answer 503: put that data directory back, or see docs/cluster-operations.md, \"A witness with an older disk\""
+            "this node's witness store is an older copy of its disk: its lease says a change that the disk does not have. Nothing of it is used: it is set aside, and an empty store is in its place. Actors whose last writes only the right disk has answer 503: put that data directory back, or see docs/cluster-operations.md, \"A witness with an older disk\""
         );
         Ok(())
     }
@@ -532,10 +534,15 @@ fn fresh_store(root: PathBuf, fsync_ns: &Arc<AtomicU64>) -> Result<Store<RealDis
         return Err(Error::Disk(format!("{} is refused", path.display())));
     }
     let disk = RealDisk::open(root, Arc::clone(fsync_ns))?;
-    let mut id = [0; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
-        .map_err(|_| Error::Disk("the system gave no random store id".into()))?;
-    Store::open(disk, StoreId(id), STORE_BYTES)
+    Store::open(disk, StoreId(random()?), STORE_BYTES)
+}
+
+/// A store's id, or a run.
+fn random<const N: usize>() -> Result<[u8; N], Error> {
+    let mut bytes = [0; N];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+        .map_err(|_| Error::Disk("the system gave no random bytes".into()))?;
+    Ok(bytes)
 }
 
 /// An app's membership lasts as long as its runtime. Orphan bytes remain
@@ -593,6 +600,16 @@ impl Witness {
         Self::open_compared(data, app, None)
     }
 
+    /// [`Self::open_among`] no others.
+    #[cfg(test)]
+    pub(crate) fn open_at(
+        data: &Path,
+        app: &str,
+        epoch: Option<&crate::apps::WitnessEpoch>,
+    ) -> Result<Self, crate::Error> {
+        Self::open_among(data, app, epoch, BTreeSet::new())
+    }
+
     /// [`Self::open_at`], for an app whose node had no lease.
     #[cfg(test)]
     pub(crate) fn open_compared(
@@ -600,7 +617,7 @@ impl Witness {
         app: &str,
         epoch: Option<&crate::apps::WitnessEpoch>,
     ) -> Result<Self, crate::Error> {
-        let witness = Self::open_at(data, app, epoch)?;
+        let witness = Self::open_among(data, app, epoch, BTreeSet::new())?;
         witness.compare(&[]).unwrap();
         Ok(witness)
     }
@@ -621,12 +638,15 @@ impl Witness {
     /// they are the earlier app's.
     ///
     /// It answers nothing before [`Self::compare`].
-    pub(crate) fn open_at(
+    ///
+    /// `serves`: the apps that this process serves from `data`, if it knows them.
+    pub(crate) fn open_among(
         data: &Path,
         app: &str,
         epoch: Option<&crate::apps::WitnessEpoch>,
+        serves: BTreeSet<String>,
     ) -> Result<Self, crate::Error> {
-        let witness = Self::open_inner(data, app, CLOSE_WAIT).and_then(|w| {
+        let witness = Self::open_inner(data, app, CLOSE_WAIT, serves).and_then(|w| {
             if let Some(epoch) = epoch {
                 w.settle_epoch(data, epoch)?;
             }
@@ -637,7 +657,12 @@ impl Witness {
         })
     }
 
-    fn open_inner(data: &Path, app: &str, wait: Duration) -> Result<Self, Error> {
+    fn open_inner(
+        data: &Path,
+        app: &str,
+        wait: Duration,
+        serves: BTreeSet<String>,
+    ) -> Result<Self, Error> {
         let data = fs::canonicalize(data).map_err(io("resolving", data))?;
         let root = data.join("witness");
         // Only what is spent waiting for a closing counts, not the time
@@ -670,15 +695,16 @@ impl Witness {
                 let fsync_ns = Arc::new(AtomicU64::new(0));
                 let store = fresh_store(root.clone(), &fsync_ns)?;
                 let file = data.join(format!("{BEAT}{}", beat::hex(store.id())));
-                let beat = match fs::read(&file) {
-                    Ok(bytes) => Beat::open(store.id(), Some(&bytes)).map_err(|_| {
-                        Error::Disk(format!("{} is not this store's beat", file.display()))
-                    })?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Beat::open(store.id(), None)?
-                    }
+                let bytes = match fs::read(&file) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => return Err(io("reading", &file)(e)),
                 };
+                let run = u64::from_le_bytes(random()?);
+                let beat = Beat::open(store.id(), bytes.as_deref(), run, serves);
+                let beat = beat.map_err(|_| {
+                    Error::Disk(format!("{} is not this store's beat", file.display()))
+                })?;
                 let older = set_aside_in(&data).map_err(io("listing", &data))?;
                 for (actor, generation) in store.landings_at_base() {
                     tracing::warn!(actor = %crate::logging::text(actor), generation, "the witness store held a landing at its tenure's base (written by 0.12.0): tolerated, nothing is lost");
@@ -758,10 +784,14 @@ impl Witness {
     /// ([`HEARD_WAIT`]). Those lost nothing by its answers: their own leases said no
     /// more than its disk has.
     pub(crate) fn compare(&self, lease: &[Said]) -> Result<(), Error> {
-        let _one = self.node.beating.lock().unwrap_or_else(|p| p.into_inner());
-        let found = self.node.beat().compare(&self.app, lease);
-        if let Err(older) = found {
-            self.node.set_aside(&self.app, older)?;
+        let older = || self.node.beat().compare(&self.app, lease).err();
+        if older().is_some() {
+            // Behind a beat that is being written, as only this is: and by then
+            // another app may have found the same.
+            let _one = self.node.beating.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(older) = older() {
+                self.node.set_aside(&self.app, older)?;
+            }
         }
         self.node.beat().compared(&self.app, lease);
         if !self.compared.swap(true, Ordering::AcqRel) {
@@ -999,7 +1029,7 @@ impl Witness {
         let now = tokio::time::Instant::now();
         s.calls.retain(|_, at| *at + QUIET > now);
         let prefix = app.map(|a| format!("{a}/"));
-        let held: std::collections::BTreeSet<(&str, u64)> = s
+        let held: BTreeSet<(&str, u64)> = s
             .store
             .entries()
             .filter(|a| prefix.as_deref().is_none_or(|p| a.actor.starts_with(p)))
@@ -1435,7 +1465,7 @@ impl Witness {
                     }
                 }
             };
-            let actors: std::collections::BTreeSet<String> = wanted
+            let actors: BTreeSet<String> = wanted
                 .into_iter()
                 .map(|(actor, ..)| actor)
                 .filter(|actor| self.is_of(actor, &search.class))
@@ -1462,7 +1492,7 @@ impl Witness {
         &self,
         cluster: &Cluster,
         mut search: Search,
-        mut actors: std::collections::BTreeSet<String>,
+        mut actors: BTreeSet<String>,
     ) -> Result<(), String> {
         use super::witness_client::{KeyName, key_name};
         use wasmkeep_cluster::store::Store as _;
@@ -1538,11 +1568,11 @@ impl Witness {
     /// The tenures due whose actor a digest names and whose keys are not
     /// known, nor looked for in vain within [`SWEEP_NAMES_AGAIN`]. What is
     /// kept for tenures that hold nothing any more is forgotten.
-    fn names_wanted(&self, age: Duration) -> std::collections::BTreeSet<Looked> {
+    fn names_wanted(&self, age: Duration) -> BTreeSet<Looked> {
         let prefix = format!("{}/", self.app);
         let now = tokio::time::Instant::now();
-        let mut held = std::collections::BTreeSet::new();
-        let mut due = std::collections::BTreeSet::new();
+        let mut held = BTreeSet::new();
+        let mut due = BTreeSet::new();
         {
             let s = self.node.state();
             for h in s.store.held() {
@@ -1626,7 +1656,7 @@ impl Witness {
             let mut s = self.node.state();
             let now = tokio::time::Instant::now();
             let held: Vec<Held> = s.store.held().collect();
-            let holding: std::collections::BTreeSet<(&str, u64)> = held
+            let holding: BTreeSet<(&str, u64)> = held
                 .iter()
                 .map(|h| (h.actor.as_str(), h.generation))
                 .collect();
@@ -2114,7 +2144,7 @@ impl Cluster {
         &self,
         tail: &str,
         held: &Held,
-    ) -> Result<std::collections::BTreeSet<String>, String> {
+    ) -> Result<BTreeSet<String>, String> {
         use futures_util::TryStreamExt as _;
         use wasmkeep_cluster::replication::Listing;
         // As a listing spells it: it escapes the `%` of an escaped name.
@@ -2128,7 +2158,7 @@ impl Cluster {
                 .strip_prefix(folder.as_str())
                 .map(str::to_owned)
         };
-        let mut keys = std::collections::BTreeSet::new();
+        let mut keys = BTreeSet::new();
         let until = held.segment.txid;
         let wal = super::StorePath::from(self.witness_sweep_location(tail, "wal"));
         let from = super::StorePath::from(self.witness_sweep_location(tail, &held.first_key()));
@@ -2199,7 +2229,20 @@ impl Cluster {
             }
             (Some(last.0), last.1.clone())
         }));
-        self.witness_known.send_replace(true);
+        self.witness_known.send_replace(Some(true));
+    }
+
+    /// The app's start ends without a store: the lease task does too.
+    pub(crate) fn witness_not_opened(&self) {
+        self.witness_known.send_replace(Some(false));
+    }
+
+    /// Waits until the node's witness store is open, or it is known to open none;
+    /// `false` if it could not be opened.
+    pub(super) async fn witness_open(&self) -> bool {
+        let mut known = self.witness_known.subscribe();
+        let known = known.wait_for(Option::is_some).await;
+        known.is_ok_and(|known| *known == Some(true))
     }
 
     /// Before each write of this node's lease: [`Witness::beat`].
@@ -2232,7 +2275,13 @@ impl Cluster {
                 .set_witness_source(Box::new(move || (None, says.clone())));
             return Ok(());
         };
-        let compared = tokio::task::spawn_blocking(move || witness.compare(&said)).await;
+        let compared = tokio::task::spawn_blocking(move || witness.compare(&said));
+        let Ok(compared) = tokio::time::timeout(COMPARE_WAIT, compared).await else {
+            return Err(format!(
+                "this node's witness store is an older copy of its disk, and was not set aside \
+                 within {COMPARE_WAIT:?}: its disk does not answer"
+            ));
+        };
         match compared {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(format!(

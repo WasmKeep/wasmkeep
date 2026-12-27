@@ -119,11 +119,15 @@ impl ActorService {
             .as_ref()
             .filter(|c| c.witness_enabled())
             .map(|c| {
-                let witness = Arc::new(crate::cluster::witness::Witness::open_at(
-                    &config.storage.data_dir,
+                let data = &config.storage.data_dir;
+                let process = cluster_config.as_ref().and_then(|c| c.process.as_ref());
+                let witness = crate::cluster::witness::Witness::open_among(
+                    data,
                     c.serves(),
                     config.witness_epoch.as_ref(),
-                )?);
+                    process.map(|p| p.apps_from(data)).unwrap_or_default(),
+                );
+                let witness = Arc::new(witness.inspect_err(|_| c.witness_not_opened())?);
                 c.witness_started(&witness);
                 Ok::<_, Error>(witness)
             })

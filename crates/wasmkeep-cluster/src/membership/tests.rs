@@ -1015,9 +1015,13 @@ fn an_0_11_heartbeat_reader_ignores_the_appended_store_keys() {
     let id = crate::witness::StoreId([0xab; 16]);
     node.witness_store = Some(id);
     // And the words of 0.25 (#1046), which a node of 0.23 skips as this one does.
+    let mark = "7:000000000000beef".parse().unwrap();
     node.witness_says = crate::witness::beat::Says {
-        beat: Some(7),
-        past: vec![crate::witness::beat::Said { store: id, beat: 3 }],
+        beat: Some(mark),
+        past: vec![crate::witness::beat::Said {
+            store: id,
+            beat: mark,
+        }],
         older: vec![id],
     };
     let body = format3(&node, NodeState::Live, "beef");
