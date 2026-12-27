@@ -1,4 +1,4 @@
-//! One node at a time. Only the outside provider outlives every death.
+//! Each app has one node at a time. The outside provider outlives every death.
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use wasmkeep_sdk::test_kit::{Project, TestApp, every_death};
+use wasmkeep_sdk::test_kit::{After, Before, Moment, Project, TestApp, every_death};
 
 const ORDER: &str = "/actor/app/main/orders/one";
 
@@ -111,7 +111,7 @@ fn until(app: &TestApp, wanted: &str) -> String {
                     .unwrap();
                 assert!(n >= positions && n <= 4, "{text}");
                 positions = n;
-                if text.contains(wanted) {
+                if wanted != "deleted" && text.contains(wanted) {
                     return text;
                 }
                 assert!(!text.contains("state: failed"), "{text}");
@@ -162,19 +162,44 @@ fn each_save_and_a_lost_payment_reply() {
     });
 }
 
+fn cancel(app: &TestApp) {
+    start(app);
+    assert_eq!(post(app, "/cancel"), 200);
+    assert_eq!(
+        until(app, "state: cancelled"),
+        "state: cancelled\npositions: 2\n"
+    );
+}
+
 #[test]
-fn cancellation_and_expiry_at_every_save() {
+fn cancellation_at_every_save() {
     let (project, provider) = provider();
     every_death(project.value("RETENTION_MS", "60000"), |app| {
-        start(app);
-        assert_eq!(post(app, "/cancel"), 200);
-        assert_eq!(
-            until(app, "state: cancelled"),
-            "state: cancelled\npositions: 2\n"
-        );
-        until(app, "deleted");
+        cancel(app);
         assert!(provider.lock().unwrap().calls.is_empty());
     });
+}
+
+#[test]
+fn expiry_at_every_save() {
+    let (project, provider) = provider();
+    // Expiry durably deletes the handler, then the engine. Overlap retention
+    // in independent apps so one alarm can't race another for the armed death.
+    thread::scope(|scope| {
+        for actor in ["order-steps/one", "orders/one"] {
+            for moment in [Moment::from(Before::Save(actor)), After::Save(actor).into()] {
+                let project = project.clone().value("RETENTION_MS", "60000");
+                scope.spawn(move || {
+                    let app = TestApp::start(project);
+                    cancel(&app);
+                    app.node_dies(moment);
+                    until(&app, "deleted");
+                    assert_eq!(app.deaths(), 1, "{moment:?}");
+                });
+            }
+        }
+    });
+    assert!(provider.lock().unwrap().calls.is_empty());
 }
 
 #[test]

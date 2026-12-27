@@ -117,7 +117,7 @@ async fn until(svc: &ActorService, expected: &str) -> String {
             return body;
         }
         assert_eq!(status, 200, "{body}");
-        if body.contains(expected) {
+        if expected != "deleted" && body.contains(expected) {
             return body;
         }
         assert!(
@@ -153,6 +153,7 @@ async fn a_run_started_before_its_handler_survives_a_restart_and_keeps_its_defin
     assert!(waiting.contains("positions: 2\n"), "{waiting}");
     let cancelled = request(&second, "POST", "/orders/one/cancel").await;
     assert_eq!(cancelled, (200, "state: cancelled\npositions: 2\n".into()));
+    // Exercise the shared engine's retention alarm once, including reuse of the name.
     until(&second, "deleted").await;
 
     // This start uses v2. The missing definition is retried.
@@ -313,12 +314,10 @@ async fn approve_retry_and_cancel(app: Vec<u8>, handler: Vec<u8>) {
         retry.contains("positions: 2\n") && !retry.contains("waiting_for:"),
         "{retry}"
     );
-    assert_eq!(
-        request(&svc, "POST", "/orders/one/cancel").await,
-        (200, "state: cancelled\npositions: 2\n".into())
-    );
+    let cancelled = request(&svc, "POST", "/orders/one/cancel").await;
+    assert_eq!(cancelled, (200, "state: cancelled\npositions: 2\n".into()));
     assert_eq!(request(&svc, "POST", "/orders/one/approve").await.0, 409);
-    until(&svc, "deleted").await;
+    assert_eq!(request(&svc, "GET", "/orders/one").await, cancelled);
     svc.shutdown(Duration::from_secs(5)).await;
 }
 
