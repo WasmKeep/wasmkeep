@@ -109,8 +109,8 @@ enum Command {
     /// app with `--secrets-key` read them within a few seconds.
     #[command(subcommand)]
     Secrets(secrets_cmd::SecretsCommand),
-    /// The keys an app's state is encrypted under in the bucket (ADR 0051):
-    /// what there is of them now; encrypting comes with a later release.
+    /// The state of an app's actors, but not its files, encrypted in the bucket (ADR 0051),
+    /// and the keys for it.
     #[command(subcommand)]
     State(state_cmd::StateCommand),
     /// Write a new project into an empty directory: a class (a counter),

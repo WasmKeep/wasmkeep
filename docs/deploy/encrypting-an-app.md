@@ -1,11 +1,12 @@
 # Encrypting an app's state, from start to end
 
-**No release does this yet.** This page is how it will go, with the output of a build that
-does it ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). What must be ready
-before is in [Before you encrypt an app's state](encrypted-state.md): rights, keys, jobs and
+From 0.22, WasmKeep can encrypt the state of an app's actors in the bucket, and so in the
+backups that you make once that has ended ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)).
+**[Files](../files.md) and static assets are not encrypted.** What must be ready before is in [Before you encrypt an app's state](encrypted-state.md): rights, keys, jobs and
 versions.
 
-It is a decision for each app, and there is no way back. The app is served all the while.
+It is off until you turn it on. It is a decision for each app, and there is no way back. The
+app is served all the while.
 
 | Step | Who does it | How long |
 |---|---|---|
@@ -126,6 +127,12 @@ acme/shop      converting  0         4m   12 actor(s) known to be left
 
 `wasmkeep_reseal_actors` is the same as a [metric](../reference/metrics.md).
 
+**Plan for it with many actors.** One node does the actors that nobody uses, about two each
+second ([measured](../../bench/results/2026-12-27-encrypted-app-kill-test/README.md#wide) on
+three servers): 100,000 of them take some 14 hours, and then the retention window. The app is
+served meanwhile. An actor in use is done by the node that holds it. It is the same after a rotation
+of the data key.
+
 ## 4. The end
 
 ```bash
@@ -151,8 +158,17 @@ Run it again later. Each line names actors, why, and what to do. Once nothing is
 Waiting until nothing older can come from a, b, about 118 s
 Looking at every object of the app's history
 acme/shop: the conversion is over, for good. The app takes encrypted objects only: one in the clear is refused.
+What was there in the clear before is still in every copy: in backups made before, and, if the bucket keeps old versions, in those of the app's state. Let a rule of the bucket remove old versions under state/acme/shop/, never under formats/.
 289 objects were looked at.
 ```
+
+**What was in the clear before is not gone from every place.** If the bucket has
+[versioning](backup-and-restore.md#bucket-versioning) on, each plain object that the nodes
+deleted is still there as an old version, and whoever may read old versions reads it. Set a rule
+that removes old versions under `state/acme/shop/` (after the bucket's prefix) after as many days
+as you want to be able to go back. **Never one for `formats/`:** the keys are there. And delete the
+[backups](backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket) made before, once you
+need them no more.
 
 ### "Actors without an ownership record"
 

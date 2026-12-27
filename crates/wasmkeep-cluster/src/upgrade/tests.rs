@@ -89,17 +89,12 @@ fn a_peer_held_deploy_names_what_blocks_it() {
     assert_eq!(peer_held(Ok(Some(v(0, 13))), [&new], rh), Ok(()));
 }
 
-/// ADR 0051, section 9: a build that does not seal state names a release that
-/// is still to come, the one both forms are gated on. Held against the
-/// workspace's version, not `this_minor()`: these tests run as the next minor
-/// release too (scripts/next-release-suites.sh), which that name may be until
-/// the release itself is prepared.
+/// ADR 0051, section 9: this build seals state, from the release on that every form of it
+/// is gated on. That number stays: an app is sealed only above it.
 #[test]
-fn a_build_that_does_not_seal_state_names_a_later_release() {
-    if !STATE_SEALING_BUILT {
-        let workspace = Minor::of_version(env!("CARGO_PKG_VERSION")).unwrap();
-        assert!(STATE_SEALING_RELEASE > workspace);
-    }
+fn state_is_sealed_from_one_release_on() {
+    const { assert!(STATE_SEALING_BUILT) };
+    assert_eq!(STATE_SEALING_RELEASE, v(0, 22));
     for form in ["wasmkeep-sealed 1", "wasmkeep-state-key 1"] {
         assert_eq!(format(form).unwrap().since, STATE_SEALING_RELEASE);
     }
@@ -1426,11 +1421,10 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
         // the next one lands before the release bumps the version, and is
         // written only by a build that reports it, or needs no gate: the
         // previous version reads past it), and its words are ones a node
-        // can announce. A sealed form may name a later release still, and
-        // so may a backup run of a sealed app: no build writes one before
-        // `STATE_SEALING_BUILT`.
+        // can announce. A backup run of a sealed app has no gate of its own: there is
+        // none before an app is sealed, which has one.
         let this = this_minor().unwrap().max(v(0, 9));
-        let unbuilt = !STATE_SEALING_BUILT
+        let of_sealed = row.since == STATE_SEALING_RELEASE
             && match row.name {
                 "wasmkeep-sealed 1" | "wasmkeep-state-key 1" => matches!(row.rule, Rule::Gate(_)),
                 "backup run format 3" => row.rule == Rule::CliOnly,
@@ -1439,7 +1433,7 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
             };
         assert!(
             row.since <= this
-                || unbuilt
+                || (of_sealed && row.since == this.next())
                 || (row.since == this.next()
                     && matches!(row.rule, Rule::Gate(_) | Rule::Extend | Rule::Local)),
             "{}: only a gated, extended or local format of the next minor version may land \

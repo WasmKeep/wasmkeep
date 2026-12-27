@@ -169,6 +169,22 @@ struct App {
     dir: tempfile::TempDir,
 }
 
+/// As a version before the release that seals state.
+fn seals_nothing() -> SealingConfig {
+    SealingConfig {
+        on: false,
+        serves: false,
+        ..SealingConfig::default()
+    }
+}
+
+/// What a node of this version is, if nobody says otherwise.
+#[test]
+fn this_version_seals_state_and_serves_an_app_that_is_sealed() {
+    let built = SealingConfig::default();
+    assert!(built.on && built.serves);
+}
+
 impl App {
     fn new() -> Self {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -347,7 +363,7 @@ async fn a_build_that_seals_nothing_asks_nothing() {
     let app = App::new();
     let node = app.node_as(SealingConfig {
         secrets: vec![app.secret.clone()],
-        ..SealingConfig::default()
+        ..seals_nothing()
     });
     for epoch in 0..3 {
         node.gate(epoch).await.unwrap();
@@ -458,8 +474,7 @@ async fn a_version_that_does_not_seal_refuses_a_sealed_app() {
     // Off, it finds out from the history.
     let node = app.node_as(SealingConfig {
         secrets: vec![app.secret.clone()],
-        serves: false,
-        ..SealingConfig::default()
+        ..seals_nothing()
     });
     node.gate(1).await.unwrap();
     let object = app.seal(0, "wal").await;
@@ -777,13 +792,11 @@ async fn a_marked_app_whose_keys_are_all_gone_is_refused() {
         kept.push((name, app.object(name).await));
         app.delete(name).await;
     }
-    let as_built = || {
-        app.node_as(SealingConfig {
-            secrets: vec![app.secret.clone()],
-            ..SealingConfig::default()
-        })
-    };
-    let nodes = [app.node(), as_built()];
+    let without = app.node_as(SealingConfig {
+        secrets: vec![app.secret.clone()],
+        ..seals_nothing()
+    });
+    let nodes = [app.node(), without];
     for node in &nodes {
         node.marked_in_floor();
         let why = refused(node.gate(1).await);

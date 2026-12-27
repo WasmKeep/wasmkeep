@@ -29,11 +29,10 @@
 //! **What it writes** goes through [`HistoryObject`]: sealed under the number in
 //! use as it is made, for an app that is sealed.
 //!
-//! **An app that is not sealed pays nothing until the gate opens.** Until
-//! [`STATE_SEALING_BUILT`] no command seals an app, so nothing here asks the
-//! bucket anything, unless a restore meets a sealed object all the same, or the
-//! app's upgrade floor says that it is sealed. Such an app is then of a later
-//! release, and refused: its floor alone stops the start of this one.
+//! **What an app that is not sealed pays:** one look at the line for each lease epoch, and
+//! none at rest. A build without [`STATE_SEALING_BUILT`] asks the bucket nothing, unless a
+//! restore meets a sealed object all the same, or the app's upgrade floor says that it is
+//! sealed. Such an app is then of a later release, and refused.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

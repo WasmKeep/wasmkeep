@@ -199,8 +199,7 @@ What it checks:
   read the floor just before the finalize may still have written one,
   and nodes ignore them.
 - **An app that is encrypted in the bucket**
-  ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md); no release
-  encrypts one yet). Its encrypted and its plain objects are counted, by the
+  ([how](deploy/encrypting-an-app.md), from 0.22). Its encrypted and its plain objects are counted, by the
   first bytes of each, which takes no key and one small read per object (not
   with `--sample` or `--actor`). Of any other app one object is looked at, the
   newest of one actor: an encrypted one means that the app's data keys are gone.

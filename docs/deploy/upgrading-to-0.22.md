@@ -3,6 +3,10 @@
 This page covers the upgrade from 0.21 to 0.22. The previous page is
 [upgrading to 0.21](upgrading-to-0.21.md).
 
+**New: an app's state can be encrypted in the bucket,** and it is off until you turn it on.
+[What to know before](#encrypting-an-apps-state). The upgrade alone encrypts nothing. A node looks from now on whether its app is encrypted: if its credentials may not
+read `formats/TENANT/APP/state-keys/` it logs a warning, and serves the app as before.
+
 **What 0.20 and 0.21 deprecated is gone.** It concerns your code when you build it again with the SDK of 0.22. Every
 component that you deployed runs on as it is, on nodes of 0.22 too.
 
@@ -13,6 +17,22 @@ component that you deployed runs on as it is, on nodes of 0.22 too.
 | [Some old names](#old-names) in TypeScript, Go, C and Zig | The name that every SDK has stays | You use one |
 
 **What does not change:** the clients stay as they are.
+
+## Encrypting an app's state
+
+`wasmkeep state seal` encrypts the state of one app's actors in the bucket, and so in the backups made once that has ended
+([from start to end](encrypting-an-app.md)). **Files and static assets are not encrypted**
+([#967](https://github.com/WasmKeep/wasmkeep/issues/967)). The app is served all the while.
+
+| From this moment | Nothing older can |
+| --- | --- |
+| `wasmkeep cluster upgrade finalize` at 0.22, with any app | start a node for the app, or write to it. The command refuses an app before this |
+| `wasmkeep state seal`, with that app alone | read its state with a `wasmkeep` before 0.19: its `backup create` ends with an error for **every** app that it was to cover. **There is no way back for the app.** Only if the command stopped before anything was encrypted, `state give-up-sealing` leaves the app as it was |
+
+**Keep a copy of the app's secrets key somewhere else first.** Whoever loses that key loses the app's state and every backup
+of it, for good: the command asks for the path of the copy and tries it.
+[Before you encrypt](encrypted-state.md) has the rest: rights on the bucket, keys on the nodes, jobs with a `wasmkeep`
+of their own.
 
 ## Classes in TypeScript are gone
 

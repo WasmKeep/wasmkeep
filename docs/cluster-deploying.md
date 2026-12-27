@@ -378,8 +378,8 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
   versioning, the deleted objects stay as noncurrent versions until a
   lifecycle rule removes them.
 - **Finish with the version that rotated, never with an older one.** The
-  secrets key also wraps an app's data keys, once a release encrypts state
-  in the bucket ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md)).
+  secrets key also wraps the data keys of an app whose state you
+  [encrypted](deploy/encrypting-an-app.md) (from 0.22).
   `rotate-key` wraps them again under the new key, with `--all` in every app
   that has some: one without secrets and one that was deleted too. `--finish`
   deletes nothing of an app while one of its data keys does not open with

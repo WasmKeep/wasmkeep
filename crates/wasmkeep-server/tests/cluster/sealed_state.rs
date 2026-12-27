@@ -379,8 +379,8 @@ async fn a_version_that_does_not_seal_everything_writes_nothing_into_a_sealed_ap
     assert_eq!(forms(&store).await, before);
 }
 
-/// This build, its gate closed, given the right key, in an app that a later
-/// release sealed. The floor of such an app stops its start; past that one, the
+/// A build before the release that seals state, given the right key, in an app that a later
+/// one sealed. The floor of such an app stops its start; past that one, the
 /// line in it or a sealed object does: it serves no actor, also none that it never
 /// saw, announces nothing, and writes nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -401,8 +401,11 @@ async fn a_build_whose_gate_is_closed_serves_no_encrypted_app() {
         store.put(&at, floor.into()).await.unwrap();
         let data = tempfile::tempdir().unwrap();
         let key = key.clone();
-        let as_built = move |cluster: &mut ClusterConfig| cluster.sealing.secrets = vec![key];
-        let node = node_that(id, &data, &store, as_built).await;
+        let before_it = move |cluster: &mut ClusterConfig| {
+            cluster.sealing.secrets = vec![key];
+            (cluster.sealing.on, cluster.sealing.serves) = (false, false);
+        };
+        let node = node_that(id, &data, &store, before_it).await;
         settle().await;
         let first = if id == "marked" { "new" } else { "x" };
         for name in [first, "x", "new"] {
@@ -1177,8 +1180,8 @@ async fn a_running_node_says_each_step_that_a_command_waits_for() {
     assert_eq!((said.window, said.keeps_idle), (Some(7_200), true));
 }
 
-/// An app that is not sealed: a node of today asks for nothing under
-/// `state-keys/`. One of a version that seals asks at its epoch and when the
+/// An app that is not sealed: a node of before 0.22 asks for nothing under
+/// `state-keys/`. One of this version asks at its epoch and when the
 /// marker moved, and not again at rest, whatever the fallback.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_that_is_not_sealed_is_not_asked_about_at_rest() {
@@ -1196,9 +1199,8 @@ async fn an_app_that_is_not_sealed_is_not_asked_about_at_rest() {
         let data = tempfile::tempdir().unwrap();
         let adjust = seals(&[]);
         let node = app_node_adjusted("a", data.path(), &store, |cluster| {
-            if built {
-                adjust(cluster);
-            }
+            adjust(cluster);
+            (cluster.sealing.on, cluster.sealing.serves) = (built, built);
         });
         let (node, _follows) = node.await.unwrap();
         settle().await;

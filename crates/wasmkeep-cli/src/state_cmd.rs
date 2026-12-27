@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
-use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{
     Finish, Finished, Lost, Operator, StateKeyError, StateKeys, Tried, Use, Wait, WithoutARecord,
@@ -23,38 +22,33 @@ pub(crate) enum StateCommand {
     /// works without a secrets key, saying what it then could not check. Exits
     /// with an error when something is missing or damaged.
     Status(StatusArgs),
-    /// Refused by this version: it encrypts nothing. With the release that can
-    /// serve such an app, encrypts its state in the bucket from then on, for
-    /// good. Every live node must be able to serve it then; it waits until each says
-    /// that all it writes is encrypted. Run again, it goes on from where it was.
+    /// Encrypt the state of an app's actors, but not its files, in the bucket from now on, for
+    /// good. Files and static assets are not encrypted. Every live node must be able to serve it then; it
+    /// waits until each says that all it writes is encrypted. Run again, it goes on from
+    /// where it was. `--finish` ends it, once the nodes have written again what was there
+    /// before.
     /// Without `--yes` it says what the nodes will do afterwards, and exits with 2.
     /// With `--rewrite-current`: write the object that says how the app stands
     /// again, once lost or damaged.
-    // Not in the help before it does anything (a test holds it).
-    #[command(hide = !STATE_SEALING_BUILT)]
     Seal(SealArgs),
     /// Try a copy of the secrets key, brought back from where it is kept: whether it alone
     /// opens the app's data keys. It leaves the date beside them, which `state status`
     /// shows. Do it after each change of the key, and with each trial of a backup.
-    #[command(hide = !STATE_SEALING_BUILT)]
     TryCopy(CopyArgs),
-    /// Refused by this version, as `state seal` is. With the release that
-    /// encrypts state, draws a new data key for an app: new state is encrypted
-    /// under it, and what is there stays under the keys before. It waits until every
+    /// Draw a new data key for an encrypted app: new state is encrypted under it, and what
+    /// is there stays under the keys before until `--finish`. It waits until every
     /// live node encrypts under it. Without `--yes` it says what the nodes will do
     /// afterwards, and exits with 2. To change the secrets key: `secrets rotate-key`.
-    #[command(hide = !STATE_SEALING_BUILT)]
     RotateKey(RotateArgs),
-    /// Refused by this version, as `state seal` is. Say that this app was restored as a
+    /// Say that this app was restored as a
     /// whole (`backup restore`) by a `wasmkeep` before 0.20, when `--finish` names actors
     /// without an ownership record. Such a restore left nothing that tells its actors from
     /// those that were removed, so the nodes leave alone each that has not run since. With
     /// this they take all that are there now, which also brings back an actor that was
     /// removed, if its removal left a history that opens. Without `--yes` it names them,
     /// and exits with 2. It runs no actor.
-    #[command(hide = !STATE_SEALING_BUILT)]
     WasRestored(WasRestoredArgs),
-    /// Refused by this version, as `state seal` is. Leave an app as it was, that `state seal`
+    /// Leave an app as it was, that `state seal`
     /// began to encrypt and did not: it was stopped, or cannot go on. From when it marked the
     /// app's upgrade floor, a node that starts may refuse the app. This takes that mark off,
     /// and those nodes serve the app again by themselves. Only while nothing is encrypted: it
@@ -63,7 +57,6 @@ pub(crate) enum StateCommand {
     /// one is encrypted only if the app was.
     /// An app that is encrypted stays so, for good. Without `--yes` it only looks, and exits
     /// with 2.
-    #[command(hide = !STATE_SEALING_BUILT)]
     GiveUpSealing(GiveUpArgs),
 }
 
@@ -298,8 +291,8 @@ fn operator(of: &Of) -> anyhow::Result<Operator> {
 }
 
 fn seal(args: &SealArgs) -> anyhow::Result<()> {
-    let operator = operator(&args.of)?;
     let secrets = load_keys(&args.secrets_keys)?;
+    let operator = operator(&args.of)?;
     let (tenant, app) = &args.of.app;
     if args.rewrite_current {
         return rewrite(args, &operator, &secrets);
@@ -414,8 +407,8 @@ fn rewrite(args: &SealArgs, operator: &Operator, secrets: &[SecretsKey]) -> anyh
 }
 
 fn rotate(args: &RotateArgs) -> anyhow::Result<()> {
-    let operator = operator(&args.of)?;
     let secrets = load_keys(&args.secrets_keys)?;
+    let operator = operator(&args.of)?;
     let (tenant, app) = &args.of.app;
     if args.finish {
         let what = Finish::Rotation;
@@ -586,6 +579,15 @@ fn finished((tenant, app): &(String, String), what: Finish, done: &Finished) -> 
     };
     let history = &done.history;
     if !done.already {
+        if what == Finish::Conversion {
+            let _ = writeln!(
+                out,
+                "What was there in the clear before is still in every copy: in backups made \
+                 before, and, if the bucket keeps old versions, in those of the app's state. Let a \
+                 rule of the bucket remove old versions under state/{tenant}/{app}/, never under \
+                 formats/."
+            );
+        }
         let _ = writeln!(out, "{} objects were looked at.", history.total());
     }
     if history.plain > 0 {
@@ -718,33 +720,29 @@ mod tests {
         })
     }
 
-    /// Until the release that serves a sealed app, neither command does
-    /// anything: they do not even read the key files or open the bucket.
+    /// A key file that is not there is named before the bucket is asked for anything.
     #[test]
-    fn sealing_and_rotating_wait_for_their_release() {
+    fn sealing_and_rotating_begin_with_the_key() {
         for args in [
-            &["seal", "--secrets-key", "/nonexistent"][..],
             &[
                 "seal",
                 "--secrets-key",
                 "/nonexistent",
                 "--key-is-backed-up",
-                "/nonexistent",
-            ],
+                "/copy",
+            ][..],
             &["seal", "--secrets-key", "/nonexistent", "--rewrite-current"],
             &["rotate-key", "--secrets-key", "/nonexistent"],
             &["seal", "--secrets-key", "/nonexistent", "--finish"],
             &["rotate-key", "--secrets-key", "/nonexistent", "--finish"],
-            &["was-restored"],
-            &["was-restored", "--yes"],
         ] {
-            let refused = run(parse(args).unwrap()).unwrap_err().to_string();
-            let named = refused.contains("arrives with a later release");
-            assert!(named && refused.contains("Nothing was read"), "{refused}");
+            let refused = format!("{:#}", run(parse(args).unwrap()).unwrap_err());
+            assert!(refused.contains("/nonexistent"), "{args:?}: {refused}");
         }
     }
 
-    /// Nor does the help show them.
+    /// Every one is in the help, and says of files that they stay as they are where it
+    /// encrypts.
     #[test]
     fn the_help_shows_what_this_version_does() {
         use clap::CommandFactory as _;
@@ -752,8 +750,18 @@ mod tests {
         let state = cli.find_subcommand("state").unwrap();
         let shown = state.get_subcommands().filter(|c| !c.is_hide_set());
         let shown: Vec<_> = shown.map(clap::Command::get_name).collect();
-        let all = ["status", "seal", "try-copy", "rotate-key", "was-restored"];
-        assert_eq!(shown, all[..if STATE_SEALING_BUILT { 4 } else { 1 }]);
+        let all = [
+            "status",
+            "seal",
+            "try-copy",
+            "rotate-key",
+            "was-restored",
+            "give-up-sealing",
+        ];
+        assert_eq!(shown, all);
+        let seal = state.find_subcommand("seal").unwrap();
+        let about = seal.get_about().unwrap().to_string();
+        assert!(about.contains("static assets are not encrypted"), "{about}");
     }
 
     #[test]
@@ -823,6 +831,14 @@ mod tests {
             assert!(said.contains(part), "{part}: {said}");
         }
         assert!(!said.contains("It was so before"));
+        assert!(!said.contains("old versions"), "it was encrypted before");
+        let said = finished(&app, Finish::Conversion, &done(false));
+        for part in [
+            "old versions under state/acme/shop/",
+            "never under formats/",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
         let nothing = Finished {
             history: History::default(),
             silent: Vec::new(),

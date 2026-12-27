@@ -1,16 +1,11 @@
 # 0051. Actor state encrypted in the bucket
 
-- Status: proposed (2026-12-10), amended before its build (2026-12-22; see
-  [Amendment of 2026-12-22](#amendment-of-2026-12-22)). Of it, only the
-  sealed object of section 3, the wrapped data keys of section 2 and the
-  readers without a lease (section 4, "Commands that read without a lease";
-  `cluster verify`, `backup create` and `backup verify`), backups that can be
-  restored and `actor restore`'s command (section 7) are in the sources. No
-  command seals an app that is not. A node knows how an app stands, opens its
-  history and seals what it writes (sections 4, 5, 8 and 9).
-- Milestone: `0.14.0` for this record; the build comes after `0.15.0`.
-  The [roadmap](../../ROADMAP.md) says which release builds it; this
-  record calls it "the release that builds it".
+- Status: accepted, built in 0.22 (proposed 2026-12-10, amended before its build on
+  2026-12-22; see [Amendment of 2026-12-22](#amendment-of-2026-12-22)). An operator turns it
+  on, app by app ([how](../deploy/encrypting-an-app.md)). Files are not encrypted
+  ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
+- Milestone: `0.14.0` for this record, `0.22` for the build, which this record calls "the
+  release that builds it".
 - Follows: [ADR 0005](0005-replication-format-ltx-v3.md) (segments are
   LTX v3), [ADR 0007](0007-replication-protocol.md) (history keys),
   [ADR 0012](0012-bucket-garbage-collection.md) (collection),
@@ -24,7 +19,7 @@
   snapshot), [ADR 0043](0043-rolling-upgrades.md) (section 2, the gate
   table) and [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
   (the witness's copy).
-- Amends, when built: ADR 0005 ("operators can inspect the bucket with
+- Amends: ADR 0005 ("operators can inspect the bucket with
   the `ltx` tool": only an app that is not sealed); ADR 0016 (the secrets
   key also wraps the app's state keys, and `secrets rotate-key` re-wraps
   them); ADR 0033 (a backup carries the state keys; a restore into another
@@ -43,7 +38,7 @@ not. Operators who keep personal or regulated data in actors ask for the
 bucket, its backups and its replicas to hold nothing readable without a
 key the bucket does not hold.
 
-What the code does today, read on `main` at the time of writing:
+What the code did, read on `main` at the time of writing:
 
 - Every node-side read of history goes through one GET
   (`replica/bucket.rs`, shared by `replica/history.rs` and a restore in
@@ -1455,9 +1450,8 @@ Three rows in the gate table (ADR 0043, section 2):
   after it met a sealed object. ADR 0016 had no such line; the
   commands of sections 7 and 8 need it to refuse instead of turning a
   node into a 503.
-- **0.19 holds sections 2 to 7 and the nodes' part, and lets no app be sealed.** The
-  release that builds this record comes later, and has no number yet: the constant and
-  the rows of the build have one that no release could have. A node of 0.19 announces no
+- **0.19 to 0.21 hold sections 2 to 7 and the nodes' part, and let no app be sealed.** 0.22
+  does. A node of 0.19 announces no
   word, so `state seal` refuses beside one. It asks the bucket nothing about an app that
   is not sealed. It does not start on an app that was finalized at that release; past that, it refuses the app as soon as the
   floor's line or a sealed object says that it is sealed, whatever key it has. Its

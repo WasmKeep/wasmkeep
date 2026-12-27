@@ -1,14 +1,12 @@
 # Before you encrypt an app's state
 
-**No release encrypts an app's state yet, and 0.19 does not.** It is planned for a later
-one ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). It will be your
-choice, app by app, by a command of that release, `wasmkeep state seal`, and there will
-be no way back. In 0.19 that command and `state rotate-key` are not in the help, and
-refuse.
+**From 0.22 you can have the state of an app's actors encrypted in the bucket**
+([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). It is off until you turn it
+on, app by app, with `wasmkeep state seal`, and there is no way back. [Files](../files.md) and
+static assets stay readable.
 
-This page is what must be true by then: rights, keys and jobs. You can prepare it now,
-with the check below. None of it changes anything today. How it goes from there, and what
-to do when something is wrong, is in
+This page is what must be true before: rights, keys and jobs, with a check that changes
+nothing. How it goes from there, and what to do when something is wrong, is in
 [Encrypting an app's state, from start to end](encrypting-an-app.md).
 
 **An upgrade alone changes nothing and stops nothing.** An app that you do not encrypt
@@ -50,11 +48,9 @@ scripts.
 | 1 | Something is: the `FAIL` lines say what, and where |
 | 2 | The bucket did not answer: no verdict |
 
-**This check is the only one there is in 0.19.** Its nodes do not look for these rights:
-no warning in a log, and no metric, says that they are missing, so that neither is there
-does not mean that they are right. From the release that encrypts, a node looks by
-itself, logs a warning while they are missing and sets `wasmkeep_state_keys_denied`,
-and `state seal` refuses and names the nodes.
+A node looks for these rights by itself too: it logs a warning while they are missing and
+sets `wasmkeep_state_keys_denied`, and `state seal` refuses and names the nodes. Nodes of
+0.19 do not look, so that neither is there says nothing of them.
 
 ## 1. Rights on the bucket
 
@@ -140,24 +136,28 @@ provider opens it.
   deletes there is what opens the state
   ([buckets](buckets.md#rules-of-the-bucket)).
 - **Turn versioning on**, if your provider has it: it is what brings a deleted key
-  back. An expiry rule for old versions should leave you the time to notice.
+  back. **It also keeps what was in the clear:** each plain object that the nodes delete stays as an
+  old version. So give old versions two rules: under `state/TENANT/APP/` (after the bucket's
+  prefix) one that removes them after as many days as you want to be able to go back, and under
+  `formats/` none.
 - **A copy of the bucket made with another tool** holds encrypted objects before it
   holds what says so. Start no node on it before the copy is complete
   ([copying a bucket](backup-and-restore.md#what-a-restorable-copy-needs)).
 
 ## 5. Versions
 
-- **Every node of the app at the release that encrypts, and the upgrade
+- **Every node of the app at 0.22 or later, and the upgrade
   [finalized](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize).** The
-  command refuses until then. There is no way back below that release afterwards.
+  command refuses until then. From the moment that the upgrade is finalized no older node
+  runs the app, encrypted or not.
 - **The app has the
   [recorded-head format](../cluster-upgrades.md#the-recorded-head-ownership-format).**
   `state seal` refuses without it. It is a one-way switch, made with the app's nodes
   stopped, so do it at a time of your choice: `wasmkeep app format --app acme/shop
   --enable`.
-- **0.19 does not serve an encrypted app**, whatever key it has: its nodes do not start
-  on one, and its commands write nothing into one. They read one, and its backups, with
-  the secrets key.
+- **0.19 to 0.21 do not serve an encrypted app**, whatever key they have: their nodes do not
+  start on one, and their commands write nothing into one. They read one, and its backups,
+  with the secrets key.
 - **Every machine with a `wasmkeep` of its own**: backup servers, CI, laptops. Before
   0.19, `backup verify` and `restore` refuse a backup of an encrypted app (`unknown or
   inconsistent backup format`), and `backup create` refuses an archive whose last run
@@ -170,8 +170,12 @@ provider opens it.
   --finish` of 0.17.5 or before knows nothing of data keys
   ([why](../cluster-deploying.md#secrets-in-the-bucket)).
 
-## What encryption will not hide
+## What encryption does not hide
 
-Names of apps, classes and actors, sizes, times, ownership records, your components,
-static assets and [files](../files.md) stay as they are. The ADR has
-[the whole list](../adr/0051-actor-state-encrypted-in-the-bucket.md#10-what-stays-visible).
+- **Names** of apps, classes and actors, sizes, times, ownership records, your components, static
+  assets and [files](../files.md) stay as they are. The ADR has
+  [the whole list](../adr/0051-actor-state-encrypted-in-the-bucket.md#10-what-stays-visible).
+- **What was copied before**: backups from before, and the old versions of a bucket that keeps
+  them, until a rule removes these ([above](#4-the-buckets-own-rules)).
+- **A node's own disk.** The databases in a data directory, and the writes that a node holds for
+  another one, are in the clear there. Encrypt the disk if that matters to you.

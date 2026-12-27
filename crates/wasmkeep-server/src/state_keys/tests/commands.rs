@@ -7,7 +7,7 @@ use wasmkeep_cluster::app_format::{
 };
 use wasmkeep_cluster::sealed_state::{SealedState, Seen};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
-use wasmkeep_cluster::upgrade::{STATE_SEALING_BUILT, STATE_SEALING_RELEASE};
+use wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
 
 use super::*;
 use crate::sealed::{ObjectName, seal};
@@ -1720,32 +1720,33 @@ async fn a_mark_is_no_data_key() {
     );
 }
 
-/// This build's operator, whatever the app: refused, naming the release, with
-/// no request sent.
+/// This build's operator, and an app that is not finalized at the release that seals state:
+/// a node from before could still start on it. Refused, naming that release and what to do,
+/// and nothing is written.
 #[tokio::test]
-async fn nothing_is_sealed_or_rotated_before_its_release() {
+async fn nothing_is_sealed_or_rotated_below_its_release() {
     let (bucket, app) = new_app();
     let keys = two_keys();
     app.first(&keys).await.unwrap();
+    let before_it = Minor {
+        minor: STATE_SEALING_RELEASE.minor - 1,
+        ..STATE_SEALING_RELEASE
+    };
+    put_at(&app, FLOOR, &floor::encode(before_it)).await;
+    put_at(&app, FORMAT, app_format::ENABLED_BODY).await;
     let before = all(&app).await;
-    let requests = |plan: MutexGuard<'_, Plan>| (plan.reads, plan.writes);
-    let sent = requests(bucket.plan());
-    let operator = Operator::new(bucket.clone(), "prod", "acme", "shop");
-    if STATE_SEALING_BUILT {
-        return;
-    }
+    let operator = Operator::new(bucket, "prod", "acme", "shop");
+    assert_eq!(operator.check_built(), Ok(()));
     for refused in [
         operator.seal(&keys, &keys[0], Wait::none()).await.map(drop),
         operator.rotate(&keys, None, Wait::none()).await.map(drop),
         operator.plan_rewrite(&keys, 0).await.map(drop),
     ] {
-        assert_eq!(refused, Err(OperateError::NotBuilt));
         let said = refused.unwrap_err().to_string();
-        // No version is promised.
-        assert!(said.contains("arrives with a later release"), "{said}");
-        assert!(!said.contains(|c: char| c.is_ascii_digit()), "{said}");
+        for part in [&STATE_SEALING_RELEASE.to_string(), "finalize"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
     }
-    assert_eq!(requests(bucket.plan()), sent);
     assert_eq!(all(&app).await, before);
 }
 

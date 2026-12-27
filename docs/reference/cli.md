@@ -196,6 +196,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--history-retention-secs <SECS>` | `3600` | Seconds an actor's old history stays in the bucket before garbage collection may delete it (ADR 0012); 0 deletes it as soon as the rule allows. |
 | `--no-idle-compaction` |  | Never compact an idle actor's history (ADR 0042): no snapshot at the head when an actor hibernates, no idle pass a retention window later, and no recovery sweep. |
 | `--no-idle-sweep` |  | Disable recovery of lost first idle passes from ownership records (ADR 0042). |
+| `--no-resealing` |  | Leave it to other nodes to seal an app's old history again after `state seal` or `state rotate-key` (ADR 0051); this node's own actors keep theirs as it is meanwhile, and `--finish` waits for them. |
 | `--no-lease-removal` |  | Never remove released node leases (ADR 0020, amendment of 2026-11-27). |
 | `--ended-record-age-secs <SECS>` | `86400` | Seconds the ownership record of an ended actor (deleted, or never written) stays unwritten before it is removed with its last history (ADR 0054): a day by default, two hours at least. |
 | `--failover-wait-secs <SECS>` |  | Seconds a request for an actor whose node died or is stopping is kept until another node can take the actor over, instead of a 503 at once: a GET or HEAD without a body, or a WebSocket upgrade, arriving from outside. |
@@ -738,7 +739,7 @@ Usage: `wasmkeep secrets reset [OPTIONS] --bucket <BUCKET> --app <APP> --new-key
 
 ### `wasmkeep state`
 
-The keys an app's state is encrypted under in the bucket (ADR 0051): what there is of them now; encrypting comes with a later release
+The state of an app's actors, but not its files, encrypted in the bucket (ADR 0051), and the keys for it
 
 Usage: `wasmkeep state [OPTIONS] <COMMAND>`
 
@@ -755,6 +756,81 @@ Usage: `wasmkeep state status [OPTIONS] --bucket <BUCKET> --app <APP>`
 | `--secrets-key <FILE>` |  | The secrets key file, to check that the data keys open and to tell their age. |
 | `--history` |  | Also count the plain and the encrypted objects of the history, by data key, by the first bytes of each: none is opened, so this proves nothing of their content. |
 | `--json` |  | Print it as JSON |
+
+#### `wasmkeep state seal`
+
+Encrypt the state of an app's actors, but not its files, in the bucket from now on, for good.
+
+Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-key <FILE>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app, as TENANT/APP |
+| `--secrets-key <FILE>` |  | The secrets key file, which wraps the data key. |
+| `--key-is-backed-up <COPY>` |  | A copy of the secrets key file, brought back from where it is kept, away from the nodes and from the bucket. |
+| `--backups-are-upgraded` |  | Say that every machine that runs `wasmkeep backup` for this bucket is at 0.19 or later and has the app's secrets key. |
+| `--files-stay-plain` |  | Say that the app's files (`wasmkeep:actor/blobs`) stay readable in the bucket: only what actors keep in their databases is encrypted. |
+| `--yes` |  | Go on; without it, say what the nodes will do and exit with 2 |
+| `--no-estimate` |  | Do not list the app's whole history to say how much that is: it takes minutes for a very large app |
+| `--wait <SECS>` | `600` | How long to wait for the nodes, in seconds. |
+| `--finish` |  | The last step, once the nodes have written all that was there before again: from then on the app takes encrypted objects only, for good. |
+| `--rewrite-current` |  | Write `state-keys/current` again, once lost or damaged. |
+| `--oldest <NUMBER>` |  | The oldest data key number the app accepts. |
+| `--give-up-older-objects` |  | Give up, for good, the objects of the history that are encrypted under a lower number than `--oldest`: they can never be read again |
+| `--sealed-only` |  | Say that the lost object said `sealed-only`: plain history is refused. |
+
+#### `wasmkeep state try-copy`
+
+Try a copy of the secrets key, brought back from where it is kept: whether it alone opens the app's data keys.
+
+Usage: `wasmkeep state try-copy [OPTIONS] --bucket <BUCKET> --app <APP> <COPY>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<COPY>` | | The copy of the secrets key file: not the file that the nodes have |
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app, as TENANT/APP |
+
+#### `wasmkeep state rotate-key`
+
+Draw a new data key for an encrypted app: new state is encrypted under it, and what is there stays under the keys before until `--finish`.
+
+Usage: `wasmkeep state rotate-key [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-key <FILE>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app, as TENANT/APP |
+| `--secrets-key <FILE>` |  | The secrets key file, which opens the current data key and wraps the new one. |
+| `--yes` |  | Go on; without it, say what the nodes will do and exit with 2 |
+| `--no-estimate` |  | Do not list the app's whole history to say how much that is: it takes minutes for a very large app |
+| `--wait <SECS>` | `600` | How long to wait for the nodes, in seconds. |
+| `--finish` |  | The last step, once the nodes have written everything again under the new data key: from then on the app takes nothing under an older one, for good. |
+
+#### `wasmkeep state was-restored`
+
+Say that this app was restored as a whole (`backup restore`) by a `wasmkeep` before 0.20, when `--finish` names actors without an ownership record.
+
+Usage: `wasmkeep state was-restored [OPTIONS] --bucket <BUCKET> --app <APP>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app, as TENANT/APP |
+| `--yes` |  | Go on; without it, name the actors and exit with 2 |
+
+#### `wasmkeep state give-up-sealing`
+
+Leave an app as it was, that `state seal` began to encrypt and did not: it was stopped, or cannot go on.
+
+Usage: `wasmkeep state give-up-sealing [OPTIONS] --bucket <BUCKET> --app <APP>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app, as TENANT/APP |
+| `--yes` |  | Go on; without it, only look, and exit with 2 |
 
 ### `wasmkeep new`
 

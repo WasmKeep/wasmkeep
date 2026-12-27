@@ -6,8 +6,8 @@
 //! Nothing here reads a terminal, prints, or asks: what a command shows is in
 //! what it returns, so a node can call the same code.
 //!
-//! All of it refuses until [`STATE_SEALING_BUILT`], before it reads or writes
-//! anything.
+//! All of it refuses in a build without [`STATE_SEALING_BUILT`], before it reads or writes
+//! anything, and for an app that is not finalized at the release that seals state.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
