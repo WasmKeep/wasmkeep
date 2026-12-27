@@ -370,6 +370,9 @@ pub struct Standing<W> {
     /// waits for each node that has its lease, so that holds for as long as the epoch does.
     /// Before the next one the app may have been encrypted without this node.
     given: Option<u64>,
+    /// This process had a sign that somebody encrypted the app, or began to: a mark, or a reason
+    /// to refuse it. Whoever puts things back may take the sign away again.
+    suspects: bool,
     /// The app's floor says that it is, or was about to be, encrypted. That stays true, but
     /// for [`Self::unmark`].
     marked: bool,
@@ -403,6 +406,7 @@ impl<W: Clone + PartialEq> Standing<W> {
             heard: Vec::new(),
             line_said: None,
             given: None,
+            suspects: false,
             marked: false,
             reason: None,
             met: None,
@@ -422,6 +426,7 @@ impl<W: Clone + PartialEq> Standing<W> {
     /// on, whatever its version.
     pub fn mark(&mut self) {
         self.marked = true;
+        self.suspects = true;
         self.must_ask();
     }
 
@@ -566,11 +571,12 @@ impl<W: Clone + PartialEq> Standing<W> {
     pub fn judge(&self, epoch: u64, answer: Answer<W>) -> Verdict<W> {
         let heard = self.has_heard(&answer.peers.seen);
         let clear = self.may_write_in_the_clear(&answer, &heard);
-        // Mark or no mark: it may have been put back with the line. Beside one, somebody began
-        // to encrypt the app: then a node that took another's place meanwhile is heard too.
+        // Mark or no mark: it may have been put back with the line. Where there is, or was, a
+        // sign that somebody encrypts the app, what the others say has to be of this moment,
+        // and a node that took another's place meanwhile is heard too.
         let needs = match answer.floor {
-            Marked::Never => Since::Lease,
-            Marked::Sealed | Marked::Unclear => Since::Asked,
+            Marked::Never if !self.suspects => Since::Lease,
+            Marked::Never | Marked::Sealed | Marked::Unclear => Since::Asked,
         };
         if clear.is_given() && !self.given_in(epoch) && answer.peers.since < needs {
             return Verdict {
@@ -780,6 +786,10 @@ impl<W: Clone + PartialEq> Standing<W> {
         if let Some(heard) = heard {
             self.hears(&heard);
         }
+        self.suspects |= match &kind {
+            Kind::Refuse(_) | Kind::IfItLasts(_) | Kind::Unheard(Since::Asked) => true,
+            Kind::Unheard(_) | Kind::Fine(..) | Kind::Clear(_) | Kind::NeverSealed(_) => false,
+        };
         if matches!(kind, Kind::Unheard(_)) {
             self.learned = false;
             return;
@@ -1034,6 +1044,50 @@ mod tests {
         let later = witness(line(0, Use::Sealed));
         told(&mut fresh, half(Found::Line(unused, Ok(())), later));
         assert!(matches!(fresh.reason(), Some(Reason::WentBack { .. })));
+    }
+
+    /// Whoever puts the line back may put back the floor too. A node that never had a sign of the
+    /// app's encryption goes by what was read of the others since it has its lease. One that had
+    /// one asks all of them for this look.
+    #[test]
+    fn a_node_that_had_a_sign_once_asks_all_others_also_when_it_is_gone() {
+        let unused = line(0, Use::Unused);
+        let clear = |since| Answer {
+            peers: Peers {
+                since,
+                ..Peers::default()
+            },
+            ..answer(Found::Line(unused, Ok(())))
+        };
+        let marked = Answer {
+            floor: Marked::Sealed,
+            ..clear(Since::Asked)
+        };
+        let mut never = Standing::new(NODE);
+        assert_eq!(
+            never.judge(1, clear(Since::Unknown)).unheard(),
+            Some(Since::Lease)
+        );
+        assert_eq!(never.judge(1, clear(Since::Lease)).unheard(), None);
+        told(&mut never, clear(Since::Lease));
+        assert_eq!(never.writes(), Writes::Plain);
+
+        let mut refused = Standing::new(NODE);
+        told(&mut refused, marked);
+        assert_eq!(refused.reason(), Some(&Reason::HalfWay));
+        assert_eq!(
+            refused.judge(1, clear(Since::Lease)).unheard(),
+            Some(Since::Asked)
+        );
+        assert_eq!(refused.judge(1, clear(Since::Asked)).unheard(), None);
+        // Or it read the mark when it started, and that is all that it knows.
+        let mut began = Standing::new(NODE);
+        began.mark();
+        began.unmark();
+        assert_eq!(
+            began.judge(1, clear(Since::Lease)).unheard(),
+            Some(Since::Asked)
+        );
     }
 
     /// Nodes come and go for as long as a process runs. What it forgets of them is never the

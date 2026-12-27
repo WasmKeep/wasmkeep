@@ -1695,8 +1695,10 @@ before is enough. Where the line says that the app is not encrypted:
   reads them, once for all apps of the process, before it reads the line. If one cannot be read, it
   knows nothing, acquires no actor, and asks again.
 - **It reads the floor once more.** Beside a mark it reads a new listing of all nodes too, and the
-  line again: a node that took another's place meanwhile is known by nothing else. Only an app that
-  is half way pays for that.
+  line again: a node that took another's place meanwhile is known by nothing else. It does the same
+  if this process ever had a sign that somebody encrypts the app, a mark or a reason to refuse it:
+  whoever puts things back may take that away again. An app that was never encrypted has none, and
+  so pays for nothing of this.
 
 An app that was never encrypted so costs one GET more for each lease epoch, and a round of heartbeats
 if none was read since: nothing at rest. What the node ran before counts again, once the others were
@@ -1706,8 +1708,8 @@ What a node remembers of the floor cannot stand in for that GET: that there was 
 would have to know, and the mark may have come while it was away. A floor that cannot be read is no
 answer, and the next request asks again.
 
-**What stays open:** no other node of the app that saw the later line is live when it comes back. Then
-nobody can say what it missed: it goes on by what it ran before, or, if the mark was put back as
+**What stays open:** no other node of the app that saw the later line is live when it comes back and
+reads their heartbeats. Then nobody can say what it missed: it goes on by what it ran before, or, if the mark was put back as
 well, by the line. To refuse there would cost more than it closes: an app of one node that is half
 way would stop at each outage of the bucket longer than its lease, until somebody ends `state seal`
 or gives it up. And without a mark nothing tells such an app from one that was never encrypted, so

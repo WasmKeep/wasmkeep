@@ -176,6 +176,10 @@ struct Process {
     token: String,
     /// The lease epoch in which it last read their heartbeats.
     heard_in: Option<u64>,
+    /// It wrote in the clear once, whatever became of that.
+    ran: bool,
+    /// It had a sign that somebody encrypts the app: a mark, or it refused the app.
+    had_a_sign: bool,
     heard: Vec<Option<Heard>>,
     epoch: u64,
     /// The line when that epoch began, if the bucket had it.
@@ -489,6 +493,7 @@ impl World {
     /// `anew`: it heard the others right before, all that there are.
     fn asks_again(&mut self, node: usize, anew: bool) {
         let mut answer = self.answer(node, self.mutation);
+        let right = self.answer(node, Mutation::None);
         let process = self.machines[node].runs.as_ref().unwrap();
         answer.peers.since = match self.mutation {
             _ if anew => Since::Asked,
@@ -499,18 +504,26 @@ impl World {
         };
         // What stays open: no live node is there that saw the app encrypted, and what is in the
         // bucket says that it is not. A node that begins then goes by that, or by what it ran
-        // before, and others take its word, until one starts whose disk knows better.
-        let known = self.live().iter().any(|said| {
+        // before, and others take its word, until one starts whose disk knows better. "Is
+        // there": in the heartbeats, when it reads them. That is for this look, but for a node
+        // that read them in its epoch already and never had a sign of the encryption.
+        let says_so = |said: &SealedState| {
             let line = said.seen.as_ref().and_then(Current::seen);
             line.is_some_and(|line| is_sealed(&line))
-        });
+        };
+        let known = match right.peers.seen.iter().any(|(line, _)| is_sealed(line)) {
+            // By when it read them, whatever a mutant makes of that.
+            false if !anew && process.heard_in == Some(process.epoch) && !process.had_a_sign => {
+                false
+            }
+            _ => self.live().iter().any(says_so),
+        };
         let begins = !process.standing.given_in(process.epoch);
         // With the mark there, one that never ran the app has to refuse it all the same.
-        let goes_by_it = !self.marked || process.standing.writes() == Writes::Plain;
+        let goes_by_it = !self.marked || process.ran;
         if begins && goes_by_it && self.shown != Shown::True && !known {
             self.forgotten = true;
         }
-        let right = self.answer(node, Mutation::None);
         // The mark is gone: nobody encrypts the app any more, and the node forgets it.
         let marked = self.marked;
         let takes = self.rng.below(4);
@@ -598,7 +611,9 @@ impl World {
             machine.kept = Some(line);
         }
         process.standing.settle(epoch, began, now, verdict);
+        process.ran |= process.standing.writes() == Writes::Plain;
         let refused = process.standing.reason().is_some();
+        process.had_a_sign |= refused;
         self.seen.refused += usize::from(refused);
         let half_way = process.standing.reason() == Some(&Reason::HalfWay);
         self.seen.half_way += usize::from(half_way);
@@ -705,6 +720,8 @@ impl World {
             held: BTreeSet::new(),
             token: self.processes.to_string(),
             heard_in: None,
+            ran: false,
+            had_a_sign: self.marked,
             heard: vec![None; 3],
             epoch: 0,
             began_with: None,
@@ -1011,6 +1028,7 @@ impl World {
             let process = self.machines[node].runs.as_mut().unwrap();
             let verdict = process.standing.judge(process.epoch, answer);
             process.standing.settle(process.epoch, now, now, verdict);
+            process.ran |= process.standing.writes() == Writes::Plain;
             let expected = truth.filter(|line| line.used > Use::Unused);
             (process.told, process.met) = (expected.is_some(), None);
             let writes = process.standing.writes();
