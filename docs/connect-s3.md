@@ -129,8 +129,19 @@ A call carries a whole body of at most 16 MiB. There are no streams.
 Use ranges for larger reads, or a link for a direct transfer.
 `max-bytes` can lower the body limit. The key and text options together
 have a separate 16 KiB limit. A page holds at most 1,000 keys, subject
-to `max-rows`. The node allows 256 MiB of S3 bodies in flight across apps.
-A get reserves 16 MiB, a list 8 MiB and a put its body length.
+to `max-rows`.
+
+The node splits 256 MiB of S3 body space equally among its apps.
+Calls reserve bytes once they have a connection. A put reserves its
+body length. A list can use up to 8 MiB.
+
+A range read reserves the smaller of the requested length and
+`max-bytes`. If the provider ignores the range, its whole reply must
+fit that limit. Whole reads and lists reserve the length in the reply
+headers. Without a length, they reserve each chunk as it arrives.
+No extra request is needed. A busy app or node can answer
+`unavailable` even after a read starts.
+
 The usual [pool and call limits](connections.md#pools) apply.
 The default timeout is five seconds within the event deadline.
 Each write gets a fresh connection.
@@ -140,8 +151,11 @@ Each write gets a fresh connection.
 - `unknown-outcome` means a write may have arrived. This includes a
   deadline after submission. Check the key and its ETag before retrying.
   A conflict on a second create can be your first write.
-- `bucket` gives the HTTP status and a short code. `too-large` means a
-  limit was exceeded. `not-allowed` includes a missing grant or opt-in.
+- `bucket` gives the HTTP status and a short code. Only the node logs
+  the provider's message, at debug level. It masks the access key ID
+  and secret. The usual limits on server error logs apply.
+- `too-large` means a limit was exceeded. `not-allowed` includes a
+  missing grant or opt-in.
 
 A write and an actor's state change are separate. A late write can
 finish after an actor moves. Use a new key per version. Record the work
@@ -158,13 +172,18 @@ The node refuses its own endpoint and bucket. It first ensures that
 `wasmkeep-cluster` exists under its cluster prefix. It uses the binding
 to read the first 64 bytes there and at the bucket root. A cluster
 marker rules out that bucket. A 403, a 404 or unrelated content can
-pass. The node also lists one key under the binding prefix. If the same
-key in its own bucket has the same size and ETag, it refuses the
-binding. A denied listing can pass. A missing reply or server error
-leaves the binding unavailable. The next attempt checks again.
-The same applies if the cluster store cannot represent the first listed
-key exactly. For example, it cannot compare a key with two consecutive
-slashes. Choose a prefix whose first key the store can check.
+pass.
+
+The node asks for one page of up to 1,000 keys under the binding prefix.
+It skips keys the cluster store cannot represent exactly, such as
+`photos/` and `a//b`. It checks only the first key it can represent,
+including the prefix. A denied listing, a page with no such key or a
+key absent from the cluster bucket passes this check.
+
+If the size and ETag both match, the node refuses the binding.
+If either differs, a node may have rewritten the object since the
+listing. The binding stays unavailable until the next attempt checks
+again. A missing ETag, missing reply or server error has the same effect.
 
 These checks cannot detect every alias. A key may allow only writes,
 or deny both marker reads and listing. Another cluster may use an

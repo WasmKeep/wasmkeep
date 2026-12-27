@@ -34,6 +34,8 @@ use crate::egress::{BAD_PORTS, IpRange, is_public};
 /// Calls in flight per node, every binding of every app (ADR 0032,
 /// section 8).
 pub const PER_NODE_CALLS: usize = 256;
+/// S3 body bytes in flight on this node.
+const PER_NODE_BYTES: usize = 256 * 1024 * 1024;
 /// Name lookups in flight per node for connectors.
 const PER_NODE_LOOKUPS: usize = 32;
 /// Addresses of one name tried, at most.
@@ -309,6 +311,8 @@ pub struct ConnectPolicy {
     pub(crate) cluster_bucket: Option<Arc<super::s3::ClusterBucket>>,
     /// Bytes held for S3 calls across all the apps on this node.
     pub(crate) bodies: Arc<tokio::sync::Semaphore>,
+    /// This app's part of the node's S3 bytes.
+    pub(crate) app_bodies: Arc<tokio::sync::Semaphore>,
     pub(crate) calls: Arc<tokio::sync::Semaphore>,
     /// This app's part of `calls` in a process serving several apps.
     pub(crate) app_calls: Arc<tokio::sync::Semaphore>,
@@ -416,7 +420,8 @@ impl ConnectPolicy {
             max_per_binding: DEFAULT_MAX_PER_BINDING,
             max_call: DEFAULT_MAX_CALL,
             cluster_bucket: None,
-            bodies: Arc::new(tokio::sync::Semaphore::new(256 * 1024 * 1024)),
+            bodies: Arc::new(tokio::sync::Semaphore::new(PER_NODE_BYTES)),
+            app_bodies: Arc::new(tokio::sync::Semaphore::new(PER_NODE_BYTES)),
             calls: Arc::new(tokio::sync::Semaphore::new(PER_NODE_CALLS)),
             app_calls: Arc::new(tokio::sync::Semaphore::new(PER_NODE_CALLS)),
             sockets: Arc::new(tokio::sync::Semaphore::new(
@@ -427,7 +432,7 @@ impl ConnectPolicy {
         }
     }
 
-    /// Takes its node budgets (calls in flight, lookups) from `other`: every
+    /// Takes its node budgets (calls, S3 bytes, sockets, lookups) from `other`: every
     /// app a process serves draws on the same ones (ADR 0038).
     #[must_use]
     pub fn sharing(mut self, other: &Self) -> Self {
@@ -451,13 +456,14 @@ impl ConnectPolicy {
         self
     }
 
-    /// This app's part of the node's calls in flight, in a process serving
-    /// `apps` apps: an equal part each, so one app cannot take the calls
-    /// of the others (ADR 0038). Not lent between apps.
+    /// Split calls and S3 bytes equally among the apps (ADR 0038).
+    /// One app cannot borrow another's share.
     #[must_use]
     pub fn one_of(mut self, apps: usize) -> Self {
-        let share = (PER_NODE_CALLS / apps.max(1)).max(1);
-        self.app_calls = Arc::new(tokio::sync::Semaphore::new(share));
+        let share =
+            |total: usize| Arc::new(tokio::sync::Semaphore::new((total / apps.max(1)).max(1)));
+        self.app_calls = share(PER_NODE_CALLS);
+        self.app_bodies = share(PER_NODE_BYTES);
         self
     }
 

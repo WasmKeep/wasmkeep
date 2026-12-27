@@ -28,7 +28,7 @@
 //!
 //! No part of a URL is in a log line, a metric, a trace or an error: errors
 //! name the binding and a reason from a fixed list. The one exception is
-//! what a SQL or Redis server writes into its own error's text, which the
+//! what a SQL, Redis or S3 server writes into its own error's text, which the
 //! node logs for the operator, bounded, and never gives the guest (a Redis
 //! error's checked first word aside, [`server_error`]): a server that
 //! reflects the password puts it there.

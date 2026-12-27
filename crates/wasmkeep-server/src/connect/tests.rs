@@ -13,5 +13,5 @@ mod pooler;
 mod postgres;
 mod redis;
 mod server_text;
-mod support;
+pub(super) mod support;
 mod transactions;

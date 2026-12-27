@@ -106,23 +106,26 @@ impl ClusterBucket {
         Ok(())
     }
 
-    async fn compare(&self, target: &Target, entry: &super::answer::Entry) -> Result<(), Failure> {
-        let key = format!("{}{}", target.prefix, entry.key);
-        // Cluster keys use the store's canonical spelling. A key it
-        // cannot represent must never be shortened into some other key.
-        let path = Path::parse(&key).map_err(|_| unavailable())?;
-        if path.as_ref() != key {
-            return Err(unavailable());
-        }
+    async fn compare(&self, target: &Target, page: &super::answer::Page) -> Result<(), Failure> {
+        // Never shorten a key such as "photos/" into another object.
+        let Some((path, entry)) = page.entries.iter().find_map(|entry| {
+            let key = format!("{}{}", target.prefix, entry.key);
+            let path = Path::parse(&key).ok()?;
+            (path.as_ref() == key).then_some((path, entry))
+        }) else {
+            return Ok(());
+        };
         match self.store.head(&path).await {
             Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(_) => Err(unavailable()),
-            Ok(meta) if meta.size != entry.size => Ok(()),
-            Ok(meta) => match (meta.e_tag, &entry.etag) {
-                (Some(a), Some(b)) if a.trim_matches('"') == b.trim_matches('"') => Err(refuse()),
-                (Some(_), Some(_)) => Ok(()),
-                _ => Err(unavailable()),
-            },
+            Ok(meta)
+                if meta.size == entry.size
+                    && let (Some(a), Some(b)) = (&meta.e_tag, &entry.etag)
+                    && a.trim_matches('"') == b.trim_matches('"') =>
+            {
+                Err(refuse())
+            }
+            // A node could have rewritten the key since the listing.
+            _ => Err(unavailable()),
         }
     }
 }
@@ -130,7 +133,7 @@ impl ClusterBucket {
 pub(super) async fn verify<F: Future<Output = Result<client::Connection, ConnectFailure>>>(
     policy: &ConnectPolicy,
     target: &Target,
-    end: Instant,
+    call: client::Call<'_>,
     open: impl Fn() -> F,
 ) -> Result<(), Failure> {
     let cluster = policy.cluster_bucket.as_deref();
@@ -153,7 +156,7 @@ pub(super) async fn verify<F: Future<Output = Result<client::Connection, Connect
         .map_err(|_| Failure::Unavailable("node busy".into()))?;
     for key in markers {
         let mut conn = open().await.map_err(could_not_open)?;
-        match conn.marker(&key, super::clock(end)).await {
+        match conn.marker(&key, call).await {
             Ok(bytes) if bytes.starts_with(FIRST.as_bytes()) => return Err(refuse()),
             Ok(_)
             | Err(Error::Bucket {
@@ -163,14 +166,10 @@ pub(super) async fn verify<F: Future<Output = Result<client::Connection, Connect
         }
     }
     if let Some(ours) = cluster {
-        let _body = super::reserve(policy, super::MAX_LIST)?;
         let mut conn = open().await.map_err(could_not_open)?;
-        match conn.list("", None, 1, super::clock(end)).await {
-            Ok(page) => {
-                if let Some(entry) = page.entries.first() {
-                    ours.compare(target, entry).await?;
-                }
-            }
+        let mut held = super::reserve(policy, 0)?;
+        match conn.list("", None, super::MAX_KEYS, call, &mut held).await {
+            Ok(page) => ours.compare(target, &page).await?,
             Err(Error::Bucket { status: 403, .. }) => {}
             Err(_) => return Err(unavailable()),
         }
@@ -183,6 +182,7 @@ pub(crate) async fn checked<T, F: Future<Output = Result<T, Failure>>>(
     policy: &ConnectPolicy,
     target: &Arc<Target>,
     deadline: Instant,
+    log: Option<super::Log<'_>>,
     slot: impl FnOnce() -> F,
 ) -> Result<(), Failure> {
     let end = deadline.min(Instant::now() + WAIT);
@@ -193,7 +193,7 @@ pub(crate) async fn checked<T, F: Future<Output = Result<T, Failure>>>(
             // stack frame. Only its caller needs a pool slot.
             Box::pin(async {
                 let _held = slot().await?;
-                verify(policy, target, end, || {
+                verify(policy, target, super::clock(end, log), || {
                     client::Connection::open(Arc::clone(target), policy, end)
                 })
                 .await?;
@@ -251,6 +251,7 @@ pub async fn check_bucket(
         &policy,
         &target,
         deadline,
+        None,
         || std::future::ready(Ok(())),
     )
     .await

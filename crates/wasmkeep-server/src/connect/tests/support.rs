@@ -620,7 +620,7 @@ pub(super) async fn eventually(what: &str, cond: impl Fn() -> bool) {
 pub(super) const REFLECTED: &str = "reflected-pw-5e1";
 
 /// Captures what the node logs while `f` runs.
-pub(super) async fn logged<F: std::future::Future>(f: F) -> (F::Output, String) {
+pub(in crate::connect) async fn logged<F: std::future::Future>(f: F) -> (F::Output, String) {
     #[derive(Clone, Default)]
     struct Buf(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Buf {

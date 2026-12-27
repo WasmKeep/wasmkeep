@@ -958,6 +958,14 @@ impl AppConnectors {
         self.server_text.log(failure, &self.app, label);
     }
 
+    fn s3_log<'a>(&'a self, binding: &'a str) -> s3::Log<'a> {
+        s3::Log {
+            server: &self.server_text,
+            app: &self.app,
+            binding,
+        }
+    }
+
     /// How long a `begin` on `binding` waited for its connection.
     pub(super) fn begin_waited(&self, binding: &str, waited: Duration) {
         crate::metrics::connect_begin_wait(&self.app, self.label(binding), waited);
@@ -1185,8 +1193,8 @@ impl AppConnectors {
         let Ok(_app) = Arc::clone(&self.policy.app_calls).try_acquire_owned() else {
             return Err(Failure::Unavailable("node busy".into()));
         };
-        let _body = if let Work::S3(request) = &work {
-            let body = request.admit(&connection, &pool.policy)?;
+        if let Work::S3(request) = &work {
+            request.admit(&connection)?;
             let target = pool
                 .url
                 .s3
@@ -1212,7 +1220,15 @@ impl AppConnectors {
                     armed: true,
                 })
             };
-            if let Err(e) = s3::checked(&pool.bucket_checked, &pool.policy, target, end, slot).await
+            if let Err(e) = s3::checked(
+                &pool.bucket_checked,
+                &pool.policy,
+                target,
+                end,
+                Some(self.s3_log(binding)),
+                slot,
+            )
+            .await
             {
                 if matches!(e, Failure::Unavailable(_)) {
                     pool.unanswered();
@@ -1230,10 +1246,7 @@ impl AppConnectors {
                 pool.answered();
                 return Ok(Answer::S3(link));
             }
-            Some(body)
-        } else {
-            None
-        };
+        }
         // A Redis cluster binding: the call is routed by slot and sent a
         // piece at a time, each piece through `piece` below, all under the
         // call's one deadline, its one place in the node's budget, and the
@@ -1384,8 +1397,16 @@ impl AppConnectors {
             let Some(Link::S3(conn)) = call.conn.as_mut().map(|c| &mut c.link) else {
                 return Err(Failure::Unavailable(CONNECT_FAILED.into()));
             };
-            let result = request.run(conn, end, caps).await;
+            let result = request
+                .run(conn, end, caps, &pool.policy, self.s3_log(binding))
+                .await;
             let reusable = conn.reusable();
+            // Running out of local bytes says nothing about the endpoint.
+            if matches!(result, Err(s3::Error::Busy)) {
+                call.finish(reusable);
+                return Err(s3::Error::Busy.into());
+            }
+            let result = result.map_err(Failure::from);
             if !reusable && matches!(result, Err(Failure::Unknown(_) | Failure::Unavailable(_))) {
                 pool.unanswered();
             } else {
@@ -3247,6 +3268,35 @@ pub(super) struct Aborted {
 
 #[cfg(test)]
 impl AppConnectors {
+    /// Put an in-memory S3 connection in a new pool after the bucket check.
+    pub(super) async fn ready_s3(&self, class: &str, binding: &str, conn: s3::Connection) {
+        let (pool, config) = self.pool_for(class, binding, ConnectionKind::S3).unwrap();
+        pool.bucket_checked.set(()).unwrap();
+        let at = &pool.url.hosts[0];
+        let work = Work::S3(s3::Call::Head("key".into()));
+        let lease = pool
+            .checkout(
+                class,
+                config.classes.len() > 1,
+                Instant::now() + MAX_WAIT,
+                &work,
+                Some(at),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(lease, Lease::New));
+        pool.release(
+            class,
+            Some(Conn {
+                at: at.clone(),
+                link: Link::S3(conn),
+                heard: Arc::default(),
+                busy: None,
+            }),
+        );
+    }
+
     /// Where the breaker of this app's pool of `binding` stands.
     pub(super) fn breaker(&self, binding: &str) -> Option<Phase> {
         lock(&self.state)

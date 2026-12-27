@@ -54,13 +54,14 @@ struct Info {
 
 /// Why a call has no answer.
 #[derive(Debug, Clone, PartialEq)]
-enum Error {
+pub(super) enum Error {
+    /// The app or node cannot hold another body.
+    Busy,
     /// As every connector says it.
     Connect(super::Failure),
     /// The condition of a `put` does not hold.
     Conflict,
-    /// The status, one code and redacted text. Discard the text before
-    /// the pool logs or returns anything.
+    /// Only the status and code may reach the guest.
     Bucket {
         status: u16,
         code: String,
@@ -86,12 +87,21 @@ pub(super) use guard::checked;
 pub(crate) use host::call;
 use std::sync::Arc;
 pub(crate) use target::Target;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use wasmkeep_wit::wasmkeep::connect::s3 as wit;
 
-fn clock(deadline: Instant) -> client::Call {
+#[derive(Clone, Copy)]
+pub(super) struct Log<'a> {
+    pub(super) server: &'a super::server_error::ServerTextLog,
+    pub(super) app: &'a str,
+    pub(super) binding: &'a str,
+}
+
+fn clock(deadline: Instant, log: Option<Log<'_>>) -> client::Call<'_> {
     client::Call {
         deadline,
+        log,
         now: std::time::UNIX_EPOCH
             .elapsed()
             .unwrap_or_default()
@@ -102,6 +112,7 @@ fn clock(deadline: Instant) -> client::Call {
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         match error {
+            Error::Busy => Self::Unavailable("node busy".into()),
             Error::Connect(e) => e,
             Error::Conflict => Self::Conflict,
             // The provider can reflect anything in its message. Discard it.
@@ -151,13 +162,36 @@ fn outside_binding() -> Failure {
     Failure::NotAllowed("the bucket is outside the binding's allow-connection".into())
 }
 
-fn reserve(
-    policy: &ConnectPolicy,
-    bytes: usize,
-) -> Result<tokio::sync::OwnedSemaphorePermit, Failure> {
-    Arc::clone(&policy.bodies)
-        .try_acquire_many_owned(u32::try_from(bytes).map_err(|_| Failure::TooLarge)?)
-        .map_err(|_| Failure::Unavailable("node busy".into()))
+struct Reservation {
+    app: OwnedSemaphorePermit,
+    node: OwnedSemaphorePermit,
+}
+
+fn take(pool: &Arc<Semaphore>, bytes: usize) -> Result<OwnedSemaphorePermit, Error> {
+    Arc::clone(pool)
+        .try_acquire_many_owned(u32::try_from(bytes).map_err(|_| Error::Busy)?)
+        .map_err(|_| Error::Busy)
+}
+
+fn reserve(policy: &ConnectPolicy, bytes: usize) -> Result<Reservation, Error> {
+    Ok(Reservation {
+        app: take(&policy.app_bodies, bytes)?,
+        node: take(&policy.bodies, bytes)?,
+    })
+}
+
+impl Reservation {
+    // Never wait for more bytes while holding a partial answer.
+    fn grow(&mut self, bytes: usize) -> Result<(), Error> {
+        let held = self.node.num_permits();
+        if bytes > held {
+            let app = take(self.app.semaphore(), bytes - held)?;
+            let node = take(self.node.semaphore(), bytes - held)?;
+            self.app.merge(app);
+            self.node.merge(node);
+        }
+        Ok(())
+    }
 }
 
 impl Call {
@@ -186,13 +220,9 @@ impl Call {
         Ok(())
     }
 
-    pub(super) fn admit(
-        &self,
-        binding: &crate::apps::Connection,
-        policy: &ConnectPolicy,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, Failure> {
+    pub(super) fn admit(&self, binding: &crate::apps::Connection) -> Result<(), Failure> {
         let refuse = |s: &str| Failure::NotAllowed(s.to_owned());
-        let bytes = match self {
+        match self {
             Self::Put(_, body, o) => {
                 if o.if_absent && o.if_match.is_some() {
                     return Err(refuse("choose if-absent or if-match"));
@@ -211,29 +241,21 @@ impl Call {
                 if body.len() as u64 > binding.max_bytes {
                     return Err(Failure::TooLarge);
                 }
-                body.len()
             }
-            Self::Get(_, o) => {
-                if o.range.is_some_and(|r| r.length > binding.max_bytes) {
-                    return Err(Failure::TooLarge);
-                }
-                // An endpoint can ignore the range and send the whole body.
-                MAX_BODY
+            Self::Get(_, o) if o.range.is_some_and(|r| r.length > MAX_BODY as u64) => {
+                return Err(Failure::TooLarge);
             }
             Self::Upload(..) if !binding.signed_size => {
                 return Err(refuse(
                     "verify upload lengths and set signed-size on the binding",
                 ));
             }
-            Self::List(_, o) => {
-                if o.limit.is_some_and(|n| !(1..=MAX_KEYS).contains(&n)) {
-                    return Err(refuse("a page has 1 to 1,000 keys"));
-                }
-                MAX_LIST
+            Self::List(_, o) if o.limit.is_some_and(|n| !(1..=MAX_KEYS).contains(&n)) => {
+                return Err(refuse("a page has 1 to 1,000 keys"));
             }
-            _ => 0,
-        };
-        reserve(policy, bytes)
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) async fn link(
@@ -275,7 +297,7 @@ impl Call {
         }
         let url = sign::presigned(
             target,
-            &sign::Moment::at(clock(end).now),
+            &sign::Moment::at(clock(end, None).now),
             key,
             &link,
             seconds,
@@ -289,22 +311,23 @@ impl Call {
         c: &mut Connection,
         end: Instant,
         (rows, bytes): (u64, u64),
-    ) -> Result<Answer, Failure> {
-        let call = clock(end);
+        policy: &ConnectPolicy,
+        log: Log<'_>,
+    ) -> Result<Answer, Error> {
+        let call = clock(end, Some(log));
         Ok(match self {
             Self::Head(key) => Answer::Head(c.head(&key, call).await?.map(Into::into)),
             Self::Get(key, o) => {
                 let range = o.range.map(|r| (r.offset, r.length));
-                let object = c.get(&key, range, call).await?;
-                if object.as_ref().is_some_and(|(_, b)| b.len() as u64 > bytes) {
-                    return Err(Failure::TooLarge);
-                }
+                let mut held = reserve(policy, 0)?;
+                let object = c.get_bounded(&key, range, call, bytes, &mut held).await?;
                 Answer::Get(object.map(|(info, body)| wit::Object {
                     info: info.into(),
                     body: body.into(),
                 }))
             }
             Self::Put(key, body, o) => {
+                let _held = reserve(policy, body.len())?;
                 let condition = match o.if_match.as_deref() {
                     Some(etag) => client::Condition::Etag(etag),
                     None if o.if_absent => client::Condition::Absent,
@@ -328,11 +351,14 @@ impl Call {
                 Answer::Delete
             }
             Self::List(prefix, o) => {
+                let mut held = reserve(policy, 0)?;
                 let limit = o
                     .limit
                     .unwrap_or(MAX_KEYS)
                     .min(u32::try_from(rows).unwrap_or(MAX_KEYS));
-                let page = c.list(&prefix, o.after.as_deref(), limit, call).await?;
+                let page = c
+                    .list(&prefix, o.after.as_deref(), limit, call, &mut held)
+                    .await?;
                 Answer::List(wit::Page {
                     next: page.next,
                     entries: page
@@ -348,7 +374,7 @@ impl Call {
                 })
             }
             Self::Upload(..) | Self::Download(..) => {
-                return Err(Failure::NotAllowed("expected an object request".into()));
+                return Err(Error::refused("expected an object request"));
             }
         })
     }

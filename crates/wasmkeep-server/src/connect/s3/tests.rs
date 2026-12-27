@@ -705,12 +705,30 @@ macro_rules! call {
     ($ms:expr) => {
         Call {
             deadline: soon($ms),
+            log: None,
             now: now(),
         }
     };
     () => {
         call!(5_000)
     };
+}
+
+fn budget() -> super::Reservation {
+    super::reserve(&ConnectPolicy::default(), 0).unwrap()
+}
+
+impl Connection {
+    async fn get(
+        &mut self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        call: Call<'_>,
+    ) -> Result<Option<(super::Info, Bytes)>, Error> {
+        let mut held = budget();
+        self.get_bounded(key, range, call, 16 << 20, &mut held)
+            .await
+    }
 }
 
 fn unavailable(why: &str) -> Error {
@@ -754,7 +772,10 @@ async fn a_request_goes_out_as_it_was_signed() {
     c.delete("x", call!()).await.unwrap();
     let head = c.head("x", call!()).await.unwrap().unwrap();
     assert_eq!(head.size, 99, "it has a length and no body");
-    let page = c.list("p/", Some("p/a b"), 7, call!()).await.unwrap();
+    let page = c
+        .list("p/", Some("p/a b"), 7, call!(), &mut budget())
+        .await
+        .unwrap();
     assert!(page.entries.is_empty() && c.reusable());
 
     let asked = server.asked();
@@ -946,10 +967,10 @@ async fn a_range_is_what_was_asked_for() {
         // Ones that answer something else.
         part("0-2/10", b"012"),
         part("2-3/10", b"23"),
-        part("2-6/10", b"23456"),
         whole("206 Partial Content", "", b"234"),
         part("2-4/18446744073709551615", b"23"),
         whole("204 No Content", "", b""),
+        part("2-6/10", b"23456"),
     ])
     .await;
     let mut c = server.connect().await;
@@ -958,8 +979,8 @@ async fn a_range_is_what_was_asked_for() {
         (8, 5, "89"),
         (10, 5, ""),
         (11, 5, ""),
-        (2, 3, "234"),
-        (12, 3, ""),
+        (2, 10, "23456789"),
+        (12, 10, ""),
     ] {
         let got = c
             .get("a", Some((from, len)), call!())
@@ -972,10 +993,15 @@ async fn a_range_is_what_was_asked_for() {
             "{from} {len}"
         );
     }
-    for _ in 0..6 {
+    for _ in 0..5 {
         let said = bucket(c.get("a", Some((2, 3)), call!()).await.unwrap_err());
         assert_eq!(said.1, "UnexpectedAnswer", "{}", said.2);
     }
+    assert_eq!(
+        c.get("a", Some((2, 3)), call!()).await,
+        Err(Error::Connect(Failure::TooLarge))
+    );
+    assert!(!c.reusable());
     let asked = server.asked();
     assert!(
         asked[0].contains("\r\nrange: bytes=2-4\r\n") && asked[0].contains(";range;"),
@@ -1271,12 +1297,12 @@ async fn a_listing_that_is_not_the_one_asked_for() {
         "UnexpectedAnswer",
         "AccessDenied",
     ] {
-        let said = c.list("", Some("a"), 9, call!()).await;
+        let said = c.list("", Some("a"), 9, call!(), &mut budget()).await;
         assert_eq!(bucket(said.unwrap_err()).1, want);
     }
     for limit in [0, 1_001] {
         assert!(matches!(
-            c.list("", None, limit, call!()).await,
+            c.list("", None, limit, call!(), &mut budget()).await,
             Err(Error::Connect(Failure::NotAllowed(_)))
         ));
     }
@@ -1364,7 +1390,7 @@ async fn s3_a_bucket_does_as_the_client_says() {
     let (mut listed, mut after) = (Vec::new(), None::<String>);
     loop {
         let page = c!()
-            .list("", after.as_deref(), 5, call!(20_000))
+            .list("", after.as_deref(), 5, call!(20_000), &mut budget())
             .await
             .unwrap();
         listed.extend(page.entries.into_iter().map(|e| (e.key, e.size)));
@@ -1376,7 +1402,10 @@ async fn s3_a_bucket_does_as_the_client_says() {
     let mut want: Vec<_> = keys.iter().map(|k| (k.clone(), k.len() as u64)).collect();
     want.sort();
     assert_eq!(listed, want);
-    let some = c!().list("a", None, 1_000, call!(20_000)).await.unwrap();
+    let some = c!()
+        .list("a", None, 1_000, call!(20_000), &mut budget())
+        .await
+        .unwrap();
     assert_eq!(
         some.entries.len(),
         keys.iter().filter(|k| k.starts_with('a')).count()
@@ -1453,7 +1482,10 @@ async fn s3_a_bucket_does_as_the_client_says() {
     }
     assert_eq!(c!().get("a.txt", None, call!(20_000)).await, Ok(None));
     assert_eq!(
-        c!().list("", None, 9, call!(20_000)).await.unwrap().entries,
+        c!().list("", None, 9, call!(20_000), &mut budget())
+            .await
+            .unwrap()
+            .entries,
         []
     );
     // `encode` writes a query as a path, but for the slash.
@@ -1572,18 +1604,16 @@ mod binding {
             Err(Failure::TooLarge)
         );
         let held = s3::reserve(&shared, 240 << 20).unwrap();
-        let last = full.admit(&config, &policy).unwrap();
-        assert!(matches!(
-            s3::reserve(&shared, 1),
-            Err(Failure::Unavailable(_))
-        ));
+        full.admit(&config).unwrap();
+        let last = s3::reserve(&policy, 16 << 20).unwrap();
+        assert!(matches!(s3::reserve(&shared, 1), Err(Error::Busy)));
         drop((held, last));
         assert_eq!(policy.bodies.available_permits(), 256 << 20);
         config.conditional_writes = false;
         config.signed_size = false;
         for request in [put(1, true, None), put(1, false, Some("\"v\"")), upload()] {
             assert!(matches!(
-                request.admit(&config, &policy),
+                request.admit(&config),
                 Err(Failure::NotAllowed(_))
             ));
         }
@@ -1594,7 +1624,7 @@ mod binding {
             put(1, false, Some("")),
         ] {
             assert!(matches!(
-                request.admit(&config, &policy),
+                request.admit(&config),
                 Err(Failure::NotAllowed(_))
             ));
         }
@@ -1608,6 +1638,27 @@ mod binding {
         heard: Arc<Mutex<Vec<String>>>,
     }
     impl Script {
+        async fn pooled(
+            &self,
+            policy: &ConnectPolicy,
+            max_bytes: u64,
+            replies: Vec<Reply>,
+        ) -> AppConnectors {
+            self.replies.lock().unwrap().extend(replies);
+            let target = Arc::new(Target::parse("photos", URL).unwrap());
+            let app = app(policy.clone(), URL);
+            app.set_bindings(BTreeMap::from([(
+                "photos".into(),
+                crate::apps::Connection {
+                    max_bytes,
+                    ..binding()
+                },
+            )]));
+            app.ready_s3("albums", "photos", self.open(&target).await.unwrap())
+                .await;
+            app
+        }
+
         async fn open(&self, target: &Arc<Target>) -> Result<Connection, ConnectFailure> {
             let (client, server) = tokio::io::duplex(4096);
             tokio::spawn(answer(server, self.replies.clone(), self.heard.clone()));
@@ -1623,7 +1674,7 @@ mod binding {
             let mut policy = ConnectPolicy::default();
             policy.cluster_bucket = Some(ours.clone());
             let target = Arc::new(Target::parse("photos", url).unwrap());
-            guard::verify(&policy, &target, soon(5000), || self.open(&target)).await
+            guard::verify(&policy, &target, call!(), || self.open(&target)).await
         }
     }
 
@@ -1642,6 +1693,281 @@ mod binding {
     }
     fn marker() -> Reply {
         whole("200 OK", "", format!("{FIRST}another\n").as_bytes())
+    }
+
+    fn get(length: Option<u64>) -> Request {
+        Request::Get(
+            "key".into(),
+            wit::GetOptions {
+                range: length.map(|length| wit::ByteRange { offset: 0, length }),
+                timeout_ms: None,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn local_range_reserves_only_what_can_arrive() {
+        for (length, cap) in [(3, 16 << 20), (8, 3)] {
+            let policy = ConnectPolicy::default();
+            let _held = s3::reserve(&policy, (256 << 20) - 3).unwrap();
+            let reply = whole(
+                "206 Partial Content",
+                "Content-Range: bytes 0-2/3\r\n",
+                b"abc",
+            );
+            let app = Script::default().pooled(&policy, cap, vec![reply]).await;
+            let result = run(&app, "albums", get(Some(length))).await;
+            assert!(matches!(result, Ok(s3::Answer::Get(Some(o))) if o.body == b"abc"));
+            assert_eq!(policy.bodies.available_permits(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_range_caps_an_ignored_range() {
+        let policy = ConnectPolicy::default();
+        let app = Script::default()
+            .pooled(&policy, 16 << 20, vec![whole("200 OK", "", b"abcd")])
+            .await;
+        assert_eq!(
+            run(&app, "albums", get(Some(3))).await.unwrap_err(),
+            Failure::TooLarge
+        );
+    }
+
+    #[tokio::test]
+    async fn local_get_stops_at_the_binding_cap_before_the_body_ends() {
+        for response in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n",
+        ] {
+            let reply = Reply::Last(response.as_bytes().to_vec());
+            let policy = ConnectPolicy::default();
+            let app = Script::default().pooled(&policy, 3, vec![reply]).await;
+            assert_eq!(
+                run(&app, "albums", get(None)).await.unwrap_err(),
+                Failure::TooLarge
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_whole_get_charges_the_answer_on_one_request() {
+        for reply in [
+            whole("200 OK", "", b"abc"),
+            send(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n",
+            ),
+        ] {
+            let policy = ConnectPolicy::default();
+            let _held = s3::reserve(&policy, (256 << 20) - 3).unwrap();
+            let script = Script::default();
+            let app = script.pooled(&policy, 16 << 20, vec![reply]).await;
+            let result = run(&app, "albums", get(None)).await;
+            assert!(matches!(result, Ok(s3::Answer::Get(Some(o))) if o.body == b"abc"));
+            assert_eq!(script.heard.lock().unwrap().len(), 1);
+            assert_eq!(policy.bodies.available_permits(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_body_budget_waits_for_the_bucket_check() {
+        let mut policy = ConnectPolicy::default();
+        policy.cluster_bucket = Some(cluster());
+        let _held = s3::reserve(&policy, 256 << 20).unwrap();
+        let app = app(policy, "s3://KEY:password@objects.example/ours?region=r");
+        assert!(matches!(
+            run(&app, "albums", put(3, false, None)).await,
+            Err(Failure::NotAllowed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_body_budget_waits_for_checkout() {
+        let policy = ConnectPolicy::default();
+        let app = Script::default()
+            .pooled(&policy, 16 << 20, vec![Reply::Stall])
+            .await;
+        let mut first = std::pin::pin!(run(&app, "albums", Request::Head("key".into())));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert_eq!(app.counts("photos"), Some((0, 1, 0)));
+        for request in [put(3, false, None), get(Some(3))] {
+            let mut waiting = std::pin::pin!(run(&app, "albums", request));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            assert_eq!(policy.bodies.available_permits(), 256 << 20);
+        }
+    }
+
+    #[test]
+    fn local_body_budget_is_shared_by_app() {
+        let node = ConnectPolicy::default();
+        let app = || ConnectPolicy::default().sharing(&node).one_of(2);
+        let (a, b) = (app(), app());
+        let half = s3::reserve(&a, 128 << 20).unwrap();
+        assert!(matches!(s3::reserve(&a.clone(), 1), Err(Error::Busy)));
+        let other = s3::reserve(&b, 128 << 20).unwrap();
+        assert_eq!(node.bodies.available_permits(), 0);
+        drop((half, other));
+        assert_eq!(node.bodies.available_permits(), 256 << 20);
+    }
+
+    #[tokio::test]
+    async fn local_small_share_can_check_a_bucket_and_list() {
+        let mut policy = ConnectPolicy::default().one_of(64);
+        policy.cluster_bucket = Some(cluster());
+        let script = Script::default();
+        script
+            .replies
+            .lock()
+            .unwrap()
+            .extend([missing(), missing(), empty()]);
+        let target = Arc::new(Target::parse("photos", URL).unwrap());
+        guard::verify(&policy, &target, call!(), || script.open(&target))
+            .await
+            .unwrap();
+        let app = script.pooled(&policy, 16 << 20, vec![empty()]).await;
+        let list = Request::List(
+            String::new(),
+            wit::ListOptions {
+                after: None,
+                limit: None,
+                timeout_ms: None,
+            },
+        );
+        assert!(matches!(
+            run(&app, "albums", list).await,
+            Ok(s3::Answer::List(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_cancelling_a_read_returns_both_reservations() {
+        for (range, reply) in [
+            (Some(3), Reply::Stall),
+            (None, send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")),
+            (
+                None,
+                send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"),
+            ),
+        ] {
+            let policy = ConnectPolicy::default().one_of(2);
+            let app = Script::default()
+                .pooled(&policy, 16 << 20, vec![reply])
+                .await;
+            {
+                let mut reading = std::pin::pin!(run(&app, "albums", get(range)));
+                tokio::select! {
+                    result = &mut reading => panic!("read ended early {result:?}"),
+                    () = async {
+                        while policy.bodies.available_permits() == 256 << 20 {
+                            tokio::task::yield_now().await;
+                        }
+                    } => {}
+                }
+                assert_eq!(policy.bodies.available_permits(), (256 << 20) - 3);
+                assert_eq!(policy.app_bodies.available_permits(), (128 << 20) - 3);
+            }
+            assert_eq!(policy.bodies.available_permits(), 256 << 20);
+            assert_eq!(policy.app_bodies.available_permits(), 128 << 20);
+            assert_eq!(app.counts("photos"), Some((0, 0, 0)));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_guard_reserves_a_page_only_after_opening() {
+        let mut policy = ConnectPolicy::default();
+        policy.cluster_bucket = Some(cluster());
+        let script = Script::default();
+        script
+            .replies
+            .lock()
+            .unwrap()
+            .extend([missing(), missing(), empty()]);
+        let target = Arc::new(Target::parse("photos", URL).unwrap());
+        guard::verify(&policy, &target, call!(), || {
+            assert_eq!(policy.bodies.available_permits(), 256 << 20);
+            script.open(&target)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_whole_get_stops_when_growth_would_exhaust_the_budget() {
+        for reply in [
+            whole("200 OK", "", b"abcd"),
+            send(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
+            ),
+        ] {
+            let policy = ConnectPolicy::default();
+            let _held = s3::reserve(&policy, (256 << 20) - 3).unwrap();
+            let script = Script::default();
+            let app = script.pooled(&policy, 16 << 20, vec![reply]).await;
+            assert!(matches!(
+                run(&app, "albums", get(None)).await,
+                Err(Failure::Unavailable(_))
+            ));
+            assert_eq!(script.heard.lock().unwrap().len(), 1);
+            assert_eq!(policy.bodies.available_permits(), 3);
+            assert_eq!(app.counts("photos"), Some((0, 0, 0)));
+        }
+    }
+
+    #[test]
+    fn local_provider_errors_have_metric_labels() {
+        for error in [
+            Failure::Conflict,
+            Failure::Bucket(403, "AccessDenied".into()),
+        ] {
+            assert!(
+                crate::metrics::CONNECT_ERRORS.contains(&error.error_kind()),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_provider_text_survives_a_retryable_error() {
+        let reply = whole(
+            "503 Service Unavailable",
+            "",
+            b"<Error><Code>SlowDown</Code><Message>reduce requests for KEY</Message></Error>",
+        );
+        let app = Script::default()
+            .pooled(&ConnectPolicy::default(), 3, vec![reply])
+            .await;
+        let (answer, log) =
+            crate::connect::tests::support::logged(run(&app, "albums", get(None))).await;
+        let error = answer.unwrap_err();
+        assert!(matches!(error, Failure::Unavailable(_)));
+        assert!(!format!("{:?}", error.into_s3()).contains("reduce requests"));
+        assert_eq!(log.matches("reduce requests").count(), 1, "{log}");
+        assert!(!log.contains("KEY"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn local_provider_text_is_logged_once_at_debug() {
+        let reply = whole("403 Forbidden", "",
+            b"<Error><Code>AccessDenied</Code><Message>check account KEY password\npass\nword now</Message></Error>");
+        let app = Script::default()
+            .pooled(&ConnectPolicy::default(), 3, vec![reply])
+            .await;
+        let (answer, log) =
+            crate::connect::tests::support::logged(run(&app, "albums", get(None))).await;
+        let wit::Error::Bucket(e) = answer.unwrap_err().into_s3() else {
+            panic!("expected a bucket error")
+        };
+        assert_eq!((e.status, e.code.as_str()), (403, "AccessDenied"));
+        assert_eq!(log.matches("check account").count(), 1, "{log}");
+        let line = log
+            .lines()
+            .find(|line| line.contains("check account"))
+            .unwrap();
+        assert!(
+            line.contains("DEBUG") && line.contains("photos") && line.contains("now"),
+            "{line}"
+        );
+        assert!(!log.contains("KEY") && !log.contains("password"), "{log}");
     }
 
     #[tokio::test]
@@ -1713,8 +2039,67 @@ mod binding {
         assert!(heard[0].starts_with("GET /bkt/prod/wasmkeep-cluster "));
         assert!(heard[2].starts_with("GET /bkt/wasmkeep-cluster "));
         assert!(heard[0].contains("range: bytes=0-63"));
-        assert!(heard[5].contains("max-keys=1&prefix=in%2F"));
+        assert!(heard[5].contains("max-keys=1000&prefix=in%2F"));
         assert!(heard.iter().all(|h| !h.contains(id)));
+    }
+
+    async fn check_page(ours: &Arc<s3::ClusterBucket>, entries: &str) -> Result<(), Failure> {
+        let page = whole("200 OK", "", listing(entries).as_bytes());
+        Script::default()
+            .check(ours, URL, vec![denied(), denied(), page])
+            .await
+    }
+
+    #[tokio::test]
+    async fn local_guard_skips_keys_the_store_cannot_spell() {
+        let ours = cluster();
+        let tag = ours
+            .store
+            .put(&Path::from("in/photos/z"), "example".into())
+            .await
+            .unwrap()
+            .e_tag
+            .unwrap();
+        let skipped = entry("in/a//b") + &entry("in/photos/");
+        check_page(&ours, &skipped).await.unwrap();
+        let same = entry("in/photos/z").replace("abc", &tag);
+        assert!(matches!(
+            check_page(&ours, &format!("{skipped}{same}")).await,
+            Err(Failure::NotAllowed(_))
+        ));
+        let absent = entry("in/photos/a");
+        check_page(&ours, &format!("{skipped}{absent}{same}"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_guard_retries_a_changed_etag() {
+        let ours = cluster();
+        ours.store
+            .put(&Path::from("in/document"), "example".into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            check_page(&ours, &entry("in/document")).await,
+            Err(Failure::Unavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_guard_retries_a_changed_size() {
+        let ours = cluster();
+        let tag = ours
+            .store
+            .put(&Path::from("in/document"), "longer text".into())
+            .await
+            .unwrap()
+            .e_tag
+            .unwrap();
+        assert!(matches!(
+            check_page(&ours, &entry("in/document").replace("abc", &tag)).await,
+            Err(Failure::Unavailable(_))
+        ));
     }
 
     #[tokio::test]
@@ -1776,7 +2161,14 @@ mod binding {
         ]);
         let request = async |q: Request| {
             let mut c = script.open(&target).await.unwrap();
-            q.run(&mut c, soon(5000), (1, 3)).await
+            let log = s3::Log {
+                server: &Default::default(),
+                app: "photos",
+                binding: "photos",
+            };
+            q.run(&mut c, soon(5000), (1, 3), &ConnectPolicy::default(), log)
+                .await
+                .map_err(Failure::from)
         };
         let s3::Answer::Put(tag) = request(put(3, true, None)).await.unwrap() else {
             panic!("no tag")
@@ -1930,6 +2322,44 @@ mod binding {
             server.accepted.load(std::sync::atomic::Ordering::Relaxed),
             4
         );
+    }
+
+    #[tokio::test]
+    async fn a_changed_key_is_checked_again_before_signing() {
+        let ours = cluster();
+        let tag = ours
+            .store
+            .put(&Path::from("in/document"), "example".into())
+            .await
+            .unwrap()
+            .e_tag
+            .unwrap();
+        let listed = |tag: &str| {
+            let xml = listing(&(entry("in/a//b") + &entry("in/document").replace("abc", tag)));
+            whole("200 OK", "", xml.as_bytes())
+        };
+        let server = Server::with(vec![
+            missing(),
+            missing(),
+            listed("older"),
+            missing(),
+            missing(),
+            listed(&tag),
+        ])
+        .await;
+        let mut policy = ConnectPolicy::allowing(vec![server.addr.to_string().parse().unwrap()]);
+        policy.cluster_bucket = Some(ours);
+        let url = format!("s3+http://KEY:password@{}/bkt/in?region=r", server.addr);
+        let app = app(policy, &url);
+        assert!(matches!(
+            run(&app, "albums", download()).await,
+            Err(Failure::Unavailable(_))
+        ));
+        assert!(matches!(
+            run(&app, "albums", download()).await,
+            Err(Failure::NotAllowed(_))
+        ));
+        assert_eq!(server.asked().len(), 6);
     }
 
     #[tokio::test]
