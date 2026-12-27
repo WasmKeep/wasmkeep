@@ -6,6 +6,8 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **If you encrypted an app with 0.22.0 or 0.23.0, upgrade every node.** A node that stood still while the app was being encrypted could write in the clear for some seconds, if an older `state-keys/current` was put back into the bucket just then. The notes say how to see whether it happened. An app that is not encrypted is not concerned.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.23.0 (2026-12-27)

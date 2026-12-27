@@ -1684,7 +1684,7 @@ take its word. A node that starts on a disk that saw the later line ends it (rul
 node said is remembered for as long as the process runs, also when that node is gone or starts
 again.
 
-**A permission to write in the clear lasts for one lease epoch.** `state seal` waits for every node
+**A permission to write in the clear is given anew in each lease epoch.** `state seal` waits for every node
 whose heartbeat still counts, so while a node has its lease the app is not encrypted behind its back.
 Between two of its lease epochs it may be: the node stood still, or was cut off from the bucket, and
 the command did not wait for it. So in a new epoch neither what it did before nor what it heard
@@ -1692,7 +1692,13 @@ before is enough. Where the line says that the app is not encrypted, it reads th
 Without a mark there, that is all: an app that was never encrypted costs one GET more for each
 lease epoch, and no listing. With a mark, it reads the heartbeats of all nodes anew and then the
 line again; if they cannot be read, it knows nothing, acquires no actor, and asks again. Only an
-app that is half way pays for that.
+app that is half way pays for that. What the node ran before then counts again, once the others were
+heard and said nothing later.
+
+**What stays open.** (A) The floor's mark is put back together with the line, as a restore of the
+app's whole prefix from before the encryption does: without a mark the node does not hear the others
+anew, and writes in the clear until its next read of their heartbeats, some seconds later. (B) No
+other node of the app is live when it comes back: nobody can say what it missed.
 
 This was missing in 0.22.0 and 0.23.0. A node that came back in the few seconds between the end of
 its lease and its fence, beside an older line that was put back in just that time, went by what it
