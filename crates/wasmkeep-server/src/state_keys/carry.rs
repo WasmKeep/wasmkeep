@@ -33,9 +33,9 @@ use object_store::memory::InMemory;
 use object_store::{ObjectStoreExt as _, PutPayload};
 
 use super::{
-    ATTEMPTS, CURRENT, Current, Listed, MAX_OBJECT, NONE, Plain, RESERVATION, StateKeyError,
-    StateKeys, Use, answered, copy_name, covered, id_of, new_key, object_name, parse_copy,
-    parse_object_name, unhex,
+    ATTEMPTS, CURRENT, Current, Listed, MAX_OBJECT, NONE, Plain, Proven as _, RESERVATION,
+    StateKeyError, StateKeys, Use, answered, copy_name, covered, id_of, new_key, object_name,
+    parse_copy, parse_object_name, unhex,
 };
 use crate::sealed::{DataKey, DataKeyId};
 use crate::secrets::SecretsKey;

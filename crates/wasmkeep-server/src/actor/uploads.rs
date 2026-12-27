@@ -864,6 +864,11 @@ impl ActorState {
     ) -> Option<Barrier> {
         let _timed = self.timing.work(super::timing::Work::FlushToBarrier);
         self.held.as_ref()?;
+        if matches!(snapshot, Snapshot::Settled)
+            && let Some(cluster) = &self.cluster
+        {
+            cluster.periodic_flights.give_way(&self.address);
+        }
         let Some(slot) = self.batched_replica() else {
             // The caller ends the hold, or resets: a periodic snapshot that still
             // waits for its segment is given up, not waited out (ADR 0046).

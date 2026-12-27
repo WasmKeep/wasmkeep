@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::time::Instant;
+use wasmkeep_cluster::sealed_state::standing::Writes;
 use wasmkeep_cluster::witness as wire;
 
-use super::{Current, Known, Sealing, Stands, Use};
+use super::{Current, Known, Sealing};
 use crate::sealed::{self, DataKey, Form, ObjectName, SealedError};
 
 /// The least time between two lines of the log on writes that are not sent.
@@ -188,10 +189,8 @@ impl Drop for Unsent {
 impl Known {
     /// The data key that new objects are sealed under, if the app is sealed.
     fn sealing_key(&self) -> Option<Arc<DataKey>> {
-        match self.stands {
-            Stands::Sealed(line) => self.held.get(&line.number).cloned(),
-            Stands::Plain | Stands::Unread => None,
-        }
+        let line = self.standing.line()?;
+        self.held.get(&line.number).cloned()
     }
 }
 
@@ -199,7 +198,7 @@ impl Sealing {
     /// How many bytes an encoder leaves free at the end of a file that is about
     /// to be sealed: none for an app that is not.
     pub(crate) fn room(&self) -> usize {
-        let sealed = self.on() && self.known().sealing_key().is_some();
+        let sealed = self.known().sealing_key().is_some();
         if sealed { sealed::OVERHEAD } else { 0 }
     }
 
@@ -242,28 +241,51 @@ impl Sealing {
         })
     }
 
+    /// Whether the app is encrypted; `None`: this node cannot tell, or refuses it.
+    pub(crate) fn encrypts(&self) -> Option<bool> {
+        let known = self.known();
+        match known.standing.writes() {
+            _ if known.standing.reason().is_some() => None,
+            Writes::Plain => Some(false),
+            Writes::Under(_) => Some(true),
+            Writes::Not(_) => None,
+        }
+    }
+
+    /// The data key in use, for what a command is answered ([`crate::asks`]).
+    ///
+    /// # Errors
+    /// The app is not known to be encrypted, or its key is not here.
+    pub(crate) fn words_key(&self) -> Result<Arc<DataKey>, String> {
+        let known = self.known();
+        let key = match known.standing.writes() {
+            Writes::Under(_) => known.sealing_key(),
+            Writes::Plain | Writes::Not(_) => None,
+        };
+        key.ok_or_else(|| format!("how {} is encrypted is not known", self.app))
+    }
+
     fn begin(self: &Arc<Self>) -> Result<(Option<Arc<DataKey>>, Unsent), NotSealed> {
-        if !self.on() {
+        let mut known = self.known();
+        if !known.standing.asks() {
             let unsent = Unsent {
                 under: None,
                 of: None,
             };
             return Ok((None, unsent));
         }
-        let mut known = self.known();
         let data_key = known.sealing_key();
-        if data_key.is_none() {
-            let why = match (&known.block, known.stands) {
-                (Some(block), _) => Some(block.why.clone()),
-                (None, Stands::Plain) => None,
-                (None, Stands::Unread | Stands::Sealed(_)) => {
-                    Some(format!("how {} is encrypted is not known", self.app))
-                }
-            };
-            if let Some(why) = why {
-                self.count_refused(&mut known);
-                return Err(NotSealed::Refused(why));
+        let not = match known.standing.writes() {
+            Writes::Plain => None,
+            Writes::Under(_) if data_key.is_some() => None,
+            Writes::Not(Some(reason)) => Some(self.words(reason).why),
+            Writes::Not(None) | Writes::Under(_) => {
+                Some(format!("how {} is encrypted is not known", self.app))
             }
+        };
+        if let Some(why) = not {
+            self.count_refused(&mut known);
+            return Err(NotSealed::Refused(why));
         }
         let under = known.writing.begin();
         debug_assert_eq!(under, data_key.as_ref().map(|key| key.number()));
@@ -338,7 +360,7 @@ impl Sealing {
                 _ => None,
             };
             let mut known = self.known();
-            if let Stands::Sealed(line) = known.stands
+            if let Some(line) = known.standing.line()
                 && let Some(why) = refuses(&line, unsent.under)
             {
                 return Err(NotSealed::Refused(format!(
@@ -376,14 +398,11 @@ impl Sealing {
 /// Why an app that stands as `line` says takes no object made under `under`
 /// (`None`: in the clear).
 pub(super) fn refuses(line: &Current, under: Option<u64>) -> Option<String> {
-    match under {
-        None if line.used == Use::SealedOnly => {
-            Some("is in the clear, and the app takes only encrypted objects".into())
-        }
-        Some(number) if number < line.oldest => Some(format!(
+    (!line.takes(under)).then(|| match under {
+        None => "is in the clear, and the app takes only encrypted objects".into(),
+        Some(number) => format!(
             "is sealed under data key {number}, and the app takes none below {}",
             line.oldest
-        )),
-        _ => None,
-    }
+        ),
+    })
 }

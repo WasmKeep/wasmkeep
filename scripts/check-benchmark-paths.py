@@ -152,6 +152,8 @@ REVIEWED_PATHS = {
     },
 
 
+    # Where the guide keeps its second copy of a key: a medium that is taken out.
+    "docs/deploy/encrypting-an-app.md": {"/media/safe/copy.key"},
     # Paths inside the toolchain image's container, not on a machine.
     "docs/deploy/toolchain.md": {"/src", "/src/counter", "/tmp", "/tmp/cargo", "/tmp/.npm", "/root/.npm"},
 }

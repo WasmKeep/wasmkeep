@@ -3,7 +3,7 @@ use super::app_delete::{app_node_following, app_ref};
 use super::*;
 use wasmkeep_cluster::control::{self, Keys as _};
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
-use wasmkeep_server::asks::{self, Answer, Ask, Call, Called};
+use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried, Terms};
 
 /// Files the request, and gives what these nodes answer.
 async fn answers(
@@ -66,7 +66,7 @@ async fn every_node_answers_a_command_and_one_makes_its_call() {
             deploy,
             within_ms,
             held: Vec::new(),
-            call: Some(call),
+            call: Some(Carried::Plain(call)),
         };
         // A node calls no actor before it has looked for its app's tombstone, which it does
         // after its start, and again once its lease had run out.
@@ -78,7 +78,12 @@ async fn every_node_answers_a_command_and_one_makes_its_call() {
         }
         let answers = answers(&keys, &root, &ask, &["node-a", "node-b"]).await;
         assert!(answers.iter().all(|a| a.deploy == 1 && a.settled.is_none()));
-        answers.into_iter().map(|a| a.called).collect()
+        let plain = |called| match called {
+            Carried::Plain(called) => called,
+            Carried::Sealed(_) => panic!("the app is not encrypted"),
+        };
+        let called = answers.into_iter().map(|a| a.called.map(plain));
+        called.collect()
     };
     let the_call = |answers: Vec<Option<Called>>| -> Called {
         let mut called = answers.into_iter().flatten();
@@ -191,4 +196,167 @@ async fn a_node_has_settled_once_the_events_of_before_the_hold_have_ended() {
     let done = app.deploy_changes(&rt, lift(deploy)).await.unwrap();
     let said = app.lifted_holds(&done.current.version).await.unwrap();
     assert_eq!(said.as_deref(), Some("t: orders, users\n"));
+}
+
+/// The app is encrypted: its nodes make no call that came in the clear, and say so. One that
+/// is sealed is made by one of them, and its answer is sealed; under a data key that the app
+/// takes no more it is not made. Nothing of either is in the bucket in the clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
+    use super::prefixed::PREFIX;
+    use super::sealed_app::seal_line;
+    use super::sealed_state::{root, said, whole};
+    use wasmkeep_server::SealingConfig;
+    use wasmkeep_server::secrets::SecretsKey;
+    use wasmkeep_server::state_keys::{Current, Use};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let rt = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let classes = vec![("operator".to_owned(), test_actor_wasm().to_vec())];
+    let deploy = app_ref(&store).deploy(&rt, classes).await.unwrap().seq;
+    let secret = SecretsKey::generate().unwrap();
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let node = async |id: &str, dir: &tempfile::TempDir| {
+        let started = super::app_delete::app_node_adjusted(id, dir.path(), &store, |cluster| {
+            cluster.sealing = SealingConfig {
+                secrets: vec![secret.clone()],
+                on: true,
+                serves: true,
+                reseals: false,
+                ..SealingConfig::default()
+            };
+        });
+        started.await.unwrap()
+    };
+    let _a = node("node-a", &dirs[0]).await;
+    let _b = node("node-b", &dirs[1]).await;
+    let keys = ObjectStoreBucket::new(Arc::clone(&store), String::new());
+    let at = wasmkeep_server::StateRoot::new("", "default", "shop");
+    let row = "alice@example.org";
+    let call = || Call {
+        map: "users".into(),
+        op: "check".into(),
+        body: row.into(),
+    };
+    // Each answer with whether it is sealed; and that no object has the row in the clear.
+    let ask =
+        async |key: &str, call: Carried<Call>, hidden: bool| -> Vec<Option<Carried<Called>>> {
+            let ask = Ask {
+                run: "test".into(),
+                deploy,
+                within_ms: 60_000,
+                held: Vec::new(),
+                call: Some(call),
+            };
+            keys.create_request(key, ask.encode()).await.unwrap();
+            control::announce(&keys, key).await.unwrap();
+            let mut answers = Vec::new();
+            for node in ["node-a", "node-b"] {
+                let answer = asks::answer_key(key, node);
+                let begun = std::time::Instant::now();
+                let body = loop {
+                    if let Some(body) = keys.get_body(&answer).await.unwrap() {
+                        break body;
+                    }
+                    assert!(begun.elapsed().as_secs() < 30, "{node} did not answer");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                };
+                answers.push(Answer::decode(&body).unwrap().called);
+            }
+            for (key, _) in keys.list_keys(&asks::folder(&at)).await.unwrap() {
+                let body = keys.get_body(&key).await.unwrap().unwrap();
+                let body = String::from_utf8(body).unwrap();
+                let shows = body.contains(row) || body.contains(&asks::hex(row.as_bytes()));
+                assert!(!(hidden && shows), "{key}: {body}");
+                keys.delete(&key).await.unwrap();
+            }
+            answers
+        };
+    let key = || asks::key(&at, &control::new_ordered_request_id());
+    let state = whole(&store);
+    let asker = Asker::new(&state, &root("shop"), vec![secret.clone()]);
+    let terms = Terms {
+        deploy,
+        within_ms: 60_000,
+    };
+    let before = asker.carry(&key(), call(), terms).await.unwrap();
+    assert_eq!(before, Carried::Plain(call()));
+    let called = ask(&key(), before, false).await;
+    assert_eq!(called.iter().flatten().count(), 1, "one makes it");
+
+    let line = seal_line(&state, &root("shop"), &secret, Use::Sealed).await;
+    let seals = async |number: u64| {
+        wasmkeep_server::apps::announce_change(state.as_ref(), PREFIX, "default", "shop")
+            .await
+            .unwrap();
+        for node in ["node-a", "node-b"] {
+            eventually("it seals", async || {
+                said(&store, node)
+                    .await
+                    .is_some_and(|s| s.seals == Some(number))
+            })
+            .await;
+        }
+    };
+    seals(0).await;
+    for called in ask(&key(), Carried::Plain(call()), false).await {
+        let Some(Carried::Plain(Called::Failed(why))) = called else {
+            panic!("{called:?}");
+        };
+        assert!(why.contains("run the command again"), "{why}");
+    }
+
+    let made = async |of: &str| {
+        let sealed = asker.carry(of, call(), terms).await.unwrap();
+        assert!(matches!(sealed, Carried::Sealed(_)));
+        let called = ask(of, sealed.clone(), true).await;
+        let nodes = ["node-a", "node-b"].into_iter().zip(called);
+        let mut made = nodes.filter_map(|(node, called)| Some((node, called?)));
+        let (node, called) = made.next().expect("no node made the call");
+        assert!(made.next().is_none(), "two nodes made it");
+        assert!(matches!(called, Carried::Sealed(_)), "{called:?}");
+        asker.read(of, node, &sealed, called).await
+    };
+    let said = made(&key()).await;
+    assert!(matches!(said, Called::Answered(..)), "{said:?}");
+    // One that was sealed for another deploy, and one that is put back later than its id
+    // says: neither is made, though each opens.
+    let changed = key();
+    let other_deploy = Terms {
+        deploy: deploy + 1,
+        ..terms
+    };
+    let earlier = format!("{}{:011x}{}", asks::folder(&at), 1_000_000_u64, "abcde");
+    for (key, terms) in [(changed, other_deploy), (earlier, terms)] {
+        let sealed = asker.carry(&key, call(), terms).await.unwrap();
+        for called in ask(&key, sealed, true).await {
+            let Some(Carried::Plain(Called::Failed(why))) = called else {
+                panic!("{called:?}");
+            };
+            assert!(why.contains("was put back"), "{why}");
+        }
+    }
+    // One request under the id of another: no node takes it for its own.
+    let (one, other) = (key(), key());
+    let moved = asker.carry(&one, call(), terms).await.unwrap();
+    for called in ask(&other, moved.clone(), true).await {
+        assert!(matches!(called, Some(Carried::Plain(Called::Failed(_)))));
+    }
+
+    // After the end of a rotation, one from before.
+    let secrets = std::slice::from_ref(&secret);
+    line.rotate(secrets, 0).await.unwrap();
+    let stands = |oldest| Current {
+        number: 1,
+        oldest,
+        used: Use::Sealed,
+    };
+    line.advance(secrets, stands(0), stands(1)).await.unwrap();
+    seals(1).await;
+    for called in ask(&one, moved, true).await {
+        let Some(Carried::Plain(Called::Failed(why))) = called else {
+            panic!("{called:?}");
+        };
+        assert!(why.contains("rotated since"), "{why}");
+    }
+    assert!(matches!(made(&key()).await, Called::Answered(..)));
 }

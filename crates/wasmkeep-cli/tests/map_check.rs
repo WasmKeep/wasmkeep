@@ -626,12 +626,12 @@ async fn a_repair_refuses_an_older_node_and_a_restore_that_waits() {
     let mut lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines[3], "a", "{body}");
     lines[3] = "old";
-    lines[5] = "0.19.3";
+    lines[5] = "0.20.3";
     let old = format!("{}\n", lines.join("\n"));
     store.put(&of("old"), old.into()).await.unwrap();
     let out = shop.repaired(1, &[]);
     assert!(
-        out.contains("node old (0.19.3) does not. Upgrade it"),
+        out.contains("node old (0.20.3) does not. Upgrade it"),
         "{out}"
     );
     assert!(

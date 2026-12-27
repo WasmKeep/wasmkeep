@@ -203,6 +203,7 @@ impl App {
             on: true,
             serves: true,
             stale_after: STALE,
+            ..SealingConfig::default()
         })
     }
 
@@ -400,6 +401,7 @@ async fn an_app_whose_key_is_not_here_is_refused_by_the_name_of_that_key() {
             on: true,
             serves: true,
             stale_after: STALE,
+            ..SealingConfig::default()
         });
         let why = refused(node.gate(1).await);
         assert!(
@@ -417,7 +419,9 @@ async fn an_app_whose_key_is_not_here_is_refused_by_the_name_of_that_key() {
     // With it, what it holds is said, by numbers and ids.
     let node = app.node();
     node.gate(1).await.unwrap();
-    let said = node.said().1.unwrap().line();
+    let mut said = node.said().1.unwrap();
+    assert!(said.drawn.take().is_some_and(|ms| ms > 0));
+    let said = said.line();
     let id = app.secret.id();
     assert_eq!(
         said,
@@ -544,6 +548,24 @@ async fn a_denied_read_is_not_an_absent_line() {
         tokio::time::sleep(STALE).await;
         again(&node, 1).await;
         assert_eq!(node.blocked(), sealed, "sealed: {sealed}");
+        // What a node that refuses the app would say of an object is no answer: nothing is
+        // left out, relied on, or read because of it.
+        let at = StorePath::from("x");
+        let store = InMemory::new();
+        let body = PLAIN_FILE.to_vec();
+        store.put(&at, body.clone().into()).await.unwrap();
+        let takes = node.takes(&store, &at).await;
+        let no_more = node.takes_no_more(&store, &at, body.len() as u64).await;
+        let opened = app.open(&node, 1, &(at, body)).await;
+        if sealed {
+            let why = node.refusal().unwrap();
+            assert!(why.contains("This node saw before"), "{why}");
+            assert!(takes.is_err() && no_more.is_err());
+            assert!(matches!(opened, Err(NotOpened::Refused(_))), "{opened:?}");
+        } else {
+            assert!(takes.unwrap() && !no_more.unwrap());
+            assert_eq!(opened.unwrap(), PLAIN_FILE);
+        }
         refused(node.gate(2).await);
     }
 }
@@ -623,10 +645,13 @@ async fn a_node_without_the_rights_refuses_an_app_that_the_floor_says_is_sealed(
         let said = node.said().1.unwrap();
         assert_eq!(said.refused.as_deref(), Some("denied"));
         assert_eq!(said.unread.as_deref(), Some("denied"));
-        // Found once, the mark is not asked for again: it stays.
+        // The mark is asked for each time: encrypting the app may have been given up.
         app.asked();
         again(&node, 1).await;
-        assert_eq!(app.asked(), ["GET /current"]);
+        assert_eq!(
+            app.asked(),
+            ["GET /current", "GET p/formats/acme/shop/floor"]
+        );
     }
     let unused = App::sealed(Use::Unused).await;
     let before = unused.object("current").await;
@@ -675,6 +700,7 @@ async fn a_line_that_was_read_stands_while_the_next_read_is_denied() {
         on: true,
         serves: true,
         stale_after: STALE,
+        ..SealingConfig::default()
     });
     let broken = app.node();
     refused(other.gate(1).await);
@@ -695,13 +721,15 @@ async fn a_line_that_was_read_stands_while_the_next_read_is_denied() {
     again(&broken, 2).await;
     assert!(!broken.blocked());
 
-    // Sealed while the node runs, its key not there yet.
+    // Sealed while the node runs, its key not there: it would go on in the clear, so it is
+    // refused at once, and a denied read changes nothing of that.
     let app = App::sealed(Use::Unused).await;
     let node = app.node_as(SealingConfig {
         secrets: Vec::new(),
         on: true,
         serves: true,
         stale_after: STALE,
+        ..SealingConfig::default()
     });
     node.gate(1).await.unwrap();
     app.advance(line(0, 0, Use::Unused), line(0, 0, Use::Sealed))
@@ -711,19 +739,10 @@ async fn a_line_that_was_read_stands_while_the_next_read_is_denied() {
     app.delete(&app.copy(0)).await;
     let object = app.seal_with(&copy, "wal").await;
     again(&node, 1).await;
-    assert!(!node.blocked());
+    assert_eq!(word(&node).as_deref(), Some("key-missing"));
     let opened = app.open(&node, 1, &object).await;
-    let Err(NotOpened::Bucket(why)) = opened else {
-        panic!("{opened:?}");
-    };
-    assert!(
-        !why.contains("denied") && why.contains("data key 0"),
-        "{why}"
-    );
+    assert!(matches!(opened, Err(NotOpened::Refused(_))), "{opened:?}");
     app.fault(Some(Fault::NoRights));
-    again(&node, 1).await;
-    assert!(!node.blocked());
-    tokio::time::sleep(STALE).await;
     again(&node, 1).await;
     assert_eq!(word(&node).as_deref(), Some("key-missing"));
 }
@@ -745,7 +764,6 @@ async fn a_sealed_object_is_not_explained_by_the_floor() {
 /// The floor as the node read it at its start says that the app is sealed, and
 /// nothing is under `state-keys/`: an expiry rule, or a copy that is not whole.
 /// The app is refused until they are back, by a build that seals nothing too.
-/// `none`, which a command that died leaves, is not that.
 #[tokio::test]
 async fn a_marked_app_whose_keys_are_all_gone_is_refused() {
     let app = App::sealed(Use::Sealed).await;
@@ -775,12 +793,111 @@ async fn a_marked_app_whose_keys_are_all_gone_is_refused() {
     }
     again(&nodes[0], 1).await;
     assert!(!nodes[0].blocked());
+}
 
-    let none = App::new();
-    none.put("current", b"none\n".to_vec()).await;
-    let node = none.node();
+/// Encrypting the app was given up: a node that refused it for the mark in its floor serves
+/// it again, by itself. One that is told by more than that mark does not.
+#[tokio::test]
+async fn a_node_serves_an_app_again_that_is_encrypted_no_more() {
+    for none in [false, true] {
+        let app = App::sealed(Use::Unused).await;
+        if none {
+            app.put("current", b"none\n".to_vec()).await;
+        }
+        let node = app.node();
+        node.marked_in_floor();
+        app.keys.mark_for_tests().await;
+        refused(node.gate(1).await);
+        app.unmark().await;
+        again(&node, 1).await;
+        node.gate(1).await.unwrap();
+        assert_eq!(node.encrypts(), Some(false), "none: {none}");
+    }
+    // One that may not read the line, and refused the app for the mark alone.
+    let app = App::sealed(Use::Unused).await;
+    app.fault(Some(Fault::NoRights));
+    app.keys.mark_for_tests().await;
+    let node = app.node();
     node.marked_in_floor();
+    refused(node.gate(1).await);
+    app.unmark().await;
+    again(&node, 1).await;
     node.gate(1).await.unwrap();
+    assert_eq!(node.encrypts(), Some(false));
+    // All of the keys gone, and the mark with them: it saw the mark, and nothing explains it.
+    let app = App::sealed(Use::Sealed).await;
+    for name in ["current", "0000000000000000.id", &app.copy(0)] {
+        app.delete(name).await;
+    }
+    let node = app.node();
+    node.marked_in_floor();
+    app.unmark().await;
+    refused(node.gate(1).await);
+}
+
+/// It read the mark when it started, and may read nothing of the app now: that says no less
+/// than before, so it refuses the app for the mark, at once.
+#[tokio::test]
+async fn a_floor_that_cannot_be_read_again_says_what_it_said() {
+    let app = App::sealed(Use::Sealed).await;
+    app.fault(Some(Fault::Denied));
+    let node = app.node();
+    node.marked_in_floor();
+    let why = refused(node.gate(1).await);
+    assert!(why.contains("Its upgrade floor says that it is"), "{why}");
+}
+
+/// The floor says that the app is encrypted, or was about to be, and its line that it is not.
+/// A node that begins with that would write in the clear, and cannot know: it refuses the app
+/// until the line says otherwise. One that ran the app before the mark goes on.
+#[tokio::test]
+async fn an_app_that_is_half_way_is_not_begun() {
+    for none in [false, true] {
+        let app = App::sealed(Use::Unused).await;
+        if none {
+            app.put("current", b"none\n".to_vec()).await;
+        }
+        let runs = app.node();
+        runs.gate(1).await.unwrap();
+        app.keys.mark_for_tests().await;
+        // Read at its start, before anything else.
+        let begins = app.node();
+        begins.marked_in_floor();
+        let why = refused(begins.gate(1).await);
+        for part in [
+            "`wasmkeep state seal`",
+            "p/formats/acme/shop/state-keys/current",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        again(&begins, 1).await;
+        assert_eq!(word(&begins).as_deref(), Some("half-way"));
+        assert_eq!(begins.encrypts(), None);
+        // It announces that it can: the command goes on beside it.
+        assert!(begins.said().0);
+        for epoch in [1, 2] {
+            again(&runs, epoch).await;
+            runs.gate(epoch).await.unwrap();
+            assert_eq!(runs.encrypts(), Some(false), "none: {none}");
+        }
+        if none {
+            continue;
+        }
+        // Beside a live node that sees the same line it begins.
+        let beside = app.node();
+        beside.marked_in_floor();
+        let same = line(0, 0, Use::Unused);
+        beside.ask_peers(Box::new(move || vec![(same, "runs".to_owned())]));
+        beside.gate(1).await.unwrap();
+        assert_eq!(beside.encrypts(), Some(false));
+
+        app.advance(same, line(0, 0, Use::Sealed)).await;
+        for node in [&runs, &begins, &beside] {
+            again(node, 2).await;
+            node.gate(2).await.unwrap();
+            assert_eq!(node.encrypts(), Some(true));
+        }
+    }
 }
 
 /// Without LIST alone, on a bucket that says all the same that `current` is
@@ -1102,14 +1219,17 @@ async fn a_restore_opens_what_its_app_may_hold_and_nothing_else() {
     again(&node, 1).await;
     assert_eq!(app.open(&node, 1, &object).await.unwrap(), PLAIN_FILE);
     let opened = app.open(&node, 1, &plain).await;
-    assert!(matches!(opened, Err(NotOpened::Corrupt(_))), "{opened:?}");
+    assert!(
+        matches!(opened, Err(NotOpened::TakenNoMore(_))),
+        "{opened:?}"
+    );
 
     app.keys.rotate(app.secrets(), 0).await.unwrap();
     app.advance(line(1, 0, Use::SealedOnly), line(1, 1, Use::SealedOnly))
         .await;
     again(&node, 1).await;
     let opened = app.open(&node, 1, &object).await;
-    assert!(matches!(&opened, Err(NotOpened::Corrupt(why)) if why.contains("none below 1")));
+    assert!(matches!(&opened, Err(NotOpened::TakenNoMore(why)) if why.contains("none below 1")));
 }
 
 /// A node that starts, or runs, while a key is drawn: an object sealed under
@@ -1235,6 +1355,7 @@ async fn a_read_has_time_for_each_request_it_makes() {
         on: true,
         serves: true,
         stale_after: STALE,
+        ..SealingConfig::default()
     });
     node.gate(1).await.unwrap();
     assert_eq!(app.asked().len(), 6);
@@ -1245,6 +1366,7 @@ async fn a_read_has_time_for_each_request_it_makes() {
         on: true,
         serves: true,
         stale_after: STALE,
+        ..SealingConfig::default()
     });
     let started = Instant::now();
     let all = futures_util::future::join_all((0..20).map(|_| node.gate(1))).await;
@@ -1349,7 +1471,7 @@ async fn what_a_witness_held_is_opened_and_does_not_count_in_the_bucket() {
         };
         assert!(why.starts_with("the witness's copy of wal: "), "{why}");
         let stored = node.open_stored(|| app.name("wal"), &path, held, LIMIT);
-        assert!(matches!(stored.await, Err(NotOpened::Corrupt(_))));
+        assert!(matches!(stored.await, Err(NotOpened::TakenNoMore(_))));
         assert!(!node.blocked());
     }
     // A node that thinks the app plain learns otherwise from the tail.

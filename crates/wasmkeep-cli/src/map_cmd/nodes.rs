@@ -9,7 +9,7 @@ use wasmkeep_cluster::membership::{self, NodeInfo};
 use wasmkeep_cluster::node_lease::NodeState;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::state_root::StateRoot;
-use wasmkeep_server::asks::{self, Answer, Ask, Call, Called};
+use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried, Terms};
 
 use super::wire;
 
@@ -141,6 +141,8 @@ pub(super) struct Asked<'a> {
     /// leaves their places in the commands that it advises.
     pub(super) app: &'a str,
     pub(super) bucket: &'a str,
+    /// Encrypts what is asked, if the app is.
+    pub(super) asker: &'a Asker,
 }
 
 impl Asked<'_> {
@@ -171,14 +173,15 @@ impl Asked<'_> {
             }
         };
         let said = match answered.values().find_map(|a| a.called.as_ref()) {
-            Some(Called::Answered(200, body)) => wire::Answer::decode(body)
+            Some(Carried::Sealed(_)) => Err("its answer was left as it came".into()),
+            Some(Carried::Plain(Called::Answered(200, body))) => wire::Answer::decode(body)
                 .map(|answer| self.filled(answer))
                 .ok_or_else(|| "the operator's answer is not one that this version reads".into()),
-            Some(Called::Answered(status, body)) => {
+            Some(Carried::Plain(Called::Answered(status, body))) => {
                 let why = String::from_utf8_lossy(body);
                 Err(format!("the operator answered {status}: {}", why.trim()))
             }
-            Some(Called::Failed(why)) => Err(why.clone()),
+            Some(Carried::Plain(Called::Failed(why))) => Err(why.clone()),
             None if answered.is_empty() => Err("no node answered".into()),
             None if answered.values().any(|a| a.deploy > deploy) => {
                 Err("another version was deployed meanwhile: run this again".into())
@@ -211,17 +214,38 @@ impl Asked<'_> {
         call: Option<Call>,
         until: Instant,
     ) -> anyhow::Result<Answers> {
+        let key = asks::key(self.root, &control::new_ordered_request_id());
+        let terms = Terms {
+            deploy,
+            within_ms: u64::try_from(CLAIM_WITHIN.as_millis())?,
+        };
+        let call = match call {
+            None => None,
+            // Before anything is written.
+            Some(call) => {
+                let carried = self.asker.carry(&key, call, terms).await;
+                Some(carried.map_err(anyhow::Error::msg)?)
+            }
+        };
         let ask = Ask {
             run: self.run.clone(),
             deploy,
-            within_ms: u64::try_from(CLAIM_WITHIN.as_millis())?,
+            within_ms: terms.within_ms,
             held: held.to_vec(),
             call,
         };
-        let key = asks::key(self.root, &control::new_ordered_request_id());
         let answered = self.answers(nodes, &key, &ask, until).await;
         self.forget(&key).await;
-        answered
+        let mut answered = answered?;
+        if let Some(asked) = &ask.call {
+            for (node, answer) in &mut answered {
+                if let Some(called) = answer.called.take() {
+                    let called = self.asker.read(&key, node, asked, called).await;
+                    answer.called = Some(Carried::Plain(called));
+                }
+            }
+        }
+        Ok(answered)
     }
 
     async fn answers(

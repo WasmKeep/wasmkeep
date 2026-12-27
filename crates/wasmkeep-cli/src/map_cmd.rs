@@ -118,6 +118,7 @@ struct App {
     root: StateRoot,
     app_ref: AppRef,
     opener: Arc<wasmkeep_server::history::Opener>,
+    asker: wasmkeep_server::asks::Asker,
 }
 impl App {
     async fn open(
@@ -128,8 +129,18 @@ impl App {
         let (store, prefix) = wasmkeep_cli::open_bucket_unchecked(bucket)?;
         crate::answers_async(bucket, &store, &prefix).await?;
         crate::refuse_deleted_async(&store, &prefix, tenant, app).await?;
+        // It writes what a node of the app reads: as every command that writes, not below
+        // the app's upgrade floor.
+        let readers =
+            wasmkeep_server::apps::Readers::read(Arc::clone(&store), &prefix, tenant, app);
+        let readers = readers.await?;
+        wasmkeep_cluster::upgrade::this_minor()
+            .and_then(|this| readers.writer(this))
+            .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}. Nothing was asked"))?;
         let root = StateRoot::new(&prefix, tenant, app);
-        let opener = wasmkeep_cli::history_opener(&store, &root, secrets.load()?).await?;
+        let secrets = secrets.load()?;
+        let asker = wasmkeep_server::asks::Asker::new(&store, &root, secrets.clone());
+        let opener = wasmkeep_cli::history_opener(&store, &root, secrets).await?;
         Ok(Self {
             named: format!("{tenant}/{app}"),
             url: bucket.to_owned(),
@@ -138,6 +149,7 @@ impl App {
             store,
             root,
             opener: Arc::new(opener),
+            asker,
         })
     }
     fn bucket(&self) -> Bucket<'_> {
@@ -162,6 +174,7 @@ impl App {
             run: control::new_request_id(),
             app: &self.named,
             bucket: &self.url,
+            asker: &self.asker,
         }
     }
 }

@@ -490,3 +490,30 @@ fn an_idle_pass_from_any_snapshot_at_the_head_would_break_a_restore() {
     untouched.segments.push(late);
     assert_eq!(plan_restore(&untouched).unwrap().head(), id(2, 7));
 }
+
+/// ADR 0051, section 7: below which snapshot a holder that wrote nothing deletes.
+#[test]
+fn a_holder_deletes_below_the_snapshot_of_the_hold_right_before_its_own_alone() {
+    let before = listing(&chain(1, 1, 7, 0), &[(1, 7)]);
+    let gone = |own, generation, txid| {
+        let found = holder_collectable(&before, own, id(generation, txid));
+        found.map(|(snapshot, gone)| (snapshot, gone.len()))
+    };
+    // Its own, once it wrote; the one before it, that it restored.
+    assert_eq!(gone(1, 1, 7), Some((id(1, 7), 6)));
+    assert_eq!(gone(2, 1, 7), Some((id(1, 7), 6)));
+    // A hold was in between: its upload may still come, on (1, 6).
+    assert_eq!(gone(3, 1, 7), None);
+    // One that landed after the restore: what this hold writes next follows (1, 6).
+    assert_eq!(gone(2, 1, 6), None);
+    let (_, below) = idle_collectable(&before, 1).unwrap();
+    let mut after = without(&before, &below);
+    after.segments.push(Segment {
+        id: id(2, 7),
+        parent_generation: 1,
+    });
+    assert_eq!(
+        plan_restore(&after),
+        Err(PlanError::Missing { missing: id(1, 6) })
+    );
+}

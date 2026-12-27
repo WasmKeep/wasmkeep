@@ -7,7 +7,9 @@ be no way back. In 0.19 that command and `state rotate-key` are not in the help,
 refuse.
 
 This page is what must be true by then: rights, keys and jobs. You can prepare it now,
-with the check below. None of it changes anything today.
+with the check below. None of it changes anything today. How it goes from there, and what
+to do when something is wrong, is in
+[Encrypting an app's state, from start to end](encrypting-an-app.md).
 
 **An upgrade alone changes nothing and stops nothing.** An app that you do not encrypt
 needs none of this: a node whose credentials do not reach the data keys serves it as
@@ -67,7 +69,9 @@ each app `T/A` that you want to encrypt:
 | **Backup, `cluster verify`, the feed, `actor export`, `sql` and `history`, `inspect`** | GET and LIST on `state-keys/` | They read what opens the history |
 | **`backup restore`** into the bucket | GET, LIST and PUT | It brings the app's data keys |
 | **`actor restore`** | GET and LIST on `state-keys/` | It encrypts what it writes if the app is |
-| **Whoever encrypts an app, or changes a key** (`state seal`, `state rotate-key`, `secrets rotate-key`) | GET, LIST and PUT; DELETE for `secrets rotate-key --finish` | They write the data keys |
+| **Whoever encrypts an app, changes a key, or tries a copy of one** (`state seal`, `state rotate-key`, `state try-copy`, `secrets rotate-key`) | GET, LIST and PUT; DELETE for `secrets rotate-key --finish` | They write the data keys |
+| **Whoever gives encrypting it up** (`state give-up-sealing`) | GET and LIST, and PUT of `floor` | It takes a line off the floor. It reads all of the history (first bytes), `control/` and `nodes/` |
+| **Whoever says that the app was restored** (`state was-restored`) | GET and LIST | It writes beside the app's state: PUT of `state/T/A/was-restored` and of `apps/T/A/changed` |
 
 - **LIST is not optional.** On S3 it is `s3:ListBucket` on the *bucket*, with a
   condition on the prefix if you use one. Without it S3 answers "denied" and not "not
@@ -123,8 +127,10 @@ provider opens it.
    ```
 
    `secrets: the key opens them` says that this copy is good now. For an app without
-   secrets, compare the key id with the one that your nodes' file shows. Once the app
-   is encrypted, `wasmkeep state status --secrets-key COPY` says it for each data key.
+   secrets, compare the key id with the one that your nodes' file shows. `state seal`
+   will ask for the path of the copy, and encrypt nothing unless it opens the app's data
+   key. Once the app is encrypted, `wasmkeep state try-copy COPY` tries it again, and
+   `state status` shows when that was last done.
 3. Do it again after each change of the key, and keep the old key for as long as you
    keep a backup made under it.
 
@@ -144,6 +150,11 @@ provider opens it.
 - **Every node of the app at the release that encrypts, and the upgrade
   [finalized](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize).** The
   command refuses until then. There is no way back below that release afterwards.
+- **The app has the
+  [recorded-head format](../cluster-upgrades.md#the-recorded-head-ownership-format).**
+  `state seal` refuses without it. It is a one-way switch, made with the app's nodes
+  stopped, so do it at a time of your choice: `wasmkeep app format --app acme/shop
+  --enable`.
 - **0.19 does not serve an encrypted app**, whatever key it has: its nodes do not start
   on one, and its commands write nothing into one. They read one, and its backups, with
   the secrets key.
@@ -153,8 +164,8 @@ provider opens it.
   is one. Once `state seal` has begun on an app, an older `backup create` completes no
   backup of any app that it covers. It writes nothing wrong; it stops. Upgrade
   these first: `state seal` refuses without `--backups-are-upgraded`, by which you say
-  that every machine that runs `wasmkeep backup` for this bucket is at the release
-  that encrypts, or later. Nothing can check that for you.
+  that every machine that runs `wasmkeep backup` for this bucket is at 0.19 or later
+  and has the app's secrets key. Nothing can check that for you.
 - **A key change is finished by the version that began it**: `secrets rotate-key
   --finish` of 0.17.5 or before knows nothing of data keys
   ([why](../cluster-deploying.md#secrets-in-the-bucket)).

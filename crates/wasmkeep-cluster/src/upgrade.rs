@@ -292,6 +292,14 @@ pub const FORMATS: &[Format] = &[
         Rule::Extend,
         "what_a_restore_brought_back_is_absent_exact_or_refused",
     ),
+    // What an operator says of an earlier such restore, for the pass that seals old
+    // history again (ADR 0051). No version before has that pass, and none looks at it.
+    row(
+        crate::was_restored::HEADER,
+        STATE_SEALING_RELEASE,
+        Rule::Extend,
+        "what_an_operator_said_of_a_restore_is_exact_or_refused",
+    ),
     // The per-actor lease from before node leases (ADR 0020, section 6)
     // is no longer decoded (0.15): no node wrote one from 0.11, and its
     // last reader, `cluster markers clean`, is 0.14's. A restore in place
@@ -631,6 +639,11 @@ pub const STATE_SEALING_BUILT: bool = false;
 /// number yet, and this one is none that a release could have: whoever opens the
 /// gate puts the real one here. What a person reads says [`sealing_release`].
 pub const STATE_SEALING_RELEASE: Minor = m(0, 1000);
+
+/// The first version that backs up a sealed app and verifies such a backup, given
+/// its key: before the one that lets an app be sealed. An older `wasmkeep backup`
+/// refuses the app, and completes no backup of any other in the same run.
+pub const BACKS_UP_SEALED: Minor = m(0, 19);
 
 /// [`STATE_SEALING_RELEASE`] in words.
 #[must_use]

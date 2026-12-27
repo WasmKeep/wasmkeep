@@ -73,6 +73,14 @@ struct Seen {
     held: BTreeMap<u64, Arc<DataKey>>,
 }
 
+/// What an object that an app takes no more is, and what to do with it: for every command
+/// that meets one and does not go on without it.
+pub const TAKEN_NO_MORE: &str = "It came after `--finish` had looked: from a machine whose clock \
+                                 had stood still, or from somebody who may write to the bucket. An \
+                                 actor opens without it, or stays closed if it may hold an \
+                                 acknowledged write: a node's log says which. Copy it to a safe \
+                                 place, then move it away";
+
 /// Whether a plain file is taken: the one place that says so, from how the
 /// app stands and nothing else.
 const fn accept(current: Option<&Current>) -> Accept {
@@ -312,6 +320,8 @@ impl Opener {
             SealedError::TooLong { limit, .. } => {
                 corrupt(format!("object exceeds {limit} byte cap"))
             }
+            // Only of the live app is one refused for being plain.
+            e @ SealedError::NotSealed => corrupt(format!("{e}. {TAKEN_NO_MORE}")),
             e => corrupt(e.to_string()),
         })?;
         if later {
@@ -430,7 +440,8 @@ impl Opener {
         };
         if place == Place::Live && number < current.oldest {
             return Err(Error::Corrupt(format!(
-                "{path}: sealed under data key {number}, and the app takes none below {}",
+                "{path}: sealed under data key {number}, and the app takes none below {}. \
+                 {TAKEN_NO_MORE}",
                 current.oldest
             )));
         }

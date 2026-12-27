@@ -3,7 +3,7 @@
 //! encrypted app writes.
 //!
 //! ```text
-//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> seals=<n> lacks=<id>,<id> refused=<word> unread=<word>
+//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> seals=<n> lacks=<id>,<id> refused=<word> unread=<word> window=<seconds> idle=kept pass=<word> left=<n> stuck=<n> drawn=<ms>
 //! ```
 //!
 //! `seals=<n>` is what the end of a rotation, or of a conversion, waits for:
@@ -19,7 +19,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::node_lease::NodeState;
+mod line;
+mod quiet;
+pub mod standing;
+pub use line::{Current, Use};
+pub use quiet::{LATE_MS, LeaseSeen, NotQuiet, Quiet};
 
 /// The capability word of a node that opens and seals the history of an
 /// encrypted app, and has a secrets key to do it with. Also the first word of
@@ -29,6 +33,40 @@ pub const WORD: &str = "sealed-state";
 /// Most ids or numbers in one field: a heartbeat stays small whatever a node
 /// opened. Of the data key numbers, the highest are kept.
 pub const MOST: usize = 16;
+
+/// The word of [`SealedState::keeps_idle`].
+const KEPT: &str = "kept";
+
+/// Where a node is with sealing the app's old history again (`actor/resealing.rs` in the
+/// server crate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// It takes no part (`--no-resealing`).
+    Off,
+    /// Something older may still come from a node.
+    Waits,
+    /// It is at it.
+    Runs,
+    /// It is the one that looks at the whole history, and its last round found nothing.
+    Clean,
+}
+
+impl Pass {
+    const ALL: [Self; 4] = [Self::Off, Self::Waits, Self::Runs, Self::Clean];
+
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Waits => "waits",
+            Self::Runs => "runs",
+            Self::Clean => "clean",
+        }
+    }
+}
+
+/// What a node says that refuses the app since its floor says that it is encrypted, or was
+/// about to be, and its line that it is not ([`standing::Reason::HalfWay`]).
+pub const HALF_WAY: &str = "half-way";
 
 /// The furthest `state-keys/current` a node checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +98,20 @@ pub struct SealedState {
     /// credentials may not read `state-keys/`); `None`: it can. It does not
     /// announce [`WORD`] then, whether it serves the app or not.
     pub unread: Option<String>,
+    /// For how long the node keeps history that is not needed any more, in
+    /// seconds: how long the end of a conversion or of a rotation takes at least.
+    pub window: Option<u64>,
+    /// It keeps all of an idle actor's history (`idle=kept`).
+    pub keeps_idle: bool,
+    /// Where it is with sealing old history again; `None`: there is nothing to do.
+    pub pass: Option<Pass>,
+    /// The actors that it knows of whose old history is still there, but for the next.
+    pub left: Option<u64>,
+    /// Those that it cannot do.
+    pub stuck: Option<u64>,
+    /// When the data key that [`Self::seen`] names was drawn (Unix ms, by the clock of the
+    /// machine that did).
+    pub drawn: Option<u64>,
 }
 
 impl SealedState {
@@ -87,6 +139,24 @@ impl SealedState {
             ("lacks", ids(&self.lacks)),
             ("refused", self.refused.clone().unwrap_or_default()),
             ("unread", self.unread.clone().unwrap_or_default()),
+            (
+                "window",
+                self.window.map(|s| s.to_string()).unwrap_or_default(),
+            ),
+            ("idle", if self.keeps_idle { KEPT } else { "" }.to_owned()),
+            (
+                "pass",
+                self.pass.map(|p| p.word().to_owned()).unwrap_or_default(),
+            ),
+            ("left", self.left.map(|n| n.to_string()).unwrap_or_default()),
+            (
+                "stuck",
+                self.stuck.map(|n| n.to_string()).unwrap_or_default(),
+            ),
+            (
+                "drawn",
+                self.drawn.map(|n| n.to_string()).unwrap_or_default(),
+            ),
         ] {
             if !value.is_empty() {
                 let _ = write!(line, " {name}={value}");
@@ -114,6 +184,16 @@ impl SealedState {
                 "lacks" => out.lacks = ids(value)?,
                 "refused" => out.refused = Some(word(value)?),
                 "unread" => out.unread = Some(word(value)?),
+                "window" => out.window = Some(number(value)?),
+                // Another word is a later version's.
+                "idle" => out.keeps_idle = word(value)? == KEPT,
+                "pass" => {
+                    let word = word(value)?;
+                    out.pass = Pass::ALL.into_iter().find(|pass| pass.word() == word);
+                }
+                "left" => out.left = Some(number(value)?),
+                "stuck" => out.stuck = Some(number(value)?),
+                "drawn" => out.drawn = Some(number(value)?),
                 _ => continue,
             }
             if known.contains(&name) {
@@ -183,23 +263,6 @@ impl Writing {
     }
 }
 
-/// Whether the node whose lease object is in `state`, with `said` as its line,
-/// has nothing more to send under a number below `number`, nor in the clear, but
-/// requests already on the wire: what the end of a rotation asks of **every**
-/// node lease of the app, live or not.
-///
-/// A lease outlives its node's lapse, fenced by a takeover or not, by a day at
-/// least ([`crate::lease_removal`]), with the last thing the node said. A node
-/// that is paused, or cut off, may go on with an upload once it wakes, whatever
-/// its lease says by then: so it counts until it said that it sends nothing
-/// older, or until its lease is gone. A released lease is that of a process that
-/// ended.
-#[must_use]
-pub fn seals_from(state: Option<NodeState>, said: Option<&SealedState>, number: u64) -> bool {
-    state == Some(NodeState::Released)
-        || said.is_some_and(|said| said.seals.is_some_and(|seals| seals >= number))
-}
-
 fn seen(value: &str) -> Option<Seen> {
     let mut parts = value.split(':');
     let seen = Seen {
@@ -248,13 +311,20 @@ mod tests {
             lacks: vec!["0123456789abcdef".into()],
             refused: Some("no-key".into()),
             unread: Some("denied".into()),
+            window: Some(3600),
+            keeps_idle: true,
+            pass: Some(Pass::Runs),
+            left: Some(12),
+            stuck: Some(0),
+            drawn: Some(1_796_083_200_000),
         }
     }
 
     #[test]
     fn a_line_reads_back_and_later_fields_are_passed_over() {
         let line = "sealed-state secrets=00112233445566aa,ffeeddccbbaa9988 keys=0,3 \
-                    seen=3:1:sealed-only seals=2 lacks=0123456789abcdef refused=no-key unread=denied";
+                    seen=3:1:sealed-only seals=2 lacks=0123456789abcdef refused=no-key unread=denied \
+                    window=3600 idle=kept pass=runs left=12 stuck=0 drawn=1796083200000";
         assert_eq!(whole().line(), line);
         assert_eq!(SealedState::parse(line), Some(whole()));
         assert_eq!(
@@ -314,22 +384,6 @@ mod tests {
         assert_eq!(writing.seals(), Some(0));
         writing.end(held);
         assert_eq!(writing.seals(), Some(1));
-    }
-
-    #[test]
-    fn a_node_counts_until_it_said_so_or_stopped() {
-        let said = |seals| SealedState {
-            seals,
-            ..SealedState::default()
-        };
-        for state in [NodeState::Live, NodeState::Fenced] {
-            assert!(seals_from(Some(state), Some(&said(Some(2))), 2));
-            assert!(!seals_from(Some(state), Some(&said(Some(1))), 2));
-            assert!(!seals_from(Some(state), Some(&said(None)), 0));
-            assert!(!seals_from(Some(state), None, 0));
-        }
-        assert!(seals_from(Some(NodeState::Released), None, 2));
-        assert!(!seals_from(None, None, 0));
     }
 
     /// However many keys a node opened, its line stays small, and names the

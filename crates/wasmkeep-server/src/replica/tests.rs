@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)] // test code
 
 mod batched;
+mod left_out;
 mod one_reader;
 mod peer;
 mod sealed;
@@ -2068,7 +2069,7 @@ fn at_head_of(r: &Replica, pages: u32) -> Changes {
 async fn an_idle_snapshot_needs_the_heads_writer_with_nothing_in_flight() {
     let skipped = async |r: &mut Replica, all: Changes| {
         let was = untouched(r);
-        let started = r.start_idle_snapshot(all).await;
+        let started = r.start_idle_snapshot(all, Asked::AtRest, None).await;
         let skip = started.err().expect("no idle snapshot");
         assert!(r.failed().is_none(), "{skip:?}: replication goes on");
         assert_eq!(untouched(r), was, "{skip:?}");
@@ -2104,24 +2105,33 @@ async fn an_idle_snapshot_needs_the_heads_writer_with_nothing_in_flight() {
     let large = at_head_of(&r, 513);
     assert_eq!(skipped(&mut r, large).await, IdleSkip::BelowThreshold);
     r.since_snapshot = 1;
-    assert!(r.idle_snapshot_wanted(512 * 512).is_ok());
+    assert!(r.idle_snapshot_wanted(512 * 512, Asked::AtRest).is_ok());
     r.since_snapshot = IDLE_SNAPSHOT_EVERY;
-    assert!(r.idle_snapshot_wanted(IDLE_SNAPSHOT_MAX_BYTES).is_ok());
+    assert!(
+        r.idle_snapshot_wanted(IDLE_SNAPSHOT_MAX_BYTES, Asked::AtRest)
+            .is_ok()
+    );
     // Above the cap: never, however much was written.
     assert_eq!(
-        r.idle_snapshot_wanted(IDLE_SNAPSHOT_MAX_BYTES + 1),
+        r.idle_snapshot_wanted(IDLE_SNAPSHOT_MAX_BYTES + 1, Asked::AtRest),
         Err(IdleSkip::TooLarge)
     );
     // While a failed periodic snapshot's wait runs: the bucket refuses
     // snapshots; by segments, then by time.
     r.snapshot_failures = 1;
     r.snapshot_retry_at = IDLE_SNAPSHOT_EVERY + 1;
-    assert_eq!(r.idle_snapshot_wanted(512), Err(IdleSkip::BackingOff));
+    assert_eq!(
+        r.idle_snapshot_wanted(512, Asked::AtRest),
+        Err(IdleSkip::BackingOff)
+    );
     r.snapshot_retry_at = 0;
     r.snapshot_retry_after = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    assert_eq!(r.idle_snapshot_wanted(512), Err(IdleSkip::BackingOff));
+    assert_eq!(
+        r.idle_snapshot_wanted(512, Asked::AtRest),
+        Err(IdleSkip::BackingOff)
+    );
     r.snapshot_retry_after = tokio::time::Instant::now();
-    assert!(r.idle_snapshot_wanted(512).is_ok());
+    assert!(r.idle_snapshot_wanted(512, Asked::AtRest).is_ok());
     r.snapshot_failures = 0;
     // An upload a cut step left, ended since: taken in by the check,
     // not counted as uploading for good.
@@ -2131,15 +2141,18 @@ async fn an_idle_snapshot_needs_the_heads_writer_with_nothing_in_flight() {
         bytes: 0,
         settled,
     });
-    assert_eq!(r.idle_snapshot_wanted(512), Err(IdleSkip::Uploading));
+    assert_eq!(
+        r.idle_snapshot_wanted(512, Asked::AtRest),
+        Err(IdleSkip::Uploading)
+    );
     outcome.send_replace(Some(PeriodicOutcome::Failed));
-    assert!(r.idle_snapshot_wanted(512).is_ok());
+    assert!(r.idle_snapshot_wanted(512, Asked::AtRest).is_ok());
     assert!(r.batched.periodic.is_none());
     // A database that is not the head's: refused, and replication
     // stops, as for any snapshot labelled at the head.
     let mut wrong = at_head(&r);
     wrong.post_apply = DbChecksum::from_value(99);
-    let refused = r.start_idle_snapshot(wrong).await;
+    let refused = r.start_idle_snapshot(wrong, Asked::AtRest, None).await;
     assert!(
         matches!(&refused, Err(IdleSkip::Refused(_))),
         "{:?}",
@@ -2165,7 +2178,10 @@ async fn an_idle_snapshot_leaves_the_periodic_schedule_as_it_was() {
         .fail_next
         .store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
     let failed = idle_snapshots_counted("failed");
-    let job = r.start_idle_snapshot(at_head(&r)).await.unwrap();
+    let job = r
+        .start_idle_snapshot(at_head(&r), Asked::AtRest, None)
+        .await
+        .unwrap();
     assert_eq!(job.position(), r.head());
     assert_eq!(untouched(&r), was, "starting is no failed try");
     assert_eq!(job.run().await, PeriodicOutcome::Failed);
@@ -2183,7 +2199,10 @@ async fn an_idle_snapshot_leaves_the_periodic_schedule_as_it_was() {
         .fail_next
         .store(0, std::sync::atomic::Ordering::SeqCst);
     let created = idle_snapshots_counted("created");
-    let job = r.start_idle_snapshot(at_head(&r)).await.unwrap();
+    let job = r
+        .start_idle_snapshot(at_head(&r), Asked::AtRest, None)
+        .await
+        .unwrap();
     assert_eq!(job.run().await, PeriodicOutcome::Created);
     r.settle_periodic();
     assert_eq!(
@@ -2203,18 +2222,26 @@ async fn an_idle_snapshot_already_at_the_head_is_not_uploaded_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut r = replica(dir.path()).await;
     r.since_snapshot = 3;
-    let job = r.start_idle_snapshot(at_head(&r)).await.unwrap();
+    let job = r
+        .start_idle_snapshot(at_head(&r), Asked::AtRest, None)
+        .await
+        .unwrap();
     assert_eq!(job.run().await, PeriodicOutcome::Created);
     r.settle_periodic();
     assert_eq!(
-        r.start_idle_snapshot(at_head(&r)).await.err(),
+        r.start_idle_snapshot(at_head(&r), Asked::AtRest, None)
+            .await
+            .err(),
         Some(IdleSkip::AtHead)
     );
     // The count says otherwise (it landed after its hold gave it up):
     // the conditional create finds it, and it counts as there.
     r.since_snapshot = 3;
     let existed = idle_snapshots_counted("existed");
-    let job = r.start_idle_snapshot(at_head(&r)).await.unwrap();
+    let job = r
+        .start_idle_snapshot(at_head(&r), Asked::AtRest, None)
+        .await
+        .unwrap();
     assert_eq!(job.run().await, PeriodicOutcome::Existed);
     assert!(idle_snapshots_counted("existed") > existed);
     r.settle_periodic();
@@ -2233,7 +2260,10 @@ async fn a_cancelled_idle_step_leaves_a_flight_a_following_reset_waits_for() {
     let dir = tempfile::tempdir().unwrap();
     let (mut r, store) = faulty(dir.path(), 1, 0).await;
     r.since_snapshot = 2;
-    let job = r.start_idle_snapshot(at_head(&r)).await.unwrap();
+    let job = r
+        .start_idle_snapshot(at_head(&r), Asked::AtRest, None)
+        .await
+        .unwrap();
     let settled = r.periodic_upload_settled().expect("a flight");
     // The step is dropped (a job arrived); the upload's own task goes on.
     let upload = tokio::spawn(job.run());

@@ -468,7 +468,27 @@ pub async fn pending_restores<K: Keys>(
     class: &str,
 ) -> Result<BTreeSet<String>, BucketError> {
     let folder = format!("{}/", root.key(Family::Restores, class));
-    let listed = keys.list_keys(&folder).await?;
+    let pending = pending_under(keys, &folder).await?;
+    Ok(pending.into_iter().map(|request| request.name).collect())
+}
+
+/// The actors of `root`'s app for which a restore request is pending
+/// ([`pending_restores`]), each as its class and its name.
+///
+/// # Errors
+///
+/// The listing's.
+pub async fn app_pending_restores<K: Keys>(
+    keys: &K,
+    root: &StateRoot,
+) -> Result<BTreeSet<(String, String)>, BucketError> {
+    let folder = format!("{}/", root.base(Family::Restores));
+    let pending = pending_under(keys, &folder).await?.into_iter();
+    Ok(pending.map(|one| (one.class, one.name)).collect())
+}
+
+async fn pending_under<K: Keys>(keys: &K, folder: &str) -> Result<Vec<RestoreIntent>, BucketError> {
+    let listed = keys.list_keys(folder).await?;
     let there: BTreeSet<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
     let pending = listed.iter().filter(|(key, _)| {
         let ended = |outcome: &&str| there.contains(format!("{key}.{outcome}").as_str());
@@ -476,8 +496,31 @@ pub async fn pending_restores<K: Keys>(
     });
     Ok(pending
         .filter_map(|(key, at)| parse_restore(key.strip_prefix(STATE_PREFIX)?, *at))
-        .map(|request| request.name)
         .collect())
+}
+
+/// Whether a restore request of the actor `class`/`name` is pending
+/// ([`pending_restores`]).
+///
+/// # Errors
+///
+/// The listing's.
+pub async fn restore_pending<K: Keys>(
+    keys: &K,
+    root: &StateRoot,
+    class: &str,
+    name: &str,
+) -> Result<bool, BucketError> {
+    let folder = restore_key(root, class, name, "");
+    let listed = keys.list_keys(&folder).await?;
+    let ended = |key: &str| {
+        let outcome = |o: &&str| listed.iter().any(|(k, _)| *k == format!("{key}.{o}"));
+        RESTORE_OUTCOMES.iter().any(outcome)
+    };
+    Ok(listed.iter().any(|(key, at)| {
+        let request = key.strip_prefix(STATE_PREFIX);
+        request.is_some_and(|key| parse_restore(key, *at).is_some()) && !ended(key)
+    }))
 }
 
 fn restore_key(root: &StateRoot, class: &str, name: &str, id: &str) -> String {

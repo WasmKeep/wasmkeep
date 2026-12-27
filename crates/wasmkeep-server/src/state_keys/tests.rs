@@ -8,8 +8,10 @@ use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, P
 
 use super::*;
 
+mod asks;
 mod carry;
 mod commands;
+mod finish;
 
 type Stream<T> = futures_util::stream::BoxStream<'static, object_store::Result<T>>;
 
@@ -153,7 +155,11 @@ impl ObjectStore for Bucket {
                     || at.as_ref() == format!("{FOLDER}/current")
                     || at.as_ref() == FLOOR
             }
-            PutMode::Overwrite => at.as_ref() == "prod/apps/acme/shop/changed",
+            PutMode::Overwrite => {
+                // Its date is all that it says.
+                let tried = format!("{FOLDER}-tried/");
+                at.as_ref() == "prod/apps/acme/shop/changed" || at.as_ref().starts_with(&tried)
+            }
         };
         if !allowed {
             self.note(format!("{:?} of {at}", options.mode));
@@ -525,7 +531,7 @@ async fn a_rotation_adds_a_number_and_keeps_the_ones_before() {
     check(&bucket, &keys, &given, "rotations").await;
 }
 
-fn current(number: u64, oldest: u64, used: Use) -> Current {
+const fn current(number: u64, oldest: u64, used: Use) -> Current {
     Current {
         number,
         oldest,
@@ -672,13 +678,13 @@ async fn an_altered_current_is_refused() {
             .into_bytes(),
         text.replace("0000000000000000", "0000000000000001")
             .into_bytes(),
-        format!("{} \n", stands.text()).into_bytes(),
+        format!("{} \n", stands.shown()).into_bytes(),
         // Another place's, and one made with the key of another number.
         line(&Place::new("elsewhere", "acme", "shop"), &key),
         line(&Place::new("prod", "acme", "blog"), &key),
         line(&place(), &app.read(&keys, 0).await.unwrap()),
     ];
-    for at in stands.text().len() + 1..now.len() - 1 {
+    for at in stands.shown().len() + 1..now.len() - 1 {
         let mut altered = now.clone();
         altered[at] = if altered[at] == b'0' { b'1' } else { b'0' };
         forged.push(altered);

@@ -4,16 +4,27 @@
 //! who rotates again and again and raises the oldest number accepted. Now and
 //! then nobody asks for the actor, or another one begins in its place.
 //!
-//! Real: what a node says it seals under (`sealed_state::Writing`), and what
-//! the operator asks of every node lease (`sealed_state::seals_from`). Modelled:
+//! Real: what a node says it seals under (`sealed_state::Writing`), and when
+//! nothing older can come from any node lease (`sealed_state::Quiet`). Modelled:
 //! the bucket, the leases, the uploads, the witness, the pass that seals old
 //! history again.
 //!
 //! Uploads take from a second to longer than any wait of the operator's; their
 //! first try may land unanswered, and they are sent again with the same bytes.
-//! Nodes stop (crash, or a clean stop), start again, and are paused: a paused
-//! node's lease lapses and another takes the actor over, and once it wakes its
-//! HTTP client goes on with the request it was making, whatever its lease says.
+//! Nodes stop (crash, or a clean stop), start again, and are paused. Once its lease
+//! is over a node sends nothing more, but what had left it by then may land for two
+//! minutes. Another takes the actor over meanwhile. Now and then the witness is lost,
+//! and only the owner that gave the actor up has kept what it held: that one brings it
+//! home. A node that comes back says what it said before in its first heartbeat, and
+//! reads the line before it takes anything.
+//!
+//! The pass that seals old history again writes a segment and a snapshot, and deletes
+//! what lies below a retention window later: under that hold, or under the next if it
+//! wrote nothing, and otherwise it writes once more. An actor that was deleted it
+//! deletes once more, or that one would count as living from then on.
+//!
+//! Now and then the whole app is put back as a backup had it, objects in the clear or
+//! under old numbers and deleted actors included, and a rotation follows.
 //!
 //! - Nothing lands under a number below the oldest accepted, or in the clear
 //!   once only sealed objects are.
@@ -29,15 +40,25 @@
 //!   a witness's sweep does not drop the bytes it holds because the late object has
 //!   the same: caught if it does.
 //!
-//! Not modelled: a paused process whose node id another process took meanwhile.
-//! Its lease object is replaced, and nothing remembers it (ADR 0051, section 7).
+//! - A machine whose clock stood still sends one small upload after it wakes, under
+//!   whatever number, and tells its client that it is kept, as long as nobody took the
+//!   actor over. The restore leaves out what the app takes no more, by the rule of the
+//!   real one (`local_heads::may_be_needed`), and only if the rest is whole: the actor
+//!   opens without it, or stays closed where a write that was acknowledged is in it. None
+//!   goes without a word. That the pass took the actor over before the end of the
+//!   rotation makes such an object the last of its history hardly ever: only of an actor
+//!   that had nothing else in the bucket yet. A restore that opens all the same is caught.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use wasmkeep_cluster::lease::LeaseConfig;
+use wasmkeep_cluster::local_heads::{Requirement, may_be_needed};
 use wasmkeep_cluster::node_lease::NodeState;
-use wasmkeep_cluster::sealed_state::{SealedState, Writing, seals_from};
+use wasmkeep_cluster::recorded_head::{Completeness, Position};
+use wasmkeep_cluster::replication::SegmentId;
+use wasmkeep_cluster::sealed_state::{LATE_MS, LeaseSeen, Quiet, SealedState, Writing};
 use wasmkeep_sim::rng::Rng;
 
 fn seeds() -> u64 {
@@ -49,8 +70,10 @@ fn seeds() -> u64 {
 
 /// Seconds. A lease lapses after this without a renewal.
 const LEASE: u64 = 15;
-/// The longest a request that was given up may still land.
-const LATE: u64 = 40;
+/// The longest that what had left a process may still land.
+const LATE: u64 = LATE_MS / 1_000;
+/// The retention window.
+const WINDOW: u64 = 120;
 /// How long a run goes on.
 const RUN: u64 = 6_000;
 
@@ -58,6 +81,7 @@ const LANDED_BELOW: &str = "an object landed that the app takes no more";
 const LOST: &str = "an acknowledged write is gone";
 const UNREADABLE: &str = "an acknowledged write cannot be read";
 const CONFLICT: &str = "an upload took its own object for another's";
+const LIVES: &str = "a deleted actor counts as living";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mutation {
@@ -75,6 +99,28 @@ enum Mutation {
     LiveOnlySweepingBytes,
     /// Each attempt seals again.
     SealsEachAttempt,
+    /// The pass writes a deleted actor as any other.
+    WritesOverADelete,
+    /// Not a mutant: a machine whose clock stood still while it was paused.
+    ClockStoodStill,
+    /// That machine, and a restore that leaves out whatever the app takes no more.
+    ClockStoodStillAndAllIsLeftOut,
+}
+
+impl Mutation {
+    fn clock_stands_still(self) -> bool {
+        matches!(
+            self,
+            Self::ClockStoodStill | Self::ClockStoodStillAndAllIsLeftOut
+        )
+    }
+}
+
+impl Key {
+    fn id(self) -> SegmentId {
+        let (Self::Segment { txid, generation } | Self::Snapshot { txid, generation }) = self;
+        SegmentId { generation, txid }
+    }
 }
 
 /// An object, as far as this model tells them apart: by its sealing.
@@ -119,8 +165,24 @@ struct Node {
     writing: Writing,
     read: Option<u64>,
     uploads: Vec<Upload>,
-    /// Its lease object: its state, and what it said last.
-    object: Option<(NodeState, Option<SealedState>)>,
+    /// Its lease object: its state, what it said last, when it was written, and by
+    /// which of its processes.
+    object: Option<LeaseObject>,
+    process: u64,
+}
+
+#[derive(Debug, Clone)]
+struct LeaseObject {
+    state: NodeState,
+    said: SealedState,
+    written: u64,
+    process: String,
+}
+
+impl LeaseObject {
+    fn end(&mut self, state: NodeState, now: u64) {
+        (self.state, self.written) = (state, now);
+    }
 }
 
 /// The actor's ownership record.
@@ -130,16 +192,29 @@ struct Record {
     generation: u64,
     /// The tenure whose writes a witness may hold.
     witness: Option<u64>,
+    /// Where the acknowledged writes of a hold ended.
+    head: Option<Requirement>,
+}
+
+/// What a backup of the app has.
+#[derive(Debug, Clone)]
+struct Backup {
+    bucket: BTreeMap<Key, Object>,
+    acknowledged: BTreeSet<u64>,
+    head: u64,
+    deleted: Option<u64>,
+    oldest: Option<u64>,
 }
 
 /// Where a rotation, or the conversion, is.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Step {
     Idle,
-    /// `current` moved: until every node seals under it.
-    Waiting,
-    /// They did, at this time.
-    Reported(u64),
+    /// `current` moved: until nothing older can come from any node. Looked at again
+    /// at that time.
+    Waiting(Quiet, u64),
+    /// So it is.
+    Reported,
 }
 
 struct World {
@@ -153,8 +228,19 @@ struct World {
     on_the_wire: Vec<(u64, Key, Object)>,
     /// What the witness holds, by tenure and transaction.
     witness: BTreeMap<(u64, u64), Object>,
+    /// Whose tenure that is.
+    owner: Option<usize>,
+    /// It does not open, until its operator has put that right: not in this run.
+    closed: bool,
+    /// The witness is lost: what it held is with that owner alone.
+    witness_lost: bool,
+    /// When each object landed.
+    landed: BTreeMap<Key, u64>,
     acknowledged: BTreeSet<u64>,
     head: u64,
+    /// The delete that the actor ended with, where nothing was written since.
+    deleted: Option<u64>,
+    backup: Option<Backup>,
     sealings: u64,
     /// `state-keys/current`: `None` until the app is sealed.
     line: Option<u64>,
@@ -177,14 +263,28 @@ struct Outcome {
     takeovers: usize,
     tails: usize,
     pauses: usize,
-    /// Uploads that a paused node went on with, over a rotation's end.
-    across: usize,
+    /// Rotations that ended over a node that had said nothing.
+    silent: usize,
     late: usize,
     resent: usize,
     held_back: usize,
     actors: usize,
     /// Tails that the app would not have taken as they were.
     rescued: usize,
+    /// Of those, brought home by the owner that had kept them.
+    kept: usize,
+    /// First heartbeats of a node that came back and said an older number.
+    older: usize,
+    /// Collections that waited for the window, and those by the hold after.
+    waited: usize,
+    by_the_next: usize,
+    /// Deleted actors that the pass deleted once more, and restores of the whole app that
+    /// brought a deleted one back.
+    deleted_again: usize,
+    brought_back: usize,
+    /// Restores that left an object out, and actors that did not open for one.
+    left_out: usize,
+    closed: usize,
 }
 
 impl World {
@@ -203,8 +303,14 @@ impl World {
             bucket: BTreeMap::new(),
             on_the_wire: Vec::new(),
             witness: BTreeMap::new(),
+            owner: None,
+            closed: false,
+            witness_lost: false,
+            landed: BTreeMap::new(),
             acknowledged: BTreeSet::new(),
             head: 0,
+            deleted: None,
+            backup: None,
             sealings: 0,
             line: None,
             oldest: None,
@@ -271,12 +377,39 @@ impl World {
             self.violate(LANDED_BELOW);
         }
         self.bucket.insert(key, object);
+        self.landed.insert(key, self.now);
         true
+    }
+
+    /// The lease under which `node` began its uploads is over: asked each time a
+    /// request goes on, all of them are given up.
+    fn give_up(&mut self, node: usize) {
+        let uploads = std::mem::take(&mut self.nodes[node].uploads);
+        if self.mutation.clock_stands_still() {
+            let small = |upload: &&Upload| matches!(upload.key, Key::Segment { .. });
+            if let Some(upload) = uploads.iter().filter(small).min_by_key(|u| u.key) {
+                let landed = self.land(upload.key, upload.object);
+                // By its own clock its lease is valid: it says that the write is kept. If
+                // another took the actor over, it is on no line that anybody reads: the
+                // limit of every lease, sealed or not.
+                let holds =
+                    self.record.holder == Some(node) && self.record.generation == upload.generation;
+                if landed && holds {
+                    self.acknowledged.insert(upload.key.id().txid);
+                }
+            }
+        }
+        for upload in uploads {
+            self.nodes[node].writing.end(upload.object.under);
+        }
     }
 
     fn uploads(&mut self, node: usize) {
         if !self.nodes[node].running || self.nodes[node].paused_until > self.now {
             return;
+        }
+        if !self.valid(node) {
+            return self.give_up(node);
         }
         let mut left = Vec::new();
         for mut upload in std::mem::take(&mut self.nodes[node].uploads) {
@@ -284,7 +417,6 @@ impl World {
                 left.push(upload);
                 continue;
             }
-            // Whatever the lease says: the client had begun.
             let ours = self.land(upload.key, upload.object);
             if upload.unanswered {
                 upload.unanswered = false;
@@ -367,12 +499,17 @@ impl World {
         let n = &mut self.nodes[node];
         // An epoch that begins reads the line before anything is acquired.
         let begins = now >= n.renewed + LEASE;
+        let before = n.writing.seals();
         if (n.reads_at <= now || begins) && n.read != line {
             n.read = line;
             n.writing.set(line);
         }
         let seals = if self.mutation == Mutation::SaysWhatItRead {
             n.read
+        } else if begins {
+            // Its first heartbeat goes out before it reads.
+            self.out.older += usize::from(before < line);
+            before
         } else {
             n.writing.seals()
         };
@@ -381,20 +518,32 @@ impl World {
             ..SealedState::default()
         };
         n.renewed = now;
-        n.object = Some((NodeState::Live, Some(said)));
+        n.object = Some(LeaseObject {
+            state: NodeState::Live,
+            said,
+            written: now,
+            process: n.process.to_string(),
+        });
     }
 
     /// `node` takes the actor: from nobody, or from a holder whose lease lapsed,
     /// which it fences.
     fn take(&mut self, node: usize) {
+        if self.closed {
+            return;
+        }
+        if self.witness_lost && self.owner != Some(node) {
+            return;
+        }
         let from = self.record.holder;
         if let Some(from) = from {
             if from == node || self.valid(from) || self.now < self.nodes[from].renewed + LEASE {
                 return;
             }
             self.out.takeovers += 1;
-            if let Some((state, _)) = &mut self.nodes[from].object {
-                *state = NodeState::Fenced;
+            let now = self.now;
+            if let Some(object) = &mut self.nodes[from].object {
+                object.end(NodeState::Fenced, now);
             }
         }
         if let Some(tenure) = self.record.witness {
@@ -407,7 +556,9 @@ impl World {
             for (txid, mut object) in held {
                 // Under the number that this node reads, which may be behind.
                 let read = self.nodes[node].read;
-                self.out.rescued += usize::from(!self.takes(object.under));
+                let rescued = usize::from(!self.takes(object.under));
+                self.out.rescued += rescued;
+                self.out.kept += rescued * usize::from(self.witness_lost);
                 if object.under != read && self.mutation != Mutation::TailAsItIs {
                     self.sealings += 1;
                     object = Object {
@@ -437,23 +588,109 @@ impl World {
             self.witness
                 .retain(|(generation, _), _| *generation != tenure);
         }
+        self.witness_lost = false;
+        // After a crash the recorded head is that of the hold before.
+        let crashed = from.is_some();
+        let floor = self.record.head.map(|head| Requirement {
+            completeness: if crashed {
+                Completeness::LowerBound
+            } else {
+                head.completeness
+            },
+            ..head
+        });
+        if !self.opens(floor) {
+            return;
+        }
         // The restore lists what landed since.
         let listed = self.bucket.iter().filter(|(_, o)| self.takes(o.under));
-        let last = listed.map(|(key, _)| match key {
-            Key::Segment { txid, .. } | Key::Snapshot { txid, .. } => *txid,
-        });
+        let last = listed.map(|(key, _)| key.id().txid);
         self.head = self.head.max(last.max().unwrap_or(0));
         self.record = Record {
             holder: Some(node),
             generation: self.record.generation + 1,
             witness: None,
+            head: floor.map(|head| Requirement {
+                completeness: Completeness::LowerBound,
+                ..head
+            }),
         };
         self.check();
+    }
+
+    /// Whether the actor's history opens: without what the app takes no more, if the rest is
+    /// whole and none of that may hold an acknowledged write.
+    fn opens(&mut self, floor: Option<Requirement>) -> bool {
+        let of = |taken: bool| -> Vec<Key> {
+            let objects = self.bucket.iter();
+            let objects = objects.filter(|(_, o)| self.takes(o.under) == taken);
+            objects.map(|(key, _)| *key).collect()
+        };
+        let (left, rest) = (of(false), of(true));
+        if left.is_empty() {
+            return true;
+        }
+        let ids: Vec<SegmentId> = left.iter().map(|key| key.id()).collect();
+        let head = rest.iter().map(|key| key.id());
+        let head = head.max_by_key(|id| (id.generation, id.txid));
+        // What the same hold wrote after it was built on it, unless a snapshot covers both.
+        let gap = left.iter().any(|key| {
+            let id = key.id();
+            let segment = matches!(key, Key::Segment { .. });
+            let after = |key: &Key| match key {
+                Key::Segment { txid, generation } => {
+                    *generation == id.generation && *txid > id.txid
+                }
+                Key::Snapshot { .. } => false,
+            };
+            let covers = |key: &Key| match key {
+                Key::Snapshot { txid, .. } => *txid >= id.txid,
+                Key::Segment { .. } => key.id() == id,
+            };
+            segment && rest.iter().any(after) && !rest.iter().any(covers)
+        });
+        let recorded = floor.map(|floor| floor.head);
+        let reaches = match recorded {
+            Some(Position::Known { txid, .. }) => rest.iter().any(|key| key.id().txid >= txid),
+            _ => true,
+        };
+        let opens =
+            head.is_some_and(|head| reaches && !gap && !may_be_needed(&ids, head, floor.as_ref()));
+        if opens || self.mutation == Mutation::ClockStoodStillAndAllIsLeftOut {
+            self.out.left_out += 1;
+            return true;
+        }
+        self.closed = true;
+        self.out.closed += 1;
+        false
+    }
+
+    /// Ends a hold that has nothing on its way: the record says where it ended.
+    fn release(&mut self) {
+        let ids = self.bucket.iter().filter(|(_, o)| self.takes(o.under));
+        let ids = ids
+            .map(|(key, _)| key.id())
+            .filter(|id| id.txid == self.head);
+        let last = ids.max_by_key(|id| id.generation);
+        self.record.head = last.map(|id| Requirement {
+            head: Position::Known {
+                generation: id.generation,
+                txid: id.txid,
+                checksum: 0,
+            },
+            set_at: self.record.generation,
+            completeness: Completeness::Complete,
+        });
+        self.record.holder = None;
     }
 
     /// Every acknowledged write, wherever it is.
     fn check(&mut self) {
         let mut violation = None;
+        // It is there, and the actor waits for its operator.
+        if self.closed {
+            return;
+        }
         for txid in &self.acknowledged {
             let covering = self.bucket.iter().filter(|(key, _)| match key {
                 Key::Segment { txid: at, .. } => at == txid,
@@ -477,9 +714,58 @@ impl World {
         if let Some(violation) = violation {
             self.violate(violation);
         }
+        if self.deleted.is_some_and(|at| at != self.head) {
+            self.violate(LIVES);
+        }
+    }
+
+    /// Nothing of the actor is on its way, nor with a witness.
+    fn at_rest(&self) -> bool {
+        let mut nodes = self.nodes.iter();
+        nodes.all(|node| node.uploads.is_empty())
+            && self.on_the_wire.is_empty()
+            && self.witness.is_empty()
+    }
+
+    /// The holder records that the actor is deleted, under the number that it reads: a
+    /// segment and a snapshot of nothing. All before it goes at once.
+    fn delete(&mut self, node: usize) {
+        let (txid, generation) = (self.head + 1, self.record.generation);
+        self.sealings += 1;
+        let object = Object {
+            under: self.nodes[node].read,
+            sealing: self.sealings,
+        };
+        self.land(Key::Segment { txid, generation }, object);
+        self.land(Key::Snapshot { txid, generation }, object);
+        self.acknowledged = [txid].into();
+        self.head = txid;
+        self.deleted = Some(txid);
+        self.collect(txid, generation);
+    }
+
+    /// The whole app as a backup had it: the nodes serve it no more, and what they sent
+    /// has landed or never will.
+    fn restore(&mut self) {
+        let Some(backup) = self.backup.clone().filter(|_| self.at_rest()) else {
+            return;
+        };
+        self.closed = false;
+        self.landed = backup.bucket.keys().map(|key| (*key, self.now)).collect();
+        self.bucket = backup.bucket;
+        self.acknowledged = backup.acknowledged;
+        self.head = backup.head;
+        self.deleted = backup.deleted;
+        self.oldest = backup.oldest;
+        self.record = Record {
+            generation: self.record.generation + 1,
+            ..Record::default()
+        };
+        self.out.brought_back += usize::from(self.deleted.is_some());
     }
 
     fn write(&mut self, node: usize) {
+        self.deleted = None;
         let txid = self.head.max(self.last_begun()) + 1;
         let generation = self.record.generation;
         let slow = self.now < self.slow_until;
@@ -488,6 +774,7 @@ impl World {
         // At the witness's level: acknowledged once another node holds it.
         if self.record.generation.is_multiple_of(2) {
             self.record.witness = Some(generation);
+            self.owner = Some(node);
             self.witness.insert((generation, txid), object);
             self.acknowledged.insert(txid);
         }
@@ -523,10 +810,12 @@ impl World {
                 node.writing.end(upload.object.under);
             }
         }
+        self.closed = false;
         self.bucket.clear();
         self.witness.clear();
         self.acknowledged.clear();
         self.head = 0;
+        self.deleted = None;
         self.record = Record {
             generation: self.record.generation + 1,
             ..Record::default()
@@ -537,49 +826,67 @@ impl World {
         }
     }
 
+    /// The nodes that something older may still come from, as the operator sees it.
+    fn not_quiet(&self, quiet: &mut Quiet) -> usize {
+        let live_only = matches!(
+            self.mutation,
+            Mutation::LiveOnly | Mutation::LiveOnlySweepingBytes
+        );
+        let mut leases = Vec::new();
+        for (node, name) in self.nodes.iter().zip(["a", "b", "c"]) {
+            let Some(object) = &node.object else {
+                continue;
+            };
+            let live = object.state == NodeState::Live && self.now < node.renewed + LEASE;
+            if live || !live_only {
+                leases.push(LeaseSeen {
+                    node: name,
+                    instance: &object.process,
+                    state: object.state,
+                    modified_ms: object.written * 1_000,
+                    said: Some(&object.said),
+                });
+            }
+        }
+        let early = if self.mutation == Mutation::NoWait {
+            LATE_MS
+        } else {
+            0
+        };
+        quiet.look(self.now * 1_000 + early, leases).len()
+    }
+
     fn operator(&mut self) {
         let next = self.line.map_or(0, |n| n + 1);
-        match self.step {
+        match std::mem::replace(&mut self.step, Step::Idle) {
             Step::Idle if self.rng.chance(2) => {
                 if self.rng.chance(50) {
                     self.begin_again();
+                } else if self.rng.chance(30) {
+                    self.restore();
                 }
                 self.line = Some(next);
                 for node in &mut self.nodes {
                     // The marker, a period, or the minute's fallback.
                     node.reads_at = self.now + 1 + self.rng.below(60);
                 }
-                self.step = Step::Waiting;
+                let lease = LeaseConfig::new_unchecked(LEASE * 1_000, 0, 0, 0);
+                self.step = Step::Waiting(Quiet::new(next, &lease), self.now);
             }
             Step::Idle => {}
-            Step::Waiting => {
-                let wanted = self.line.unwrap_or(0);
-                let live_only = matches!(
-                    self.mutation,
-                    Mutation::LiveOnly | Mutation::LiveOnlySweepingBytes
-                );
-                let all = self.nodes.iter().all(|node| {
-                    let Some((state, said)) = &node.object else {
-                        return true;
-                    };
-                    let live = *state == NodeState::Live && self.now < node.renewed + LEASE;
-                    (live_only && !live) || seals_from(Some(*state), said.as_ref(), wanted)
-                });
-                if all {
-                    self.step = Step::Reported(self.now);
+            Step::Waiting(quiet, at) if self.now < at => self.step = Step::Waiting(quiet, at),
+            Step::Waiting(mut quiet, _) => {
+                if self.not_quiet(&mut quiet) == 0 {
+                    self.out.silent += usize::from(!quiet.silent().is_empty());
+                    self.step = Step::Reported;
                 } else {
                     self.out.held_back += 1;
+                    // A pass looks when its turn comes.
+                    let next = self.now + 1 + self.rng.below(90);
+                    self.step = Step::Waiting(quiet, next);
                 }
             }
-            Step::Reported(at) => {
-                let wait = if self.mutation == Mutation::NoWait {
-                    0
-                } else {
-                    LATE
-                };
-                if self.now < at + wait {
-                    return;
-                }
+            Step::Reported => {
                 let old = |world: &Self| {
                     let wanted = world.line;
                     world.bucket.values().any(|object| object.under < wanted)
@@ -588,25 +895,52 @@ impl World {
                     self.reseal();
                 }
                 if old(self) {
+                    self.step = Step::Reported;
                     return;
                 }
                 self.oldest = self.line;
                 self.out.rotations += 1;
-                self.out.across += self
-                    .nodes
-                    .iter()
-                    .filter(|n| n.paused_until > self.now && !n.uploads.is_empty())
-                    .count();
-                self.step = Step::Idle;
                 self.check();
             }
         }
     }
 
+    /// The snapshot under the number in use, with its segment, above all that is older,
+    /// and when the last of that landed.
+    fn above_all_old(&self) -> Option<(u64, u64, u64)> {
+        let good = |key: &Key| self.bucket.get(key).is_some_and(|o| o.under == self.line);
+        let old = self.bucket.iter().filter(|(_, o)| o.under < self.line);
+        let old: Vec<(u64, u64)> = old
+            .map(|(key, _)| match key {
+                Key::Segment { txid, .. } | Key::Snapshot { txid, .. } => (*txid, self.landed[key]),
+            })
+            .collect();
+        let last = old.iter().map(|(txid, _)| *txid).max()?;
+        let landed = old.iter().map(|(_, at)| *at).max()?;
+        self.bucket.keys().rev().find_map(|key| match key {
+            Key::Snapshot { txid, generation }
+                if *txid > last
+                    && good(key)
+                    && good(&Key::Segment {
+                        txid: *txid,
+                        generation: *generation,
+                    }) =>
+            {
+                Some((*txid, *generation, landed))
+            }
+            _ => None,
+        })
+    }
+
     /// The pass that seals old history again: a hold of the actor's own, which
-    /// brings its witness's tail to the bucket, writes a segment and a snapshot
-    /// under the number in use, and lets the rest go.
+    /// brings its witness's tail to the bucket, and writes a segment and a snapshot
+    /// under the number in use. What is below goes a window after it landed.
     fn reseal(&mut self) {
+        let above = self.above_all_old();
+        if above.is_some_and(|(_, _, landed)| self.now < landed + WINDOW) {
+            self.out.waited += 1;
+            return;
+        }
         let Some(node) = (0..3).find(|n| self.valid(*n) && self.nodes[*n].read == self.line) else {
             return;
         };
@@ -618,7 +952,7 @@ impl World {
             if !self.nodes[holder].uploads.is_empty() {
                 return;
             }
-            self.record.holder = None;
+            self.release();
         }
         if self.record.holder == Some(node) {
             if !self.nodes[node].uploads.is_empty() {
@@ -627,6 +961,7 @@ impl World {
             // Its own backlog is in the bucket: the record says so.
             if self.record.witness.is_some() {
                 self.witness.clear();
+                self.witness_lost = false;
                 self.record.witness = None;
             }
         } else {
@@ -635,8 +970,26 @@ impl World {
         if self.record.holder != Some(node) || self.out.violation.is_some() {
             return;
         }
-        let txid = self.head + 1;
         let generation = self.record.generation;
+        if let Some((txid, of, _)) = above {
+            let mut keys = self.bucket.keys();
+            let wrote = keys.any(|key| match key {
+                Key::Segment { generation: g, .. } | Key::Snapshot { generation: g, .. } => {
+                    *g == generation
+                }
+            });
+            if of == generation || (of + 1 == generation && !wrote) {
+                self.out.by_the_next += usize::from(of != generation);
+                self.collect(txid, of);
+                return;
+            }
+        }
+        if self.deleted.is_some() && self.mutation != Mutation::WritesOverADelete {
+            self.out.deleted_again += 1;
+            self.delete(node);
+            return;
+        }
+        let txid = self.head + 1;
         self.sealings += 1;
         let object = Object {
             under: self.line,
@@ -645,7 +998,20 @@ impl World {
         self.land(Key::Segment { txid, generation }, object);
         self.land(Key::Snapshot { txid, generation }, object);
         self.head = txid;
-        self.collect(txid, generation);
+    }
+
+    /// What of `uploads` had left its process by now: it lands within [`LATE`], or
+    /// never. Its segments go one at a time, a snapshot beside them.
+    fn leaves(&mut self, uploads: Vec<Upload>) {
+        let segment = |upload: &Upload| matches!(upload.key, Key::Segment { .. });
+        let first = uploads.iter().filter(|u| segment(u)).map(|u| u.key).min();
+        for upload in uploads {
+            let sent = !segment(&upload) || Some(upload.key) == first;
+            if sent && self.rng.chance(50) {
+                let at = self.now + self.rng.below(LATE);
+                self.on_the_wire.push((at, upload.key, upload.object));
+            }
+        }
     }
 
     fn faults(&mut self) {
@@ -661,6 +1027,7 @@ impl World {
                     self.nodes[node] = Node {
                         running: true,
                         object,
+                        process: self.nodes[node].process + 1,
                         ..Node::default()
                     };
                 }
@@ -669,26 +1036,31 @@ impl World {
             if self.nodes[node].paused_until > self.now {
                 continue;
             }
+            // It woke, and nothing went on before its lease was looked at.
+            if !self.valid(node) {
+                self.give_up(node);
+            }
+            if self.rng.below(1_500) == 0
+                && self.record.witness.is_some()
+                && self.owner == Some(node)
+            {
+                self.witness_lost = true;
+            }
             match self.rng.below(1_500) {
                 // Paused, half-way through whatever it was sending.
                 0..=3 => {
                     self.out.pauses += 1;
                     self.nodes[node].paused_until = self.now + 5 + self.rng.below(1_500);
+                    let sending = self.nodes[node].uploads.clone();
+                    self.leaves(sending);
                 }
                 // Its process is gone; what it had sent may still land.
                 4..=5 => {
                     let gone = std::mem::take(&mut self.nodes[node].uploads);
-                    // Its segments go one at a time, a snapshot beside them.
-                    let segment = |upload: &Upload| matches!(upload.key, Key::Segment { .. });
-                    let first = gone.iter().filter(|u| segment(u)).map(|u| u.key).min();
-                    for upload in gone {
-                        let sent = !segment(&upload) || Some(upload.key) == first;
-                        if sent && self.rng.chance(50) {
-                            let at = self.now + self.rng.below(LATE);
-                            self.on_the_wire.push((at, upload.key, upload.object));
-                        }
-                    }
+                    self.leaves(gone);
                     self.nodes[node].running = false;
+                    // Never both at once: that is a loss, and not of this model's.
+                    self.witness_lost &= self.owner != Some(node);
                     // Whoever asked for its actors gave up with it, or not.
                     if self.rng.chance(50) {
                         self.quiet_until = self.now + self.rng.below(600);
@@ -697,10 +1069,11 @@ impl World {
                 // Stopped by its operator, once nothing is on its way.
                 6 if self.nodes[node].uploads.is_empty() && self.record.witness.is_none() => {
                     if self.record.holder == Some(node) {
-                        self.record.holder = None;
+                        self.release();
                     }
-                    if let Some((state, _)) = &mut self.nodes[node].object {
-                        *state = NodeState::Released;
+                    let now = self.now;
+                    if let Some(object) = &mut self.nodes[node].object {
+                        object.end(NodeState::Released, now);
                     }
                     self.nodes[node].running = false;
                 }
@@ -729,6 +1102,9 @@ impl World {
                 // A lapse ends its holds: what it held is another's to take, or
                 // its own again in a new tenure.
                 let lapsed = self.now >= n.renewed + LEASE;
+                if lapsed {
+                    self.give_up(node);
+                }
                 if lapsed && self.record.holder == Some(node) {
                     let asked = self.now >= self.quiet_until;
                     match (0..3).find(|o| asked && *o != node && self.valid(*o)) {
@@ -736,6 +1112,10 @@ impl World {
                         // Nobody could: the hold is over all the same, and the
                         // next one, its own included, is a new tenure.
                         None => self.record.holder = None,
+                    }
+                    // Nor could that one, without what this node has kept.
+                    if self.record.holder == Some(node) {
+                        self.record.holder = None;
                     }
                 }
                 self.heartbeat(node);
@@ -770,6 +1150,21 @@ impl World {
             if self.rng.chance(1) {
                 self.idle_pass();
             }
+            if self.rng.below(400) == 0 && self.head > 0 && self.at_rest() {
+                self.record.witness = None;
+                self.delete(holder);
+                // Nobody asks for it for a while.
+                self.quiet_until = self.now + self.rng.below(2_000);
+            }
+            if self.rng.below(400) == 0 && self.head > 0 && self.at_rest() {
+                self.backup = Some(Backup {
+                    bucket: self.bucket.clone(),
+                    acknowledged: self.acknowledged.clone(),
+                    head: self.head,
+                    deleted: self.deleted,
+                    oldest: self.oldest,
+                });
+            }
         }
         self.operator();
     }
@@ -798,6 +1193,13 @@ fn nothing_lands_below_the_oldest_number_and_nothing_acknowledged_is_lost() {
         seen.held_back += out.held_back;
         seen.actors += out.actors;
         seen.rescued += out.rescued;
+        seen.silent += out.silent;
+        seen.kept += out.kept;
+        seen.older += out.older;
+        seen.waited += out.waited;
+        seen.by_the_next += out.by_the_next;
+        seen.deleted_again += out.deleted_again;
+        seen.brought_back += out.brought_back;
     }
     // The runs reach what they are for.
     let all = [
@@ -809,6 +1211,13 @@ fn nothing_lands_below_the_oldest_number_and_nothing_acknowledged_is_lost() {
         seen.held_back,
         seen.actors,
         seen.rescued,
+        seen.silent,
+        seen.kept,
+        seen.older,
+        seen.waited,
+        seen.by_the_next,
+        seen.deleted_again,
+        seen.brought_back,
     ];
     assert!(all.iter().all(|n| *n > 0), "{seen:?}");
 }
@@ -838,10 +1247,10 @@ fn asking_live_nodes_only_is_caught() {
 /// that holds the same bytes takes them for landed.
 #[test]
 fn an_object_that_is_late_takes_no_history_with_it() {
-    let after = |mutation| {
+    let after = |mutation, seeds| {
         let mut late = 0;
         let mut lost = BTreeSet::new();
-        for seed in 0..seeds() {
+        for seed in 0..seeds {
             let mut world = World::new(seed, mutation);
             while world.now < RUN {
                 world.tick();
@@ -863,8 +1272,41 @@ fn an_object_that_is_late_takes_no_history_with_it() {
         assert!(late > 0);
         lost
     };
-    assert_eq!(after(Mutation::LiveOnly), BTreeSet::new());
-    assert_eq!(after(Mutation::LiveOnlySweepingBytes), [UNREADABLE].into());
+    assert_eq!(after(Mutation::LiveOnly, seeds()), BTreeSet::new());
+    // Seldom reached: about once in 1,000 seeds.
+    let found = after(Mutation::LiveOnlySweepingBytes, seeds().max(2_000));
+    assert_eq!(found, [UNREADABLE].into());
+}
+
+/// A machine whose clock stood still: its actor opens without what it sent, or stays
+/// closed where that may be needed, and no acknowledged write goes without a word.
+#[test]
+fn an_actor_opens_beside_a_late_object_or_stays_closed() {
+    let after = |seed, mutation| {
+        let mut world = World::new(seed, mutation);
+        while world.now < RUN {
+            world.tick();
+            // On past what the rule on nodes does not keep out.
+            world.out.violation.take_if(|what| *what == LANDED_BELOW);
+            if world.out.violation.is_some() {
+                break;
+            }
+        }
+        world.out
+    };
+    let mut left_out = 0;
+    for seed in 0..seeds() {
+        let out = after(seed, Mutation::ClockStoodStill);
+        assert_eq!(out.violation, None, "seed {seed}: {out:?}");
+        left_out += out.left_out;
+    }
+    assert!(left_out > 0);
+    // Seldom reached: about once in 2,000 seeds.
+    let mut found = (0..8_000).filter_map(|seed| {
+        let mutation = Mutation::ClockStoodStillAndAllIsLeftOut;
+        after(seed, mutation).violation
+    });
+    assert_eq!(found.next(), Some(UNREADABLE));
 }
 
 #[test]
@@ -875,6 +1317,11 @@ fn not_waiting_for_the_requests_on_the_wire_is_caught() {
 #[test]
 fn a_tail_that_goes_up_as_it_is_is_caught() {
     caught(Mutation::TailAsItIs, &[LANDED_BELOW]);
+}
+
+#[test]
+fn a_pass_that_writes_over_a_delete_is_caught() {
+    caught(Mutation::WritesOverADelete, &[LIVES]);
 }
 
 #[test]

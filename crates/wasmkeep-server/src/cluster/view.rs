@@ -800,6 +800,21 @@ impl Cluster {
         Ok(crate::asks::in_time(key, within_ms, &listed).unwrap_or(false))
     }
 
+    /// When the bucket has the request `key` from; `None`: it is gone.
+    pub(crate) async fn asked_at(&self, key: &str) -> Result<Option<u64>, String> {
+        use control::Keys as _;
+        let folder = crate::asks::folder(&self.root);
+        let listed = self.bounded_control().list_keys(&folder).await;
+        let listed = listed.map_err(|e| e.to_string())?;
+        Ok(listed.into_iter().find(|(k, _)| k == key).map(|(_, at)| at))
+    }
+
+    /// What this node's answer to the request `key` is sealed as.
+    pub(crate) fn answer_name(&self, key: &str) -> crate::sealed::ObjectName {
+        let id = crate::asks::id_of(key);
+        crate::sealed::ObjectName::answered(&self.root, id, &self.node_id)
+    }
+
     /// Writes this node's answer to the request `key`: the first one stands. A request
     /// that a listing from before it brings again finds the call taken, and would say
     /// that none was made.
@@ -1063,6 +1078,21 @@ impl Cluster {
     /// an older peer cannot suppress discovery (ADR 0042 amendment).
     pub(crate) fn sweeps_idle(&self) -> bool {
         self.removes_released_leases()
+    }
+
+    /// Whether this node seals the old history of actors that nobody holds again, under
+    /// data key `number` (ADR 0051, section 7): the lowest-id live node of the app
+    /// that seals under it, serves the app, and was not told to leave that alone.
+    /// Two nodes that each take themselves for it are safe: each job holds its actor.
+    pub(crate) fn reseals(&self, number: u64) -> bool {
+        self.sealing.config().reseals
+            && self.collects(|peer| {
+                peer.sealed_state.as_ref().is_some_and(|said| {
+                    said.seals.is_some_and(|seals| seals >= number)
+                        && said.refused.is_none()
+                        && said.pass != Some(wasmkeep_cluster::sealed_state::Pass::Off)
+                })
+            })
     }
 
     fn collects(&self, also: impl Fn(&Peer) -> bool) -> bool {

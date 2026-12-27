@@ -28,6 +28,19 @@ pub(crate) const IDLE_SNAPSHOTS_AT_ONCE: usize = 8;
 /// periodic snapshots and their collection.
 pub(crate) const IDLE_SNAPSHOT_MAX_BYTES: u64 = 64 << 20;
 
+/// Who asks for an idle snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// A hibernation, if it is worth it by the segments since the last one.
+    AtRest,
+    /// The actor's older history needs it (ADR 0051, section 7), whatever was written
+    /// since the last one.
+    Owed,
+    /// The same of a database above [`IDLE_SNAPSHOT_MAX_BYTES`]
+    /// ([`SnapshotKind::Large`]).
+    OwedLarge,
+}
+
 /// Why a hibernation took no idle snapshot (ADR 0042, section 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IdleSkip {
@@ -209,6 +222,9 @@ struct PeriodicFlight {
     id: u64,
     settled: watch::Receiver<Option<PeriodicOutcome>>,
     cancelled: watch::Sender<bool>,
+    /// It takes minutes, and gives way to whatever would wait for it
+    /// ([`PeriodicFlights::give_way`]).
+    long: bool,
 }
 
 impl PeriodicFlights {
@@ -223,6 +239,7 @@ impl PeriodicFlights {
         &self,
         address: &ActorAddress,
         settled: watch::Receiver<Option<PeriodicOutcome>>,
+        long: bool,
     ) -> Option<(u64, watch::Receiver<bool>)> {
         let mut inner = self.inner();
         if inner.flights.contains_key(address) {
@@ -237,6 +254,7 @@ impl PeriodicFlights {
                 id,
                 settled,
                 cancelled: cancel,
+                long,
             },
         );
         Some((id, cancelled))
@@ -275,6 +293,20 @@ impl PeriodicFlights {
         }
     }
 
+    /// Whether `address`'s upload is one that takes minutes.
+    pub(crate) fn is_long(&self, address: &ActorAddress) -> bool {
+        self.inner().flights.get(address).is_some_and(|f| f.long)
+    }
+
+    /// Something is about to wait for `address`'s upload: one that takes minutes is
+    /// given up, its request too. It is made again later, and one that lands all the
+    /// same is as good.
+    pub(crate) fn give_way(&self, address: &ActorAddress) {
+        if self.is_long(address) {
+            self.cancel(address);
+        }
+    }
+
     /// Holds every upload of this node, once encoded, before it looks for
     /// a cancel and sends its request, until the returned sender sends
     /// `true` (tests of a cancel seen before the request).
@@ -301,8 +333,9 @@ impl PeriodicFlights {
 /// wait at once when the bucket is slow.
 pub(crate) const SNAPSHOT_COPY_BYTES: usize = 64 << 20;
 
-/// The room of [`SNAPSHOT_COPY_BYTES`]. Taken before the copy, or not at all:
-/// nothing waits for it, and a snapshot that finds none stays due.
+/// The room of [`SNAPSHOT_COPY_BYTES`]. Taken before the copy, or not at all: a
+/// snapshot that finds none stays due. Only one that needs all of it waits
+/// ([`Self::take_all`]), with nobody behind it.
 #[derive(Debug)]
 pub(crate) struct Copies {
     room: Arc<tokio::sync::Semaphore>,
@@ -328,6 +361,16 @@ impl Copies {
         let units = u32::try_from(bytes.clamp(1, self.total)).unwrap_or(u32::MAX);
         let permit = Arc::clone(&self.room).try_acquire_many_owned(units);
         permit.ok().map(CopyRoom)
+    }
+
+    /// All of the room, for a database larger than it, once the copies there are have
+    /// gone: what they give back is kept for this one, so none that comes later goes
+    /// before it. `None`: not within `most`.
+    pub(crate) async fn take_all(&self, most: std::time::Duration) -> Option<CopyRoom> {
+        let all = u32::try_from(self.total).unwrap_or(u32::MAX);
+        let room = Arc::clone(&self.room).acquire_many_owned(all);
+        let room = tokio::time::timeout(most, room).await;
+        room.ok()?.ok().map(CopyRoom)
     }
 }
 
@@ -446,7 +489,7 @@ impl PeriodicSnapshot {
             mut cancelled,
             ..
         } = self;
-        let what = if kind == SnapshotKind::Idle {
+        let what = if matches!(kind, SnapshotKind::Idle | SnapshotKind::Large) {
             "an idle snapshot"
         } else {
             "a periodic snapshot"
@@ -495,8 +538,19 @@ impl PeriodicSnapshot {
             // Its hold is looked at right before the request and after it
             // ([`UploadTarget::put_once`]).
             Ok(Ok((object, _copy))) => {
-                let bound = periodic_snapshot_bound(target.upload_idle, object.len());
-                match target.put_once(object, bound).await {
+                let sent = if kind == SnapshotKind::Large {
+                    tokio::select! {
+                        sent = target.put_bounded(object, "snapshot", None) => sent,
+                        // See [`PeriodicFlights::give_way`].
+                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {
+                            Err(ReplicaError::Local("it gave way".into()))
+                        }
+                    }
+                } else {
+                    let bound = periodic_snapshot_bound(target.upload_idle, object.len());
+                    target.put_once(object, bound).await
+                };
+                match sent {
                     Ok(()) => PeriodicOutcome::Created,
                     Err(ReplicaError::Exists) => PeriodicOutcome::Existed,
                     Err(e) => {
@@ -548,6 +602,11 @@ pub(crate) enum SnapshotKind {
     /// of a batched hold; a failure is not tried again, and leaves the
     /// periodic snapshot's schedule as it was.
     Idle,
+    /// An idle one of a database above [`IDLE_SNAPSHOT_MAX_BYTES`], which the actor's
+    /// older history needs (ADR 0051, section 7): sent again as a segment is, off the
+    /// mailbox, for up to a second per megabyte; one at a time on a node ([`Copies`]).
+    /// Whatever would wait for it ends it ([`PeriodicFlights::give_way`]).
+    Large,
     /// A replacement at the head; retains history using the ordinary window.
     AfterRestore,
 }
@@ -602,7 +661,8 @@ impl Replica {
             SnapshotKind::Periodic
             | SnapshotKind::AfterDelete
             | SnapshotKind::AfterRestore
-            | SnapshotKind::Idle => self.head,
+            | SnapshotKind::Idle
+            | SnapshotKind::Large => self.head,
         };
         if let Some(reason) = &self.failed {
             return Err(ReplicaError::Local(format!(
@@ -717,7 +777,9 @@ impl Replica {
         // for.
         self.refuse_unless_at_head(&all, SnapshotKind::Periodic, self.has_backlog())?;
         let (outcome, settled) = watch::channel(None);
-        let Some((id, cancelled)) = self.periodic_flights.start(&self.address, settled.clone())
+        let Some((id, cancelled)) =
+            self.periodic_flights
+                .start(&self.address, settled.clone(), false)
         else {
             return Err(ReplicaError::Local(
                 "a periodic snapshot is uploading".into(),
@@ -763,9 +825,13 @@ impl Replica {
     /// and barriers, and taken in at the next apply
     /// ([`Self::settle_periodic`]). Unlike a periodic snapshot it leaves
     /// the periodic schedule as it was: its failure is not a failed try.
+    ///
+    /// `copy`: its room among the node's copies, for a large one.
     pub(crate) async fn start_idle_snapshot(
         &mut self,
         all: Changes,
+        asked: Asked,
+        copy: Option<CopyRoom>,
     ) -> Result<PeriodicSnapshot, IdleSkip> {
         if let Err(e) = self.finish_sidecar().await {
             return Err(IdleSkip::Stopped(e.to_string()));
@@ -774,12 +840,15 @@ impl Replica {
             return Err(IdleSkip::Uploading);
         }
         let bytes = u64::from(all.commit).saturating_mul(u64::from(all.page_size));
-        self.idle_snapshot_wanted(bytes)?;
+        self.idle_snapshot_wanted(bytes, asked)?;
+        let long = asked == Asked::OwedLarge;
         if let Err(e) = self.refuse_unless_at_head(&all, SnapshotKind::Idle, false) {
             return Err(IdleSkip::Refused(e.to_string()));
         }
         let (outcome, settled) = watch::channel(None);
-        let Some((id, cancelled)) = self.periodic_flights.start(&self.address, settled.clone())
+        let Some((id, cancelled)) =
+            self.periodic_flights
+                .start(&self.address, settled.clone(), long)
         else {
             return Err(IdleSkip::Uploading);
         };
@@ -789,12 +858,16 @@ impl Replica {
             settled,
         });
         Ok(PeriodicSnapshot {
-            kind: SnapshotKind::Idle,
+            kind: if long {
+                SnapshotKind::Large
+            } else {
+                SnapshotKind::Idle
+            },
             target: self.target(),
             position: self.head,
             all,
             lands: None,
-            copy: None,
+            copy,
             collector: self.collector(),
             outcome,
             record: FlightRecord {
@@ -809,12 +882,19 @@ impl Replica {
     /// Whether a hibernation should take an idle snapshot of a database of
     /// `bytes` ([`Self::start_idle_snapshot`]'s conditions), asked before
     /// the database is copied, and again by that call.
-    pub(crate) fn idle_snapshot_wanted(&mut self, bytes: u64) -> Result<(), IdleSkip> {
+    pub(crate) fn idle_snapshot_wanted(
+        &mut self,
+        bytes: u64,
+        asked: Asked,
+    ) -> Result<(), IdleSkip> {
         self.idle_snapshot_possible()?;
-        if self.since_snapshot < IDLE_SNAPSHOT_EVERY && bytes > IDLE_SNAPSHOT_SMALL_BYTES {
+        if asked == Asked::AtRest
+            && self.since_snapshot < IDLE_SNAPSHOT_EVERY
+            && bytes > IDLE_SNAPSHOT_SMALL_BYTES
+        {
             return Err(IdleSkip::BelowThreshold);
         }
-        if bytes > IDLE_SNAPSHOT_MAX_BYTES {
+        if bytes > IDLE_SNAPSHOT_MAX_BYTES && asked != Asked::OwedLarge {
             return Err(IdleSkip::TooLarge);
         }
         Ok(())

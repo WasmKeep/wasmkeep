@@ -211,6 +211,14 @@ fn live_state() -> State {
     ])
 }
 
+/// Whether the app in `store` has the recorded-head format, which an encrypted one needs.
+async fn records_heads(store: &Store, prefix: &str) -> bool {
+    use wasmkeep_cluster::app_format::{AppFormat, decode, key_of};
+    let at = key_of(&root(prefix));
+    let setting = optional(store, &at).await.unwrap();
+    decode(setting.as_deref()) == Ok(AppFormat::RecordedHead)
+}
+
 /// Back where it was: the bytes of the bucket, its data keys and its line.
 /// Elsewhere: the same bytes, and a data key of its own for what comes next,
 /// which the first app does not have. Under another prefix the keys are wrapped
@@ -241,6 +249,7 @@ async fn an_encrypted_app_comes_back_encrypted() {
                 .unwrap_or_else(|e| panic!("{at}: {e:#}"));
             assert_eq!(app.state(&target, prefix, key).await, run_state(), "{at}");
             assert_eq!(forms(&target, prefix).await.0, 0, "{at}");
+            assert!(records_heads(&target, prefix).await, "{at}");
             for (tail, meta) in list_bounded(&app.source(), ACTORS).await.unwrap() {
                 let there = Key::from(format!("{}{ACTORS}{tail}", root(prefix).prefix()));
                 let there = body(&target, &there).await;
@@ -1317,6 +1326,7 @@ async fn stopped_everywhere(app: &App, case: &Case, then: Then, first: usize, st
         went_on += 1;
         assert_eq!(app.state(&target, "", &app.key).await, want, "{at}");
         assert!(journal(&target).await.is_none(), "{at}");
+        assert!(in_place || records_heads(&target, "").await, "{at}");
         let now = keys_in(&target, "").current().await.unwrap();
         let Some(now) = now else {
             // Undone before a data key was brought: it never was encrypted.
@@ -1452,4 +1462,65 @@ async fn a_target_whose_line_does_not_check_out_is_left_alone() {
     assert_eq!(everything(&live).await, before);
     let read = keys_in(&live, "").read_current(app.own()).await;
     assert_eq!(read.map(drop), Err(StateKeyError::Forged));
+}
+
+/// A `--finish` that reads the whole history cannot see a restore by a version that leaves
+/// no word of it. None gets that far: below the floor of an encrypted app it is refused
+/// before it writes, also one that goes on with a restore it began.
+#[tokio::test]
+async fn an_older_version_restores_nothing_over_an_encrypted_app() {
+    let app = App::new(Use::Sealed).await;
+    let source = dynamic(&app.app.source);
+    let before = keys_of(&source).await;
+    for (older, begun) in [(NINETEEN, false), (NINETEEN, true), (TWENTY, false)] {
+        let of = wasmkeep_server::apps::AppRef::new(Arc::clone(&source), "", "acme", "shop");
+        let refused = of.as_version(older).check_restore(None, &[], begun).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("older than the cluster"), "{refused}");
+    }
+    assert_eq!(keys_of(&source).await, before);
+}
+
+/// A class that is `peer-held` needs the recorded-head format. A new place has it from the
+/// restore, for an app that is encrypted: it had it where the run was made. A setting that
+/// this version cannot read is left as it is, and nothing is restored over it. In place
+/// nothing is set: the app there has what its operator chose.
+#[tokio::test]
+async fn a_new_place_gets_the_format_that_an_encrypted_app_needs() {
+    let app = App::new(Use::Sealed).await;
+    let source = app.source();
+    let wasm = b"not read by a backup".to_vec();
+    let version = "apps/acme/shop/v9";
+    let manifest = format!(
+        "wasmkeep-manifest 9\nclass counter {}\nprevious v1\nwrites counter peer-held\n",
+        digest(&wasm)
+    );
+    for (at, bytes) in [
+        (format!("{version}/counter.wasm"), wasm),
+        (format!("{version}/manifest"), manifest.into_bytes()),
+        ("apps/acme/shop/current".into(), b"v9 2 3\n".to_vec()),
+    ] {
+        put(&source, &at, bytes, true).await.unwrap();
+    }
+    let run = app.back_up(&source, &[&app.file]).await.unwrap();
+    let target = empty();
+    app.restore(&app.args(&run, false), &target).await.unwrap();
+    assert!(records_heads(&target, "").await);
+    assert_eq!(app.state(&target, "", &app.key).await, run_state());
+
+    let other = empty();
+    let at = wasmkeep_cluster::app_format::key_of(&root(""));
+    put(&other, &at, b"wasmkeep-recorded-head 9\n".to_vec(), true)
+        .await
+        .unwrap();
+    let before = everything(&other).await;
+    let refused = app.restore(&app.args(&run, false), &other).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("recorded-head"), "{refused}");
+    assert_eq!(everything(&other).await, before);
+
+    let live: Store = Arc::new(app.plain.fork());
+    set_floor(&live, STATE_SEALING_RELEASE).await;
+    app.restore(&app.args(&app.run, true), &live).await.unwrap();
+    assert!(!records_heads(&live, "").await);
 }

@@ -334,13 +334,13 @@ impl<'a> Plan<'a> {
             )
         });
         if adoption.before.is_none_or(|now| now.used == Use::Unused) {
-            let release = wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
+            let release = wasmkeep_cluster::upgrade::BACKS_UP_SEALED;
             notes.push(format!(
                 "NOTE: {app} is encrypted in the backup and not in the target. It is encrypted \
                  there from this restore on, for good: giving this restore up, or undoing it, does \
                  not change that. Every machine that runs `wasmkeep backup` for the target must \
-                 be at {release} or later: an older one refuses {app}, and then completes no \
-                 backup of any app it covers."
+                 be at {release} or later and be given the secrets key of {app}: otherwise it \
+                 refuses {app}, and then completes no backup of any app it covers."
             ));
         }
         let of = |numbers: &dyn Fn(u64) -> bool| -> u64 {

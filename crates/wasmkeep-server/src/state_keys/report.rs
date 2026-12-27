@@ -12,6 +12,9 @@ use super::{
     Current, History, Plain, RESERVATION, StateKeyError, StateKeys, Use, age, answered, copy_name,
     created_ms, id_of, parse_copy, unwrap_copy,
 };
+use wasmkeep_cluster::sealed_state::standing::Marked;
+use wasmkeep_cluster::state_root::StateRoot;
+
 use crate::secrets::SecretsKey;
 
 /// How the app stands.
@@ -73,6 +76,9 @@ pub struct Report {
     pub standing: Standing,
     /// Every number there is something of.
     pub numbers: BTreeMap<u64, Number>,
+    /// When a copy of each secrets key that opens the data key in use was last tried
+    /// ([`StateKeys::try_copy`]), by its id; `None`: never.
+    pub tried: BTreeMap<String, Option<u64>>,
     /// Ids of the secrets keys that were given.
     pub given: Vec<String>,
     /// What the history is sealed under, if it was read.
@@ -106,6 +112,7 @@ impl StateKeys {
             app: format!("{}/{}", self.tenant, self.app),
             standing: self.standing(keys).await?,
             numbers: BTreeMap::new(),
+            tried: BTreeMap::new(),
             given: keys.iter().map(|key| key.id().to_owned()).collect(),
             history,
             now_ms,
@@ -114,6 +121,42 @@ impl StateKeys {
             notes: Vec::new(),
             not_checked: Vec::new(),
         };
+        if let Some(line) = report.line().filter(|line| line.used > Use::Unused) {
+            match self.marked().await? {
+                Marked::Sealed => {}
+                Marked::Never => report.to_do.push(
+                    "the app's upgrade floor does not say that the app is encrypted. A node that \
+                     may not read state-keys/ would take it for one that is not, and write in the \
+                     clear: run `wasmkeep state seal` again, which says it there and changes \
+                     nothing else"
+                        .into(),
+                ),
+                Marked::Unclear => report.not_checked.push(
+                    "whether the app's upgrade floor says that it is encrypted: it cannot be read"
+                        .into(),
+                ),
+            }
+            let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
+            let found =
+                crate::asks::refused_by(self.store.as_ref(), &root, |u| line.takes(u), now_ms)
+                    .await;
+            match found.map(|(refused, old)| [refused, old].concat()) {
+                Ok(there) if there.is_empty() => {}
+                Ok(there) => report.to_do.push(format!(
+                    "what `map check` or `map repair` asked is still there, in the clear, under a \
+                     data key that the app takes no more, or older than anybody waits for, and \
+                     may have keys of rows in it: {}. Once no such command runs, delete it",
+                    there
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                Err(e) => report
+                    .not_checked
+                    .push(format!("what maps were asked (control/asks/): {e}")),
+            }
+        }
         for (number, listed) in self.list().await? {
             let mut one = Number {
                 reserved: listed.reserved,
@@ -161,6 +204,19 @@ impl StateKeys {
                 .map(|id| id.to_string());
             one.created_ms = opened.as_ref().map(created_ms);
             report.numbers.insert(number, one);
+        }
+        let current = report.line().map(|line| line.number);
+        let current = current.and_then(|number| report.numbers.get(&number));
+        let ids: Vec<String> =
+            current.map_or_else(Vec::new, |one| one.copies.keys().cloned().collect());
+        for id in ids {
+            match answered(self.last_tried(&id).await) {
+                Ok(tried) => drop(report.tried.insert(id, tried.unwrap_or_default())),
+                // Its right is another than that on the data keys.
+                Err(e) => report.not_checked.push(format!(
+                    "when a copy of secrets key {id} was last tried: {e}"
+                )),
+            }
         }
         report.judge();
         Ok(report)
@@ -276,7 +332,15 @@ impl Report {
                     .into(),
             );
         }
-        self.judge_gaps(current);
+        let sealed = self.sealed() == Some(true);
+        for (id, _) in self.tried.iter().filter(|(_, at)| sealed && at.is_none()) {
+            self.to_do.push(format!(
+                "no copy of secrets key {id} was ever tried here. Whoever loses that key loses \
+                 the app's state and every backup of it, for good: bring your copy back from \
+                 where you keep it, and run `wasmkeep state try-copy`"
+            ));
+        }
+        self.judge_gaps(line);
         // Of the current one only: a rotation is what gives a new age, and
         // changes nothing of the others.
         if let Some(number) = current
@@ -352,29 +416,52 @@ impl Report {
 
     /// Numbers of which nothing is left: each is drawn after every one before
     /// it, so a number that is skipped was there.
-    fn judge_gaps(&mut self, current: Option<u64>) {
+    fn judge_gaps(&mut self, line: Option<Current>) {
+        let mut gaps = Vec::new();
         let mut next = 0;
-        let mut gap = |from: u64, to: u64| {
-            let which = if from == to {
-                format!("data key {from}: nothing is left of it")
-            } else {
-                format!("data keys {from} to {to}: nothing is left of them")
-            };
-            self.problems.push(format!(
-                "{which}, not even a reservation. What was sealed under them cannot be read; a \
-                 backup carries the keys"
-            ));
-        };
         for &number in self.numbers.keys() {
             if number > next {
-                gap(next, number - 1);
+                gaps.push((next, number - 1));
             }
             next = number.saturating_add(1);
         }
-        if let Some(current) = current
-            && current >= next
+        if let Some(line) = line
+            && line.number >= next
         {
-            gap(next, current);
+            gaps.push((next, line.number));
+        }
+        // What the app takes no more, and what it does, each on its own.
+        let oldest = line.map_or(0, |line| line.oldest);
+        for (from, to) in gaps {
+            if from < oldest {
+                self.judge_gap(from, to.min(oldest - 1), Some(oldest));
+            }
+            if to >= oldest {
+                self.judge_gap(from.max(oldest), to, None);
+            }
+        }
+    }
+
+    /// Of the data keys `from` to `to` nothing is left. `retired`: the app takes nothing under
+    /// a number below that one, theirs among them.
+    fn judge_gap(&mut self, from: u64, to: u64, retired: Option<u64>) {
+        let which = if from == to {
+            format!("data key {from}: nothing is left of it")
+        } else {
+            format!("data keys {from} to {to}: nothing is left of them")
+        };
+        let sealed = self.history.as_ref().map(|history| &history.sealed);
+        let needed = sealed.is_some_and(|sealed| sealed.range(from..=to).next().is_some());
+        match retired.filter(|_| !needed) {
+            Some(oldest) => self.notes.push(format!(
+                "{which}. The app takes nothing under a data key below {oldest}, so nothing here \
+                 needs it: a restore into a new place brings the keys that its backup needs. An \
+                 older backup carries its own"
+            )),
+            None => self.problems.push(format!(
+                "{which}, not even a reservation. What was sealed under them cannot be read; a \
+                 backup carries the keys"
+            )),
         }
     }
 
@@ -397,6 +484,14 @@ impl Report {
                  reads: {}",
                 history.unreadable,
                 history.unreadable_named.join(", ")
+            ));
+        }
+        if history.other > 0 {
+            self.notes.push(format!(
+                "{} object(s) in the actors' folders are no history by their names, and were not \
+                 looked at: {}",
+                history.other,
+                history.other_named.join(", ")
             ));
         }
         let broken = matches!(self.standing, Standing::Broken { .. });
@@ -523,6 +618,15 @@ impl Report {
                 let _ = writeln!(out, "    no wrapped copy");
             }
         }
+        for (id, tried) in &self.tried {
+            let Some(at) = tried else { continue };
+            let ago = Duration::from_millis(self.now_ms.saturating_sub(*at));
+            let _ = writeln!(
+                out,
+                "  a copy of secrets key {id} was last tried {} ago, and opened them",
+                days(ago)
+            );
+        }
         if let Some(history) = &self.history {
             let _ = writeln!(
                 out,
@@ -615,6 +719,7 @@ impl Report {
                 "plain": history.plain,
                 "sealed": sealed,
                 "unreadable": history.unreadable,
+                "other": history.other,
             })
         });
         json!({
@@ -624,6 +729,7 @@ impl Report {
             "state": state,
             "current": current,
             "data_keys": keys,
+            "key_copies_tried_ms": self.tried,
             "history": history,
             "problems": self.problems,
             "to_do": self.to_do,

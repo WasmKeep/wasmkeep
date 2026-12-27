@@ -50,6 +50,7 @@
 - [Three nodes](deploy/three-nodes.md)
 - [Buckets: what WasmKeep needs](deploy/buckets.md)
 - [Before you encrypt an app's state](deploy/encrypted-state.md)
+- [Encrypting an app's state, from start to end](deploy/encrypting-an-app.md)
 - [Load balancer, WAF and routing](deploy/front-door.md)
 - [Back up and restore the bucket](deploy/backup-and-restore.md)
 - [What it costs to run](deploy/cost.md)

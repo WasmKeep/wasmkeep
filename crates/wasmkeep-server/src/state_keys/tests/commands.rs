@@ -1,27 +1,37 @@
 //! What the commands do with an app's data keys: `wasmkeep state status`,
 //! `seal` and `rotate-key`, and the end of a change of secrets key.
 
-use wasmkeep_cluster::app_format::floor::{self, Minor};
+use wasmkeep_cluster::app_format::{
+    self,
+    floor::{self, Minor},
+};
+use wasmkeep_cluster::sealed_state::{SealedState, Seen};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::upgrade::{STATE_SEALING_BUILT, STATE_SEALING_RELEASE};
 
 use super::*;
 use crate::sealed::{ObjectName, seal};
 
-const NEXT: Minor = STATE_SEALING_RELEASE;
+pub(super) const NEXT: Minor = STATE_SEALING_RELEASE;
+const FORMAT: &str = "prod/formats/acme/shop/recorded-head";
 
-fn root() -> StateRoot {
+pub(super) fn root() -> StateRoot {
     StateRoot::new("prod", "acme", "shop")
 }
 
-async fn put_at(app: &StateKeys, key: &str, body: &[u8]) {
+pub(super) async fn put_at(app: &StateKeys, key: &str, body: &[u8]) {
     let body = PutPayload::from(body.to_vec());
     app.store.put(&StorePath::from(key), body).await.unwrap();
 }
 
+/// The name of the segment at transaction `n + 1`.
+pub(super) fn object(n: u64) -> String {
+    format!("wal/{:016x}-{:016x}-{:016x}.ltx", n + 1, 1, 1)
+}
+
 /// A history object, sealed under `key` or plain. Its name in the bucket.
-async fn history_object(app: &StateKeys, n: u64, key: Option<&DataKey>) -> String {
-    let object = format!("wal/{n:016x}");
+pub(super) async fn history_object(app: &StateKeys, n: u64, key: Option<&DataKey>) -> String {
+    let object = object(n);
     let ltx = b"LTX1 and a file".to_vec();
     let name = ObjectName::history(&root(), "cart", "78", &object);
     let body = key.map_or_else(|| ltx.clone(), |key| seal(key, &name, ltx.clone()).unwrap());
@@ -31,7 +41,7 @@ async fn history_object(app: &StateKeys, n: u64, key: Option<&DataKey>) -> Strin
 }
 
 /// Everything in the bucket but the probes, to see that nothing changed.
-async fn all(app: &StateKeys) -> BTreeMap<String, Vec<u8>> {
+pub(super) async fn all(app: &StateKeys) -> BTreeMap<String, Vec<u8>> {
     let metas: Vec<_> = app.store.list(None).try_collect().await.unwrap();
     let mut out = BTreeMap::new();
     for meta in metas {
@@ -44,9 +54,10 @@ async fn all(app: &StateKeys) -> BTreeMap<String, Vec<u8>> {
 
 /// An app whose floor is at the release that seals state, and its operator, as
 /// a `wasmkeep` of that release.
-async fn next_release() -> (Arc<Bucket>, StateKeys, Operator) {
+pub(super) async fn next_release() -> (Arc<Bucket>, StateKeys, Operator) {
     let (bucket, app) = new_app();
     put_at(&app, FLOOR, &floor::encode(NEXT)).await;
+    put_at(&app, FORMAT, app_format::ENABLED_BODY).await;
     let operator = Operator::new(bucket.clone(), "/prod/", "acme", "shop").with_built(NEXT);
     (bucket, app, operator)
 }
@@ -103,6 +114,9 @@ async fn a_status_says_what_it_can_with_and_without_a_key() {
     .unwrap();
     app.rotate(&keys, 0).await.unwrap();
     app.wrap_again(&keys, &keys[1]).await.unwrap();
+    for key in &keys {
+        app.try_copy(key).await.unwrap();
+    }
 
     // With both keys: nothing left to check but the history.
     let later = crate::alarm::now_ms() + 41 * DAY + DAY / 8;
@@ -184,6 +198,43 @@ async fn a_status_says_what_it_can_with_and_without_a_key() {
 
 type Damage = (&'static str, String, Option<Vec<u8>>, bool, &'static str);
 
+/// An app that was restored elsewhere from a backup of after a rotation's end has nothing of
+/// the data keys before: nothing needs them there, so nothing is wrong. It is if the app
+/// still takes what is under one, or if something is.
+#[tokio::test]
+async fn a_data_key_that_the_app_takes_no_more_may_be_gone() {
+    let keys = two_keys();
+    let (_, app) = new_app();
+    app.first(&keys).await.unwrap();
+    let (unused, sealed) = (current(0, 0, Use::Unused), current(0, 0, Use::Sealed));
+    app.advance(&keys, unused, sealed).await.unwrap();
+    let first = app.read(&keys, 0).await.unwrap();
+    app.rotate(&keys, 0).await.unwrap();
+    app.rotate(&keys, 1).await.unwrap();
+    for (at, _) in all(&app).await {
+        if at.contains("/0000000000000000.") {
+            app.store.delete(&StorePath::from(at)).await.unwrap();
+        }
+    }
+    let gone = "data key 0: nothing is left of it";
+    let says = async |history: bool| {
+        let history = match history {
+            true => Some(app.history(None).await.unwrap()),
+            false => None,
+        };
+        let report = app.report(&keys, history, 0).await.unwrap();
+        let has = |all: &[String]| all.iter().any(|one| one.contains(gone));
+        (has(&report.problems), has(&report.notes))
+    };
+    assert_eq!(says(false).await, (true, false), "still taken");
+    let (from, to) = (current(2, 0, Use::Sealed), current(2, 1, Use::Sealed));
+    app.advance(&keys, from, to).await.unwrap();
+    assert_eq!(says(false).await, (false, true));
+    assert_eq!(says(true).await, (false, true));
+    history_object(&app, 0, Some(&first)).await;
+    assert_eq!(says(true).await, (true, false), "something is under it");
+}
+
 /// Each way in which something is missing or damaged is named, with a key and,
 /// where names and forms are enough, without.
 #[tokio::test]
@@ -207,7 +258,7 @@ async fn a_status_names_what_is_missing_or_damaged() {
             Some(
                 format!(
                     "{} {}\n",
-                    current(1, 0, Use::Sealed).text(),
+                    current(1, 0, Use::Sealed).shown(),
                     "00".repeat(32)
                 )
                 .into(),
@@ -379,18 +430,21 @@ async fn a_history_is_counted_by_first_bytes() {
     assert_eq!(app.history(Some(3)).await.unwrap().total(), 3);
 
     let base = root().bucket_base(Family::History);
-    put_at(&app, &format!("{base}/cart/78/wal/empty"), b"").await;
-    put_at(
-        &app,
-        &format!("{base}/cart/78/wal/later"),
-        b"WKSEAL\x00\x02 and more",
-    )
-    .await;
+    let named = |n| format!("{base}/cart/78/{}", object(n));
+    put_at(&app, &named(8), b"").await;
+    put_at(&app, &named(9), b"WKSEAL\x00\x02 and more").await;
+    // What no reader takes for history is named, and not looked at.
+    for other in ["cart/78/wal/notes", "cart/notes", "notes"] {
+        put_at(&app, &format!("{base}/{other}"), b"LTX1").await;
+    }
     let found = app.history(None).await.unwrap();
     assert_eq!((found.unreadable, found.total()), (2, 7));
+    assert_eq!((found.other, found.other_named.len()), (3, 3));
     let report = app.report(&keys, Some(found), 0).await.unwrap();
     let problems = report.problems.join("\n");
-    assert!(problems.contains("wal/empty (empty)"), "{problems}");
+    assert!(problems.contains(".ltx (empty)"), "{problems}");
+    let notes = report.notes.join("\n");
+    assert!(notes.contains("cart/78/wal/notes"), "{notes}");
     // The app has data keys that nothing uses, and sealed history.
     assert!(
         problems.contains("does not say that the app is sealed"),
@@ -569,7 +623,7 @@ async fn a_number_without_a_copy_holds_the_old_key_unless_it_cannot_matter() {
     let line = body_of(&app, CURRENT).await.unwrap();
     let forged = format!(
         "{} {}\n",
-        current(2, 0, Use::Unused).text(),
+        current(2, 0, Use::Unused).shown(),
         "00".repeat(32)
     );
     put_raw(&app, CURRENT, forged.as_bytes()).await;
@@ -671,6 +725,8 @@ struct Raced {
     keeps: bool,
     /// This request is denied, and no other.
     denies: Option<usize>,
+    /// This write is done and gets no answer, and the request after it none either.
+    loses: Option<usize>,
     /// These are denied, each time: a kind of request, in a folder.
     forbids: Option<(&'static str, &'static str)>,
     /// What was denied last: "GET key".
@@ -698,7 +754,8 @@ impl Raced {
         }
         let forbidden =
             |(kind, folder): (&str, &str)| what == kind && format!("{of}/").starts_with(folder);
-        if Some(nth) == self.denies || self.forbids.is_some_and(forbidden) {
+        let after = self.loses.is_some_and(|lost| nth == lost + 1);
+        if after || Some(nth) == self.denies || self.forbids.is_some_and(forbidden) {
             *self.denied.lock().unwrap() = Some(format!("{what} {of}"));
             return Err(object_store::Error::PermissionDenied {
                 path: of.into(),
@@ -707,6 +764,65 @@ impl Raced {
         }
         Ok(())
     }
+}
+
+/// A copy of the bucket of `app`, whose requests `of` says more of.
+async fn copy_of(app: &StateKeys, of: impl FnOnce(&mut Raced)) -> Arc<dyn ObjectStore> {
+    Arc::new(Meanwhile(raced(app, of).await))
+}
+
+async fn raced(app: &StateKeys, of: impl FnOnce(&mut Raced)) -> Arc<Raced> {
+    let inner = Arc::new(InMemory::new());
+    for (at, body) in all(app).await {
+        let at = StorePath::from(at);
+        inner.put(&at, body.into()).await.unwrap();
+    }
+    let mut raced = Raced {
+        inner,
+        requests: 0.into(),
+        at: usize::MAX,
+        objects: Vec::new(),
+        removed: Vec::new(),
+        deletes: Mutex::default(),
+        keeps: false,
+        denies: None,
+        loses: None,
+        forbids: None,
+        denied: Mutex::default(),
+        absent: None,
+    };
+    of(&mut raced);
+    Arc::new(raced)
+}
+
+/// One in which each request of that kind in that folder is denied.
+pub(super) async fn forbidding(
+    app: &StateKeys,
+    forbids: (&'static str, &'static str),
+) -> Arc<dyn ObjectStore> {
+    copy_of(app, |raced| raced.forbids = Some(forbids)).await
+}
+
+/// One in which `body` comes to `at` right before the nth request; `None`: it goes.
+pub(super) async fn meanwhile(
+    app: &StateKeys,
+    nth: usize,
+    at: StorePath,
+    body: Option<Vec<u8>>,
+) -> Arc<dyn ObjectStore> {
+    copy_of(app, |raced| {
+        raced.at = nth;
+        match body {
+            Some(body) => raced.objects.push((at, body)),
+            None => raced.removed.push(at),
+        }
+    })
+    .await
+}
+
+async fn body_of_at(app: &StateKeys, at: &str) -> Vec<u8> {
+    let found = app.store.get(&StorePath::from(at)).await.unwrap();
+    found.bytes().await.unwrap().to_vec()
 }
 
 #[derive(Debug, Clone)]
@@ -726,8 +842,13 @@ impl ObjectStore for Meanwhile {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        let lost = Some(self.0.sent()) == self.0.loses;
         self.0.request("PUT", at.as_ref()).await?;
-        self.0.inner.put_opts(at, payload, options).await
+        let done = self.0.inner.put_opts(at, payload, options).await;
+        if lost {
+            return Err(super::failure());
+        }
+        done
     }
     async fn put_multipart_opts(
         &self,
@@ -841,6 +962,7 @@ async fn a_data_key_drawn_while_the_old_key_is_retired_is_not_lost() {
                     deletes: Mutex::default(),
                     keeps: false,
                     denies: None,
+                    loses: None,
                     forbids: None,
                     denied: Mutex::default(),
                     absent: None,
@@ -914,6 +1036,7 @@ async fn a_kept_copy_that_goes_away_is_missed_before_the_next_delete() {
                 deletes: Mutex::default(),
                 keeps: false,
                 denies: None,
+                loses: None,
                 forbids: None,
                 denied: Mutex::default(),
                 absent: None,
@@ -956,6 +1079,7 @@ fn denying_and_drawn(
         deletes: Mutex::default(),
         keeps: false,
         denies: Some(at),
+        loses: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -1130,6 +1254,7 @@ async fn a_missing_permission_stops_the_end_of_a_change_of_key() {
                 deletes: Mutex::default(),
                 keeps: false,
                 denies: None,
+                loses: None,
                 forbids: Some((kind, folder)),
                 denied: Mutex::default(),
                 absent: None,
@@ -1182,6 +1307,18 @@ async fn a_denied_request_is_never_read_as_damage() {
             assert!(said.unwrap().problems.is_empty());
             assert!(at >= 10, "{at}");
             break;
+        }
+        let of = store.denied.lock().unwrap().clone().unwrap();
+        // Not rights that a status needs: it says what it could not see.
+        let beside = [
+            ("state-keys-tried/", "was last tried"),
+            ("control/asks", "what maps were asked"),
+            ("shop/floor", "upgrade floor"),
+        ];
+        if let Some((_, says)) = beside.iter().find(|(folder, _)| of.contains(folder)) {
+            let not = said.unwrap().not_checked.join(" ");
+            assert!(not.contains(says), "at {at}: {not}");
+            continue;
         }
         assert!(denied(said.as_ref().unwrap_err()), "at {at}: {said:?}");
         drop(app);
@@ -1433,6 +1570,7 @@ async fn a_copy_that_stays_after_its_delete_ends_the_run() {
         deletes: Mutex::default(),
         keeps: true,
         denies: None,
+        loses: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -1462,6 +1600,7 @@ async fn a_bucket_that_remembers_what_was_absent_is_refused() {
         deletes: Mutex::default(),
         keeps: false,
         denies: None,
+        loses: None,
         forbids: None,
         denied: Mutex::default(),
         absent: Some(Mutex::default()),
@@ -1580,8 +1719,8 @@ async fn nothing_is_sealed_or_rotated_before_its_release() {
         return;
     }
     for refused in [
-        operator.seal(&keys).await.map(drop),
-        operator.rotate(&keys, None).await.map(drop),
+        operator.seal(&keys, &keys[0], Wait::none()).await.map(drop),
+        operator.rotate(&keys, None, Wait::none()).await.map(drop),
         operator.plan_rewrite(&keys, 0).await.map(drop),
     ] {
         assert_eq!(refused, Err(OperateError::NotBuilt));
@@ -1594,16 +1733,16 @@ async fn nothing_is_sealed_or_rotated_before_its_release() {
     assert_eq!(all(&app).await, before);
 }
 
-async fn live_node(app: &StateKeys, id: &str, version: &str) {
+pub(super) async fn live_node(app: &StateKeys, id: &str, version: &str) {
     live_node_saying(app, id, version, "take sealed-state").await;
 }
 
-async fn live_node_saying(app: &StateKeys, id: &str, version: &str, words: &str) {
+pub(super) async fn live_node_saying(app: &StateKeys, id: &str, version: &str, words: &str) {
     let body = node_saying(id, version, words);
     put_at(app, &format!("prod/nodes/{id}"), &body).await;
 }
 
-fn node_saying(id: &str, version: &str, words: &str) -> Vec<u8> {
+pub(super) fn node_saying(id: &str, version: &str, words: &str) -> Vec<u8> {
     let now = crate::alarm::now_ms();
     format!(
         "wasmkeep-node 3\nlive test\n{now}\n{id}\nhttp://10.0.0.9:8080\n{version}\nacme/shop\n\n\n\
@@ -1623,8 +1762,8 @@ async fn an_app_is_sealed_once_and_for_good() {
     let refused = async |said: &str| {
         let before = all(&app).await;
         for refused in [
-            operator.seal(&keys).await.map(drop),
-            operator.rotate(&keys, None).await.map(drop),
+            operator.seal(&keys, &keys[0], Wait::none()).await.map(drop),
+            operator.rotate(&keys, None, Wait::none()).await.map(drop),
         ] {
             let refused = refused.unwrap_err().to_string();
             assert!(refused.contains(said), "{said}: {refused}");
@@ -1633,7 +1772,7 @@ async fn an_app_is_sealed_once_and_for_good() {
     };
     // A node that does not say what it holds; one of the version before.
     live_node(&app, "n1", &format!("{NEXT}.0")).await;
-    refused("do not say which secrets keys they hold").await;
+    refused("n1 does not say which secrets keys it holds").await;
     // One that has no secrets key, or whose version seals nothing.
     live_node_saying(&app, "n1", &format!("{NEXT}.0"), "take").await;
     refused("`sealed-state`").await;
@@ -1658,21 +1797,322 @@ async fn an_app_is_sealed_once_and_for_good() {
         app.store.delete(&StorePath::from(at)).await.unwrap();
     }
     assert_eq!(
-        operator.rotate(&keys, None).await,
+        operator.rotate(&keys, None, Wait::none()).await,
         Err(OperateError::NotSealed)
     );
+    // Records that would not say where an actor's acknowledged writes ended.
+    app.store.delete(&StorePath::from(FORMAT)).await.unwrap();
+    let before = all(&app).await;
+    let not = operator.seal(&keys, &keys[0], Wait::none()).await;
+    assert_eq!(not, Err(OperateError::NoRecordedHead("acme/shop".into())));
+    assert_eq!(all(&app).await, before);
+    put_at(&app, FORMAT, app_format::ENABLED_BODY).await;
 
     let sealed = current(0, 0, Use::Sealed);
-    let done = operator.seal(&keys).await.unwrap();
+    let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
     assert_eq!((done.current, done.already), (sealed, false));
     for key in &keys {
         let key = std::slice::from_ref(key);
         assert_eq!(app.read_current(key).await.unwrap().unwrap().0, sealed);
     }
-    let done = operator.seal(&keys).await.unwrap();
+    let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
     assert_eq!((done.current, done.already), (sealed, true));
     bucket.broken.lock().unwrap().clear(); // the objects this test placed
     check(&bucket, &keys, &[], "sealed").await;
+}
+
+/// The command was stopped between the mark and the line, and every node of the app started
+/// again: they refuse it, and that is not in the way of the command, which goes on.
+#[tokio::test]
+async fn an_app_that_is_half_way_is_encrypted_by_the_next_run() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let older = body_of(&app, CURRENT).await.unwrap();
+    app.mark().await.unwrap();
+    let half_way = SealedState {
+        refused: Some(wasmkeep_cluster::sealed_state::HALF_WAY.into()),
+        keys: vec![0],
+        ..serving(&keys, None)
+    };
+    node_with(&app, "n1", half_way).await;
+    let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    assert_eq!(done.current, current(0, 0, Use::Sealed));
+
+    // An older line was put back, and all nodes began since: it looks the same. The history
+    // tells, wherever the encrypted object is.
+    let under = app.read(&keys, 0).await.unwrap();
+    for n in 0..5 {
+        history_object(&app, n, None).await;
+    }
+    let object = history_object(&app, 9, Some(&under)).await;
+    put_raw(&app, CURRENT, &older).await;
+    let refused = operator.seal(&keys, &keys[0], Wait::none()).await;
+    let refused = refused.unwrap_err();
+    assert!(matches!(&refused, OperateError::PutBack { object: o, .. } if *o == object));
+    // As it says.
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    assert_eq!(plan.number, 0);
+}
+
+/// Encrypting it was begun and is given up: the mark goes, the floor stays, and the next
+/// `state seal` goes on as if nothing had been.
+#[tokio::test]
+async fn encrypting_an_app_is_given_up_while_nothing_is_encrypted() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    assert!(!operator.give_up().await.unwrap(), "nothing was begun");
+    app.first(&keys).await.unwrap();
+    for n in 0..5 {
+        history_object(&app, n, None).await;
+    }
+    let floor = body_of_at(&app, FLOOR).await;
+    assert!(!operator.give_up().await.unwrap(), "nothing is marked");
+    app.mark().await.unwrap();
+    // A node that could never serve it encrypted is why it is given up: not in the way.
+    let words = "take\nload actors=0 sockets=0\nsealed-state unread=denied";
+    put_at(
+        &app,
+        "prod/nodes/n1",
+        &node_saying("n1", &format!("{NEXT}.0"), words),
+    )
+    .await;
+    assert!(operator.can_give_up().await.unwrap());
+    assert_eq!(app.marked().await, Ok(Marked::Sealed), "that only looks");
+    assert!(operator.give_up().await.unwrap());
+    assert_eq!(app.marked().await, Ok(Marked::Never));
+    assert_eq!(body_of_at(&app, FLOOR).await, floor);
+
+    let node = StorePath::from("prod/nodes/n1");
+    app.store.delete(&node).await.unwrap();
+    let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    assert_eq!(done.current, current(0, 0, Use::Sealed));
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
+}
+
+/// Not of an app that is encrypted, or that something says it of: the line, a live node, its
+/// history alone, or a floor beside which there is no data key.
+#[tokio::test]
+async fn an_app_that_may_be_encrypted_is_not_given_up() {
+    let keys = two_keys();
+    let refused = async |app: &StateKeys, operator: &Operator, says: &str| {
+        let before = all(app).await;
+        let refused = operator.give_up().await.unwrap_err();
+        assert!(matches!(refused, OperateError::Encrypted(_)), "{refused}");
+        assert!(refused.to_string().contains(says), "{says}: {refused}");
+        assert_eq!(all(app).await, before);
+    };
+    let (_, app, operator) = next_release().await;
+    app.first(&keys).await.unwrap();
+    let older = body_of(&app, CURRENT).await.unwrap();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    refused(&app, &operator, " sealed`").await;
+    // An older line put back.
+    let under = app.read(&keys, 0).await.unwrap();
+    put_raw(&app, CURRENT, &older).await;
+    let saw = serving(&keys, Some(current(0, 0, Use::Sealed)));
+    node_with(&app, "n1", saw).await;
+    refused(&app, &operator, "live node n1").await;
+    let node = StorePath::from("prod/nodes/n1");
+    app.store.delete(&node).await.unwrap();
+    for n in 0..5 {
+        history_object(&app, n, None).await;
+    }
+    let object = history_object(&app, 9, Some(&under)).await;
+    refused(&app, &operator, &object).await;
+
+    let (_, app, operator) = next_release().await;
+    app.mark().await.unwrap();
+    refused(&app, &operator, "no data key").await;
+}
+
+/// An app that `state seal` was stopped over, and its line once it had gone on.
+async fn half_way() -> (StateKeys, Vec<u8>) {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let older = body_of(&app, CURRENT).await.unwrap();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    let sealed = body_of(&app, CURRENT).await.unwrap();
+    put_raw(&app, CURRENT, &older).await;
+    for n in 0..3 {
+        history_object(&app, n, None).await;
+    }
+    (app, sealed)
+}
+
+/// `state seal` goes to its end between any two requests of the one that gives up, and then
+/// any one request of that gets no answer, or a write is done that is told as failed: an app
+/// whose line says `sealed` never stays without its mark.
+#[tokio::test(start_paused = true)]
+async fn nothing_that_gives_up_leaves_an_encrypted_app_without_its_mark() {
+    let (app, sealed) = half_way().await;
+    let mut back = 0;
+    for nth in 0..40 {
+        for fails in 0..40 {
+            for lost in [false, true] {
+                let mut raced = None;
+                let store = copy_of(&app, |plan| {
+                    plan.at = nth;
+                    plan.objects.push((app.path(CURRENT), sealed.clone()));
+                    match lost {
+                        true => plan.loses = Some(fails),
+                        false => plan.denies = Some(fails),
+                    }
+                    raced = Some(Arc::clone(&plan.inner));
+                })
+                .await;
+                let operator = Operator::new(store, "prod", "acme", "shop").with_built(NEXT);
+                let said = operator.give_up().await;
+                let after = app_in(raced.unwrap());
+                let when = format!("sealed at {nth}, {fails} fails, lost: {lost}: {said:?}");
+                let line = body_of(&after, CURRENT).await.unwrap();
+                if line == sealed {
+                    assert_eq!(after.marked().await, Ok(Marked::Sealed), "{when}");
+                    back += usize::from(said.is_err());
+                }
+            }
+        }
+    }
+    assert!(back > 0);
+}
+
+/// One that went to its end while the history was read is seen before anything is written.
+#[tokio::test(start_paused = true)]
+async fn giving_up_looks_once_more_after_it_read_the_history() {
+    let (app, sealed) = half_way().await;
+    let mut seen = 0;
+    for nth in 0..40 {
+        let raced = raced(&app, |plan| {
+            plan.at = nth;
+            plan.objects.push((app.path(CURRENT), sealed.clone()));
+            plan.forbids = Some(("PUT", "prod/formats/"));
+        })
+        .await;
+        let store = Arc::new(Meanwhile(Arc::clone(&raced)));
+        let operator = Operator::new(store, "prod", "acme", "shop").with_built(NEXT);
+        let said = operator.give_up().await.unwrap_err().to_string();
+        let wrote = raced.denied.lock().unwrap().is_some();
+        seen += usize::from(said.contains("another command") && !wrote);
+    }
+    // The history is four requests at least: its list, and each object.
+    assert!(seen >= 4, "{seen}");
+}
+
+/// It cannot say what became of the mark: then it says so, and what to run.
+#[tokio::test(start_paused = true)]
+async fn giving_up_without_an_answer_says_that_the_mark_may_be_gone() {
+    let (app, _) = half_way().await;
+    let mut said_so = 0;
+    for nth in 0..40 {
+        let inner = app_in(copy_of(&app, |_| {}).await);
+        // From the nth write on, nothing answers any more.
+        let bucket = Bucket::default();
+        for (at, body) in all(&inner).await {
+            let at = StorePath::from(at);
+            bucket.inner.put(&at, body.into()).await.unwrap();
+        }
+        bucket.plan().fault = Some((nth, Fault::LostThenDown));
+        let bucket = Arc::new(bucket);
+        let operator = Operator::new(bucket.clone(), "prod", "acme", "shop").with_built(NEXT);
+        let said = operator.give_up().await;
+        if !bucket.heal().await {
+            assert!(said.unwrap());
+            break;
+        }
+        let said = said.unwrap_err();
+        assert!(matches!(said, OperateError::MarkMayBeOff(_)), "{said}");
+        for part in ["state status", "`wasmkeep state seal` again"] {
+            assert!(said.to_string().contains(part), "{said}");
+        }
+        said_so += 1;
+    }
+    assert_eq!(said_so, 1, "one write is made");
+}
+
+/// Not beside a restore, of an actor or of the app; nor if something else than the history
+/// was ever encrypted: a staged restore, or what a map was asked.
+#[tokio::test]
+async fn an_app_is_not_given_up_beside_a_restore_or_what_else_is_encrypted() {
+    let (app, _) = half_way().await;
+    let operator = Operator::new(app.store.clone(), "prod", "acme", "shop").with_built(NEXT);
+    let not = async |at: &str, body: &[u8], says: &str| {
+        put_at(&app, at, body).await;
+        let refused = operator.give_up().await.unwrap_err().to_string();
+        assert!(refused.contains(says), "{says}: {refused}");
+        assert_eq!(app.marked().await, Ok(Marked::Sealed));
+        app.store.delete(&StorePath::from(at)).await.unwrap();
+    };
+    let root = StateRoot::new("prod", "acme", "shop");
+    let request = root.bucket_key(
+        wasmkeep_cluster::state_root::Family::Restores,
+        "cart/78/0123456789abcdef",
+    );
+    not(&request, b"x", "a restore of cart/x is asked").await;
+    not("prod/apps/acme/shop/restoring", b"x", "restoring").await;
+    let under = app.read(&two_keys(), 0).await.unwrap();
+    let staged = crate::sealed::ObjectName::staged(&root, "cart/78/0123456789abcdef.ltx");
+    let staged = crate::sealed::seal(&under, &staged, b"LTX1 and a file".to_vec()).unwrap();
+    not(&format!("{request}.ltx"), &staged, "encrypted object").await;
+    let ask = r#"{"call":{"sealed":"HEX"}}"#;
+    let object: String = staged.iter().map(|b| format!("{b:02x}")).collect();
+    let ask = ask.replace("HEX", &object);
+    not(
+        "prod/control/asks/acme/shop/0123456789abcdef",
+        ask.as_bytes(),
+        "control/asks/",
+    )
+    .await;
+    assert!(operator.give_up().await.unwrap());
+}
+
+/// The line says that the app is encrypted, and its floor does not.
+#[tokio::test]
+async fn a_status_names_an_encrypted_app_without_its_mark() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    let unmarked = body_of_at(&app, FLOOR).await;
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    let names = async || {
+        let report = app.report(&keys, None, 0).await.unwrap();
+        report.to_do.iter().any(|one| one.contains("upgrade floor"))
+    };
+    assert!(!names().await);
+    put_at(&app, FLOOR, &unmarked).await;
+    assert!(names().await);
+    // As it says.
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    assert!(!names().await);
+}
+
+/// `state seal` and giving it up at once: whichever way they fall, a line that says `sealed`
+/// has its mark in the end.
+#[tokio::test]
+async fn a_line_that_comes_while_it_is_given_up_keeps_its_mark() {
+    let keys = two_keys();
+    // The line comes right after the mark went.
+    let (bucket, app, operator) = next_release().await;
+    app.first(&keys).await.unwrap();
+    let older = body_of(&app, CURRENT).await.unwrap();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    let sealed = body_of(&app, CURRENT).await.unwrap();
+    put_raw(&app, CURRENT, &older).await;
+    let line = (app.path(CURRENT).to_string(), sealed);
+    *bucket.follows.lock().unwrap() = Some(("floor".into(), vec![line]));
+    let refused = operator.give_up().await.unwrap_err();
+    assert!(refused.to_string().contains("another command"), "{refused}");
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
+
+    // The mark goes right after the line came.
+    let (bucket, app, operator) = next_release().await;
+    let unmarked = body_of_at(&app, FLOOR).await;
+    app.first(&keys).await.unwrap();
+    app.mark().await.unwrap();
+    let gone = vec![(FLOOR.to_owned(), unmarked)];
+    *bucket.follows.lock().unwrap() = Some((CURRENT.into(), gone));
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    assert!(bucket.follows.lock().unwrap().is_none(), "it went");
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
 }
 
 /// The mark is in the app's floor before the line says `sealed`, and the nodes
@@ -1688,7 +2128,10 @@ async fn the_floor_is_marked_before_the_nodes_are_asked_again() {
     let body = node_saying("n1", &format!("{NEXT}.0"), words);
     let node = "prod/nodes/n1".to_owned();
     *bucket.follows.lock().unwrap() = Some(("floor".into(), vec![(node.clone(), body)]));
-    let stopped = operator.seal(&keys).await.unwrap_err();
+    let stopped = operator
+        .seal(&keys, &keys[0], Wait::none())
+        .await
+        .unwrap_err();
     assert!(matches!(&stopped, OperateError::Marked { .. }), "{stopped}");
     let said = stopped.to_string();
     for named in [
@@ -1705,10 +2148,13 @@ async fn the_floor_is_marked_before_the_nodes_are_asked_again() {
     assert_eq!(line, current(0, 0, Use::Unused));
 
     // Before it marks anything, it says the same without the rest.
-    let again = operator.seal(&keys).await.unwrap_err();
+    let again = operator
+        .seal(&keys, &keys[0], Wait::none())
+        .await
+        .unwrap_err();
     assert!(matches!(&again, OperateError::NodesDenied { nodes, .. } if nodes == &["n1"]));
     app.store.delete(&StorePath::from(node)).await.unwrap();
-    let done = operator.seal(&keys).await.unwrap();
+    let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
     assert_eq!(done.current, current(0, 0, Use::Sealed));
     // The floor itself is as it was, and a mark that is lost is put back.
     let marked = app.store.get(&StorePath::from(FLOOR)).await.unwrap();
@@ -1716,7 +2162,13 @@ async fn the_floor_is_marked_before_the_nodes_are_asked_again() {
     assert_eq!(floor::decode(Some(&marked)), Ok(Some(NEXT)));
     put_at(&app, FLOOR, &floor::encode(NEXT)).await;
     assert_eq!(app.marked().await, Ok(Marked::Never));
-    assert!(operator.seal(&keys).await.unwrap().already);
+    assert!(
+        operator
+            .seal(&keys, &keys[0], Wait::none())
+            .await
+            .unwrap()
+            .already
+    );
     assert_eq!(app.marked().await, Ok(Marked::Sealed));
 }
 
@@ -1728,13 +2180,13 @@ async fn the_floor_is_marked_before_the_nodes_are_asked_again() {
 async fn a_lost_mark_is_put_back_beside_the_node_that_needs_it() {
     let (_, app, operator) = next_release().await;
     let keys = two_keys();
-    operator.seal(&keys).await.unwrap();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
     put_at(&app, FLOOR, &floor::encode(NEXT)).await;
     let words = "take\nload actors=0 sockets=0\nsealed-state unread=denied";
     live_node_saying(&app, "n1", &format!("{NEXT}.0"), words).await;
     let changed = "prod/apps/acme/shop/changed";
     let before = all(&app).await;
-    let done = operator.seal(&keys).await.unwrap();
+    let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
     assert!(done.already);
     assert_eq!(app.marked().await, Ok(Marked::Sealed));
     let mut after = all(&app).await;
@@ -1750,11 +2202,14 @@ async fn a_lost_mark_is_put_back_beside_the_node_that_needs_it() {
     put_at(&app, FLOOR, &floor::encode(NEXT)).await;
     let forged = format!(
         "{} {}\n",
-        current(0, 0, Use::Sealed).text(),
+        current(0, 0, Use::Sealed).shown(),
         "00".repeat(32)
     );
     put_raw(&app, CURRENT, forged.as_bytes()).await;
-    let refused = operator.seal(&keys).await.unwrap_err();
+    let refused = operator
+        .seal(&keys, &keys[0], Wait::none())
+        .await
+        .unwrap_err();
     assert!(
         matches!(refused, OperateError::NodesDenied { .. }),
         "{refused}"
@@ -1805,7 +2260,7 @@ async fn sealing_goes_on_from_the_line_it_finds() {
     let (_, app, operator) = next_release().await;
     let keys = two_keys();
     let first = app.first(&keys).await.unwrap();
-    let done = operator.seal(&keys).await.unwrap();
+    let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
     assert_eq!(done.current, current(0, 0, Use::Sealed));
     assert_eq!(app.read(&keys, 0).await.unwrap().id(), first.id());
 }
@@ -1820,7 +2275,10 @@ async fn an_app_that_lost_its_data_keys_gets_no_others() {
     let object = history_object(&app, 0, Some(&lost)).await;
     let before = all(&app).await;
     let expected = OperateError::KeysLost(object);
-    assert_eq!(operator.seal(&keys).await, Err(expected.clone()));
+    assert_eq!(
+        operator.seal(&keys, &keys[0], Wait::none()).await,
+        Err(expected.clone())
+    );
     let rewritten = operator.plan_rewrite(&keys, 0).await.map(drop);
     assert_eq!(rewritten, Err(expected));
     assert_eq!(all(&app).await, before);
@@ -1832,8 +2290,10 @@ async fn an_app_that_lost_its_data_keys_gets_no_others() {
 async fn a_rotation_is_for_any_caller() {
     let (_, app, operator) = next_release().await;
     let keys = two_keys();
-    operator.seal(&keys).await.unwrap();
-    let racing = futures_util::future::join_all((0..4).map(|_| operator.rotate(&keys, Some(0))));
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    let racing = futures_util::future::join_all(
+        (0..4).map(|_| operator.rotate(&keys, Some(0), Wait::none())),
+    );
     let mut done = Vec::new();
     for one in racing.await {
         match one {
@@ -1844,9 +2304,17 @@ async fn a_rotation_is_for_any_caller() {
             ),
         }
     }
-    assert_eq!(done, [Rotated { from: 0, to: 1 }]);
+    let rotated = |from: u64| Rotated {
+        from: Some(from),
+        to: from + 1,
+        waiting: Vec::new(),
+    };
+    assert_eq!(done, [rotated(0)]);
     // While the secrets key is being changed, it takes both, and says so.
-    let one = operator.rotate(&keys[..1], None).await.unwrap_err();
+    let one = operator
+        .rotate(&keys[..1], None, Wait::none())
+        .await
+        .unwrap_err();
     assert_eq!(
         one,
         OperateError::EverySecretsKey(vec![keys[1].id().into()])
@@ -1854,12 +2322,12 @@ async fn a_rotation_is_for_any_caller() {
     let said = one.to_string();
     assert!(said.contains(keys[1].id()) && said.contains("give both key files"));
     // Decided on what is not current any more: nothing is drawn.
-    let late = operator.rotate(&keys, Some(0)).await;
+    let late = operator.rotate(&keys, Some(0), Wait::none()).await;
     let moved = StateKeyError::Moved(Some(1));
     assert_eq!(late, Err(OperateError::Keys(moved)));
     assert_eq!(app.list().await.unwrap().len(), 2);
-    let next = operator.rotate(&keys, None).await.unwrap();
-    assert_eq!(next, Rotated { from: 1, to: 2 });
+    let next = operator.rotate(&keys, None, Wait::none()).await.unwrap();
+    assert_eq!(next, rotated(1));
     let line = app.read_current(&keys).await.unwrap().unwrap().0;
     assert_eq!(line, current(2, 0, Use::Sealed));
 }
@@ -1876,11 +2344,11 @@ fn lost(oldest: u64, give_up_older: bool) -> Lost {
 async fn worn() -> (Arc<Bucket>, StateKeys, Operator, [SecretsKey; 2]) {
     let (bucket, app, operator) = next_release().await;
     let keys = two_keys();
-    operator.seal(&keys).await.unwrap();
-    operator.rotate(&keys, None).await.unwrap();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    operator.rotate(&keys, None, Wait::none()).await.unwrap();
     let (from, to) = (current(1, 0, Use::Sealed), current(1, 1, Use::SealedOnly));
     app.advance(&keys, from, to).await.unwrap();
-    operator.rotate(&keys, None).await.unwrap();
+    operator.rotate(&keys, None, Wait::none()).await.unwrap();
     for number in [1, 2] {
         let key = app.read(&keys, number).await.unwrap();
         history_object(&app, number, Some(&key)).await;
@@ -1967,7 +2435,7 @@ async fn a_forged_line_is_shown_and_not_believed() {
     let (_, app, operator, keys) = worn().await;
     let forged = format!(
         "{} {}\n",
-        current(2, 2, Use::Unused).text(),
+        current(2, 2, Use::Unused).shown(),
         "00".repeat(32)
     );
     put_raw(&app, CURRENT, forged.as_bytes()).await;
@@ -2049,25 +2517,289 @@ async fn a_line_is_not_written_for_an_app_that_never_was_sealed() {
     assert!(matches!(&other, OperateError::NoKeyOpens(why) if why.contains(keys[0].id())));
 }
 
-/// Live nodes cannot say yet what they saw, so none may be live: before the
-/// plan, and between it and the write.
+/// A live node with the line that `said` holds.
+pub(super) async fn node_with(app: &StateKeys, id: &str, said: SealedState) {
+    let words = format!(
+        "take sealed-state\nload actors=0 sockets=0\n{}",
+        said.line()
+    );
+    live_node_saying(app, id, &format!("{NEXT}.0"), &words).await;
+}
+
+/// What a node that serves the app with the first of `keys` says of `line`.
+pub(super) fn serving(keys: &[SecretsKey], line: Option<Current>) -> SealedState {
+    SealedState {
+        secrets: vec![keys[0].id().into()],
+        keys: line.map(|line| line.number).into_iter().collect(),
+        seen: line.map(|line| Seen {
+            number: line.number,
+            oldest: line.oldest,
+            used: line.used.word().into(),
+        }),
+        seals: line
+            .filter(|line| line.used > Use::Unused)
+            .map(|line| line.number),
+        ..SealedState::default()
+    }
+}
+
+/// Beside live nodes the lost line is the furthest of each field that they saw,
+/// also over one that is authentic and behind it. The operator may only be
+/// stricter. A node that says nothing, or says it otherwise by the time of the
+/// write, stops it.
 #[tokio::test]
-async fn a_line_is_not_written_beside_a_live_node() {
+async fn a_lost_line_is_what_live_nodes_saw() {
     let (_, app, operator, keys) = worn().await;
+    let right = app.read_current(&keys).await.unwrap().unwrap().0;
+    assert_eq!(right, current(2, 1, Use::SealedOnly));
+    let old = app.fetch(CURRENT).await.unwrap().unwrap().0;
+    node_with(&app, "n1", serving(&keys, Some(right))).await;
+    let planned = operator.plan_rewrite(&keys, 0).await.map(drop);
+    assert_eq!(planned, Err(OperateError::LineIsRight(right)));
+
+    // Two nodes, each with a part of it.
+    app.rotate(&keys, 2).await.unwrap();
+    put_raw(&app, CURRENT, &old).await;
+    let (ahead, only) = (current(3, 0, Use::Sealed), current(1, 1, Use::SealedOnly));
+    let mut refusing = serving(&keys, Some(ahead));
+    refusing.refused = Some("went-back".into());
+    node_with(&app, "n1", refusing).await;
+    node_with(&app, "n2", serving(&keys, Some(only))).await;
+    for keys in [&keys[..], &keys[..1]] {
+        let refused = operator.rotate(keys, None, Wait::none()).await.unwrap_err();
+        let said = refused.to_string();
+        assert!(matches!(refused, OperateError::Behind { .. }), "{said}");
+        assert!(said.contains("n1") && !said.contains("n2"), "{said}");
+    }
+    for damaged in [Some(&old[..]), None, Some(b"damaged")] {
+        damage(&app, damaged).await;
+        let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+        assert_eq!(plan.seen, Some(current(3, 1, Use::SealedOnly)));
+        let text = plan.to_text();
+        assert!(text.contains("Live nodes saw it say: data key 3"), "{text}");
+        assert_no_key(&app, &keys, &text).await;
+        let low = operator.rewrite(&keys, &plan, lost(0, true)).await;
+        assert_eq!(low, Err(OperateError::OldestTooLow { oldest: 0, seen: 1 }));
+        // A node that comes between, and saw more.
+        let later = current(3, 2, Use::Sealed);
+        node_with(&app, "n3", serving(&keys, Some(later))).await;
+        let before = all(&app).await;
+        let moved = operator.rewrite(&keys, &plan, lost(1, false)).await;
+        assert!(matches!(
+            moved,
+            Err(OperateError::Keys(StateKeyError::Moved(_)))
+        ));
+        live_node(&app, "n3", &format!("{NEXT}.0")).await;
+        let silent = operator.plan_rewrite(&keys, 0).await.unwrap_err();
+        assert!(matches!(silent, OperateError::NodesNotReady(_)), "{silent}");
+        let node = StorePath::from("prod/nodes/n3");
+        app.store.delete(&node).await.unwrap();
+        let mut after = all(&app).await;
+        after.insert(node.to_string(), before[&node.to_string()].clone());
+        assert_eq!(after, before);
+        let written = operator.rewrite(&keys, &plan, lost(1, false)).await;
+        let line = current(3, 1, Use::SealedOnly);
+        assert_eq!(written, Ok(line));
+        assert_eq!(app.read_current(&keys).await.unwrap().unwrap().0, line);
+    }
+}
+
+/// The nodes saw an app that has a key and is not sealed: writing its line again
+/// does not seal it.
+#[tokio::test]
+async fn a_line_that_nodes_saw_unused_stays_unused() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let unused = current(0, 0, Use::Unused);
+    node_with(&app, "n1", serving(&keys, Some(unused))).await;
     damage(&app, None).await;
     let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
-    let text = plan.to_text();
-    assert!(text.contains("No node of the app is live"), "{text}");
-    assert!(text.contains("remembers a later line"), "{text}");
-    assert_no_key(&app, &keys, &text).await;
-    live_node(&app, "n1", &format!("{NEXT}.0")).await;
+    let written = operator.rewrite(&keys, &plan, lost(0, false)).await;
+    assert_eq!(written, Ok(unused));
+}
+
+/// Every live node must be able to serve the app encrypted, and is named with
+/// what it lacks: before anything is written, and again after the mark.
+#[tokio::test]
+async fn an_app_is_not_sealed_beside_a_node_that_could_not_serve_it() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    let good = serving(&keys, None);
+    let other = secrets_key("99");
+    let refusing = SealedState {
+        refused: Some("keys-gone".into()),
+        ..good.clone()
+    };
+    let without = SealedState {
+        secrets: Vec::new(),
+        ..good.clone()
+    };
+    let another = SealedState {
+        secrets: vec![other.id().into()],
+        ..good.clone()
+    };
+    let later = SealedState {
+        seen: Some(Seen {
+            number: 0,
+            oldest: 0,
+            used: "of-tomorrow".into(),
+        }),
+        ..good.clone()
+    };
+    let saw = serving(&keys, Some(current(0, 0, Use::Sealed)));
+    node_with(&app, "n1", good.clone()).await;
     let before = all(&app).await;
-    let refused = OperateError::NodesNotAsked(vec!["n1".into()]);
-    let planned = operator.plan_rewrite(&keys, 0).await.map(drop);
-    assert_eq!(planned, Err(refused.clone()));
-    let written = operator.rewrite(&keys, &plan, lost(1, false)).await;
-    assert_eq!(written, Err(refused));
+    for (said, named) in [
+        (refusing, "refuses the app already (keys-gone)"),
+        (without, "has no secrets key"),
+        (another, other.id()),
+        (later, "of a later version"),
+        (saw, "--rewrite-current"),
+    ] {
+        node_with(&app, "n2", said).await;
+        for refused in [
+            operator.seal(&keys, &keys[0], Wait::none()).await.map(drop),
+            operator.rotate(&keys, None, Wait::none()).await.map(drop),
+        ] {
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(named), "{named}: {refused}");
+            assert!(
+                refused.contains("n2") && !refused.contains("n1"),
+                "{refused}"
+            );
+        }
+    }
+    app.store
+        .delete(&StorePath::from("prod/nodes/n2"))
+        .await
+        .unwrap();
     assert_eq!(all(&app).await, before);
+}
+
+/// `state seal` stops at each of its waits with what is true then, and goes on
+/// from there when it is run again. No node writes in the clear once it says that
+/// all of them seal.
+#[tokio::test]
+async fn sealing_waits_for_the_nodes_and_goes_on() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    node_with(&app, "n1", serving(&keys, None)).await;
+    for _ in 0..2 {
+        let slow = operator
+            .seal(&keys, &keys[0], Wait::none())
+            .await
+            .unwrap_err();
+        assert_eq!(slow, OperateError::NodesNotOpened(vec!["n1".into()]));
+        assert!(slow.to_string().contains("is NOT encrypted"));
+        let line = app.read_current(&keys).await.unwrap().unwrap().0;
+        assert_eq!(line, current(0, 0, Use::Unused));
+        assert_eq!(app.marked().await, Ok(Marked::Never));
+    }
+    let unused = current(0, 0, Use::Unused);
+    node_with(&app, "n1", serving(&keys, Some(unused))).await;
+    for already in [false, true] {
+        let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+        assert_eq!(
+            (done.already, &done.waiting[..]),
+            (already, &["n1".to_owned()][..])
+        );
+        assert_eq!(done.current, current(0, 0, Use::Sealed));
+    }
+    // It says so while the command waits, which says whom it waits for.
+    let said = Mutex::new(Vec::new());
+    let say = |line: &str| said.lock().unwrap().push(line.to_owned());
+    let wait = Wait {
+        most: Duration::from_secs(60),
+        say: &say,
+    };
+    let follow = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        node_with(&app, "n1", serving(&keys, Some(current(0, 0, Use::Sealed)))).await;
+    };
+    let (done, ()) = tokio::join!(operator.seal(&keys, &keys[0], wait), follow);
+    assert_eq!(done.unwrap().waiting, [""; 0]);
+    let said = said.lock().unwrap().clone();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("n1") && said[0].contains("data key 0"));
+}
+
+/// A rotation that nodes do not follow yet is waited for by the next command: a
+/// second key drawn on top would leave the first in use for nothing.
+#[tokio::test]
+async fn a_rotation_run_again_waits_for_the_first() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    let behind = serving(&keys, Some(current(0, 0, Use::Sealed)));
+    node_with(&app, "n1", behind).await;
+    let waiting = vec!["n1".to_owned()];
+    let expected = |from| Rotated {
+        from,
+        to: 1,
+        waiting: waiting.clone(),
+    };
+    for from in [Some(0), None, None] {
+        let done = operator.rotate(&keys, None, Wait::none()).await.unwrap();
+        assert_eq!(done, expected(from));
+    }
+    let after = serving(&keys, Some(current(1, 0, Use::Sealed)));
+    node_with(&app, "n1", after).await;
+    let done = operator.rotate(&keys, None, Wait::none()).await.unwrap();
+    assert_eq!((done.from, done.to), (Some(1), 2));
+}
+
+/// What is said before: the actors with a history, their newest snapshots, and
+/// the settings of the live nodes. Nothing is written.
+#[tokio::test]
+async fn an_estimate_counts_actors_and_what_is_written_again() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    let at = |object: &str| root().bucket_key(Family::History, object);
+    let id = |n: u64| format!("{n:016x}-{:016x}", 1);
+    for (object, size) in [
+        (format!("cart/a/wal/{}-{:016x}.ltx", id(1), 0), 100),
+        (format!("cart/a/wal/{}-{:016x}.ltx", id(2), 1), 100),
+        (format!("cart/a/snapshot/{}.ltx", id(1)), 5_000),
+        (format!("cart/a/snapshot/{}.ltx", id(2)), 6_000),
+        (format!("cart/b/wal/{}-{:016x}.ltx", id(1), 0), 70),
+        ("cart/b/notes.txt".to_owned(), 9_999),
+        (format!("room/a/snapshot/{}.ltx", id(3)), 20_000),
+    ] {
+        put_at(&app, &at(&object), &vec![0; size]).await;
+    }
+    let window = |seconds, keeps_idle| SealedState {
+        window: Some(seconds),
+        keeps_idle,
+        ..serving(&keys, None)
+    };
+    node_with(&app, "n1", window(3_600, false)).await;
+    node_with(&app, "n2", window(172_800, true)).await;
+    let before = all(&app).await;
+    let found = operator.estimate().await.unwrap();
+    let expected = Estimate {
+        actors: 3,
+        objects: 6,
+        bytes: 31_270,
+        again: 26_070,
+        window: Some(Duration::from_secs(172_800)),
+        keep_idle: vec!["n2".into()],
+    };
+    assert_eq!(found, expected);
+    assert_eq!(all(&app).await, before);
+    let text = found.to_text(true);
+    for part in [
+        "3 actors, 6 objects, 30 KiB",
+        "25 KiB more",
+        "2 days",
+        "n2",
+        "resealing = false",
+        "old data keys",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let none = Estimate::default().to_text(false);
+    assert!(none.contains("an hour unless you set it") && !none.contains("old data keys"));
 }
 
 /// An operator who is sure that the lost line said `sealed-only` says so, and

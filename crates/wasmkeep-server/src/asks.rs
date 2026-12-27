@@ -22,10 +22,41 @@
 //! as the bucket dates them: no call is made for a command that has gone, or after
 //! another deploy. Objects older than [`TTL_MS`] are nobody's any more: a node that
 //! lists them deletes them. Nodes before 0.21 never look here.
+//!
+//! **Of an app that is encrypted in the bucket** ([ADR 0051], section 9) the call and what
+//! came of it are sealed: both hold keys of rows. Under the data key in use, as the request
+//! of this id, or as this node's answer to it ([`ObjectName::asked`],
+//! [`ObjectName::answered`]), so none is taken for another, of another app or id, nor an
+//! answer for a request. The rest stays as it is: each node of the app answers it, and it
+//! names what the bucket's keys name too. There is no way down:
+//!
+//! - a node of such an app makes no call that came in the clear, and says so. Nor one that
+//!   the bucket dates otherwise than its id does, or that was sealed for another deploy: it
+//!   was put back;
+//! - a command reads how the app stands before each call ([`Asker`]). It writes nothing if
+//!   it may not read that, or lacks the secrets key;
+//! - `state seal --finish` and `state rotate-key --finish` end beside no such object that
+//!   the app would take no more ([`Carries`]).
+//!
+//! A version before this form does not know it: its node leaves the request alone, and its
+//! command cannot read the answer. That no node that knows no better is there rests on the
+//! app's upgrade floor, as for the history.
+//!
+//! [ADR 0051]: ../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 
+use std::sync::Arc;
+
+use futures_util::TryStreamExt as _;
+use object_store::path::Path as StorePath;
+use object_store::{ObjectStore, ObjectStoreExt as _};
 use serde_json::{Value, json};
 use wasmkeep_cluster::membership::validate_node_id;
+use wasmkeep_cluster::sealed_state::standing::Marked;
 use wasmkeep_cluster::state_root::StateRoot;
+
+use crate::sealed::{self, Accept, DataKey, Form, ObjectName, Opened};
+use crate::secrets::SecretsKey;
+use crate::state_keys::{NoAnswer, StateKeyError, StateKeys, Use};
 
 /// How long these objects are kept at most, by the bucket's clock.
 pub const TTL_MS: u64 = 10 * 60 * 1000;
@@ -45,7 +76,16 @@ pub struct Ask {
     /// ([`Answer::settled`]): `CLASS/MAP`.
     pub held: Vec<String>,
     /// A call to the operator of a map.
-    pub call: Option<Call>,
+    pub call: Option<Carried<Call>>,
+}
+
+/// What may hold keys of rows, as it is in the bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Carried<T> {
+    /// As it is: the app is not encrypted.
+    Plain(T),
+    /// A sealed object.
+    Sealed(Vec<u8>),
 }
 
 /// A call to `operator/<map>` (`crates/wasmkeep-sdk/src/shard/operator-vectors.txt`).
@@ -70,8 +110,9 @@ pub struct Answer {
     /// classes that began before the hold is running here any more, and each actor of
     /// them on this node runs with the hold. Or why it cannot say so.
     pub settled: Option<Result<(), String>>,
-    /// What came of the call, from the node that made it.
-    pub called: Option<Called>,
+    /// What came of the call, from the node that made it; or, in the clear, why a node of an
+    /// encrypted app makes none.
+    pub called: Option<Carried<Called>>,
 }
 
 /// What came of a call.
@@ -90,8 +131,10 @@ impl Ask {
         if !self.held.is_empty() {
             ask["held"] = json!(self.held);
         }
-        if let Some(call) = &self.call {
-            ask["call"] = json!({"map": call.map, "op": call.op, "body": hex(&call.body)});
+        match &self.call {
+            None => {}
+            Some(Carried::Plain(call)) => ask["call"] = call.to_json(),
+            Some(Carried::Sealed(object)) => ask["call"] = json!({"sealed": hex(object)}),
         }
         ask.to_string().into_bytes()
     }
@@ -105,10 +148,9 @@ impl Ask {
         };
         let call = match v.get("call") {
             None => None,
-            Some(call) => Some(Call {
-                map: text(&call["map"])?,
-                op: text(&call["op"])?,
-                body: unhex(call["body"].as_str()?)?,
+            Some(call) => Some(match call.get("sealed") {
+                Some(object) => Carried::Sealed(unhex(object.as_str()?)?),
+                None => Carried::Plain(Call::of_json(call)?),
             }),
         };
         Some(Self {
@@ -118,6 +160,46 @@ impl Ask {
             held,
             call,
         })
+    }
+}
+
+impl Call {
+    fn to_json(&self) -> Value {
+        json!({"map": self.map, "op": self.op, "body": hex(&self.body)})
+    }
+
+    fn of_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            map: text(&v["map"])?,
+            op: text(&v["op"])?,
+            body: unhex(v["body"].as_str()?)?,
+        })
+    }
+}
+
+impl Called {
+    /// The fields that say it.
+    fn put_in(&self, v: &mut Value) {
+        match self {
+            Self::Answered(status, body) => {
+                v["status"] = json!(status);
+                v["body"] = json!(hex(body));
+            }
+            Self::Failed(why) => v["failed"] = json!(why),
+        }
+    }
+
+    /// Of what has them. `Err`: they are not such fields.
+    fn of_json(v: &Value) -> Result<Option<Self>, ()> {
+        let status = |status: &Value| u16::try_from(status.as_u64()?).ok();
+        let called = match (v.get("failed"), v.get("status")) {
+            (Some(why), _) => text(why).map(Self::Failed),
+            (None, Some(said)) => status(said)
+                .zip(v["body"].as_str().and_then(unhex))
+                .map(|(status, body)| Self::Answered(status, body)),
+            (None, None) => return Ok(None),
+        };
+        called.map(Some).ok_or(())
     }
 }
 
@@ -132,11 +214,8 @@ impl Answer {
         }
         match &self.called {
             None => {}
-            Some(Called::Answered(status, body)) => {
-                answer["status"] = json!(status);
-                answer["body"] = json!(hex(body));
-            }
-            Some(Called::Failed(why)) => answer["failed"] = json!(why),
+            Some(Carried::Plain(called)) => called.put_in(&mut answer),
+            Some(Carried::Sealed(object)) => answer["sealed"] = json!(hex(object)),
         }
         answer.to_string().into_bytes()
     }
@@ -144,13 +223,9 @@ impl Answer {
     /// `None`: it is not one.
     pub fn decode(body: &[u8]) -> Option<Self> {
         let v: Value = serde_json::from_slice(body).ok()?;
-        let called = match (v.get("failed"), v.get("status")) {
-            (Some(why), _) => Some(Called::Failed(text(why)?)),
-            (None, Some(status)) => Some(Called::Answered(
-                u16::try_from(status.as_u64()?).ok()?,
-                unhex(v["body"].as_str()?)?,
-            )),
-            (None, None) => None,
+        let called = match v.get("sealed") {
+            Some(object) => Some(Carried::Sealed(unhex(object.as_str()?)?)),
+            None => Called::of_json(&v).ok()?.map(Carried::Plain),
         };
         let settled = match v.get("settled") {
             None => None,
@@ -163,6 +238,284 @@ impl Answer {
             settled,
             called,
         })
+    }
+}
+
+/// For what a call is made, which the request says in the clear too: each node answers it.
+/// Sealed with the call, so that an old request cannot be put back for another deploy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Terms {
+    /// [`Ask::deploy`].
+    pub deploy: u64,
+    /// [`Ask::within_ms`].
+    pub within_ms: u64,
+}
+
+/// Seals `call`, asked for on `terms`, as that of the request at `key`.
+///
+/// # Errors
+/// As [`sealed::seal`].
+pub fn seal_call(
+    root: &StateRoot,
+    key: &str,
+    call: &Call,
+    terms: Terms,
+    under: &DataKey,
+) -> Result<Vec<u8>, sealed::SealedError> {
+    let mut words = call.to_json();
+    words["deploy"] = json!(terms.deploy);
+    words["within_ms"] = json!(terms.within_ms);
+    let words = words.to_string().into_bytes();
+    let sealed = sealed::seal(under, &ObjectName::asked(root, id_of(key)), words);
+    sealed.map_err(|failed| failed.error)
+}
+
+/// What [`seal_call`] sealed, of its opened bytes.
+pub(crate) fn call_in(words: &[u8]) -> Option<(Call, Terms)> {
+    let words: Value = serde_json::from_slice(words).ok()?;
+    let terms = Terms {
+        deploy: words["deploy"].as_u64()?,
+        within_ms: words["within_ms"].as_u64()?,
+    };
+    Some((Call::of_json(&words)?, terms))
+}
+
+/// Whether the request at `key`, which the bucket dates `at_ms`, was made about then, by the
+/// time in its id ([`wasmkeep_cluster::control::new_ordered_request_id`]). One that was put
+/// back later was not: its id is part of what is sealed, and its date is the bucket's.
+pub(crate) fn is_of_its_time(key: &str, at_ms: u64) -> bool {
+    let made = id_of(key).get(..11);
+    let made = made.and_then(|ms| u64::from_str_radix(ms, 16).ok());
+    made.is_some_and(|made| made.abs_diff(at_ms) <= TTL_MS)
+}
+
+/// `called` as it is sealed.
+pub(crate) fn words_of(called: &Called) -> Vec<u8> {
+    let mut words = json!({});
+    called.put_in(&mut words);
+    words.to_string().into_bytes()
+}
+
+/// What `node`'s sealed answer `object` to the request at `key` says.
+///
+/// # Errors
+/// It does not open with `under` as that, or is none.
+pub fn open_called(
+    root: &StateRoot,
+    key: &str,
+    node: &str,
+    object: Vec<u8>,
+    under: &DataKey,
+) -> Result<Called, String> {
+    let name = ObjectName::answered(root, id_of(key), node);
+    let limit = object.len() as u64;
+    match sealed::open([under], &name, object, limit, Accept::SealedOnly) {
+        Ok(Opened::Sealed { ltx, .. }) => serde_json::from_slice(&ltx)
+            .ok()
+            .and_then(|words| Called::of_json(&words).ok()?)
+            .ok_or_else(|| "it is not one that this version reads".to_owned()),
+        Ok(Opened::Plain(_)) => Err("it is not encrypted".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The id of the request at `key`.
+pub(crate) fn id_of(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or(key)
+}
+
+/// What an object of this folder has that may hold keys of rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Carries {
+    Nothing,
+    InTheClear,
+    /// Under the data key of this number.
+    Under(u64),
+    /// This version cannot tell.
+    Unknown,
+}
+
+/// See [`Carries`]. Why a call failed is in a node's own words, and is nothing.
+pub(crate) fn carries(body: &[u8]) -> Carries {
+    let Ok(Value::Object(v)) = serde_json::from_slice(body) else {
+        return Carries::Unknown;
+    };
+    // The call first: what else is there says nothing of it.
+    let call = v.get("call");
+    let sealed = match call {
+        Some(call) => call.get("sealed"),
+        None => v.get("sealed"),
+    };
+    match sealed {
+        Some(object) => match object.as_str().and_then(unhex).map(|o| sealed::peek(&o)) {
+            Some(Ok(Form::Sealed { number, .. })) => Carries::Under(number),
+            _ => Carries::Unknown,
+        },
+        None if call.is_some() || v.contains_key("status") => Carries::InTheClear,
+        None => Carries::Nothing,
+    }
+}
+
+/// What lies in the folder of the app of `root`, the bucket prefix with it, that has keys of
+/// rows and that the app does not take, by `takes` ([`crate::state_keys::Current::takes`]); and apart what is older than
+/// anybody waits for, by `now_ms` of the bucket's clock.
+pub(crate) async fn refused_by(
+    store: &dyn ObjectStore,
+    root: &StateRoot,
+    takes: impl Fn(Option<u64>) -> bool,
+    now_ms: u64,
+) -> object_store::Result<(Vec<StorePath>, Vec<StorePath>)> {
+    let at = StorePath::from(root.whole(&folder(root)));
+    let (mut refused, mut old) = (Vec::new(), Vec::new());
+    for meta in store.list(Some(&at)).try_collect::<Vec<_>>().await? {
+        let modified = u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0);
+        if now_ms.saturating_sub(modified) > TTL_MS {
+            old.push(meta.location);
+            continue;
+        }
+        // The claim of a node has its name in it, and no more.
+        if meta.location.as_ref().ends_with("=claim") {
+            continue;
+        }
+        let body = match store.get(&meta.location).await {
+            Ok(found) => found.bytes().await?,
+            Err(object_store::Error::NotFound { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let taken = match carries(&body) {
+            Carries::Nothing => true,
+            Carries::InTheClear => takes(None),
+            Carries::Under(number) => takes(Some(number)),
+            Carries::Unknown => false,
+        };
+        if !taken {
+            refused.push(meta.location);
+        }
+    }
+    Ok((refused, old))
+}
+
+/// How a command asks for a call: sealed, if the app is encrypted.
+#[derive(Debug)]
+pub struct Asker {
+    root: StateRoot,
+    app: String,
+    keys: StateKeys,
+    secrets: Vec<SecretsKey>,
+}
+
+impl Asker {
+    /// Of the app of `root` in `store`, with the secrets keys that the operator gave.
+    #[must_use]
+    pub fn new(store: &Arc<dyn ObjectStore>, root: &StateRoot, secrets: Vec<SecretsKey>) -> Self {
+        let (tenant, app) = (root.tenant(), root.app());
+        Self {
+            keys: StateKeys::new(Arc::clone(store), root.prefix(), tenant, app),
+            app: format!("{tenant}/{app}"),
+            root: root.clone(),
+            secrets,
+        }
+    }
+
+    /// `call`, on `terms`, as the request at `key` has it. How the app stands is read each time: a
+    /// command goes on for long, and an app may be encrypted meanwhile, or its data key
+    /// rotated.
+    ///
+    /// # Errors
+    /// Whether the app is encrypted is not known, or the key that it takes was not given:
+    /// nothing is to be written then.
+    pub async fn carry(
+        &self,
+        key: &str,
+        call: Call,
+        terms: Terms,
+    ) -> Result<Carried<Call>, String> {
+        let Some(under) = self.in_use().await? else {
+            return Ok(Carried::Plain(call));
+        };
+        let sealed = seal_call(&self.root, key, &call, terms, &under);
+        sealed.map(Carried::Sealed).map_err(|e| e.to_string())
+    }
+
+    /// What `node` answered to the request at `key`, whose call was `asked`.
+    pub async fn read(
+        &self,
+        key: &str,
+        node: &str,
+        asked: &Carried<Call>,
+        called: Carried<Called>,
+    ) -> Called {
+        let wrong = |why: &str| {
+            Called::Failed(format!(
+                "the answer of node {node} cannot be relied on: {why}"
+            ))
+        };
+        match (asked, called) {
+            // Why it made none.
+            (_, Carried::Plain(called @ Called::Failed(_)))
+            | (Carried::Plain(_), Carried::Plain(called)) => called,
+            (Carried::Sealed(_), Carried::Plain(_)) => {
+                wrong("it is not encrypted, and the request was")
+            }
+            (Carried::Plain(_), Carried::Sealed(_)) => {
+                wrong("it is encrypted, and the request was not")
+            }
+            (Carried::Sealed(_), Carried::Sealed(object)) => {
+                let Ok(Form::Sealed { number, .. }) = sealed::peek(&object) else {
+                    return wrong("it is no encrypted object");
+                };
+                let under = match self.keys.read(&self.secrets, number).await {
+                    Ok(under) => under,
+                    Err(e) => return wrong(&e.to_string()),
+                };
+                open_called(&self.root, key, node, object, &under).unwrap_or_else(|e| wrong(&e))
+            }
+        }
+    }
+
+    /// The data key in use; `None`: the app is not encrypted.
+    async fn in_use(&self) -> Result<Option<DataKey>, String> {
+        let app = &self.app;
+        let unread = |e: StateKeyError| match e {
+            StateKeyError::Bucket(NoAnswer::Denied { .. }) => format!(
+                "whether {app} is encrypted in the bucket is not known: {e}. What a map is asked \
+                 has keys of rows in it, so nothing is asked"
+            ),
+            e => format!("how {app} is encrypted in the bucket: {e}. Nothing is asked"),
+        };
+        let line = self.keys.current().await.map_err(unread)?;
+        if line.is_none_or(|line| line.used == Use::Unused) {
+            // An older line was put back, or all of the keys are gone: the floor knows.
+            return match self.keys.marked().await.map_err(unread)? {
+                Marked::Never => Ok(None),
+                // Or an older line was put back: nothing tells the two apart.
+                Marked::Sealed if line.is_some() => Err(format!(
+                    "{app} is being encrypted, by its upgrade floor, and its data keys do not say \
+                     so yet: run this again when `wasmkeep state seal` has ended. Nothing is asked"
+                )),
+                Marked::Sealed => Err(format!(
+                    "{app} is encrypted in the bucket, by its upgrade floor, and its data keys \
+                     are not there. Nothing is asked"
+                )),
+                Marked::Unclear => Err(format!(
+                    "whether {app} is encrypted in the bucket is not known: its upgrade floor \
+                     cannot be read. Nothing is asked"
+                )),
+            };
+        }
+        if self.secrets.is_empty() {
+            return Err(format!(
+                "{app} is encrypted in the bucket, and so is what its maps are asked: give its \
+                 secrets key (--secrets-key). Nothing is asked"
+            ));
+        }
+        let read = self.keys.read_current(&self.secrets).await;
+        match read.map_err(unread)? {
+            Some((line, key)) if line.used > Use::Unused => Ok(Some(key)),
+            _ => Err(format!(
+                "how {app} is encrypted in the bucket changed while it was read. Nothing is asked"
+            )),
+        }
     }
 }
 
@@ -302,15 +655,22 @@ mod tests {
             deploy: 7,
             within_ms: 20_000,
             held: vec!["kv/users".into()],
-            call: Some(Call {
+            call: Some(Carried::Plain(Call {
                 map: "users".into(),
                 op: "check".into(),
                 body: vec![0, 255],
-            }),
+            })),
         };
         let text = r#"{"call":{"body":"00ff","map":"users","op":"check"},"deploy":7,"held":["kv/users"],"later":1,"run":"r1","within_ms":20000}"#;
         assert_eq!(Ask::decode(text.as_bytes()), Some(ask.clone()));
         assert_eq!(Ask::decode(&ask.encode()), Some(ask.clone()));
+        let sealed = Ask {
+            call: Some(Carried::Sealed(vec![0, 255])),
+            ..ask.clone()
+        };
+        let text = r#"{"call":{"sealed":"00ff"},"deploy":7,"held":["kv/users"],"run":"r1","within_ms":20000}"#;
+        assert_eq!(Ask::decode(text.as_bytes()), Some(sealed.clone()));
+        assert_eq!(Ask::decode(&sealed.encode()), Some(sealed));
         let least = Ask {
             held: Vec::new(),
             call: None,
@@ -319,14 +679,20 @@ mod tests {
         let text = r#"{"deploy":7,"run":"r1","within_ms":20000}"#;
         assert_eq!(Ask::decode(text.as_bytes()), Some(least.clone()));
         assert_eq!(Ask::decode(&least.encode()), Some(least));
-        let answered = Some(Called::Answered(200, vec![0]));
+        let plain = |called| Some(Carried::Plain(called));
+        let answered = plain(Called::Answered(200, vec![0]));
         for (settled, called, more) in [
             (None, None, ""),
             (None, answered, r#","status":200,"body":"00""#),
             (
                 None,
-                Some(Called::Failed("why".into())),
+                plain(Called::Failed("why".into())),
                 r#","failed":"why""#,
+            ),
+            (
+                None,
+                Some(Carried::Sealed(vec![0, 255])),
+                r#","sealed":"00ff""#,
             ),
             (Some(Ok(())), None, r#","settled":true"#),
             (Some(Err("busy".into())), None, r#","settled":"busy""#),

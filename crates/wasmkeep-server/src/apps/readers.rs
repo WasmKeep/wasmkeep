@@ -182,6 +182,48 @@ pub struct RestoreCheck {
     pub left_behind: Option<String>,
 }
 
+/// Reads components of either world, and only compiles to read imports: one
+/// instance slot, not the default pool's 1,000 (a large virtual reservation
+/// beside the node's own engine, #374).
+fn import_runtime() -> Result<wasmkeep_runtime::Runtime, DeployError> {
+    wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig {
+        experimental_wasi_0_3: true,
+        max_instances: 1,
+        ..wasmkeep_runtime::RuntimeConfig::default()
+    })
+    .map_err(|e| DeployError::Bucket(format!("checking imports: {e:#}")))
+}
+
+impl AppRef {
+    /// Whether a component of the app's deployed version imports files
+    /// (`wasmkeep:actor/blobs`): one in TypeScript or Python does whether it calls
+    /// them or not. `None` if the app has no deployed version.
+    ///
+    /// # Errors
+    /// The bucket's, or an object of the version that is missing or damaged.
+    pub async fn deployed_files(&self) -> Result<Option<bool>, DeployError> {
+        let Some(current) = self.current().await? else {
+            return Ok(None);
+        };
+        let manifest = self.manifest(&current.version).await?;
+        let classes = manifest.classes.keys().map(String::as_str);
+        let runtime = import_runtime()?;
+        for class in classes.chain(manifest.front.as_ref().map(|_| FRONT)) {
+            let key = format!("{}/{class}.wasm", current.version);
+            let found = self.get(&key).await?;
+            let (wasm, _) =
+                found.ok_or_else(|| DeployError::Corrupt(format!("{key} (missing)")))?;
+            let component = runtime
+                .compile(&wasm)
+                .map_err(|e| DeployError::Invalid(class.to_owned(), format!("{e:#}")))?;
+            if StorageImports::of(&runtime, &component).blobs {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
+}
+
 /// Now, and how long a heartbeat is live, as `cluster status` counts it.
 fn now_and_horizon() -> (u64, u64) {
     let horizon = crate::heartbeat_horizon_ms(
@@ -348,10 +390,24 @@ impl AppRef {
         &self,
         manifest: &Manifest,
     ) -> Result<Option<Result<AppFormat, app_format::Unknown>>, DeployError> {
-        use wasmkeep_cluster::lease::Bucket as _;
         if manifest.peer_held.is_empty() {
             return Ok(None);
         }
+        let format = self.ownership_format().await?;
+        Ok(Some(match format {
+            Ok(AppFormat::Version1) if self.will_record_heads => Ok(AppFormat::RecordedHead),
+            format => format,
+        }))
+    }
+
+    /// The app's ownership-format setting (ADR 0035, section 5).
+    ///
+    /// # Errors
+    /// The bucket did not answer.
+    pub async fn ownership_format(
+        &self,
+    ) -> Result<Result<AppFormat, app_format::Unknown>, DeployError> {
+        use wasmkeep_cluster::lease::Bucket as _;
         let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
             Arc::clone(&self.store),
             self.prefix.clone(),
@@ -360,9 +416,9 @@ impl AppRef {
             .get(&app_format::key("", &self.tenant, &self.app))
             .await
             .map_err(bucket)?;
-        Ok(Some(app_format::decode(
+        Ok(app_format::decode(
             record.as_ref().map(|(body, _)| body.as_slice()),
-        )))
+        ))
     }
 
     /// The gate and the writer's check for `manifest`, on `readers` as

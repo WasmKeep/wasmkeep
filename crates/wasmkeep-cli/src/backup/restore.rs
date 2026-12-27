@@ -1329,6 +1329,21 @@ async fn execute_in(
         Some(minor) => gated.as_version(minor),
         None => gated,
     };
+    // An app that is encrypted had the recorded-head format where the run was made: it is
+    // not encrypted without. Where it is new, it gets it from this restore.
+    let format = (!args.in_place && reading.held(&name).is_some()).then(|| {
+        let root = wasmkeep_cluster::state_root::StateRoot::new(tp, &args.app.0, &args.app.1);
+        wasmkeep_cluster::app_format::key_of(&root)
+    });
+    let gated = match format {
+        Some(_) => gated.that_will_record_heads(),
+        None => gated,
+    };
+    if let Some(at) = &format {
+        let there = optional(target, at).await?;
+        wasmkeep_cluster::app_format::decode(there.as_deref())
+            .map_err(|e| unchanged(anyhow::anyhow!("{name}: its recorded-head setting: {e}")))?;
+    }
     let undoing = existing.is_some()
         && journal["before_restore"].as_str() == Some(id.as_str())
         && journal["run"] != id;
@@ -1635,6 +1650,13 @@ async fn execute_in(
         // nothing, and before its history. On every run, a resume included.
         plan.gate(&gated, None).await?;
         let settled = plan.settle().await?;
+        // Here no node is live, and nothing that one sent may still land. Also on a resume,
+        // which finds it written or writes it.
+        if let Some(at) = &format
+            && apps::enable_recorded_head(target, at).await?
+        {
+            println!("{name} records heads here from now on, for good (`wasmkeep app format`): an encrypted app needs it.");
+        }
         if journal["phase"] == "clear" {
             nodes(args, target, tp).await?;
             if journal["undoing"] == true {

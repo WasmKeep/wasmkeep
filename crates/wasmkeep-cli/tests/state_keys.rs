@@ -119,7 +119,7 @@ async fn s3_a_status_never_shows_a_key() {
     app.rotate(keys, 0).await.unwrap();
     let root = StateRoot::new(&cluster.prefix, "acme", "shop");
     for (n, sealed) in [(1, false), (2, true)] {
-        let object = format!("wal/{n:016x}");
+        let object = format!("wal/{n:016x}-{:016x}-{:016x}.ltx", 1, 1);
         let name = ObjectName::history(&root, "cart", "78", &object);
         let mut body = b"LTX1 and a file".to_vec();
         if sealed {
