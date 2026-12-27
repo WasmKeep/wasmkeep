@@ -13,6 +13,8 @@ use wasmkeep_server::history::{self, Point};
 
 #[derive(Debug, Args)]
 pub(crate) struct RestoreArgs {
+    #[command(flatten)]
+    pub(super) record: crate::RecordArgs,
     /// Resume this operation ID without submitting another request.
     #[arg(long, conflicts_with_all = ["txid", "at", "from", "from_env", "run", "if_head"])]
     resume: Option<String>,
@@ -127,7 +129,57 @@ async fn execute(
     class: String,
     name: String,
     point: Point,
+    if_head: Option<SegmentId>,
+) -> anyhow::Result<()> {
+    use wasmkeep_cli::changes::{Actor, Operation};
+    let actor = Actor(class.clone(), name.clone());
+    let run = match &archive {
+        Some(archive) => Some(archive.run_id(args.run.as_deref()).await?),
+        None => None,
+    };
+    let op = if args.resume.is_some() {
+        Operation::ActorRestoreResume(actor)
+    } else {
+        Operation::ActorRestore(actor, run.clone())
+    };
+    let change = args
+        .record
+        .recording()
+        .change(&store, &prefix, Some((&tenant, &app)), op);
+    let result = execute_in(
+        args,
+        archive,
+        store,
+        prefix,
+        tenant,
+        app,
+        class,
+        name,
+        point,
+        if_head,
+        &change,
+        run.as_deref(),
+    )
+    .await;
+    change.finish(&result).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_in(
+    args: &RestoreArgs,
+    // `--from`'s; the rest is of the live bucket.
+    archive: Option<wasmkeep_cli::backup::ActorArchive>,
+    store: std::sync::Arc<dyn object_store::ObjectStore>,
+    prefix: String,
+    tenant: String,
+    app: String,
+    class: String,
+    name: String,
+    point: Point,
     mut if_head: Option<SegmentId>,
+    change: &wasmkeep_cli::changes::Change,
+    run: Option<&str>,
 ) -> anyhow::Result<()> {
     let root = StateRoot::new(&prefix, &tenant, &app);
     let address = wasmkeep_runtime::ActorAddress::new(&tenant, &class, &name)?;
@@ -135,12 +187,15 @@ async fn execute(
         wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), prefix.clone());
     if let Some(id) = &args.resume {
         let key = control::checked_restore_key(&root, &class, &name, id)?;
+        change.begin().await?;
         println!("Operation ID: {id}");
-        // The command that asked for it may have failed before it told the nodes.
         if keys.get_body(&key).await?.is_some() {
             let _ = crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY).await;
         }
-        return wait(args, &keys, &key, id, None).await;
+        if wait(args, &keys, &key, id, None).await? {
+            change.requested();
+        }
+        return Ok(());
     }
     let served = format!("{tenant}/{app}");
     // As every other command that writes: not below the app's upgrade floor.
@@ -179,9 +234,11 @@ async fn execute(
     let (export, source, run) = if let Some(archive) = &archive {
         let mut opens = secrets.clone();
         opens.extend(wasmkeep_cli::load_secrets_keys(&args.from_secrets)?);
+        // Export pins this exact run in the archive.
+        change.begin().await?;
         let from = wasmkeep_cli::backup::export_actor(
             archive,
-            args.run.as_deref(),
+            run,
             &tenant,
             &app,
             &class,
@@ -442,6 +499,9 @@ async fn execute(
         },
     };
     // The database first: a node may read the request as soon as it is there.
+    if archive.is_none() {
+        change.begin().await?;
+    }
     if let Err(e) = keys.put_large(&staged, bytes).await {
         let _ = keys.delete(&staged).await;
         return Err(anyhow::Error::from(e).context("sending the staged database"));
@@ -475,7 +535,10 @@ async fn execute(
             args.bucket
         )
     })?;
-    wait(args, &keys, &key, &id, Some(export.position)).await
+    if wait(args, &keys, &key, &id, Some(export.position)).await? {
+        change.requested();
+    }
+    Ok(())
 }
 
 /// Opens the history of the app that an actor is restored into, and says what the
@@ -615,13 +678,14 @@ fn answers_again() -> String {
     )
 }
 
+/// True if the request is still pending when the command returns.
 async fn wait(
     args: &RestoreArgs,
     keys: &impl control::Keys,
     key: &str,
     id: &str,
     source: Option<wasmkeep_cluster::replication::SegmentId>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let until = std::time::Instant::now()
         + std::time::Duration::from_secs(if args.no_wait { 0 } else { args.wait });
     // Longer than a restore that starts at once takes to end, most often.
@@ -654,7 +718,7 @@ async fn wait(
                 answered_again()
             };
             println!("{after}");
-            return Ok(());
+            return Ok(false);
         }
         if !pending {
             let begun = match &state {
@@ -677,7 +741,7 @@ async fn wait(
                 "Restore requested ({id}); the cluster retries until {} minutes after the request's bucket timestamp.",
                 control::RESTORE_TTL_MS / 60_000
             );
-            return Ok(());
+            return Ok(true);
         }
         if !explained && std::time::Instant::now() >= explain {
             explained = true;
@@ -1535,6 +1599,7 @@ mod tests {
             .await
             .unwrap();
         let args = RestoreArgs {
+            record: Default::default(),
             resume: None,
             actor: "c/n".into(),
             app: Some(("t".into(), "a".into())),
@@ -1637,6 +1702,7 @@ mod tests {
         let second_file = "wal/0000000000000002-0000000000000001-0000000000000001";
         put(second_file, second.to_ltx(2, 2, 2).unwrap()).await;
         let mut args = RestoreArgs {
+            record: Default::default(),
             resume: None,
             actor: "kv/users.1".into(),
             app: Some(("t".into(), "a".into())),
@@ -1709,6 +1775,7 @@ mod tests {
             let file = "state/t/a/actors/notes/a/snapshot/0000000000000001-0000000000000001.ltx";
             store.put(&Path::from(file), bytes.into()).await.unwrap();
             let args = RestoreArgs {
+                record: Default::default(),
                 resume: None,
                 actor: "notes/a".into(),
                 app: Some(("t".into(), "a".into())),
@@ -1761,6 +1828,7 @@ mod tests {
             .await
             .unwrap();
         let args = RestoreArgs {
+            record: Default::default(),
             resume: Some(id.into()),
             actor: "c/n".into(),
             app: Some(("t".into(), "a".into())),
@@ -1877,6 +1945,7 @@ mod tests {
         };
         keys.put_body(&request, b"request".to_vec()).await.unwrap();
         let args = RestoreArgs {
+            record: Default::default(),
             resume: Some("0123456789abcdef".into()),
             actor: "c/n".into(),
             app: Some(("t".into(), "a".into())),
@@ -1906,6 +1975,7 @@ mod tests {
             std::sync::Arc::new(object_store::memory::InMemory::new());
         let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, String::new());
         let args = RestoreArgs {
+            record: Default::default(),
             resume: Some("0123456789abcdef".into()),
             actor: "c/n".into(),
             app: Some(("t".into(), "a".into())),
@@ -1944,6 +2014,7 @@ mod tests {
         let store: std::sync::Arc<dyn object_store::ObjectStore> =
             std::sync::Arc::new(object_store::memory::InMemory::new());
         let args = RestoreArgs {
+            record: Default::default(),
             resume: Some("0123456789abcdef".into()),
             actor: "c/n".into(),
             app: Some(("t".into(), "a".into())),

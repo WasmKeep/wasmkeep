@@ -1360,6 +1360,7 @@ struct AtSwap {
     deny_end: Option<bool>,
     lose_answer: bool,
     repeat_secret: Option<bool>,
+    replace_secret: bool,
     repeat_intent: bool,
     recreate_at_switch: bool,
     refuse: Option<&'static str>,
@@ -1424,6 +1425,9 @@ impl ObjectStore for AtSwap {
         if let Some(read_fails) = self.repeat_secret
             && p.as_ref() == "apps/default/shop/secrets/current"
         {
+            if self.replace_secret {
+                self.inner.put(p, "0000000000000002\n".into()).await?;
+            }
             self.failing.store(read_fails, Ordering::SeqCst);
             return Err(object_store::Error::Precondition {
                 path: p.to_string(),
@@ -2326,19 +2330,25 @@ mod changes_recorded {
 
     #[tokio::test]
     async fn a_resent_secret_switch_is_unknown_if_the_read_fails() {
-        resent_secret_switch(true).await;
+        resent_secret_switch(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_resent_secret_switch_is_unknown_if_replaced() {
+        resent_secret_switch(false, true).await;
     }
 
     #[tokio::test]
     async fn a_resent_secret_switch_announces_the_first_set_once() {
-        resent_secret_switch(false).await;
+        resent_secret_switch(false, false).await;
     }
 
-    async fn resent_secret_switch(read_fails: bool) {
+    async fn resent_secret_switch(read_fails: bool, replaced: bool) {
         use wasmkeep_server::secret_store::SecretStore;
-        use wasmkeep_server::secrets::{SecretSet, SecretsKey};
+        use wasmkeep_server::secrets::SecretsKey;
         let fault = Arc::new(AtSwap {
             repeat_secret: Some(read_fails),
+            replace_secret: replaced,
             ..Default::default()
         });
         let bucket: Arc<dyn ObjectStore> = fault.clone();
@@ -2351,16 +2361,21 @@ mod changes_recorded {
         );
         let store =
             SecretStore::new(bucket.clone(), "", "default", "shop").for_operator(change.clone());
+        let key = SecretsKey::generate().unwrap();
         let result = store
-            .reset(&SecretsKey::generate().unwrap(), &SecretSet::default())
+            .change(&[], &key, |_| Ok::<_, ()>(()))
             .await
+            .map(Result::unwrap)
             .map_err(Into::into);
         change.finish(&result).await;
         let records = lines(&bucket).await;
         let end = records.iter().find(|s| s.contains("outcome ")).unwrap();
         fault.failing.store(false, Ordering::SeqCst);
-        assert_eq!(store.current().await.unwrap().unwrap().0, 1);
-        if read_fails {
+        assert_eq!(
+            store.current().await.unwrap().unwrap().0,
+            if replaced { 2 } else { 1 }
+        );
+        if read_fails || replaced {
             assert!(result.is_err());
             assert!(end.contains("outcome unknown"), "{end}");
         } else {

@@ -232,12 +232,15 @@ async fn a_failed_upload_of_a_staged_database_leaves_nothing() {
     live.store.put(&floor, oldest.into()).await.unwrap();
     let before = live.keys().await;
     let requests = "prod/state/acme/shop/restores/";
-    for (what, puts, upload) in [
+    for (index, (what, puts, upload)) in [
         ("a part", None, Some(FailUpload::Part)),
         ("the completion", None, Some(FailUpload::Completed)),
         ("the request", Some(requests), None),
         ("the announcement", Some("prod/control/changed"), None),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         live.fail_puts(puts);
         live.fail_upload(upload);
         let output = restore(&live, &["--txid", "1", "--no-wait"]);
@@ -252,6 +255,10 @@ async fn a_failed_upload_of_a_staged_database_leaves_nothing() {
             keys.retain(|key| !key.ends_with(&format!("/{id}.ltx")));
             assert_eq!(live.keys().await.len(), keys.len() + 2, "{said}");
         }
+        let attempts = index + 1;
+        let total = keys.len();
+        keys.retain(|key| !key.starts_with("prod/changes/acme/shop/"));
+        assert_eq!(total - keys.len(), attempts * 2, "{what}");
         assert_eq!(keys, before, "{what}");
     }
 }

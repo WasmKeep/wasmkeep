@@ -4,14 +4,19 @@
 
 ### Breaking changes
 
-- Before upgrading the CLI, grant operators `s3:PutObject` with
-  `If-None-Match: *` under `changes/TENANT/APP/` in the bucket prefix.
-  Without this right the CLI refuses deploys, asset collection and changes
-  to secrets. A deploy may finish its build before the refusal.
-  Roles from 0.24 may lack this grant. In an emergency, pass
-  [`--without-record`](../deploy/changes.md#emergency-rollback-or-change)
-  to deploy, roll back or change secrets. This leaves no record.
+- Before upgrading the CLI, grant `s3:PutObject` with `If-None-Match: *`
+  under `changes/TENANT/APP/` in the bucket prefix. Check CI roles for
+  `deploy`, `secrets set`, `secrets unset`, `secrets reset` and
+  `secrets rotate-key`. Check timers that run `assets collect` or
+  `state try-copy`. For drills, grant this right in the target bucket
+  for `backup restore` and `actor restore`. Node commands and commands
+  across apps such as `secrets rotate-key --all` use `changes/_cluster/`.
   See the [policy example](../deploy/buckets.md#change-history).
+  Without the grant the CLI refuses [recorded changes](../deploy/changes.md#what-the-cli-records).
+  A deploy may finish its build first. In an emergency, pass
+  [`--allow-unrecorded`](../deploy/changes.md#emergency-rollback-or-change)
+  to continue if the intent write fails.
+  `backup create` and `backup prune` need no new rights or arguments.
 
 ### Added
 
@@ -40,7 +45,7 @@
   time, resident actor-seconds, bucket operations and bytes transferred.
   The counters reset when the process restarts.
 
-- [`wasmkeep app changes`](../deploy/changes.md) lists these requests, the
+- [`wasmkeep app changes`](../deploy/changes.md) lists recorded changes, the
   declared operator and the result. Use `--operator` or `WASMKEEP_OPERATOR`.
   Older commands leave gaps.
 

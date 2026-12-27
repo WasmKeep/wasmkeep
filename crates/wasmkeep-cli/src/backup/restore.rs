@@ -955,9 +955,36 @@ pub(super) async fn execute_settled(
     late: Duration,
     settle: Arc<wasmkeep_server::settle::Settle>,
 ) -> anyhow::Result<()> {
+    execute_recorded(
+        None,
+        args,
+        archive,
+        ap,
+        archive_endpoint,
+        target,
+        tp,
+        late,
+        settle,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_recorded(
+    change: Option<&crate::changes::Change>,
+    args: &Restore,
+    archive: &Store,
+    ap: &str,
+    archive_endpoint: Option<&str>,
+    target: &Store,
+    tp: &str,
+    late: Duration,
+    settle: Arc<wasmkeep_server::settle::Settle>,
+) -> anyhow::Result<()> {
     let lanes = Lanes::many(Arc::clone(&settle)).with_scratch()?;
     lanes
         .watched(execute_in(
+            change,
             args,
             archive,
             ap,
@@ -973,6 +1000,7 @@ pub(super) async fn execute_settled(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_in(
+    change: Option<&crate::changes::Change>,
     args: &Restore,
     archive: &Store,
     ap: &str,
@@ -1008,6 +1036,9 @@ async fn execute_in(
         if existing.is_none()
             && optional(target, &key(&base, "restored")).await?.as_deref() == Some(id.as_bytes())
         {
+            if let Some(change) = change {
+                change.begin().await?;
+            }
             println!("Restore {id} done: {name}");
             return Ok(());
         }
@@ -1041,6 +1072,11 @@ async fn execute_in(
             marker_before(target, &base, &name, &state_root(tp, &name), &journal).await?;
         }
         nodes(args, target, tp).await?;
+        if let Some(change) = change {
+            change
+                .begin_with_details(journal["run"].as_str(), None)
+                .await?;
+        }
         let lock = key(&base, "restore-lock");
         let (version, nonce) = acquire_lock(target, &lock, &journal["binding"]).await?;
         let result = async {
@@ -1167,6 +1203,9 @@ async fn execute_in(
         (None, Some(id)) => id.to_owned(),
         (None, None) => latest(archive, ap).await?.context("no latest run")?,
     };
+    if let Some(change) = change {
+        change.begin_with_details(Some(&id), None).await?;
+    }
     prune::pin(archive, ap, &id).await?;
     // Full verification is mandatory even on resume, before any target write.
     let root_key = key(ap, &format!("runs/{id}/root"));

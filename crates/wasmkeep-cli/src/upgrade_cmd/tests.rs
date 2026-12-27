@@ -37,10 +37,18 @@ async fn run(
     yes: bool,
 ) -> (String, u8) {
     let mut said = String::new();
-    let (out, code) = finalize(bucket, only, target, yes, Duration::ZERO, &mut |line| {
-        said.push_str(&line);
-        said.push('\n');
-    })
+    let (out, code) = finalize(
+        bucket,
+        only,
+        target,
+        yes,
+        Duration::ZERO,
+        &mut |line| {
+            said.push_str(&line);
+            said.push('\n');
+        },
+        |_| None,
+    )
     .await
     .unwrap();
     (said + &out, code)
@@ -191,9 +199,17 @@ async fn finalize_covers_every_app_and_reports_a_late_node() {
     // No app at all.
     let empty = bucket();
     let mut say = |_: String| {};
-    let refused = finalize(&empty, None, v(0, 9), true, Duration::ZERO, &mut say)
-        .await
-        .unwrap_err();
+    let refused = finalize(
+        &empty,
+        None,
+        v(0, 9),
+        true,
+        Duration::ZERO,
+        &mut say,
+        |_| None,
+    )
+    .await
+    .unwrap_err();
     assert!(refused.to_string().contains("nothing to finalize"));
 }
 

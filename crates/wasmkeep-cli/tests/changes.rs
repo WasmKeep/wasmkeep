@@ -125,7 +125,7 @@ async fn secrets_and_deploys_leave_only_names_and_declared_identity() {
     output(&mut run(&["assets", "collect", "--app", "shop/web"]));
     let rows: serde_json::Value = serde_json::from_str(&output(&mut read())).unwrap();
     let rows = rows.as_array().unwrap();
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 7);
     assert!(
         rows.windows(2)
             .all(|pair| pair[0]["time"].as_str() >= pair[1]["time"].as_str())
@@ -137,17 +137,22 @@ async fn secrets_and_deploys_leave_only_names_and_declared_identity() {
     assert_eq!(rows[1]["version_from"], rows[2]["version_to"]);
     assert_eq!(rows[1]["sequence_to"], 3);
     assert_eq!(rows[1]["source"], "login");
-    assert_eq!(rows[4]["operation"], "secrets-rotate-finish");
-    assert_eq!(rows[5]["sequence_to"], 4);
-    assert_eq!(rows[7]["source"], "environment");
-    assert_eq!(rows[7]["operator"], "pipeline");
+    assert_eq!(rows[5]["source"], "environment");
+    assert_eq!(rows[5]["operator"], "pipeline");
     let table = output(&mut run(&["app", "changes", "--all"]));
     assert!(table.lines().all(|line| line.len() <= 100));
     assert!(output(&mut run(&["app", "changes", "--all", "--csv"])).contains("cart/TOKEN"));
-    assert_eq!(
-        output(&mut run(&["app", "changes", "--cluster", "--json"])).trim(),
-        "[]"
-    );
+    let cluster: serde_json::Value = serde_json::from_str(&output(&mut run(&[
+        "app",
+        "changes",
+        "--cluster",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(cluster.as_array().unwrap().len(), 2);
+    assert_eq!(cluster[0]["operation"], "secrets-rotate-finish");
+    assert_eq!(cluster[1]["operation"], "secrets-rotate-key");
+    assert_eq!(cluster[1]["apps"], 1);
     let prev = rows[1]["version_to"].as_str().unwrap();
     client(&bucket)
         .delete(&format!("apps/shop/web/{prev}/manifest").into())
@@ -413,7 +418,7 @@ async fn denied_intent_names_the_key_and_stops_before_upload() {
     let key = writes[0].strip_prefix("PUT ").unwrap();
     assert!(key.starts_with("prod/changes/shop/web/"), "{key}");
     assert!(error.contains(key), "{error}");
-    assert!(error.contains("--without-record"), "{error}");
+    assert!(error.contains("--allow-unrecorded"), "{error}");
     assert!(error.contains("s3:PutObject") && error.contains("If-None-Match: *"));
 }
 
@@ -431,6 +436,10 @@ async fn unreadable_objects_name_the_key_and_leave_other_rows_in_every_format() 
             2 => VALUE.as_bytes().to_vec(),
             3 => vec![0xff],
             4 => vec![b'x'; (4 << 20) + 1],
+            5 => format!(
+                "{body}sequence_to 2\nsecret invalid/!\nsecrets_omitted 2\nsecret cart/TOKEN\n"
+            )
+            .into_bytes(),
             _ => body.into_bytes(),
         };
         store.put(&path(ms).into(), body.into()).await.unwrap();
@@ -439,7 +448,7 @@ async fn unreadable_objects_name_the_key_and_leave_other_rows_in_every_format() 
     store
         .put(
             &end.clone().into(),
-            "wasmkeep-change 1\noutcome =bad\n".into(),
+            "wasmkeep-change 1\ntime 7\noutcome ok\nsequence_to 5\nsequence_from bad\n".into(),
         )
         .await
         .unwrap();
@@ -454,13 +463,18 @@ async fn unreadable_objects_name_the_key_and_leave_other_rows_in_every_format() 
         if format == Some("--json") {
             let rows: serde_json::Value = serde_json::from_str(&report).unwrap();
             assert_eq!(rows[0]["key"], end);
+            assert_eq!(rows[0]["operator"], "Jo");
+            assert_eq!(rows[0]["sequence_to"], 2);
+            assert!(rows[0]["outcome_time"].is_null());
+            assert_eq!(rows[0]["secrets_omitted"], 3);
+            assert_eq!(rows[0]["secrets"][0], "cart/TOKEN");
             assert_eq!(rows[4]["source"], "pipeline");
         }
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_outcome_precedes_collection_and_only_a_flag_skips_history() {
+async fn the_outcome_precedes_collection_and_the_flag_only_allows_a_failed_intent() {
     let bucket = s3::S3::start("example", "us-east-1").await;
     let dir = tempfile::tempdir().unwrap();
     let web = dir.path().join("web");
@@ -469,14 +483,14 @@ async fn the_outcome_precedes_collection_and_only_a_flag_skips_history() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
         cmd.env_clear()
             .envs(bucket.settings())
-            .env("WASMKEEP_WITHOUT_RECORD", "true")
+            .env("WASMKEEP_ALLOW_UNRECORDED", "true")
             .args(args)
             .args(["--bucket", "s3://example", "--app", "shop/web"]);
         cmd
     };
     let deploy = || run(&["deploy", "--no-project", "--yes"]);
     std::fs::write(web.join("index.html"), "one").unwrap();
-    output(deploy().arg("--assets").arg(&web));
+    output(deploy().arg("--assets").arg(&web).arg("--allow-unrecorded"));
     let requests = bucket.taken();
     let end = requests
         .iter()
@@ -490,7 +504,7 @@ async fn the_outcome_precedes_collection_and_only_a_flag_skips_history() {
 
     bucket.fail_puts(Some("changes/"));
     let emergency = |cmd: &mut Command| {
-        let out = cmd.arg("--without-record").output().unwrap();
+        let out = cmd.arg("--allow-unrecorded").output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{err}");
@@ -503,6 +517,7 @@ async fn the_outcome_precedes_collection_and_only_a_flag_skips_history() {
     std::fs::write(web.join("index.html"), "two").unwrap();
     emergency(deploy().arg("--assets").arg(&web));
     emergency(deploy().arg("--rollback"));
+    emergency(&mut run(&["assets", "collect"]));
     let key = dir.path().join("key");
     let new = dir.path().join("new");
     for path in [&key, &new] {
@@ -541,7 +556,7 @@ async fn the_outcome_precedes_collection_and_only_a_flag_skips_history() {
             .arg("--new-key")
             .arg(&new),
     );
-    let finish = run(&["secrets", "rotate-key", "--finish", "--without-record"])
+    let finish = run(&["secrets", "rotate-key", "--finish", "--allow-unrecorded"])
         .arg("--new-key")
         .arg(&new)
         .output()
@@ -563,7 +578,7 @@ async fn the_outcome_precedes_collection_and_only_a_flag_skips_history() {
             .iter()
             .filter(|s| s.starts_with("PUT changes/"))
             .count(),
-        2
+        10
     );
 }
 
@@ -657,6 +672,226 @@ async fn intent_errors_distinguish_timeout_and_503_from_denial() {
         clean(&why);
         assert!(why.contains(expected), "{why}");
         assert_eq!(why.contains("s3:PutObject"), failure == "deny");
-        assert_eq!(why.contains("--without-record"), failure == "deny");
+        assert!(why.contains("--allow-unrecorded"));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_is_not_completion_and_delete_keeps_the_history() {
+    let (bucket, _) = Server::start(CREDENTIAL.into()).await.unwrap();
+    let run = |args: &[&str]| command(&bucket, args);
+    let read = |scope: &str| -> Vec<serde_json::Value> {
+        serde_json::from_str(&output(&mut run(&["app", "changes", scope, "--json"]))).unwrap()
+    };
+    output(&mut run(&["app", "format", "--app", "shop/web"]));
+    assert!(read("--all").is_empty());
+    output(&mut run(&[
+        "--operator",
+        "team",
+        "cluster",
+        "drain",
+        "n1",
+        "--force",
+        "--allow-unrecorded",
+    ]));
+    output(&mut run(&["cluster", "undrain", "n1", "--force"]));
+    let cluster = read("--cluster");
+    assert_eq!(cluster.len(), 2);
+    assert_eq!(cluster[0]["operation"], "cluster-undrain");
+    assert_eq!(cluster[0]["outcome"], "ok");
+    assert_eq!(cluster[1]["operator"], "team");
+    assert_eq!(cluster[1]["nodes"][0], "n1");
+    assert_eq!(cluster[1]["outcome"], "requested");
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("index.html"), "hi").unwrap();
+    output(
+        run(&["deploy", "--app", "shop/web", "--no-project", "--yes"])
+            .arg("--assets")
+            .arg(web.path()),
+    );
+    let name = "A/B 2";
+    output(&mut run(&[
+        "actor",
+        "move",
+        "cart/A/B 2",
+        "--app",
+        "shop/web",
+        "--to",
+        "n1",
+        "--force",
+    ]));
+    let rows = read("--all");
+    assert_eq!(rows[0]["class"], "cart");
+    assert_eq!(rows[0]["actor"], name);
+    assert_eq!(rows[0]["outcome"], "requested");
+    assert!(records(&bucket).await.join("").contains(&format!(
+        "actor {}\n",
+        wasmkeep_storage::encode_segment(name)
+    )));
+    output(&mut run(&["app", "delete", "--app", "shop/web"]));
+    let rows = read("--all");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["operation"], "app-delete");
+    assert_eq!(rows[0]["outcome"], "ok");
+    assert_eq!(rows[2]["operation"], "deploy");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emergency_commands_try_once_before_the_first_write() {
+    let bucket = s3::S3::start("example", "us-east-1").await;
+    use wasmkeep_cluster::app_format::floor;
+    bucket
+        .store
+        .put(
+            &floor::relative_key("default", "default").into(),
+            floor::encode(floor::OLDEST).into(),
+        )
+        .await
+        .unwrap();
+    bucket.fail_puts(Some("changes/"));
+    for args in [
+        &["cluster", "drain", "n1", "--force"][..],
+        &["cluster", "fence", "n1"],
+        &["actor", "accept-loss", "--node", "n1", "--yes"],
+    ] {
+        let before = bucket.taken().len();
+        let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .env_clear()
+            .envs(bucket.settings())
+            .args(args)
+            .args(["--bucket", "s3://example"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--allow-unrecorded"), "{args:?}: {err}");
+        let writes: Vec<_> = bucket
+            .taken()
+            .into_iter()
+            .skip(before)
+            .filter(|s| s.starts_with("PUT ") || s.starts_with("DELETE "))
+            .collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(writes[0].starts_with("PUT changes/"));
+    }
+    // A 503 would normally make the client retry. A forced drain can
+    // reach the intent without asking for a heartbeat first.
+    bucket.throttle(0);
+    let before = bucket.taken().len();
+    let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+        .env_clear()
+        .envs(bucket.settings())
+        .args([
+            "cluster",
+            "drain",
+            "n1",
+            "--force",
+            "--bucket",
+            "s3://example",
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("503") && err.contains("--allow-unrecorded"),
+        "{err}"
+    );
+    assert_eq!(bucket.taken().len(), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_records_the_copy_check_but_no_key_or_rotation_preview() {
+    use wasmkeep_server::secrets::SecretsKey;
+    use wasmkeep_server::state_keys::StateKeys;
+    let (bucket, _) = Server::start(CREDENTIAL.into()).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("private-copy");
+    let key = SecretsKey::generate().unwrap();
+    key.write_new(&path).unwrap();
+    let keys = StateKeys::new(std::sync::Arc::new(client(&bucket)), "", "shop", "web");
+    keys.first(std::slice::from_ref(&key)).await.unwrap();
+    let plan = command(
+        &bucket,
+        &["state", "rotate-key", "--app", "shop/web", "--no-estimate"],
+    )
+    .arg("--secrets-key")
+    .arg(&path)
+    .output()
+    .unwrap();
+    assert_eq!(
+        plan.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    assert!(records(&bucket).await.is_empty());
+    output(
+        command(
+            &bucket,
+            &[
+                "state",
+                "try-copy",
+                "--app",
+                "shop/web",
+                "--allow-unrecorded",
+            ],
+        )
+        .arg(&path),
+    );
+    assert!(keys.last_tried(key.id()).await.unwrap().is_some());
+    let saved = records(&bucket).await;
+    assert_eq!(saved.len(), 2);
+    let body = saved.join("");
+    assert!(body.contains("operation state-try-copy\n") && body.contains("outcome ok\n"));
+    for hidden in [
+        key.id(),
+        "private-copy",
+        std::fs::read_to_string(path).unwrap().trim(),
+    ] {
+        assert!(!body.contains(hidden));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finalize_over_two_apps_has_one_record_and_no_preview() {
+    use wasmkeep_cluster::app_format::floor;
+    let (bucket, _) = Server::start(CREDENTIAL.into()).await.unwrap();
+    let store = client(&bucket);
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    for app in ["a", "b"] {
+        let node = format!(
+            "wasmkeep-node 3\nreleased i-{app}\n1000\n{app}\nhttp://{app}\n{this}.0\nshop/{app}\n\n\nserving\n\ntake front\n"
+        );
+        store
+            .put(&format!("nodes/{app}").into(), node.into_bytes().into())
+            .await
+            .unwrap();
+        store
+            .put(
+                &floor::relative_key("shop", app).into(),
+                floor::encode(this).into(),
+            )
+            .await
+            .unwrap();
+    }
+    let finalize = || command(&bucket, &["cluster", "upgrade", "finalize"]);
+    let plan = finalize().output().unwrap();
+    assert_eq!(
+        plan.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    assert!(records(&bucket).await.is_empty());
+    output(finalize().arg("--yes"));
+    assert_eq!(records(&bucket).await.len(), 2);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&output(&mut command(
+        &bucket,
+        &["app", "changes", "--cluster", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(rows[0]["operation"], "cluster-upgrade-finalize");
+    assert_eq!(rows[0]["apps"], 2);
+    assert_eq!(rows[0]["floor_from"], this.to_string());
+    assert_eq!(rows[0]["floor_to"], this.to_string());
 }

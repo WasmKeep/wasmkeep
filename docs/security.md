@@ -435,19 +435,25 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
 bucket key proves no human identity. Anyone with unrestricted bucket keys
 can write anything here, including a false name or a fabricated outcome.
 
+Keep the backup role read-only on the app bucket. `backup create` and
+`backup prune` need no access to operator history. Prune needs credentials
+only for the archive. Grant the [history right](deploy/buckets.md#change-history)
+to the restore role in the target bucket. It also covers resume and abort.
+
 A policy that enforces create only and denies deletion under `changes/`
 preserves existing objects against that writer. It still allows invented
 requests and a false answer beside an unanswered intent. It also prevents
 the command from removing expired records. Give retention to a separate
 role if needed. Keep an independent copy for stronger evidence.
 
-An operator can use [`--without-record`](deploy/changes.md#emergency-rollback-or-change)
-for an urgent deploy, rollback or change to secrets. This leaves a gap
-even with a create-only policy. Keep the incident log separately. Use
-bucket access logs if you need evidence of writes outside this history.
+An operator can use [`--allow-unrecorded`](deploy/changes.md#emergency-rollback-or-change)
+in an emergency. The CLI still tries to save the intent. A failed create
+can leave a gap. Keep the incident log separately. Use bucket access logs
+for evidence of writes outside this history.
 
-Restrict reads too. App names, machine names, operator names and the names
-of secrets are visible. Keep credentials out of those fields. Values,
+Restrict reads too. Actor names can be personal data. Anyone with
+`s3:GetObject` on a record can read them. App, machine, operator and
+secret names are visible too. Keep credentials out of those fields. Values,
 key material, signed links and raw errors have no place in the record.
 
 ## Configuration and secrets

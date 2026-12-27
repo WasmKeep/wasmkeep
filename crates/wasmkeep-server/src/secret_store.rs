@@ -389,9 +389,14 @@ impl SecretStore {
             ) => {
                 // The client may have resent a switch that landed. Only
                 // this writer created next. A failed read settles nothing.
-                if self.current().await?.map(|(seq, _)| seq) != Some(next) {
-                    step(Step::Conflict);
-                    return Ok(None);
+                match self.current().await? {
+                    Some((seq, _)) if seq == next => {}
+                    // A later writer could have replaced our switch.
+                    Some((seq, _)) if seq > next => return Ok(None),
+                    _ => {
+                        step(Step::Conflict);
+                        return Ok(None);
+                    }
                 }
             }
             Err(e) => return Err(bucket(e)),

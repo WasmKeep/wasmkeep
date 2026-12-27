@@ -491,10 +491,16 @@ fn actor_delete_writes_its_request_and_waits_for_it() {
     // list it within a period (ADR 0014, amendment of 2026-11-14).
     let all = keys_of(&store);
     assert!(all.contains(&"wk/control/changed".to_owned()), "{all:?}");
+    assert_eq!(
+        all.iter()
+            .filter(|k| k.starts_with("wk/changes/acme/shop/"))
+            .count(),
+        2
+    );
     let requests = |store: &std::sync::Arc<dyn ObjectStore>| -> Vec<String> {
         keys_of(store)
             .into_iter()
-            .filter(|k| k != "wk/control/changed")
+            .filter(|k| k != "wk/control/changed" && !k.starts_with("wk/changes/"))
             .collect()
     };
     let keys = requests(&store);
@@ -1555,7 +1561,13 @@ fn stable_id_actor_delete_timeout_finish_recreate_resume() {
             .await
             .unwrap();
     });
-    let before = keys_of(&store);
+    let app_keys = || {
+        keys_of(&store)
+            .into_iter()
+            .filter(|k| !k.starts_with("wk/changes/"))
+            .collect::<Vec<_>>()
+    };
+    let before = app_keys();
     for unknown in ["deadbeef", "../../invalid"] {
         assert!(
             super::actor_delete_on(
@@ -1565,20 +1577,20 @@ fn stable_id_actor_delete_timeout_finish_recreate_resume() {
             )
             .is_err()
         );
-        assert_eq!(keys_of(&store), before);
+        assert_eq!(app_keys(), before);
     }
 
     for _ in 0..2 {
         super::actor_delete_on(&delete_args(&["--resume", id, "--wait", "0"]), open, poll).unwrap();
-        assert_eq!(keys_of(&store), before);
+        assert_eq!(app_keys(), before);
     }
     rt.block_on(store.delete(&Path::from(format!("{request}.done"))))
         .unwrap();
-    let expired = keys_of(&store);
+    let expired = app_keys();
     assert!(
         super::actor_delete_on(&delete_args(&["--resume", id, "--no-wait"]), open, poll).is_err()
     );
-    assert_eq!(keys_of(&store), expired);
+    assert_eq!(app_keys(), expired);
     assert_eq!(
         rt.block_on(async { store.get(&history).await.unwrap().bytes().await.unwrap() }),
         "new incarnation"
@@ -1819,7 +1831,7 @@ fn assets_collect_command() {
         .unwrap();
     let key = Path::from(format!("apps/acme/shop/_assets/content/{}", "a".repeat(64)));
     runtime.block_on(store.put(&key, vec![].into())).unwrap();
-    crate::assets_collect_in(args, store.clone(), store.clone(), "", None).unwrap();
+    crate::assets_collect_in(&args, store.clone(), store.clone(), "").unwrap();
     assert!(runtime.block_on(store.head(&key)).is_err());
 }
 
@@ -1844,11 +1856,12 @@ fn assets_collect_is_refused_under_a_later_floor() {
             .block_on(store.put(&record, floor::encode(at).into()))
             .unwrap();
         let args = crate::AssetsCollectArgs {
+            record: Default::default(),
             app: ("acme".into(), "shop".into()),
             bucket: "s3://bucket".into(),
             version_retention_secs: 0,
         };
-        crate::assets_collect_in(args, store.clone(), store.clone(), "", None)
+        crate::assets_collect_in(&args, store.clone(), store.clone(), "")
     };
     let e = collect(this.next()).unwrap_err().to_string();
     assert!(e.contains("older than the cluster"), "{e}");
@@ -3017,4 +3030,91 @@ fn no_option_and_no_file_shortens_a_lease() {
         let e = super::node_file::read(&file).unwrap_err();
         assert!(format!("{e:#}").contains(key), "{e:#}");
     }
+}
+
+#[test]
+fn every_cli_command_has_a_history_decision() {
+    use clap::CommandFactory as _;
+    const WRITES: &[&str] = &[
+        "deploy",
+        "assets collect",
+        "secrets set",
+        "secrets unset",
+        "secrets reset",
+        "secrets rotate-key",
+        "state seal",
+        "state rotate-key",
+        "state try-copy",
+        "state was-restored",
+        "state give-up-sealing",
+        "cluster drain",
+        "cluster undrain",
+        "cluster fence",
+        "cluster forget",
+        "cluster upgrade finalize",
+        "actor move",
+        "actor delete",
+        "actor restore",
+        "actor accept-loss",
+        "app delete",
+        "app format",
+        "map repair",
+        "backup restore",
+    ];
+    const EXCLUDED: &[&str] = &[
+        "inspect",
+        "feed",
+        "feed compact",
+        "serve",
+        "dev",
+        "build",
+        "new",
+        "backup create",
+        "backup list",
+        "backup prune",
+        "backup verify",
+        "cluster status",
+        "cluster diagnose",
+        "cluster verify",
+        "cluster upgrade status",
+        "actor history",
+        "actor export",
+        "actor sql",
+        "actor where",
+        "actor list",
+        "map check",
+        "secrets list",
+        "secrets new-key",
+        "state status",
+        "app usage",
+        "app changes",
+        "test-kit",
+        "test-kit-node",
+        "test-kit-deploy",
+    ];
+    fn visit(cmd: &clap::Command, path: &str, seen: &mut Vec<String>) {
+        if cmd.get_subcommands().next().is_none() || path == "feed" {
+            let writes = WRITES.contains(&path);
+            assert_ne!(
+                writes,
+                EXCLUDED.contains(&path),
+                "classify {path} for operator history"
+            );
+            if path != "test-kit-deploy" {
+                assert_eq!(
+                    writes,
+                    cmd.get_arguments()
+                        .any(|a| a.get_long() == Some("allow-unrecorded")),
+                    "{path}"
+                );
+            }
+            seen.push(path.to_owned());
+        }
+        for child in cmd.get_subcommands() {
+            visit(child, format!("{path} {}", child.get_name()).trim(), seen);
+        }
+    }
+    let mut seen = Vec::new();
+    visit(&super::Cli::command(), "", &mut seen);
+    assert_eq!(seen.len(), WRITES.len() + EXCLUDED.len(), "{seen:?}");
 }

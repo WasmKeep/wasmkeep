@@ -63,11 +63,17 @@ diagnose` goes further, and measures what the start check cannot.
 
 From 0.25, grant the following rights under the configured bucket prefix
 for [operator changes](changes.md). Scope them to `changes/TENANT/APP/`
-where possible. A node needs none of them to serve an app.
+where possible. Grant `changes/_cluster/` for node and prefix-wide work.
+A node needs none of them to serve an app.
+
+`backup create` and `backup prune` need no rights under `changes/`.
+Create needs only LIST and GET on the source. Prune opens only the
+archive. Grant the history write right for `backup restore`, including
+`--resume` and `--abort`, in the target bucket.
 
 | Role | Rights on history |
 | --- | --- |
-| Deploy, collect assets or change secrets | Create objects with `s3:PutObject` and `If-None-Match: *`. The first create is required. The second saves the result. |
+| Run a recorded command | Create objects with `s3:PutObject` and `If-None-Match: *`. The first create is required. The second saves the result. |
 | Read one app | `s3:ListBucket` for that prefix and `s3:GetObject` on its objects |
 | Read all apps | The same under `changes/`. For cluster changes alone use `changes/_cluster/`. |
 | Remove expired records | Optional `s3:ListBucket` for the scope and `s3:DeleteObject` on its objects |
@@ -93,9 +99,9 @@ Only a write can confirm this right. A deploy may finish its build first.
 If the bucket refuses the first record, the CLI stops before uploading the app.
 
 A 0.24 role may lack this grant. If an incident cannot wait, use
-[`--without-record`](changes.md#emergency-rollback-or-change) for one
-deploy, rollback or change to secrets. That command leaves no history.
-Asset collection still needs the grant.
+[`--allow-unrecorded`](changes.md#emergency-rollback-or-change).
+The command still tries to save the intent. If the create fails, it
+warns and proceeds without a confirmed record.
 
 A writer without list or delete rights leaves expired objects in place.
 Pruning uses the bucket stamps in the listing. It needs no read of the bodies.

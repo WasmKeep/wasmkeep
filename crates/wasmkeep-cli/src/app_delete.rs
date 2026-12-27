@@ -36,8 +36,17 @@ pub(crate) fn run(args: &AppDeleteArgs) -> anyhow::Result<()> {
         who: std::env::var("USER").unwrap_or_else(|_| "-".into()),
         late: apps::LATE_WRITES,
     };
-    let done = rt
-        .block_on(apps::delete_app(
+    let op = if args.resume.is_some() {
+        crate::Operation::AppDeleteResume
+    } else {
+        crate::Operation::AppDelete
+    };
+    let change = args
+        .record
+        .recording()
+        .change(&store, &prefix, Some((tenant, name)), op);
+    let done = change.run_blocking(&rt, || {
+        rt.block_on(apps::delete_app(
             store,
             &prefix,
             tenant,
@@ -47,7 +56,8 @@ pub(crate) fn run(args: &AppDeleteArgs) -> anyhow::Result<()> {
             POLL,
             SETTLE,
         ))
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    })?;
     println!("{done}");
     // Nothing deletes them: a command that did would make every backup of the app
     // unreadable. Best effort: whoever deletes an app may lack the right to list them.

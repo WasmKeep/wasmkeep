@@ -53,6 +53,7 @@ Usage: `wasmkeep assets collect [OPTIONS] --app <APP> --bucket <BUCKET>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--app <APP>` |  | The app, TENANT/APP |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] |
 | `--version-retention-secs <SECS>` | `3600` | Minimum retention for old versions and unused assets, in seconds |
@@ -146,6 +147,7 @@ Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BU
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--resume <RESUME>` |  | Resume this operation ID without submitting another request |
 | `--from <FROM>` |  | The archive that `backup create` wrote, s3://BUCKET[/PREFIX] |
 | `--from-env <FILE>` |  | The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the target, which keeps the environment's |
@@ -280,7 +282,7 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `--without-record` |  | In an emergency, make this change without a record. |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--app <APP>` |  | The app, as TENANT/APP. |
 | `--project <PATH>` |  | The project file (ADR 0026): a wasmkeep.toml, or a directory holding one. |
 | `--no-project` |  | Ignore ./wasmkeep.toml: deploy with flags only |
@@ -348,6 +350,7 @@ Usage: `wasmkeep cluster drain [OPTIONS] --bucket <BUCKET> [NODE]`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `[NODE]` | | The node's id |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--process <ID>` |  | Every node id this process runs (ADR 0038: the `process=` its heartbeats name), instead of one node. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--force` |  | Write (or withdraw) the request even though no live node has the id (and, for `undrain`, no request names it) |
@@ -361,6 +364,7 @@ Usage: `wasmkeep cluster undrain [OPTIONS] --bucket <BUCKET> [NODE]`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `[NODE]` | | The node's id |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--process <ID>` |  | Every node id this process runs (ADR 0038: the `process=` its heartbeats name), instead of one node. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--force` |  | Write (or withdraw) the request even though no live node has the id (and, for `undrain`, no request names it) |
@@ -374,6 +378,7 @@ Usage: `wasmkeep cluster fence [OPTIONS] --bucket <BUCKET> <NODE>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<NODE>` | | The node's id |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 
 #### `wasmkeep cluster forget`
@@ -385,6 +390,7 @@ Usage: `wasmkeep cluster forget [OPTIONS] --bucket <BUCKET> <NODE>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<NODE>` | | The node's id |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 
 #### `wasmkeep cluster upgrade`
@@ -413,6 +419,7 @@ Usage: `wasmkeep cluster upgrade finalize [OPTIONS] --bucket <BUCKET>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | One app, TENANT/APP, instead of every app with registered nodes |
 | `--yes` |  | Write the floor; without it, print what would be done and exit with 2 |
@@ -519,6 +526,7 @@ Usage: `wasmkeep actor move [OPTIONS] --to <TO> --bucket <BUCKET> <ACTOR>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<ACTOR>` | | The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default` (the name may contain `/`) |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--app <APP>` |  | The actor's app, TENANT/APP; `default/default` (classes given on the command line) when the actor is written `default/CLASS/NAME` |
 | `--to <TO>` |  | The node to move it to |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
@@ -533,6 +541,7 @@ Usage: `wasmkeep actor delete [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<ACTOR>` | | The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default` (the name may contain `/`) |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--resume <RESUME>` |  | Resume this operation ID without submitting another request |
 | `--app <APP>` |  | The actor's app, TENANT/APP; `default/default` (classes given on the command line) when the actor is written `default/CLASS/NAME` |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
@@ -550,6 +559,7 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<ACTOR>` | | CLASS/NAME (or default/CLASS/NAME without --app) |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--resume <RESUME>` |  | Resume this operation ID without submitting another request |
 | `--app <APP>` |  | The app, TENANT/APP. |
 | `--bucket <BUCKET>` |  | The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come from the AWS_* environment variables |
@@ -575,6 +585,7 @@ Usage: `wasmkeep actor accept-loss [OPTIONS] --bucket <BUCKET> [ACTOR]`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `[ACTOR]` | | The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default`. |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--node <NODE>` |  | Without an actor, every actor of the app whose record names this node as its witness or tail: after the node and the owners it witnessed were lost together. |
 | `--app <APP>` |  | The actor's app, TENANT/APP; `default/default` when the actor is written `default/CLASS/NAME`, or with `--node` and no `--app` |
 | `-y, --yes` |  | Give the writes up without the question that the command asks at a terminal (a script without one is never asked). |
@@ -636,6 +647,7 @@ Usage: `wasmkeep map repair [OPTIONS] --bucket <BUCKET> <TENANT/APP>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<TENANT/APP>` | | The app, TENANT/APP |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--map <CLASS/MAP>` |  | Only this map, by its keeper: the class of its shards, and its name. |
 | `--accept <FILE>` |  | Go on with exactly the rows that this file lists, which a repair wrote when it stopped at them: they are set aside, and the map serves the others. |
@@ -668,7 +680,7 @@ Usage: `wasmkeep secrets set [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEYS
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `[NAME]` | | The secret's name (its value is read from stdin) |
-| `--without-record` |  | In an emergency, make this change without a record. |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--key <KEYS>` |  | The secrets key file. |
@@ -688,7 +700,7 @@ Usage: `wasmkeep secrets unset [OPTIONS] --bucket <BUCKET> --app <APP> --key <KE
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<NAMES>...` | | The names to remove |
-| `--without-record` |  | In an emergency, make this change without a record. |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--key <KEYS>` |  | The secrets key file. |
@@ -718,7 +730,7 @@ Usage: `wasmkeep secrets rotate-key [OPTIONS] --bucket <BUCKET> --new-key <NEW_K
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `--without-record` |  | In an emergency, make this change without a record. |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] |
 | `--app <APP>` |  | The app, as TENANT/APP (or `--all`) |
 | `--all` |  | Every app under the prefix that has secrets or data keys, deleted apps that still have data keys included |
@@ -735,7 +747,7 @@ Usage: `wasmkeep secrets reset [OPTIONS] --bucket <BUCKET> --app <APP> --new-key
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `--without-record` |  | In an emergency, make this change without a record. |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--new-key <NEW_KEY>` |  | The key to seal with |
@@ -771,6 +783,7 @@ Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-ke
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--secrets-key <FILE>` |  | The secrets key file, which wraps the data key. |
@@ -795,6 +808,7 @@ Usage: `wasmkeep state try-copy [OPTIONS] --bucket <BUCKET> --app <APP> <COPY>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<COPY>` | | The copy of the secrets key file: not the file that the nodes have |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 
@@ -806,6 +820,7 @@ Usage: `wasmkeep state rotate-key [OPTIONS] --bucket <BUCKET> --app <APP> --secr
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--secrets-key <FILE>` |  | The secrets key file, which opens the current data key and wraps the new one. |
@@ -822,6 +837,7 @@ Usage: `wasmkeep state was-restored [OPTIONS] --bucket <BUCKET> --app <APP>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--yes` |  | Go on; without it, name the actors and exit with 2 |
@@ -834,6 +850,7 @@ Usage: `wasmkeep state give-up-sealing [OPTIONS] --bucket <BUCKET> --app <APP>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--yes` |  | Go on; without it, only look, and exit with 2 |
@@ -899,6 +916,7 @@ Usage: `wasmkeep app delete [OPTIONS] --app <APP> --bucket <BUCKET>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--resume <RESUME>` |  | Resume this operation ID without submitting another request |
 | `--app <APP>` |  | The app, TENANT/APP |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
@@ -913,6 +931,7 @@ Usage: `wasmkeep app format [OPTIONS] --app <APP> --bucket <BUCKET>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--app <APP>` |  | The app, TENANT/APP |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--enable` |  | Enable the recorded-head format (cannot be undone): refused while a node runs the app, and within the late-write window after the last stopped |

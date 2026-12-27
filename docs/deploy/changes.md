@@ -23,19 +23,21 @@ Never put credentials in names. Secret names are visible in this history.
 
 A role set up for 0.24 may have no access to `changes/`. Grant the
 [bucket right](buckets.md#change-history) before upgrading. If a rollback
-cannot wait for that grant, run it once with `--without-record`.
+cannot wait for that grant, run it once with `--allow-unrecorded`.
 
 ```sh
-wasmkeep deploy --bucket s3://example/prod --app acme/shop --rollback --without-record
+wasmkeep deploy --bucket s3://example/prod --app acme/shop --rollback --allow-unrecorded
 ```
 
-Use this only when history cannot be written and the change cannot wait.
-It also works on other deploys and on `secrets set`, `unset`, `reset` and
-`rotate-key`, including `--finish`. With `--all` it covers every app in the run.
-The command writes neither intent nor outcome. It warns on stderr and
-says so on the last line. No environment variable enables it. Record who
-did what and the result in the incident log. Fix the role before the next
-change. `assets collect` always requires the grant.
+Every command in the [table](#what-the-cli-records) tries to save its
+intent first, even with this flag. If the create fails, the flag lets
+the command continue. The CLI warns on stderr and repeats the warning
+on the last line. It skips the outcome and cleanup. A lost reply can
+leave an intent alone. An invalid operator name still stops the command.
+
+Drain, fence and accept-loss give the intent one try with the normal
+client timeout. No environment variable enables the flag. If you see
+the warning, write the details in the incident log and fix the grant.
 
 ## Find a change
 
@@ -46,7 +48,7 @@ wasmkeep app changes --bucket s3://example/prod --cluster
 ```
 
 Choose one scope. `--all` covers all apps. `--cluster` is for changes outside
-any app. None of the commands below write there. Both time limits include
+any app and for work across the prefix. Both time limits include
 the named instant or the whole UTC day. Times come from the writer's clock.
 The filters use the request time. `outcome_time` gives the time of the result.
 Two machines can disagree. Compare the sequences and request ids too.
@@ -55,16 +57,25 @@ Use the original app name with `--app`. JSON is an array. CSV starts with
 column names. CSV adds a leading apostrophe to cells that could start
 a spreadsheet formula. Each secret is shown as
 `scope/name`. CSV separates several names with spaces. `secrets_omitted`
-counts names that were invalid or did not fit. Warnings go to stderr.
+counts names that did not fit or that the writer or reader rejected. Warnings go to stderr.
 
 | Outcome | What to do |
 | --- | --- |
+| `requested` | The command asked for work. Check progress on the nodes. |
 | `ok` | The command completed. A deploy can check and repair the same version. Compare the two sequences. |
 | `failed` | Check the error kind. A conflict can mean another writer won. Parts of the work may remain. |
 | `switched-then-failed` | The new version or secret set became current. Check `step`. A failed change marker can delay pickup for a minute. |
 | `unknown` | The switch or tombstone removal got no conclusive answer. Check the bucket before trying again. |
 | `unfinished or unknown` | There is an intent alone. The command may still run, have died, or have completed without saving its answer. |
-| `unreadable` | The object named by `key` could not be parsed. Check it in the bucket. Other rows are still shown. |
+| `unreadable` | The object named by `key` could not be parsed. Check it in the bucket. A damaged outcome leaves the intent visible. |
+
+For a drain, watch `cluster status` for `drained`. For a move, check
+`actor where`. For sealing, rotation or `state was-restored`, check
+`cluster status` and `state status --history`. Run the matching
+`--finish` when conversion ends. For an actor delete or restore still
+pending, use `--resume` with the operation id printed by the command.
+The history request id is separate. Later work by nodes never changes
+the original outcome.
 
 A `failed` outcome with `recreated yes` means the command removed the
 tombstone but failed before it could publish the new version. Check
@@ -77,17 +88,89 @@ may take you back another version. A rollback publishes a new version.
 `copy_of` names the one it copied. When writes race, the outcome shows the
 last attempt. An intent alone shows the proposed target when known.
 
-## Coverage and retention
+## What the CLI records
 
-- `deploy`, including `--rollback`, `--recreate` and `--replace-lost-version`.
-- `assets collect`.
-- `secrets set`, `unset`, `reset` and `rotate-key`, including `--finish`.
-  A rotation over several apps records each app separately.
+Each row gives the request time, app or cluster, operation, operator,
+source, machine, CLI version and request id. The result adds its own
+time and outcome. An error adds its kind. The table lists extra fields
+when known. A count describes the targets selected before the work.
+A failed command can have changed some of them.
 
-Other commands, older binaries, direct bucket writes and work a node does
-on its own leave gaps. Reads, declined plans, the test kit and a standalone
-server leave no record. An early `--recreate` also leaves none. The CLI
-checks the wait, restore fence and upgrade floor before it shows the plan.
+| Command | Operation | Extra fields |
+| --- | --- | --- |
+| `deploy` | `deploy` | `version_from`, `version_to`, `sequence_from`, `sequence_to` |
+| `deploy --rollback` | `rollback` | Deploy fields and `copy_of` |
+| `deploy --recreate` | `recreate` | Deploy fields and `recreated` |
+| `deploy --replace-lost-version` | `replace-lost-version` | Deploy fields |
+| `assets collect` | `assets-collect` | `retention_seconds` |
+| `secrets set` | `secrets-set` | `secrets`, `secrets_omitted`, `sequence_from`, `sequence_to` |
+| `secrets unset` | `secrets-unset` | Same as set |
+| `secrets reset` | `secrets-reset` | Same as set |
+| `secrets rotate-key` | `secrets-rotate-key` | Sequences for one app, `apps` for `--all` |
+| `secrets rotate-key --finish` | `secrets-rotate-finish` | `apps` for `--all` |
+| `state seal --yes` | `state-seal` | None |
+| `state seal --finish` | `state-seal-finish` | None |
+| `state seal --rewrite-current` | `state-rewrite-current` | None |
+| `state rotate-key --yes` | `state-rotate-key` | None |
+| `state rotate-key --finish` | `state-rotate-finish` | None |
+| `state try-copy` | `state-try-copy` | None. It saves the date of the check. |
+| `state was-restored --yes` | `state-was-restored` | `actors` |
+| `state give-up-sealing --yes` | `state-give-up-sealing` | None |
+| `cluster drain` | `cluster-drain` | `nodes` |
+| `cluster undrain` | `cluster-undrain` | `nodes` |
+| `cluster fence` | `cluster-fence` | `nodes` |
+| `cluster forget` | `cluster-forget` | `nodes` |
+| `cluster upgrade finalize --yes` | `cluster-upgrade-finalize` | `floor_from` if shared, `floor_to`, `apps` |
+| `actor move` | `actor-move` | `class`, `actor`, `nodes` |
+| `actor delete` | `actor-delete` | `class`, `actor` |
+| `actor delete --resume` | `actor-delete-resume` | `class`, `actor` |
+| `actor restore` | `actor-restore` | `class`, `actor`, `archive_id` for a backup |
+| `actor restore --resume` | `actor-restore-resume` | `class`, `actor` |
+| `actor accept-loss` | `actor-accept-loss` | `class` and `actor` if named, `nodes` if supplied, `actors` shown |
+| `app delete` | `app-delete` | None |
+| `app delete --resume` | `app-delete-resume` | None |
+| `app format --enable` | `app-format-enable` | None |
+| `map repair --yes` | `map-repair` | `maps` |
+| `backup restore` | `backup-restore` | `archive_id` |
+| `backup restore --resume` | `backup-restore-resume` | `archive_id` if the journal remains |
+| `backup restore --abort` | `backup-restore-abort` | `archive_id` |
+
+A prefix-wide command writes one request in `changes/_cluster/`. This
+includes secret rotation with `--all` and an upgrade without `--app`.
+Node commands use that folder too.
+A process drain names each node it selected. A single app uses
+`changes/TENANT/APP/`. Deleting the app leaves these records in place.
+The delete itself stays in the history.
+
+`backup restore`, `--resume` and `--abort` record the change in the
+destination named by `--bucket`. An undo copy is part of the restore.
+The archive id is the run id from `backup list`.
+
+**Actor names can be personal data.** The record keeps the full name
+to identify the actor. Key escapes are reversible. Anyone with
+`s3:GetObject` on a record can read it. The CLI also needs
+`s3:ListBucket` for its scope. Limit these grants to operators who
+need the history. Apply the same limits to exports and copies.
+
+| Excluded command or mode | Why |
+| --- | --- |
+| Previews, dry runs and declined plans | No change was approved. This includes map repair and upgrade validation without `--yes`. |
+| `inspect`, `app usage`, `app changes`, `app format` without `--enable` | They read the bucket or local data. |
+| `actor list`, `where`, `history`, `export`, `sql`, `map check` | They inspect data. A check may ask a node for an answer. |
+| `secrets list`, `state status`, `cluster status`, `cluster upgrade status`, `cluster verify` | They report on existing state. |
+| `cluster diagnose` and scratch probes | Test objects are temporary. |
+| `backup create` | It only reads the app bucket. A scheduled backup must work with read access alone. The archive lists when each run started. |
+| `backup prune` | It only opens the archive. Scheduled jobs need no app credentials or new arguments. |
+| `backup list`, `backup verify` | They inspect an archive. Verification can save its report there. |
+| `feed`, `feed compact` | They write to an export destination. |
+| `secrets new-key`, `new`, `build` | They create local files. |
+| `serve`, `dev`, `test-kit`, `test-kit-node`, `test-kit-deploy` | Node activity, local development and tests are outside this history. |
+
+Older binaries and direct bucket writes can leave gaps. A command can
+also stop before its first write. For example, `deploy --recreate`
+checks the wait, restore fence and upgrade floor before showing a plan.
+
+## Retention
 
 Only a write can confirm the right to create an intent. A deploy may
 finish its build first. If the bucket refuses the intent, the CLI stops
@@ -101,5 +184,6 @@ in its scope. It uses the bucket stamps on the new intent and the older
 objects. A fast local clock cannot shorten this period. Quiet apps and
 buckets that deny deletes can keep older records. Deleting and recreating
 the app keeps both lives under its name. An app backup omits this history.
-Restoring the app leaves the destination's history alone. Arrange a separate
-copy if you need one. See [ADR 0060](../adr/0060-operator-changes.md).
+A restore keeps earlier records at the destination and adds its own.
+Back up the history separately if you need a copy.
+See [ADR 0060](../adr/0060-operator-changes.md).

@@ -565,9 +565,25 @@ async fn finish(
     now_ms: u64,
 ) -> anyhow::Result<()> {
     let apps = visited(store, prefix, app.as_ref()).await?;
+    let scope = app.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
+    let change = keys
+        .recording
+        .change(store, prefix, scope, Operation::FinishRotation);
+    if scope.is_none() {
+        change.begin_with_details(None, Some(apps.len())).await?;
+    }
     let mut unfinished = 0;
     for one in &apps {
-        match finish_one(store, prefix, one, keys, now_ms).await {
+        match finish_one(
+            store,
+            prefix,
+            one,
+            keys,
+            now_ms,
+            scope.map(|_| change.as_ref()),
+        )
+        .await
+        {
             Ok(()) => {}
             Err(e) => {
                 eprintln!("error: {}/{}: {e:#}", one.tenant, one.app);
@@ -575,11 +591,16 @@ async fn finish(
             }
         }
     }
-    anyhow::ensure!(
-        unfinished == 0,
-        "{unfinished} of {} app(s) did not finish; see above. Keep every key file, the old one too",
-        apps.len()
-    );
+    let result = if unfinished == 0 {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "{unfinished} of {} app(s) did not finish; see above. Keep every key file, the old one too",
+            apps.len()
+        ))
+    };
+    change.finish(&result).await;
+    result?;
     match app {
         Some((tenant, app)) => println!(
             "Only {tenant}/{app} was looked at. Before you destroy the old key, run --finish \
@@ -612,6 +633,7 @@ async fn finish_one(
     one: &Visited,
     finish: Finish<'_>,
     now_ms: u64,
+    change: Option<&Change>,
 ) -> anyhow::Result<()> {
     let Finish { keep: key, old, .. } = finish;
     let (tenant, app) = (&one.tenant, &one.app);
@@ -632,16 +654,10 @@ async fn finish_one(
             key,
         )?;
     }
-    finish
-        .recording
-        .change(
-            store,
-            prefix,
-            Some((tenant, app)),
-            Operation::FinishRotation,
-        )
-        .run(retire(store, prefix, one, finish, now_ms, keys))
-        .await
+    if let Some(change) = change {
+        change.begin().await?;
+    }
+    retire(store, prefix, one, finish, now_ms, keys).await
 }
 
 async fn retire(
@@ -799,15 +815,15 @@ fn finish_with_this(data_keys: bool) -> String {
     out
 }
 
-pub(crate) fn run(command: SecretsCommand, operator: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
     let flag = match &command {
-        SecretsCommand::Set(args) => args.app.record,
-        SecretsCommand::Unset(args) => args.app.record,
-        SecretsCommand::RotateKey(args) => args.record,
-        SecretsCommand::Reset(args) => args.record,
+        SecretsCommand::Set(args) => args.app.record.clone(),
+        SecretsCommand::Unset(args) => args.app.record.clone(),
+        SecretsCommand::RotateKey(args) => args.record.clone(),
+        SecretsCommand::Reset(args) => args.record.clone(),
         SecretsCommand::List(_) | SecretsCommand::NewKey { .. } => crate::RecordArgs::default(),
     };
-    flag.run(operator, |recording| execute(command, recording))
+    flag.report(execute(command, flag.recording()))
 }
 
 fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<()> {
@@ -986,7 +1002,12 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
             let (store, prefix) = crate::open_bucket(&args.bucket)?;
             let rt = runtime()?;
             let apps = rt.block_on(visited(&store, &prefix, args.app.as_ref()))?;
-            rotate_apps(&apps, |one| {
+            let scope = args.app.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
+            let change = recording.change(&store, &prefix, scope, Operation::RotateKey);
+            if scope.is_none() {
+                rt.block_on(change.begin_with_details(None, Some(apps.len())))?;
+            }
+            let result = rotate_apps(&apps, |one| {
                 let (tenant, app) = (one.tenant.as_str(), one.app.as_str());
                 // A writer of `secrets/current` (and of the app's change
                 // marker after it), as `set` and `reset` are.
@@ -994,14 +1015,11 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
                 let keys = [old.clone(), new.clone()];
                 // First, and for a deleted app or one being restored too: a
                 // backup may need them, and nothing but copies is added.
-                let change =
-                    recording.change(&store, &prefix, Some((tenant, app)), Operation::RotateKey);
-                let result = rt.block_on(async {
+                rt.block_on(async {
                     let wrapped = if one.data_keys {
-                        change
-                            .before(Target::Other)
-                            .await
-                            .map_err(anyhow::Error::msg)?;
+                        if scope.is_some() {
+                            change.begin().await?;
+                        }
                         wrap_data_keys(&store, &prefix, (tenant, app), &keys, &new).await
                     } else {
                         Ok(())
@@ -1010,22 +1028,28 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
                         return wrapped;
                     }
                     crate::refuse_deleted_async(&store, &prefix, tenant, app).await?;
-                    let secrets = SecretStore::new(Arc::clone(&store), &prefix, tenant, app)
-                        .for_operator(change.clone());
+                    let mut secrets = SecretStore::new(Arc::clone(&store), &prefix, tenant, app);
+                    if scope.is_some() {
+                        secrets = secrets.for_operator(change.clone());
+                    }
                     let seq = secrets
                         .change(&keys, &new, |_| Ok::<(), std::convert::Infallible>(()))
                         .await?
                         .unwrap_or_else(|never| match never {});
                     tidy(&secrets).await;
-                    change.step(Step::Switched("delete-check"));
+                    if scope.is_some() {
+                        change.step(Step::Switched("delete-check"));
+                    }
                     deleted_meanwhile(&store, &prefix, tenant, app).await?;
                     println!("{tenant}/{app}: sealed with key {} at seq {seq}.", new.id());
-                    change.step(Step::Switched("data-keys"));
+                    if scope.is_some() {
+                        change.step(Step::Switched("data-keys"));
+                    }
                     wrapped
-                });
-                rt.block_on(change.finish(&result));
-                result
-            })?;
+                })
+            });
+            rt.block_on(change.finish(&result));
+            result?;
             println!("{}", finish_with_this(apps.iter().any(|one| one.data_keys)));
             Ok(())
         }

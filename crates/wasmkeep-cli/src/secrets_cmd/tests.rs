@@ -320,7 +320,7 @@ mod finish {
             secrets: true,
             data_keys: false,
         };
-        let run = async || finish_one(&store, "p", &listed, keeping(&new), now()).await;
+        let run = async || finish_one(&store, "p", &listed, keeping(&new), now(), None).await;
         run().await.unwrap();
         data_key(&store, "shop", &old).await;
         let e = run().await.unwrap_err().to_string();

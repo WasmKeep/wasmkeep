@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
+use wasmkeep_cli::changes::{Change, Operation, RecordArgs};
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{
     Finish, Finished, Lost, Operator, StateKeyError, StateKeys, Tried, Use, Wait, WithoutARecord,
@@ -109,6 +110,8 @@ pub(crate) struct StatusArgs {
 #[derive(Debug, Args)]
 pub(crate) struct SealArgs {
     #[command(flatten)]
+    record: crate::RecordArgs,
+    #[command(flatten)]
     of: Of,
     /// The secrets key file, which wraps the data key. Give each one the nodes
     /// hold, during a change of secrets key.
@@ -174,6 +177,8 @@ pub(crate) struct SealArgs {
 #[derive(Debug, Args)]
 pub(crate) struct CopyArgs {
     #[command(flatten)]
+    record: crate::RecordArgs,
+    #[command(flatten)]
     of: Of,
     /// The copy of the secrets key file: not the file that the nodes have.
     #[arg(value_name = "COPY")]
@@ -182,6 +187,8 @@ pub(crate) struct CopyArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct RotateArgs {
+    #[command(flatten)]
+    record: crate::RecordArgs,
     #[command(flatten)]
     of: Of,
     /// The secrets key file, which opens the current data key and wraps the
@@ -203,6 +210,8 @@ pub(crate) struct RotateArgs {
 #[derive(Debug, Args)]
 pub(crate) struct WasRestoredArgs {
     #[command(flatten)]
+    record: crate::RecordArgs,
+    #[command(flatten)]
     of: Of,
     /// Go on; without it, name the actors and exit with 2.
     #[arg(long)]
@@ -211,6 +220,8 @@ pub(crate) struct WasRestoredArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct GiveUpArgs {
+    #[command(flatten)]
+    record: crate::RecordArgs,
     #[command(flatten)]
     of: Of,
     /// Go on; without it, only look, and exit with 2.
@@ -246,11 +257,11 @@ fn now_ms() -> u64 {
 pub(crate) fn run(command: StateCommand) -> anyhow::Result<()> {
     match command {
         StateCommand::Status(args) => status(&args),
-        StateCommand::Seal(args) => seal(&args),
-        StateCommand::RotateKey(args) => rotate(&args),
-        StateCommand::TryCopy(args) => try_copy(&args),
-        StateCommand::WasRestored(args) => was_restored(&args),
-        StateCommand::GiveUpSealing(args) => give_up_sealing(&args),
+        StateCommand::Seal(args) => args.record.report(seal(&args)),
+        StateCommand::RotateKey(args) => args.record.report(rotate(&args)),
+        StateCommand::TryCopy(args) => args.record.report(try_copy(&args)),
+        StateCommand::WasRestored(args) => args.record.report(was_restored(&args)),
+        StateCommand::GiveUpSealing(args) => args.record.report(give_up_sealing(&args)),
     }
 }
 
@@ -281,25 +292,45 @@ fn status(args: &StatusArgs) -> anyhow::Result<()> {
 
 /// The operator of `of`'s app. Refused before the bucket is opened by a build
 /// that does not seal state.
-fn operator(of: &Of) -> anyhow::Result<Operator> {
+fn operator(
+    of: &Of,
+    record: &RecordArgs,
+) -> anyhow::Result<(Operator, impl Fn(Operation) -> std::sync::Arc<Change>)> {
     // Nothing is sent before the check: any store will do for it.
     let nowhere = std::sync::Arc::new(object_store::memory::InMemory::new());
     let (tenant, app) = &of.app;
     Operator::new(nowhere, "", tenant, app).check_built()?;
     let (store, prefix) = crate::open_bucket(&of.bucket)?;
-    Ok(Operator::new(store, &prefix, tenant, app))
+    let operator = Operator::new(store.clone(), &prefix, tenant, app);
+    Ok((operator, move |op| {
+        record
+            .recording()
+            .change(&store, &prefix, Some((tenant, app)), op)
+    }))
 }
 
 fn seal(args: &SealArgs) -> anyhow::Result<()> {
     let secrets = load_keys(&args.secrets_keys)?;
-    let operator = operator(&args.of)?;
+    let (operator, change) = operator(&args.of, &args.record)?;
     let (tenant, app) = &args.of.app;
     if args.rewrite_current {
-        return rewrite(args, &operator, &secrets);
+        return rewrite(
+            args,
+            &operator,
+            &secrets,
+            &change(Operation::StateRewriteCurrent),
+        );
     }
     if args.finish {
         let what = Finish::Conversion;
-        return finish(&args.of, &operator, &secrets, &args.again, what);
+        return finish(
+            &args.of,
+            &operator,
+            &secrets,
+            &args.again,
+            what,
+            &change(Operation::StateSealFinish),
+        );
     }
     let backed_up = args.key_is_backed_up.as_deref();
     let (copy, says) = key_is_backed_up(&secrets, &args.secrets_keys, backed_up)?;
@@ -308,7 +339,10 @@ fn seal(args: &SealArgs) -> anyhow::Result<()> {
     let rt = runtime()?;
     files_stay_plain(rt.block_on(operator.uses_files())?, args.files_stay_plain)?;
     before(&rt, &operator, &args.again, false)?;
-    let done = rt.block_on(operator.seal(&secrets, &copy, waiting(&args.again)))?;
+    let done = rt.block_on(
+        change(Operation::StateSeal)
+            .run(async { Ok(operator.seal(&secrets, &copy, waiting(&args.again)).await?) }),
+    )?;
     if done.already {
         println!("{tenant}/{app}: already sealed; nothing changed.");
     } else {
@@ -379,7 +413,12 @@ fn files_stay_plain(uses: Option<bool>, said: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn rewrite(args: &SealArgs, operator: &Operator, secrets: &[SecretsKey]) -> anyhow::Result<()> {
+fn rewrite(
+    args: &SealArgs,
+    operator: &Operator,
+    secrets: &[SecretsKey],
+    change: &Change,
+) -> anyhow::Result<()> {
     let (tenant, app) = &args.of.app;
     let rt = runtime()?;
     let plan = rt.block_on(operator.plan_rewrite(secrets, now_ms()))?;
@@ -392,7 +431,9 @@ fn rewrite(args: &SealArgs, operator: &Operator, secrets: &[SecretsKey]) -> anyh
         give_up_older: args.give_up_older_objects,
         sealed_only: args.sealed_only,
     };
-    let line = rt.block_on(operator.rewrite(secrets, &plan, lost))?;
+    plan.check(lost)?;
+    let line =
+        rt.block_on(change.run(async { Ok(operator.rewrite(secrets, &plan, lost).await?) }))?;
     println!(
         "{tenant}/{app}: state-keys/current is written: data key {}, oldest accepted {}, {}.",
         line.number,
@@ -408,15 +449,26 @@ fn rewrite(args: &SealArgs, operator: &Operator, secrets: &[SecretsKey]) -> anyh
 
 fn rotate(args: &RotateArgs) -> anyhow::Result<()> {
     let secrets = load_keys(&args.secrets_keys)?;
-    let operator = operator(&args.of)?;
+    let (operator, change) = operator(&args.of, &args.record)?;
     let (tenant, app) = &args.of.app;
     if args.finish {
         let what = Finish::Rotation;
-        return finish(&args.of, &operator, &secrets, &args.again, what);
+        return finish(
+            &args.of,
+            &operator,
+            &secrets,
+            &args.again,
+            what,
+            &change(Operation::StateRotateFinish),
+        );
     }
     let rt = runtime()?;
     before(&rt, &operator, &args.again, true)?;
-    let done = rt.block_on(operator.rotate(&secrets, None, waiting(&args.again)))?;
+    let done = rt.block_on(change(Operation::StateRotateKey).run(async {
+        Ok(operator
+            .rotate(&secrets, None, waiting(&args.again))
+            .await?)
+    }))?;
     match done.from {
         Some(from) => println!(
             "{tenant}/{app}: new state is encrypted under data key {}. What is there stays under \
@@ -436,20 +488,27 @@ fn try_copy(args: &CopyArgs) -> anyhow::Result<()> {
     let copy = SecretsKey::load(&args.copy)?;
     let (store, prefix) = crate::open_bucket(&args.of.bucket)?;
     let (tenant, app) = &args.of.app;
+    let change = args.record.recording().change(
+        &store,
+        &prefix,
+        Some((tenant, app)),
+        Operation::StateTryCopy,
+    );
     let keys = StateKeys::new(store, &prefix, tenant, app);
-    let tried = runtime()?.block_on(keys.try_copy(&copy));
-    let tried = tried.map_err(|e| match e {
-        StateKeyError::Missing(0) => {
-            anyhow::anyhow!("{tenant}/{app} has no data key: it is not encrypted")
-        }
-        e => anyhow::anyhow!("THIS COPY WOULD NOT SAVE {tenant}/{app}: {e}"),
-    })?;
+    let tried = runtime()?.block_on(change.run(async {
+        keys.try_copy(&copy).await.map_err(|e| match e {
+            StateKeyError::Missing(0) => {
+                anyhow::anyhow!("{tenant}/{app} has no data key: it is not encrypted")
+            }
+            e => anyhow::anyhow!("THIS COPY WOULD NOT SAVE {tenant}/{app}: {e}"),
+        })
+    }))?;
     print!("{}", copy_opens(&args.of.app, &tried));
     Ok(())
 }
 
 fn was_restored(args: &WasRestoredArgs) -> anyhow::Result<()> {
-    let operator = operator(&args.of)?;
+    let (operator, change) = operator(&args.of, &args.record)?;
     let rt = runtime()?;
     let found = rt.block_on(operator.without_a_record())?;
     print!("{}", without_a_record(&args.of.app, &found));
@@ -460,7 +519,10 @@ fn was_restored(args: &WasRestoredArgs) -> anyhow::Result<()> {
         println!("Nothing is written. Run it again with --yes to go on.");
         std::process::exit(2);
     }
-    rt.block_on(operator.was_restored())?;
+    rt.block_on(
+        change(Operation::StateWasRestored(found.actors))
+            .run(async { Ok(operator.was_restored().await?) }),
+    )?;
     println!(
         "{} actor(s) are had back. The nodes take them now, as any that they seal again: \
          `wasmkeep cluster status` says how far they are. Then run the --finish again.",
@@ -470,11 +532,13 @@ fn was_restored(args: &WasRestoredArgs) -> anyhow::Result<()> {
 }
 
 fn give_up_sealing(args: &GiveUpArgs) -> anyhow::Result<()> {
-    let operator = operator(&args.of)?;
+    let (operator, change) = operator(&args.of, &args.record)?;
     let (tenant, app) = &args.of.app;
     let rt = runtime()?;
     let begun = match args.yes {
-        true => rt.block_on(operator.give_up())?,
+        true => rt.block_on(
+            change(Operation::StateGiveUpSealing).run(async { Ok(operator.give_up().await?) }),
+        )?,
         false => rt.block_on(operator.can_give_up())?,
     };
     if !begun {
@@ -549,8 +613,11 @@ fn finish(
     secrets: &[SecretsKey],
     again: &Again,
     what: Finish,
+    change: &Change,
 ) -> anyhow::Result<()> {
-    let done = runtime()?.block_on(operator.finish(what, secrets, waiting(again)))?;
+    let done = runtime()?.block_on(
+        change.run(async { Ok(operator.finish(what, secrets, waiting(again)).await?) }),
+    )?;
     print!("{}", finished(&of.app, what, &done));
     Ok(())
 }

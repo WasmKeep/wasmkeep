@@ -11,7 +11,7 @@ mod app_format_cmd;
 mod app_usage;
 mod inspect;
 use wasmkeep_cli::backup;
-use wasmkeep_cli::changes::{Change, Operation, Recording};
+use wasmkeep_cli::changes::{Operation, Recording};
 use wasmkeep_cli::{open_bucket_unchecked, parse_app, parse_bucket};
 mod actor_cmd;
 mod assets;
@@ -57,33 +57,7 @@ use cluster_cmd::*;
 use deploy::*;
 use serve::*;
 
-#[derive(Debug, Clone, Copy, Default, Args)]
-struct RecordArgs {
-    /// In an emergency, make this change without a record. Use only when history cannot be written.
-    #[arg(long)]
-    without_record: bool,
-}
-
-impl RecordArgs {
-    fn run(
-        self,
-        operator: Option<&str>,
-        command: impl FnOnce(Recording<'_>) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        if !self.without_record {
-            return command(Recording::Operator(operator));
-        }
-        const NOTICE: &str = "--without-record leaves no record of this change.";
-        eprintln!("WARNING: {NOTICE}");
-        match command(Recording::WithoutRecord) {
-            Ok(()) => {
-                println!("{NOTICE}");
-                Ok(())
-            }
-            Err(error) => anyhow::bail!("{error:#}\n{NOTICE}"),
-        }
-    }
-}
+use wasmkeep_cli::changes::RecordArgs;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -176,6 +150,8 @@ enum AssetsCommand {
 
 #[derive(Debug, Args)]
 struct AssetsCollectArgs {
+    #[command(flatten)]
+    record: crate::RecordArgs,
     /// The app, TENANT/APP.
     #[arg(long, value_parser = parse_app)]
     app: (String, String),
@@ -187,25 +163,23 @@ struct AssetsCollectArgs {
     version_retention_secs: u64,
 }
 
-fn assets_collect(args: AssetsCollectArgs, operator: Option<&str>) -> anyhow::Result<()> {
+fn assets_collect(args: &AssetsCollectArgs) -> anyhow::Result<()> {
     let (store, prefix) = open_bucket(&args.bucket)?;
     let deletes = wasmkeep_cli::open_bucket_once(&args.bucket)?;
-    assets_collect_in(args, store, deletes, &prefix, operator)
+    assets_collect_in(args, store, deletes, &prefix)
 }
 
 fn assets_collect_in(
-    args: AssetsCollectArgs,
+    args: &AssetsCollectArgs,
     store: std::sync::Arc<dyn object_store::ObjectStore>,
     deletes: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
-    operator: Option<&str>,
 ) -> anyhow::Result<()> {
-    let change = Change::new(
+    let change = args.record.recording().change(
         &store,
         prefix,
         Some((&args.app.0, &args.app.1)),
         Operation::AssetsCollect(args.version_retention_secs),
-        operator,
     );
     let app = AppRef::new(store, prefix, &args.app.0, &args.app.1).with_collector_store(deletes);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -252,6 +226,8 @@ enum AppCommand {
 
 #[derive(Debug, Args)]
 struct AppFormatArgs {
+    #[command(flatten)]
+    record: crate::RecordArgs,
     /// The app, TENANT/APP.
     #[arg(long, value_parser = parse_app)]
     app: (String, String),
@@ -270,6 +246,8 @@ struct AppFormatArgs {
 
 #[derive(Debug, Args)]
 struct AppDeleteArgs {
+    #[command(flatten)]
+    record: crate::RecordArgs,
     /// Resume this operation ID without submitting another request.
     #[arg(long)]
     resume: Option<String>,
@@ -845,28 +823,33 @@ fn main() -> anyhow::Result<()> {
     if cfg!(all(target_os = "linux", target_env = "gnu")) && !arena_configured {
         anyhow::bail!("glibc rejected --malloc-arena-max {}", cli.malloc_arena_max);
     }
-    let operator = cli.operator.as_deref();
+
     match cli.command {
         Command::Inspect(args) => inspect::run(args),
-        Command::Assets(AssetsCommand::Collect(args)) => assets_collect(args, operator),
+        Command::Assets(AssetsCommand::Collect(args)) => args.record.report(assets_collect(&args)),
         Command::Serve(args) => serve(*args),
         Command::TestKit(args) => test_kit_cmd::run(args),
         Command::TestKitNode(args) => serve_for_the_test_kit(*args),
-        Command::Deploy(args) => args
-            .record
-            .run(operator, |recording| deploy(args, recording, None)),
+        Command::Deploy(args) => {
+            let record = args.record.clone();
+            record.report(deploy(args, record.recording(), None))
+        }
         Command::TestKitDeploy(args) => {
             let mut line = String::new();
             std::io::stdin().read_line(&mut line)?;
             let kit = wasmkeep_cli::test_kit::KitBucket::open(&line)?;
-            deploy(args, Recording::WithoutRecord, Some(kit.watched()?))
+            deploy(args, Recording::TestKit, Some(kit.watched()?))
         }
         Command::Build(args) => build_cmd::run(&args),
         Command::Cluster(ClusterCommand::Status(args)) => cluster_status(args),
-        Command::Cluster(ClusterCommand::Drain(args)) => cluster_drain(&args, true),
-        Command::Cluster(ClusterCommand::Undrain(args)) => cluster_drain(&args, false),
-        Command::Cluster(ClusterCommand::Fence(args)) => cluster_fence(&args),
-        Command::Cluster(ClusterCommand::Forget(args)) => cluster_forget(&args),
+        Command::Cluster(ClusterCommand::Drain(args)) => {
+            args.record.report(cluster_drain(&args, true))
+        }
+        Command::Cluster(ClusterCommand::Undrain(args)) => {
+            args.record.report(cluster_drain(&args, false))
+        }
+        Command::Cluster(ClusterCommand::Fence(args)) => args.record.report(cluster_fence(&args)),
+        Command::Cluster(ClusterCommand::Forget(args)) => args.record.report(cluster_forget(&args)),
         Command::Cluster(ClusterCommand::Upgrade(command)) => upgrade_cmd::run(command),
         Command::Cluster(ClusterCommand::Diagnose(args)) => {
             let code = diagnose::command(&args);
@@ -896,18 +879,22 @@ fn main() -> anyhow::Result<()> {
         Command::Actor(ActorCommand::History(args)) => actor_read::history(&args),
         Command::Actor(ActorCommand::Export(args)) => actor_read::finish(actor_read::export(&args)),
         Command::Actor(ActorCommand::Sql(args)) => actor_read::finish(actor_read::sql(&args)),
-        Command::Actor(ActorCommand::Move(args)) => actor_move(&args),
-        Command::Actor(ActorCommand::Delete(args)) => actor_delete(&args),
-        Command::Actor(ActorCommand::Restore(args)) => actor_restore::run(&args),
+        Command::Actor(ActorCommand::Move(args)) => args.record.report(actor_move(&args)),
+        Command::Actor(ActorCommand::Delete(args)) => args.record.report(actor_delete(&args)),
+        Command::Actor(ActorCommand::Restore(args)) => {
+            args.record.report(actor_restore::run(&args))
+        }
         Command::Actor(ActorCommand::Where(args)) => actor_where::run(&args),
         Command::Actor(ActorCommand::List(args)) => actor_list::run(&args),
-        Command::Actor(ActorCommand::AcceptLoss(args)) => actor_accept_loss(&args),
+        Command::Actor(ActorCommand::AcceptLoss(args)) => {
+            args.record.report(actor_accept_loss(&args))
+        }
         Command::App(AppCommand::Usage(args)) => app_usage::run(&args),
         Command::App(AppCommand::Changes(args)) => wasmkeep_cli::changes::run(&args),
-        Command::App(AppCommand::Delete(args)) => app_delete::run(&args),
-        Command::App(AppCommand::Format(args)) => app_format_cmd::run(&args),
+        Command::App(AppCommand::Delete(args)) => args.record.report(app_delete::run(&args)),
+        Command::App(AppCommand::Format(args)) => args.record.report(app_format_cmd::run(&args)),
         Command::Map(command) => map_cmd::run(&command),
-        Command::Secrets(command) => secrets_cmd::run(command, operator),
+        Command::Secrets(command) => secrets_cmd::run(command),
         Command::State(command) => state_cmd::run(command),
         Command::Dev(args) => dev(args),
         Command::New(args) => new_cmd::run(&args),

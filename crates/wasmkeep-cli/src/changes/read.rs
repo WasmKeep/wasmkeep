@@ -3,7 +3,8 @@ use anyhow::{Context as _, ensure};
 use chrono::{NaiveDate, SecondsFormat};
 use serde_json::{Value, json};
 
-const GAP: &str = "Older commands, --without-record and direct bucket writes leave gaps.";
+const GAP: &str =
+    "Older commands, failed intents with --allow-unrecorded and direct bucket writes leave gaps.";
 const UNANSWERED: &str = "unfinished or unknown";
 
 #[derive(Debug, clap::Args)]
@@ -125,8 +126,12 @@ async fn list(
             match get(bucket, &key).await? {
                 None => row["outcome"] = json!(UNANSWERED),
                 Some(end) => {
-                    if outcome(&end, &mut row).is_none() {
-                        row = unreadable(&key);
+                    let mut result = json!({});
+                    if outcome(&end, &mut result).is_none() {
+                        result = json!({"outcome":"unreadable","key":key.as_ref()});
+                    }
+                    if let (Value::Object(fields), Value::Object(extra)) = (&mut row, result) {
+                        fields.extend(extra);
                     }
                 }
             }
@@ -165,7 +170,10 @@ fn lines(body: &str) -> Option<impl Iterator<Item = (&str, &str)>> {
     if !version.bytes().all(|b| b.is_ascii_digit()) || version.trim_start_matches('0').is_empty() {
         return None;
     }
-    Some(lines.filter_map(|line| line.split_once(' ')))
+    Some(lines.filter_map(|line| match line {
+        "secret" => Some(("secret", "")),
+        _ => line.split_once(' '),
+    }))
 }
 
 const COLUMNS: &[&str] = &[
@@ -191,6 +199,15 @@ const COLUMNS: &[&str] = &[
     "step",
     "key",
     "secrets_omitted",
+    "class",
+    "actor",
+    "nodes",
+    "floor_from",
+    "floor_to",
+    "archive_id",
+    "apps",
+    "actors",
+    "maps",
 ];
 
 fn app_name(scope: &str) -> Option<String> {
@@ -211,6 +228,7 @@ fn timestamp(ms: i64) -> Option<String> {
 
 fn parse(intent: &str, ms: i64, id: &str, scope: &str) -> Option<Value> {
     let mut row = json!({"secrets":[]});
+    let mut omitted = 0_u64;
     for (key, value) in lines(intent)? {
         match key {
             "time" | "request" | "app" | "operator" | "machine" | "cli" | "operation"
@@ -222,13 +240,42 @@ fn parse(intent: &str, ms: i64, id: &str, scope: &str) -> Option<Value> {
             }
             "secret" => {
                 if !valid_secret(value) {
-                    return None;
+                    omitted += 1;
+                    continue;
                 }
                 row["secrets"].as_array_mut()?.push(json!(value));
             }
-            "retention_seconds" | "secrets_omitted" => row[key] = json!(value.parse::<u64>().ok()?),
+            "class" | "actor" | "node" => {
+                let decoded = wasmkeep_server::percent_decode(value)?;
+                if decoded.is_empty() || segment(&decoded) != value {
+                    return None;
+                }
+                if key == "node" {
+                    wasmkeep_cluster::membership::validate_node_id(&decoded).ok()?;
+                    if row["nodes"].is_null() {
+                        row["nodes"] = json!([]);
+                    }
+                    row["nodes"].as_array_mut()?.push(json!(decoded));
+                } else {
+                    row[key] = json!(decoded);
+                }
+            }
+            "floor_from" | "floor_to" => {
+                if Minor::of_version(value)?.to_string() != value {
+                    return None;
+                }
+                row[key] = json!(value);
+            }
+            "archive_id" if !archive_line(value).is_empty() => row[key] = json!(value),
+            "apps" | "actors" | "maps" | "retention_seconds" | "secrets_omitted" => {
+                row[key] = json!(value.parse::<u64>().ok()?)
+            }
             _ => {}
         }
+    }
+    if omitted > 0 {
+        row["secrets_omitted"] =
+            json!(omitted.saturating_add(row["secrets_omitted"].as_u64().unwrap_or_default()));
     }
     if row["time"].as_str()?.parse::<i64>().ok()? != ms
         || row["app"] != scope
@@ -351,6 +398,15 @@ fn render(rows: &[Value], args: &Args) -> String {
             "sequence_to",
             "secrets",
             "secrets_omitted",
+            "class",
+            "actor",
+            "nodes",
+            "floor_from",
+            "floor_to",
+            "archive_id",
+            "apps",
+            "actors",
+            "maps",
             "retention_seconds",
             "recreated",
             "machine",
@@ -435,6 +491,17 @@ mod tests {
             )
             .contains("\"'-Team/web\"")
         );
+    }
+
+    #[test]
+    fn an_empty_secret_line_counts_too() {
+        let id = "0123456789abcdef";
+        let intent = format!(
+            "{HEADER}\ntime 10\nrequest {id}\napp t/a\noperation secrets-set\noperator Jo\nsource login\nmachine m\ncli 1.2.3\nsecret\nsecret \nsecrets_omitted 1\n"
+        );
+        let row = parse(&intent, 10, id, "t/a").unwrap();
+        assert_eq!(row["secrets_omitted"], 3);
+        assert_eq!(row["secrets"], json!([]));
     }
 
     #[test]
@@ -526,7 +593,7 @@ mod tests {
         )]);
         let change = Change::new(&store, "", Some(("t", "a")), op, Some("a"));
         change.run(async { Ok(()) }).await.unwrap();
-        let key = change.intent.get().unwrap();
+        let key = change.intent.get().unwrap().as_ref().unwrap();
         let text = store.get(key).await.unwrap().bytes().await.unwrap();
         assert!(!std::str::from_utf8(&text).unwrap().contains("not=a-name"));
         let rows = list(&store, "", &args(), 0..=i64::MAX).await.unwrap();
@@ -620,12 +687,15 @@ mod tests {
             let change = make(app);
             change.before(Target::Other).await.unwrap();
             if app == Some((CLUSTER, "web")) {
-                let key = change.intent.get().unwrap();
+                let key = change.intent.get().unwrap().as_ref().unwrap();
                 assert!(key.as_ref().starts_with("p/changes/%5Fcluster/web/"));
             }
             assert!(
                 change
-                    .create(change.intent.get().unwrap(), "overwrite".into())
+                    .create(
+                        change.intent.get().unwrap().as_ref().unwrap(),
+                        "overwrite".into()
+                    )
                     .await
                     .is_err()
             );

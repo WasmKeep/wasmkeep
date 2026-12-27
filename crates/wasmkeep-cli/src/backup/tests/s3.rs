@@ -25,6 +25,7 @@ struct Log {
     refused: Vec<String>,
     /// PUTs under this key prefix are refused, those of a part apart.
     fail_puts: Option<String>,
+    read_only: Option<String>,
     fail_upload: Option<FailUpload>,
     /// Multipart uploads neither completed nor aborted: their key and parts.
     uploads: BTreeMap<String, (String, BTreeMap<u32, Vec<u8>>)>,
@@ -48,6 +49,14 @@ struct Log {
     page: Option<String>,
     /// That page was sent, and what follows waits.
     page_sent: bool,
+}
+
+impl Log {
+    fn read_only(&self, key: &str) -> bool {
+        self.read_only
+            .as_ref()
+            .is_some_and(|prefix| key.starts_with(prefix))
+    }
 }
 
 /// Where a multipart upload fails.
@@ -188,6 +197,11 @@ impl S3 {
         self.log.lock().unwrap().refused.clone()
     }
 
+    /// Deny writes under this prefix. An empty prefix covers the whole bucket.
+    pub fn read_only(&self, prefix: &str) {
+        self.log.lock().unwrap().read_only = Some(prefix.to_owned());
+    }
+
     pub fn fail_puts(&self, prefix: Option<&str>) {
         self.log.lock().unwrap().fail_puts = prefix.map(str::to_owned);
     }
@@ -319,12 +333,15 @@ impl S3 {
             } else {
                 log.refused.push(what);
             }
-            method == "PUT"
-                && !query.contains("uploadId=")
-                && log
-                    .fail_puts
-                    .as_ref()
-                    .is_some_and(|prefix| key.as_ref().is_some_and(|key| key.starts_with(prefix)))
+            key.as_deref().is_some_and(|key| {
+                (!matches!(method.as_str(), "GET" | "HEAD") && log.read_only(key))
+                    || (method == "PUT"
+                        && !query.contains("uploadId=")
+                        && log
+                            .fail_puts
+                            .as_ref()
+                            .is_some_and(|prefix| key.starts_with(prefix)))
+            })
         };
         let most = {
             let mut log = self.log.lock().unwrap();
@@ -638,8 +655,13 @@ impl S3 {
         let mut deleted = String::new();
         for part in body.split("<Key>").skip(1) {
             let key = part.split("</Key>").next().unwrap();
-            let what = format!("DELETE {key}");
-            self.log.lock().unwrap().taken.push(what);
+            {
+                let mut log = self.log.lock().unwrap();
+                log.taken.push(format!("DELETE {key}"));
+                if log.read_only(key) {
+                    return error("403 Forbidden", "AccessDenied");
+                }
+            }
             let _ = self.store.delete(&Key::parse(key).unwrap()).await;
             deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
         }

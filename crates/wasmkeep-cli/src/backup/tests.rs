@@ -1635,6 +1635,7 @@ fn restore_args(id: &str, in_place: bool) -> Restore {
         secrets: Default::default(),
         from_secrets: Vec::new(),
         writer: None,
+        record: Default::default(),
         endpoint: None,
     }
 }
