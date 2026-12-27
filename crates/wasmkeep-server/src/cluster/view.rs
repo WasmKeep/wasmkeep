@@ -1487,16 +1487,6 @@ impl Cluster {
         ok
     }
 
-    /// Reads the heartbeat of each node that the process knows of, or lists them if it knows of
-    /// none yet. `true`: every one was read.
-    pub(super) async fn refresh_known(&self) -> bool {
-        let held = self.transport.heard_writers();
-        match held.iter().any(|id| *id != self.node_id) {
-            true => self.refresh_first(held).await,
-            false => self.refresh_view(true).await,
-        }
-    }
-
     /// How long a listing of the listing task may take: it is off the
     /// read path, so a slow LIST still finds new nodes, late. Two read
     /// attempts, the scheduled interval, or 30 s, whichever is longest.

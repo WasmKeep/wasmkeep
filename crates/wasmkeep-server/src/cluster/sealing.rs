@@ -953,7 +953,7 @@ impl Sealing {
         let mut peers = self.peers();
         let mut tried = Since::Unknown;
         // Before a lease epoch lets it write in the clear, what the others say has to be of that
-        // epoch. As a rule it is, by the rounds of the heartbeats.
+        // epoch, of all nodes that there are.
         let begins = {
             let known = self.known();
             !known.standing.given_in(epoch) && known.standing.line().is_none()
@@ -1755,27 +1755,26 @@ impl Cluster {
         }))
     }
 
-    /// [`Since::Lease`] if the view is of this lease epoch.
+    /// [`Since::Lease`] if the view has a listing of all nodes of this lease epoch.
     fn heard_since(&self) -> Since {
+        let epoch = self.validity.epoch();
         let lease = *self.lease_since.lock().unwrap_or_else(|p| p.into_inner());
+        let since = lease.filter(|(of, _)| *of == epoch).map(|(_, at)| at);
         let viewed = self.viewed.load(std::sync::atomic::Ordering::Acquire);
-        // Its own entry says that somebody read since, also where it knows of no other node.
-        // What another runtime of the process read counts once it is in this one's view.
-        match lease.is_some_and(|at| self.transport.heard_since(&self.node_id, at, viewed)) {
+        match since.is_some_and(|at| self.transport.listed_since(at, viewed)) {
             true => Since::Lease,
             false => Since::Unknown,
         }
     }
 
-    /// Reads the other nodes' heartbeats as `since` says, for this app's encryption.
+    /// Lists all nodes, for this app's encryption: now, or since this node has its lease.
     pub(super) async fn hears_since(&self, since: Since) -> bool {
         if since == Since::Asked {
-            // Of all nodes that there are: one that was replaced is known by nothing else.
             return self.refresh_view(true).await;
         }
-        // Once for all apps of the process, of which each may ask after a lapse.
+        // One for all apps of the process that wait for it: after a lapse each does.
         let _one = self.transport.hears_anew.lock().await;
-        self.heard_since() >= since || self.refresh_known().await
+        self.heard_since() >= since || self.refresh_view(true).await
     }
 
     /// How this app's state is encrypted.

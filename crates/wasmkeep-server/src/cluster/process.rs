@@ -304,7 +304,7 @@ pub(crate) struct Transport {
     /// How many times `heard` was written: a runtime whose view was made at this count has all
     /// that is in it. Moved under its lock.
     notes: std::sync::atomic::AtomicU64,
-    /// One round of reads at a time that an app's encryption asks for, for all of them
+    /// One listing at a time that an app's encryption asks for, for all apps that wait for one
     /// ([`Cluster::hears_since`]).
     pub(super) hears_anew: tokio::sync::Mutex<()>,
     /// How long (ms) a node found gone stays in `heard` as gone: longer
@@ -431,6 +431,8 @@ struct Heard {
     bodies: std::collections::HashMap<String, (std::time::Instant, Option<NodeInfo>)>,
     /// When the process first read each node's current heartbeat.
     first_seen: wasmkeep_cluster::membership::FirstSeen,
+    /// The last listing of all nodes: when it was issued, and the note that it was.
+    listed: Option<(std::time::Instant, u64)>,
 }
 
 /// Heartbeats just read, to record ([`Transport::note_heartbeats`]).
@@ -606,9 +608,17 @@ impl Transport {
             }
         }
         let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
-        self.notes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Heard { bodies, first_seen } = &mut *heard;
+        let note = self
+            .notes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if matches!(read, Heartbeats::Listed(_)) && heard.listed.is_none_or(|(at, _)| at <= issued)
+        {
+            heard.listed = Some((issued, note));
+        }
+        let Heard {
+            bodies, first_seen, ..
+        } = &mut *heard;
         let stopped_instance = |held: Option<&(std::time::Instant, Option<NodeInfo>)>| {
             held.and_then(|(_, b)| b.as_ref())
                 .filter(|b| {
@@ -733,14 +743,12 @@ impl Transport {
         self.notes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Whether each node that may still write, and `own` too, was read since `at`, all of it in
-    /// a view that was made at `note`.
-    pub(super) fn heard_since(&self, own: &str, at: std::time::Instant, note: u64) -> bool {
-        let writers = self.heard_writers();
+    /// Whether all nodes that there are were listed since `at`, by a listing that is in a view
+    /// made at `note`. A node that took another's place is known by nothing else.
+    pub(super) fn listed_since(&self, at: std::time::Instant, note: u64) -> bool {
         let heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
-        let read = |id: &str| heard.bodies.get(id).is_some_and(|(sent, _)| *sent >= at);
-        // A node that came between the two locks moved the count.
-        self.notes() == note && read(own) && writers.iter().all(|id| read(id))
+        let listed = heard.listed;
+        listed.is_some_and(|(issued, listed)| issued >= at && note >= listed)
     }
 
     /// The nodes whose heartbeat as last read may still be written to: not

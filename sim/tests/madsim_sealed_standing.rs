@@ -51,6 +51,8 @@ const STALE: u64 = 30;
 /// How often a node writes its heartbeat, and for how long one is believed.
 const BEAT: u64 = 5;
 const BELIEVED: u64 = 25;
+/// Every so many heartbeats it lists all nodes; at the others it reads those that it knows.
+const LISTS_EVERY: u64 = 10;
 
 const CLEAR: &str = "a node that was told makes objects in the clear";
 const PLAIN: &str = "an object in the clear is written after the app was encrypted";
@@ -83,6 +85,9 @@ enum Mutation {
     OldWords,
     /// The same only where the app's floor has no mark: as in 0.23.1.
     OldWordsUnmarked,
+    /// It goes by the nodes that it knows, once it read each: one that took another's place
+    /// is not among them.
+    KnownNodesOnly,
     /// What is heard counts at the next look only.
     HeardLater,
 }
@@ -142,6 +147,8 @@ enum Story {
 /// A node's heartbeat in the bucket, which outlives the process that wrote it.
 #[derive(Debug, Clone)]
 struct Beat {
+    /// The node's name.
+    name: u64,
     process: String,
     at: u64,
     /// The line of it that is about the app's encryption, as text.
@@ -174,8 +181,13 @@ struct Process {
     held: BTreeSet<u64>,
     /// Its token, and what it heard of the others.
     token: String,
-    /// The lease epoch in which it last read their heartbeats.
+    /// The names of the nodes that it knows, by the last listing: between two it reads those.
+    knows: BTreeSet<u64>,
+    /// The lease epochs in which it last read their heartbeats, and listed all.
     heard_in: Option<u64>,
+    listed_in: Option<u64>,
+    /// When it listed all, a node was live that saw the app encrypted.
+    knew_then: bool,
     /// It wrote in the clear once, whatever became of that.
     ran: bool,
     /// It had a sign that somebody encrypts the app: a mark, or it refused the app.
@@ -195,6 +207,8 @@ struct Process {
 }
 
 struct Machine {
+    /// The node that runs here: another one after it was replaced.
+    name: u64,
     /// `None`: stopped.
     runs: Option<Process>,
     /// Its process stands still until then, and its clock does not.
@@ -235,6 +249,8 @@ struct World {
     /// By node, as the bucket has them.
     beats: Vec<Option<Beat>>,
     processes: u64,
+    /// The names that were given.
+    names: u64,
     violation: Option<&'static str>,
     seen: Seen,
 }
@@ -291,7 +307,8 @@ impl World {
             3..=5 => Story::ToPause,
             _ => Story::None,
         };
-        let machine = || Machine {
+        let machine = |name| Machine {
+            name,
             runs: None,
             paused: 0,
             kept: None,
@@ -304,7 +321,7 @@ impl World {
             mutation,
             rng,
             now: 0,
-            machines: (0..3).map(|_| machine()).collect(),
+            machines: (0..3).map(machine).collect(),
             lines: Vec::new(),
             shown: Shown::True,
             marked: false,
@@ -318,6 +335,7 @@ impl World {
             story,
             beats: vec![None; 3],
             processes: 0,
+            names: 3,
             violation: None,
             seen: Seen::default(),
         }
@@ -348,18 +366,27 @@ impl World {
                 .says(process.held.iter().copied().collect())
         };
         self.beats[node] = Some(Beat {
+            name: self.machines[node].name,
             process: process.token.clone(),
             at: self.now,
             text: said.line(),
         });
     }
 
-    /// `node` reads the heartbeats of the others.
-    fn hears(&mut self, node: usize) {
+    /// `node` reads the heartbeats of the others: of all that there are, or of those that it
+    /// knows.
+    fn hears(&mut self, node: usize, all: bool) {
         let beats = self.beats.clone();
+        let somebody_knows = self.somebody_knows();
         let process = self.machines[node].runs.as_mut().unwrap();
+        if all {
+            process.knows = beats.iter().flatten().map(|beat| beat.name).collect();
+            process.listed_in = Some(process.epoch);
+            process.knew_then = somebody_knows;
+        }
         for (other, beat) in beats.into_iter().enumerate() {
-            let Some(beat) = beat.filter(|_| other != node) else {
+            let known = |beat: &Beat| other != node && process.knows.contains(&beat.name);
+            let Some(beat) = beat.filter(known) else {
                 continue;
             };
             let before = process.heard[other].as_ref();
@@ -397,12 +424,11 @@ impl World {
             return Peers::default();
         }
         let process = self.machines[node].runs.as_ref().unwrap();
-        let heard = process.heard.iter().enumerate();
-        let live = heard.filter_map(|(other, heard)| {
+        let live = process.heard.iter().filter_map(|heard| {
             let heard = heard.as_ref()?;
             let state = SealedState::parse(&heard.beat.text).unwrap();
             let believed = heard.beat.at + BELIEVED > self.now;
-            believed.then(|| (other.to_string(), state, heard.renewed))
+            believed.then(|| (heard.beat.name.to_string(), state, heard.renewed))
         });
         let live: Vec<_> = live.collect();
         let said = live
@@ -507,19 +533,16 @@ impl World {
             _ if anew => Since::Asked,
             Mutation::OldWords => Since::Asked,
             Mutation::OldWordsUnmarked => Since::Lease,
-            _ if process.heard_in == Some(process.epoch) => Since::Lease,
+            Mutation::KnownNodesOnly if process.heard_in == Some(process.epoch) => Since::Lease,
+            _ if process.listed_in == Some(process.epoch) => Since::Lease,
             _ => Since::Unknown,
         };
-        // What stays open: no live node is there that saw the app encrypted, and what is in the
-        // bucket says that it is not. A node that begins then goes by that, or by what it ran
-        // before, and others take its word, until one starts whose disk knows better. "Is
-        // there": in the heartbeats, when it reads them. That is for this look, but for a node
-        // that read them in its epoch already and never had a sign of the encryption.
-        let known = match right.peers.seen.iter().any(|(line, _)| is_sealed(line)) {
-            // By when it read them, whatever a mutant makes of that.
-            false if !anew && process.heard_in == Some(process.epoch) && !process.had_a_sign => {
-                false
-            }
+        // What stays open: no node is live that saw the app encrypted, and what is in the bucket
+        // says that it is not. A node that begins then goes by that, or by what it ran before,
+        // and others take its word, until one starts whose disk knows better. "Is live": in the
+        // bucket when this node lists all, in this lease epoch, or for this look.
+        let known = match process.listed_in == Some(process.epoch) && !anew {
+            true if !process.had_a_sign => process.knew_then,
             _ => self.somebody_knows(),
         };
         let begins = !process.standing.given_in(process.epoch);
@@ -604,11 +627,12 @@ impl World {
         self.seen.no_key += usize::from(no_key);
         let alone = unused && process.marked && process.standing.writes() != Writes::Plain;
         let verdict: Verdict<&'static str> = process.standing.judge(epoch, answer);
-        if verdict.unheard().is_some() {
+        if let Some(needs) = verdict.unheard() {
             assert!(!anew, "it heard them");
-            self.hears(node);
+            let all = self.mutation != Mutation::KnownNodesOnly || needs == Since::Asked;
+            self.hears(node, all);
             self.seen.anew += 1;
-            return self.asks_again(node, true);
+            return self.asks_again(node, all);
         }
         // As a node keeps the keys that it opened: also of a line that it does not believe.
         let holds = verdict.checked().is_some() || verdict.is_half_way();
@@ -729,7 +753,10 @@ impl World {
             marked: self.marked,
             held: BTreeSet::new(),
             token: self.processes.to_string(),
+            knows: BTreeSet::new(),
             heard_in: None,
+            listed_in: None,
+            knew_then: false,
             ran: false,
             had_a_sign: self.marked,
             heard: vec![None; 3],
@@ -740,7 +767,7 @@ impl World {
             reading: None,
         });
         // Its lease is there before it serves anything.
-        self.hears(node);
+        self.hears(node, true);
         self.begins(node);
     }
 
@@ -855,6 +882,17 @@ impl World {
         }
     }
 
+    /// The node's place is taken by one with an empty disk, as a rule under another name.
+    fn replaces(&mut self, node: usize) {
+        let other = self.rng.chance(75);
+        let machine = &mut self.machines[node];
+        (machine.runs, machine.kept) = (None, None);
+        if other {
+            machine.name = self.names;
+            self.names += 1;
+        }
+    }
+
     fn runs_in_the_clear(&self, node: usize) -> bool {
         let process = self.machines[node].runs.as_ref();
         process.is_some_and(|process| {
@@ -871,7 +909,7 @@ impl World {
         }
         // It may write before it reads anything of the others.
         if self.rng.chance(25) {
-            self.hears(node);
+            self.hears(node, false);
         }
         self.begins(node);
     }
@@ -900,6 +938,11 @@ impl World {
             Story::Back(until) if self.now >= until => self.story = Story::None,
             Story::ToPause if self.runs_in_the_clear(0) && !self.marked => {
                 self.machines[0].paused = u64::MAX;
+                // Every node that it knows may be another one by the time it wakes.
+                if self.rng.chance(50) {
+                    self.replaces(1);
+                    self.replaces(2);
+                }
                 self.story = Story::Paused;
             }
             Story::Paused if self.converted && self.shown == Shown::True => {
@@ -921,9 +964,8 @@ impl World {
                 self.story = Story::Woken(self.now + 60);
             }
             Story::Woken(until) if self.now >= until => {
-                for machine in &mut self.machines[1..] {
-                    (machine.runs, machine.kept) = (None, None);
-                }
+                self.replaces(1);
+                self.replaces(2);
                 self.story = Story::Back(self.now + 300);
             }
             _ => {}
@@ -959,10 +1001,7 @@ impl World {
             match self.rng.below(400) {
                 0..=2 => self.machines[node].runs = None,
                 // With an empty data directory.
-                3 => {
-                    self.machines[node].runs = None;
-                    self.machines[node].kept = None;
-                }
+                3 => self.replaces(node),
                 4..=9 => self.begins(node),
                 // For longer than its lease lasts, or not.
                 180 => self.machines[node].paused = self.now + self.rng.below(4 * BELIEVED),
@@ -980,7 +1019,8 @@ impl World {
             let goes = self.machines[node].runs.is_some() && self.machines[node].paused <= self.now;
             if goes && (self.now + node as u64).is_multiple_of(BEAT) {
                 self.beats(node);
-                self.hears(node);
+                let listing = (self.now / BEAT).is_multiple_of(LISTS_EVERY);
+                self.hears(node, listing);
             }
         }
         let number = self.truth().map_or(0, |line| line.number);
@@ -1036,7 +1076,7 @@ impl World {
                 None => continue,
                 Some(process) => process.reading = None,
             }
-            self.hears(node);
+            self.hears(node, true);
             let mut answer = self.answer(node, Mutation::None);
             answer.peers.since = Since::Asked;
             let (now, truth) = (self.now, self.truth());
@@ -1206,6 +1246,11 @@ fn a_node_that_goes_by_what_it_heard_before_its_lease_is_caught() {
 fn a_node_that_does_so_where_the_mark_is_gone_too_is_caught() {
     // About 10 of 1,000 seeds show it.
     caught_within(seeds().max(1_000), Mutation::OldWordsUnmarked, PLAIN);
+}
+
+#[test]
+fn a_node_that_reads_only_the_nodes_that_it_knows_is_caught() {
+    caught_within(seeds().max(1_000), Mutation::KnownNodesOnly, PLAIN);
 }
 
 #[test]

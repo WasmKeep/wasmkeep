@@ -105,9 +105,9 @@ pub enum Since {
     /// Nobody can say.
     #[default]
     Unknown,
-    /// Each node that this one knows of was read since it had its lease again.
+    /// All nodes that there are were listed since this one had its lease again.
     Lease,
-    /// All nodes that there are were read for this answer.
+    /// They were listed for this answer.
     Asked,
 }
 
@@ -371,7 +371,8 @@ pub struct Standing<W> {
     /// Before the next one the app may have been encrypted without this node.
     given: Option<u64>,
     /// This process had a sign that somebody encrypted the app, or began to: a mark, or a reason
-    /// to refuse it. Whoever puts things back may take the sign away again.
+    /// to refuse it, a denied read among them. Whoever puts things back may take the sign away
+    /// again, so this stays for as long as the process runs.
     suspects: bool,
     /// The app's floor says that it is, or was about to be, encrypted. That stays true, but
     /// for [`Self::unmark`].
@@ -572,8 +573,7 @@ impl<W: Clone + PartialEq> Standing<W> {
         let heard = self.has_heard(&answer.peers.seen);
         let clear = self.may_write_in_the_clear(&answer, &heard);
         // Mark or no mark: it may have been put back with the line. Where there is, or was, a
-        // sign that somebody encrypts the app, what the others say has to be of this moment,
-        // and a node that took another's place meanwhile is heard too.
+        // sign that somebody encrypts the app, what the others say has to be of this moment.
         let needs = match answer.floor {
             Marked::Never if !self.suspects => Since::Lease,
             Marked::Never | Marked::Sealed | Marked::Unclear => Since::Asked,

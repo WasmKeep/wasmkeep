@@ -1690,19 +1690,20 @@ Between two of its lease epochs it may be: the node stood still, or was cut off 
 the command did not wait for it. So in a new epoch neither what it did before nor what it heard
 before is enough. Where the line says that the app is not encrypted:
 
-- **It goes by what the others say in this epoch, mark or no mark:** each node that it knows of was
-  read since its lease was back. As a rule the rounds of the heartbeats did that already. If not, it
-  reads them, once for all apps of the process, before it reads the line. If one cannot be read, it
-  knows nothing, acquires no actor, and asks again.
-- **It reads the floor once more.** Beside a mark it reads a new listing of all nodes too, and the
-  line again: a node that took another's place meanwhile is known by nothing else. It does the same
-  if this process ever had a sign that somebody encrypts the app, a mark or a reason to refuse it:
-  whoever puts things back may take that away again. An app that was never encrypted has none, and
-  so pays for nothing of this.
+- **It goes by what the others say in this epoch, mark or no mark:** it lists all nodes once its lease
+  is back, and then reads the line. The nodes that it knew are not enough: one that took another's
+  place while it was away is known by nothing else. Apps of one process that wait for that listing
+  at the same time share it. If it fails, also for one heartbeat that cannot be read, of whatever
+  app, the node knows nothing, acquires no actor, and asks again.
+- **It reads the floor once more.** Beside a mark it lists all nodes for this very look, and reads the
+  line again. It does the same if this process ever had a sign that somebody encrypts the app, a
+  mark or a reason to refuse it: whoever puts things back may take that away again. A floor that a
+  node was denied is such a sign too. It is never forgotten while the process runs, since a floor
+  that was put back looks like one that never had a mark.
 
-An app that was never encrypted so costs one GET more for each lease epoch, and a round of heartbeats
-if none was read since: nothing at rest. What the node ran before counts again, once the others were
-heard and said nothing later.
+So an app that was never encrypted costs one GET and a listing of all nodes more for each lease epoch,
+and nothing at rest; after a denied read, one more listing. What the node ran before counts again,
+once the others were heard and said nothing later.
 
 What a node remembers of the floor cannot stand in for that GET: that there was no mark is what it
 would have to know, and the mark may have come while it was away. A floor that cannot be read is no

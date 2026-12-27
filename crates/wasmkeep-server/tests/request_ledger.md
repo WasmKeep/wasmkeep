@@ -22,6 +22,8 @@ first its node acquires: the app's floor is written once,
 `formats/.../recorded-head` is read once per node, and a node looks once whether the
 app is encrypted (two GETs, the app's upgrade record among them, and one LIST where
 there is no key) before it acquires anything, so none of them is in the lines below it.
+Before that look it lists all nodes, once in each lease epoch: that is among the
+heartbeats, which are not here.
 
 A released actor's wake reads its ownership record twice: routing asks who holds
 it, and the acquisition asks again before it writes. Writing over the record that

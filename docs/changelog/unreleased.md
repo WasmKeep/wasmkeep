@@ -57,7 +57,7 @@
 
 - **A node that comes back after a pause hears the others also where the app's upgrade record was put back.** In 0.23.1 it
   did so only while that record said that encrypting began. If both `state-keys/current` and the record were put back as
-  they were before, it could write in the clear for a few seconds. Now what live nodes say counts in every lease epoch
-  before anything is written in the clear. What stays is a node that comes back when no node is live that saw the app
-  encrypted. An app that was never encrypted costs one read of each node's heartbeat after such a pause, once for each
-  process, and nothing at rest.
+  they were before, it could write in the clear for a few seconds. Now a node lists all nodes once its lease is back, before
+  it writes anything in the clear, and goes by what those that are live say. What stays is a node that comes back when no
+  node is live that saw the app encrypted. An app that was never encrypted costs one listing of the nodes and one read more
+  after each such pause and at each start, and nothing at rest. If that listing fails, the node acquires no actor and asks again.

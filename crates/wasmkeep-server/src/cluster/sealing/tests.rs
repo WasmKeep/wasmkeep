@@ -1349,10 +1349,10 @@ async fn a_node_that_stood_still_hears_the_others_before_it_goes_on() {
     assert!(why.contains("live node b saw"), "{why}");
 }
 
-/// An app that was never marked goes by the rounds of the heartbeats, once for each lease epoch,
-/// and never asks for a listing of all nodes. If the rounds were read since, it asks for nothing.
+/// An app that was never marked asks for a listing of all nodes once for each lease epoch, and not
+/// for one of its own if there was one since. Nothing for each look.
 #[tokio::test]
-async fn an_app_that_was_never_marked_needs_no_listing() {
+async fn an_app_that_was_never_marked_needs_one_listing_for_each_lease_epoch() {
     for read_since in [false, true] {
         let app = App::new();
         let node = app.node();

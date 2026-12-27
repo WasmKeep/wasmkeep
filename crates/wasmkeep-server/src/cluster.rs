@@ -820,9 +820,9 @@ pub(crate) struct Cluster {
     pub(crate) alarm_deletes: Arc<tokio::sync::Semaphore>,
     /// This node's lease validity, shared with every hold.
     pub(crate) validity: Arc<NodeValidity>,
-    /// When this node's lease was last found valid again, its write acknowledged: what is read
-    /// after that is of this lease epoch.
-    lease_since: Mutex<Option<std::time::Instant>>,
+    /// The lease epoch, and when its lease was found valid, its write acknowledged: what is
+    /// read after that is of this epoch.
+    lease_since: Mutex<Option<(u64, std::time::Instant)>>,
     /// The note of the process's heartbeats that its view was last made at
     /// ([`process::Transport::notes`]); 0: none yet.
     viewed: std::sync::atomic::AtomicU64,
