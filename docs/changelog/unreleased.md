@@ -15,6 +15,12 @@
   Not covered: writes of about the last 2 s before the node died, and copies made
   before its first start with this version.
 
+- The [21 Prometheus alerts](../monitoring.md#alerts-worth-having) cover
+  writes waiting for the bucket, stuck history sealing, denied state keys,
+  low disk space, lost leases, a disk that is an older copy, missing peers,
+  app refusals and full pools.
+  Tests check firing, recovery and a rolling upgrade of three nodes.
+
 ### Changed
 
 ### Fixed
