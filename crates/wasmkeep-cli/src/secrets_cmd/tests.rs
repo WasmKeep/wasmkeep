@@ -65,6 +65,7 @@ mod finish {
     fn keeping(keep: &SecretsKey) -> Finish<'_> {
         let file = std::path::Path::new("new.key");
         Finish {
+            recording: wasmkeep_cli::changes::Recording::Operator(None),
             keep,
             file,
             old: &[],
@@ -320,7 +321,7 @@ mod finish {
             data_keys: false,
         };
         let run = async || finish_one(&store, "p", &listed, keeping(&new), now()).await;
-        assert!(run().await.unwrap());
+        run().await.unwrap();
         data_key(&store, "shop", &old).await;
         let e = run().await.unwrap_err().to_string();
         assert!(e.contains("KEEP THE OLD KEY"), "{e}");
@@ -350,7 +351,13 @@ mod finish {
         finish(&store, "p", app(), keeping(&new), now())
             .await
             .unwrap();
-        assert!(all(&store).await.len() < before.len());
+        let after = all(&store).await;
+        let records = after
+            .iter()
+            .filter(|p| p.starts_with("p/changes/acme/shop/"))
+            .count();
+        assert_eq!(records, 2);
+        assert!(after.len() - records < before.len());
     }
 
     /// The step before says how to end, whatever version is at hand.

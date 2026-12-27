@@ -8,12 +8,13 @@ use wasmkeep_runtime::Runtime;
 use super::lost::Lost;
 use super::{
     AppRef, Changes, Current, DeployError, Deployed, Diff, FrontChange, Manifest, Settings,
-    StorageImports, Writes, assets_deploy, bucket, error_chain, format_config, hex, limits,
+    StorageImports, Writes, assets_deploy, error_chain, format_config, hex, limits, provider,
 };
 use crate::ActorService;
 use crate::access::AccessRules;
 use crate::actor::FRONT_CLASS as FRONT;
 use crate::env::Vars;
+use crate::operator::{Step, Target};
 
 /// The command that publishes a version ([`AppRef::publish`]), as its
 /// errors speak of it.
@@ -38,6 +39,7 @@ const ROLLBACK: Doing = Doing {
 /// bytes (file and content), and objects copied inside the bucket (the
 /// version they come from, and the file).
 struct Contents<'a> {
+    version: String,
     manifest: &'a Manifest,
     uploads: &'a [(String, Vec<u8>)],
     copies: &'a [(String, String)],
@@ -77,7 +79,7 @@ impl AppRef {
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
             ) => Err(DeployError::Conflict),
-            Err(e) => Err(bucket(e)),
+            Err(e) => Err(provider(e)),
         }
     }
 
@@ -121,7 +123,7 @@ impl AppRef {
             .map_ok(|o| o.location.to_string())
             .try_collect()
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let mut named = vec!["manifest".to_owned()];
         named.extend(manifest.classes.keys().map(|c| format!("{c}.wasm")));
         if manifest.front.is_some() {
@@ -212,7 +214,13 @@ impl AppRef {
         exact: Option<Settings>,
         plan: &mut (dyn FnMut(&Diff) -> bool + Send),
     ) -> Result<Deployed, DeployError> {
-        self.check_not_deleted().await?;
+        // A declined plan must leave even the tombstone alone. Only plan a
+        // first deploy here. Never base it on a partially deleted version.
+        let recreate =
+            self.recreate_on_deploy && self.check_recreate(super::LATE_WRITES).await?.is_some();
+        if !recreate {
+            self.check_not_deleted().await?;
+        }
         let every_rule = changes.every_rule;
         // What the components given import of `storage` beyond 0.4.1's
         // (ADR 0034, section 15): checked against the live nodes below.
@@ -267,6 +275,9 @@ impl AppRef {
         }
 
         let read = self.read_current().await?;
+        if recreate && read.is_some() {
+            return Err(DeployError::Conflict);
+        }
         if let Some(seq) = changes.only_on
             && read.as_ref().is_none_or(|(current, _)| current.seq != seq)
         {
@@ -818,12 +829,24 @@ impl AppRef {
                 self.name()
             )));
         }
-        if !unchanged {
+        if !unchanged && !recreate {
             self.check_readers(&manifest).await?;
             self.check_imports(&imports, &kept).await?;
         }
         if !unchanged && !plan(&diff) {
             return Err(DeployError::Stopped);
+        }
+        let version = self
+            .propose(read.as_ref().map(|r| &r.0), unchanged, None)
+            .await?;
+        if recreate {
+            if !self.recreate(super::LATE_WRITES).await? {
+                return Err(DeployError::Conflict);
+            }
+            self.check_not_deleted().await?;
+            recreated = self.recreated().await?;
+            self.check_readers(&manifest).await?;
+            self.check_imports(&imports, &kept).await?;
         }
         // Accepted, and before it writes anything of the app: a fresh app is
         // born finalized (ADR 0043, section 3).
@@ -865,6 +888,7 @@ impl AppRef {
             let newly_marked = read.as_ref().is_some_and(|(c, _)| !c.marked);
             let previous = read.as_ref().map(|(c, _)| c.version.clone());
             let contents = Contents {
+                version,
                 manifest: &manifest,
                 uploads: &uploads,
                 copies: &copies,
@@ -900,11 +924,40 @@ impl AppRef {
         Ok(done)
     }
 
+    // Draw the directory before the first write, including a floor or
+    // assets marker. A repair keeps the existing directory and sequence.
+    async fn propose(
+        &self,
+        from: Option<&Current>,
+        unchanged: bool,
+        copy_of: Option<&str>,
+    ) -> Result<String, DeployError> {
+        let (version, seq) = match from {
+            Some(c) if unchanged => (c.version.clone(), c.seq),
+            _ => (
+                wasmkeep_cluster::control::new_request_id(),
+                from.map_or(1, |c| c.seq + 1),
+            ),
+        };
+        if let Some(recorder) = &self.recorder {
+            recorder
+                .before(Target::Deploy {
+                    from,
+                    version: &version,
+                    seq,
+                    copy_of,
+                })
+                .await
+                .map_err(DeployError::Refused)?;
+        }
+        Ok(version)
+    }
+
     /// Writes `contents` as a new version and makes it current: what a
     /// deploy and a rollback end with. `read` is `current` as the command
     /// read it; the version is current only if it did not change since.
     ///
-    /// The version gets an id of its own, drawn here and never used again
+    /// The version gets an id of its own, drawn by `propose` and never used again
     /// (#578): what is deleted under an id stays deleted, and no delete
     /// sent before, for whatever version, whenever it lands, is of this
     /// one (`apps::collect`, "Ids"). The manifest is written first: a
@@ -925,6 +978,7 @@ impl AppRef {
         marker: Option<&assets_deploy::Marker>,
     ) -> Result<Current, DeployError> {
         let Contents {
+            version,
             manifest,
             uploads,
             copies,
@@ -932,8 +986,8 @@ impl AppRef {
         } = contents;
         let first = read.is_none();
         let text = manifest.format();
+        let mut version = version.clone();
         loop {
-            let version = wasmkeep_cluster::control::new_request_id();
             if let Some(marker) = marker {
                 marker.check()?;
             }
@@ -960,7 +1014,7 @@ impl AppRef {
                             self.name()
                         )));
                     }
-                    Err(e) => return Err(bucket(e)),
+                    Err(e) => return Err(provider(e)),
                 }
             }
             // This version's manifest is there since the first write above. If the other
@@ -981,7 +1035,7 @@ impl AppRef {
                             self.name()
                         )));
                     }
-                    Err(e) => return Err(bucket(e)),
+                    Err(e) => return Err(provider(e)),
                 }
             }
             // Deleted and created again since this began: not for this app.
@@ -993,6 +1047,7 @@ impl AppRef {
                 marker.check()?;
                 marker.switching(&version, seq);
             }
+            self.step(Step::Switching);
             if let Err(e) = self.swap_current(read.map(|(_, v)| v), &version, seq).await {
                 // The write may have landed without its answer, or have been
                 // answered as a conflict with itself once the client sent it
@@ -1002,6 +1057,7 @@ impl AppRef {
                     && let Ok(after) = self.manifest(&now.version).await
                     && after.previous.as_ref() == Some(&version)
                 {
+                    self.step(Step::Switched("superseded"));
                     return Err(DeployError::Bucket(format!(
                         "{}: the switch to {version} (seq {seq}) landed ({e}), and another \
                          deploy has replaced it since: `current` names {} (seq {}). Do not run \
@@ -1013,9 +1069,16 @@ impl AppRef {
                 }
                 let names = match now {
                     Ok(Some((now, _))) if now.version == version => None,
+                    Ok(Some((now, _))) if matches!(e, DeployError::Conflict) && now.seq == seq => {
+                        // A different writer won this sequence. A later
+                        // sequence alone would not rule out our switch.
+                        self.step(Step::Conflict);
+                        return Err(e);
+                    }
                     Ok(_) if matches!(e, DeployError::Conflict) => return Err(e),
                     Ok(_) => Some("`current` does not name it now, and may later".to_owned()),
-                    Err(read) => Some(format!("reading `current` back failed too ({read})")),
+                    // Provider diagnostics can carry signed URLs or tokens.
+                    Err(_) => Some("reading `current` back failed too".to_owned()),
                 };
                 if let Some(names) = names {
                     return Err(DeployError::Bucket(format!(
@@ -1027,6 +1090,7 @@ impl AppRef {
             }
             // Then the change marker; a failure is reported after the
             // checks below, which run either way.
+            self.step(Step::Switched("change-marker"));
             let announced = self.announce_switch().await;
             let switched = |what: &str, e: &dyn std::fmt::Display| {
                 DeployError::Bucket(format!(
@@ -1038,6 +1102,7 @@ impl AppRef {
             };
             // Deleted meanwhile (ADR 0028): what this wrote is left to `app
             // delete`, which removes everything but the tombstone.
+            self.step(Step::Switched("delete-check"));
             let deleted = retried(|| self.tombstone())
                 .await
                 .map_err(|e| switched("the check for a delete made meanwhile", &e))?;
@@ -1050,6 +1115,7 @@ impl AppRef {
                 )));
             }
             if first {
+                self.step(Step::Switched("recreation-check"));
                 let now = retried(|| self.recreated())
                     .await
                     .map_err(|e| switched("the check for an app created again meanwhile", &e))?;
@@ -1064,16 +1130,21 @@ impl AppRef {
                     recreated = now;
                     read = self.read_current().await?;
                     match &read {
-                        Some((c, _)) if c.version == version => continue,
+                        Some((c, _)) if c.version == version => {
+                            version = self.propose(Some(c), false, None).await?;
+                            continue;
+                        }
                         _ => return Err(DeployError::Conflict),
                     }
                 }
             }
             // Then every object `current` now names (#563).
+            self.step(Step::Switched("objects"));
             self.complete_version(&version, manifest, Some(&text), uploads, copies)
                 .await
                 .map_err(|e| switched("the check of its objects", &e))?;
             if let Err(e) = announced {
+                self.step(Step::Switched("change-marker"));
                 return Err(DeployError::Bucket(format!(
                     "{}: `current` was switched to {version} (seq {seq}) and its objects \
                      checked; only the write of the app's change marker failed ({e}), so its \
@@ -1183,7 +1254,7 @@ impl AppRef {
                     .await
                 {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(e) => return Err(bucket(e)),
+                    Err(e) => return Err(provider(e)),
                 }
             }
         }
@@ -1280,6 +1351,7 @@ impl AppRef {
                 .map(|class| (previous.clone(), format!("{class}.config"))),
         );
         let contents = Contents {
+            version: self.propose(Some(&current), false, Some(&previous)).await?,
             manifest: &back,
             uploads: &lifted,
             copies: &copies,

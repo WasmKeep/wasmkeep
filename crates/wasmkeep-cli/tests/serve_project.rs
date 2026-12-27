@@ -293,6 +293,13 @@ fn a_project_has_its_data_directory_for_itself() {
     assert!(said.contains(".wasmkeep/data"), "{said}");
     assert_eq!(node.post("/actor/notes/a").1, "v1 inits=1 notes=1");
     node.stop();
+    assert!(files(dir).keys().all(|path| {
+        !path
+            .strip_prefix(dir)
+            .unwrap()
+            .iter()
+            .any(|part| part == "changes")
+    }));
 }
 
 /// Every file under `dir`, with what it holds.

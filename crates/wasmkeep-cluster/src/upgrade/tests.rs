@@ -1431,9 +1431,12 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
                 "wasmkeep-was-restored 1" => row.rule == Rule::Extend,
                 _ => false,
             };
+        // Operator history is independent of every node and backup layout.
+        let history =
+            row.name == "wasmkeep-change 1" && row.rule == Rule::CliOnly && row.since == v(0, 25);
         assert!(
             row.since <= this
-                || (of_sealed && row.since == this.next())
+                || ((of_sealed || history) && row.since == this.next())
                 || (row.since == this.next()
                     && matches!(row.rule, Rule::Gate(_) | Rule::Extend | Rule::Local)),
             "{}: only a gated, extended or local format of the next minor version may land \

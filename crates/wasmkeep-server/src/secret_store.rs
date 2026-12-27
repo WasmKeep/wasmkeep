@@ -57,7 +57,7 @@ fn bucket(e: object_store::Error) -> SecretStoreError {
 /// Provider errors can contain response bodies, URLs and credential-provider
 /// diagnostics. Keep the typed category without retaining their payloads,
 /// including in Debug output and the follower's direct Bucket logging.
-pub(crate) fn bucket_description(e: &object_store::Error) -> String {
+pub fn bucket_description(e: &object_store::Error) -> String {
     let category = match e {
         object_store::Error::NotFound { .. } => "object not found",
         object_store::Error::InvalidPath { .. } => "invalid object path",
@@ -160,6 +160,7 @@ pub struct Retired {
 /// An app's secrets in the bucket.
 #[derive(Debug, Clone)]
 pub struct SecretStore {
+    recorder: Option<Arc<dyn crate::operator::Recorder>>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     tenant: String,
@@ -171,6 +172,7 @@ impl SecretStore {
     /// slashes around it are ignored).
     pub fn new(store: Arc<dyn ObjectStore>, prefix: &str, tenant: &str, app: &str) -> Self {
         Self {
+            recorder: None,
             // Counted for the metrics page, like the app's deploy reads:
             // `serve` polls `secrets/current` every few seconds.
             store: crate::counted_store::for_app(store, prefix, tenant, app),
@@ -178,6 +180,13 @@ impl SecretStore {
             tenant: tenant.to_owned(),
             app: app.to_owned(),
         }
+    }
+
+    /// Attach a recorder for one operator mutation, including its retries.
+    #[must_use]
+    pub fn for_operator(mut self, recorder: Arc<dyn crate::operator::Recorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     fn place(&self) -> Place<'_> {
@@ -329,6 +338,16 @@ impl SecretStore {
         let name = secrets::object_name(next);
         let sealed = secrets::seal(seal_with, &self.place(), next, set)
             .map_err(|e| SecretStoreError::Sealed(name.clone(), e))?;
+        use crate::operator::{Step, Target};
+        if let Some(recorder) = &self.recorder {
+            recorder
+                .before(Target::Secrets {
+                    from: read.as_ref().map(|r| r.0),
+                    to: next,
+                })
+                .await
+                .map_err(SecretStoreError::Bucket)?;
+        }
         let create = PutOptions {
             mode: PutMode::Create,
             ..PutOptions::default()
@@ -356,31 +375,43 @@ impl SecretStore {
             ..PutOptions::default()
         };
         let body = PutPayload::from(format!("{name}\n").into_bytes());
+        let step = |stage| {
+            if let Some(recorder) = &self.recorder {
+                recorder.step(stage);
+            }
+        };
+        step(Step::Switching);
         match self.store.put_opts(&self.path("current"), body, swap).await {
-            // Then the app's change marker: nodes on it read
-            // `secrets/current` when it changes.
-            Ok(_) => match crate::apps::announce_change(
-                self.store.as_ref(),
-                &self.prefix,
-                &self.tenant,
-                &self.app,
-            )
-            .await
-            {
-                Ok(()) => Ok(Some(next)),
-                Err(e) => Err(SecretStoreError::Bucket(format!(
-                    "seq {next} is current; only the write of the app's change marker failed \
-                     ({}), so its nodes may take up to a minute to open it",
-                    bucket_description(&e)
-                ))),
-            },
-            // The new object stays as an orphan, skipped by the next `seq`
-            // and deleted after the retention window.
+            Ok(_) => {}
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
-            ) => Ok(None),
-            Err(e) => Err(bucket(e)),
+            ) => {
+                // The client may have resent a switch that landed. Only
+                // this writer created next. A failed read settles nothing.
+                if self.current().await?.map(|(seq, _)| seq) != Some(next) {
+                    step(Step::Conflict);
+                    return Ok(None);
+                }
+            }
+            Err(e) => return Err(bucket(e)),
+        }
+        // Nodes read secrets/current when the app's marker changes.
+        step(Step::Switched("change-marker"));
+        match crate::apps::announce_change(
+            self.store.as_ref(),
+            &self.prefix,
+            &self.tenant,
+            &self.app,
+        )
+        .await
+        {
+            Ok(()) => Ok(Some(next)),
+            Err(e) => Err(SecretStoreError::Bucket(format!(
+                "seq {next} is current; only the write of the app's change marker failed \
+                     ({}), so its nodes may take up to a minute to open it",
+                bucket_description(&e)
+            ))),
         }
     }
 

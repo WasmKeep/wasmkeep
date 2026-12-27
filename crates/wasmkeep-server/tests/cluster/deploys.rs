@@ -1357,6 +1357,14 @@ async fn a_slow_compile_holds_back_no_event_and_no_lease() {
 /// every later read of the tombstone fail (`tombstone_gets` counts them).
 #[derive(Debug, Default)]
 struct AtSwap {
+    deny_end: Option<bool>,
+    lose_answer: bool,
+    repeat_secret: Option<bool>,
+    repeat_intent: bool,
+    recreate_at_switch: bool,
+    refuse: Option<&'static str>,
+    switches: Option<tokio::sync::Barrier>,
+    old_tombstone: bool,
     inner: InMemory,
     delete: AtomicBool,
     fail_tombstone: AtomicBool,
@@ -1377,7 +1385,58 @@ impl ObjectStore for AtSwap {
         o: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
         use object_store::ObjectStoreExt as _;
+        if self.refuse == Some("put") && p.as_ref() == "apps/default/shop/recreated"
+            || self.refuse == Some("marker") && p.as_ref() == "apps/default/shop/changed"
+            || self.recreate_at_switch
+                && self.failing.load(Ordering::SeqCst)
+                && p.as_ref().ends_with("/manifest")
+        {
+            return Err(provider_error());
+        }
+        if p.as_ref().starts_with("changes/") {
+            assert_eq!(o.mode, object_store::PutMode::Create);
+            if self.deny_end == Some(p.as_ref().ends_with(".end")) {
+                return Err(object_store::Error::PermissionDenied {
+                    path: p.to_string(),
+                    source: "planted-provider-token".into(),
+                });
+            }
+        }
+        if p.as_ref() == "apps/default/shop/current"
+            && let Some(both) = &self.switches
+        {
+            both.wait().await;
+        }
         let put = self.inner.put_opts(p, b, o).await?;
+        if self.repeat_intent && p.as_ref().starts_with("changes/") && !p.as_ref().ends_with(".end")
+        {
+            return Err(object_store::Error::AlreadyExists {
+                path: p.to_string(),
+                source: "resent after a lost reply".into(),
+            });
+        }
+        if self.recreate_at_switch && p.as_ref() == "apps/default/shop/current" {
+            self.inner
+                .put(&"apps/default/shop/recreated".into(), "again".into())
+                .await?;
+            self.failing.store(true, Ordering::SeqCst);
+        }
+        if let Some(read_fails) = self.repeat_secret
+            && p.as_ref() == "apps/default/shop/secrets/current"
+        {
+            self.failing.store(read_fails, Ordering::SeqCst);
+            return Err(object_store::Error::Precondition {
+                path: p.to_string(),
+                source: "resent after a lost reply".into(),
+            });
+        }
+        if self.lose_answer && p.as_ref() == "apps/default/shop/current" {
+            self.failing.store(true, Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "planted-provider-token".into(),
+            });
+        }
         if p.as_ref() == "apps/default/shop/current"
             && self.fail_tombstone.swap(false, Ordering::SeqCst)
         {
@@ -1405,20 +1464,43 @@ impl ObjectStore for AtSwap {
         p: &object_store::path::Path,
         o: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if p.as_ref() == "apps/default/shop/deleted" && self.failing.load(Ordering::SeqCst) {
+        if p.as_ref() == "apps/default/shop/deleted" && o.head && self.refuse == Some("head") {
+            return Err(provider_error());
+        }
+        if p.as_ref() == "apps/default/shop/deleted"
+            && self.failing.load(Ordering::SeqCst)
+            && !self.recreate_at_switch
+        {
             self.tombstone_gets.fetch_add(1, Ordering::SeqCst);
             return Err(object_store::Error::Generic {
                 store: "test",
                 source: "tombstone read refused".into(),
             });
         }
-        self.inner.get_opts(p, o).await
+        if self.failing.load(Ordering::SeqCst)
+            && ((self.lose_answer && p.as_ref() == "apps/default/shop/current")
+                || (self.repeat_secret.is_some()
+                    && p.as_ref() == "apps/default/shop/secrets/current"))
+        {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "planted-provider-token".into(),
+            });
+        }
+        let mut got = self.inner.get_opts(p, o).await?;
+        if self.old_tombstone && p.as_ref() == "apps/default/shop/deleted" {
+            got.meta.last_modified -= Duration::from_secs(120);
+        }
+        Ok(got)
     }
     fn delete_stream(
         &self,
         p: futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
     {
+        if self.refuse == Some("delete") {
+            return Box::pin(futures_util::stream::once(async { Err(provider_error()) }));
+        }
         self.inner.delete_stream(p)
     }
     fn list(
@@ -1426,6 +1508,9 @@ impl ObjectStore for AtSwap {
         p: Option<&object_store::path::Path>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
+        if self.refuse == Some("list") {
+            return Box::pin(futures_util::stream::once(async { Err(provider_error()) }));
+        }
         self.inner.list(p)
     }
     async fn list_with_delimiter(
@@ -1440,7 +1525,17 @@ impl ObjectStore for AtSwap {
         b: &object_store::path::Path,
         o: object_store::CopyOptions,
     ) -> object_store::Result<()> {
+        if self.refuse == Some("copy") {
+            return Err(provider_error());
+        }
         self.inner.copy_opts(a, b, o).await
+    }
+}
+
+fn provider_error() -> object_store::Error {
+    object_store::Error::Generic {
+        store: "test",
+        source: "planted-provider-token".into(),
     }
 }
 
@@ -1978,4 +2073,412 @@ async fn a_lost_configuration_is_given_again_and_the_rest_kept() {
         app.rollback(true).await.unwrap().copy_of,
         Some(before.version)
     );
+}
+
+mod changes_recorded {
+    use super::*;
+    use futures_util::TryStreamExt as _;
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cli::changes::{Change, Operation};
+    use wasmkeep_server::apps::{DeleteApp, Deployed, delete_app};
+
+    async fn publish(
+        bucket: &Arc<dyn ObjectStore>,
+        body: &[u8],
+        recreate: bool,
+        accept: bool,
+    ) -> Result<Deployed, String> {
+        let op = if recreate {
+            Operation::Recreate
+        } else {
+            Operation::Deploy
+        };
+        let change = Change::new(bucket, "", Some(("default", "shop")), op, Some("release"));
+        let app = AppRef::new(bucket.clone(), "", "default", "shop")
+            .for_operator(change.clone(), recreate);
+        let result = app
+            .deploy_changes_with(&deploy_runtime(), assets::changes(body), |_| accept)
+            .await
+            .map_err(Into::into);
+        change.finish(&result).await;
+        result.map_err(|e| e.to_string())
+    }
+
+    async fn lines(bucket: &Arc<dyn ObjectStore>) -> Vec<String> {
+        let mut listed = bucket.list(Some(&"changes/default/shop".into()));
+        let mut records = Vec::new();
+        while let Some(key) = listed.try_next().await.unwrap() {
+            let body = bucket
+                .get(&key.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(!text.contains("planted-provider-token"));
+            records.push(text);
+        }
+        records.sort();
+        records
+    }
+
+    #[tokio::test]
+    async fn a_resent_intent_is_already_saved() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            repeat_intent: true,
+            ..Default::default()
+        });
+        publish(&bucket, b"first", false, true).await.unwrap();
+        assert_eq!(lines(&bucket).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn too_early_restoring_and_newer_floor_stop_before_plan_and_intent() {
+        use wasmkeep_cluster::app_format::floor;
+        for reason in ["moments ago", "restoring", "older than the cluster"] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+                old_tombstone: reason != "moments ago",
+                ..Default::default()
+            });
+            let app = AppRef::new(bucket.clone(), "", "default", "shop");
+            app.write_tombstone("test").await.unwrap();
+            if reason == "restoring" {
+                bucket
+                    .put(&"apps/default/shop/restoring".into(), "restore".into())
+                    .await
+                    .unwrap();
+            } else if reason == "older than the cluster" {
+                let mut above = wasmkeep_cluster::upgrade::this_minor().unwrap();
+                above.minor += 1;
+                bucket
+                    .put(
+                        &"formats/default/shop/floor".into(),
+                        floor::encode(above).into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            for accept in [true, false] {
+                let why = publish(&bucket, b"next", true, accept).await.unwrap_err();
+                assert!(why.contains(reason), "{reason}: {why}");
+                assert!(lines(&bucket).await.is_empty(), "{reason}");
+                assert!(app.tombstone().await.unwrap().is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_tombstone_survives_a_failed_announcement_in_the_record() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            old_tombstone: true,
+            refuse: Some("marker"),
+            ..Default::default()
+        });
+        bucket
+            .put(&"apps/default/shop/deleted".into(), "test".into())
+            .await
+            .unwrap();
+        let why = publish(&bucket, b"next", true, true).await.unwrap_err();
+        assert!(!why.contains("planted-provider-token"));
+        let records = lines(&bucket).await;
+        let end = records.iter().find(|s| s.contains("outcome ")).unwrap();
+        assert!(
+            end.contains("outcome failed\n") && end.contains("recreated yes\n"),
+            "{end}"
+        );
+        let app = AppRef::new(bucket, "", "default", "shop");
+        assert!(app.was_recreated().await.unwrap());
+        assert!(app.current().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_proposal_after_recreation_has_its_own_id_and_step() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            recreate_at_switch: true,
+            ..Default::default()
+        });
+        let change = Change::new(
+            &bucket,
+            "",
+            Some(("default", "shop")),
+            Operation::Deploy,
+            Some("release"),
+        );
+        let app =
+            AppRef::new(bucket.clone(), "", "default", "shop").for_operator(change.clone(), false);
+        let result = app
+            .deploy_changes(
+                &deploy_runtime(),
+                changes(vec![("c".into(), counter_wasm().to_vec())]),
+            )
+            .await
+            .map_err(Into::into);
+        change.finish(&result).await;
+        let why = result.unwrap_err().to_string();
+        let first = app.current().await.unwrap().unwrap();
+        let records = lines(&bucket).await;
+        let end = records.iter().find(|s| s.contains("outcome ")).unwrap();
+        assert!(
+            end.contains("outcome failed\n") && !end.contains("step "),
+            "{end}"
+        );
+        assert!(end.contains(&format!("version_from {}\n", first.version)));
+        assert!(!end.contains(&format!("version_to {}\n", first.version)));
+        assert!(end.contains("sequence_to 2"));
+        assert!(!why.contains("planted-provider-token"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn recreate_and_publish_keep_provider_words_out_of_errors() {
+        for op in ["list", "head", "put", "delete", "copy"] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+                refuse: Some(op),
+                ..Default::default()
+            });
+            let app = AppRef::new(bucket, "", "default", "shop");
+            let e = match op {
+                "list" => app.has_keys().await.unwrap_err(),
+                "copy" => {
+                    let rt = deploy_runtime();
+                    app.deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+                        .await
+                        .unwrap();
+                    app.deploy(&rt, vec![("d".into(), counter_wasm().to_vec())])
+                        .await
+                        .unwrap();
+                    app.rollback(false).await.unwrap_err()
+                }
+                _ => {
+                    app.write_tombstone("test").await.unwrap();
+                    app.recreate(Duration::ZERO).await.unwrap_err()
+                }
+            };
+            let why = format!("{e} {e:?}");
+            assert!(
+                why.contains("provider request failed") && !why.contains("planted-provider-token"),
+                "{op}: {why}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_intent_stops_every_write_but_refused_outcome_keeps_the_switch() {
+        for end in [false, true] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+                deny_end: Some(end),
+                ..Default::default()
+            });
+            let result = publish(&bucket, b"first", false, true).await;
+            if end {
+                let current = result.unwrap().current;
+                let records = lines(&bucket).await;
+                assert_eq!(records.len(), 1);
+                assert!(records[0].contains(&current.version));
+            } else {
+                let why = result.unwrap_err();
+                assert!(why.contains("PutObject") && !why.contains("planted-provider-token"));
+                assert!(bucket.list(None).try_next().await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_intent_stops_the_sealed_object() {
+        use wasmkeep_server::secret_store::SecretStore;
+        use wasmkeep_server::secrets::{SecretSet, SecretsKey};
+        let key = SecretsKey::generate().unwrap();
+        let mut set = SecretSet::default();
+        set.set("cart", "TOKEN", "planted-provider-token").unwrap();
+        for end in [false, true] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+                deny_end: Some(end),
+                ..Default::default()
+            });
+            let change = Change::new(
+                &bucket,
+                "",
+                Some(("default", "shop")),
+                Operation::Reset(set.names()),
+                Some("release"),
+            );
+            let store = SecretStore::new(bucket.clone(), "", "default", "shop")
+                .for_operator(change.clone());
+            let result = store.reset(&key, &set).await.map_err(Into::into);
+            change.finish(&result).await;
+            if end {
+                assert_eq!(result.unwrap(), 1);
+                let current = store
+                    .read_current(std::slice::from_ref(&key))
+                    .await
+                    .unwrap();
+                assert_eq!(current.0, Some(1));
+                let records = lines(&bucket).await;
+                assert_eq!(records.len(), 1);
+                assert!(records[0].contains("secret cart/TOKEN"));
+            } else {
+                let why = result.unwrap_err().to_string();
+                assert!(why.contains("PutObject") && !why.contains("planted-provider-token"));
+                assert!(bucket.list(None).try_next().await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resent_secret_switch_is_unknown_if_the_read_fails() {
+        resent_secret_switch(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_resent_secret_switch_announces_the_first_set_once() {
+        resent_secret_switch(false).await;
+    }
+
+    async fn resent_secret_switch(read_fails: bool) {
+        use wasmkeep_server::secret_store::SecretStore;
+        use wasmkeep_server::secrets::{SecretSet, SecretsKey};
+        let fault = Arc::new(AtSwap {
+            repeat_secret: Some(read_fails),
+            ..Default::default()
+        });
+        let bucket: Arc<dyn ObjectStore> = fault.clone();
+        let change = Change::new(
+            &bucket,
+            "",
+            Some(("default", "shop")),
+            Operation::Reset(vec![]),
+            Some("release"),
+        );
+        let store =
+            SecretStore::new(bucket.clone(), "", "default", "shop").for_operator(change.clone());
+        let result = store
+            .reset(&SecretsKey::generate().unwrap(), &SecretSet::default())
+            .await
+            .map_err(Into::into);
+        change.finish(&result).await;
+        let records = lines(&bucket).await;
+        let end = records.iter().find(|s| s.contains("outcome ")).unwrap();
+        fault.failing.store(false, Ordering::SeqCst);
+        assert_eq!(store.current().await.unwrap().unwrap().0, 1);
+        if read_fails {
+            assert!(result.is_err());
+            assert!(end.contains("outcome unknown"), "{end}");
+        } else {
+            assert_eq!(result.unwrap(), 1);
+            assert!(end.contains("outcome ok"), "{end}");
+            bucket
+                .head(&"apps/default/shop/changed".into())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_switch_answer_and_failure_after_switch_have_distinct_outcomes() {
+        for lost in [true, false] {
+            let fault = Arc::new(AtSwap {
+                lose_answer: lost,
+                fail_tombstone: AtomicBool::new(!lost),
+                ..Default::default()
+            });
+            let bucket: Arc<dyn ObjectStore> = fault.clone();
+            let why = publish(&bucket, b"first", false, true).await.unwrap_err();
+            assert!(!why.contains("planted-provider-token"));
+            assert!(
+                fault
+                    .inner
+                    .head(&"apps/default/shop/current".into())
+                    .await
+                    .is_ok()
+            );
+            let records = lines(&bucket).await;
+            assert_eq!(records.len(), 2);
+            let end = records.iter().find(|s| s.contains("outcome ")).unwrap();
+            assert!(
+                end.contains(if lost {
+                    "outcome unknown"
+                } else {
+                    "outcome switched-then-failed\nstep delete-check"
+                }),
+                "{end}"
+            );
+            assert!(end.contains("error bucket"));
+        }
+    }
+
+    #[tokio::test]
+    async fn racing_deploys_keep_both_intents_and_pair_the_winner() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            switches: Some(tokio::sync::Barrier::new(2)),
+            ..Default::default()
+        });
+        let (a, b) = tokio::join!(
+            Box::pin(publish(&bucket, b"a", false, true)),
+            Box::pin(publish(&bucket, b"b", false, true))
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let won = a.or(b).unwrap().current.version;
+        let records = lines(&bucket).await;
+        assert_eq!(records.len(), 4);
+        assert_eq!(records.iter().filter(|r| r.contains(&won)).count(), 2);
+        assert!(
+            records
+                .iter()
+                .any(|r| r.contains("outcome ok") && r.contains(&won))
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.contains("error conflict") && !r.contains(&won))
+        );
+    }
+
+    #[tokio::test]
+    async fn deletion_and_recreation_keep_history_and_declining_keeps_the_tombstone() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            old_tombstone: true,
+            ..Default::default()
+        });
+        let first = publish(&bucket, b"first", false, true).await.unwrap();
+        let before = lines(&bucket).await;
+        let ask = DeleteApp {
+            resume: None,
+            wait: Duration::ZERO,
+            force: false,
+            who: "test".into(),
+            late: Duration::ZERO,
+        };
+        delete_app(
+            bucket.clone(),
+            "",
+            "default",
+            "shop",
+            &ask,
+            &mut |_| {},
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(
+            publish(&bucket, b"second", true, false)
+                .await
+                .unwrap_err()
+                .contains("stopped")
+        );
+        assert!(
+            bucket
+                .head(&"apps/default/shop/deleted".into())
+                .await
+                .is_ok()
+        );
+        assert_eq!(lines(&bucket).await, before);
+        let new = publish(&bucket, b"second", true, true).await.unwrap();
+        assert_ne!(new.current.version, first.current.version);
+        assert_eq!(new.current.seq, 1);
+        let records = lines(&bucket).await;
+        assert_eq!(records.len(), 4);
+        assert!(before.iter().all(|old| records.contains(old)));
+        assert!(records.iter().any(|r| r.contains("recreated yes")));
+    }
 }

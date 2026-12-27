@@ -195,6 +195,13 @@ pub const FORMATS: &[Format] = &[
         Rule::Extend,
         "later_versions_keep_form_one_meanings_and_zero_retired_counts_breaks_need_a_new_word",
     ),
+    // ADR 0060. Only operator commands use this separate prefix.
+    row(
+        "wasmkeep-change 1",
+        m(0, 25),
+        Rule::CliOnly,
+        "later_change_lines_do_not_redefine_known_fields",
+    ),
     // The heartbeat and the node lease: they carry the gates.
     row(
         "wasmkeep-node 3",

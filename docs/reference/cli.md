@@ -12,7 +12,7 @@ For how the flags fit together, see [Running a cluster](../cluster.md),
 [Going to production](../tutorials/going-to-production.md). For what to do when a node refuses to
 start, see [Troubleshooting](../troubleshooting.md).
 
-Options before the command (`--malloc-arena-max`) apply to every command and are listed once, under `wasmkeep`.
+Global options are listed once under `wasmkeep`. Only commands that record changes use `--operator`.
 
 ## `wasmkeep`
 
@@ -22,6 +22,7 @@ Usage: `wasmkeep [OPTIONS] <COMMAND>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--operator <NAME>` |  | Declare who makes a recorded change. |
 | `--malloc-arena-max <MALLOC_ARENA_MAX>` | `cores, clamped to 2..8` | glibc arena cap before threads start; 0 preserves glibc/environment defaults. |
 
 ### `wasmkeep inspect`
@@ -279,6 +280,7 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--app <APP>` |  | The app, as TENANT/APP. |
 | `--project <PATH>` |  | The project file (ADR 0026): a wasmkeep.toml, or a directory holding one. |
 | `--no-project` |  | Ignore ./wasmkeep.toml: deploy with flags only |
@@ -666,6 +668,7 @@ Usage: `wasmkeep secrets set [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEYS
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `[NAME]` | | The secret's name (its value is read from stdin) |
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--key <KEYS>` |  | The secrets key file. |
@@ -685,6 +688,7 @@ Usage: `wasmkeep secrets unset [OPTIONS] --bucket <BUCKET> --app <APP> --key <KE
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<NAMES>...` | | The names to remove |
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--key <KEYS>` |  | The secrets key file. |
@@ -714,6 +718,7 @@ Usage: `wasmkeep secrets rotate-key [OPTIONS] --bucket <BUCKET> --new-key <NEW_K
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] |
 | `--app <APP>` |  | The app, as TENANT/APP (or `--all`) |
 | `--all` |  | Every app under the prefix that has secrets or data keys, deleted apps that still have data keys included |
@@ -730,6 +735,7 @@ Usage: `wasmkeep secrets reset [OPTIONS] --bucket <BUCKET> --app <APP> --new-key
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
+| `--without-record` |  | In an emergency, make this change without a record. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--new-key <NEW_KEY>` |  | The key to seal with |
@@ -867,6 +873,23 @@ Usage: `wasmkeep app usage [OPTIONS]`
 | `--data-dir <DATA_DIR>` |  | Read local usage under the data directory of a standalone server |
 | `--json` |  | Print all counters and coverage warnings as JSON |
 | `--csv` |  | Print all counters as CSV with a separate row per warning |
+
+#### `wasmkeep app changes`
+
+Read operator changes, newest first.
+
+Usage: `wasmkeep app changes [OPTIONS] --bucket <BUCKET> <--app <TENANT/APP>|--all|--cluster>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster, s3://BUCKET[/PREFIX] |
+| `--app <TENANT/APP>` |  | One app, including earlier uses of its name |
+| `--all` |  | Every app, including deleted apps |
+| `--cluster` |  | Only changes outside any app |
+| `--since <TIME>` |  | From this instant, inclusive (RFC 3339 or YYYY-MM-DD in UTC) |
+| `--until <TIME>` |  | Through this instant or UTC day, inclusive |
+| `--json` |  | Print an array of records |
+| `--csv` |  | Print a header and one row per record |
 
 #### `wasmkeep app delete`
 

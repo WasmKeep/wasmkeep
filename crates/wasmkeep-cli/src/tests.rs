@@ -1819,7 +1819,7 @@ fn assets_collect_command() {
         .unwrap();
     let key = Path::from(format!("apps/acme/shop/_assets/content/{}", "a".repeat(64)));
     runtime.block_on(store.put(&key, vec![].into())).unwrap();
-    crate::assets_collect_in(args, store.clone(), store.clone(), "").unwrap();
+    crate::assets_collect_in(args, store.clone(), store.clone(), "", None).unwrap();
     assert!(runtime.block_on(store.head(&key)).is_err());
 }
 
@@ -1848,7 +1848,7 @@ fn assets_collect_is_refused_under_a_later_floor() {
             bucket: "s3://bucket".into(),
             version_retention_secs: 0,
         };
-        crate::assets_collect_in(args, store.clone(), store.clone(), "")
+        crate::assets_collect_in(args, store.clone(), store.clone(), "", None)
     };
     let e = collect(this.next()).unwrap_err().to_string();
     assert!(e.contains("older than the cluster"), "{e}");

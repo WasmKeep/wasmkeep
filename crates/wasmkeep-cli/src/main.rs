@@ -11,6 +11,7 @@ mod app_format_cmd;
 mod app_usage;
 mod inspect;
 use wasmkeep_cli::backup;
+use wasmkeep_cli::changes::{Change, Operation, Recording};
 use wasmkeep_cli::{open_bucket_unchecked, parse_app, parse_bucket};
 mod actor_cmd;
 mod assets;
@@ -56,6 +57,34 @@ use cluster_cmd::*;
 use deploy::*;
 use serve::*;
 
+#[derive(Debug, Clone, Copy, Default, Args)]
+struct RecordArgs {
+    /// In an emergency, make this change without a record. Use only when history cannot be written.
+    #[arg(long)]
+    without_record: bool,
+}
+
+impl RecordArgs {
+    fn run(
+        self,
+        operator: Option<&str>,
+        command: impl FnOnce(Recording<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if !self.without_record {
+            return command(Recording::Operator(operator));
+        }
+        const NOTICE: &str = "--without-record leaves no record of this change.";
+        eprintln!("WARNING: {NOTICE}");
+        match command(Recording::WithoutRecord) {
+            Ok(()) => {
+                println!("{NOTICE}");
+                Ok(())
+            }
+            Err(error) => anyhow::bail!("{error:#}\n{NOTICE}"),
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "wasmkeep",
@@ -63,6 +92,10 @@ use serve::*;
     about = "Self-hosted actor platform for Wasm components"
 )]
 struct Cli {
+    /// Declare who makes a recorded change. Defaults to WASMKEEP_OPERATOR, then the login name.
+    #[arg(long, global = true, value_name = "NAME")]
+    operator: Option<String>,
+
     /// glibc arena cap before threads start; 0 preserves glibc/environment defaults.
     /// Default: available cores clamped to 2..8. No-op outside Linux/glibc.
     #[arg(long, global = true, default_value_t = wasmkeep_runtime::default_malloc_arena_max(), value_parser = clap::value_parser!(i32).range(0..))]
@@ -131,6 +164,8 @@ enum Command {
     /// leases of a second ([`wasmkeep_cli::test_kit`]).
     #[command(hide = true)]
     TestKitNode(Box<ServeArgs>),
+    #[command(hide = true)]
+    TestKitDeploy(DeployArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -152,10 +187,10 @@ struct AssetsCollectArgs {
     version_retention_secs: u64,
 }
 
-fn assets_collect(args: AssetsCollectArgs) -> anyhow::Result<()> {
+fn assets_collect(args: AssetsCollectArgs, operator: Option<&str>) -> anyhow::Result<()> {
     let (store, prefix) = open_bucket(&args.bucket)?;
     let deletes = wasmkeep_cli::open_bucket_once(&args.bucket)?;
-    assets_collect_in(args, store, deletes, &prefix)
+    assets_collect_in(args, store, deletes, &prefix, operator)
 }
 
 fn assets_collect_in(
@@ -163,7 +198,15 @@ fn assets_collect_in(
     store: std::sync::Arc<dyn object_store::ObjectStore>,
     deletes: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
+    operator: Option<&str>,
 ) -> anyhow::Result<()> {
+    let change = Change::new(
+        &store,
+        prefix,
+        Some((&args.app.0, &args.app.1)),
+        Operation::AssetsCollect(args.version_retention_secs),
+        operator,
+    );
     let app = AppRef::new(store, prefix, &args.app.0, &args.app.1).with_collector_store(deletes);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -171,10 +214,14 @@ fn assets_collect_in(
     // It deletes from the app: refused as a deploy is (ADR 0043, sections 3
     // and 5).
     rt.block_on(app.check_writer())?;
-    let (versions, assets) = rt.block_on(app.collect(
-        wasmkeep_server::apps::KEEP_PREVIOUS,
-        std::time::Duration::from_secs(args.version_retention_secs),
-    ))?;
+    let (versions, assets) = rt.block_on(change.run(async {
+        Ok(app
+            .collect(
+                wasmkeep_server::apps::KEEP_PREVIOUS,
+                std::time::Duration::from_secs(args.version_retention_secs),
+            )
+            .await?)
+    }))?;
     println!("removed {versions} old version(s) and {assets} asset object(s) from the bucket");
     Ok(())
 }
@@ -183,6 +230,8 @@ fn assets_collect_in(
 enum AppCommand {
     /// Sum saved usage by app for a UTC day or month (default this month).
     Usage(app_usage::Args),
+    /// Read operator changes, newest first. Older commands leave gaps.
+    Changes(wasmkeep_cli::changes::Args),
     /// Delete an app (ADR 0028): writes its tombstone first, from which
     /// deploys refuse the app and its nodes stop serving it within a few
     /// seconds (closing its WebSockets with 1001); then, once no live node
@@ -796,13 +845,22 @@ fn main() -> anyhow::Result<()> {
     if cfg!(all(target_os = "linux", target_env = "gnu")) && !arena_configured {
         anyhow::bail!("glibc rejected --malloc-arena-max {}", cli.malloc_arena_max);
     }
+    let operator = cli.operator.as_deref();
     match cli.command {
         Command::Inspect(args) => inspect::run(args),
-        Command::Assets(AssetsCommand::Collect(args)) => assets_collect(args),
+        Command::Assets(AssetsCommand::Collect(args)) => assets_collect(args, operator),
         Command::Serve(args) => serve(*args),
         Command::TestKit(args) => test_kit_cmd::run(args),
         Command::TestKitNode(args) => serve_for_the_test_kit(*args),
-        Command::Deploy(args) => deploy(args),
+        Command::Deploy(args) => args
+            .record
+            .run(operator, |recording| deploy(args, recording, None)),
+        Command::TestKitDeploy(args) => {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let kit = wasmkeep_cli::test_kit::KitBucket::open(&line)?;
+            deploy(args, Recording::WithoutRecord, Some(kit.watched()?))
+        }
         Command::Build(args) => build_cmd::run(&args),
         Command::Cluster(ClusterCommand::Status(args)) => cluster_status(args),
         Command::Cluster(ClusterCommand::Drain(args)) => cluster_drain(&args, true),
@@ -845,10 +903,11 @@ fn main() -> anyhow::Result<()> {
         Command::Actor(ActorCommand::List(args)) => actor_list::run(&args),
         Command::Actor(ActorCommand::AcceptLoss(args)) => actor_accept_loss(&args),
         Command::App(AppCommand::Usage(args)) => app_usage::run(&args),
+        Command::App(AppCommand::Changes(args)) => wasmkeep_cli::changes::run(&args),
         Command::App(AppCommand::Delete(args)) => app_delete::run(&args),
         Command::App(AppCommand::Format(args)) => app_format_cmd::run(&args),
         Command::Map(command) => map_cmd::run(&command),
-        Command::Secrets(command) => secrets_cmd::run(command),
+        Command::Secrets(command) => secrets_cmd::run(command, operator),
         Command::State(command) => state_cmd::run(command),
         Command::Dev(args) => dev(args),
         Command::New(args) => new_cmd::run(&args),

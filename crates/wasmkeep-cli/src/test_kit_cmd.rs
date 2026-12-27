@@ -273,7 +273,7 @@ impl Kit {
         getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
         let secret: String = secret.iter().map(|b| format!("{b:02x}")).collect();
         let (bucket, springs) = Server::start(secret.clone()).await?;
-        deploy(&project, &bucket).await?;
+        deploy(&project, &bucket, &secret).await?;
         let deployed = bucket.contents();
         let cache = home.dir.join("cache");
         // The next test of this project may build now.
@@ -778,25 +778,31 @@ fn value_files(
 }
 
 /// Builds and deploys the project into the kit's bucket, as `wasmkeep deploy` does.
-async fn deploy(project: &Project, bucket: &Server) -> anyhow::Result<()> {
+async fn deploy(project: &Project, bucket: &Server, secret: &str) -> anyhow::Result<()> {
     let mut command = Command::new(this_binary()?);
     command
-        .args(["deploy", "--bucket", BUCKET_URL, "--project"])
+        .args(["test-kit-deploy", "--bucket", BUCKET_URL, "--project"])
         .arg(&project.path);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("AWS_") {
             command.env_remove(name);
         }
     }
-    command.envs(bucket.settings());
     no_proxy(&mut command);
-    // The kit's own standard output has its lines alone.
-    let status = command
-        .stdin(Stdio::null())
+    // Use the same proof and clients as a kit node. A bucket name alone
+    // must never turn off recording for a real deploy.
+    let mut child = command
+        .stdin(Stdio::piped())
         .stdout(std::io::stderr())
         .kill_on_drop(true)
-        .status()
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("kit deploy input")?
+        .write_all(handoff(bucket.port(), secret).as_bytes())
         .await?;
+    let status = child.wait().await?;
     anyhow::ensure!(
         status.success(),
         "the app does not deploy: its log is above"

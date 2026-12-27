@@ -9,7 +9,7 @@ use crate::secrets::valid_binding;
 /// What `current` points at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Current {
-    /// Content-derived version id.
+    /// Version directory id. Older releases derived it from the manifest.
     pub version: String,
     /// Deploy sequence number; increases with every change, rollbacks too.
     pub seq: u64,
