@@ -820,6 +820,12 @@ pub(crate) struct Cluster {
     pub(crate) alarm_deletes: Arc<tokio::sync::Semaphore>,
     /// This node's lease validity, shared with every hold.
     pub(crate) validity: Arc<NodeValidity>,
+    /// The lease epoch, and when its lease was found valid, its write acknowledged: what is
+    /// read after that is of this epoch.
+    lease_since: Mutex<Option<(u64, std::time::Instant)>>,
+    /// The note of the process's heartbeats that its view was last made at
+    /// ([`process::Transport::notes`]); 0: none yet.
+    viewed: std::sync::atomic::AtomicU64,
     /// Run when a lease write finds the lease had run out, before every
     /// hold ends: the service closes its WebSockets there, so none is
     /// still open once the holds' releases are queued.
@@ -1289,7 +1295,12 @@ impl Cluster {
         ));
         sealing.keeps(config.history_retention, !config.idle_compaction);
         let said = Arc::clone(&sealing);
-        membership.set_sealed_source(Box::new(move || said.said()));
+        let validity = Arc::new(NodeValidity::new());
+        let lease = Arc::clone(&validity);
+        membership.set_sealed_source(Box::new(move || {
+            let now = lease.get();
+            said.said_in(now.valid(now_ms()).then_some(now.epoch))
+        }));
         let skew = config.lease.max_skew_ms();
         let cluster = Arc::new(Self {
             serves: serves.to_owned(),
@@ -1415,7 +1426,9 @@ impl Cluster {
             renewals: renewals(config.heartbeat, &config.lease),
             lease_attempt: lease_attempt(&config.lease),
             alarm_deletes: Arc::new(tokio::sync::Semaphore::new(ALARM_DELETES)),
-            validity: Arc::new(NodeValidity::new()),
+            validity,
+            lease_since: Mutex::new(None),
+            viewed: std::sync::atomic::AtomicU64::new(0),
             lapse_hook: std::sync::OnceLock::new(),
             lease_stop: tokio::sync::watch::Sender::new(false),
             lease_done: tokio::sync::watch::Sender::new(false),
@@ -1480,6 +1493,16 @@ impl Cluster {
                 .upgrade()
                 .map(|c| c.seen_by_peers())
                 .unwrap_or_default()
+        }));
+        let peers = Arc::downgrade(&cluster);
+        cluster.sealing.ask_peers_anew(Box::new(move |since| {
+            let cluster = peers.upgrade();
+            Box::pin(async move {
+                match cluster {
+                    Some(cluster) => cluster.hears_since(since).await,
+                    None => false,
+                }
+            })
         }));
         if refuse_plaintext {
             tracing::info!(

@@ -1180,6 +1180,9 @@ class ReleaseTag(unittest.TestCase):
         text = (root / '.github/workflows/release.yml').read_text()
         rust = text[text.index("components='") + 12:]
         rust = [line.split()[0] for line in rust[:rust.index("'")].splitlines() if line.strip()]
+        self.assertIn("workflow.wasm", rust)
+        self.assertRegex(text, r"workflow\.wasm +patterns/workflow +workflow\n")
+        self.assertIn('./scripts/notices.sh --components dist/THIRD_PARTY_NOTICES-components.txt "${dirs[@]}"', text)
         built = int(re.search(r'ls dist/\*\.wasm \| wc -l\)" = (\d+)', text).group(1))
         others = set(re.findall(r'counter-[a-z]+\.wasm', text))
         self.assertEqual(built, len(rust) + len(others), (rust, sorted(others)))

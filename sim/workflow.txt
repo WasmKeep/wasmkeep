@@ -1,0 +1,33 @@
+# workflow::steps::tests::restart_before_and_after_each_save
+# One save per line. The first clock reading is 100 ms.
+# The engine records a position count and an alarm time in ms.
+# The handler records a reply count. Kill either side of every save.
+
+[complete]
+engine 0 100
+engine 0 1100
+handler 1
+engine 1 150
+engine 1 1150
+handler 2
+engine 2 5150
+engine 2 150
+engine 2 1150
+engine 2 1150
+engine 2 3150
+handler 3
+engine 3 1150
+engine 3 2150
+handler 4
+engine 4 61150
+delete handler
+delete engine
+
+[cancel]
+engine 0 100
+engine 0 1100
+handler 1
+engine 1 150
+engine 1 60100
+delete handler
+delete engine

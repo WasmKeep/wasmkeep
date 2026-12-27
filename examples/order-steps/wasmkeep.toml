@@ -1,0 +1,21 @@
+[app]
+tenant = "acme"
+name = "orders"
+
+[classes.app]
+component = "../workflows/app/target/wasm32-wasip2/release/workflows_app.wasm"
+build = "cd ../workflows/app && cargo build --release --locked --target wasm32-wasip2"
+access = "open"
+
+[classes.orders]
+component = "../patterns/workflow/target/wasm32-wasip2/release/workflow.wasm"
+build = "cd ../patterns/workflow && cargo build --release --locked --target wasm32-wasip2"
+config = "orders.env"
+access = "internal"
+
+[classes.order-steps]
+component = "target/wasm32-wasip2/release/order_steps.wasm"
+build = "cargo build --release --locked --target wasm32-wasip2"
+watch = ["src", "Cargo.toml"]
+access = "internal"
+requires = ["PROVIDER_URL"]

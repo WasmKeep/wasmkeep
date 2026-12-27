@@ -277,3 +277,170 @@ async fn an_ownership_record_is_read_under_the_prefix() {
         );
     }
 }
+
+/// A runtime of `process` whose lease begins now, with nothing of it in the background.
+fn runtime_in(
+    process: &Arc<super::process::NodeProcess>,
+    store: &Arc<dyn ObjectStore>,
+    id: &str,
+) -> Arc<Cluster> {
+    let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(store));
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
+    config.process = Some(Arc::clone(process));
+    let cluster = Cluster::new(&config, &StateRoot::new("", "t", id)).unwrap();
+    begins(&cluster);
+    cluster
+}
+
+/// Its lease is valid from now on, as after a write of it.
+fn begins(cluster: &Cluster) {
+    let _ = cluster.validity.publish(Some(now_ms() + 60_000));
+    let since = (cluster.validity.epoch(), std::time::Instant::now());
+    *cluster.lease_since.lock().unwrap() = Some(since);
+}
+
+/// What node `id` of the app of `of` says: it saw the app stand so.
+fn says(of: &Cluster, id: &str, used: &str) -> NodeInfo {
+    let line = format!("sealed-state keys=0 seen=0:0:{used}");
+    NodeInfo {
+        app: of.serves.clone(),
+        written_at_ms: now_ms(),
+        lease: Some(wasmkeep_cluster::node_lease::NodeState::Live),
+        sealed_state: wasmkeep_cluster::sealed_state::SealedState::parse(&line),
+        ..super::tests::node_info(id)
+    }
+}
+
+fn read_now(cluster: &Cluster, nodes: Vec<NodeInfo>) {
+    use super::process::{HeartbeatRead, Heartbeats};
+    let found = |n: NodeInfo| (n.id.clone(), HeartbeatRead::Found(Box::new(n)));
+    let read = Heartbeats::Read(nodes.into_iter().map(found).collect());
+    cluster.apply_heartbeats(read, std::time::Instant::now());
+}
+
+/// ADR 0051, section 9: from the moment on at which a heartbeat is read that saw the app
+/// encrypted, this node writes nothing in the clear. And without its lease it reads nothing
+/// that would count once it has it again.
+#[tokio::test]
+async fn a_heartbeat_that_is_read_counts_at_once_and_nothing_does_without_a_lease() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let a = runtime_in(&super::process::NodeProcess::new(), &store, "a");
+    let _ = a.validity.publish(None);
+    let without = a.sealing_gate(a.validity.epoch()).await;
+    assert!(
+        matches!(without, Err(OwnershipError::Unavailable(_))),
+        "{without:?}"
+    );
+    assert_eq!(a.sealing().encrypts(), None);
+
+    begins(&a);
+    a.sealing_gate(a.validity.epoch()).await.unwrap();
+    assert_eq!(a.sealing().encrypts(), Some(false));
+    read_now(&a, vec![says(&a, "b", "unused")]);
+    assert_eq!(a.sealing().encrypts(), Some(false));
+    read_now(&a, vec![says(&a, "b", "sealed")]);
+    assert_eq!(a.sealing().encrypts(), None);
+}
+
+/// When the view of the other nodes is of this lease epoch: once all nodes that there are were
+/// listed since the lease was back, and that listing is in this runtime's view. To read each
+/// node that it knows of is not enough: one of them may have been replaced.
+#[tokio::test]
+async fn a_view_is_of_a_lease_epoch_once_all_nodes_were_listed_in_it() {
+    use super::process::Heartbeats;
+    use wasmkeep_cluster::sealed_state::standing::Since;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let before = std::time::Instant::now();
+    let process = super::process::NodeProcess::new();
+    let a = runtime_in(&process, &store, "a");
+    let other = runtime_in(&process, &store, "o");
+    let since = |c: &Cluster| c.seen_by_peers().since;
+    let all = |c: &Cluster| ["a", "b", "o"].map(|id| says(c, id, "unused")).to_vec();
+    let list = |c: &Cluster, issued| c.apply_heartbeats(Heartbeats::Listed(all(c)), issued);
+    assert_eq!(since(&a), Since::Unknown, "nothing was read");
+    list(&a, before);
+    assert_eq!(since(&a), Since::Unknown, "listed before it had its lease");
+    list(&a, std::time::Instant::now());
+    assert_eq!(since(&a), Since::Lease);
+    // The other runtime is in no round yet: what was listed is not in its view.
+    assert_eq!(since(&other), Since::Unknown);
+    // What is read after it takes nothing back.
+    read_now(&a, all(&a));
+    assert_eq!(since(&a), Since::Lease);
+
+    begins(&a);
+    assert_eq!(since(&a), Since::Unknown, "listed before");
+    read_now(&a, all(&a));
+    assert_eq!(since(&a), Since::Unknown, "each that it knows, and not all");
+    assert!(a.hears_since(Since::Lease).await);
+    assert_eq!(since(&a), Since::Lease);
+    // A new epoch whose lease was not acknowledged yet: nothing is of it.
+    let _ = a.validity.publish(None);
+    a.validity.invalidate();
+    assert_eq!(since(&a), Since::Unknown);
+}
+
+/// X knows node y. While X stood still z took y's place, and saw the app encrypted. Line and
+/// floor were put back, so nothing else says so: X lists all nodes before it writes.
+#[tokio::test]
+async fn a_node_that_took_anothers_place_is_heard_too() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let x = runtime_in(&super::process::NodeProcess::new(), &store, "x");
+    let put = async |n: NodeInfo| {
+        let at = StorePath::from(format!("nodes/{}", n.id));
+        let lease = format!("wasmkeep-node 3\nlive f00d\n{}\n", n.written_at_ms);
+        let body = [lease.into_bytes(), n.payload()].concat();
+        store.put(&at, body.into()).await.unwrap();
+    };
+    // It never saw a line: there was none.
+    let y = |x: &Cluster| NodeInfo {
+        sealed_state: None,
+        ..says(x, "y", "unused")
+    };
+    put(y(&x)).await;
+    x.sealing_gate(x.validity.epoch()).await.unwrap();
+    assert_eq!(x.sealing().encrypts(), Some(false));
+
+    put(says(&x, "z", "sealed")).await;
+    x.validity.invalidate();
+    begins(&x);
+    // The rounds read y again.
+    read_now(&x, vec![y(&x)]);
+    let gate = x.sealing_gate(x.validity.epoch()).await;
+    assert!(matches!(gate, Err(OwnershipError::Refused(_))), "{gate:?}");
+}
+
+/// The heartbeat that goes out with a new lease is made before the node looked in that epoch, and
+/// is believed for a while, also if the node ends right after: it bears no line out for another.
+#[tokio::test]
+async fn a_heartbeat_bears_a_line_out_only_once_the_node_looked_in_its_epoch() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let secret = crate::secrets::SecretsKey::generate().unwrap();
+    let keys = crate::state_keys::StateKeys::new(Arc::clone(&store), "", "t", "x");
+    keys.first(std::slice::from_ref(&secret)).await.unwrap();
+    let mut config = ClusterConfig::over_one_client("x", "http://x", Arc::clone(&store));
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
+    config.sealing.secrets = vec![secret];
+    let x = Cluster::new(&config, &StateRoot::new("", "t", "x")).unwrap();
+    let serves = || {
+        let body = [
+            b"wasmkeep-node 3\nlive f00d\n1\n".to_vec(),
+            x.membership.lease_payload(),
+        ];
+        let said = NodeInfo::decode(&body.concat()).unwrap().sealed_state;
+        said.unwrap().serves_by().is_some()
+    };
+    assert!(!serves(), "it has no lease");
+    begins(&x);
+    assert!(!serves(), "it did not look");
+    x.sealing_gate(x.validity.epoch()).await.unwrap();
+    assert_eq!(x.sealing().encrypts(), Some(false));
+    assert!(serves());
+
+    x.validity.invalidate();
+    assert!(!serves(), "its lease is over");
+    begins(&x);
+    assert!(!serves(), "a new epoch");
+    x.sealing_gate(x.validity.epoch()).await.unwrap();
+    assert!(serves());
+}

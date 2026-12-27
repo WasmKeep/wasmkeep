@@ -1840,6 +1840,12 @@ impl Cluster {
             *view = peers;
             *self.away_nodes.lock().unwrap_or_else(|p| p.into_inner()) = away;
         }
+        let note = self.transport.notes();
+        self.viewed
+            .store(note, std::sync::atomic::Ordering::Release);
+        if self.sealing.on() {
+            self.sealing.hears(&self.said_by_peers().seen);
+        }
         // The same bodies, for the requests kept until a dead node's
         // actors are free: no bucket request. Only those just read and
         // not older than a body of that lease the process already read

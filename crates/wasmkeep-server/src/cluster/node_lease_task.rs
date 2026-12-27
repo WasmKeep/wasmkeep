@@ -527,10 +527,20 @@ impl Cluster {
         // cut off): a node following its app checks for its tombstone again
         // before it acquires (ADR 0028). Re-armed before the new validity,
         // and its epoch, are published.
-        if !self.validity.valid() {
+        // The write that this is about was acknowledged before.
+        let now = std::time::Instant::now();
+        let back = !self.validity.valid();
+        if back {
             self.rearm_app_check();
         }
-        if self.validity.publish(lease.valid_until_ms()) {
+        let lapsed = self.validity.publish(lease.valid_until_ms());
+        if back || lapsed {
+            // Also if it ran out between the two questions. Until this is written nothing is of
+            // the new epoch: it names its own.
+            let since = Some((self.validity.epoch(), now));
+            *self.lease_since.lock().unwrap_or_else(|p| p.into_inner()) = since;
+        }
+        if lapsed {
             tracing::warn!("this node's lease ran out: every actor it held is released");
             self.end_holds_after_lapse();
         }

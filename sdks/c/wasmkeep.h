@@ -31,7 +31,7 @@
 
 /* This SDK's version: the WasmKeep release it comes with, the server's
  * version (scripts/check-versions.py keeps them equal). */
-#define WASMKEEP_SDK_VERSION "0.23.0"
+#define WASMKEEP_SDK_VERSION "0.23.1"
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -694,6 +694,7 @@ bool wk_blobs_link_upload(wk_bytes key, uint64_t size, wk_bytes content_type, ui
 #include "wasmkeep_db.h"
 /* The workflow client (ADR 0019): wasmkeep_workflow.c. */
 #include "wasmkeep_workflow.h"
+#include "wasmkeep_steps.h"
 /* The scaling patterns' callers (ADR 0040, 0047, 0049): wasmkeep_patterns.c,
  * included by wasmkeep_kv.h after the key-value types it uses. */
 

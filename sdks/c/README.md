@@ -258,6 +258,9 @@ instead. A `wk_kv_map` owns its snapshot route's map: copy it with
 
 ## Workflows
 
+For [named steps](../../docs/named-steps.md), link [wasmkeep_steps.c](wasmkeep_steps.c).
+Call `wk_step_init_handler` in `wk_init`. Pass your handler to `wk_step_handle`.
+
 The client side of [ADR 0019](../../docs/adr/0019-workflows-as-an-sdk-pattern.md)'s
 workflows, for a workflow class run by the Rust SDK
 ([`examples/workflows`](../../examples/workflows)): `wk_workflow`

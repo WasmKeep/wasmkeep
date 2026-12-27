@@ -76,7 +76,9 @@ pub struct Answer<W> {
     /// The line.
     pub line: Found<W>,
     /// What the app's upgrade floor says: of a line that was read, whether the node had
-    /// read a mark before it; of one that is denied, what it says now.
+    /// read a mark before it; of one that is denied, what it says now. What says that the app
+    /// is not encrypted, in a lease epoch in which nothing did yet: what it says now
+    /// ([`Standing::given_in`]).
     pub floor: Marked,
     /// What live nodes said, from before the bucket was asked.
     pub peers: Peers,
@@ -92,6 +94,21 @@ pub struct Peers {
     pub seen: Vec<(Current, String)>,
     /// The lines by which nodes serve the app now ([`SealedState::serves_by`]).
     pub serving: Vec<Current>,
+    /// Since when they say so.
+    pub since: Since,
+}
+
+/// How old at the most the heartbeats are that [`Peers`] are made of. What was read before
+/// this node's lease epoch began may be from before a conversion that did not wait for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Since {
+    /// Nobody can say.
+    #[default]
+    Unknown,
+    /// All nodes that there are were listed since this one had its lease again.
+    Lease,
+    /// They were listed for this answer.
+    Asked,
 }
 
 impl Peers {
@@ -246,6 +263,9 @@ enum Kind<W> {
     /// Refused if this lasts, and at once by a node that begins an epoch. Until then the
     /// node goes on as it knew the app.
     IfItLasts(Reason<W>),
+    /// It would write in the clear, by what the others said before its lease epoch began: they
+    /// are heard anew, at least so, and the bucket is asked again. Until then nothing is known.
+    Unheard(Since),
     /// The line may not be read, and the app never was encrypted: it is served.
     NeverSealed(Clear),
 }
@@ -282,7 +302,7 @@ impl<W> Verdict<W> {
         match self.kind {
             Kind::Fine(_, checked) => checked,
             Kind::Clear(Clear(given)) => given.flatten(),
-            Kind::NeverSealed(_) | Kind::Refuse(_) | Kind::IfItLasts(_) => None,
+            Kind::NeverSealed(_) | Kind::Refuse(_) | Kind::IfItLasts(_) | Kind::Unheard(_) => None,
         }
     }
 
@@ -304,6 +324,16 @@ impl<W> Verdict<W> {
     #[must_use]
     pub fn never_sealed(&self) -> bool {
         matches!(self.kind, Kind::NeverSealed(_))
+    }
+
+    /// Nothing is known before the other nodes are heard anew, with [`Peers::since`] at least
+    /// this.
+    #[must_use]
+    pub fn unheard(&self) -> Option<Since> {
+        match self.kind {
+            Kind::Unheard(since) => Some(since),
+            _ => None,
+        }
     }
 
     /// This node cannot read how far it saw the app's encryption go.
@@ -336,6 +366,14 @@ pub struct Standing<W> {
     /// What the line gave as a reason when it was last read. A read that is denied does not
     /// undo it.
     line_said: Option<Reason<W>>,
+    /// The lease epoch in which it was last let write in the clear. Whoever encrypts the app
+    /// waits for each node that has its lease, so that holds for as long as the epoch does.
+    /// Before the next one the app may have been encrypted without this node.
+    given: Option<u64>,
+    /// This process had a sign that somebody encrypted the app, or began to: a mark, or a reason
+    /// to refuse it, a denied read among them. Whoever puts things back may take the sign away
+    /// again, so this stays for as long as the process runs.
+    suspects: bool,
     /// The app's floor says that it is, or was about to be, encrypted. That stays true, but
     /// for [`Self::unmark`].
     marked: bool,
@@ -368,6 +406,8 @@ impl<W: Clone + PartialEq> Standing<W> {
             furthest: None,
             heard: Vec::new(),
             line_said: None,
+            given: None,
+            suspects: false,
             marked: false,
             reason: None,
             met: None,
@@ -387,6 +427,7 @@ impl<W: Clone + PartialEq> Standing<W> {
     /// on, whatever its version.
     pub fn mark(&mut self) {
         self.marked = true;
+        self.suspects = true;
         self.must_ask();
     }
 
@@ -478,6 +519,7 @@ impl<W: Clone + PartialEq> Standing<W> {
             && self.reason().is_none()
             && self.waiting.is_none()
             && self.denied.is_none()
+            && !self.must_look()
     }
 
     /// Whether an actor may be acquired in lease epoch `epoch` by what is known, or the
@@ -489,8 +531,9 @@ impl<W: Clone + PartialEq> Standing<W> {
 
     /// What new history is made under now.
     #[must_use]
-    pub const fn writes(&self) -> Writes<'_, W> {
+    pub fn writes(&self) -> Writes<'_, W> {
         match (self.stands, self.reason()) {
+            (Stands::Plain, None) if self.must_look() => Writes::Not(None),
             (Stands::Sealed(line), _) => Writes::Under(line.number),
             (Stands::NotAsked, _) | (Stands::Plain, None) => Writes::Plain,
             (Stands::Unread | Stands::Plain, reason) => Writes::Not(reason),
@@ -510,11 +553,40 @@ impl<W: Clone + PartialEq> Standing<W> {
         }
     }
 
-    /// What `answer` means, given what is known.
+    /// Whether the node was let write in the clear in lease epoch `epoch`. If not, whoever
+    /// asks the bucket in it reads the app's floor then too, also if it had no mark before.
     #[must_use]
-    pub fn judge(&self, answer: Answer<W>) -> Verdict<W> {
+    pub fn given_in(&self, epoch: u64) -> bool {
+        self.given == Some(epoch)
+    }
+
+    /// Whether a live node said, since this one looked, that it saw the app encrypted: then
+    /// this one writes nothing in the clear before it looked again.
+    #[must_use]
+    pub fn must_look(&self) -> bool {
+        self.stands == Stands::Plain && self.reason().is_none() && self.knows_encrypted(&self.heard)
+    }
+
+    /// What `answer`, of a read in lease epoch `epoch`, means, given what is known.
+    #[must_use]
+    pub fn judge(&self, epoch: u64, answer: Answer<W>) -> Verdict<W> {
         let heard = self.has_heard(&answer.peers.seen);
         let clear = self.may_write_in_the_clear(&answer, &heard);
+        // Mark or no mark: it may have been put back with the line. Where there is, or was, a
+        // sign that somebody encrypts the app, what the others say has to be of this moment.
+        let needs = match answer.floor {
+            Marked::Never if !self.suspects => Since::Lease,
+            Marked::Never | Marked::Sealed | Marked::Unclear => Since::Asked,
+        };
+        if clear.is_given() && !self.given_in(epoch) && answer.peers.since < needs {
+            return Verdict {
+                kind: Kind::Unheard(needs),
+                heard: Some(heard),
+                read: false,
+                denied: None,
+                there: None,
+            };
+        }
         let Answer {
             line, floor, there, ..
         } = answer;
@@ -579,8 +651,9 @@ impl<W: Clone + PartialEq> Standing<W> {
         }
     }
 
-    /// What live nodes say that they saw. As soon as it is known: whatever comes of asking the
-    /// bucket after it, it was said.
+    /// What live nodes say that they saw. As soon as it is known: from then on nothing is
+    /// written in the clear beside it ([`Self::must_look`]), whatever a read says that is under
+    /// way.
     pub fn hears(&mut self, seen: &[(Current, String)]) {
         self.heard = self.has_heard(seen);
     }
@@ -709,8 +782,17 @@ impl<W: Clone + PartialEq> Standing<W> {
             denied,
             there,
         } = verdict;
+        // What was said meanwhile stays said.
         if let Some(heard) = heard {
-            self.heard = heard;
+            self.hears(&heard);
+        }
+        self.suspects |= match &kind {
+            Kind::Refuse(_) | Kind::IfItLasts(_) | Kind::Unheard(Since::Asked) => true,
+            Kind::Unheard(_) | Kind::Fine(..) | Kind::Clear(_) | Kind::NeverSealed(_) => false,
+        };
+        if matches!(kind, Kind::Unheard(_)) {
+            self.learned = false;
+            return;
         }
         let fresh = self.epoch != Some(epoch);
         let asked = self.asks();
@@ -722,7 +804,7 @@ impl<W: Clone + PartialEq> Standing<W> {
         if read {
             self.line_said = match &kind {
                 Kind::Refuse(reason) | Kind::IfItLasts(reason) => Some(reason.clone()),
-                Kind::Fine(..) | Kind::Clear(_) | Kind::NeverSealed(_) => None,
+                Kind::Fine(..) | Kind::Clear(_) | Kind::NeverSealed(_) | Kind::Unheard(_) => None,
             };
         }
         match kind {
@@ -730,6 +812,7 @@ impl<W: Clone + PartialEq> Standing<W> {
             Kind::NeverSealed(Clear(given)) | Kind::Clear(Clear(given)) => {
                 self.waiting = None;
                 if let Some(checked) = given {
+                    self.given = Some(epoch);
                     self.stands = Stands::Plain;
                     self.reason = None;
                     self.furthest = checked.or(self.furthest);
@@ -753,6 +836,7 @@ impl<W: Clone + PartialEq> Standing<W> {
                 }
                 self.waiting = Some((since, reason));
             }
+            Kind::Unheard(_) => {}
         }
         self.denied = denied;
         self.epoch = Some(epoch);
@@ -776,14 +860,21 @@ impl<W: Clone + PartialEq> Standing<W> {
     }
 }
 
-impl<W> Standing<W> {
+impl<W: Clone + PartialEq> Standing<W> {
     /// What the node's heartbeat says of this, `held` being the numbers of the data keys that
-    /// it opened since it started. The rest of the line is the node's own.
+    /// it opened since it started, and `epoch` the lease epoch it is in (`None`: it has no
+    /// lease). The rest of the line is the node's own.
+    ///
+    /// A node that writes in the clear and has to look first bears no line out for another
+    /// ([`SealedState::serves_by`]): it says so by not naming its keys, which is what every
+    /// version reads. Its word may outlive it.
     #[must_use]
-    pub fn says(&self, held: Vec<u64>) -> SealedState {
+    pub fn says(&self, held: Vec<u64>, epoch: Option<u64>) -> SealedState {
         let reason = self.reason.as_ref().or(self.met.as_ref());
+        let looked = epoch.is_some() && self.epoch == epoch && !self.must_look();
+        let first = self.stands == Stands::Plain && !looked;
         SealedState {
-            keys: held,
+            keys: if first { Vec::new() } else { held },
             seen: self.furthest.map(|line| Seen {
                 number: line.number,
                 oldest: line.oldest,
@@ -841,7 +932,7 @@ mod tests {
         Answer {
             line,
             floor: Marked::Never,
-            peers: Peers::default(),
+            peers: saw(Vec::new()),
             there: None,
         }
     }
@@ -851,11 +942,12 @@ mod tests {
         Peers {
             seen,
             serving: Vec::new(),
+            since: Since::Asked,
         }
     }
 
     fn told(standing: &mut Standing<&'static str>, answer: Answer<&'static str>) {
-        let verdict = standing.judge(answer);
+        let verdict = standing.judge(1, answer);
         standing.settle(1, 0, 0, verdict);
     }
 
@@ -887,7 +979,7 @@ mod tests {
                 ..answer(Found::Denied("denied"))
             };
             assert_eq!(standing.reason(), None);
-            let verdict = standing.judge(denied);
+            let verdict = standing.judge(1, denied);
             standing.settle(1, now, now, verdict);
         }
         let by = Told::Nodes(Vec::new());
@@ -941,7 +1033,7 @@ mod tests {
         let served = |seen| Answer {
             peers: Peers {
                 serving: vec![unused],
-                seen,
+                ..saw(seen)
             },
             ..half(Found::Line(unused, Ok(())), Vec::new())
         };
@@ -959,6 +1051,65 @@ mod tests {
         let later = witness(line(0, Use::Sealed));
         told(&mut fresh, half(Found::Line(unused, Ok(())), later));
         assert!(matches!(fresh.reason(), Some(Reason::WentBack { .. })));
+    }
+
+    /// Whoever puts the line back may put back the floor too. A node that never had a sign of the
+    /// app's encryption goes by what was read of the others since it has its lease. One that had
+    /// one asks all of them for this look.
+    #[test]
+    fn a_node_that_had_a_sign_once_asks_all_others_also_when_it_is_gone() {
+        let unused = line(0, Use::Unused);
+        let clear = |since| Answer {
+            peers: Peers {
+                since,
+                ..Peers::default()
+            },
+            ..answer(Found::Line(unused, Ok(())))
+        };
+        let marked = Answer {
+            floor: Marked::Sealed,
+            ..clear(Since::Asked)
+        };
+        let mut never = Standing::new(NODE);
+        assert_eq!(
+            never.judge(1, clear(Since::Unknown)).unheard(),
+            Some(Since::Lease)
+        );
+        assert_eq!(never.judge(1, clear(Since::Lease)).unheard(), None);
+        told(&mut never, clear(Since::Lease));
+        assert_eq!(never.writes(), Writes::Plain);
+
+        let mut refused = Standing::new(NODE);
+        told(&mut refused, marked);
+        assert_eq!(refused.reason(), Some(&Reason::HalfWay));
+        assert_eq!(
+            refused.judge(1, clear(Since::Lease)).unheard(),
+            Some(Since::Asked)
+        );
+        assert_eq!(refused.judge(1, clear(Since::Asked)).unheard(), None);
+        // Or it read the mark when it started, and that is all that it knows.
+        let mut began = Standing::new(NODE);
+        began.mark();
+        began.unmark();
+        assert_eq!(
+            began.judge(1, clear(Since::Lease)).unheard(),
+            Some(Since::Asked)
+        );
+    }
+
+    /// What it says is believed for longer than it may live. So it says that it serves the app
+    /// only in a lease epoch in which it was let to, and not once it heard that somebody saw
+    /// more.
+    #[test]
+    fn a_node_bears_a_line_out_only_in_an_epoch_in_which_it_looked() {
+        let unused = line(0, Use::Unused);
+        let mut standing = plain();
+        let serves = |standing: &Standing<_>, epoch| standing.says(vec![0], epoch).serves_by();
+        assert_eq!(serves(&standing, Some(1)), Some(unused));
+        assert_eq!(serves(&standing, Some(2)), None, "a new epoch");
+        assert_eq!(serves(&standing, None), None, "no lease");
+        standing.hears(&[(line(0, Use::Sealed), "b".to_owned())]);
+        assert_eq!(serves(&standing, Some(1)), None, "it has to look");
     }
 
     /// Nodes come and go for as long as a process runs. What it forgets of them is never the

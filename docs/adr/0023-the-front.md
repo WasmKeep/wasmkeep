@@ -234,6 +234,10 @@ front's paths (see "The WebSocket hand-off").
     which counted it twice. A guest's answer over a hop always carries
     `x-wasmkeep-node`, so a remote callee cannot pass the name on, and a
     local callee's is still dropped; a forged one could only stop a retry.
+  - Named steps use one guest reply header, `x-wasmkeep-steps`.
+    `actors.call` keeps that exact name on local and forwarded answers.
+    It identifies a handler refusal and carries its request limits.
+    The front still strips the whole range at its edges.
   - Note (2026-12-23): the caller's node sends a call once more when the
     node it asked refuses it with `x-wasmkeep-owner-seen`, for an owner it
     is no more (the name is remembered for a second, prolonged by its answers:

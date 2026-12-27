@@ -6,7 +6,18 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **Workflows with named steps** in Rust, Python, Go, C and Zig, on one engine that a release has as `workflow.wasm`. You write each step; the engine saves its result and goes on after a crash. TypeScript keeps its own workflows.
+- **Calls to outside services that say what happened:** a failed request tells whether it may have been sent, an answer can be read as it arrives, and `webhook.verify` checks who sent a webhook. With a guide and a small shop as an example.
+- **An external S3 bucket as a binding,** for actors and fronts, in all six SDKs.
+- **If you encrypted an app, upgrade every node:** what 0.23.1 left open for a node that comes back after a pause is closed but for one case, which the notes name.
+
 [Full notes](docs/changelog/unreleased.md)
+
+## 0.23.1 (2026-12-27)
+
+- **If you encrypted an app with 0.22.0 or 0.23.0, upgrade every node.** A node that stood still while the app was being encrypted could write in the clear for some seconds, if an older `state-keys/current` was put back into the bucket just then. The notes say how to see whether it happened. An app that is not encrypted is not concerned.
+
+[Full notes](docs/changelog/0.23.1.md)
 
 ## 0.23.0 (2026-12-27)
 
@@ -169,16 +180,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.18.0.md)
 
-## 0.17.6 (2026-12-22)
-
-- Upgrade soon if you use `expire-after-idle`: in rare cases, an actor could be deleted shortly after it was used.
-- Upgrade soon if a name can pass from one person to another: a new actor could read a file left by a deleted actor of the same name. The notes say what to check.
-- Before you move to 0.18, look for `0.18 will refuse it` in your nodes' logs.
-
-[Full notes](docs/changelog/0.17.6.md)
-
 ## Older versions
 
+- [0.17.6](docs/changelog/0.17.6.md) (2026-12-22): Upgrade soon if you use `expire-after-idle`: in rare cases, an actor could be deleted shortly after it was used.
 - [0.17.5](docs/changelog/0.17.5.md) (2026-12-22, breaking): Redis `SWAPDB` is refused, and so are blocks of statements (`IF`, `LOOP` and others) on MySQL and MariaDB. Upgrade soon if a node gives code you do not fully trust a Redis, Valkey, MySQL, MariaDB or PostgreSQL connection: what it lets through is checked more strictly.
 - [0.17.4](docs/changelog/0.17.4.md) (2026-12-22): On a sharded map, `clear_aside` could lose rows while a shard did not answer. Rebuild the class that calls it to get the fix.
 - [0.17.3](docs/changelog/0.17.3.md) (2026-12-22): A secret set just before a deploy that needs it is ready when the deploy is. Before, the app could answer 503 for a short time.

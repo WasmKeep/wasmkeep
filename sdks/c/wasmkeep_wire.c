@@ -2,7 +2,9 @@
  * clients, and the workflow status codec: pure, libc only. See wasmkeep_wire.h. */
 #include "wasmkeep_wire.h"
 
+#include <inttypes.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 static void *xrealloc(void *p, size_t n) {
   void *out = realloc(p, n ? n : 1);
@@ -955,4 +957,111 @@ bool wk_json_texts(const void *text, size_t len, const char *const *keys, size_t
   json_object(&j, 0, keys, count, out);
   json_space(&j);
   return !j.bad && j.at == j.end;
+}
+
+/* Named workflow steps. Names and event payloads need separate bounds. */
+static bool step_read(wk_reader *r, wk_bytes *b, size_t max) {
+  const uint8_t *p;
+  if (!wk_read_bytes(r, &p, &b->len) || b->len > max)
+    return false;
+  b->ptr = (const char *)p;
+  return true;
+}
+static bool step_text(wk_bytes b) {
+  return b.len && !memchr(b.ptr, 0, b.len) && !memchr(b.ptr, '\n', b.len) && wk_utf8_valid(b.ptr, b.len);
+}
+static bool step_name(wk_reader *r, wk_bytes *b) {
+  return step_read(r, b, 128) && step_text(*b);
+}
+bool wk_step_id(wk_bytes id) {
+  return id.len <= 126 && step_text(id);
+}
+bool wk_step_decode(wk_bytes body, wk_step *s) {
+  wk_reader r = wk_reader_of(body.ptr, body.len);
+  uint64_t sig;
+  *s = (wk_step){0};
+  if (!step_name(&r, &s->definition) || !wk_read_u64(&r, &s->position) ||
+      !step_name(&r, &s->name) || !step_name(&r, &s->key) || !step_read(&r, &s->input, 65536) ||
+      !wk_read_u64(&r, &sig) || sig > 2)
+    return false;
+  s->signal = (wk_step_signal)sig;
+  if (sig == 1 && !step_read(&r, &s->payload, 4096))
+    return false;
+  /* Match the last hyphen and the full decimal position. */
+  char suffix[22];
+  int n = snprintf(suffix, sizeof suffix, "-%" PRIu64, s->position);
+  return wk_reader_empty(&r) && n > 0 && (size_t)n < sizeof suffix && s->key.len > (size_t)n &&
+         !memcmp(s->key.ptr + s->key.len - n, suffix, (size_t)n);
+}
+bool wk_step_valid(wk_bytes body, bool saved) {
+  wk_reader r = wk_reader_of(body.ptr, body.len);
+  wk_bytes tag, b;
+  uint64_t flag;
+  if (!step_read(&r, &tag, 5))
+    return false;
+#define TAG(s) (tag.len == sizeof(s) - 1 && !memcmp(tag.ptr, s, sizeof(s) - 1))
+  if (TAG("retry") || TAG("fail")) {
+    if (!step_read(&r, &b, 1024) || !b.len || !wk_utf8_valid(b.ptr, b.len))
+      return false;
+    if (TAG("retry")) {
+      if (saved || !wk_read_u64(&r, &flag) || flag > 1)
+        return false;
+      if (flag && (!step_name(&r, &b) || !step_read(&r, &b, 65536)))
+        return false;
+    }
+  } else if (TAG("next") || TAG("sleep") || TAG("wait") || TAG("done")) {
+    if (!step_read(&r, &b, 65536))
+      return false;
+    if (!TAG("done") && (!step_name(&r, &b) || !step_read(&r, &b, 65536)))
+      return false;
+    if (TAG("wait") && !step_name(&r, &b))
+      return false;
+    if ((TAG("wait") || TAG("sleep")) && (!wk_read_u64(&r, &flag) || flag > 31536000000ULL))
+      return false;
+  } else
+    return false;
+#undef TAG
+  return wk_reader_empty(&r);
+}
+static void step_field(wk_step_reply *o, wk_bytes value) {
+  if (value.len > 65536) {
+    o->invalid = true;
+    return;
+  }
+  wk_write_bytes(&o->frame, value.ptr, value.len);
+}
+static void step_begin(wk_step_reply *o, const char *tag, wk_bytes value) {
+  step_field(o, wk_str(tag));
+  step_field(o, value);
+}
+static void step_target(wk_step_reply *o, wk_step_target t) {
+  step_field(o, t.name);
+  step_field(o, t.input);
+}
+void wk_step_next(wk_step_reply *o, wk_bytes b, wk_step_target t) {
+  step_begin(o, "next", b);
+  step_target(o, t);
+}
+void wk_step_sleep(wk_step_reply *o, wk_bytes b, wk_step_target t, uint64_t ms) {
+  step_begin(o, "sleep", b);
+  step_target(o, t);
+  wk_write_u64(&o->frame, ms);
+}
+void wk_step_wait(wk_step_reply *o, wk_bytes b, wk_step_target t, wk_bytes event, uint64_t ms) {
+  step_begin(o, "wait", b);
+  step_target(o, t);
+  step_field(o, event);
+  wk_write_u64(&o->frame, ms);
+}
+void wk_step_done(wk_step_reply *o, wk_bytes b) { step_begin(o, "done", b); }
+void wk_step_fail(wk_step_reply *o, wk_bytes reason) { step_begin(o, "fail", reason); }
+void wk_step_retry(wk_step_reply *o, wk_bytes reason, const wk_step_target *t) {
+  /* An error returned after setting an answer must still roll back. */
+  o->frame.len = 0;
+  o->invalid = false;
+  o->retry = true;
+  step_begin(o, "retry", reason);
+  wk_write_u64(&o->frame, t != NULL);
+  if (t)
+    step_target(o, *t);
 }

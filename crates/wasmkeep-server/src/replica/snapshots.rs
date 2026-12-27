@@ -496,6 +496,7 @@ impl PeriodicSnapshot {
         };
         // Encoded first: what is held through the wait is smaller than the
         // copy, and so is its room.
+        target.catches_up().await;
         let room = target.room();
         let made = tokio::task::spawn_blocking(move || {
             let (last, now) = (position.txid.max(1), crate::alarm::now_ms_i64());
@@ -516,6 +517,7 @@ impl PeriodicSnapshot {
                         }
                     }
                 };
+                target.catches_up().await;
                 let sealer = target.clone();
                 let sealed = tokio::task::spawn_blocking(move || {
                     if !landed {
@@ -673,6 +675,7 @@ impl Replica {
         // periodic snapshot's schedule as it was.
         self.refuse_unless_at_head(all, kind, false)?;
         let target = self.target();
+        target.catches_up().await;
         let (last, now) = (position.txid.max(1), crate::alarm::now_ms_i64());
         let ltx = all
             .to_ltx_with_room(1, last, now, target.room())

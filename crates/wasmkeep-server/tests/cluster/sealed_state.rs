@@ -342,7 +342,11 @@ async fn without_the_key(store: Arc<dyn ObjectStore>) {
 
 /// Every object under the app's `actors/`, with its first bytes' form.
 async fn forms(store: &Arc<dyn ObjectStore>) -> Vec<(String, bool)> {
-    let folder = StorePath::from(test_key(Family::History, "").trim_end_matches('/'));
+    forms_in(store, test_key(Family::History, "").trim_end_matches('/')).await
+}
+
+async fn forms_in(store: &Arc<dyn ObjectStore>, folder: &str) -> Vec<(String, bool)> {
+    let folder = StorePath::from(folder);
     let listed: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
     let mut all = Vec::new();
     for one in listed {
@@ -556,6 +560,75 @@ impl ObjectStore for NoRights {
             Ok(()) => self.0.list(prefix),
             Err(e) => futures_util::stream::iter([Err(e)]).boxed(),
         }
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// A bucket in which what node a says cannot be read, while the flag is up.
+#[derive(Debug)]
+struct Deaf(Arc<dyn ObjectStore>, Arc<AtomicBool>);
+
+impl std::fmt::Display for Deaf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Deaf")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Deaf {
+    async fn put_opts(
+        &self,
+        at: &StorePath,
+        body: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.0.put_opts(at, body, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        at: &StorePath,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.put_multipart_opts(at, options).await
+    }
+    async fn get_opts(
+        &self,
+        at: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if at.as_ref().ends_with("nodes/a") && self.1.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "deaf",
+                source: "temporary read failure".into(),
+            });
+        }
+        self.0.get_opts(at, options).await
+    }
+    fn delete_stream(
+        &self,
+        at: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.0.delete_stream(at)
+    }
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.0.list(prefix)
     }
     async fn list_with_delimiter(
         &self,
@@ -1116,6 +1189,99 @@ async fn a_node_that_begins_half_way_is_let_in_by_one_that_serves_the_app() {
     let a = start("a", &on_a).await;
     says(&store, "a", Some("half-way")).await;
     stays_shut(&[&a.0]).await;
+}
+
+/// Node b ran the app before it was encrypted, and is cut off from the bucket beyond its lease,
+/// as if it stood still: `state seal` does not wait for it. Then an older line is put back, and b
+/// comes back, and writes its lease before it has read what a says now: here that cannot be read
+/// for a while. It takes no write until it has: a saw the later line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_was_away_for_the_conversion_writes_nothing_beside_an_older_line() {
+    away_for_the_conversion(false).await;
+}
+
+/// The same after the app's whole prefix was put back as it was before: its floor says no more
+/// that anybody began to encrypt the app.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_was_away_for_the_conversion_writes_nothing_beside_an_older_floor() {
+    away_for_the_conversion(true).await;
+}
+
+async fn away_for_the_conversion(floor_too: bool) {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store).await.unwrap();
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+    app.first(keys).await.unwrap();
+    let format = StorePath::from("formats/default/shop/recorded-head");
+    let recorded = wasmkeep_cluster::app_format::ENABLED_BODY.to_vec();
+    store.put(&format, recorded.into()).await.unwrap();
+    let away = Arc::new(AtomicBool::new(false));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let cut_off = Flaky::new(Arc::clone(&store), Arc::clone(&away));
+    let seen_by_b: Arc<dyn ObjectStore> = Arc::new(Deaf(Arc::new(cut_off), Arc::clone(&deaf)));
+    let [on_a, on_b] = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    // A live node fences one that is silent for long, and that one ends when it comes back. This
+    // is the time before, which is a few seconds on real nodes.
+    let adjust = seals(keys);
+    let a = app_node_adjusted("a", on_a.path(), &store, |cluster| {
+        adjust(cluster);
+        cluster.lease = LeaseConfig::new(3_000, 60_000, 200, 100).unwrap();
+    })
+    .await;
+    let b = app_node_adjusted("b", on_b.path(), &seen_by_b, seals(keys)).await;
+    let ((_a, _follows_a), (b, _follows_b)) = (a.unwrap(), b.unwrap());
+    for id in ["a", "b"] {
+        opened(&store, id).await;
+    }
+    let line = StorePath::from("formats/default/shop/state-keys/current");
+    let older = store.get(&line).await.unwrap().bytes().await.unwrap();
+    let floor = StorePath::from("formats/default/shop/floor");
+    let older_floor = store.get(&floor).await.unwrap().bytes().await.unwrap();
+    away.store(true, Ordering::SeqCst);
+    let operator = Operator::new(whole(&store), PREFIX, "default", "shop");
+    let wait = Wait {
+        most: Duration::from_secs(30),
+        say: &|_| {},
+    };
+    let sealed = operator.beside_this_version().seal(keys, &key, wait).await;
+    assert_eq!(sealed.unwrap().waiting, Vec::<String>::new());
+    store.put(&line, older.into()).await.unwrap();
+    if floor_too {
+        let sealed = store.get(&floor).await.unwrap().bytes().await.unwrap();
+        assert_ne!(sealed, older_floor, "it was marked");
+        store.put(&floor, older_floor.into()).await.unwrap();
+    }
+    // It says that it saw the later line, whether it looked at this one or not.
+    let seen = said(&store, "a").await.unwrap().seen.unwrap();
+    assert_eq!(seen.used, "sealed");
+
+    // Its own lease is over too, and nothing that it heard of a counts any more.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    deaf.store(true, Ordering::SeqCst);
+    away.store(false, Ordering::SeqCst);
+    // Another actor each time, which has no encrypted history to be met. What b does not take
+    // it may pass on to a, which encrypts.
+    let mut asked = 0;
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while std::time::Instant::now() < until {
+        asked += 1;
+        if until - std::time::Instant::now() < Duration::from_secs(4) {
+            deaf.store(false, Ordering::SeqCst);
+        }
+        let path = format!("/actor/t/new-{asked}/durable");
+        let r = send(b.addr, "POST", &path, "").await;
+        let by_a = r.status == 200 && r.node.as_deref() == Some("a");
+        assert!(r.status == 503 || by_a, "{path}: {:?} {}", r.node, r.body);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    says(&store, "b", Some("went-back")).await;
+    // And nothing in the clear is there.
+    let folder = root("shop").base(Family::History);
+    for (at, sealed) in forms_in(&store, folder.trim_end_matches('/')).await {
+        assert!(sealed, "{at}");
+    }
 }
 
 /// What `state seal` and `state rotate-key` wait for, as a running node says it: it

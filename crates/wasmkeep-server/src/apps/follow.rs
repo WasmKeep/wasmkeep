@@ -89,7 +89,7 @@ impl AppReads {
         self.look_again.load(Ordering::SeqCst)
     }
 
-    fn marker_moves_now(&self, body: Option<&[u8]>) {
+    pub(crate) fn marker_moves_now(&self, body: Option<&[u8]>) {
         if body.is_some_and(wasmkeep_cluster::app_changed::asks_to_look_again) {
             self.look_again.fetch_add(1, Ordering::SeqCst);
         }

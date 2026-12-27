@@ -20,8 +20,10 @@ counts it. `other` is the app's generation floor, and one listing of the
 app's folders when it has none yet. "The first actor of an app" is also the
 first its node acquires: the app's floor is written once,
 `formats/.../recorded-head` is read once per node, and a node looks once whether the
-app is encrypted (one GET, and one LIST where there is no key) before it acquires
-anything, so none of them is in the lines below it.
+app is encrypted (two GETs, the app's upgrade record among them, and one LIST where
+there is no key) before it acquires anything, so none of them is in the lines below it.
+Before that look it lists all nodes, once in each lease epoch: that is among the
+heartbeats, which are not here.
 
 A released actor's wake reads its ownership record twice: routing asks who holds
 it, and the acquisition asks again before it writes. Writing over the record that
@@ -38,7 +40,7 @@ how often the actor's record is read meanwhile depends on the time.
 
 | Operation | In sequence | Before the answer | After the answer |
 | --- | --- | --- | --- |
-| create, the first actor of an app | 15 | 4 GET apps, 2 GET formats, 1 GET other, 2 GET owners, 1 LIST formats, 2 LIST history, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
+| create, the first actor of an app | 16 | 4 GET apps, 3 GET formats, 1 GET other, 2 GET owners, 1 LIST formats, 2 LIST history, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
 | create | 7 | 1 GET other, 2 GET owners, 2 LIST history, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
 | read, resident | 0 | - | - |
 | read, forwarded, 2 s after the last | 1 | 1 GET owners | - |

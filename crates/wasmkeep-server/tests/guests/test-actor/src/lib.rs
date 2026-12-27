@@ -357,15 +357,14 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 1 {
-            if let Some(v) = s
+        if b[i] == b'%'
+            && let Some(v) = s
                 .get(i + 1..i + 3)
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
-            {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -495,6 +494,21 @@ impl http::Guest for TestActor {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0)
         };
+        // Relay a binary frame without trimming or decoding its reply.
+        if let Some(route) = path.strip_prefix("/relay/") {
+            let to = query_param(&full, "to").unwrap_or_default();
+            let call = actors::Request {
+                method: "POST".into(),
+                path: format!("/{route}"),
+                headers: vec![],
+                body: http::read_body(&request, 1 << 20).unwrap_or_default(),
+            };
+            match actors::call(&to, &call) {
+                Ok(reply) => http::respond_with(out, &reply),
+                Err(e) => http::respond(out, 502, "text/plain", format!("{e:?}").as_bytes()),
+            }
+            return;
+        }
         // A client of `db/main` (db_component): the statement, then its migrations.
         if path == "/db-client" {
             use wasmkeep_sdk::db::Client;

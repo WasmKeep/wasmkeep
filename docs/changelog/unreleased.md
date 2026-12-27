@@ -4,6 +4,8 @@
 
 ### Breaking changes
 
+[Upgrading to 0.24](../deploy/upgrading-to-0.24.md) has the order and what to change.
+
 - Rust `http::fetch` and `fetch_all` now return `http::FetchError` in
   place of `String`. Use `.into()` where you need a string. The `?`
   operator still works in functions returning a string error. Update
@@ -24,6 +26,10 @@
   writes, deletes, listings and signed links. Conditional writes and
   signed uploads each require a provider check and an explicit opt-in.
 
+- [Workflows with named steps](../named-steps.md) use one engine,
+  `workflow.wasm`. Write the handler in Rust, Python, Go, C or Zig.
+  The engine saves each result and the next step with its alarm.
+
 - [Outgoing HTTP](../reference/api.md#outgoing-http) reports the failure
   kind and whether this attempt may have been sent. All six SDKs flag
   replies cut at the byte limit. The [shop](../../examples/shop) checks both.
@@ -38,3 +44,14 @@
 ### Changed
 
 ### Fixed
+
+- **A node that comes back after a pause hears the others also where the app's upgrade record was put back.** In 0.23.1 it
+  did so only while that record said that encrypting began. If both `state-keys/current` and the record were put back as
+  they were before, it could write in the clear for a few seconds. Now a node lists all nodes once its lease is back, before
+  it writes anything in the clear, and goes by what those that are live say. What stays is a node that comes back when no
+  node is live that saw the app encrypted. At rest it costs nothing between two leases; after each such pause and at each
+  start it costs one read more and a listing of the nodes, shared by the apps of a process. If that listing fails, the node
+  acquires no actor and asks again.
+  A node also says that it serves the app by its line only once it looked in its present lease: until then its heartbeat
+  names no data keys. Another node that finds the app half encrypted no longer goes by the last word of one that ended.
+  **All of this holds once every node runs 0.24.**
