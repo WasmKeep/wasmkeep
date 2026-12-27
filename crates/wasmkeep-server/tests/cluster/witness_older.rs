@@ -139,7 +139,10 @@ async fn a_witness_put_back_from_an_older_copy_answers_nothing() {
     t.cut_and_stop(&[witness]).await;
     put_back(right.path(), &data);
     t.start_anew(witness).await;
-    assert_eq!(served(&t, other).await.body.trim(), "4");
+    home(&t).await;
+    // Not asked of the other node: it waited for this one again and again, and tries
+    // up to 30 s later.
+    assert_eq!(served(&t, witness).await.body.trim(), "4");
     assert_eq!(set_aside(&data), Vec::<String>::new());
 }
 
