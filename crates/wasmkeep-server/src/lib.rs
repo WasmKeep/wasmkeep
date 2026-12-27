@@ -48,6 +48,7 @@ pub mod state_keys;
 mod supervisor;
 pub mod traces;
 mod warn_limit;
+mod webhook;
 mod websocket;
 pub use channels::{ChannelLimits, MAX_CHANNELS_PER_SOCKET};
 pub use guest_tables::{MAX_GUEST_FIELDS_BYTES, MAX_GUEST_RESOURCES};

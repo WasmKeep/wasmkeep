@@ -692,6 +692,7 @@ pub const mysql = @import("mysql.zig");
 pub const redis = @import("redis.zig");
 
 /// NATS (ADR 0032); add `wasmkeep_connect.c` to the build.
+pub const webhook = @import("webhook.zig");
 pub const nats = @import("nats.zig");
 
 /// Files (ADR 0030).

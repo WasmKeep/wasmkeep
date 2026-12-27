@@ -474,6 +474,56 @@ The value of `name`, or none if it is not set.
 | --- | --- | --- | --- | --- | --- |
 | `env::get` | `env.get` | `env.get` | `wasmkeep.Env` | `wk_env` | `wk.env` |
 
+## Interface `webhook`
+
+Authenticate a webhook before parsing its body. Actors and fronts can
+use this interface. It keeps no record of earlier deliveries.
+
+### `format` (variant)
+
+The first two forms name the signature header.
+
+| Case | |
+| --- | --- |
+| `hex(string)` | sha256= and 64 hex digits. Sign the raw body. |
+| `timestamped(string)` | t=seconds,v1=hex. Sign the timestamp, a dot and the body. |
+| `standard` | Standard Webhooks. Sign id.timestamp.body with the decoded base64 key. |
+
+### `verified` (record)
+
+| Field | |
+| --- | --- |
+| `id: option<string>` | The signed webhook-id for Standard Webhooks. |
+| `timestamp: option<u64>` | Signed Unix seconds for timestamped and standard. |
+
+### `reason` (enum)
+
+For the log only. Return 401 without the reason.
+
+| Case | |
+| --- | --- |
+| `no-signature` |  |
+| `malformed` |  |
+| `no-match` |  |
+| `too-old` |  |
+| `too-far-in-the-future` |  |
+| `bad-secret` |  |
+
+### `verify`
+
+```wit
+verify: func(body: list<u8>, headers: list<tuple<string, list<u8>>>, secrets: list<string>, scheme: format, tolerance: option<u32>) -> result<verified, reason>;
+```
+
+Check the raw body and all occurrences of the required headers.
+Supply one to eight secrets. Any may match any of up to 16 tags.
+The host checks signed Unix seconds against its clock. The default
+tolerance is 300 seconds in either direction.
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `webhook::verify` | `webhook.verify` | `webhook.verify` | `webhook.Verify` | `wk_webhook_verify` | `wk.webhook.verify` |
+
 ## Interface `blobs`
 
 Files kept in the app's part of the bucket, or on the node's disk

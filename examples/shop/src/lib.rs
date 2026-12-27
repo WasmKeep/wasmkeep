@@ -3,10 +3,8 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
-use wasmkeep_sdk::{Actor, SqlError, Value, actors, alarms, env, now_ms, params, storage};
+use wasmkeep_sdk::{Actor, SqlError, Value, actors, alarms, env, now_ms, params, storage, webhook};
 
 struct Shop;
 
@@ -180,37 +178,12 @@ fn deliver() -> Result<(), SqlError> {
     }
 }
 
-fn signed(body: &[u8], signature: &str, secret: &[u8]) -> bool {
-    let Some(hex) = signature.strip_prefix("sha256=") else {
-        return false;
-    };
-    if secret.is_empty() || hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return false;
-    }
-    let mut tag = [0u8; 32];
-    for (i, byte) in tag.iter_mut().enumerate() {
-        let Ok(value) = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16) else {
-            return false;
-        };
-        *byte = value;
-    }
-    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
-        return false;
-    };
-    mac.update(body);
-    mac.verify_slice(&tag).is_ok()
-}
-
 fn webhook(request: &IncomingRequest, body: &[u8]) -> Reply {
     let headers = http::request_headers(request);
-    let mut signatures = headers.get_all("x-signature");
     let secret = env::get("HOOK_SECRET").unwrap_or_default();
-    if !signatures
-        .next()
-        .is_some_and(|s| signed(body, s, secret.as_bytes()))
-        || signatures.next().is_some()
-    {
-        return Ok((401, b"bad signature".to_vec()));
+    let format = webhook::Format::Hex("x-signature".into());
+    if webhook::verify(body, &headers, &[secret], &format, None).is_err() {
+        return Ok((401, Vec::new()));
     }
     let event = serde_json::from_slice::<serde_json::Value>(body).ok();
     let Some(id) = event
@@ -312,16 +285,5 @@ mod tests {
         };
         assert_eq!(answer(MAX_REPLY), Action::Complete(vec![b'x'; MAX_REPLY]));
         assert_eq!(answer(MAX_REPLY + 1), Action::Check);
-    }
-
-    #[test]
-    fn only_the_signed_bytes_pass() {
-        let body = b"{ \"id\": \"e1\", \"type\": \"paid\" }\n";
-        let tag = "sha256=cbd79e16609fd0616bf75d61ae448a4debdbf1278ee6900e03c7ba7d94c05edf";
-        assert!(signed(body, tag, b"test-only"));
-        assert!(!signed(body.trim_ascii_end(), tag, b"test-only"));
-        assert!(!signed(body, tag, b"wrong"));
-        assert!(!signed(body, &tag[..tag.len() - 2], b"test-only"));
-        assert!(!signed(body, &tag.replace('a', "z"), b"test-only"));
     }
 }

@@ -109,6 +109,7 @@ for _name in (
     "alarms",
     "env",
     "storage",
+    "webhook",
     "websockets",
     "streams",
     "wasi_http_types",

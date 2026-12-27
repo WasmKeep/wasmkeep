@@ -98,6 +98,7 @@ const bundle = await build({
     // would otherwise look for under src/index.ts.
     "@wasmkeep/sdk/contracts": join(sdkRoot, "src", "pure.ts"),
     "@wasmkeep/sdk/room-client": join(sdkRoot, "src", "room-client.ts"),
+    "@wasmkeep/sdk/webhook": join(sdkRoot, "src", "webhook.ts"),
     "@wasmkeep/sdk/blobs": join(sdkRoot, "src", "blobs.ts"),
     "@wasmkeep/sdk/pg": join(sdkRoot, "src", "pg.ts"),
     "@wasmkeep/sdk/pg-transactions": join(sdkRoot, "src", "pg-transactions.ts"),
@@ -141,6 +142,7 @@ const worldWit = [
   `/// What this build imports: \`${world}\` less what the code does not use.`,
   `world ${witWorld} {`,
   `    include ${world}-base;`,
+  ...(/["']wasmkeep:actor\/webhook@/.test(source) ? ["    import webhook;"] : []),
   ...(usesFiles ? ["    import blobs;"] : []),
   ...connectors.map((kind) => `    import wasmkeep:connect/${kind}@0.1.0;`),
   "    include guest-wasi;",

@@ -515,6 +515,17 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         ],
     ),
     (
+        "webhook.verify",
+        [
+            "webhook::verify",
+            "webhook.verify",
+            "webhook.verify",
+            "webhook.Verify",
+            "wk_webhook_verify",
+            "wk.webhook.verify",
+        ],
+    ),
+    (
         "env.get",
         [
             "env::get",
@@ -1259,6 +1270,7 @@ fn every_name_is_in_its_sdk() {
                 "room",
                 "shard",
                 "testkit",
+                "webhook",
                 "workflow",
             ] {
                 source(
@@ -1486,7 +1498,7 @@ fn items(resolve: &Resolve, world: &str) -> (BTreeSet<String>, BTreeSet<String>)
     )
 }
 
-/// The narrow worlds are the full ones less `blobs` (and, in the core
+/// The narrow worlds omit `webhook`. They can also omit `blobs` (and, in the core
 /// worlds, the `wasi:io` interfaces only `blobs` brings), less one
 /// connector or both (`wasmkeep:connect/types` goes with the last), or
 /// less files and connectors: what TypeScript and Python builds target
@@ -1497,7 +1509,7 @@ fn items(resolve: &Resolve, world: &str) -> (BTreeSet<String>, BTreeSet<String>)
 /// came, and one that uses files, PostgreSQL and Redis imports exactly
 /// what it imported before MySQL and NATS came.
 #[test]
-fn the_narrow_worlds_lack_only_files_and_connectors() {
+fn the_narrow_worlds_lack_only_files_connectors_and_webhook() {
     let (resolve, _) = load();
     let blobs = ["wasmkeep:actor/blobs@0.2.0"];
     let io = [
@@ -1526,7 +1538,7 @@ fn the_narrow_worlds_lack_only_files_and_connectors() {
             .flat_map(|p| p.iter().map(|s| (*s).to_owned()))
             .collect()
     };
-    for (with, without, gone) in [
+    for (with, without, mut gone) in [
         ("actor", "actor-without-files", set(&[&blobs, &connect])),
         ("actor", "actor-without-connect", set(&[&connect])),
         (
@@ -1570,6 +1582,7 @@ fn the_narrow_worlds_lack_only_files_and_connectors() {
         ("actor-core", "actor-base", set(&[&blobs, &io, &connect])),
         ("front-core", "front-base", set(&[&blobs, &io, &connect])),
     ] {
+        gone.insert("wasmkeep:actor/webhook@0.2.0".into());
         let (imports, exports) = items(&resolve, with);
         let (imports_without, exports_without) = items(&resolve, without);
         let missing: BTreeSet<String> = imports.difference(&imports_without).cloned().collect();

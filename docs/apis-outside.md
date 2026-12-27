@@ -10,8 +10,8 @@ key and the same order**. A provider that remembers the charge under that
 key can return its receipt without charging again.
 
 The [shop](../examples/shop) does this with Rust and `http::fetch`.
-**In 0.23 the app supplies the key, interprets the reply and sets the
-next alarm.** It also verifies incoming webhooks.
+**The app supplies the key, interprets the reply and sets the
+next alarm.** It asks the host to verify incoming webhooks.
 The [alarm](concepts.md#alarms) pattern works in Rust, TypeScript,
 Python, Go, C and Zig. For a sequence such as reserve, pay and notify,
 a [workflow](workflows.md) can keep the result of each step. Send the key
@@ -142,26 +142,48 @@ the work across jobs. Its deliveries can repeat too.
 
 ## Receive a webhook
 
-In 0.23 the app checks the signature by hand. Read the raw body once.
-Parsing JSON and writing it back can change a space or the last newline.
-The shop expects one `X-Signature` header with `sha256=` and 64 hex digits.
-It decodes the tag and checks HMAC-SHA256 with the class secret.
+Use [`webhook.verify`](reference/api.md#interface-webhook) before parsing
+the body. Actors and fronts in all six SDKs use the same host check.
+Read the raw bytes once. Writing JSON back can change a space or the
+last newline. Keep repeated headers. The host rejects a second copy of
+a required header, even if its name differs only in case.
+
+The [shop](../examples/shop/src/lib.rs) expects one `X-Signature` header.
 
 ```rust
-    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
-        return false;
-    };
-    mac.update(body);
-    mac.verify_slice(&tag).is_ok()
+    let headers = http::request_headers(request);
+    let secret = env::get("HOOK_SECRET").unwrap_or_default();
+    let format = webhook::Format::Hex("x-signature".into());
+    if webhook::verify(body, &headers, &[secret], &format, None).is_err() {
+        return Ok((401, Vec::new()));
+    }
 ```
 
-`verify_slice` compares the full tag in constant time. Follow the sender's
-rules for the bytes to sign. If the format includes a signed timestamp,
-verify it and reject stale deliveries. This test format has no timestamp.
+Choose the format the sender uses. All three use HMAC-SHA256.
 
-Only then parse the signed event ID. Route every delivery to the same
-inbox. Keep one row per ID and answer `200` after the durable write,
-including on a repeat.
+| Format | Headers | Bytes to sign | Success |
+| --- | --- | --- | --- |
+| `hex` | Name the header with `sha256=` and 64 hex digits. | Raw body | No ID or time |
+| `timestamped` | Name the header with `t=<seconds>,v1=<hex>`. More `v1` tags may follow. | The exact `t` value, a dot and the raw body | Unix seconds |
+| `standard` | `webhook-id`, `webhook-timestamp` and `webhook-signature`. The last holds space-separated `v1,<base64>` entries. | ID, a dot, timestamp, a dot and the raw body | ID and Unix seconds |
+
+For Standard Webhooks, pass a base64 secret with or without `whsec_`.
+The host decodes it. The other formats use the secret's UTF-8 bytes.
+During rotation pass both secrets. Supply one to eight nonempty secrets.
+Any one may match. The host compares every candidate in constant time.
+It accepts up to 16 signatures. Other schemes such as `v0` and `v1a`
+count toward the limit and cannot match.
+
+The body has the usual event limit. The host checks signed times against
+its own clock. The default tolerance is 300 seconds either way. Zero
+requires the same second. On failure, answer **401 without the reason**.
+The reason is for the log. Keep secrets and tags out of logs.
+
+**A valid signature can be replayed within the tolerance.** The hex
+format has no time limit. The app must deduplicate by signed ID.
+For the shop, parse the ID from the verified body. Route each delivery
+to the same inbox. Keep one row per ID and answer `200` after the
+durable write, including on a repeat.
 
 ```rust
     storage::exec_durable(

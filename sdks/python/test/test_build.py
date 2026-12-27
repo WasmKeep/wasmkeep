@@ -74,7 +74,7 @@ class Built(unittest.TestCase):
             with open(os.path.join(app, "kept.py"), "w") as f:
                 f.write(f"def late():\n    {uses}\n")
             found = self._imports("main_app", app)
-        ours = ("import wasmkeep:actor/blobs", "import wasmkeep:connect/")
+        ours = ("import wasmkeep:actor/webhook", "import wasmkeep:actor/blobs", "import wasmkeep:connect/")
         return sorted(i.split("/")[1].split("@")[0] for i in found if i.startswith(ours))
 
     def test_a_front_imports_nothing_of_an_actors_own(self):
@@ -100,6 +100,7 @@ class Built(unittest.TestCase):
     def test_a_component_imports_the_files_and_connectors_it_uses_and_no_more(self):
         # So one that uses none links on a node of any release (ADR 0030).
         self.assertEqual(self._imports_of("pass"), [])
+        self.assertEqual(self._imports_of("from wasmkeep import webhook"), ["webhook"])
         self.assertEqual(self._imports_of("from wasmkeep import blobs"), ["blobs"])
         self.assertEqual(self._imports_of("import wasmkeep.pg"), ["postgres", "types"])
         self.assertEqual(self._imports_of("from wasmkeep import mysql"), ["mysql", "types"])

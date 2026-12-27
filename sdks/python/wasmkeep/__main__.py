@@ -47,6 +47,7 @@ def _componentize_py():
 
 # What each module of this package needs beyond the narrowest world.
 _IMPORTS = {
+    "wasmkeep.webhook": ["webhook"],
     "wasmkeep.blobs": ["blobs"],
     "wasmkeep.nats": ["wasmkeep:connect/nats@0.1.0"],
     "wasmkeep.pg": ["wasmkeep:connect/postgres@0.1.0"],
