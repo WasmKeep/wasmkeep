@@ -316,6 +316,9 @@ pub(crate) struct NodeStore {
     /// Held by whoever writes the beat's file or replaces the store, across its
     /// fsyncs. Taken before `state` and `beat`.
     beating: Mutex<()>,
+    /// Set once a lease says that the store is an older copy, until it is set aside,
+    /// however long the disk takes for that or whatever fails.
+    found_older: std::sync::atomic::AtomicBool,
     /// The apps that opened the store and whose leases were not compared yet.
     unheard: std::sync::atomic::AtomicUsize,
     /// The stores set aside in the data directory as older copies.
@@ -413,6 +416,9 @@ impl NodeStore {
     fn set_aside(&self, app: &str, older: Older) -> Result<(), Error> {
         let mut s = self.state();
         let old = s.store.id();
+        // For a call that was let in before that was known, also if a step below
+        // fails. The next try, or the next start, goes on from there.
+        s.store.close();
         let root = self.data.join("witness");
         // Moved by a try before this one, which then failed.
         let aside = match s.moved_to.take() {
@@ -436,9 +442,6 @@ impl NodeStore {
         let mut store = match fresh {
             Ok(store) => store,
             Err(e) => {
-                // Out of the way it is, and takes no work any more. The next try, or
-                // the next start, opens a fresh one.
-                s.store.close();
                 s.moved_to = Some(aside);
                 return Err(e);
             }
@@ -720,6 +723,7 @@ impl Witness {
                     data: data.clone(),
                     beat: Mutex::new(beat),
                     beating: Mutex::new(()),
+                    found_older: std::sync::atomic::AtomicBool::new(false),
                     unheard: std::sync::atomic::AtomicUsize::new(0),
                     older: Mutex::new(older),
                     shares: Mutex::new(Shares {
@@ -786,12 +790,15 @@ impl Witness {
     pub(crate) fn compare(&self, lease: &[Said]) -> Result<(), Error> {
         let older = || self.node.beat().compare(&self.app, lease).err();
         if older().is_some() {
+            // Before anything that can hang: it answers for no app any more.
+            self.node.found_older.store(true, Ordering::Release);
             // Behind a beat that is being written, as only this is: and by then
             // another app may have found the same.
             let _one = self.node.beating.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(older) = older() {
                 self.node.set_aside(&self.app, older)?;
             }
+            self.node.found_older.store(false, Ordering::Release);
         }
         self.node.beat().compared(&self.app, lease);
         if !self.compared.swap(true, Ordering::AcqRel) {
@@ -800,10 +807,17 @@ impl Witness {
         Ok(())
     }
 
+    /// The first write of this app's lease was acknowledged ([`Beat::began`]).
+    pub(crate) fn began(&self) {
+        self.node.beat().began(&self.app);
+    }
+
     /// Whether the store answers for this app: [`Self::compare`] was done, and the
     /// other apps were waited for ([`NodeStore::settled`]).
     fn answers(&self) -> bool {
-        self.compared.load(Ordering::Acquire) && self.node.settled()
+        self.compared.load(Ordering::Acquire)
+            && !self.node.found_older.load(Ordering::Acquire)
+            && self.node.settled()
     }
 
     /// Before this node's lease of the app is written: the store's number raised
@@ -2249,6 +2263,13 @@ impl Cluster {
     pub(super) async fn witness_beat(&self) {
         if let Some(witness) = self.local_witness() {
             witness.beat().await;
+        }
+    }
+
+    /// The first write of this node's lease was acknowledged.
+    pub(super) fn witness_began(&self) {
+        if let Some(witness) = self.local_witness() {
+            witness.began();
         }
     }
 

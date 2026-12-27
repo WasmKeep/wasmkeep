@@ -128,9 +128,10 @@ the node tells it from the right one by a number, the store's **beat**.
   One fsync for all apps, and none at rest.
 - **The run.** Each start draws a random mark, which goes with its numbers. An older copy
   that nothing could tell goes on and draws numbers of its own, and each of the two disks
-  then has what the other lacks. Their numbers alone could agree. A line also keeps the
-  run that the app's lease named at the start, as the process may die before that lease
-  names the new one.
+  then has what the other lacks. Their numbers alone could agree. A process draws no number
+  for an app before its own first write of that lease is acknowledged: until then a write of
+  the process before can still land, and its run must be on the disk. After that the lease
+  names one of two runs, and the line has both.
 - **The order.** A change is on disk, then it counts, then it is answered. The number is on
   disk, then the lease says it. So the disk is never behind its own lease, wherever the
   process is killed. If the disk takes longer than 0.5 s or refuses, the lease is
@@ -140,7 +141,8 @@ the node tells it from the right one by a number, the store's **beat**.
   older if the app's own line has a lower number, or does not have that run. No file or no
   line has none. The store answers `503`, and draws no number, until every app that the
   process serves from this data directory was compared, but for 20 s at most after it was
-  opened. An app that the node serves no more is not waited for, and keeps its line: its
+  opened. An app that is listed but does not start costs these 20 s at each start. An app
+  that the node serves no more is not waited for, and keeps its line: its
   lease still says its number.
 - **Then** `witness/` is renamed to `witness-older-<id>`, and an empty store with a new id
   is opened, for every app of the process. Nothing it had is used. An owner that lives
@@ -574,7 +576,8 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | An app was deleted and created again | Its old tenures are gone before the first call | `an_app_created_again_never_meets_its_old_tenures` |
 | A draining store holds bytes that nobody reports | `drained` after 30 s, with a line in the log | `a_drain_with_leftover_bytes_reports_once_bounded` |
 | The disk is an older copy | It is set aside before it answers, and takeovers wait; the right disk brings every write | `a_witness_put_back_from_an_older_copy_answers_nothing`, sim `an_older_copy_never_serves_less_than_its_lease_said` |
-| Two disks of one store that parted | Neither passes for the other, whatever their numbers | `a_change_on_an_older_copy_is_known_to_be_missing_on_the_right_disk`, sim `starts_that_do_not_tell_their_numbers_apart_are_caught` |
+| Two disks of one store that parted | Once a lease named the run, neither passes for the other, whatever their numbers | `a_change_on_an_older_copy_is_known_to_be_missing_on_the_right_disk`, sim `starts_that_do_not_tell_their_numbers_apart_are_caught` |
+| A lease write of the process before lands during the start check | The disk has its run | `a_lease_write_that_lands_late_leaves_the_right_disk_known`, sim `a_number_drawn_before_the_first_lease_landed_is_caught` |
 | An app that the node serves no more | Not waited for; its line stays | `an_app_that_is_served_no_more_is_not_waited_for` |
 | The process is killed at any step of the beat | The right disk is not taken for an older one | `the_right_disk_is_never_taken_for_an_older_copy`, sim `a_lease_written_before_the_beat_is_caught` |
 | An older copy, and an app that starts later than another | Set aside for both | `an_older_copy_found_by_a_later_app_is_set_aside_for_all`, sim `an_app_counted_before_its_lease_is_compared_is_caught` |

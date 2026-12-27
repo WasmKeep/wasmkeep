@@ -2252,7 +2252,7 @@ impl Cluster {
                 return Some("checking that no other process runs with this node id");
             }
             Identity::Taken(stopped, _) => return Some(stopped.words()),
-            Identity::Refused(_) => return Some("the bucket does not enforce conditional writes"),
+            Identity::Refused(words, _) => return Some(words),
             Identity::BelowFloor(_) => {
                 return Some(
                     "the app's upgrade floor is not one that this node's version serves, or is unreadable",

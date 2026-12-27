@@ -6,7 +6,9 @@
 //! each. The real store and the real beat; the steps between them, in the server's
 //! order, are cut anywhere. Copies of the whole disk are taken while the process
 //! runs, and put back after it was killed, the same one twice, or the right one
-//! again. Some processes are of a version without a beat: it ignores the beat's
+//! again. A lease write is conditional on the lease that the process read or wrote
+//! last; one whose process was killed can land later, into the next start's check.
+//! Some processes are of a version without a beat: it ignores the beat's
 //! file, and writes a lease without the words.
 //!
 //! Judged:
@@ -46,6 +48,8 @@ enum Order {
     CoveredBeforeCompare,
     /// The store counts, and answers, once the first app was compared.
     CountedAtOnce,
+    /// A start draws a number before its first lease write landed.
+    CountedBeforeFirstLease,
     /// No start has a run of its own.
     RunsAlike,
     /// The lease forgets the store that was set aside.
@@ -81,6 +85,8 @@ struct Process {
     heard: [bool; APPS],
     /// The apps it serves: compared, and the lease written.
     serves: [bool; APPS],
+    /// The version of each lease that its next write lands on.
+    read: [u64; APPS],
     /// It settled without having heard all.
     late: bool,
     /// What each app's lease said when it was compared.
@@ -100,6 +106,17 @@ struct Lease {
     says: Says,
     /// The branch in which each number it says was drawn.
     drawn: Vec<(Said, Branch)>,
+}
+
+/// A lease on its way to the bucket.
+#[derive(Debug)]
+struct Sent {
+    lease: Lease,
+    /// It lands on this version only.
+    on: u64,
+    /// The writes held that its number stands for; `None` from a version without a
+    /// beat, which drops what was said before.
+    covers: Option<Vec<Position>>,
 }
 
 #[derive(Debug)]
@@ -143,6 +160,10 @@ struct OlderOutcome {
     cut: usize,
     /// The store answered before an app that it knows was heard.
     late: usize,
+    /// A lease write landed after its process was gone.
+    landed_late: usize,
+    /// A start found the lease changed at its first write, and compared again.
+    compared_again: usize,
 }
 
 struct Node {
@@ -151,6 +172,10 @@ struct Node {
     data: Data,
     process: Option<Process>,
     leases: [Option<Lease>; APPS],
+    /// The version of each app's lease in the bucket.
+    versions: [u64; APPS],
+    /// A write of each that was sent by a process that is gone, and may land.
+    in_flight: [Option<Sent>; APPS],
     actors: [Actor; APPS],
     /// The newest state of each branch of each store: its right disk.
     newest: BTreeMap<(StoreId, Branch), State>,
@@ -248,6 +273,7 @@ impl Node {
         if self.order == Order::CoveredBeforeCompare {
             for k in 0..APPS {
                 beat.compared(&app(k), &[]);
+                beat.began(&app(k));
             }
             beat.settle();
         }
@@ -259,6 +285,7 @@ impl Node {
             opened,
             heard: [false; APPS],
             serves: [false; APPS],
+            read: [0; APPS],
             late: false,
             asked: Default::default(),
         });
@@ -274,29 +301,31 @@ impl Node {
 
     /// The process starts to serve app `k`: compared, then its first lease.
     fn serve(&mut self, k: usize) {
-        self.process.as_mut().unwrap().opened[k] = true;
+        while !self.serve_once(k) {
+            self.out.compared_again += 1;
+        }
+    }
+
+    /// `false` if the lease changed between the comparison and the first write.
+    fn serve_once(&mut self, k: usize) -> bool {
+        let p = self.process.as_mut().unwrap();
+        p.opened[k] = true;
+        p.read[k] = self.versions[k];
         let said: Vec<Said> = self.leases[k]
             .as_ref()
             .map(|l| l.says.all(Some(l.store)))
             .unwrap_or_default();
         if !self.process.as_ref().unwrap().knows {
-            self.lease(k);
-            if let Some(p) = &mut self.process {
-                p.serves[k] = true;
-            }
-            return;
+            return self.first_lease(k);
         }
         if self.order == Order::CompareAfterLease {
             let p = self.process.as_mut().unwrap();
             p.beat.compared(&app(k), &[]);
+            p.beat.began(&app(k));
             p.beat.settle();
             p.heard[k] = true;
-            self.lease(k);
-            if let Some(p) = &mut self.process {
-                p.serves[k] = true;
-            }
             // What it compares now is its own lease.
-            return;
+            return self.first_lease(k);
         }
         let asked = self.leases[k].as_ref().map(|l| l.drawn.clone());
         let p = self.process.as_mut().unwrap();
@@ -308,16 +337,56 @@ impl Node {
         self.process.as_mut().unwrap().beat.compared(&app(k), &said);
         let p = self.process.as_mut().unwrap();
         p.heard[k] = true;
+        if self.order == Order::CountedBeforeFirstLease {
+            p.beat.began(&app(k));
+        }
         if p.beat.heard_all() || self.order == Order::CountedAtOnce {
             self.settle();
         }
         if self.rng.chance(10) {
-            return self.kill();
+            self.kill();
+            return true;
         }
-        self.lease(k);
-        if let Some(p) = &mut self.process {
+        self.first_lease(k)
+    }
+
+    /// The first lease write of a start; `false` if another was there before it.
+    fn first_lease(&mut self, k: usize) -> bool {
+        if self.rng.chance(30) {
+            self.land(k);
+        }
+        let landed = self.lease(k);
+        if landed && let Some(p) = &mut self.process {
             p.serves[k] = true;
+            p.beat.began(&app(k));
         }
+        landed || self.process.is_none()
+    }
+
+    /// A lease write of a process that is gone lands, if nobody wrote since.
+    fn land(&mut self, k: usize) {
+        if let Some(sent) = self.in_flight[k].take()
+            && sent.on == self.versions[k]
+        {
+            self.out.landed_late += 1;
+            self.put(k, sent);
+        }
+    }
+
+    /// Whether `sent` lands.
+    fn put(&mut self, k: usize, sent: Sent) -> bool {
+        if sent.on != self.versions[k] {
+            return false;
+        }
+        self.versions[k] += 1;
+        self.leases[k] = Some(sent.lease);
+        for w in &mut self.actors[k].owed {
+            w.leased = sent
+                .covers
+                .as_ref()
+                .is_some_and(|covers| w.leased || covers.contains(&w.append.segment));
+        }
+        true
     }
 
     fn set_aside(&mut self, k: usize) {
@@ -349,26 +418,26 @@ impl Node {
     }
 
     /// One write of app `k`'s lease, killed at any step.
-    fn lease(&mut self, k: usize) {
+    /// Whether it landed and the process knows.
+    fn lease(&mut self, k: usize) -> bool {
         let p = self.process.as_mut().unwrap();
         let store = p.store.id();
+        let on = p.read[k];
         if !p.knows {
             // Nothing is known any more of what was said before.
-            self.leases[k] = Some(Lease {
+            let lease = Lease {
                 store,
                 says: Says::default(),
                 drawn: Vec::new(),
-            });
-            for w in &mut self.actors[k].owed {
-                w.leased = false;
-            }
-            return;
+            };
+            let covers = None;
+            return self.send(k, Sent { lease, on, covers });
         }
         // Not before the store settled: what the process before left uncounted waits
         // for that. Of the writes that this very disk has: a number of an older copy that
         // nothing tells any more says nothing of what it lacks.
         for w in &mut self.actors[k].owed {
-            w.raised = p.beat.settled() && p.store.holds(&w.append);
+            w.raised = p.beat.settled() && p.serves[k] && p.store.holds(&w.append);
         }
         let raised = p.beat.raise(&app(k));
         if self.order == Order::LeaseBeforeDisk
@@ -377,20 +446,27 @@ impl Node {
             let mut ahead = p.beat.clone();
             ahead.written(raised.clone());
             let says = ahead.says(&app(k));
-            self.leases[k] = Some(self.said(k, store, says));
+            let lease = self.said(k, store, says);
+            let covers = Some(Vec::new());
+            if !self.put(k, Sent { lease, on, covers }) {
+                return false;
+            }
+            self.process.as_mut().unwrap().read[k] += 1;
         }
         if let Some(raised) = raised
             && !self.raise(store, raised)
         {
-            return self.kill();
+            self.kill();
+            return false;
         }
         // Changes meanwhile are for the next number.
         if self.rng.chance(20) {
             self.append(self.rng.clone().below(APPS as u64) as usize);
         }
         let Some(p) = self.process.as_mut() else {
-            return;
+            return false;
         };
+        let on = p.read[k];
         let mut says = p.beat.says(&app(k));
         if self.order == Order::PastDropped {
             says.past.clear();
@@ -403,16 +479,29 @@ impl Node {
                     .raise(&app(k))
                     .map_or(n.number, |r| number(&r) - 1)
         });
-        let killed = self.rng.chance(10);
-        if !killed || self.rng.chance(50) {
-            self.leases[k] = Some(self.said(k, store, says));
-            for w in &mut self.actors[k].owed {
-                w.leased |= said && w.raised;
+        let lease = self.said(k, store, says);
+        let owed = self.actors[k].owed.iter().filter(|w| said && w.raised);
+        let covers = Some(owed.map(|w| w.append.segment).collect());
+        self.send(k, Sent { lease, on, covers })
+    }
+
+    /// A lease write, and whether the process learns that it landed: it may be killed
+    /// before that, with the write done, lost, or still on its way.
+    fn send(&mut self, k: usize, sent: Sent) -> bool {
+        if self.rng.chance(12) {
+            match self.rng.below(3) {
+                0 => drop(self.put(k, sent)),
+                1 => {}
+                _ => self.in_flight[k] = Some(sent),
             }
-        }
-        if killed {
             self.kill();
+            return false;
         }
+        let landed = self.put(k, sent);
+        if landed {
+            self.process.as_mut().unwrap().read[k] += 1;
+        }
+        landed
     }
 
     /// `k`'s lease saying `says`, with the branch of each number.
@@ -443,7 +532,7 @@ impl Node {
         self.changed();
         let branch = self.state().0.1;
         let p = self.process.as_ref().unwrap();
-        for k in (0..APPS).filter(|k| p.heard[*k]) {
+        for k in (0..APPS).filter(|k| p.serves[*k]) {
             self.data.drawn.insert((store, k), branch.clone());
         }
         let judged = matches!(self.order, Order::AsBuilt | Order::CountedAtOnce);
@@ -646,6 +735,9 @@ impl Node {
 
     fn step(&mut self) {
         let k = self.rng.below(APPS as u64) as usize;
+        if self.rng.chance(5) {
+            self.land(k);
+        }
         let roll = self.rng.below(100);
         let Some(p) = &self.process else {
             match roll {
@@ -662,7 +754,10 @@ impl Node {
         };
         match roll {
             0..=29 if p.serves[k] => self.append(k),
-            0..=49 if p.serves[k] => self.lease(k),
+            // One of an earlier process never lands on this one's own.
+            0..=49 if p.serves[k] => {
+                let _ = self.lease(k) || self.process.is_none() || panic!("not its lease");
+            }
             0..=24 => self.serve(k),
             50..=59 => self.upload(k),
             60..=69 => {
@@ -715,6 +810,8 @@ fn older_simulate(seed: u64, order: Order) -> OlderOutcome {
             data: Data::default(),
             process: None,
             leases: [None, None],
+            versions: [0; APPS],
+            in_flight: [None, None],
             actors: std::array::from_fn(new),
             newest: BTreeMap::new(),
             branches: 0,
@@ -753,6 +850,8 @@ fn an_older_copy_never_serves_less_than_its_lease_said() {
         t.without_a_beat += out.without_a_beat;
         t.cut += out.cut;
         t.late += out.late;
+        t.landed_late += out.landed_late;
+        t.compared_again += out.compared_again;
     }
     assert!(
         [
@@ -769,6 +868,8 @@ fn an_older_copy_never_serves_less_than_its_lease_said() {
             t.without_a_beat,
             t.cut,
             t.late,
+            t.landed_late,
+            t.compared_again,
         ]
         .iter()
         .all(|n| *n > 0),
@@ -812,6 +913,13 @@ fn an_app_counted_before_its_lease_is_compared_is_caught() {
 #[test]
 fn a_number_drawn_before_every_app_was_heard_is_caught() {
     older_caught(Order::CountedAtOnce, TOO_SOON);
+}
+
+/// A lease write of the process before lands meanwhile, and names a run that the disk
+/// has no more.
+#[test]
+fn a_number_drawn_before_the_first_lease_landed_is_caught() {
+    older_caught(Order::CountedBeforeFirstLease, FALSE_ALARM);
 }
 
 /// Two disks of one store that parted draw the same numbers.

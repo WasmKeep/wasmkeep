@@ -839,6 +839,10 @@ them.
 The other way round, **do not delete `witness-beat-<id>`:** without it the right disk is
 taken for an older one and set aside. Nothing is lost by that, and actors may wait.
 
+**If the older store cannot be moved** within 10 s, for example because the disk hangs, the
+app does not start, and the log says so. A node with one app exits, for its supervisor to
+start again. A node with several tries that app again, and its witness answers for none.
+
 Restoring the machine of a node is never needed: start it with an empty data
 directory. Everything but the last seconds of `peer-held` writes is in the bucket.
 

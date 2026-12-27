@@ -2360,8 +2360,9 @@ fn open_of_two(data: &Path, app: &str) -> Witness {
     Witness::open_among(data, app, None, serves).unwrap()
 }
 
-/// `w`'s lease written: its beat first. What it then says.
+/// `w`'s lease written, not for the first time: its beat first. What it then says.
 fn leased(w: &Witness) -> Vec<Said> {
+    w.began();
     w.raise();
     let (store, says) = w.says();
     says.all(Some(store))
@@ -2445,6 +2446,46 @@ fn an_older_copy_answers_nothing_though_no_fresh_store_can_be_opened() {
     assert!(w.id() != id && held(&w));
     assert_eq!(w.says().1.older, [id]);
     assert_eq!(set_aside_in(&data).unwrap().len(), 1);
+}
+
+/// The older store cannot even be moved: it is known to be older, and answers for no
+/// app, those included whose own leases say nothing against it.
+#[tokio::test(start_paused = true)]
+async fn an_older_copy_that_cannot_be_moved_answers_for_no_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = open_of_two(dir.path(), "t/a");
+    let b = open_of_two(dir.path(), "t/b");
+    a.compare(&[]).unwrap();
+    fs::rename(dir.path().join("witness"), dir.path().join("elsewhere")).unwrap();
+    assert!(b.compare(&[said(b.id(), 9)]).is_err());
+    tokio::time::advance(HEARD_WAIT).await;
+    assert!(!held(&a));
+    fs::rename(dir.path().join("elsewhere"), dir.path().join("witness")).unwrap();
+    b.compare(&[said(b.id(), 9)]).unwrap();
+    assert!(held(&a) && held(&b));
+}
+
+/// Nor while it waits to be moved, behind a write of the beat that hangs.
+#[tokio::test(start_paused = true)]
+async fn an_older_copy_that_waits_to_be_moved_answers_for_no_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Witness::open(dir.path(), "t/a").unwrap();
+    let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
+    let id = a.id();
+    assert!(!held(&a), "b is not compared");
+    tokio::time::advance(HEARD_WAIT).await;
+    assert!(held(&a));
+    let writing = a.node.beating.lock().unwrap();
+    std::thread::scope(|scope| {
+        let comparing = scope.spawn(|| b.compare(&[said(id, 9)]).unwrap());
+        while !a.node.found_older.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(!held(&a));
+        drop(writing);
+        comparing.join().unwrap();
+    });
+    assert!(a.id() != id && held(&a) && held(&b));
 }
 
 /// Two apps in one process, the second one started late: the store it finds out is
@@ -2576,6 +2617,9 @@ fn the_right_disk_is_never_taken_for_an_older_copy() {
             // On disk, no lease written.
             2 => {
                 let before = fs::read(&file).ok();
+                w.raise();
+                assert_eq!(fs::read(&file).ok(), before, "before its first lease");
+                w.began();
                 w.raise();
                 assert_ne!(fs::read(&file).ok(), before);
             }

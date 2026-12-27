@@ -13,6 +13,12 @@
 //! **run**, drawn at random, beside its numbers. A disk that did not go through the
 //! run a lease names is older for it too, whatever its number.
 //!
+//! A lease write of a process that is gone can still land, until the next process's
+//! first one did: each is conditional on the version before. So a process draws no
+//! number of its own run for an app before that first write is acknowledged
+//! ([`Beat::began`]). The lease in the bucket then names one of two runs, and the
+//! app's line has both: its own, and the one that the lease named before.
+//!
 //! Several apps share a store, and each has only its own lease as evidence. So the
 //! store answers for none before every app that this process serves from it was
 //! compared, and draws no number before that ([`Beat::settle`]): the right disk
@@ -25,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Error, StoreId};
 
+/// Still 1, though its lines have a run since: no release wrote the form before.
 const HEADER: &str = "wasmkeep-witness-beat 1";
 
 /// The most earlier stores a lease goes on naming ([`Says::past`]): the newest.
@@ -182,8 +189,8 @@ pub struct Older {
 struct Line {
     /// The number that its lease may say.
     now: Mark,
-    /// The run that its lease named when this process compared it. This process may
-    /// die before that lease says a number of its own run.
+    /// The run that its lease named when the process of `now` began. That process may
+    /// have died before the lease named its own.
     before: Option<u64>,
 }
 
@@ -212,6 +219,8 @@ struct Compared {
     lease: Option<Mark>,
     /// Of others.
     past: Vec<Said>,
+    /// Whether this process has written that lease since.
+    began: bool,
 }
 
 /// The beat of one open store.
@@ -234,7 +243,7 @@ pub struct Beat {
     /// Whether the store answers and counts: [`Self::settle`].
     settled: bool,
     /// The apps whose lease was compared since the store was opened: only these
-    /// are raised. The line of another one is still the evidence.
+    /// are raised, once they began. The line of another one is still the evidence.
     compared: BTreeMap<String, Compared>,
 }
 
@@ -319,8 +328,18 @@ impl Beat {
         let compared = Compared {
             lease: self.said_of_this(lease),
             past: newest(past),
+            began: false,
         };
         self.compared.insert(app.to_owned(), compared);
+    }
+
+    /// The first write of `app`'s lease since it was compared was acknowledged: no
+    /// write of a process before this one lands any more, and `app` is raised from
+    /// now on.
+    pub fn began(&mut self, app: &str) {
+        if let Some(compared) = self.compared.get_mut(app) {
+            compared.began = true;
+        }
     }
 
     /// Whether every app that this process serves from the store was compared. One
@@ -352,11 +371,11 @@ impl Beat {
     }
 
     /// What is to be written before `app`'s lease is: `None` if the number it may
-    /// say already stands for all that the store has. The caller writes and syncs
+    /// say already stands for all that the store has, or it did not begin. The caller writes and syncs
     /// it, then says so ([`Self::written`]) or not ([`Self::failed`]), one at a
     /// time.
     pub fn raise(&mut self, app: &str) -> Option<Raised> {
-        if !self.settled || !self.compared.contains_key(app) {
+        if !self.settled || !self.compared.get(app).is_some_and(|c| c.began) {
             return None;
         }
         let now = Mark {
@@ -368,7 +387,7 @@ impl Beat {
         }
         self.moved = false;
         let mut lines = self.lines.clone();
-        for (app, compared) in &self.compared {
+        for (app, compared) in self.compared.iter().filter(|(_, c)| c.began) {
             let before = compared.lease.map(|mark| mark.run);
             let before = before.filter(|run| *run != self.run);
             lines.insert(app.clone(), Line { now, before });
@@ -480,6 +499,12 @@ mod tests {
         b
     }
 
+    /// `app`'s lease compared, and written once.
+    fn begun(b: &mut Beat, app: &str, lease: &[Said]) {
+        b.compared(app, lease);
+        b.began(app);
+    }
+
     fn older(b: &Beat, app: &str, lease: &[Said]) -> bool {
         b.compare(app, lease).is_err()
     }
@@ -516,7 +541,7 @@ mod tests {
     fn a_copy_is_older_once_the_lease_said_a_later_change() {
         let mut file = None;
         let mut b = opened(&file, 1);
-        b.compared(A, &[]);
+        begun(&mut b, A, &[]);
         let lease = beat(&mut b, A, &mut file);
         assert_eq!(lease[0].beat, mark(1, 1));
         let copy = file.clone();
@@ -550,13 +575,13 @@ mod tests {
     fn a_start_counts_and_its_disk_is_known_before_its_lease_is_written() {
         let mut file = None;
         let mut b = opened(&file, 1);
-        b.compared(A, &[]);
+        begun(&mut b, A, &[]);
         let lease = beat(&mut b, A, &mut file);
         let copy = file.clone();
         for run in 2..6 {
             let mut b = opened(&file, run);
             assert!(!older(&b, A, &lease));
-            b.compared(A, &lease);
+            begun(&mut b, A, &lease);
             assert_eq!(b.says(A).all(Some(X)), lease, "as before");
             let next = beat(&mut b, A, &mut file);
             assert_eq!(next[0].beat, mark(run, run));
@@ -570,8 +595,8 @@ mod tests {
     fn an_app_that_starts_late_is_compared_with_its_own_number() {
         let mut file = None;
         let mut b = opened(&file, 1);
-        b.compared(A, &[]);
-        b.compared(B, &[]);
+        begun(&mut b, A, &[]);
+        begun(&mut b, B, &[]);
         beat(&mut b, A, &mut file);
         let copy = file.clone();
         b.moved(A);
@@ -582,7 +607,7 @@ mod tests {
         let mut file = copy;
         for run in 2..5 {
             let mut b = opened(&file, run);
-            b.compared(A, &[]);
+            begun(&mut b, A, &[]);
             for _ in 0..5 {
                 b.moved(A);
                 beat(&mut b, A, &mut file);
@@ -599,7 +624,7 @@ mod tests {
     fn a_store_that_was_replaced_is_still_known_by_its_number() {
         let mut file = None;
         let mut b = opened(&file, 1);
-        b.compared(A, &[]);
+        begun(&mut b, A, &[]);
         beat(&mut b, A, &mut file);
         let copy = file.clone();
         b.moved(A);
@@ -608,7 +633,7 @@ mod tests {
         let mut b = opened(&copy, 2);
         assert!(older(&b, A, &lease));
         b.replaced(Y);
-        b.compared(A, &lease);
+        begun(&mut b, A, &lease);
         let said = beat(&mut b, A, &mut None);
         assert_eq!(said[0], lease[0]);
         assert_eq!((said[1].store, said[1].beat), (Y, mark(1, 2)));
@@ -620,7 +645,7 @@ mod tests {
     fn a_number_that_may_not_be_on_disk_is_never_said_nor_drawn_again() {
         let mut file = None;
         let mut b = opened(&file, 1);
-        b.compared(A, &[]);
+        begun(&mut b, A, &[]);
         beat(&mut b, A, &mut file);
         b.moved(A);
         let raised = b.raise(A).unwrap();
@@ -669,16 +694,16 @@ mod tests {
     fn only_the_apps_that_are_served_are_waited_for_and_every_line_stays() {
         let mut file = None;
         let mut b = opened(&file, 1);
-        b.compared(A, &[]);
-        b.compared(B, &[]);
+        begun(&mut b, A, &[]);
+        begun(&mut b, B, &[]);
         beat(&mut b, A, &mut file);
         let b_lease = b.says(B).all(Some(X));
         // b is not served any more; c is, and has no line.
         let serves = BTreeSet::from([A.to_owned(), "t/c".to_owned()]);
         let mut b = Beat::open(X, file.as_deref(), 2, serves).unwrap();
-        b.compared(A, &[]);
+        begun(&mut b, A, &[]);
         assert!(!b.heard_all());
-        b.compared("t/c", &[]);
+        begun(&mut b, "t/c", &[]);
         assert!(b.heard_all());
         b.settle();
         beat(&mut b, A, &mut file);
@@ -691,8 +716,8 @@ mod tests {
     fn no_number_is_drawn_on_an_older_copy_before_every_app_was_heard() {
         let mut file = None;
         let mut b = opened(&file, 1);
-        b.compared(A, &[]);
-        b.compared(B, &[]);
+        begun(&mut b, A, &[]);
+        begun(&mut b, B, &[]);
         beat(&mut b, A, &mut file);
         let a_lease = b.says(A).all(Some(X));
         let copy = file.clone();
@@ -701,13 +726,13 @@ mod tests {
 
         let serves = BTreeSet::from([A.to_owned(), B.to_owned()]);
         let mut b = Beat::open(X, copy.as_deref(), 2, serves).unwrap();
-        b.compared(A, &a_lease);
+        begun(&mut b, A, &a_lease);
         assert!(!b.heard_all());
         assert_eq!(b.raise(A), None);
         assert_eq!(b.says(A).all(Some(X)), a_lease, "as it was");
         assert!(older(&b, B, &b_lease));
         b.replaced(Y);
-        b.compared(B, &b_lease);
+        begun(&mut b, B, &b_lease);
         assert!(b.heard_all());
         b.settle();
         let mut other = None;
@@ -726,8 +751,8 @@ mod tests {
         for (changed, replaced) in [(false, true), (true, true), (true, false)] {
             let mut file = None;
             let mut b = opened(&file, 1);
-            b.compared(A, &[]);
-            b.compared(B, &[]);
+            begun(&mut b, A, &[]);
+            begun(&mut b, B, &[]);
             beat(&mut b, A, &mut file);
             let lease = b.says(B).all(Some(X));
             let mut copied = file.clone();
@@ -738,7 +763,7 @@ mod tests {
 
             let mut b = opened(&copied, 2);
             assert!(!older(&b, B, &lease));
-            b.compared(B, &lease);
+            begun(&mut b, B, &lease);
             if changed {
                 b.moved(B);
             }
@@ -749,6 +774,39 @@ mod tests {
                 lease = b.says(B).all(Some(Y));
             }
             assert_eq!(older(&opened(&file, 3), B, &lease), changed, "{lease:?}");
+        }
+    }
+
+    /// The lease write of a process that is gone lands after the next one compared:
+    /// the disk has the run of that write, since the next one drew none of its own.
+    #[test]
+    fn a_lease_write_that_lands_late_leaves_the_right_disk_known() {
+        let mut file = None;
+        let mut b = opened(&file, 1);
+        begun(&mut b, A, &[]);
+        let first = beat(&mut b, A, &mut file);
+        // Run 2 dies with its second lease write, of a number of its own, on the way.
+        let mut b = opened(&file, 2);
+        begun(&mut b, A, &first);
+        let sent = beat(&mut b, A, &mut file);
+        assert_eq!(sent[0].beat.run, 2);
+        let mut b = opened(&file, 3);
+        assert!(!older(&b, A, &first));
+        b.compared(A, &first);
+        b.moved(A);
+        assert_eq!(b.raise(A), None, "no number before its first lease landed");
+        assert_eq!(b.says(A).all(Some(X)), first);
+        // Another app of the process counts: not for this one.
+        begun(&mut b, B, &[]);
+        beat(&mut b, B, &mut file);
+        // Its first write finds the other one, and it compares again.
+        assert!(!older(&b, A, &sent));
+        assert!(!older(&opened(&file, 4), A, &sent));
+        begun(&mut b, A, &sent);
+        let own = beat(&mut b, A, &mut file);
+        assert_eq!(own[0].beat.run, 3);
+        for lease in [&sent, &own] {
+            assert!(!older(&opened(&file, 4), A, lease));
         }
     }
 
