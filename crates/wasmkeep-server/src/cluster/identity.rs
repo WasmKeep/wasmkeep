@@ -1123,6 +1123,12 @@ impl Cluster {
                 continue;
             }
             if tokio::time::Instant::now() >= deadline {
+                // Of the very version that the first write is conditioned on.
+                *self.witness_said.lock().unwrap_or_else(|p| p.into_inner()) = last
+                    .as_ref()
+                    .and_then(|(body, _)| decode(body))
+                    .map(|i| i.witness_says.all(i.witness_store))
+                    .unwrap_or_default();
                 // Format 3 only: a process of an older version writes
                 // without conditions, so a copy of its body proves nothing.
                 let replaced = last

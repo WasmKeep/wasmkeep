@@ -173,6 +173,20 @@ groups:
             deploy or a secrets change are expected; this long, the node is
             stuck. Its logs and cluster status say which.
 
+      - alert: WasmKeepWitnessDiskOlder
+        expr: wasmkeep_witness_older_stores > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} was started from an older copy of its disk"
+          description: >-
+            Its witness store lacked later writes, so it was set aside in the
+            data directory and answers nothing. Actors whose last writes only
+            the right disk has answer 503 until it is back, or until you accept
+            the loss: wasmkeep cluster verify names them. See "A witness with
+            an older disk" in docs/cluster-operations.md. The alert ends once
+            the folder witness-older-... is removed.
+
       - alert: WasmKeepNodeDown
         expr: up{job="wasmkeep"} == 0
         for: 1m

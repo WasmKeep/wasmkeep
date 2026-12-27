@@ -11,6 +11,10 @@
 //! segment on; once the bucket shows every segment held, what the tenure
 //! holds up to there is dropped, as the landing its owner owed would have
 //! dropped it, [`SWEEP_STEP`] segments under one turn of the store's lock.
+//!
+//! A disk put back from an older copy has the right store id: before an app's
+//! lease is written again it is compared with the store's beat ([`beat`]),
+//! and an older store is set aside ([`NodeStore::set_aside`]).
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -26,6 +30,7 @@ use hyper::{Request, Response, StatusCode};
 use wasmkeep_cluster::takeover::Over;
 use wasmkeep_cluster::witness::{
     ANSWER_WAIT, Answer, BACKLOG_AGE, Disk, Error, Held, STORE_BYTES, Shown, Store, StoreId, Swept,
+    beat::{self, Beat, Older, Said, Says},
     codec::{Message, REQUEST_BYTES},
 };
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
@@ -186,6 +191,22 @@ struct Search {
     unread: bool,
 }
 
+/// The files of the stores' beats, in the data directory, each with its store's
+/// id after this. Not in the store's own directory, where a node of an earlier
+/// version refuses a file that it does not know. By store, so that a store that
+/// is put aside and back by hand finds its own.
+const BEAT: &str = "witness-beat-";
+/// The directory that an older store is set aside in, its id after this.
+const OLDER: &str = "witness-older-";
+/// How long a lease write waits for the beat's file. A disk slower than that
+/// leaves the lease its last number for that write, and never the lease late.
+pub(super) const BEAT_WAIT: Duration = Duration::from_millis(500);
+/// How long after it was opened a store waits for the apps that it knows before it
+/// answers for one of them: the start check of a node that was killed takes 15 s,
+/// for all its apps at once. One that is not served here any more is not waited
+/// for longer than this.
+const HEARD_WAIT: Duration = Duration::from_secs(20);
+
 /// How long an app's start waits for this process to finish closing the
 /// store it opens: closing its files is all that is left by then.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
@@ -193,6 +214,34 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// A disk error of the store: `doing` to `path`, and what the system said.
 fn io(doing: &str, path: &Path) -> impl FnOnce(std::io::Error) -> Error {
     move |e| Error::Disk(format!("{doing} {}: {e}", path.display()))
+}
+
+/// Puts `bytes` in the place of `file`, on disk once this returns.
+fn install(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let temp = parent.join(format!(".{}.pending", name.to_string_lossy()));
+    let mut f = File::create(&temp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    fs::rename(&temp, file)?;
+    File::open(parent)?.sync_all()
+}
+
+/// The stores set aside in `data`, by their directories' names.
+fn set_aside_in(data: &Path) -> std::io::Result<Vec<(PathBuf, StoreId)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(data)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let id = name.to_str().and_then(|n| n.strip_prefix(OLDER));
+        if let Some(id) = id.and_then(|n| n.get(..32)).and_then(beat::unhex) {
+            found.push((entry.path(), id));
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// A path the store cannot have: a bug, not the disk's.
@@ -254,13 +303,21 @@ static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
 /// excludes a second process even when both start over the same directory.
 #[derive(Debug)]
 pub(crate) struct NodeStore {
-    /// The store's id: drawn once, never replaced.
-    id: StoreId,
     /// The data directory it is in.
     data: PathBuf,
     /// The store and what its calls need. Held across a call's fsyncs, so
     /// nothing that only reads a count takes it ([`Shares`]).
     state: Mutex<State>,
+    /// The store's id and its beat (ADR 0046, amendment of 2026-12-27). Taken
+    /// after `state` when both are held, and never across a disk operation.
+    beat: Mutex<Beat>,
+    /// Held by whoever writes the beat's file or replaces the store, across its
+    /// fsyncs. Taken before `state` and `beat`.
+    beating: Mutex<()>,
+    /// The apps that opened the store and whose leases were not compared yet.
+    unheard: std::sync::atomic::AtomicUsize,
+    /// The stores set aside in the data directory as older copies.
+    older: Mutex<Vec<(PathBuf, StoreId)>>,
     /// What the store holds, by app: read by the drain's passes, the
     /// gauges and the runtimes' starts and stops without waiting behind a
     /// call's fsyncs. Taken after `state` when both are held, and never
@@ -318,6 +375,95 @@ impl NodeStore {
         self.shares.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn beat(&self) -> std::sync::MutexGuard<'_, Beat> {
+        self.beat.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether the store answers: every app that opened it, or that it has a number
+    /// for, was compared, or [`HEARD_WAIT`] is over. Once for all.
+    fn settled(&self) -> bool {
+        let mut beat = self.beat();
+        if !beat.settled() {
+            let heard = self.unheard.load(Ordering::Acquire) == 0 && beat.heard_all();
+            if heard || self.opened.elapsed() >= HEARD_WAIT {
+                beat.settle();
+            }
+        }
+        beat.settled()
+    }
+
+    /// The stores set aside that are still in the data directory.
+    fn older(&self) -> Vec<StoreId> {
+        let mut older = self.older.lock().unwrap_or_else(|p| p.into_inner());
+        older.retain(|(path, _)| path.exists());
+        older.iter().map(|(_, id)| *id).collect()
+    }
+
+    /// The store's disk is an older copy: moves it out of the way, whole, and
+    /// opens an empty store with an id of its own in its place, for every app of
+    /// this process. Nothing it holds is used: a takeover that needs it waits, as
+    /// for a disk that was replaced. The caller holds `beating`.
+    ///
+    /// Killed after the move, the node starts with no store, so with a fresh one.
+    fn set_aside(&self, app: &str, older: Older) -> Result<(), Error> {
+        let mut s = self.state();
+        let old = s.store.id();
+        let root = self.data.join("witness");
+        let name = format!("{OLDER}{}", beat::hex(old));
+        let mut aside = self.data.join(&name);
+        let mut n = 1;
+        while aside.exists() {
+            n += 1;
+            aside = self.data.join(format!("{name}-{n}"));
+        }
+        fs::rename(&root, &aside).map_err(io("setting aside", &root))?;
+        let fresh = File::open(&self.data)
+            .and_then(|d| d.sync_all())
+            .map_err(io("syncing", &self.data))
+            .and_then(|()| fresh_store(root.clone(), &s.fsync_ns));
+        let mut store = match fresh {
+            Ok(store) => store,
+            Err(e) => {
+                // As it was, for the next try: what is in its place is what was
+                // just begun there.
+                let _ = fs::remove_dir_all(&root);
+                if fs::rename(&aside, &root).is_err() {
+                    s.store.close();
+                }
+                return Err(e);
+            }
+        };
+        store.follows(&s.store);
+        let id = store.id();
+        let held = s.store.bytes();
+        s.store = store;
+        s.receipts.clear();
+        s.calls.clear();
+        s.quiet.clear();
+        let mut shares = self.shares();
+        shares.used.clear();
+        shares.bytes = 0;
+        drop(shares);
+        self.beat().replaced(id);
+        self.older
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((aside.clone(), old));
+        drop(s);
+        self.changed.notify_waiters();
+        tracing::error!(
+            app = %crate::logging::named(app),
+            store = %beat::hex(old),
+            new_store = %beat::hex(id),
+            lease_beat = older.lease,
+            disk_beat = older.disk,
+            bytes = held,
+            set_aside = %aside.display(),
+            "this node's witness store is an older copy of its disk: its lease says a later change than the disk has. Nothing of it is used: it is set aside, and an empty store is in its place. Actors whose last writes only the right disk has answer 503: put that data directory back, or see docs/cluster-operations.md, \"A witness with an older disk\""
+        );
+        Ok(())
+    }
+
     /// Removes the files of the tenures that are over and hold nothing
     /// (`Store::retire`), one tenure per turn of the store's lock, so a
     /// call waits behind one tenure's removal at most.
@@ -371,6 +517,15 @@ impl NodeStore {
     }
 }
 
+/// Opens the store in `root`, which draws its id if it is new.
+fn fresh_store(root: PathBuf, fsync_ns: &Arc<AtomicU64>) -> Result<Store<RealDisk>, Error> {
+    let disk = RealDisk::open(root, Arc::clone(fsync_ns))?;
+    let mut id = [0; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
+        .map_err(|_| Error::Disk("the system gave no random store id".into()))?;
+    Store::open(disk, StoreId(id), STORE_BYTES)
+}
+
 /// An app's membership lasts as long as its runtime. Orphan bytes remain
 /// charged to the node after its last runtime leaves; the sweep, which
 /// runs in each app's runtime ([`sweep_loop`]), does not reach them.
@@ -378,6 +533,11 @@ impl NodeStore {
 pub(crate) struct Witness {
     node: Arc<NodeStore>,
     app: String,
+    /// Whether this app's lease was compared with the store's beat
+    /// ([`Self::compare`]): no call is answered before.
+    compared: std::sync::atomic::AtomicBool,
+    /// Whether a write of the beat for this app is under way.
+    beats: std::sync::atomic::AtomicBool,
     draining: std::sync::atomic::AtomicBool,
     /// Whether this node is asked to drain: an append is then refused, not
     /// answered "no room" ([`Witness::set_node_draining`]).
@@ -418,7 +578,19 @@ impl Witness {
     /// they are.
     #[cfg(test)]
     pub(crate) fn open(data: &Path, app: &str) -> Result<Self, crate::Error> {
-        Self::open_at(data, app, None)
+        Self::open_compared(data, app, None)
+    }
+
+    /// [`Self::open_at`], for an app whose node had no lease.
+    #[cfg(test)]
+    pub(crate) fn open_compared(
+        data: &Path,
+        app: &str,
+        epoch: Option<&crate::apps::WitnessEpoch>,
+    ) -> Result<Self, crate::Error> {
+        let witness = Self::open_at(data, app, epoch)?;
+        witness.compare(&[]).unwrap();
+        Ok(witness)
     }
 
     /// Opens the store for `app` at `epoch`, the app's identity since it
@@ -435,6 +607,8 @@ impl Witness {
     /// tenures are kept, unless the app was created again since this node
     /// last prepared its local files: it has not served the app since, so
     /// they are the earlier app's.
+    ///
+    /// It answers nothing before [`Self::compare`].
     pub(crate) fn open_at(
         data: &Path,
         app: &str,
@@ -482,11 +656,18 @@ impl Witness {
             Some(node) => node,
             None => {
                 let fsync_ns = Arc::new(AtomicU64::new(0));
-                let disk = RealDisk::open(root.clone(), Arc::clone(&fsync_ns))?;
-                let mut id = [0; 16];
-                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
-                    .map_err(|_| Error::Disk("the system gave no random store id".into()))?;
-                let store = Store::open(disk, StoreId(id), STORE_BYTES)?;
+                let store = fresh_store(root.clone(), &fsync_ns)?;
+                let file = data.join(format!("{BEAT}{}", beat::hex(store.id())));
+                let beat = match fs::read(&file) {
+                    Ok(bytes) => Beat::open(store.id(), Some(&bytes)).map_err(|_| {
+                        Error::Disk(format!("{} is not this store's beat", file.display()))
+                    })?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Beat::open(store.id(), None)?
+                    }
+                    Err(e) => return Err(io("reading", &file)(e)),
+                };
+                let older = set_aside_in(&data).map_err(io("listing", &data))?;
                 for (actor, generation) in store.landings_at_base() {
                     tracing::warn!(actor = %crate::logging::text(actor), generation, "the witness store held a landing at its tenure's base (written by 0.12.0): tolerated, nothing is lost");
                 }
@@ -498,8 +679,11 @@ impl Witness {
                 let over = store.retirable();
                 let closed = Arc::new(Closed::default());
                 let node = Arc::new(NodeStore {
-                    id: store.id(),
                     data: data.clone(),
+                    beat: Mutex::new(beat),
+                    beating: Mutex::new(()),
+                    unheard: std::sync::atomic::AtomicUsize::new(0),
+                    older: Mutex::new(older),
                     shares: Mutex::new(Shares {
                         apps: BTreeMap::new(),
                         used,
@@ -532,9 +716,12 @@ impl Witness {
             }
         };
         *node.shares().apps.entry(app.to_owned()).or_default() += 1;
+        node.unheard.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
             node,
             app: app.to_owned(),
+            compared: std::sync::atomic::AtomicBool::new(false),
+            beats: std::sync::atomic::AtomicBool::new(false),
             draining: std::sync::atomic::AtomicBool::new(false),
             node_draining: std::sync::atomic::AtomicBool::new(false),
             drain_waits: Mutex::new(None),
@@ -546,8 +733,84 @@ impl Witness {
         })
     }
 
+    /// The store's id now: another one once it was set aside.
     pub(crate) fn id(&self) -> StoreId {
-        self.node.id
+        self.node.beat().store()
+    }
+
+    /// Compares what this node's lease of the app says (`lease`: the numbers of
+    /// every store it names) with the store's beat, before that lease is written
+    /// again. A store that is an older copy is set aside, for every app of this
+    /// process. It answered none of them yet, unless this one is very late
+    /// ([`HEARD_WAIT`]). Those lost nothing by its answers: their own leases said no
+    /// more than its disk has.
+    pub(crate) fn compare(&self, lease: &[Said]) -> Result<(), Error> {
+        let _one = self.node.beating.lock().unwrap_or_else(|p| p.into_inner());
+        let found = self.node.beat().compare(&self.app, lease);
+        if let Err(older) = found {
+            self.node.set_aside(&self.app, older)?;
+        }
+        self.node.beat().compared(&self.app, lease);
+        if !self.compared.swap(true, Ordering::AcqRel) {
+            self.node.unheard.fetch_sub(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// Whether the store answers for this app: [`Self::compare`] was done, and the
+    /// other apps were waited for ([`NodeStore::settled`]).
+    fn answers(&self) -> bool {
+        self.compared.load(Ordering::Acquire) && self.node.settled()
+    }
+
+    /// Before this node's lease of the app is written: the store's number raised
+    /// on disk if the store changed since the last one, for [`Self::says`]. Not
+    /// waited for longer than [`BEAT_WAIT`].
+    pub(crate) async fn beat(self: &Arc<Self>) {
+        // The one before still waits for the disk: this one would too.
+        if self.beats.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let witness = Arc::clone(self);
+        let written = tokio::task::spawn_blocking(move || {
+            witness.raise();
+            witness.beats.store(false, Ordering::Release);
+        });
+        let _ = tokio::time::timeout(BEAT_WAIT, written).await;
+    }
+
+    fn raise(&self) {
+        if !self.answers() {
+            return;
+        }
+        let _one = self.node.beating.lock().unwrap_or_else(|p| p.into_inner());
+        let (store, raised) = {
+            let mut beat = self.node.beat();
+            (beat.store(), beat.raise(&self.app))
+        };
+        let Some(raised) = raised else {
+            return;
+        };
+        let file = self.node.data.join(format!("{BEAT}{}", beat::hex(store)));
+        match install(&file, &raised.bytes) {
+            Ok(()) => self.node.beat().written(raised),
+            Err(error) => {
+                self.node.beat().failed(raised);
+                let app: Arc<str> = Arc::from(self.app.as_str());
+                if self.node.failed.allow(&app, "beat") {
+                    tracing::warn!(app = %crate::logging::named(&self.app), file = %file.display(), %error, "the number of this node's witness store could not be written: the lease goes on without the last changes, and until it can be, an older copy of this disk may not be told from it (one line a minute)");
+                }
+            }
+        }
+    }
+
+    /// What this node's lease of the app says of the store, as of now.
+    pub(crate) fn says(&self) -> (StoreId, Says) {
+        let beat = self.node.beat();
+        let (store, says) = (beat.store(), beat.says(&self.app));
+        drop(beat);
+        let older = self.node.older();
+        (store, Says { older, ..says })
     }
 
     /// Holds one segment of `actor` at `generation`, as an owner's append
@@ -608,21 +871,10 @@ impl Witness {
         // next start under a recorded epoch removes them again.
         let parent = file.parent().ok_or_else(|| odd(&file))?;
         fs::create_dir_all(parent).map_err(io("creating", parent))?;
-        let name = file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| odd(&file))?;
-        let temp = parent.join(format!(".{name}.pending"));
         let sync = |dir: &Path| File::open(dir).and_then(|d| d.sync_all());
-        let written = File::create(&temp)
-            .and_then(|mut f| {
-                f.write_all(epoch.epoch.as_bytes())
-                    .and_then(|()| f.sync_all())
-            })
-            .and_then(|()| fs::rename(&temp, &file))
-            // The file's directory, and the ones this may have created,
-            // into the data directory.
-            .and_then(|()| sync(parent))
+        let written = install(&file, epoch.epoch.as_bytes())
+            // And the directories this may have created, into the data
+            // directory.
             .and_then(|()| sync(&dir))
             .and_then(|()| sync(&data));
         written.map_err(io("recording the app's epoch in", &file))?;
@@ -813,6 +1065,11 @@ impl Witness {
         auth: Option<(&Cluster, &Signed)>,
     ) -> Result<Message, StatusCode> {
         use crate::metrics::{WitnessAnswer, witness_answered};
+        // Not known yet whether its disk is an older copy: no answer, which every
+        // caller takes for a node that is not there yet.
+        if !self.answers() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let call = call_of(&message);
         let called = match &call {
             Some(crate::metrics::WitnessCall::Append) => "append",
@@ -952,6 +1209,8 @@ impl Witness {
         }
         let fsync = s.fsync_ns.swap(0, Ordering::Relaxed);
         if fsync > 0 {
+            // On disk, and not answered yet.
+            self.node.beat().moved(&self.app);
             crate::metrics::METRICS
                 .witness_fsync_seconds
                 .observe(Duration::from_nanos(fsync));
@@ -1582,7 +1841,9 @@ pub(crate) async fn sweep_loop(witness: std::sync::Weak<Witness>, cluster: Weak<
         let (Some(witness), Some(cluster)) = (witness.upgrade(), cluster.upgrade()) else {
             return;
         };
-        witness.sweep_pass(&cluster, age).await;
+        if witness.answers() {
+            witness.sweep_pass(&cluster, age).await;
+        }
     }
 }
 
@@ -1661,6 +1922,9 @@ impl Shares {
 
 impl Drop for Witness {
     fn drop(&mut self) {
+        if !*self.compared.get_mut() {
+            self.node.unheard.fetch_sub(1, Ordering::AcqRel);
+        }
         let mut s = self.node.shares();
         if let Some(count) = s.apps.get_mut(&self.app) {
             *count -= 1;
@@ -1725,6 +1989,13 @@ pub(crate) fn gauges() -> (usize, usize) {
             .sum::<usize>();
     }
     total
+}
+
+/// The stores set aside as older copies in this process's data directories.
+pub(crate) fn older_stores() -> usize {
+    let stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
+    let nodes = stores.values().filter_map(|(node, _)| node.upgrade());
+    nodes.map(|node| node.older().len()).sum()
 }
 
 /// Each served app's part and usage, using the same units as uploads.
@@ -1903,8 +2174,54 @@ impl Cluster {
     }
 
     pub(crate) fn witness_started(&self, witness: &Arc<Witness>) {
-        self.membership.set_witness_store(witness.id());
         self.set_local_witness(witness);
+        // The last one said, once the runtime let its store go: the release is
+        // written after that.
+        let last = Mutex::new((witness.id(), Says::default()));
+        let witness = Arc::downgrade(witness);
+        self.membership.set_witness_source(Box::new(move || {
+            let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(witness) = witness.upgrade() {
+                *last = witness.says();
+            }
+            (Some(last.0), last.1.clone())
+        }));
+    }
+
+    /// Before each write of this node's lease: [`Witness::beat`].
+    pub(super) async fn witness_beat(&self) {
+        if let Some(witness) = self.local_witness() {
+            witness.beat().await;
+        }
+    }
+
+    /// Before the first write of this node's lease: what the lease that is there
+    /// says of the store, compared with it ([`Witness::compare`]). A node that
+    /// opens no store keeps those words in its lease, for the day it does.
+    pub(super) async fn compare_witness(&self) -> Result<(), String> {
+        let said = self
+            .witness_said
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(witness) = self.local_witness() else {
+            let says = Says {
+                past: said,
+                ..Says::default()
+            };
+            self.membership
+                .set_witness_source(Box::new(move || (None, says.clone())));
+            return Ok(());
+        };
+        let compared = tokio::task::spawn_blocking(move || witness.compare(&said)).await;
+        match compared {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!(
+                "this node's witness store is an older copy of its disk, and could not be set \
+                 aside: {e}"
+            )),
+            Err(e) => Err(format!("comparing the witness store with the lease: {e}")),
+        }
     }
 
     pub(crate) fn witness_enabled(&self) -> bool {

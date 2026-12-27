@@ -619,6 +619,9 @@ pub(crate) struct Cluster {
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
+    /// What the lease that this start replaces says of the node's witness stores,
+    /// as the start check read it last ([`Self::compare_witness`]).
+    witness_said: std::sync::Mutex<Vec<wasmkeep_cluster::witness::beat::Said>>,
     /// The last restore of the whole app, as read at the start: none ends
     /// while a node of the app runs.
     pub(crate) restored_to: std::sync::OnceLock<wasmkeep_cluster::restored_to::RestoredTo>,
@@ -1325,6 +1328,7 @@ impl Cluster {
             .with_report(report_owners_event),
             witness_gate: Mutex::new(None),
             local_witness: std::sync::OnceLock::new(),
+            witness_said: std::sync::Mutex::default(),
             restored_to: std::sync::OnceLock::new(),
             #[cfg(test)]
             witness_sent: Mutex::default(),

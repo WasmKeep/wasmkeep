@@ -97,7 +97,9 @@ async fn waits(t: &Trio, node: &str) {
 }
 
 /// Copied while it runs, more writes acknowledged, the owner and the witness
-/// dead, the copy put back: nothing is served without those writes.
+/// dead, the copy put back: nothing is served without those writes. Put back a
+/// second time, over the lease that names the store which took its place: the same.
+/// The right disk then brings them all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_witness_put_back_from_an_older_copy_answers_nothing() {
     if !over_tls() {
@@ -115,11 +117,30 @@ async fn a_witness_put_back_from_an_older_copy_answers_nothing() {
     lease_written(&t, witness).await;
 
     kill_all(&mut t).await;
+    let right = tempfile::tempdir().unwrap();
+    copy(&data, right.path());
     put_back(copied.path(), &data);
     t.start_anew(witness).await;
     t.start_anew(other).await;
     waits(&t, other).await;
     assert_eq!(set_aside(&data).len(), 1);
+    let named = lease(&t, witness).await;
+    assert_eq!(named.witness_says.older.len(), 1, "{named:?}");
+    let page = metrics_page().await;
+    assert_eq!(value(&page, "wasmkeep_witness_older_stores"), 1);
+    assert_eq!(logged(&["is an older copy of its disk"]).len(), 1);
+
+    t.cut_and_stop(&[witness]).await;
+    put_back(copied.path(), &data);
+    t.start_anew(witness).await;
+    waits(&t, other).await;
+    assert_eq!(set_aside(&data).len(), 1);
+
+    t.cut_and_stop(&[witness]).await;
+    put_back(right.path(), &data);
+    t.start_anew(witness).await;
+    assert_eq!(served(&t, other).await.body.trim(), "4");
+    assert_eq!(set_aside(&data), Vec::<String>::new());
 }
 
 /// The same disk, not a copy: every write is served, and nothing set aside.

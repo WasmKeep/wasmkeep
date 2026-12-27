@@ -41,6 +41,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[path = "witness/beat.rs"]
+pub mod beat;
 #[path = "witness/codec.rs"]
 pub mod codec;
 
@@ -481,6 +483,17 @@ impl<D: Disk> Store<D> {
     #[cfg(test)]
     pub fn mutate(&mut self, mutation: Mutation) {
         self.mutation = mutation;
+    }
+
+    /// Takes the place of `before` in a process that goes on: no tenure of this
+    /// store is taken for one that a sweep knows of that one.
+    pub fn follows(&mut self, before: &Self) {
+        self.serials = self.serials.max(before.serials);
+    }
+
+    /// Refuses all work from now on: its directory is not where it was.
+    pub fn close(&mut self) {
+        self.poisoned = true;
     }
 
     pub fn id(&self) -> StoreId {

@@ -777,6 +777,65 @@ then the name is unknown again, as on a single node.
 A delete cannot be undone, except from a bucket that keeps old
 versions ([backup and restore](deploy/backup-and-restore.md)).
 
+## A witness with an older disk
+
+You are here because of the alert `WasmKeepWitnessDiskOlder`, a line of `wasmkeep
+cluster status`, or this one in a node's log: `this node's witness store is an older
+copy of its disk`.
+
+**What happened.** The node was started from an older copy of its data directory, for
+example because its machine was put back from a snapshot. The witness store in it
+lacks what the node had promised to hold since. The node saw this before it answered
+anybody: its lease in the bucket says a later number than its disk has. It moved the
+store to `witness-older-<id>` in the data directory, whole, and started an empty one.
+
+**What is lost.** So far nothing. Most actors do not notice: their writes are in the
+bucket. Only an actor whose own node also stopped, uncleanly, with its last writes
+not yet in the bucket, needs the right disk. It answers 503 and is not served without
+them.
+
+**What to do.**
+
+1. Ask which actors wait: `wasmkeep cluster verify --bucket s3://acme-wasmkeep/prod`.
+   Look again some minutes later: an actor that nobody asked for shows once its own
+   node was given up.
+2. **None waits:** nothing was lost. Go to step 5.
+3. **Some wait, and the right disk still exists,** or a later copy: stop the node, put
+   that data directory back as a whole, and start the node. The right one is
+   recognised, and the writes come into the bucket by themselves. One that is still too
+   old is set aside as well. If the disk you know to be right is set aside, one app of
+   the node started more than 20 s after the others, and those had writes held on the
+   older copy meanwhile: neither disk has everything. Accept the loss of the waiting
+   actors of the app that the log line names, run `wasmkeep cluster forget` for its node
+   id with the node stopped, put the right disk back again and start.
+4. **The right disk is gone for good:** the last acknowledged writes of those actors
+   are lost. Read [the next section](#an-actor-that-waits-for-its-witness) first: the
+   actor's own node may still have them. Then give them up with `wasmkeep actor
+   accept-loss`.
+5. Remove the folder `witness-older-<id>`. WasmKeep never reads it, and it ends the
+   alert. Before that it is the one place that may show what an actor had written up
+   to the copy.
+
+**What the node cannot see:**
+
+- **the last two seconds.** The number goes out with the node's lease, every 2 s. If
+  the actor's node and the witness both died before the first lease after a write, a
+  copy that lacks only such writes, however old it is, passes for the right disk. A
+  lease write that takes long, or fails, makes that time longer by as much. So does a
+  node that dies again right after its start, before its store answers;
+- **a copy whose lease says nothing:** from before the node's first start with 0.25, or
+  after the node ran an earlier version in between. That version drops the number;
+- **`witness/` alone put back,** beside a newer `witness-beat-<id>`. Always put the data
+  directory back as a whole. A copy made file by file while the node runs has the
+  same weakness for the time that the copying took;
+- **a machine whose memory was put back too.** Its process goes on as if nothing had
+  happened, for up to 8 s, until it finds its lease gone;
+- **a lease that is gone:** removed by hand, or with `wasmkeep cluster forget`. That
+  command refuses while an actor waits for the node.
+
+Restoring the machine of a node is never needed: start it with an empty data
+directory. Everything but the last seconds of `peer-held` writes is in the bucket.
+
 ## An actor that waits for its witness
 
 A class whose writes are acknowledged once a second node holds them
@@ -826,13 +885,12 @@ with copies left, and when it stops with them. If you have to stop it now:
 - **the witness is lost for good, and the bucket does not answer:** only this process has the
   writes. If you stop it they are lost, and the actors wait until you accept that.
 
-**Not from an older copy of its disk.** A machine put back from a snapshot or
-a backup of the whole machine has an older store under the same id, and nothing
-tells it from the right one: it would answer without the newest writes, and they
-would be gone without a word. Remove `witness/` from its data directory before
-you start such a node. It is then a new store, and the wait goes on until you
-decide. From 0.19.1 there is no time to do it afterwards: the node takes such
-actors by itself within a minute of its start, where before only a call did.
+**Not from an older copy of its disk.** A machine put back from a snapshot or a
+backup lacks the newest writes. From 0.25 the node finds that out at its start and
+the actors go on waiting: see [A witness with an older
+disk](#a-witness-with-an-older-disk). Up to 0.24 nothing tells the copy from the
+right disk, and those writes would be gone without a word: with these versions
+remove `witness/` from the data directory before you start such a node.
 
 If that node is lost for good, together with the owner it witnessed,
 the writes acknowledged on it and not yet in the bucket are gone (at most

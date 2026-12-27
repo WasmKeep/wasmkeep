@@ -411,7 +411,7 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(exprs.matches("- alert: ").count(), 12, "{exprs}");
+    assert_eq!(exprs.matches("- alert: ").count(), 13, "{exprs}");
     // A fresh node's page: the rules' series are there from the start,
     // except those keyed by class, which a class's first event adds.
     let m = Metrics::seeded();

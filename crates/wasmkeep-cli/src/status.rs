@@ -858,6 +858,10 @@ impl Report {
                 app.name, app.stuck
             ));
         }
+        // ADR 0046, amendment of 2026-12-27.
+        for n in &self.nodes {
+            out.extend(wasmkeep_cli::waiting::older_stores(&n.info));
+        }
         for id in &self.unfinished_forgets {
             out.push(format!(
                 "{id}: forget did not finish; run `wasmkeep cluster forget {id}` (no node \
@@ -1015,6 +1019,10 @@ impl Report {
                     // Line 11's capability words, in the order a node
                     // writes them.
                     "words": n.info.capabilities().collect::<Vec<_>>(),
+                    // ADR 0046: the witness stores it set aside as older
+                    // copies of its disk, by id.
+                    "witness_older": n.info.witness_says.older.iter()
+                        .map(|id| wasmkeep_cluster::witness::beat::hex(*id)).collect::<Vec<_>>(),
                     // Line 9, while live; null otherwise, or from a
                     // version without it.
                     "state": n.state().map(DrainState::as_str),
@@ -1666,6 +1674,69 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// ADR 0046: a node that set its witness store aside as an older copy says so
+    /// until the folder is gone, and an actor that waits for that store is told
+    /// why the node does not answer for it.
+    #[test]
+    fn an_older_witness_store_is_shown_with_what_to_do() {
+        use wasmkeep_cli::waiting::Heard;
+        use wasmkeep_cluster::witness::{StoreId, beat};
+        let body = |older: Vec<StoreId>| {
+            let m = Membership::new(
+                ObjectStoreBucket::new(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>, "demo"),
+                At(Arc::new(AtomicU64::new(NOW))),
+                "b",
+                "http://b:8080",
+                9_000,
+                1_000,
+            )
+            .unwrap()
+            .with_app("acme/shop");
+            m.set_witness_source(Box::new(move || {
+                let says = beat::Says {
+                    beat: Some(3),
+                    older: older.clone(),
+                    ..beat::Says::default()
+                };
+                (Some(StoreId([2; 16])), says)
+            }));
+            wasmkeep_cluster::node_lease::NodeLeaseObject {
+                state: NodeState::Live,
+                instance: Some("i-b".into()),
+                written_at_ms: NOW,
+            }
+            .encode_with(&m.lease_payload())
+        };
+        let id = StoreId([0xab; 16]);
+        let node = wasmkeep_cluster::recorded_head::NodeName::new("b").unwrap();
+        let awaited = wasmkeep_cluster::takeover::Awaited {
+            node,
+            store: wasmkeep_cluster::recorded_head::StoreId(id.0),
+            generation: 1,
+        };
+        for older in [true, false] {
+            let body = body(if older { vec![id] } else { Vec::new() });
+            assert_eq!(
+                Heard::of(Some(&body), &awaited, NOW),
+                Heard::Replaced { older }
+            );
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            block_on(async {
+                let at = StorePath::from("demo/nodes/b");
+                store.put(&at, PutPayload::from(body)).await.unwrap();
+            });
+            let r = report(store);
+            let folder = format!("witness-older-{}", "ab".repeat(16));
+            assert_eq!(r.to_text().contains(&folder), older, "{}", r.to_text());
+            let ids = if older {
+                json!(["ab".repeat(16)])
+            } else {
+                json!([])
+            };
+            assert_eq!(r.to_json()["nodes"][0]["witness_older"], ids);
+        }
     }
 
     /// ADR 0055, section 11: a line per binding with a total, each live

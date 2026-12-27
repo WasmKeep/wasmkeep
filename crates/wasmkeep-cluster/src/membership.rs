@@ -21,6 +21,7 @@
 use crate::lease::{BucketError, Clock};
 use crate::node_lease::{NodeLeaseObject, NodeState};
 use crate::sealed_state::SealedState;
+use crate::witness::beat::{self, Says};
 
 /// Listing heartbeats (and, in tests, writing them unconditionally).
 #[allow(async_fn_in_trait)]
@@ -118,6 +119,10 @@ pub struct NodeInfo {
     pub pool_claims: std::collections::BTreeMap<String, u32>,
     /// Durable store identity, independent of the capability gate.
     pub witness_store: Option<crate::witness::StoreId>,
+    /// What tells an older copy of that store from it (heartbeat line 11,
+    /// `witness-beat`, `witness-past`, `witness-older`; ADR 0046, amendment of
+    /// 2026-12-27). Empty from nodes that predate it.
+    pub witness_says: Says,
     /// It has tracing on, so every hop it sends carries a `traceparent` it
     /// set itself, or none (heartbeat line 11, `traces`, ADR 0044, section
     /// 4): only such a sender's sampled flag is followed. `false` from
@@ -430,6 +435,7 @@ impl NodeInfo {
             can_wasi3: words.can_wasi3,
             pool_claims: words.pool_claims,
             witness_store: words.witness_store,
+            witness_says: words.witness_says,
             can_trace: words.can_trace,
             process: words.process,
             instance: lease.instance,
@@ -443,9 +449,9 @@ impl NodeInfo {
 impl NodeInfo {
     fn store_word(&self, mut words: Vec<String>) -> Vec<String> {
         if let Some(id) = self.witness_store {
-            let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
-            words.push(format!("witness-store={hex}"));
+            words.push(format!("witness-store={}", beat::hex(id)));
         }
+        words.extend(self.witness_says.words());
         words
     }
 
@@ -498,21 +504,10 @@ impl NodeInfo {
             can_witness: words.contains(&"witness"),
             can_wasi3: words.contains(&"wasi3"),
             pool_claims: crate::pool_total::claims(words.iter().copied()),
-            witness_store: words.iter().find_map(|w| {
-                let value = w.strip_prefix("witness-store=")?;
-                if value.len() != 32
-                    || !value
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return None;
-                }
-                let mut id = [0; 16];
-                for (i, byte) in id.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).ok()?;
-                }
-                Some(crate::witness::StoreId(id))
-            }),
+            witness_store: words
+                .iter()
+                .find_map(|w| beat::unhex(w.strip_prefix("witness-store=")?)),
+            witness_says: Says::of(words.iter().copied()),
             can_trace: words.contains(&"traces"),
             process: words.iter().find_map(|w| {
                 let id = w.strip_prefix("process=")?;
@@ -604,6 +599,19 @@ impl std::fmt::Debug for SealedFn {
     }
 }
 
+/// Reads, as a heartbeat is built, the id of the node's witness store and what
+/// is said of its disk ([`Membership::set_witness_source`]). The two of one moment.
+pub type WitnessSource = Box<dyn Fn() -> (Option<crate::witness::StoreId>, Says) + Send + Sync>;
+
+/// A [`WitnessSource`], printable.
+struct WitnessFn(WitnessSource);
+
+impl std::fmt::Debug for WitnessFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WitnessFn")
+    }
+}
+
 /// Heartbeats for one node, and the view of the others.
 #[derive(Debug)]
 pub struct Membership<D, C> {
@@ -637,7 +645,7 @@ pub struct Membership<D, C> {
     wasi3: bool,
     /// Published on line 11 as `traces` (ADR 0044, section 4).
     traces: bool,
-    witness_store: std::sync::OnceLock<crate::witness::StoreId>,
+    witness_source: std::sync::OnceLock<WitnessFn>,
     witness: std::sync::atomic::AtomicBool,
     /// Published on line 11 as `pool:<binding>=<claim>` (ADR 0055), with
     /// the number of the last change ([`Self::set_pool_claims`]).
@@ -679,16 +687,18 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             load_moves: false,
             wasi3: false,
             traces: false,
-            witness_store: std::sync::OnceLock::new(),
+            witness_source: std::sync::OnceLock::new(),
             witness: std::sync::atomic::AtomicBool::new(false),
             ttl_ms,
             max_skew_ms,
         })
     }
 
-    /// Publish the store identity without announcing the witness capability.
-    pub fn set_witness_store(&self, id: crate::witness::StoreId) {
-        let _ = self.witness_store.set(id);
+    /// Reads from `source`, as each heartbeat is built, the store's identity and
+    /// what is said of its disk: the store can be replaced while the node runs.
+    /// It does not announce the witness capability. The first source set stays.
+    pub fn set_witness_source(&self, source: WitnessSource) {
+        let _ = self.witness_source.set(WitnessFn(source));
     }
 
     /// Whether this node announces the witness capability.
@@ -894,6 +904,8 @@ impl<D: Directory, C: Clock> Membership<D, C> {
         let load = self.load_now();
         let sealed = self.sealed_source.get().map(|source| (source.0)());
         let (can_sealed_state, sealed_state) = sealed.unwrap_or_default();
+        let witness = self.witness_source.get().map(|source| (source.0)());
+        let (witness_store, witness_says) = witness.unwrap_or_default();
         NodeInfo {
             id: self.id.clone(),
             address: self.address.clone(),
@@ -911,7 +923,8 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_witness: self.witness_enabled(),
             can_wasi3: self.wasi3,
             pool_claims: self.pool_claims(),
-            witness_store: self.witness_store.get().copied(),
+            witness_store,
+            witness_says,
             can_trace: self.traces,
             process: self.process.clone(),
             instance: self.instance.clone(),

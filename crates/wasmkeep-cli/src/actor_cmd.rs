@@ -899,7 +899,11 @@ impl Leases {
                  next request for an actor brings them back, and a node of 0.19.1 does so by \
                  itself within some minutes."
             )),
-            Heard::Replaced => Some(format!(
+            Heard::Replaced { older: true } => Some(format!(
+                "{name} is live, but was started from an older copy of its disk. If the right one \
+                 still exists, put it back instead: it has these writes."
+            )),
+            Heard::Replaced { older: false } => Some(format!(
                 "{name} is live with another store: it started without its old data directory."
             )),
             Heard::Gone { written_at_ms, .. } => Some(format!(

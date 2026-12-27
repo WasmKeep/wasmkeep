@@ -223,6 +223,17 @@ pub(super) fn render_page(
         "wasmkeep_witness_owed_oldest_seconds {}",
         super::witness_owed_oldest()
     );
+    head(
+        &mut out,
+        "wasmkeep_witness_older_stores",
+        "gauge",
+        "Witness stores that this node found to be older copies of its disk and set aside, while their folders are in its data directory.",
+    );
+    let _ = writeln!(
+        out,
+        "wasmkeep_witness_older_stores {}",
+        crate::cluster::witness::older_stores()
+    );
     counter(
         &mut out,
         "wasmkeep_witness_swept_bytes_total",

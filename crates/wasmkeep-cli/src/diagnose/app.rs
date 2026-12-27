@@ -173,6 +173,11 @@ impl App<'_> {
         {
             warned.push(format!("not ready to be encrypted: {blocked}"));
         }
+        warned.extend(
+            readers
+                .live()
+                .filter_map(wasmkeep_cli::waiting::older_stores),
+        );
         if live == 0 {
             warned.push("none is live, so none was asked".into());
         }

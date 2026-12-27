@@ -101,6 +101,11 @@ impl Cluster {
         let _ = self.local_witness.set(Arc::downgrade(witness));
     }
 
+    /// This node's own witness store for its app, while its runtime has it.
+    pub(super) fn local_witness(&self) -> Option<Arc<super::witness::Witness>> {
+        self.local_witness.get().and_then(Weak::upgrade)
+    }
+
     /// One witness call to `node`, answered within `wait`: the answer, or
     /// why there is none.
     ///
@@ -152,9 +157,7 @@ impl Cluster {
         let body = message.encode().map_err(|e| format!("encoding: {e:?}"))?;
         if node == self.node_id {
             let witness = self
-                .local_witness
-                .get()
-                .and_then(Weak::upgrade)
+                .local_witness()
                 .ok_or("this node's witness store is not open")?;
             return tokio::time::timeout(
                 wait,

@@ -18,8 +18,11 @@ pub enum Heard {
         by_itself: bool,
     },
     /// It is live, with another store than the one the actor waits for: it came
-    /// back without its data directory.
-    Replaced,
+    /// back without its data directory, or with an older copy of it.
+    Replaced {
+        /// The store the actor waits for is set aside there as an older copy.
+        older: bool,
+    },
     /// It is not. When it last wrote its lease (Unix ms), if the lease says:
     /// one that a fence wrote has the fence's date.
     Gone {
@@ -49,7 +52,12 @@ impl Heard {
             let node = NodeInfo::decode(body);
             let store = node.as_ref().and_then(|node| node.witness_store);
             return match store {
-                Some(store) if store.0 != awaited.store.0 => Self::Replaced,
+                Some(store) if store.0 != awaited.store.0 => Self::Replaced {
+                    older: node.is_some_and(|node| {
+                        let older = &node.witness_says.older;
+                        older.iter().any(|id| id.0 == awaited.store.0)
+                    }),
+                },
                 _ => Self::Live {
                     by_itself: node.is_some_and(|node| brings_home(&node.version)),
                 },
@@ -70,6 +78,32 @@ fn brings_home(version: &str) -> bool {
         .map_while(|part| part.parse::<u64>().ok());
     let mut next = || parts.next().unwrap_or(0);
     (next(), next(), next()) >= (0, 19, 1)
+}
+
+/// What an operator is told of a node that set witness stores aside as older
+/// copies of its disk; `None` if it has none.
+pub fn older_stores(node: &NodeInfo) -> Option<String> {
+    let folders: Vec<String> = node
+        .witness_says
+        .older
+        .iter()
+        .map(|id| {
+            format!(
+                "witness-older-{}",
+                wasmkeep_cluster::witness::beat::hex(*id)
+            )
+        })
+        .collect();
+    (!folders.is_empty()).then(|| {
+        format!(
+            "{} was started from an older copy of its disk. Its witness store was set aside in its \
+             data directory ({}) and answers nothing: actors whose last writes only the right disk \
+             has answer 503. `wasmkeep cluster verify` names them. Put the right data directory \
+             back, or accept the loss; then remove the folder",
+            node.id,
+            folders.join(", ")
+        )
+    })
 }
 
 /// Whether a node whose lease says `lease` is live at `now_ms`.
@@ -126,7 +160,7 @@ impl Waiting {
     pub fn down(&self) -> Option<bool> {
         match self.witness {
             Heard::Live { .. } => Some(false),
-            Heard::Replaced | Heard::Gone { .. } | Heard::Absent => Some(true),
+            Heard::Replaced { .. } | Heard::Gone { .. } | Heard::Absent => Some(true),
             Heard::Unknown => None,
         }
     }
@@ -167,7 +201,11 @@ impl Waiting {
                     self.actor
                 );
             }
-            Heard::Replaced => format!(
+            Heard::Replaced { older: true } => format!(
+                "{node} is live, but was started from an older copy of its disk, which does not \
+                 have them: that store is set aside on it"
+            ),
+            Heard::Replaced { older: false } => format!(
                 "{node} is live, with another witness store: it started without its old data \
                  directory"
             ),
@@ -194,7 +232,7 @@ impl Waiting {
     /// For scripts.
     pub fn to_json(&self) -> Value {
         let (live, written) = match &self.witness {
-            Heard::Live { .. } | Heard::Replaced => (Some(true), None),
+            Heard::Live { .. } | Heard::Replaced { .. } => (Some(true), None),
             Heard::Gone { written_at_ms, .. } => (Some(false), Some(*written_at_ms)),
             Heard::Absent => (Some(false), None),
             Heard::Unknown => (None, None),
@@ -207,7 +245,8 @@ impl Waiting {
             "generation": self.awaited.generation,
             "witness_live": live,
             "comes_home": self.comes_home(),
-            "witness_store_replaced": self.witness == Heard::Replaced,
+            "witness_store_replaced": matches!(self.witness, Heard::Replaced { .. }),
+            "witness_store_older_copy": self.witness == Heard::Replaced { older: true },
             "witness_lease_written_ms": written,
         })
     }
