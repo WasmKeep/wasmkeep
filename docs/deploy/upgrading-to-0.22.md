@@ -3,6 +3,10 @@
 This page covers the upgrade from 0.21 to 0.22. The previous page is
 [upgrading to 0.21](upgrading-to-0.21.md).
 
+**First finalize at 0.21, then 0.22, one node at a time** ([the order](#the-order)). A node of 0.22 does not start for an
+app whose upgrade floor is still 0.20, nor beside a node of 0.20. Nothing in the bucket changes its form, unless you
+encrypt an app.
+
 **New: an app's state can be encrypted in the bucket,** and it is off until you turn it on.
 [What to know before](#encrypting-an-apps-state). The upgrade alone encrypts nothing. A node looks from now on whether its app is encrypted: if its credentials may not
 read `formats/TENANT/APP/state-keys/` it logs a warning, and serves the app as before.
@@ -17,6 +21,50 @@ component that you deployed runs on as it is, on nodes of 0.22 too.
 | [Some old names](#old-names) in TypeScript, Go, C and Zig | The name that every SDK has stays | You use one |
 
 **What does not change:** the clients stay as they are.
+
+## The order
+
+1. **Finalize every app at 0.21,** with the `wasmkeep` of 0.21, once every node runs it:
+
+   ```bash
+   wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX         # says what it would do
+   wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
+   ```
+
+2. **Ask the new command, before you install 0.22 on a node.** On any machine that has the `wasmkeep` of 0.22:
+
+   ```bash
+   wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX
+   ```
+
+   It only reads. Each app says `floor: 0.21`. One that says `floor: 0.20` was not finalized: no node of 0.22 starts
+   for it.
+3. **Make a backup** ([back up and restore](backup-and-restore.md)).
+4. **Move one node at a time.** For each:
+
+   ```bash
+   wasmkeep cluster drain node-b --bucket s3://BUCKET/PREFIX
+   wasmkeep cluster status --bucket s3://BUCKET/PREFIX     # until node-b is `drained`
+   # stop node-b cleanly, install 0.22
+   wasmkeep cluster undrain node-b --bucket s3://BUCKET/PREFIX
+   # start node-b, and look at each of its apps before the next node
+   ```
+
+5. **Upgrade `wasmkeep` on every other machine** that runs it: backup jobs, deploys, operators.
+6. **Finalize again,** with the `wasmkeep` of 0.22, when every node runs 0.22 and you will not go back.
+7. **Only then encrypt an app,** if you want to. `state seal` refuses before that.
+
+While both versions run, both serve, an actor moves from one to the other, and deploys work with the command of either.
+No actor is moved to even out the load until every node has one version.
+
+| From this moment | You cannot | You still can |
+| --- | --- | --- |
+| An app is finalized at 0.21 (step 1) | Start a node of 0.20 for it | Stay on 0.21 for as long as you want |
+| A node runs 0.22 (step 4) | Nothing is lost by that alone | Put that node back to 0.21, the same way, one node at a time |
+| An app is created by 0.22 while no node of 0.21 is live under the prefix | Serve **that app** with 0.21: it begins finalized at 0.22 | Put the nodes back for every other app |
+| An app is finalized at 0.22 (step 6) | Start a node of 0.21 for it | Restore a backup from before into another prefix, and serve that with 0.21 |
+
+So create no app between steps 4 and 6 with every node of 0.21 stopped, if you may still go back.
 
 ## Encrypting an app's state
 
@@ -84,3 +132,10 @@ for a restore, those in TypeScript among them: call the operator from your app
 | Zig | `kv.MapClient.answered`, `withDirectoryClass` | `lastAnswered`, `directoryClass` |
 
 **Look for `changed` yourself in JavaScript:** without the type checker it reads as `undefined`, and nothing fails.
+
+## What of this was run
+
+**With the binaries,** the published 0.21.1 and a build of 0.22 before its release, three nodes on one machine and an S3
+server for tests: each node moved to 0.22 while clients read, wrote and stayed connected; one put back to 0.21.1 and
+moved again; deploys and secrets by the commands of both; the finalize, which refuses beside a node of 0.21.1; after it a
+node of 0.21.1 is refused, and so is one of 0.20.2.
