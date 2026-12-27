@@ -77,6 +77,65 @@ pub enum Move {
     Fail(String),
 }
 
+impl Next {
+    pub fn new(name: impl Into<String>, input: impl Into<Vec<u8>>) -> Self {
+        Self {
+            name: name.into(),
+            input: input.into(),
+        }
+    }
+}
+
+impl Move {
+    pub fn next(result: impl Into<Vec<u8>>, next: Next) -> Self {
+        Self::Next {
+            result: result.into(),
+            next,
+            after: After::Now,
+        }
+    }
+
+    pub fn sleep(result: impl Into<Vec<u8>>, next: Next, delay_ms: u64) -> Self {
+        Self::Next {
+            result: result.into(),
+            next,
+            after: After::Sleep(delay_ms),
+        }
+    }
+
+    pub fn wait(
+        result: impl Into<Vec<u8>>,
+        next: Next,
+        event: impl Into<String>,
+        timeout_ms: u64,
+    ) -> Self {
+        Self::Next {
+            result: result.into(),
+            next,
+            after: After::Wait {
+                event: event.into(),
+                timeout_ms,
+            },
+        }
+    }
+
+    pub fn retry(error: impl Into<String>, exhausted: Option<Next>) -> Self {
+        Self::Retry {
+            error: error.into(),
+            exhausted,
+        }
+    }
+
+    fn exception(message: &str) -> Self {
+        let message = if message.is_empty() {
+            "handler failed"
+        } else {
+            message
+        };
+        Self::retry(&message[..message.floor_char_boundary(1024)], None)
+    }
+}
+
 fn in_time(received: u64, deadline: u64) -> bool {
     received < deadline
 }
@@ -306,6 +365,10 @@ pub fn handle(
     out: ResponseOutparam,
     work: impl FnOnce(&Step) -> Result<Option<Move>, String>,
 ) {
+    // Wasm aborts on panic. Send the retry before the trap discards this
+    // instance. The host delivers a completed response even on a trap.
+    #[cfg(all(target_arch = "wasm32", panic = "abort"))]
+    let out = std::cell::Cell::new(Some(out));
     let answer = || {
         let own = actors::self_address();
         if !matches!(caller(&req), Caller::Actor(a) if a.class == engine && a.name == own.name) {
@@ -324,9 +387,34 @@ pub fn handle(
         if path == protocol::DELETE {
             return store::forget(&mut Host, &body);
         }
-        store::handle(&mut Host, &body, |_, step| work(step))
+        store::handle(&mut Host, &body, |_, step| {
+            #[cfg(all(target_arch = "wasm32", panic = "abort"))]
+            {
+                thread_local! {
+                    static OUTPUT: std::cell::Cell<Option<ResponseOutparam>> = const { std::cell::Cell::new(None) };
+                }
+                OUTPUT.set(out.take());
+                let previous = std::panic::take_hook();
+                std::panic::set_hook(Box::new(|info| {
+                    if let Some(out) = OUTPUT.take() {
+                        let _ = storage::exec("ROLLBACK", &[]);
+                        let reply = Move::exception(info.payload_as_str().unwrap_or_default());
+                        respond(out, Ok((200, reply.encode())));
+                    }
+                }));
+                let result = work(step);
+                std::panic::set_hook(previous);
+                out.set(OUTPUT.take());
+                result
+            }
+            #[cfg(not(all(target_arch = "wasm32", panic = "abort")))]
+            work(step)
+        })
     };
-    respond(out, answer());
+    let result = answer();
+    #[cfg(all(target_arch = "wasm32", panic = "abort"))]
+    let Some(out) = out.take() else { return };
+    respond(out, result);
 }
 
 #[cfg(test)]

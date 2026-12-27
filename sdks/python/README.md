@@ -300,13 +300,16 @@ See [`examples/py-sharded-kv`](https://github.com/WasmKeep/wasmkeep/tree/v0.23.0
 
 ## Workflows
 
+Use `wasmkeep.steps` to write [named steps](https://github.com/WasmKeep/wasmkeep/blob/v0.23.0/docs/named-steps.md).
+Call `steps.init_handler()` in `init` and `steps.handle` in `fetch`.
+
 `wasmkeep.workflow` starts and follows durable workflows
 ([ADR 0019](https://github.com/WasmKeep/wasmkeep/blob/v0.23.0/docs/adr/0019-workflows-as-an-sdk-pattern.md)): the
 workflow class is written with the Rust SDK's runner (as
 [`examples/workflows/orders`](https://github.com/WasmKeep/wasmkeep/tree/v0.23.0/examples/workflows/orders),
 which a release carries already built, `workflows-orders.wasm`), one actor
 per instance, and this client speaks its protocol over `actors.call`, like
-the Rust `workflow::Client`. Only the client side is in Python.
+the Rust `workflow::Client`.
 
 ```python
 from wasmkeep import workflow

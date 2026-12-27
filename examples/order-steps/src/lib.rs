@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 use wasmkeep_sdk::http::{self, Guest, IncomingRequest, ResponseOutparam};
-use wasmkeep_sdk::workflow::steps::{self, After, Move, Next, Signal, Step};
+use wasmkeep_sdk::workflow::steps::{self, Move, Next, Signal, Step};
 use wasmkeep_sdk::{Actor, env, params, storage};
 
 struct Orders;
@@ -25,7 +25,9 @@ fn charge(step: &Step) -> Result<Move, String> {
     if !matches!(step.signal, Signal::Event(_)) {
         return Ok(Move::Fail("approval timed out".into()));
     }
-    let url = env::get("PROVIDER_URL").ok_or("set PROVIDER_URL")?;
+    let url = env::get("PROVIDER_URL")
+        .filter(|url| !url.is_empty())
+        .ok_or("set PROVIDER_URL")?;
     let response = http::fetch(
         "POST",
         &url,
@@ -37,10 +39,7 @@ fn charge(step: &Step) -> Result<Move, String> {
     let receipt = match response {
         Ok(r) if r.status == 200 && !r.truncated => r.body,
         _ => {
-            return Ok(Move::Retry {
-                error: "payment unavailable".into(),
-                exhausted: None,
-            });
+            return Ok(Move::retry("payment unavailable", None));
         }
     };
     // The receipt and the exact answer commit together in steps::handle.
@@ -49,14 +48,7 @@ fn charge(step: &Step) -> Result<Move, String> {
         &params![step.key.as_str(), receipt.as_slice()],
     )
     .map_err(|e| e.to_string())?;
-    Ok(Move::Next {
-        result: receipt.clone(),
-        next: Next {
-            name: "ship".into(),
-            input: receipt,
-        },
-        after: After::Now,
-    })
+    Ok(Move::next(receipt.clone(), Next::new("ship", receipt)))
 }
 
 fn order(step: &Step) -> Result<Option<Move>, String> {
@@ -64,25 +56,8 @@ fn order(step: &Step) -> Result<Option<Move>, String> {
         return Ok(None);
     }
     let answer = match step.name.as_str() {
-        "reserve" => Move::Next {
-            result: b"reserved".to_vec(),
-            next: Next {
-                name: "approval".into(),
-                input: step.input.clone(),
-            },
-            after: After::Sleep(100),
-        },
-        "approval" => Move::Next {
-            result: vec![],
-            next: Next {
-                name: "charge".into(),
-                input: step.input.clone(),
-            },
-            after: After::Wait {
-                event: "approved".into(),
-                timeout_ms: 60_000,
-            },
-        },
+        "reserve" => Move::sleep(b"reserved", Next::new("approval", &step.input[..]), 100),
+        "approval" => Move::wait([], Next::new("charge", &step.input[..]), "approved", 60_000),
         "charge" => charge(step)?,
         "ship" => Move::Done([b"shipped ".as_slice(), &step.input].concat()),
         _ => return Ok(None),
@@ -101,6 +76,7 @@ wasmkeep_sdk::export!(Orders);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use steps::After;
 
     #[test]
     fn the_definition_and_the_step_both_have_to_match() {

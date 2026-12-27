@@ -152,7 +152,9 @@ pub(super) fn handle<D: Durable>(
         &params![step.key.as_str()],
     )?;
     if let Some(row) = rows.first() {
-        check(&row[0])?;
+        if row[0].as_i64() != Some(FORM) {
+            return Err("unknown workflow row form".into());
+        }
         if row[1].as_bytes() != Some(body) {
             return Ok((409, b"same key with different work".to_vec()));
         }
@@ -167,7 +169,19 @@ pub(super) fn handle<D: Durable>(
     }
     db.exec("BEGIN", &[])?;
     let write = || {
-        let Some(answer) = work(db, &step)? else {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(db, &step)));
+        let answer = match outcome {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(reason)) => Some(Move::exception(&reason)),
+            Err(payload) => {
+                let reason = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied());
+                Some(Move::exception(reason.unwrap_or_default()))
+            }
+        };
+        let Some(answer) = answer else {
             db.exec("ROLLBACK", &[])?;
             return Ok((404, b"no handler for this definition and step".to_vec()));
         };
@@ -201,8 +215,8 @@ pub(super) fn forget(db: &mut impl Durable, body: &[u8]) -> Answer {
         "SELECT form FROM wasmkeep_step_reply WHERE form != ? LIMIT 1",
         &params![FORM],
     )?;
-    if let Some(row) = rows.first() {
-        check(&row[0])?;
+    if !rows.is_empty() {
+        return Err("unknown workflow row form".into());
     }
     if db
         .query(

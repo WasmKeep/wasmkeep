@@ -9,7 +9,7 @@ TypeScript SDKs have it ([TypeScript](#typescript) below); Go, Python, C,
 Zig, D and MoonBit have the client side ([Go](#go), [Python](#python),
 [C](#c), [Zig](#zig), [D](#d), [MoonBit](#moonbit)).
 
-For a Rust handler that chooses its next step by name, see
+For named steps in Rust, Python, Go, C or Zig, see
 [Workflows with named steps](named-steps.md). It uses a separate
 engine class and the same client. This page covers replay.
 
@@ -153,10 +153,8 @@ orders.cancel("order-42")?;
 
 ### Go
 
-The [Go SDK](../sdks/go) (for TinyGo) has the **client** only: package
-`workflow` starts and follows instances of a workflow class written with
-the Rust runner, over the same protocol (the `wasmkeep-workflow/v1`
-routes). As with its [kv and queue clients](kv-and-queues.md#go), it sends
+The [Go SDK](../sdks/go) supports TinyGo and standard Go.
+Its `workflow` client uses the same `wasmkeep-workflow/v1` routes. As with its [kv and queue clients](kv-and-queues.md#go), it sends
 through `wasmkeep.Caller`.
 
 ```go
@@ -186,10 +184,7 @@ with the same order routes as its Rust app; that class is also
 
 ### Python
 
-The Python SDK (`sdks/python`, module `wasmkeep.workflow`) has the
-**client** only: it starts and follows instances of a workflow class
-written with the Rust runner, over the same protocol, as
-[its key-value and queue clients](kv-and-queues.md#python) do.
+The Python client in `wasmkeep.workflow` uses the same routes.
 [`examples/py-jobs`](../examples/py-jobs) drives the `orders` class of
 [`examples/workflows`](../examples/workflows) this way (the class is also
 [in a release, already built](#the-workflow-class)).
@@ -234,9 +229,7 @@ The names and semantics are the Rust ones, with these differences:
 
 The C SDK ([`sdks/c`](../sdks/c), declared in `wasmkeep_workflow.h`, which
 `wasmkeep.h` includes; compile `wasmkeep_workflow.c` with the other SDK
-files) has the client side only: the workflow class itself runs on the
-Rust runner. It speaks the same protocol as `Client`, so it starts and
-follows the same instances.
+files) speaks the same protocol as `Client` and follows the same instances.
 
 ```c
 static const wk_workflow orders = {.class_name = "orders"};  /* or wk_workflow_client("orders") */

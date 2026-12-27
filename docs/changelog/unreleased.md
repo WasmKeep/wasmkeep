@@ -26,6 +26,9 @@
 
 - [Workflows with named steps](../named-steps.md) have a Rust engine
   and [order handler](../../examples/order-steps) to build from source.
+
+- [Workflows with named steps](../named-steps.md) use one engine,
+  `workflow.wasm`. Write the handler in Rust, Python, Go, C or Zig.
   The engine saves each result and the next step with its alarm.
 
 - [Outgoing HTTP](../reference/api.md#outgoing-http) reports the failure

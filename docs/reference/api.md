@@ -1891,18 +1891,33 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `test_kit::TestApp::deaths` | `TestApp.deaths` | `test_kit.TestApp.deaths` | `testkit.App.Deaths` | `wk_test_deaths` | `test_kit.App.deaths` |
 | `test_kit::every_death` | `everyDeath` | `test_kit.every_death` | `testkit.EveryDeath` | `wk_every_death` | `test_kit.everyDeath` |
 
-### Writing a workflow
+### Named steps
+
+[The guide](../named-steps.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `workflow::steps::init_handler` | not planned | `steps.init_handler` | `workflow.InitHandler` | `wk_step_init_handler` | `wk.workflow.initHandler` |
+| `workflow::steps::handle` | not planned | `steps.handle` | `workflow.Handle` | `wk_step_handle` | `wk.workflow.handle` |
+| `workflow::steps::Move::next` | not planned | `steps.next` | `workflow.Next` | `wk_step_next` | `wk.workflow.Step.next` |
+| `workflow::steps::Move::sleep` | not planned | `steps.sleep` | `workflow.Sleep` | `wk_step_sleep` | `wk.workflow.Step.sleep` |
+| `workflow::steps::Move::wait` | not planned | `steps.wait` | `workflow.Wait` | `wk_step_wait` | `wk.workflow.Step.wait` |
+| `workflow::steps::Move::Done` | not planned | `steps.done` | `workflow.Done` | `wk_step_done` | `wk.workflow.Step.done` |
+| `workflow::steps::Move::retry` | not planned | `steps.retry` | `workflow.Retry` | `wk_step_retry` | `wk.workflow.Step.retry` |
+| `workflow::steps::Move::Fail` | not planned | `steps.fail` | `workflow.Fail` | `wk_step_fail` | `wk.workflow.Step.fail` |
+
+### Replay workflows
 
 [The guide](../workflows.md#writing-a-workflow).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `workflow::Run` | `workflow.define` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
-| `workflow::Run::step` | `workflow.Run.step` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
-| `workflow::Run::try_step` | `workflow.Run.tryStep` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
-| `workflow::Run::sleep` | `workflow.Run.sleep` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
-| `workflow::Run::sleep_until` | `workflow.Run.sleepUntil` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
-| `workflow::Run::wait_for_event` | `workflow.Run.waitForEvent` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
+| `workflow::Run` | `workflow.define` | not planned | not planned | not planned | not planned |
+| `workflow::Run::step` | `workflow.Run.step` | not planned | not planned | not planned | not planned |
+| `workflow::Run::try_step` | `workflow.Run.tryStep` | not planned | not planned | not planned | not planned |
+| `workflow::Run::sleep` | `workflow.Run.sleep` | not planned | not planned | not planned | not planned |
+| `workflow::Run::sleep_until` | `workflow.Run.sleepUntil` | not planned | not planned | not planned | not planned |
+| `workflow::Run::wait_for_event` | `workflow.Run.waitForEvent` | not planned | not planned | not planned | not planned |
 
 ### Typed clients
 
@@ -1971,11 +1986,12 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 | --- | --- |
 | not planned | the client that a page has for a big room is TypeScript alone, as a page is; its rules are in vectors for another one |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
+| not planned | TypeScript keeps its own replay workflows. Its client can call workflow.wasm |
 | not planned | the classes that serve a pattern are in Rust, and each release has those of a map, a counting tree, a big room and a database ready to deploy: the SDKs have their clients |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |
-| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | Python, Go, C and Zig: writing a workflow. They start one, follow it, send it events and cancel it |
+| not planned | Python, Go, C and Zig use named steps. They do not offer replay workflows |
 
 ## Outgoing HTTP
 

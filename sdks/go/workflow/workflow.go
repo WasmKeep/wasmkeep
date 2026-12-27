@@ -1,5 +1,5 @@
-// Package workflow starts and follows durable workflows (ADR 0019): the
-// client side.
+// Package workflow starts and follows durable workflows (ADR 0019).
+// Use InitHandler and Handle to serve named steps for workflow.wasm.
 //
 // A workflow instance is an actor (`<class>/<id>`) whose SQLite tables
 // record its steps, moved forward by its alarm: the Rust SDK's runner,

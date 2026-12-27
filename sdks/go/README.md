@@ -246,6 +246,9 @@ start as earlier ones finish.
 
 ## Key-value, queues and workflows
 
+For [named steps](../../docs/named-steps.md), use `workflow.InitHandler`
+and `workflow.Handle`. Both compilers use the [same example](../../examples/go-order-steps).
+
 | Package | |
 | --- | --- |
 | `call` | `call.Caller`, the function the clients send requests through, and `call.Failure`, which words a failed call as the other SDKs do |

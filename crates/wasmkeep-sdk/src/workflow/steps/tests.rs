@@ -398,12 +398,14 @@ fn handler_repeats_the_exact_reply_or_refuses_changed_work() {
     handler
         .exec("UPDATE wasmkeep_step_reply SET form=2", &[])
         .unwrap();
-    assert!(
-        store::handle(&mut handler, &body, |_, _| unreachable!())
-            .unwrap_err()
-            .contains("form")
+    assert_eq!(
+        store::handle(&mut handler, &body, |_, _| unreachable!()).unwrap_err(),
+        "unknown workflow row form"
     );
-    assert!(store::forget(&mut handler, ID.as_bytes()).is_err());
+    assert_eq!(
+        store::forget(&mut handler, ID.as_bytes()).unwrap_err(),
+        "unknown workflow row form"
+    );
     assert_eq!(schedule.boundary.get(), 2);
 }
 
@@ -769,4 +771,35 @@ fn start_is_idempotent_during_a_rollout_and_cleanup_waits_for_both_actors() {
     )
     .unwrap();
     assert!(engine.run().is_none());
+}
+
+#[test]
+fn callback_panics_and_errors_roll_back_with_their_reason() {
+    let schedule = Schedule::default();
+    let mut handler = Disk::open(&schedule, &HANDLER);
+    let body = fresh().begin(100).unwrap().encode();
+    for panic in [true, false] {
+        let (status, reply) = store::handle(&mut handler, &body, |db, s| {
+            db.exec("INSERT INTO effects VALUES (?)", &params![s.key.as_str()])?;
+            if panic {
+                panic!("provider busy");
+            }
+            Err("provider busy".into())
+        })
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            Move::decode(&reply),
+            Some(Move::Retry {
+                error: "provider busy".into(),
+                exhausted: None
+            })
+        );
+    }
+    assert!(
+        handler
+            .query("SELECT * FROM effects", &[])
+            .unwrap()
+            .is_empty()
+    );
 }

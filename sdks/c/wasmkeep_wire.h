@@ -146,6 +146,15 @@ void wk_queue_encode_dead(wk_writer *w, const wk_queue_dead_letter *items, size_
 bool wk_queue_decode_dead(const void *p, size_t len, wk_queue_dead_letters *out);
 
 /* ------------------------------------------------------------ workflow */
+struct wk_step_reply {
+  wk_writer frame;
+  bool retry, invalid;
+};
+
+bool wk_step_id(wk_bytes id);
+bool wk_step_decode(wk_bytes body, wk_step *out);
+bool wk_step_valid(wk_bytes body, bool saved);
+void wk_step_abort_response(wk_request *req, wk_response response);
 
 /* An instance's status, as the workflow class answers it (ADR 0019): the
  * state's name, wake_at, the waiting event names joined with '\n', 1 or 0

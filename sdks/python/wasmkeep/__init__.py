@@ -134,6 +134,7 @@ __all__ = [
     "scheme",
     "shard",
     "sockets",
+    "steps",
     "storage",
     "unavailable",
     "workflow",
@@ -712,5 +713,5 @@ class Actor:
 # callers (directory, aggregate, shard; ADR 0047, ADR 0049) use `actors`,
 # `CallError` and `Response` above, so they are imported last; outbound
 # HTTP (`http.fetch`, `http.fetch_all`) uses `_Outside` outside a component.
-from . import aggregate, db, directory, http, kv, queue, shard, workflow  # noqa: E402
+from . import aggregate, db, directory, http, kv, queue, shard, steps, workflow  # noqa: E402
 from .front import Front, accept_channels, hand_off, is_channel, is_channel_handshake, is_websocket  # noqa: E402
