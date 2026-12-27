@@ -208,7 +208,7 @@ jobs:
 
   # An app that a released version made, and what this commit does with it: it
   # refuses one from before 0.19 without a write, restores its backup, and
-  # starts it once it was finalized on 0.19 (ADR 0043, the oldest floor).
+  # starts it after a finalize on each intervening minor version (ADR 0043).
   old-app:
     name: an app of an older release (refused, restored, finalized)
     runs-on: ubuntu-24.04

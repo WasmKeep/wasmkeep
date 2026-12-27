@@ -541,7 +541,7 @@ pub(super) fn serve(args: ServeArgs) -> anyhow::Result<()> {
 /// `wasmkeep test-kit-node`: a node of a cluster, of one app, on the kit's bucket.
 pub(super) fn serve_for_the_test_kit(mut args: ServeArgs) -> anyhow::Result<()> {
     use wasmkeep_cli::test_kit::{BUCKET_URL, KitBucket};
-    let kit = KitBucket::from_stdin()?;
+    // Report bad arguments before the kit's EOF watcher can end the process.
     anyhow::ensure!(
         args.bucket.as_deref() == Some(BUCKET_URL)
             && args.app.is_some()
@@ -549,6 +549,7 @@ pub(super) fn serve_for_the_test_kit(mut args: ServeArgs) -> anyhow::Result<()> 
             && args.node_file.is_none(),
         "a node of the test kit serves one app, with --node-id, on --bucket {BUCKET_URL}"
     );
+    let kit = KitBucket::from_stdin()?;
     // A signed link would be for a bucket that the environment names.
     args.blob_links = wasmkeep_cli::blob_links::Mode::Node;
     tracing::info!("a node of the test kit: its leases last a second");

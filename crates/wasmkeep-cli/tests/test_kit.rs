@@ -122,8 +122,15 @@ impl Kit {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // It may have ended before it read the line. The input ends with it.
-        let _ = child.stdin.take().unwrap().write_all(line.as_bytes());
+        // EOF tells a node to die. Keep the pipe open until it refuses the
+        // handoff, except when EOF itself is the input under test.
+        if line.is_empty() {
+            drop(child.stdin.take());
+        } else if let Err(e) = child.stdin.as_mut().unwrap().write_all(line.as_bytes()) {
+            // A wrong bucket is refused before the node reads the line.
+            assert_ne!(bucket, BUCKET_URL);
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+        }
         let started = Instant::now();
         while child.try_wait().unwrap().is_none() {
             assert!(started.elapsed().as_secs() < 30, "it goes on");
@@ -216,6 +223,25 @@ fn a_node_dies_before_a_write_lands_and_after() {
             );
         }
     }
+}
+
+/// A wrong bucket must be refused even if the kit already closed its pipe.
+#[test]
+fn a_wrong_bucket_is_refused_before_reading_the_handoff() {
+    let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+        .args(["test-kit-node", "--app", "kit/app"])
+        .args(["--bucket", "s3://production"])
+        .args(["--node-id", "kit", "--cluster-plaintext", "accept"])
+        .args(["--advertise", "http://127.0.0.1:8080"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        said.contains("on --bucket s3://wasmkeep-test-kit"),
+        "{said}"
+    );
 }
 
 /// The short leases run on the kit's bucket alone: whoever starts the command by hand, or
