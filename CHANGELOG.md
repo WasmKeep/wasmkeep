@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.23.0 (2026-12-27)
+
 - **A test kit:** your app on a real node that dies at the write you choose, in your own test runner, from Rust, TypeScript, Python, Go, C and Zig. `every_death` tries each write.
 - **An easier start:** a build that fails for want of a tool says which, and what to type; `install.sh` puts a release's binary on Linux in place, or with `--server` a node with its user and unit.
 - **Live data in a page:** `live` and `openRoom` in `@wasmkeep/sdk/browser`, with React hooks, over a big room; and a front in any language serves the rooms of its page with one call.
 - The page's client of a big room stops when its access has ended, and says so. It tried for ever.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.23.0.md)
 
 ## 0.22.0 (2026-12-27)
 
@@ -173,17 +177,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.17.6.md)
 
-## 0.17.5 (2026-12-22)
-
-- Upgrade soon if a node gives code you do not fully trust a Redis, Valkey, MySQL, MariaDB or PostgreSQL connection: what it lets through is checked more strictly.
-- **Breaking:** Redis `SWAPDB` is refused, and so are blocks of statements (`IF`, `LOOP` and others) on MySQL and MariaDB.
-- Restoring a large actor works in a bucket with a prefix. Each earlier try left a copy of its database in the bucket: the notes say where to delete it.
-- You can restore from an archive in another account or region, with `--from-env`.
-
-[Full notes](docs/changelog/0.17.5.md)
-
 ## Older versions
 
+- [0.17.5](docs/changelog/0.17.5.md) (2026-12-22, breaking): Redis `SWAPDB` is refused, and so are blocks of statements (`IF`, `LOOP` and others) on MySQL and MariaDB. Upgrade soon if a node gives code you do not fully trust a Redis, Valkey, MySQL, MariaDB or PostgreSQL connection: what it lets through is checked more strictly.
 - [0.17.4](docs/changelog/0.17.4.md) (2026-12-22): On a sharded map, `clear_aside` could lose rows while a shard did not answer. Rebuild the class that calls it to get the fix.
 - [0.17.3](docs/changelog/0.17.3.md) (2026-12-22): A secret set just before a deploy that needs it is ready when the deploy is. Before, the app could answer 503 for a short time.
 - [0.17.2](docs/changelog/0.17.2.md) (2026-12-21, breaking): `wasmkeep inspect` writes its one-time link to a private file, no longer to the terminal. Fixes to moves of actors that are cancelled, and to what a node remembers of nodes that left.

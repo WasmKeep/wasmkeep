@@ -175,7 +175,7 @@ while [ "$at" -lt "$size" ]; do
   head -c "$at" "$script" >"$t/cut.sh"
   : >"$t/asked"
   sh "$t/cut.sh" --dir "$d" >"$t/out" 2>&1 </dev/null || true
-  asked_nothing && [ -z "$(ls -A "$d")" ] || bad "a script cut at $at of $size"
+  if ! asked_nothing || [ -n "$(ls -A "$d")" ]; then bad "a script cut at $at of $size"; fi
   # The last byte is the end of the line.
   at=$((at + 1))
   [ "$at" != $((size - 1)) ] || break
@@ -199,6 +199,7 @@ mkdir -p "${unit%/*}"
 all() {
   stat -c '%n %U:%G %a %i %Y' "$unit" "$d/wasmkeep" "$home" "$home"/* "$home"/app/* 2>/dev/null || true
 }
+# shellcheck disable=SC2317  # called by its name, through a variable
 is() { [ "$(stat -c '%U:%G %a' "$1")" = "$2" ]; }
 if ! command -v systemctl >/dev/null; then
   run --server --yes
@@ -218,6 +219,7 @@ check "a cut download: nothing changed" [ -z "$(all)" ]
 check "nor a user made" sh -c '! id wasmkeep >/dev/null 2>&1'
 
 # Its parent is there already, and not root's alone.
+# shellcheck disable=SC2317  # called by its name, through a variable
 no_user() { ! id wasmkeep >/dev/null 2>&1; }
 mkdir "$home"
 for rights in "daemon 755" "root 775" "root 757" "root 1777" "root 2775"; do

@@ -87,4 +87,7 @@ Nothing, for the upgrade. When you build a page or a front with the SDK of 0.23,
 
 ## What of this was run
 
-This comes with the release, after its upgrade test.
+**With the binaries,** the published 0.22.0 and a build of 0.23 before its release, three nodes on one machine and an S3
+server for tests: each node moved to 0.23 while clients read, wrote and stayed connected; one put back to 0.22.0 and
+moved again; deploys and secrets by the commands of both; the finalize, which refuses beside a node of 0.22.0; after it a
+node of 0.22.0 is refused, and so is one of 0.21.1. No app in it was encrypted.
