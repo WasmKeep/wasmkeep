@@ -29,10 +29,10 @@ enum Fault {
 const FLOOR: &str = "p/formats/acme/shop/floor";
 
 /// What live nodes saw, of which none serves the app by it.
-fn saw(seen: Vec<(Current, String)>) -> PeersSaid {
-    PeersSaid {
+fn saw(seen: Vec<(Current, String)>) -> Peers {
+    Peers {
         seen,
-        ..PeersSaid::default()
+        ..Peers::default()
     }
 }
 
@@ -827,27 +827,36 @@ async fn a_node_bears_a_line_out_only_while_it_serves_the_app_by_it() {
     assert_eq!(word(&begins).serves_by(), None);
 }
 
-/// The mark goes. That it is gone counts only once it is so twice in a row: the command
+/// The mark goes. That it is gone counts only once it has been so for a while: the command
 /// that takes it off puts it back at once if the app was encrypted meanwhile.
 async fn given_up(app: &App, node: &Sealing) {
+    let look = async || {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        again(node, 1).await;
+    };
     for _ in 0..2 {
         app.unmark().await;
-        again(node, 1).await;
-        refused(node.gate(1).await);
+        // As often as a marker that moves has it look: that is one moment.
+        for _ in 0..3 {
+            look().await;
+            refused(node.gate(1).await);
+        }
         app.keys.mark_for_tests().await;
-        again(node, 1).await;
+        look().await;
         refused(node.gate(1).await);
+        tokio::time::advance(AGAIN).await;
     }
     app.unmark().await;
-    for _ in 0..2 {
-        again(node, 1).await;
-    }
+    look().await;
+    refused(node.gate(1).await);
+    tokio::time::advance(AGAIN).await;
+    look().await;
     node.gate(1).await.unwrap();
 }
 
 /// Encrypting the app was given up: a node that refused it for the mark in its floor serves
 /// it again, by itself. One that is told by more than that mark does not.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_node_serves_an_app_again_that_is_encrypted_no_more() {
     for none in [false, true] {
         let app = App::sealed(Use::Unused).await;
@@ -933,7 +942,7 @@ async fn an_app_that_is_half_way_is_not_begun() {
         let beside = app.node();
         beside.marked_in_floor();
         let same = line(0, 0, Use::Unused);
-        beside.ask_peers(Box::new(move || PeersSaid {
+        beside.ask_peers(Box::new(move || Peers {
             seen: vec![(same, "runs".to_owned())],
             serving: vec![same],
         }));

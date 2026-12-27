@@ -1582,7 +1582,20 @@ change that cannot be tested together, on two objects.
 command that was stopped half way, or from an older `current` that somebody put back.
 The bucket does not tell the two apart. A node that took the line at its word would, in
 the second case, write new history in the clear into an encrypted app, acknowledge it,
-and have it refused once the right line is back. So it is believed only with a witness:
+and have it refused once the right line is back. So the permission is one
+sentence, and the code has it in one place (`may_write_in_the_clear`):
+
+> **A node may write in the clear only if the app's floor is not marked; or if the line says
+> `unused`, and that is borne out: by a live node that serves the app by that very line, or by
+> this process, which ran the app in the clear before.**
+
+And never where somebody saw more than the line says, nor where what is there is no line that
+anybody can go by. What is wrong with a data key can only be another reason to refuse: a node
+without a secrets key runs an app whose line says `unused` under an unmarked floor, and no
+other. A test goes through every case (floor, line, each error of the keys, each kind of live
+node, what the node went through, about 100,000) and holds the answer against this sentence.
+
+What it means:
 
 - **a node that serves the app in the clear already** goes on. It did so before the
   floor was marked, or began beside one that did;
@@ -1602,8 +1615,9 @@ and have it refused once the right line is back. So it is believed only with a w
 is let in saw a heartbeat that was written after it started itself, by a process that served the
 app at that moment. So that one was let in earlier, and the chain leads back in time to a process
 that ran the app before the floor was marked, with no moment in which none did. `state seal`
-ends such a chain: it waits until each live node follows the line that says `sealed`, and one
-that followed knows a later line from then on. What stays is a process that stood still for all
+ends such a chain: it waits until each live node follows the line that says `sealed`, or names
+those that do not follow, and it has not ended until they do. A node that followed knows a later
+line from then on. What stays is a process that stood still for all
 of that (below). If the last node that serves the app stops before the next is let in, all refuse it,
 and `cluster status` and the node's log say what to do.
 
@@ -1624,8 +1638,8 @@ the floor.
   only if the line once said `sealed`.
 - **A node** that finds the mark gone forgets it and serves the app: beside a `current` of
   `none` or `unused`, and where it may not read `current` and the floor alone told it. For
-  that it reads the floor each time it asks, and it is gone only if two looks in a row find it
-  so. That gives nothing away: whoever takes the line
+  that it reads the floor each time it asks, and it is gone only once every look has found it so for
+  some seconds. That gives nothing away: whoever takes the line
   off by hand deceives a fresh node already (below).
 - **Beside a `state seal`,** which marks the floor before its line and once more after it: the
   command reads `current` right before it takes the mark off, and again after, whatever came
@@ -1665,10 +1679,10 @@ in a build that seals nothing too.
 
 **What stays open:** an older `current` put back **and** the mark taken off the floor. A node
 that never saw the app sealed then serves it as one that is not, if no live node saw more.
-And one order in which the mark is still there: a node that ran the app in the clear stands still, its
-process paused, for all of the conversion; the older `current` is put back; every other node is
-replaced by one with an empty disk; and the first wakes. It goes on by what it knew, and the
-new ones take its word.
+And one order in which the mark is still there: a process that ran the app before the mark is
+paused through the whole conversion, and wakes once the older `current` was put back, when no
+live node and no disk is left that saw the later line. It goes on by what it knew, and new nodes
+take its word. A live node, or a disk, that saw the later line ends it (rule 2 of section 8).
 
 **Against whom.** Whoever can delete the line can as a rule write under
 `state-keys/` too, and gains nothing by it. Credentials that may write the floor

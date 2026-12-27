@@ -1051,11 +1051,11 @@ pub(crate) fn carry_first_seen(old: &HashMap<String, Peer>, new: &mut HashMap<St
         }
     }
     for (id, peer) in new.iter_mut() {
-        if let Some(before) = old.get(id) {
-            // The horizon is one for all: this is when each was written, by whatever clock.
-            let another = peer.believed_until_ms != before.believed_until_ms;
-            peer.renewed = before.instance == peer.instance && (before.renewed || another);
-        }
+        // The horizon is one for all: this is when each was written, by whatever clock.
+        let before = old.get(id);
+        let before = before.map(|p| (p.instance.as_deref(), p.believed_until_ms, p.renewed));
+        let now = (peer.instance.as_deref(), peer.believed_until_ms);
+        peer.renewed = wasmkeep_cluster::sealed_state::standing::is_renewed(before, now);
         if peer.serving_since.is_none() {
             continue;
         }

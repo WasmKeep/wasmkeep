@@ -278,7 +278,7 @@ impl Sealing {
         let not = match known.standing.writes() {
             Writes::Plain => None,
             Writes::Under(_) if data_key.is_some() => None,
-            Writes::Not(Some(reason)) => Some(self.words(reason).why),
+            Writes::Not(Some(reason)) => Some(self.words(reason)),
             Writes::Not(None) | Writes::Under(_) => {
                 Some(format!("how {} is encrypted is not known", self.app))
             }

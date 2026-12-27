@@ -90,6 +90,10 @@ serve it (`503`, and its log says why): a bucket in which somebody put an older 
 looks the same, and the node would write in the clear into an encrypted app. Once the command
 has ended the node goes on by itself.
 
+If you have to restart them all the same, do it one after the other: a node that starts takes the
+word of one that serves the app. Wait until `cluster status` shows no `half-way` before you go on
+to the next. Once none serves it, none does until the command has ended.
+
 **If it cannot succeed, or you do not want it any more,** leave the app as it was:
 
 ```bash
