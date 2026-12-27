@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.22.0 (2026-12-27)
+
 - **The state of an app's actors can be encrypted in the bucket,** and in its backups, with a key that the bucket does not hold. It is off until you turn it on, app by app, and then there is no way back. Files are not encrypted.
 - **A client of a big room can be disconnected at once,** when its access is taken away: `disconnect` of the room's client, in every SDK.
 - **TypeScript: the classes behind a sharded map, a counting tree, a big room and a database are gone** (deprecated in 0.20 and 0.21). A release has them as components, and the data stays. A build that calls one says what to deploy. What you deployed runs on.
 - Some old names in TypeScript, Go, C and Zig went, for the one that every SDK has; `check` and `repair` of a map in TypeScript are `shard.Operator` alone.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.22.0.md)
 
 ## 0.21.1 (2026-12-26)
 
@@ -173,15 +177,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.17.5.md)
 
-## 0.17.4 (2026-12-22)
-
-- On a sharded map, `clear_aside` could lose rows while a shard did not answer. Rebuild the class that calls it to get the fix.
-- Errors about secrets say why a request to the bucket failed.
-
-[Full notes](docs/changelog/0.17.4.md)
-
 ## Older versions
 
+- [0.17.4](docs/changelog/0.17.4.md) (2026-12-22): On a sharded map, `clear_aside` could lose rows while a shard did not answer. Rebuild the class that calls it to get the fix.
 - [0.17.3](docs/changelog/0.17.3.md) (2026-12-22): A secret set just before a deploy that needs it is ready when the deploy is. Before, the app could answer 503 for a short time.
 - [0.17.2](docs/changelog/0.17.2.md) (2026-12-21, breaking): `wasmkeep inspect` writes its one-time link to a private file, no longer to the terminal. Fixes to moves of actors that are cancelled, and to what a node remembers of nodes that left.
 - [0.17.1](docs/changelog/0.17.1.md) (2026-12-20, breaking): `serve --node-file` refuses the three trace flags. Move them to `[process]` in the node file before you upgrade. A move no longer leaves an actor on no node when its target starts to drain.
