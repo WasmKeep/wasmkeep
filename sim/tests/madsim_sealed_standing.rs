@@ -383,6 +383,14 @@ impl World {
             .collect()
     }
 
+    /// Whether a node that may live says that it saw the app encrypted.
+    fn somebody_knows(&self) -> bool {
+        self.live().iter().any(|said| {
+            let line = said.seen.as_ref().and_then(Current::seen);
+            line.is_some_and(|line| is_sealed(&line))
+        })
+    }
+
     /// What `node` believes of the others.
     fn peers(&self, node: usize, mutation: Mutation) -> Peers {
         if mutation == Mutation::NoPeers {
@@ -507,16 +515,12 @@ impl World {
         // before, and others take its word, until one starts whose disk knows better. "Is
         // there": in the heartbeats, when it reads them. That is for this look, but for a node
         // that read them in its epoch already and never had a sign of the encryption.
-        let says_so = |said: &SealedState| {
-            let line = said.seen.as_ref().and_then(Current::seen);
-            line.is_some_and(|line| is_sealed(&line))
-        };
         let known = match right.peers.seen.iter().any(|(line, _)| is_sealed(line)) {
             // By when it read them, whatever a mutant makes of that.
             false if !anew && process.heard_in == Some(process.epoch) && !process.had_a_sign => {
                 false
             }
-            _ => self.live().iter().any(says_so),
+            _ => self.somebody_knows(),
         };
         let begins = !process.standing.given_in(process.epoch);
         // With the mark there, one that never ran the app has to refuse it all the same.
@@ -529,6 +533,9 @@ impl World {
         let takes = self.rng.below(4);
         let now = self.now;
         let process = self.machines[node].runs.as_mut().unwrap();
+        if process.marked && !marked {
+            process.standing.unmark();
+        }
         process.marked &= marked;
         process.reading = Some(Reading {
             at: now + takes,
@@ -713,6 +720,9 @@ impl World {
         if self.mutation != Mutation::NothingKept {
             standing.saw_before(kept);
         }
+        if self.marked {
+            standing.mark();
+        }
         self.processes += 1;
         self.machines[node].runs = Some(Process {
             standing,
@@ -747,6 +757,11 @@ impl World {
         process.epoch = machine.epochs;
         process.reading = None;
         process.began_with = truth.filter(|_| whole);
+        // It says that it serves the app before it looked again, and others take its word: see
+        // `asks_again`.
+        if process.ran && !whole && !self.somebody_knows() {
+            self.forgotten = true;
+        }
     }
 
     /// Whoever encrypts the app and rotates its key: nothing beside a line that is not the
@@ -1080,8 +1095,13 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
     let mut all = Seen::default();
     // What it was found by once was one seed of 20,000: also where the other simulations take
     // a few, this takes more. They are short.
-    for (seed, violation, seen) in runs(seeds().max(2_000), Mutation::None) {
-        assert_eq!(violation, None, "seed {seed}");
+    let ends = runs(seeds().max(2_000), Mutation::None);
+    let wrong = ends
+        .iter()
+        .filter_map(|(seed, violation, _)| Some((*seed, (*violation)?)));
+    let wrong: Vec<_> = wrong.collect();
+    assert!(wrong.is_empty(), "by seed: {wrong:?}");
+    for (.., seen) in ends {
         all.sealed += seen.sealed;
         all.rotated += seen.rotated;
         all.back += seen.back;

@@ -1709,8 +1709,9 @@ would have to know, and the mark may have come while it was away. A floor that c
 answer, and the next request asks again.
 
 **What stays open:** no other node of the app that saw the later line is live when it comes back and
-reads their heartbeats. Then nobody can say what it missed: it goes on by what it ran before, or, if the mark was put back as
-well, by the line. To refuse there would cost more than it closes: an app of one node that is half
+reads their heartbeats. Then nobody can say what it missed: it goes on by what it ran before, and
+others take its word, or, if the mark was put back as well, by the line. To refuse there would cost
+more than it closes: an app of one node that is half
 way would stop at each outage of the bucket longer than its lease, until somebody ends `state seal`
 or gives it up. And without a mark nothing tells such an app from one that was never encrypted, so
 all of those would have to refuse.
