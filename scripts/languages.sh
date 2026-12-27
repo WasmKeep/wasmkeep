@@ -47,6 +47,7 @@ rust_examples=(
   'hello||'
   'counter||actor'
   'orders||actor'
+  'shop||actor'
   'rate-limiter||actor'
   'chat-room||actor'
   'watch/monitor|watch_monitor|actor'
@@ -247,7 +248,7 @@ echo '-- the todo front, in every language, and the projects wasmkeep new writes
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"
 echo '-- apps whose node dies at every write, in every language that has the test kit'
 cargo build -p wasmkeep-cli --locked
-for dir in examples/orders examples/todo-front/deaths examples/agent; do
+for dir in examples/orders examples/shop examples/todo-front/deaths examples/agent; do
   (cd "$dir" && WASMKEEP_BIN="$root/target/debug/wasmkeep" cargo test --locked)
 done
 (cd sdks/typescript && WASMKEEP_BIN="$root/target/debug/wasmkeep" npm test --silent -- test-kit)

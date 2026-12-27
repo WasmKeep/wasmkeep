@@ -1,0 +1,10 @@
+[app]
+tenant = "acme"
+name = "shop"
+
+[classes.shop]
+component = "target/wasm32-wasip2/release/shop.wasm"
+build = "cargo build --release --locked --target wasm32-wasip2"
+watch = ["src", "Cargo.toml"]
+access = "open"
+requires = ["PROVIDER_URL", "HOOK_SECRET"]
