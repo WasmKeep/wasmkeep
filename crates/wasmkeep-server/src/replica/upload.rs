@@ -83,6 +83,17 @@ impl UploadTarget {
         self.sealing.room()
     }
 
+    /// Before a file of this history is encoded: how the app is encrypted, if this node has
+    /// to look again before it writes.
+    pub(super) async fn catches_up(&self) {
+        self.sealing.catches_up().await;
+    }
+
+    /// The same on the worker of a database.
+    pub(super) fn waits_for_a_look(&self) {
+        self.sealing.waits_for_a_look();
+    }
+
     /// The object `key` of the LTX file `ltx`: what an upload takes. Made once:
     /// see [`HistoryObject`].
     pub(super) fn seal_now(
@@ -101,6 +112,7 @@ impl UploadTarget {
         key: String,
         ltx: Vec<u8>,
     ) -> Result<HistoryObject, ReplicaError> {
+        self.catches_up().await;
         if ltx.len() <= SEAL_INLINE || self.room() == 0 {
             return self.seal_now(writer, key, ltx);
         }
@@ -658,6 +670,7 @@ impl Replica {
             parent_generation: self.head.generation,
         };
         let target = self.target();
+        target.catches_up().await;
         let (txid, now) = (segment.id.txid, crate::alarm::now_ms_i64());
         let made = match changes.to_ltx_with_room(txid, txid, now, target.room()) {
             Ok(ltx) => {

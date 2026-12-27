@@ -1377,7 +1377,10 @@ requests that build the parts they concern:
    A node that never saw the app has no mark. It holds the line against the
    furthest one that live nodes of the app say in their heartbeats that they
    checked, now or at any time while it runs, and refuses the app if the
-   line is behind that, or gone. This matters most for a line that says
+   line is behind that, or gone. What another node says counts from the moment on at which its
+   heartbeat is read, and not at the next look: a node that writes in the clear and hears that
+   the app is encrypted writes nothing more before it looked at the line again, which it does
+   at once. A write waits for that look, and does not fail. This matters most for a line that says
    `unused`: whoever has no key for the number it names cannot check its MAC,
    and goes on, so anybody who can write to the bucket can write one.
 
@@ -1681,6 +1684,26 @@ take its word. A node that starts on a disk that saw the later line ends it (rul
 node said is remembered for as long as the process runs, also when that node is gone or starts
 again.
 
+**A permission to write in the clear lasts for one lease epoch.** `state seal` waits for every node
+whose heartbeat still counts, so while a node has its lease the app is not encrypted behind its back.
+Between two of its lease epochs it may be: the node stood still, or was cut off from the bucket, and
+the command did not wait for it. So in a new epoch neither what it did before nor what it heard
+before is enough. Where the line says that the app is not encrypted, it reads the floor once more.
+Without a mark there, that is all: an app that was never encrypted costs one GET more for each
+lease epoch, and no listing. With a mark, it reads the heartbeats of all nodes anew and then the
+line again; if they cannot be read, it knows nothing, acquires no actor, and asks again. Only an
+app that is half way pays for that.
+
+This was missing in 0.22.0 and 0.23.0. A node that came back in the few seconds between the end of
+its lease and its fence, beside an older line that was put back in just that time, went by what it
+had heard before, and wrote in the clear although live nodes had seen the later line. The simulation
+found it at one seed of 20,000.
+
+**When what such a node sent can still land:** each request of an actor's history asks for the
+lease each time it goes on, so nothing goes out after the lease is over, and `--finish` waits for
+two minutes more, for what was on its way (`LATE_MS`). `state seal` alone waits for none of it, since
+what is in the clear is taken until `--finish`, and sealed again by the pass.
+
 **A node whose reads of `current` fail for good,** with no answer rather than a denial, while its
 lease renews, goes on as it was: there is no bound, since that would refuse apps that were never
 encrypted whenever the bucket is slow. It cannot stay behind unseen. `state seal` names it as one
@@ -1782,7 +1805,7 @@ does not add.
 | `state-keys/current` was altered | Its MAC is wrong: the app is refused by everyone who holds its key |
 | `state-keys/current` is lost, or an older one was put back, and a live node saw a later line | `--rewrite-current` writes what the live nodes report; every other command refuses to carry the older line on |
 | `state-keys/current` is lost, no node is live, and the operator lacks a higher key | `--rewrite-current` refuses, naming the secrets key id |
-| A node paused past its lease comes back after a rotation or a conversion finished | It reads `current` at its next lease epoch, before it writes, and seals under what it finds |
+| A node paused past its lease comes back after a rotation or a conversion finished | It reads `current` at its next lease epoch, before it writes, and seals under what it finds. Beside an older line that was put back it hears the live nodes anew first ([section 9](#9-the-gate-and-mixed-versions)) |
 | `state-keys/current` is gone and the keys are there | The app is refused, not taken for one that is not sealed. Nothing draws a new key in its place |
 | A node has not read `sealed` yet and writes a plain object | Accepted until `--finish`, and converted by the re-sealing pass. `state seal` waits for every live node to say that it seals |
 | An upload is retried after an ambiguous failure | The same sealed bytes are sent; a landed first attempt is recognized as this upload's. Never sealed again |

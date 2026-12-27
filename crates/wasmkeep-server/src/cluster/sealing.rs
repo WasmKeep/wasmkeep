@@ -206,7 +206,9 @@ impl Known {
     /// Whether an acquisition in `epoch` reads first.
     fn due(&self, epoch: u64) -> bool {
         let again = self.began.is_none_or(|at| at.elapsed() >= AGAIN);
-        !self.standing.is_of(epoch) || (self.standing.reason().is_some() && again)
+        !self.standing.is_of(epoch)
+            || self.standing.must_look()
+            || (self.standing.reason().is_some() && again)
     }
 }
 
@@ -327,6 +329,9 @@ async fn open_aside(
 /// See [`Cluster::seen_by_peers`].
 type PeersSeen = Box<dyn Fn() -> Peers + Send + Sync>;
 
+/// Reads the heartbeats of all nodes anew. `false`: that failed.
+type HearsAnew = Box<dyn Fn() -> futures_util::future::BoxFuture<'static, bool> + Send + Sync>;
+
 /// What the bucket's answer to [`StateKeys::stand`] is, and the key, if it opens. `glance`:
 /// what stands there if that found no line, if somebody looked; `held`: the id of the key of a
 /// number that this node opened before.
@@ -444,11 +449,14 @@ pub(crate) struct Sealing {
     attempt: Duration,
     /// The lines that live nodes of the app say they saw, as last read.
     peers: std::sync::OnceLock<PeersSeen>,
+    anew: std::sync::OnceLock<HearsAnew>,
     /// See [`Self::keeps`].
     keeps: std::sync::OnceLock<(Duration, bool)>,
     /// Where [`Known::furthest`] is kept, and this node's folder of the app.
     seen: std::sync::OnceLock<(PathBuf, PathBuf)>,
     known: Mutex<Known>,
+    /// A read ended, whatever it said.
+    looked: std::sync::Condvar,
     /// What the times of [`Known::standing`] count from.
     started: Instant,
     /// One read at a time: answers settle in the order the bucket was asked.
@@ -482,6 +490,7 @@ impl Sealing {
             keys: StateKeys::new(Arc::clone(store), root.prefix(), root.tenant(), root.app()),
             attempt,
             peers: std::sync::OnceLock::new(),
+            anew: std::sync::OnceLock::new(),
             keeps: std::sync::OnceLock::new(),
             seen: std::sync::OnceLock::new(),
             known: Mutex::new(Known {
@@ -503,6 +512,7 @@ impl Sealing {
                 #[cfg(feature = "test-hooks")]
                 wrote: std::collections::BTreeSet::new(),
             }),
+            looked: std::sync::Condvar::new(),
             started: Instant::now(),
             reads: tokio::sync::Mutex::default(),
             config,
@@ -751,6 +761,59 @@ impl Sealing {
         let _ = self.peers.set(peers);
     }
 
+    /// Has the heartbeats of all nodes read anew with `anew`, where a look needs that.
+    pub(super) fn ask_peers_anew(&self, anew: HearsAnew) {
+        let _ = self.anew.set(anew);
+    }
+
+    fn peers(&self) -> Peers {
+        let peers = self.peers.get();
+        peers.map_or_else(Peers::default, |peers| peers())
+    }
+
+    /// The heartbeats were read. Whoever of them saw the app encrypted takes this node's
+    /// permission to write in the clear away, now, and it looks at once: in an app that is
+    /// being encrypted it hears of it so, now and then, before it reads the line.
+    pub(super) fn hears(self: &Arc<Self>) {
+        if !self.on() {
+            return;
+        }
+        let seen = self.peers().seen;
+        let mut known = self.known();
+        let before = known.standing.must_look();
+        known.standing.hears(&seen);
+        let looks = known.standing.must_look() && !before;
+        drop(known);
+        if looks && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let sealing = Arc::clone(self);
+            runtime.spawn(async move { sealing.catches_up().await });
+        }
+    }
+
+    /// Looks again, if this node may not write before it did. Before anything is made that
+    /// goes into the bucket: a write waits for the look, and does not fail for it.
+    pub(crate) async fn catches_up(&self) {
+        let epoch = {
+            let known = self.known();
+            let standing = &known.standing;
+            standing.epoch().filter(|_| standing.must_look())
+        };
+        if let Some(epoch) = epoch {
+            // What it says is asked for by whoever writes.
+            let _ = self.read(epoch, Need::Since).await;
+        }
+    }
+
+    /// The same for the worker of a database, which may wait: another looks.
+    pub(crate) fn waits_for_a_look(&self) {
+        let known = self.known();
+        let most = self.attempt * ATTEMPTS;
+        let waited = self
+            .looked
+            .wait_timeout_while(known, most, |known| known.standing.must_look());
+        drop(waited);
+    }
+
     /// The node's own settings, which its heartbeat says to whoever encrypts an
     /// app: for how long it keeps old history, and whether it keeps all of an idle
     /// actor's.
@@ -888,26 +951,40 @@ impl Sealing {
         }
         // Before the bucket is asked: a line that another node had seen by then
         // is not ahead of the one that the bucket has now.
-        let peers = self
-            .peers
-            .get()
-            .map_or_else(Peers::default, |peers| peers());
-        self.known().standing.hears(&peers.seen);
-        let asked = tokio::time::timeout(self.attempt * ATTEMPTS, self.ask(whole, met, peers));
-        let (answer, key) = match asked.await {
-            Ok(Ok(answers)) => answers,
-            Ok(Err(why)) => return self.no_answer(why),
-            Err(_) => return self.no_answer("no answer in the time that the lease leaves"),
-        };
-        let denied = match &answer.line {
-            Found::Denied(why) => Some(why.clone()),
-            _ => None,
-        };
-        let verdict = {
-            let known = self.known();
-            let verdict = known.standing.judge(answer);
-            self.warn_of_denied(&known, &verdict, denied);
-            verdict
+        let mut peers = self.peers();
+        let (verdict, key) = loop {
+            self.known().standing.hears(&peers.seen);
+            let anew = peers.anew;
+            let asked = self.ask(epoch, whole, met.clone(), peers);
+            let asked = tokio::time::timeout(self.attempt * ATTEMPTS, asked);
+            let (answer, key) = match asked.await {
+                Ok(Ok(answers)) => answers,
+                Ok(Err(why)) => return self.no_answer(why),
+                Err(_) => return self.no_answer("no answer in the time that the lease leaves"),
+            };
+            let denied = match &answer.line {
+                Found::Denied(why) => Some(why.clone()),
+                _ => None,
+            };
+            let verdict = {
+                let known = self.known();
+                let verdict = known.standing.judge(epoch, answer);
+                self.warn_of_denied(&known, &verdict, denied);
+                verdict
+            };
+            if !verdict.is_unheard() {
+                break (verdict, key);
+            }
+            // It may be encrypted, and this node would go by what it knew before its lease
+            // epoch began. The nodes that saw more say so: they are heard anew, and the line is
+            // read once more, after them.
+            if anew || !self.hears_anew().await {
+                return self.no_answer("the heartbeats of the other nodes could not be read");
+            }
+            peers = Peers {
+                anew: true,
+                ..self.peers()
+            };
         };
         let half_way = verdict.is_half_way();
         let key = key.map(Arc::new);
@@ -947,12 +1024,33 @@ impl Sealing {
     ///
     /// # Errors
     /// Why there is no answer.
-    async fn ask(&self, whole: bool, met: Option<String>, peers: Peers) -> Result<Answers, String> {
+    async fn ask(
+        &self,
+        epoch: u64,
+        whole: bool,
+        met: Option<String>,
+        peers: Peers,
+    ) -> Result<Answers, String> {
         let found = self
             .keys
             .stand(&self.config.secrets, whole, self.attempt)
             .await;
         let says = |e: StateKeyError| e.to_string();
+        let unused = match &found {
+            Ok(line) => line
+                .as_ref()
+                .is_none_or(|(line, _)| line.used == Use::Unused),
+            Err(_) => false,
+        };
+        // In a new lease epoch the mark may have come while this node had no lease: the one
+        // request more that such a look costs. An app with no mark needs nothing else.
+        if unused
+            && !self.marked()
+            && !self.known().standing.given_in(epoch)
+            && self.floor().await? == Marked::Unclear
+        {
+            return Err("its upgrade floor cannot be read".into());
+        }
         // Which of the two "no line" is: only where it matters.
         let glance = match &found {
             Ok(None) if self.marked() => {
@@ -994,10 +1092,20 @@ impl Sealing {
         Ok((answer, key))
     }
 
+    /// `false`: not every heartbeat was read.
+    async fn hears_anew(&self) -> bool {
+        match self.anew.get() {
+            Some(anew) => anew().await,
+            // Nobody is there to be heard.
+            None => true,
+        }
+    }
+
     fn no_answer(&self, why: impl std::fmt::Display) -> Result<bool, String> {
         let why = self.unread(why);
         tracing::debug!(app = %crate::logging::named(&self.app), error = %why, "no answer");
         self.known().failed = Some((Instant::now(), why.clone()));
+        self.looked.notify_all();
         Err(why)
     }
 
@@ -1086,6 +1194,8 @@ impl Sealing {
         known.writing.set(number);
         known.began = Some(began);
         known.whole = whole;
+        drop(known);
+        self.looked.notify_all();
     }
 
     fn log_change(&self, before: Option<&Reason<String>>, now: Option<&Reason<String>>) {
@@ -1629,6 +1739,13 @@ impl Cluster {
 
     /// [`Sealing::gate`] of lease epoch `epoch`.
     pub(super) async fn sealing_gate(&self, epoch: u64) -> Result<(), OwnershipError> {
+        // Without its lease this node is nobody that a command waits for: what it reads then
+        // counts for no later epoch.
+        if self.sealing.on() && !self.validity.valid_in(epoch) {
+            return Err(OwnershipError::Unavailable(
+                "this node has no lease now".into(),
+            ));
+        }
         self.sealing.gate(epoch).await?;
         // Read in an epoch that ended meanwhile: the next one reads again.
         if self.sealing.on() && self.validity.epoch() != epoch {
@@ -1649,7 +1766,8 @@ impl Cluster {
     /// reads the line and its key at each read of the app's keys as well, once
     /// a minute at the latest. A read that said nothing is made again every
     /// period; one that is denied, of an app that was never sealed, when the
-    /// marker moved and once a minute.
+    /// marker moved and once a minute. When another node says that it saw the app encrypted,
+    /// one that writes in the clear looks at once ([`Sealing::hears`]).
     pub(crate) async fn follow_state_keys(
         self: Arc<Self>,
         reads: Arc<crate::apps::AppReads>,
@@ -1664,7 +1782,9 @@ impl Cluster {
                     let standing = &known.standing;
                     let denied = standing.denied().is_some()
                         && known.began.is_none_or(|at| at.elapsed() >= DENIED_AGAIN);
-                    let unsettled = standing.reason().is_some() || standing.waiting().is_some();
+                    let unsettled = standing.reason().is_some()
+                        || standing.waiting().is_some()
+                        || standing.must_look();
                     (standing.line().is_some(), unsettled || denied)
                 };
                 let due = unsettled

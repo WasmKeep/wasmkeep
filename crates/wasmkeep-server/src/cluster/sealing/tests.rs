@@ -37,6 +37,10 @@ fn saw(seen: Vec<(Current, String)>) -> Peers {
     }
 }
 
+fn address() -> ActorAddress {
+    ActorAddress::new("default", "t", "x").unwrap()
+}
+
 /// The bucket, what a node asked of it, and the faults it is given.
 #[derive(Debug)]
 struct Bucket {
@@ -376,8 +380,8 @@ async fn a_build_that_seals_nothing_asks_nothing() {
     assert!(!app.dir.path().join(SEEN_FOLDER).exists());
 }
 
-/// The cost once an app can be sealed: of one that is not, a GET and an empty
-/// listing at each epoch; of one that is, the line, its key and the
+/// The cost once an app can be sealed: of one that is not, two GETs, the second of its upgrade
+/// floor, and an empty listing at each epoch; of one that is, the line, its key and the
 /// reservation. However many actors are acquired.
 #[tokio::test]
 async fn an_epoch_reads_once_whatever_is_acquired_in_it() {
@@ -385,11 +389,12 @@ async fn an_epoch_reads_once_whatever_is_acquired_in_it() {
     let node = plain.node();
     let all = (0..20).map(|_| node.gate(1));
     futures_util::future::try_join_all(all).await.unwrap();
-    assert_eq!(plain.asked(), ["GET /current", "LIST folder"]);
+    let floor = "GET p/formats/acme/shop/floor";
+    assert_eq!(plain.asked(), ["GET /current", "LIST folder", floor]);
     node.gate(1).await.unwrap();
     assert_eq!(plain.asked(), Vec::<String>::new());
     node.gate(2).await.unwrap();
-    assert_eq!(plain.asked(), ["GET /current", "LIST folder"]);
+    assert_eq!(plain.asked(), ["GET /current", "LIST folder", floor]);
     // Between epochs, the line alone.
     again(&node, 2).await;
     assert_eq!(plain.asked(), ["GET /current"]);
@@ -496,7 +501,8 @@ async fn an_unused_key_stops_nobody_unless_its_line_is_false() {
         ..SealingConfig::default()
     });
     without.gate(1).await.unwrap();
-    assert_eq!(app.asked(), ["GET /current"]);
+    let floor = "GET p/formats/acme/shop/floor";
+    assert_eq!(app.asked(), ["GET /current", floor]);
     let node = app.node();
     node.gate(1).await.unwrap();
     let seen = node.said().1.unwrap().seen.unwrap();
@@ -678,7 +684,10 @@ async fn a_node_without_the_rights_refuses_an_app_that_the_floor_says_is_sealed(
         .advance(line(0, 0, Use::Unused), line(0, 0, Use::Sealed))
         .await;
     unused.put("current", before).await;
+    unused.unmark().await;
     unused.node().gate(1).await.unwrap();
+    unused.keys.mark_for_tests().await;
+    refused(unused.node().gate(1).await);
     unused.fault(Some(Fault::NoRights));
     refused(unused.node().gate(1).await);
 }
@@ -839,7 +848,7 @@ async fn a_node_bears_a_line_out_only_while_it_serves_the_app_by_it() {
 /// bucket. Here a node takes them, and finds the same.
 #[tokio::test]
 async fn the_table_has_what_a_node_finds() {
-    use super::table::{Look, There, errors};
+    use super::table::{Anew, Look, There, errors};
     let errors = errors();
     let nth = |of: &dyn Fn(&StateKeyError) -> bool| errors.iter().position(of);
     let line_error = |e: &StateKeyError| matches!(e, StateKeyError::Corrupt(_));
@@ -894,6 +903,9 @@ async fn the_table_has_what_a_node_finds() {
                 error,
                 of_the_line,
                 others: Vec::new(),
+                anew: Anew::Same,
+                meanwhile: Vec::new(),
+                after: Vec::new(),
                 epoch: 1,
                 at: 0,
             };
@@ -940,8 +952,12 @@ async fn the_table_has_what_a_node_finds() {
             if floor == Some(Marked::Sealed) {
                 node.marked_in_floor();
             }
-            let (found, _) = node.ask(true, None, Peers::default()).await.unwrap();
-            let table = look.said(&errors).unwrap();
+            let found = node.ask(1, true, None, Peers::default()).await;
+            let table = look.said(&errors, false);
+            let (Ok((found, _)), Some(table)) = (&found, &table) else {
+                assert!(found.is_err() && table.is_none(), "{look:?}");
+                continue;
+            };
             assert_eq!(kind(&found.line), kind(&table.line), "{look:?}");
             assert_eq!(found.floor, table.floor, "{look:?}");
         }
@@ -1071,6 +1087,7 @@ async fn an_app_that_is_half_way_is_not_begun() {
         beside.ask_peers(Box::new(move || Peers {
             seen: vec![(same, "runs".to_owned())],
             serving: vec![same],
+            ..Peers::default()
         }));
         beside.gate(1).await.unwrap();
         assert_eq!(beside.encrypts(), Some(false));
@@ -1201,6 +1218,8 @@ async fn an_app_that_went_back_is_refused_after_a_restart_too() {
     again(&node, 1).await;
     assert_eq!(word(&node).as_deref(), Some("went-back"));
     refused(app.node().gate(1).await);
+    // Its floor says it still, until somebody takes that off too.
+    app.unmark().await;
     // A node that never saw it cannot tell, until it meets a sealed object.
     std::fs::remove_file(app.seen_file()).unwrap();
     app.node().gate(1).await.unwrap();
@@ -1219,6 +1238,8 @@ async fn a_new_node_does_not_believe_less_than_a_live_one_saw() {
         .await;
     let sealed = app.object("current").await;
     let seen = line(0, 0, Use::Sealed);
+    // Nor does its floor say it any more.
+    app.unmark().await;
     for lower in [unused, unsigned.into_bytes(), b"none\n".to_vec()] {
         app.put("current", lower).await;
         let node = app.node();
@@ -1292,6 +1313,92 @@ async fn what_a_node_said_during_an_outage_was_said() {
     }
 }
 
+/// The node ran the app before it was encrypted, stood still through that and beyond its lease,
+/// and an older line was put back. What it knows of the others is of before: in its new lease
+/// epoch it hears them anew, or refuses to say anything.
+#[tokio::test]
+async fn a_node_that_stood_still_hears_the_others_before_it_goes_on() {
+    let app = App::sealed(Use::Unused).await;
+    let older = app.object("current").await;
+    let node = Arc::new(app.node());
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let says = Arc::clone(&said);
+    node.ask_peers(Box::new(move || saw(says.lock().unwrap().clone())));
+    let (now, listed) = (Arc::clone(&said), Arc::new(Mutex::new(None)));
+    let (later, lists) = (line(0, 0, Use::Sealed), Arc::clone(&listed));
+    node.ask_peers_anew(Box::new(move || {
+        let answer = lists.lock().unwrap().unwrap_or_default();
+        if answer {
+            *now.lock().unwrap() = vec![(later, "b".to_owned())];
+        }
+        Box::pin(std::future::ready(answer))
+    }));
+    node.gate(1).await.unwrap();
+    assert_eq!(node.encrypts(), Some(false));
+    app.keys.mark_for_tests().await;
+    app.advance(line(0, 0, Use::Unused), later).await;
+    app.put("current", older).await;
+
+    // They cannot be read: that is no answer, and nothing is written.
+    unavailable(node.gate(2).await);
+    unavailable(node.gate(2).await);
+    *listed.lock().unwrap() = Some(true);
+    let why = refused(node.gate(2).await);
+    assert!(why.contains("live node b saw"), "{why}");
+}
+
+/// An app that was never marked asks the others for nothing, in no lease epoch.
+#[tokio::test]
+async fn an_app_that_was_never_marked_needs_no_heartbeats() {
+    let app = App::new();
+    let node = app.node();
+    node.ask_peers_anew(Box::new(|| panic!("the heartbeats are read")));
+    for epoch in 1..4 {
+        node.gate(epoch).await.unwrap();
+        assert_eq!(node.encrypts(), Some(false));
+    }
+}
+
+/// Somebody saw the app encrypted, and this node hears of it between two looks: from then on
+/// it writes nothing in the clear. A write waits for the look, and does not fail.
+#[tokio::test]
+async fn a_node_that_hears_of_it_writes_nothing_before_it_looked() {
+    let app = App::sealed(Use::Unused).await;
+    let older = app.object("current").await;
+    let later = line(0, 0, Use::Sealed);
+    for put_back in [false, true] {
+        app.put("current", older.clone()).await;
+        app.unmark().await;
+        std::fs::remove_dir_all(app.dir.path().join(SEEN_FOLDER)).ok();
+        let node = Arc::new(app.node());
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let says = Arc::clone(&said);
+        node.ask_peers(Box::new(move || saw(says.lock().unwrap().clone())));
+        node.gate(1).await.unwrap();
+        let writes = |node: &Arc<Sealing>| {
+            let address = address();
+            let name = |key: &str| node.name_of(&address, key);
+            node.seal(Writer::Segment, name, "x".into(), PLAIN_FILE.to_vec())
+        };
+        assert_eq!(writes(&node).unwrap().bytes(), PLAIN_FILE);
+
+        if !put_back {
+            app.advance(line(0, 0, Use::Unused), later).await;
+        }
+        *said.lock().unwrap() = vec![(later, "b".to_owned())];
+        node.hears();
+        assert!(writes(&node).is_err(), "it did not look yet");
+        node.catches_up().await;
+        if put_back {
+            assert!(node.blocked());
+            assert!(writes(&node).is_err());
+        } else {
+            let object = writes(&node).unwrap();
+            assert_eq!(Sealing::number_of(object.bytes()), Some(0));
+        }
+    }
+}
+
 /// `current` gone beside its keys is an error for a node that never saw it too,
 /// and stays one between epochs, where it asks for the line alone.
 #[tokio::test]
@@ -1349,6 +1456,7 @@ async fn a_line_seen_under_another_prefix_does_not_count() {
     app.delete("current").await;
     app.delete("0000000000000000.id").await;
     app.delete(&app.copy(0)).await;
+    app.unmark().await;
     app.node().gate(1).await.unwrap();
 }
 
@@ -1491,6 +1599,7 @@ async fn a_sealed_object_that_nothing_explains_refuses_the_app_while_it_is_there
         kept.push((name, app.object(name).await));
         app.delete(name).await;
     }
+    app.unmark().await;
     for back in [false, true] {
         let node = app.node();
         node.gate(1).await.unwrap();
@@ -1531,6 +1640,7 @@ async fn a_denied_read_explains_no_object() {
     let object = app.seal(0, "wal").await;
     let kept = app.object("current").await;
     app.put("current", b"none\n".to_vec()).await;
+    app.unmark().await;
     let node = app.node();
     node.gate(1).await.unwrap();
     app.fault(Some(Fault::Denied));
