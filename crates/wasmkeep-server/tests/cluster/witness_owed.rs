@@ -6,6 +6,9 @@
 use super::*;
 use object_store::ObjectStoreExt as _;
 
+#[path = "witness_older.rs"]
+mod older;
+
 /// How long a tenure is quiet before its witness looks, on these nodes.
 const OWED: Duration = Duration::from_secs(1);
 /// By when its writes are in the bucket: the look, twice in that time, the
