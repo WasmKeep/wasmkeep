@@ -1701,6 +1701,11 @@ before is enough. Where the line says that the app is not encrypted:
   node was denied is such a sign too. It is never forgotten while the process runs, since a floor
   that was put back looks like one that never had a mark.
 
+- **It bears no line out for another before it looked,** in each lease epoch, nor once it heard that
+  somebody saw more: until then its heartbeat names no data key that it opened. Its word is believed
+  for longer than it may live. `state seal` waits for that look too. So a node looks in each lease
+  epoch, also of an app at rest.
+
 So an app that was never encrypted costs one GET and a listing of all nodes more for each lease epoch,
 and nothing at rest; after a denied read, one more listing. What the node ran before counts again,
 once the others were heard and said nothing later.

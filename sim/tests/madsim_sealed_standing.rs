@@ -363,7 +363,7 @@ impl World {
             },
             ..process
                 .standing
-                .says(process.held.iter().copied().collect())
+                .says(process.held.iter().copied().collect(), Some(process.epoch))
         };
         self.beats[node] = Some(Beat {
             name: self.machines[node].name,
@@ -775,7 +775,6 @@ impl World {
     /// with the heartbeat that is in it, so whoever encrypts the app waits for this node from
     /// then on.
     fn begins(&mut self, node: usize) {
-        self.beats(node);
         let truth = self.truth();
         let whole = self.shown == Shown::True;
         let machine = &mut self.machines[node];
@@ -784,11 +783,7 @@ impl World {
         process.epoch = machine.epochs;
         process.reading = None;
         process.began_with = truth.filter(|_| whole);
-        // It says that it serves the app before it looked again, and others take its word: see
-        // `asks_again`.
-        if process.ran && !whole && !self.somebody_knows() {
-            self.forgotten = true;
-        }
+        self.beats(node);
     }
 
     /// Whoever encrypts the app and rotates its key: nothing beside a line that is not the

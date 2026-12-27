@@ -1295,7 +1295,12 @@ impl Cluster {
         ));
         sealing.keeps(config.history_retention, !config.idle_compaction);
         let said = Arc::clone(&sealing);
-        membership.set_sealed_source(Box::new(move || said.said()));
+        let validity = Arc::new(NodeValidity::new());
+        let lease = Arc::clone(&validity);
+        membership.set_sealed_source(Box::new(move || {
+            let now = lease.get();
+            said.said_in(now.valid(now_ms()).then_some(now.epoch))
+        }));
         let skew = config.lease.max_skew_ms();
         let cluster = Arc::new(Self {
             serves: serves.to_owned(),
@@ -1421,7 +1426,7 @@ impl Cluster {
             renewals: renewals(config.heartbeat, &config.lease),
             lease_attempt: lease_attempt(&config.lease),
             alarm_deletes: Arc::new(tokio::sync::Semaphore::new(ALARM_DELETES)),
-            validity: Arc::new(NodeValidity::new()),
+            validity,
             lease_since: Mutex::new(None),
             viewed: std::sync::atomic::AtomicU64::new(0),
             lapse_hook: std::sync::OnceLock::new(),

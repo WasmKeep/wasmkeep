@@ -854,7 +854,8 @@ impl Sealing {
 
     /// What a heartbeat says: whether the node announces the word, and its
     /// line. Nothing, as before there was one, while an app cannot be sealed.
-    pub(crate) fn said(&self) -> (bool, Option<SealedState>) {
+    /// `epoch`: the lease epoch it is in, if it has its lease ([`Standing::says`]).
+    pub(crate) fn said_in(&self, epoch: Option<u64>) -> (bool, Option<SealedState>) {
         let known = self.known();
         let standing = &known.standing;
         if !standing.asks() {
@@ -882,9 +883,16 @@ impl Sealing {
                 .furthest()
                 .and_then(|line| known.held.get(&line.number))
                 .map(|key| key.drawn_ms()),
-            ..standing.says(known.held.keys().copied().collect())
+            ..standing.says(known.held.keys().copied().collect(), epoch)
         };
         (word, Some(line))
+    }
+
+    /// The same in the epoch of its last look.
+    #[cfg(test)]
+    pub(crate) fn said(&self) -> (bool, Option<SealedState>) {
+        let epoch = self.known().standing.epoch();
+        self.said_in(epoch)
     }
 
     fn ids(&self) -> Vec<String> {
@@ -1804,8 +1812,8 @@ impl Cluster {
     /// Follows the app's `state-keys/current` beside its deploy follower,
     /// whose reads of the change marker `reads` tells of. Never returns.
     ///
-    /// Of an app that is not sealed it reads one object when the marker moved,
-    /// and nothing otherwise: whoever seals an app waits until every live node
+    /// Of an app that is not sealed it reads one object when the marker moved, and what a new
+    /// lease epoch asks for, and nothing otherwise: whoever seals an app waits until every live node
     /// says that it opened its key, so a marker that was lost delays that
     /// command, and no node goes on in the clear unnoticed. Of a sealed one it
     /// reads the line and its key at each read of the app's keys as well, once
@@ -1832,7 +1840,10 @@ impl Cluster {
                         || standing.must_look();
                     (standing.line().is_some(), unsettled || denied)
                 };
+                // Also of an app that is at rest: until it looked in a new lease epoch, this node
+                // cannot say for another how the app stands, nor to a command.
                 let due = unsettled
+                    || !self.sealing.known().standing.is_of(self.validity.epoch())
                     || settled.is_none_or(|(moves, _)| moves != at.0)
                     || (sealed
                         && (settled != Some(at)

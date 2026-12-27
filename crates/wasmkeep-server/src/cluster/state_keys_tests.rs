@@ -409,3 +409,38 @@ async fn a_node_that_took_anothers_place_is_heard_too() {
     let gate = x.sealing_gate(x.validity.epoch()).await;
     assert!(matches!(gate, Err(OwnershipError::Refused(_))), "{gate:?}");
 }
+
+/// The heartbeat that goes out with a new lease is made before the node looked in that epoch, and
+/// is believed for a while, also if the node ends right after: it bears no line out for another.
+#[tokio::test]
+async fn a_heartbeat_bears_a_line_out_only_once_the_node_looked_in_its_epoch() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let secret = crate::secrets::SecretsKey::generate().unwrap();
+    let keys = crate::state_keys::StateKeys::new(Arc::clone(&store), "", "t", "x");
+    keys.first(std::slice::from_ref(&secret)).await.unwrap();
+    let mut config = ClusterConfig::over_one_client("x", "http://x", Arc::clone(&store));
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
+    config.sealing.secrets = vec![secret];
+    let x = Cluster::new(&config, &StateRoot::new("", "t", "x")).unwrap();
+    let serves = || {
+        let body = [
+            b"wasmkeep-node 3\nlive f00d\n1\n".to_vec(),
+            x.membership.lease_payload(),
+        ];
+        let said = NodeInfo::decode(&body.concat()).unwrap().sealed_state;
+        said.unwrap().serves_by().is_some()
+    };
+    assert!(!serves(), "it has no lease");
+    begins(&x);
+    assert!(!serves(), "it did not look");
+    x.sealing_gate(x.validity.epoch()).await.unwrap();
+    assert_eq!(x.sealing().encrypts(), Some(false));
+    assert!(serves());
+
+    x.validity.invalidate();
+    assert!(!serves(), "its lease is over");
+    begins(&x);
+    assert!(!serves(), "a new epoch");
+    x.sealing_gate(x.validity.epoch()).await.unwrap();
+    assert!(serves());
+}

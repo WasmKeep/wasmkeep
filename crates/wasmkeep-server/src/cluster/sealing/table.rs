@@ -307,7 +307,7 @@ impl Other {
     /// Its heartbeats as this node reads them: the text, through the real parser.
     fn peers(self) -> Peers {
         let told = |past: Past, keys: Vec<u64>| {
-            let text = past.standing().says(keys).line();
+            let text = past.standing().says(keys, Some(1)).line();
             SealedState::parse(&text).unwrap()
         };
         let state = match self {
@@ -325,7 +325,7 @@ impl Other {
                 let floor = Marked::Unclear;
                 let said = say(Found::Denied("w".into()), floor, Peers::default());
                 tell(&mut standing, 1, 0, said);
-                SealedState::parse(&standing.says(vec![0]).line()).unwrap()
+                SealedState::parse(&standing.says(vec![0], Some(1)).line()).unwrap()
             }
             Self::KnowsBetter => told(Past::Encrypts, vec![0]),
         };

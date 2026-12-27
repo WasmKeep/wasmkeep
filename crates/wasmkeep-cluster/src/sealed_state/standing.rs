@@ -860,14 +860,21 @@ impl<W: Clone + PartialEq> Standing<W> {
     }
 }
 
-impl<W> Standing<W> {
+impl<W: Clone + PartialEq> Standing<W> {
     /// What the node's heartbeat says of this, `held` being the numbers of the data keys that
-    /// it opened since it started. The rest of the line is the node's own.
+    /// it opened since it started, and `epoch` the lease epoch it is in (`None`: it has no
+    /// lease). The rest of the line is the node's own.
+    ///
+    /// A node that writes in the clear and has to look first bears no line out for another
+    /// ([`SealedState::serves_by`]): it says so by not naming its keys, which is what every
+    /// version reads. Its word may outlive it.
     #[must_use]
-    pub fn says(&self, held: Vec<u64>) -> SealedState {
+    pub fn says(&self, held: Vec<u64>, epoch: Option<u64>) -> SealedState {
         let reason = self.reason.as_ref().or(self.met.as_ref());
+        let looked = epoch.is_some() && self.epoch == epoch && !self.must_look();
+        let first = self.stands == Stands::Plain && !looked;
         SealedState {
-            keys: held,
+            keys: if first { Vec::new() } else { held },
             seen: self.furthest.map(|line| Seen {
                 number: line.number,
                 oldest: line.oldest,
@@ -1088,6 +1095,21 @@ mod tests {
             began.judge(1, clear(Since::Lease)).unheard(),
             Some(Since::Asked)
         );
+    }
+
+    /// What it says is believed for longer than it may live. So it says that it serves the app
+    /// only in a lease epoch in which it was let to, and not once it heard that somebody saw
+    /// more.
+    #[test]
+    fn a_node_bears_a_line_out_only_in_an_epoch_in_which_it_looked() {
+        let unused = line(0, Use::Unused);
+        let mut standing = plain();
+        let serves = |standing: &Standing<_>, epoch| standing.says(vec![0], epoch).serves_by();
+        assert_eq!(serves(&standing, Some(1)), Some(unused));
+        assert_eq!(serves(&standing, Some(2)), None, "a new epoch");
+        assert_eq!(serves(&standing, None), None, "no lease");
+        standing.hears(&[(line(0, Use::Sealed), "b".to_owned())]);
+        assert_eq!(serves(&standing, Some(1)), None, "it has to look");
     }
 
     /// Nodes come and go for as long as a process runs. What it forgets of them is never the
