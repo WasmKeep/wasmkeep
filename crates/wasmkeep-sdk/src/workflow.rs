@@ -71,6 +71,9 @@ use crate::wire::{self, Reader, Writer};
 #[cfg(feature = "actor")]
 use crate::{SqlError, Value, alarms, now_ms, params, storage};
 
+#[cfg(feature = "actor")]
+pub mod steps;
+
 const PREFIX: &str = "/wasmkeep-workflow/v1";
 const MAX_BODY: usize = 16 * 1024 * 1024;
 

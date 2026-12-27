@@ -55,6 +55,12 @@ impl Shop {
     }
 
     async fn restore(&self) {
+        // One that stopped while the bucket was slow counts until its lease has run out.
+        eventually("no node is live", async || {
+            let live = wasmkeep_server::apps::live_nodes(self.store.clone(), "", "default", "shop");
+            live.await.unwrap().is_empty()
+        })
+        .await;
         let args = ["restore", "--from", "s3://archive", "--bucket", "s3://live"];
         let args = [&args[..], &["--app", "default/shop", "--in-place"]].concat();
         archive_command(&args, &self.archive, &self.store).await;

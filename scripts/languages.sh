@@ -63,6 +63,8 @@ rust_examples=(
   'patterns/tree|patterns_tree|actor'
   'patterns/big-room|patterns_big_room|actor'
   'patterns/db|patterns_db|actor'
+  'patterns/workflow|workflow|actor'
+  'order-steps||actor'
   'sharded-kv/app|sharded_kv_app|actor'
   'workflows/orders|workflows_orders|actor'
   'workflows/ledger|workflows_ledger|actor'
@@ -149,7 +151,7 @@ echo '-- crates/wasmkeep-server/tests/guests/c-stack'
 crates/wasmkeep-server/tests/guests/c-stack/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/c-front'
 crates/wasmkeep-server/tests/guests/c-front/build.sh
-for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm \
+for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm examples/c-order-steps/order_steps.wasm \
   examples/c-sharded-kv/sharded_kv.wasm examples/c-todo-front/front.wasm crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm; do
   # Print first: a failed print stops the script (set -e), and only grep's no-match is tolerated.
   printed=$(wasm-tools print "$wasm")
@@ -237,7 +239,7 @@ python3 -I scripts/check-call-stack.py examples/{c,d,zig}-*/*.wasm crates/wasmke
 
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \
-  --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --test front_langs --test big_room "${threads[@]}"
+  --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test workflow_steps --test fetch_langs --test db_langs --test room_langs --test front_langs --test big_room "${threads[@]}"
 echo '-- what each language was told is saved, on two nodes, and its files'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test cluster -E "(test(/^saved_langs/) | test(/sdk_keeps_files/)) and ($tests)" "${threads[@]}"
 echo '-- the connectors from every language (WASMKEEP_TEST_POSTGRES_URL, _MYSQL_URL, _REDIS_URL, _NATS_URL; nothing without)'
@@ -248,7 +250,7 @@ echo '-- the todo front, in every language, and the projects wasmkeep new writes
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"
 echo '-- apps whose node dies at every write, in every language that has the test kit'
 cargo build -p wasmkeep-cli --locked
-for dir in examples/orders examples/shop examples/todo-front/deaths examples/agent; do
+for dir in examples/orders examples/shop examples/order-steps examples/todo-front/deaths examples/agent; do
   (cd "$dir" && WASMKEEP_BIN="$root/target/debug/wasmkeep" cargo test --locked)
 done
 (cd sdks/typescript && WASMKEEP_BIN="$root/target/debug/wasmkeep" npm test --silent -- test-kit)

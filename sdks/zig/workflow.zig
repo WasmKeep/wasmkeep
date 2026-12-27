@@ -168,3 +168,80 @@ pub const Client = struct {
         return Status.fromC(raw);
     }
 };
+
+/// A continuation. The reply methods copy the bytes before returning.
+pub const Target = struct {
+    name: []const u8,
+    input: []const u8,
+
+    fn raw(self: Target) c.wk_step_target {
+        return .{ .name = toBytes(self.name), .input = toBytes(self.input) };
+    }
+};
+
+/// Borrowed during a handler call. Forward key to outside providers.
+pub const Step = struct {
+    definition: []const u8,
+    position: u64,
+    name: []const u8,
+    key: []const u8,
+    input: []const u8,
+    signal: enum { none, event, timeout },
+    payload: []const u8,
+    out: *c.wk_step_reply,
+
+    pub fn next(self: Step, result: []const u8, to: Target) void {
+        c.wk_step_next(self.out, toBytes(result), to.raw());
+    }
+    pub fn sleep(self: Step, result: []const u8, to: Target, delay_ms: u64) void {
+        c.wk_step_sleep(self.out, toBytes(result), to.raw(), delay_ms);
+    }
+    pub fn wait(self: Step, result: []const u8, to: Target, event: []const u8, timeout_ms: u64) void {
+        c.wk_step_wait(self.out, toBytes(result), to.raw(), toBytes(event), timeout_ms);
+    }
+    pub fn done(self: Step, output: []const u8) void {
+        c.wk_step_done(self.out, toBytes(output));
+    }
+    pub fn retry(self: Step, reason: []const u8, exhausted: ?Target) void {
+        c.wk_step_retry(self.out, toBytes(reason), if (exhausted) |to| &to.raw() else null);
+    }
+    pub fn fail(self: Step, reason: []const u8) void {
+        c.wk_step_fail(self.out, toBytes(reason));
+    }
+};
+
+pub fn initHandler() !void {
+    if (!c.wk_step_init_handler()) return error.StepInit;
+}
+
+/// Set pub const panic = wk.workflow.panic in the handler's root file.
+pub const panic = std.debug.FullPanic(struct {
+    fn report(message: []const u8, _: ?usize) noreturn {
+        c.wk_step_panic(toBytes(message));
+        @trap();
+    }
+}.report);
+
+/// Call one named step. Return without answering for unknown work.
+pub fn handle(engine: [*:0]const u8, req: anytype, comptime work: fn (Step) anyerror!void) c.wk_response {
+    const Adapter = struct {
+        fn run(s: [*c]const c.wk_step, out: ?*c.wk_step_reply) callconv(.c) void {
+            const step = Step{
+                .definition = fromBytes(s.*.definition),
+                .name = fromBytes(s.*.name),
+                .key = fromBytes(s.*.key),
+                .position = s.*.position,
+                .input = fromBytes(s.*.input),
+                .signal = switch (s.*.signal) {
+                    c.WK_STEP_EVENT => .event,
+                    c.WK_STEP_TIMEOUT => .timeout,
+                    else => .none,
+                },
+                .payload = fromBytes(s.*.payload),
+                .out = out.?,
+            };
+            work(step) catch |err| step.retry(@errorName(err), null);
+        }
+    };
+    return c.wk_step_handle(engine, req.raw, Adapter.run);
+}

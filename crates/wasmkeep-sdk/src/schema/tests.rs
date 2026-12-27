@@ -20,6 +20,8 @@ fn patterns() -> Vec<&'static Pattern> {
         &crate::shard::life::PATTERN,
         &crate::kv::MAPPED_PATTERN,
         &crate::workflow::PATTERN,
+        &crate::workflow::steps::ENGINE,
+        &crate::workflow::steps::HANDLER,
     ]
 }
 

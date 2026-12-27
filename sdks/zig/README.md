@@ -205,6 +205,10 @@ and reads its history: `publish`, `history`, `historyJson`.
 
 ## Workflows
 
+For [named steps](https://github.com/WasmKeep/wasmkeep/blob/main/docs/named-steps.md),
+link `wasmkeep_steps.c`. Use `wk.workflow.initHandler` and `wk.workflow.handle`.
+Set `pub const panic = wk.workflow.panic;` in the root file.
+
 `wk.workflow` ([`workflow.zig`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/zig/workflow.zig)) wraps the C SDK's client
 of [ADR 0019](https://github.com/WasmKeep/wasmkeep/blob/main/docs/adr/0019-workflows-as-an-sdk-pattern.md)'s
 workflows, for a workflow class run by the Rust SDK

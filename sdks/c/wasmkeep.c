@@ -916,6 +916,7 @@ bool wk_call_response_header(const wk_call_response *response, size_t i, wk_byte
 /* ---------------------------------------------------------------- HTTP */
 
 typedef struct request_state {
+  wasi_http_types_own_response_outparam_t out;
   wasi_http_types_own_incoming_request_t handle;
   bool body_read;
   const char *body_error;
@@ -1296,6 +1297,12 @@ static void send_response(wasi_http_types_own_response_outparam_t out, wk_respon
   wasi_http_types_static_outgoing_body_finish(body, NULL, &ferr);
 }
 
+/* A panic hook can send its retry before the instance traps. */
+void wk_step_abort_response(wk_request *req, wk_response response) {
+  const request_state *st = req->raw_;
+  send_response(st->out, &response);
+}
+
 static const char *const method_names[] = {"GET", "HEAD", "POST", "PUT", "DELETE",
                                            "CONNECT", "OPTIONS", "TRACE", "PATCH"};
 
@@ -1310,7 +1317,7 @@ static char *dup_n(const uint8_t *p, size_t n) {
 void exports_wasi_http_incoming_handler_handle(exports_wasi_http_incoming_handler_own_incoming_request_t request,
                                                exports_wasi_http_incoming_handler_own_response_outparam_t out) {
   wasi_http_types_borrow_incoming_request_t borrowed = wasi_http_types_borrow_incoming_request(request);
-  request_state st = {.handle = request};
+  request_state st = {.handle = request, .out = out};
 
   wasi_http_types_method_t method;
   wasi_http_types_method_incoming_request_method(borrowed, &method);

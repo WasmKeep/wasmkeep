@@ -1098,19 +1098,17 @@ pub(super) async fn collect_response(
         return Err(e);
     }
     let body = bytes;
-    // The host's range never reaches the calling guest (ADR 0023): not
-    // the node that served a hop (`x-wasmkeep-node`), nor any name the
-    // callee set. The one exception, a hop's unknown outcome, is added
-    // back by `collect_hop_response` (SDKs read it). Nor does the hop's
-    // framing: the body is whole here (its `content-length` stays true),
-    // and a guest passing the answer on could not set `transfer-encoding`
-    // or `connection` itself.
+    // The SDK step marker is the only guest reply header in the
+    // reserved range that reaches the caller (ADR 0023).
+    // collect_hop_response adds back the host's unknown outcome.
+    // Drop hop framing. The complete body keeps its content length.
     let headers = parts
         .headers
         .iter()
         .filter(|(k, _)| {
             let k = k.as_str();
-            !is_wasmkeep_header(k) && (k == "content-length" || !HOP_BY_HOP.contains(&k))
+            k == "x-wasmkeep-steps"
+                || (!is_wasmkeep_header(k) && (k == "content-length" || !HOP_BY_HOP.contains(&k)))
         })
         .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
         .collect();
@@ -1290,6 +1288,36 @@ mod peer_answer_tests {
             .headers
             .iter()
             .any(|(k, v)| k == "x-wasmkeep-outcome" && v == "unknown")
+    }
+
+    #[tokio::test]
+    async fn the_step_marker_reaches_the_caller_locally_and_over_a_hop() {
+        let budget = BodyBudget::one();
+        let reply = || {
+            hop_answer(
+                StatusCode::CONFLICT,
+                &[
+                    ("x-wasmkeep-steps", "1;input=65536"),
+                    ("x-wasmkeep-steps-extra", "x"),
+                    ("x-wasmkeep-node", "b"),
+                    ("x-wasmkeep-outcome", "unknown"),
+                ],
+            )
+        };
+        for answer in [
+            collect_response(reply(), &budget, false).await.unwrap(),
+            collect_hop_response(reply(), &budget, false).await.unwrap(),
+        ] {
+            let sdk: Vec<_> = answer
+                .headers
+                .iter()
+                .filter(|(k, _)| k.starts_with("x-wasmkeep-"))
+                .collect();
+            assert_eq!(
+                sdk,
+                [&("x-wasmkeep-steps".to_string(), "1;input=65536".to_string())]
+            );
+        }
     }
 
     /// ADR 0023, amendment of 2026-12-17: a hop's answer the host made to

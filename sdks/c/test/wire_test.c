@@ -1087,7 +1087,78 @@ static void test_workflow_client(void) {
   CHECK(fake.calls == 0);
 }
 
+static void test_step_vectors(void) {
+  FILE *f = fopen("../../../crates/wasmkeep-sdk/src/workflow/steps/wire-vectors.txt", "r");
+  CHECK(f != NULL);
+  if (!f)
+    return;
+  char line[2048];
+  while (fgets(line, sizeof line, f)) {
+    if (*line == '#' || !strncmp(line, "deadline|", 9))
+      continue;
+    char *kind = strtok(line, "|"), *name = strtok(NULL, "|"), *hex = strtok(NULL, "\r\n");
+    if (!strcmp(kind, "header")) {
+      CHECK_STR(name, WK_STEP_HEADER);
+      CHECK_STR(hex, WK_STEP_LIMITS);
+      continue;
+    }
+    bool valid = strncmp(name, "bad-", 4) != 0;
+    uint8_t buf[1024];
+    wk_bytes body = {(const char *)buf, unhex(buf, hex)};
+    wk_bytes input = {"\0\xff", 2};
+    if (!strcmp(kind, "request")) {
+      wk_step s;
+      CHECK(wk_step_decode(body, &s) == valid);
+      if (!valid)
+        continue;
+      bool later = !strcmp(name, "later");
+      CHECK(same(s.name, B("loop")) && same(s.definition, B("v1")) && same(s.input, input));
+      CHECK(s.position == (later ? UINT64_MAX : 2));
+      CHECK(same(s.key, later ? B("shop-42-18446744073709551615") : B("0123456789abcdef0123456789abcdef-2")));
+      CHECK(s.signal == (later || !strcmp(name, "none") ? WK_STEP_NONE
+                         : !strcmp(name, "timeout") ? WK_STEP_TIMEOUT
+                                                    : WK_STEP_EVENT));
+      CHECK(s.payload.len == (!strcmp(name, "event-ff") ? 1u : 0u));
+      if (s.payload.len)
+        CHECK(same(s.payload, B("\xff")));
+      for (size_t i = 0; i < body.len; i++)
+        CHECK(!wk_step_decode((wk_bytes){body.ptr, i}, &s));
+    } else {
+      CHECK(wk_step_valid(body, false) == valid);
+      CHECK(wk_step_valid(body, true) == (valid && strncmp(name, "retry", 5) != 0));
+      if (!valid)
+        continue;
+      for (size_t i = 0; i < body.len; i++)
+        CHECK(!wk_step_valid((wk_bytes){body.ptr, i}, false));
+      wk_step_reply out = {0};
+      wk_step_target to = {B("loop"), input};
+      if (!strcmp(name, "next"))
+        wk_step_next(&out, B(""), to);
+      else if (!strcmp(name, "sleep-500"))
+        wk_step_sleep(&out, B(""), to, 500);
+      else if (!strcmp(name, "wait-500"))
+        wk_step_wait(&out, B(""), to, B("ok"), 500);
+      else if (!strcmp(name, "done-empty"))
+        wk_step_done(&out, B(""));
+      else if (!strcmp(name, "done-ff"))
+        wk_step_done(&out, B("\xff"));
+      else if (!strcmp(name, "retry-busy"))
+        wk_step_retry(&out, B("busy"), NULL);
+      else if (!strcmp(name, "retry-busy-loop"))
+        wk_step_retry(&out, B("busy"), &to);
+      else if (!strcmp(name, "fail-stop"))
+        wk_step_fail(&out, B("stop"));
+      else
+        CHECK(false);
+      CHECK_STR(hex_of(&out.frame), hex);
+      free(out.frame.ptr);
+    }
+  }
+  fclose(f);
+}
+
 int main(void) {
+  test_step_vectors();
   test_framing();
   test_hex();
   test_shard_hash();

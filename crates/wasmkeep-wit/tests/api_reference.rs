@@ -828,13 +828,23 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["test_kit::TestApp::deaths", "TestApp.deaths", "test_kit.TestApp.deaths", "testkit.App.Deaths", "wk_test_deaths", "test_kit.App.deaths"],
         ["test_kit::every_death", "everyDeath", "test_kit.every_death", "testkit.EveryDeath", "wk_every_death", "test_kit.everyDeath"],
     ]),
-    ("Writing a workflow", "workflows.md#writing-a-workflow", &[
-        ["workflow::Run", "workflow.define", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
-        ["workflow::Run::step", "workflow.Run.step", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
-        ["workflow::Run::try_step", "workflow.Run.tryStep", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
-        ["workflow::Run::sleep", "workflow.Run.sleep", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
-        ["workflow::Run::sleep_until", "workflow.Run.sleepUntil", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
-        ["workflow::Run::wait_for_event", "workflow.Run.waitForEvent", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
+    ("Named steps", "named-steps.md", &[
+        ["workflow::steps::init_handler", "gap:named-steps", "steps.init_handler", "workflow.InitHandler", "wk_step_init_handler", "wk.workflow.initHandler"],
+        ["workflow::steps::handle", "gap:named-steps", "steps.handle", "workflow.Handle", "wk_step_handle", "wk.workflow.handle"],
+        ["workflow::steps::Move::next", "gap:named-steps", "steps.next", "workflow.Next", "wk_step_next", "wk.workflow.Step.next"],
+        ["workflow::steps::Move::sleep", "gap:named-steps", "steps.sleep", "workflow.Sleep", "wk_step_sleep", "wk.workflow.Step.sleep"],
+        ["workflow::steps::Move::wait", "gap:named-steps", "steps.wait", "workflow.Wait", "wk_step_wait", "wk.workflow.Step.wait"],
+        ["workflow::steps::Move::Done", "gap:named-steps", "steps.done", "workflow.Done", "wk_step_done", "wk.workflow.Step.done"],
+        ["workflow::steps::Move::retry", "gap:named-steps", "steps.retry", "workflow.Retry", "wk_step_retry", "wk.workflow.Step.retry"],
+        ["workflow::steps::Move::Fail", "gap:named-steps", "steps.fail", "workflow.Fail", "wk_step_fail", "wk.workflow.Step.fail"],
+    ]),
+    ("Replay workflows", "workflows.md#writing-a-workflow", &[
+        ["workflow::Run", "workflow.define", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
+        ["workflow::Run::step", "workflow.Run.step", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
+        ["workflow::Run::try_step", "workflow.Run.tryStep", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
+        ["workflow::Run::sleep", "workflow.Run.sleep", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
+        ["workflow::Run::sleep_until", "workflow.Run.sleepUntil", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
+        ["workflow::Run::wait_for_event", "workflow.Run.waitForEvent", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
     ]),
     ("Typed clients", "typed-clients.md", &[
         ["contract!", "defineContract", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
@@ -1801,6 +1811,30 @@ fn the_narrow_worlds_lack_only_files_connectors_webhook_and_http_stream() {
         assert_eq!(
             exports, exports_without,
             "{with} and {without} export the same"
+        );
+    }
+}
+
+/// The languages job compiles these examples. Keep the samples in the guide
+/// as complete functions taken from those sources.
+#[test]
+fn named_step_samples_match_the_examples() {
+    let root = repository();
+    let guide = std::fs::read_to_string(root.join("docs/named-steps.md")).unwrap();
+    for (language, file) in [
+        ("rust", "order-steps/src/lib.rs"),
+        ("python", "py-order-steps/app.py"),
+        ("go", "go-order-steps/main.go"),
+        ("c", "c-order-steps/order_steps.c"),
+        ("zig", "zig-order-steps/order_steps.zig"),
+    ] {
+        let fence = format!("```{language}\n");
+        let (_, rest) = guide.split_once(&fence).unwrap();
+        let (sample, _) = rest.split_once("\n```").unwrap();
+        let example = std::fs::read_to_string(root.join("examples").join(file)).unwrap();
+        assert!(
+            sample.contains("order(") && example.contains(sample),
+            "sync the {language} sample with {file}"
         );
     }
 }

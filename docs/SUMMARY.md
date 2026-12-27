@@ -36,6 +36,7 @@
 - [When a node dies, and how it scales](failover-and-scaling.md)
 - [Key-value and queues](kv-and-queues.md)
 - [Workflows](workflows.md)
+  - [Workflows with named steps](named-steps.md)
 - [A database kept by one actor](database.md)
 - [Connections: many actors, one database](connections.md)
 - [PostgreSQL through a connection](connect-postgres.md)
