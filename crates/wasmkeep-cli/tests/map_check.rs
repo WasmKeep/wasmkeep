@@ -171,11 +171,14 @@ impl Shop {
             .unwrap();
         (child, log)
     }
-    /// Which version is deployed.
-    fn deployed(&self) -> String {
+    /// Which version is deployed, and its sequence. The line's number of actors comes from
+    /// the last heartbeat and moves by itself.
+    fn deployed(&self) -> Vec<String> {
         let status = self.good(&["cluster", "status"]);
         let line = status.lines().find(|l| l.starts_with("acme/shop "));
-        line.unwrap_or_else(|| panic!("{status}")).to_owned()
+        let line = line.unwrap_or_else(|| panic!("{status}"));
+        let words = line.split_whitespace().skip(1).take(2);
+        words.map(str::to_owned).collect()
     }
     /// The keeper of `map`, put back a moment before now. `wait` for the end of the restore.
     fn keeper_back(&self, map: &str, wait: bool) {
