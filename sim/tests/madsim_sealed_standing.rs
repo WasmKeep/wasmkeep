@@ -864,7 +864,7 @@ impl World {
         }
         for node in 0..3 {
             let goes = self.machines[node].runs.is_some() && self.machines[node].paused <= self.now;
-            if goes && (self.now + node as u64) % BEAT == 0 {
+            if goes && (self.now + node as u64).is_multiple_of(BEAT) {
                 self.beats(node);
                 self.hears(node);
             }
