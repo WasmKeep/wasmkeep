@@ -12,16 +12,16 @@
 //! What must hold, whatever comes in whatever order:
 //!
 //! - once a node was told that the app is encrypted, or that it may be, it makes nothing in
-//!   the clear;
-//! - it serves nothing beside a line that is behind the furthest that it, or a live node,
-//!   saw;
+//!   the clear: what lets it is said in one place, `may_write_in_the_clear`;
+//! - it serves nothing beside a line that is behind the furthest that it, or a node that was
+//!   live while it ran, saw;
 //! - an app that never was encrypted is refused for no longer than something is wrong with
 //!   its keys, and never for a read that is denied;
 //! - a read without an answer changes nothing.
 //!
 //! [ADR 0051]: ../../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 
-use super::{Current, Use};
+use super::{Current, HALF_WAY, SealedState, Seen, Use};
 
 /// What the record of the app's upgrade floor says of its encryption, for a node that may
 /// not read its data keys.
@@ -47,6 +47,8 @@ pub enum KeyFault<W> {
         /// The ids of those it is under.
         under: Vec<String>,
     },
+    /// The node was given no secrets key.
+    NoSecrets(W),
     /// There is no copy of it.
     Missing(W),
     /// Anything else that is wrong with it.
@@ -73,16 +75,49 @@ pub enum Found<W> {
 pub struct Answer<W> {
     /// The line.
     pub line: Found<W>,
-    /// What the app's upgrade floor says, if it was asked: it is where the line is absent
-    /// or denied, or says that the app is not encrypted. Of all but a denied one
-    /// [`Marked::Sealed`] counts only if the mark was read before the line was.
-    pub floor: Option<Marked>,
-    /// The lines that live nodes say they checked, from before the bucket was asked, each
-    /// with the node's id.
-    pub peers: Vec<(Current, String)>,
+    /// What the app's upgrade floor says: of a line that was read, whether the node had
+    /// read a mark before it; of one that is denied, what it says now.
+    pub floor: Marked,
+    /// What live nodes said, from before the bucket was asked.
+    pub peers: Peers,
     /// Whether the object that was [met](Standing::meets) is still there. `None`: none had
     /// been met when the bucket was asked.
     pub there: Option<bool>,
+}
+
+/// What live nodes say of the line, each in its heartbeat ([`SealedState`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Peers {
+    /// The furthest line that each checked, since whenever, with the node's id.
+    pub seen: Vec<(Current, String)>,
+    /// The lines by which nodes serve the app now ([`SealedState::serves_by`]).
+    pub serving: Vec<Current>,
+}
+
+impl Peers {
+    /// Of the live nodes: each with its id, what it says, and whether its process was seen
+    /// to live ([`is_renewed`]). What a node saw counts at once. That it serves the app
+    /// counts only of a process that lives.
+    pub fn of<'a>(live: impl Iterator<Item = (&'a str, &'a SealedState, bool)>) -> Self {
+        let mut said = Self::default();
+        for (id, state, renewed) in live {
+            said.serving.extend(state.serves_by().filter(|_| renewed));
+            let line = state.seen.as_ref().and_then(Current::seen);
+            said.seen.extend(line.map(|line| (line, id.to_owned())));
+        }
+        said
+    }
+}
+
+/// Whether the process that wrote a node's heartbeat was seen to live, by the heartbeat read
+/// before (`None`: there was none) and this one: each with the process's token, when it was
+/// written, by whatever clock, and what this said of the one before. One heartbeat outlives
+/// its process, and another process under the same id begins anew.
+#[must_use]
+pub fn is_renewed(before: Option<(Option<&str>, u64, bool)>, now: (Option<&str>, u64)) -> bool {
+    before.is_some_and(|(process, written, renewed)| {
+        process == now.0 && (renewed || written != now.1)
+    })
 }
 
 /// Why the node refuses the app.
@@ -94,7 +129,7 @@ pub enum Reason<W> {
         line: Option<Current>,
         /// The furthest.
         seen: Current,
-        /// The live nodes that saw it, sorted; none: this node did.
+        /// The nodes that saw it, sorted, live or not any more; none: this node did.
         by: Vec<String>,
     },
     /// The app's floor says that it is encrypted, and there is no line.
@@ -102,7 +137,8 @@ pub enum Reason<W> {
     /// The floor says so, and the line says that it is not. Either the command that encrypts
     /// the app was stopped between the two, or an older line was put back. Nothing tells them
     /// apart to a node that has not run the app in the clear in this process, and hears of no
-    /// live one that sees the same line: it would write in the clear into an encrypted app.
+    /// live one that serves it by the same line: it would write in the clear into an encrypted
+    /// app.
     HalfWay,
     /// The line may not be read.
     Denied {
@@ -159,7 +195,7 @@ enum Stands {
     NotAsked,
     /// It has to be asked.
     Unread,
-    /// Not encrypted.
+    /// Not encrypted: it runs in the clear, or did until it was refused.
     Plain,
     Sealed(Current),
 }
@@ -192,6 +228,10 @@ pub struct Node {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict<W> {
     kind: Kind<W>,
+    /// [`Standing::heard`] from now on; `None`: as it was.
+    heard: Option<Vec<(Current, String)>>,
+    /// The line was read, and is what decides.
+    read: bool,
     denied: Option<Marked>,
     there: Option<bool>,
 }
@@ -200,14 +240,38 @@ pub struct Verdict<W> {
 enum Kind<W> {
     /// The app stands so. With the line whose MAC was checked.
     Fine(Stands, Option<Current>),
+    /// It is not encrypted, by the permission that this has.
+    Clear(Clear),
     Refuse(Reason<W>),
     /// Refused if this lasts, and at once by a node that begins an epoch. Until then the
     /// node goes on as it knew the app.
     IfItLasts(Reason<W>),
-    /// Nothing changes: it runs in the clear until its next epoch.
-    Keep,
     /// The line may not be read, and the app never was encrypted: it is served.
-    NeverSealed,
+    NeverSealed(Clear),
+}
+
+/// [`Standing::may_write_in_the_clear`]: `None`, it may not; else with the line whose MAC was
+/// checked, if one was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Clear(Option<Option<Current>>);
+
+impl Clear {
+    const fn is_given(self) -> bool {
+        self.0.is_some()
+    }
+
+    fn checked(self, line: Current) -> Self {
+        Self(self.0.map(|_| Some(line)))
+    }
+
+    /// The node serves the app in the clear, or refuses it for `reason`.
+    fn or<W>(self, reason: Reason<W>) -> Kind<W> {
+        if self.is_given() {
+            Kind::Clear(self)
+        } else {
+            Kind::Refuse(reason)
+        }
+    }
 }
 
 impl<W> Verdict<W> {
@@ -217,20 +281,29 @@ impl<W> Verdict<W> {
     pub fn checked(&self) -> Option<Current> {
         match self.kind {
             Kind::Fine(_, checked) => checked,
-            _ => None,
+            Kind::Clear(Clear(given)) => given.flatten(),
+            Kind::NeverSealed(_) | Kind::Refuse(_) | Kind::IfItLasts(_) => None,
         }
     }
 
-    /// The bucket denied the read, and the node goes on in the clear until its next epoch.
+    /// The app is refused since its floor and its line say two things.
+    #[must_use]
+    pub fn is_half_way(&self) -> bool {
+        matches!(self.kind, Kind::Refuse(Reason::HalfWay))
+    }
+
+    /// The bucket denied the read, and nobody says that the app is encrypted: a node that
+    /// serves it goes on for a while.
     #[must_use]
     pub fn keeps(&self) -> bool {
-        matches!(self.kind, Kind::Keep)
+        let nobody = Told::Nobody;
+        matches!(&self.kind, Kind::IfItLasts(Reason::Denied { by, .. }) if *by == nobody)
     }
 
     /// The same of an app that never was encrypted: it is served.
     #[must_use]
     pub fn never_sealed(&self) -> bool {
-        matches!(self.kind, Kind::NeverSealed)
+        matches!(self.kind, Kind::NeverSealed(_))
     }
 
     /// This node cannot read how far it saw the app's encryption go.
@@ -238,11 +311,16 @@ impl<W> Verdict<W> {
     pub fn seen_unreadable(why: W) -> Self {
         Self {
             kind: Kind::Refuse(Reason::SeenUnreadable(why)),
+            heard: None,
+            read: false,
             denied: None,
             there: None,
         }
     }
 }
+
+/// Nodes whose words are remembered at the most.
+const REMEMBERED: usize = 64;
 
 /// See the module's documentation. `W`: how the reasons are worded.
 #[derive(Debug, Clone)]
@@ -251,6 +329,13 @@ pub struct Standing<W> {
     stands: Stands,
     /// The furthest line whose MAC was checked, by this node on this data directory.
     furthest: Option<Current>,
+    /// The furthest line that each other node said that it saw, while this process ran. It
+    /// counts like its own: that node may be gone, or have started again, and not say it any
+    /// more.
+    heard: Vec<(Current, String)>,
+    /// What the line gave as a reason when it was last read. A read that is denied does not
+    /// undo it.
+    line_said: Option<Reason<W>>,
     /// The app's floor says that it is, or was about to be, encrypted. That stays true, but
     /// for [`Self::unmark`].
     marked: bool,
@@ -281,6 +366,8 @@ impl<W: Clone + PartialEq> Standing<W> {
             },
             node,
             furthest: None,
+            heard: Vec::new(),
+            line_said: None,
             marked: false,
             reason: None,
             met: None,
@@ -423,17 +510,17 @@ impl<W: Clone + PartialEq> Standing<W> {
         }
     }
 
-    /// What `answer` means, given what is known, for a node in lease epoch `epoch`.
+    /// What `answer` means, given what is known.
     #[must_use]
-    pub fn judge(&self, epoch: u64, answer: Answer<W>) -> Verdict<W> {
+    pub fn judge(&self, answer: Answer<W>) -> Verdict<W> {
+        let heard = self.has_heard(&answer.peers.seen);
+        let clear = self.may_write_in_the_clear(&answer, &heard);
         let Answer {
-            line,
-            floor,
-            peers,
-            there,
+            line, floor, there, ..
         } = answer;
         let denied = matches!(line, Found::Denied(_));
-        let denied = denied.then(|| floor.unwrap_or(Marked::Unclear));
+        let read = !denied;
+        let denied = denied.then_some(floor);
         // A line explains the object once its key proves it, not by what it says.
         let explains = match (&line, &self.met) {
             (Found::Line(line, Ok(())), Some(Reason::Met { number, .. })) => {
@@ -442,138 +529,174 @@ impl<W: Clone + PartialEq> Standing<W> {
             _ => false,
         };
         let there = there.map(|there| there && !explains);
-        let kind = match line {
-            Found::Absent => self.absent(floor, &peers),
-            // It is behind whatever was seen, as an absent one.
-            Found::NoKey => match self.absent(None, &peers) {
-                Kind::Fine(..) if self.is_half_way(floor) => Kind::Refuse(Reason::HalfWay),
-                kind => kind,
+        let shown = match &line {
+            Found::Absent | Found::NoKey => Some(None),
+            Found::Line(line, _) => Some(Some(*line)),
+            Found::Denied(_) | Found::Broken(_) => None,
+        };
+        let kind = match shown.and_then(|line| self.went_back(line, &heard)) {
+            Some(back) => Kind::Refuse(back),
+            None => match line {
+                Found::Absent => clear.or(Reason::KeysGone),
+                Found::NoKey => clear.or(Reason::HalfWay),
+                Found::Denied(why) => self.denies(clear, floor, why, &heard),
+                Found::Broken(why) => Kind::Refuse(Reason::Broken(why)),
+                Found::Line(line, key) if line.used == Use::Unused => match key {
+                    // Whoever wrote it had not the key that it names.
+                    Err(KeyFault::Forged(why)) => Kind::Refuse(Reason::Broken(why)),
+                    Ok(()) => clear.checked(line).or(Reason::HalfWay),
+                    // Nothing is sealed under an unused key: the app runs where no key is
+                    // configured. That is all that a fault of the key is here.
+                    Err(
+                        KeyFault::OtherSecrets { .. }
+                        | KeyFault::NoSecrets(_)
+                        | KeyFault::Missing(_)
+                        | KeyFault::Broken(_),
+                    ) => clear.or(Reason::HalfWay),
+                },
+                Found::Line(line, key) => match key {
+                    Ok(()) => Kind::Fine(Stands::Sealed(line), Some(line)),
+                    Err(KeyFault::OtherSecrets { number, under }) => {
+                        Kind::Refuse(Reason::NoKey { number, under })
+                    }
+                    Err(KeyFault::Missing(why)) if self.line().is_some() => {
+                        Kind::IfItLasts(Reason::KeyMissing(why))
+                    }
+                    // It would go on in the clear meanwhile.
+                    Err(KeyFault::Missing(why)) => Kind::Refuse(Reason::KeyMissing(why)),
+                    Err(
+                        KeyFault::Forged(why) | KeyFault::NoSecrets(why) | KeyFault::Broken(why),
+                    ) => Kind::Refuse(Reason::Broken(why)),
+                },
             },
-            Found::Denied(why) => self.denies(epoch, floor, why, &peers),
-            Found::Broken(why) => Kind::Refuse(Reason::Broken(why)),
-            Found::Line(line, key) => self.reads(line, key, floor, peers),
         };
         Verdict {
             kind,
+            heard: Some(heard),
+            read,
             denied,
             there,
         }
     }
 
-    /// Not encrypted, unless it was: a line never goes away.
-    fn absent(&self, floor: Option<Marked>, peers: &[(Current, String)]) -> Kind<W> {
+    /// What live nodes say that they saw. As soon as it is known: whatever comes of asking the
+    /// bucket after it, it was said.
+    pub fn hears(&mut self, seen: &[(Current, String)]) {
+        self.heard = self.has_heard(seen);
+    }
+
+    /// [`Self::heard`], and what live nodes say now.
+    fn has_heard(&self, seen: &[(Current, String)]) -> Vec<(Current, String)> {
+        let mut heard = self.heard.clone();
+        for (line, node) in seen {
+            match heard.iter_mut().find(|(_, known)| known == node) {
+                Some((known, _)) if known.is_behind(line) => *known = *line,
+                Some(_) => {}
+                None => heard.push((*line, node.clone())),
+            }
+        }
+        // Nodes come and go. One that saw less than another is no loss.
+        while heard.len() > REMEMBERED {
+            let less = |(line, _): &(Current, String)| heard.iter().any(|(l, _)| line.is_behind(l));
+            let _ = heard.remove(heard.iter().position(less).unwrap_or_default());
+        }
+        heard
+    }
+
+    /// **The one permission to write in the clear.** A node has it only if
+    ///
+    /// - the app's floor is not marked; or
+    /// - the line says "unused", and that is borne out: a live node serves the app by that very
+    ///   line, or this process ran the app in the clear before.
+    ///
+    /// It never has it where somebody saw more than the line says, nor where the line says
+    /// that the app is encrypted, or nothing that anybody can go by. What is wrong with a key
+    /// is no part of it: that can only be another reason to refuse.
+    ///
+    /// Nothing else lets a node write in the clear: only what this gives makes
+    /// [`Stands::Plain`].
+    fn may_write_in_the_clear(&self, answer: &Answer<W>, heard: &[(Current, String)]) -> Clear {
+        let ran = self.stands == Stands::Plain;
+        let marked = match answer.floor {
+            Marked::Never => false,
+            Marked::Sealed | Marked::Unclear => true,
+        };
+        let may = match &answer.line {
+            Found::Absent => !marked && self.went_back(None, heard).is_none(),
+            Found::NoKey => (!marked || ran) && self.went_back(None, heard).is_none(),
+            Found::Line(line, _) => {
+                let borne_out = ran || answer.peers.serving.contains(line);
+                line.used == Use::Unused
+                    && (!marked || borne_out)
+                    && self.went_back(Some(*line), heard).is_none()
+            }
+            // The floor says that it never was encrypted. That does not undo what the line
+            // said when it could be read.
+            Found::Denied(_) => !marked && !self.knows_encrypted(heard) && self.line_said.is_none(),
+            Found::Broken(_) => false,
+        };
+        Clear(may.then_some(None))
+    }
+
+    /// Whether this node, or a live one, ever checked a line that says that the app is
+    /// encrypted.
+    fn knows_encrypted(&self, heard: &[(Current, String)]) -> bool {
+        let heard = heard.iter().map(|(line, _)| *line);
+        let mut seen = self.furthest.into_iter().chain(heard);
+        seen.any(|line| line.used > Use::Unused)
+    }
+
+    /// Why what is there (`None`: no line) is behind what was seen of it, if it is. Checked or
+    /// not, a line does not go back: whoever lacks its key cannot tell a real one from
+    /// another.
+    fn went_back(&self, line: Option<Current>, heard: &[(Current, String)]) -> Option<Reason<W>> {
+        let behind = |seen: &Current| line.is_none_or(|line| line.is_behind(seen));
         // Its own first: of the two, it is the one that nobody else wrote.
-        if let Some(seen) = self.furthest {
-            return Kind::Refuse(went_back(None, seen, &[]));
+        if let Some(seen) = self.furthest.filter(|seen| behind(seen)) {
+            let by = Vec::new();
+            return Some(Reason::WentBack { line, seen, by });
         }
-        if let Some(seen) = furthest(peers) {
-            return Kind::Refuse(went_back(None, seen, peers));
-        }
-        if floor == Some(Marked::Sealed) {
-            return Kind::Refuse(Reason::KeysGone);
-        }
-        Kind::Fine(Stands::Plain, None)
+        let later: Vec<_> = heard.iter().filter(|(seen, _)| behind(seen)).collect();
+        // Fields only go up, and a line that is not behind another is as good to name.
+        let seen = later.iter().map(|(line, _)| *line);
+        let seen = seen.reduce(|a, b| if a.is_behind(&b) { b } else { a })?;
+        let mut by: Vec<String> = later.iter().map(|(_, node)| node.clone()).collect();
+        by.sort_unstable();
+        Some(Reason::WentBack { line, seen, by })
     }
 
     /// Nothing is said of what is there: never taken for "absent".
-    fn denies(
-        &self,
-        epoch: u64,
-        floor: Option<Marked>,
-        why: W,
-        peers: &[(Current, String)],
-    ) -> Kind<W> {
-        let sealed = matches!(self.stands, Stands::Sealed(_));
-        let says = |line: &Current| line.used > Use::Unused;
-        let here = self.furthest.is_some_and(|line| says(&line));
-        let nodes = peers.iter().filter(|(line, _)| says(line));
-        let mut nodes: Vec<String> = nodes.map(|(_, node)| node.clone()).collect();
-        nodes.sort_unstable();
-        let saw = here || !nodes.is_empty();
-        if floor == Some(Marked::Never) {
-            // A line that was read said `sealed`, though this node could not check it:
-            // that stands until the next one.
-            let of_the_line = self.reason.iter().chain(self.waiting());
-            if let Some(said) = of_the_line.into_iter().find(|r| r.is_of_the_line()) {
-                return Kind::IfItLasts(said.clone());
-            }
-            if !saw {
-                return Kind::NeverSealed;
-            }
+    fn denies(&self, clear: Clear, floor: Marked, why: W, heard: &[(Current, String)]) -> Kind<W> {
+        if clear.is_given() {
+            return Kind::NeverSealed(clear);
         }
-        let by = if floor == Some(Marked::Sealed) {
+        if floor == Marked::Never
+            && let Some(said) = &self.line_said
+        {
+            return Kind::IfItLasts(said.clone());
+        }
+        let encrypted = self.line().is_some();
+        let by = if floor == Marked::Sealed {
             Told::Floor
-        } else if saw {
-            Told::Nodes(nodes)
+        } else if self.knows_encrypted(heard) {
+            let says = heard.iter().filter(|(line, _)| line.used > Use::Unused);
+            let mut by: Vec<String> = says.map(|(_, node)| node.clone()).collect();
+            by.sort_unstable();
+            Told::Nodes(by)
         } else {
             Told::Nobody
         };
-        if !sealed {
-            // Nothing more goes out in the clear from here.
-            if by != Told::Nobody {
-                return Kind::Refuse(Reason::Denied { why, by });
-            }
-            if self.epoch == Some(epoch) {
-                return Kind::Keep;
-            }
+        // Nothing more goes out in the clear from here.
+        if !encrypted && by != Told::Nobody {
+            return Kind::Refuse(Reason::Denied { why, by });
         }
-        let by = match sealed {
+        let by = match encrypted {
             // Of what it knows itself: the others may come and go meanwhile.
             true => Told::Nodes(Vec::new()),
             false => Told::Nobody,
         };
+        // This says nothing, so what the last look gave stands for a while.
         Kind::IfItLasts(Reason::Denied { why, by })
-    }
-
-    /// Checked or not, a line does not go back: whoever lacks its key cannot tell a real one
-    /// from another.
-    fn reads(
-        &self,
-        line: Current,
-        key: Result<(), KeyFault<W>>,
-        floor: Option<Marked>,
-        mut peers: Vec<(Current, String)>,
-    ) -> Kind<W> {
-        let alike = peers.iter().any(|(seen, _)| *seen == line);
-        if let Some(seen) = self.furthest.filter(|seen| line.is_behind(seen)) {
-            return Kind::Refuse(went_back(Some(line), seen, &[]));
-        }
-        peers.retain(|(seen, _)| line.is_behind(seen));
-        if let Some(seen) = furthest(&peers) {
-            return Kind::Refuse(went_back(Some(line), seen, &peers));
-        }
-        let sealed = line.used > Use::Unused;
-        let stands = if sealed {
-            Stands::Sealed(line)
-        } else {
-            Stands::Plain
-        };
-        let half_way = !sealed && !alike && self.is_half_way(floor);
-        match key {
-            Ok(()) | Err(KeyFault::OtherSecrets { .. } | KeyFault::Missing(_)) if half_way => {
-                Kind::Refuse(Reason::HalfWay)
-            }
-            Ok(()) => Kind::Fine(stands, Some(line)),
-            Err(KeyFault::Forged(why)) => Kind::Refuse(Reason::Broken(why)),
-            // Nothing is sealed under an unused key: the app runs where no key is configured.
-            Err(_) if !sealed => Kind::Fine(Stands::Plain, None),
-            Err(KeyFault::OtherSecrets { number, under }) => {
-                Kind::Refuse(Reason::NoKey { number, under })
-            }
-            Err(KeyFault::Missing(why)) => match self.stands {
-                Stands::Sealed(_) => Kind::IfItLasts(Reason::KeyMissing(why)),
-                // It would go on in the clear meanwhile.
-                _ => Kind::Refuse(Reason::KeyMissing(why)),
-            },
-            Err(KeyFault::Broken(why)) => Kind::Refuse(Reason::Broken(why)),
-        }
-    }
-
-    /// Whether a line that says "not encrypted" is not to be believed: see
-    /// [`Reason::HalfWay`]. A node that runs the app in the clear already goes on: it did so
-    /// before the floor was marked, or a live node bore the line out.
-    fn is_half_way(&self, floor: Option<Marked>) -> bool {
-        floor == Some(Marked::Sealed) && self.stands != Stands::Plain
     }
 
     /// Records `verdict`, of a read that began at `began_ms` in lease epoch `epoch`.
@@ -581,22 +704,36 @@ impl<W: Clone + PartialEq> Standing<W> {
     pub fn settle(&mut self, epoch: u64, began_ms: u64, now_ms: u64, verdict: Verdict<W>) {
         let Verdict {
             kind,
+            heard,
+            read,
             denied,
             there,
         } = verdict;
+        if let Some(heard) = heard {
+            self.heard = heard;
+        }
         let fresh = self.epoch != Some(epoch);
         let asked = self.asks();
-        self.learned = matches!(kind, Kind::Fine(..) | Kind::Refuse(_));
+        self.learned = matches!(kind, Kind::Fine(..) | Kind::Clear(_) | Kind::Refuse(_));
         // It stays while it is there, and if it was met since the bucket was asked.
         if there == Some(false) {
             self.met = None;
         }
+        if read {
+            self.line_said = match &kind {
+                Kind::Refuse(reason) | Kind::IfItLasts(reason) => Some(reason.clone()),
+                Kind::Fine(..) | Kind::Clear(_) | Kind::NeverSealed(_) => None,
+            };
+        }
         match kind {
-            Kind::Keep => {}
-            Kind::NeverSealed => {
+            // Only of a permission that was given: see `may_write_in_the_clear`.
+            Kind::NeverSealed(Clear(given)) | Kind::Clear(Clear(given)) => {
                 self.waiting = None;
-                self.stands = Stands::Plain;
-                self.reason = None;
+                if let Some(checked) = given {
+                    self.stands = Stands::Plain;
+                    self.reason = None;
+                    self.furthest = checked.or(self.furthest);
+                }
             }
             Kind::Fine(stands, checked) => {
                 self.waiting = None;
@@ -639,28 +776,46 @@ impl<W: Clone + PartialEq> Standing<W> {
     }
 }
 
-impl<W> Reason<W> {
-    /// What a line, or its absence, said is why, and not that nothing could be read, nor
-    /// the object that was met: a floor that says nothing does not undo it.
-    fn is_of_the_line(&self) -> bool {
-        !matches!(
-            self,
-            Self::Met { .. } | Self::Denied { .. } | Self::SeenUnreadable(_)
-        )
+impl<W> Standing<W> {
+    /// What the node's heartbeat says of this, `held` being the numbers of the data keys that
+    /// it opened since it started. The rest of the line is the node's own.
+    #[must_use]
+    pub fn says(&self, held: Vec<u64>) -> SealedState {
+        let reason = self.reason.as_ref().or(self.met.as_ref());
+        SealedState {
+            keys: held,
+            seen: self.furthest.map(|line| Seen {
+                number: line.number,
+                oldest: line.oldest,
+                used: line.used.word().into(),
+            }),
+            refused: reason.map(|reason| reason.word().to_owned()),
+            lacks: match reason {
+                Some(Reason::NoKey { under, .. }) => under.clone(),
+                _ => Vec::new(),
+            },
+            unread: self.denied.map(|_| "denied".to_owned()),
+            ..SealedState::default()
+        }
     }
 }
 
-/// The furthest of `seen`: fields only go up, and a line that is not behind another is as
-/// good to name.
-fn furthest(seen: &[(Current, String)]) -> Option<Current> {
-    let lines = seen.iter().map(|(line, _)| *line);
-    lines.reduce(|a, b| if a.is_behind(&b) { b } else { a })
-}
-
-fn went_back<W>(line: Option<Current>, seen: Current, peers: &[(Current, String)]) -> Reason<W> {
-    let mut by: Vec<String> = peers.iter().map(|(_, node)| node.clone()).collect();
-    by.sort_unstable();
-    Reason::WentBack { line, seen, by }
+impl<W> Reason<W> {
+    /// The one word for it in a heartbeat.
+    #[must_use]
+    pub const fn word(&self) -> &'static str {
+        match self {
+            Self::WentBack { .. } | Self::Met { above: true, .. } => "went-back",
+            Self::KeysGone | Self::Met { above: false, .. } => "keys-gone",
+            Self::HalfWay => HALF_WAY,
+            Self::Denied { .. } => "denied",
+            Self::NoKey { .. } => "no-key",
+            Self::KeyMissing(_) => "key-missing",
+            Self::Broken(_) => "keys-broken",
+            Self::Version => "version",
+            Self::SeenUnreadable(_) => "seen-unreadable",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -685,14 +840,22 @@ mod tests {
     fn answer(line: Found<&'static str>) -> Answer<&'static str> {
         Answer {
             line,
-            floor: None,
-            peers: Vec::new(),
+            floor: Marked::Never,
+            peers: Peers::default(),
             there: None,
         }
     }
 
+    /// What live nodes saw, of which none serves the app by it.
+    fn saw(seen: Vec<(Current, String)>) -> Peers {
+        Peers {
+            seen,
+            serving: Vec::new(),
+        }
+    }
+
     fn told(standing: &mut Standing<&'static str>, answer: Answer<&'static str>) {
-        let verdict = standing.judge(1, answer);
+        let verdict = standing.judge(answer);
         standing.settle(1, 0, 0, verdict);
     }
 
@@ -719,12 +882,12 @@ mod tests {
         );
         for (now, peers) in [(1, vec![]), (12, vec![(line(0, Use::Sealed), "b".into())])] {
             let denied = Answer {
-                floor: Some(Marked::Unclear),
-                peers,
+                floor: Marked::Unclear,
+                peers: saw(peers),
                 ..answer(Found::Denied("denied"))
             };
             assert_eq!(standing.reason(), None);
-            let verdict = standing.judge(1, denied);
+            let verdict = standing.judge(denied);
             standing.settle(1, now, now, verdict);
         }
         let by = Told::Nodes(Vec::new());
@@ -738,9 +901,9 @@ mod tests {
     #[test]
     fn a_line_that_the_floor_contradicts_is_believed_by_who_runs_and_with_a_witness() {
         let unused = line(0, Use::Unused);
-        let half = |found, peers| Answer {
-            floor: Some(Marked::Sealed),
-            peers,
+        let half = |found, seen| Answer {
+            floor: Marked::Sealed,
+            peers: saw(seen),
             ..answer(found)
         };
         let fault = Err(KeyFault::Missing("gone"));
@@ -769,15 +932,47 @@ mod tests {
         }
         let witness = |line| vec![(line, "b".to_owned())];
         let mut fresh = Standing::new(NODE);
+        // That one saw the line, once, is no word for it: it may stand here as this one does.
         told(
             &mut fresh,
             half(Found::Line(unused, Ok(())), witness(unused)),
         );
+        assert_eq!(fresh.reason(), Some(&Reason::HalfWay));
+        let served = |seen| Answer {
+            peers: Peers {
+                serving: vec![unused],
+                seen,
+            },
+            ..half(Found::Line(unused, Ok(())), Vec::new())
+        };
+        told(&mut fresh, served(Vec::new()));
         assert_eq!(fresh.writes(), Writes::Plain);
+        // A later line that another saw, or that this one kept, is above every word.
+        let mut fresh = Standing::new(NODE);
+        told(&mut fresh, served(witness(line(0, Use::Sealed))));
+        assert!(matches!(fresh.reason(), Some(Reason::WentBack { .. })));
+        let mut kept = Standing::new(NODE);
+        kept.saw_before(Some(line(0, Use::Sealed)));
+        told(&mut kept, served(Vec::new()));
+        assert!(matches!(kept.reason(), Some(Reason::WentBack { .. })));
         let mut fresh = Standing::new(NODE);
         let later = witness(line(0, Use::Sealed));
         told(&mut fresh, half(Found::Line(unused, Ok(())), later));
         assert!(matches!(fresh.reason(), Some(Reason::WentBack { .. })));
+    }
+
+    /// Nodes come and go for as long as a process runs. What it forgets of them is never the
+    /// furthest line.
+    #[test]
+    fn the_furthest_that_anybody_said_is_never_forgotten() {
+        let mut standing = plain();
+        let unused = line(0, Use::Unused);
+        standing.hears(&[(line(0, Use::Sealed), "first".to_owned())]);
+        for n in 0..3 * REMEMBERED {
+            standing.hears(&[(unused, format!("n{n}"))]);
+        }
+        told(&mut standing, answer(Found::Line(unused, Ok(()))));
+        assert!(matches!(standing.reason(), Some(Reason::WentBack { by, .. }) if by == &["first"]));
     }
 
     /// Found by the simulation. In the middle of an epoch the line may not be read any
@@ -786,9 +981,9 @@ mod tests {
     #[test]
     fn a_live_node_that_says_encrypted_ends_the_clear_beside_a_denied_read() {
         let mut standing = plain();
-        let denied = |peers| Answer {
-            floor: Some(Marked::Unclear),
-            peers,
+        let denied = |seen| Answer {
+            floor: Marked::Unclear,
+            peers: saw(seen),
             ..answer(Found::Denied("denied"))
         };
         told(&mut standing, denied(Vec::new()));

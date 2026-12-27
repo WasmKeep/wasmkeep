@@ -1,16 +1,11 @@
 # 0051. Actor state encrypted in the bucket
 
-- Status: proposed (2026-12-10), amended before its build (2026-12-22; see
-  [Amendment of 2026-12-22](#amendment-of-2026-12-22)). Of it, only the
-  sealed object of section 3, the wrapped data keys of section 2 and the
-  readers without a lease (section 4, "Commands that read without a lease";
-  `cluster verify`, `backup create` and `backup verify`), backups that can be
-  restored and `actor restore`'s command (section 7) are in the sources. No
-  command seals an app that is not. A node knows how an app stands, opens its
-  history and seals what it writes (sections 4, 5, 8 and 9).
-- Milestone: `0.14.0` for this record; the build comes after `0.15.0`.
-  The [roadmap](../../ROADMAP.md) says which release builds it; this
-  record calls it "the release that builds it".
+- Status: accepted, built in 0.22 (proposed 2026-12-10, amended before its build on
+  2026-12-22; see [Amendment of 2026-12-22](#amendment-of-2026-12-22)). An operator turns it
+  on, app by app ([how](../deploy/encrypting-an-app.md)). Files are not encrypted
+  ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
+- Milestone: `0.14.0` for this record, `0.22` for the build, which this record calls "the
+  release that builds it".
 - Follows: [ADR 0005](0005-replication-format-ltx-v3.md) (segments are
   LTX v3), [ADR 0007](0007-replication-protocol.md) (history keys),
   [ADR 0012](0012-bucket-garbage-collection.md) (collection),
@@ -24,7 +19,7 @@
   snapshot), [ADR 0043](0043-rolling-upgrades.md) (section 2, the gate
   table) and [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
   (the witness's copy).
-- Amends, when built: ADR 0005 ("operators can inspect the bucket with
+- Amends: ADR 0005 ("operators can inspect the bucket with
   the `ltx` tool": only an app that is not sealed); ADR 0016 (the secrets
   key also wraps the app's state keys, and `secrets rotate-key` re-wraps
   them); ADR 0033 (a backup carries the state keys; a restore into another
@@ -43,7 +38,7 @@ not. Operators who keep personal or regulated data in actors ask for the
 bucket, its backups and its replicas to hold nothing readable without a
 key the bucket does not hold.
 
-What the code does today, read on `main` at the time of writing:
+What the code did, read on `main` at the time of writing:
 
 - Every node-side read of history goes through one GET
   (`replica/bucket.rs`, shared by `replica/history.rs` and a restore in
@@ -1381,7 +1376,7 @@ requests that build the parts they concern:
 
    A node that never saw the app has no mark. It holds the line against the
    furthest one that live nodes of the app say in their heartbeats that they
-   checked, as last read before it asked the bucket, and refuses the app if the
+   checked, now or at any time while it runs, and refuses the app if the
    line is behind that, or gone. This matters most for a line that says
    `unused`: whoever has no key for the number it names cannot check its MAC,
    and goes on, so anybody who can write to the bucket can write one.
@@ -1455,9 +1450,8 @@ Three rows in the gate table (ADR 0043, section 2):
   after it met a sealed object. ADR 0016 had no such line; the
   commands of sections 7 and 8 need it to refuse instead of turning a
   node into a 503.
-- **0.19 holds sections 2 to 7 and the nodes' part, and lets no app be sealed.** The
-  release that builds this record comes later, and has no number yet: the constant and
-  the rows of the build have one that no release could have. A node of 0.19 announces no
+- **0.19 to 0.21 hold sections 2 to 7 and the nodes' part, and let no app be sealed.** 0.22
+  does. A node of 0.19 announces no
   word, so `state seal` refuses beside one. It asks the bucket nothing about an app that
   is not sealed. It does not start on an app that was finalized at that release; past that, it refuses the app as soon as the
   floor's line or a sealed object says that it is sealed, whatever key it has. Its
@@ -1540,12 +1534,12 @@ moment an app is sealed:
 |---|---|
 | has no such line, or there is no floor | serves the app as one that is not sealed: a warning, the metric `wasmkeep_state_keys_denied`, and no word |
 | has the line | refuses the app, at once, also one that it was serving in the clear |
-| may not be read, or is of a later form | as if it knew nothing: refused at a lease epoch |
+| may not be read, or is of a later form | as if it knew nothing: refused at a lease epoch, and after 30 s of it |
 | does not answer | knows nothing yet, and asks again |
 
 **Denied in the middle of an epoch,** with a floor that may not be read either, a node that
-knew the app as not sealed goes on as before until its next lease epoch, and that has no
-bound in time: an epoch lasts for as long as the node renews its lease. It is safe:
+knew the app as not sealed goes on as before for 30 s, as one does that knows it as sealed, and
+refuses the app then. Until then it is safe:
 - `state seal` moves the line only once every live node has opened the first data key, so
   such a node was denied after that, or stands in the way of the command.
 - It hears of the seal from any other live node of the app, whose heartbeat says so, and
@@ -1582,18 +1576,47 @@ change that cannot be tested together, on two objects.
 command that was stopped half way, or from an older `current` that somebody put back.
 The bucket does not tell the two apart. A node that took the line at its word would, in
 the second case, write new history in the clear into an encrypted app, acknowledge it,
-and have it refused once the right line is back. So it is believed only with a witness:
+and have it refused once the right line is back. So the permission is one
+sentence, and the code has it in one place (`may_write_in_the_clear`):
+
+> **A node may write in the clear only if the app's floor is not marked; or if the line says
+> `unused`, and that is borne out: by a live node that serves the app by that very line, or by
+> this process, which ran the app in the clear before.**
+
+And never where somebody saw more than the line says, nor where what is there is no line that
+anybody can go by. What is wrong with a data key can only be another reason to refuse: a node
+without a secrets key runs an app whose line says `unused` under an unmarked floor, and no
+other. A test goes through every case (floor, line, each error of the keys, each kind of live
+node, what the node went through, about 100,000) and holds the answer against this sentence.
+
+What it means:
 
 - **a node that serves the app in the clear already** goes on. It did so before the
   floor was marked, or began beside one that did;
 - **a node that begins** (it reads the floor before the line) serves it if a live node
-  says that it checked that very line. Had one seen a later, that is rule 2 of section 8;
+  *serves the app by that very line*: its heartbeat says that it refuses nothing, and that it
+  holds the key of that line, which it does only once it has read and checked the line since it
+  started. What a node saw before is no such word. It announces that too, from its disk, and a
+  node that was away for the whole conversion would bear out an old line with it. Nor does one
+  heartbeat count alone, since it outlives its process: the next one of the same process must
+  have been seen. A later line that anybody saw is above all this (rule 2 of section 8);
 - **otherwise it refuses the app**, `refused=half-way` in its heartbeat, and says both
   causes. That is all nodes of an app that started again half way: it stands still until
   `state seal` is run again. This is the price, and it is paid only after a command that
   ended with an error that says so.
 
-`state seal` does not take such a refusal for a node that cannot serve the app. Before it
+**A node that was let in so bears the line out for the next,** and that goes in no circle. Whoever
+is let in saw a heartbeat that was written after it started itself, by a process that served the
+app at that moment. So that one was let in earlier, and the chain leads back in time to a process
+that ran the app before the floor was marked, with no moment in which none did. `state seal`
+ends such a chain: it waits until each live node follows the line that says `sealed`, or names
+those that do not follow, and it has not ended until they do. A node that followed knows a later
+line from then on. What stays is a process that stood still for all
+of that (below). If the last node that serves the app stops before the next is let in, all refuse it,
+and `cluster status` and the node's log say what to do.
+
+`state seal` does not take such a refusal for a node that cannot serve the app: a node that
+refuses it so says all the same that it opened the first data key. Before it
 goes on beside a marked floor it reads the first bytes of all of the history, and stops at
 the first sealed object: then the line was put back, and `--rewrite-current` writes the
 later one. `map check` and `map repair` ask nothing of such an app.
@@ -1609,17 +1632,18 @@ the floor.
   only if the line once said `sealed`.
 - **A node** that finds the mark gone forgets it and serves the app: beside a `current` of
   `none` or `unused`, and where it may not read `current` and the floor alone told it. For
-  that it reads the floor each time it asks. That gives nothing away: whoever takes the line
+  that it reads the floor each time it asks, and it is gone only once every look has found it so for
+  a minute, twice as long as the command tries to put it back. That gives nothing away: whoever takes the line
   off by hand deceives a fresh node already (below).
 - **Beside a `state seal`,** which marks the floor before its line and once more after it: the
   command reads `current` right before it takes the mark off, and again after, whatever came
-  of its write, and puts the mark back unless that says `unused`. If it cannot, its error says
-  that the mark may be off, and `state status` names an encrypted app without one; `state seal`
+  of its write, and puts the mark back unless that says `unused`. If it cannot, or if its write
+  failed and may still land, its error says that the mark may be off, and `state status` names an encrypted app without one; `state seal`
   again puts it back.
 - **What is left:** both at once, and one of them killed between its two steps, or its write on
   its way for longer than it waits. And while the mark is off for a moment, a node that begins
-  just then and may not read `current` serves the app in the clear until it asks again, some
-  seconds later.
+  just then and may not read `current` never saw the mark: it serves the app in the clear until
+  it looks again, for up to a minute.
 
 **A line that is lost is put back** by `state seal` on an app that is sealed
 already, by an authentic `current`. It asks no node first: the one that needs the
@@ -1649,10 +1673,18 @@ in a build that seals nothing too.
 
 **What stays open:** an older `current` put back **and** the mark taken off the floor. A node
 that never saw the app sealed then serves it as one that is not, if no live node saw more.
-And one order in which the mark is still there: a node that ran the app in the clear stands still, its
-process paused, for all of the conversion; the older `current` is put back; every other node is
-replaced by one with an empty disk; and the first wakes. It goes on by what it knew, and the
-new ones take its word.
+And one order in which the mark is still there: a process that ran the app before the mark is
+paused through the whole conversion, and wakes once the older `current` was put back, when no
+live node is left that saw the later line. It goes on by what it knew, and new nodes
+take its word. A node that starts on a disk that saw the later line ends it (rule 2 of section
+8). It is enough that the process heard of the later line once, from whomever: what another
+node said is remembered for as long as the process runs, also when that node is gone or starts
+again.
+
+**A node whose reads of `current` fail for good,** with no answer rather than a denial, while its
+lease renews, goes on as it was: there is no bound, since that would refuse apps that were never
+encrypted whenever the bucket is slow. It cannot stay behind unseen. `state seal` names it as one
+that does not follow, and `--finish` refuses beside it.
 
 **Against whom.** Whoever can delete the line can as a rule write under
 `state-keys/` too, and gains nothing by it. Credentials that may write the floor

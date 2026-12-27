@@ -990,6 +990,7 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
         version: String::new(),
         can_witness: false,
         sealed_state: None,
+        renewed: false,
         witness_store: None,
         serving_since: None,
     };
@@ -1057,6 +1058,7 @@ async fn a_rewrite_sends_nothing_to_a_node_that_gave_the_witness_up() {
     use wasmkeep_cluster::witness::{StoreId, codec::Message};
     let peer = |store: u8, witness: bool| Peer {
         sealed_state: None,
+        renewed: false,
         plain: Some("http://x".into()),
         tls: Some("https://x:7443".into()),
         app: "t/default".into(),
@@ -1159,6 +1161,7 @@ async fn only_nodes_that_deliver_this_apps_alarms_share_the_sweep() {
         version: String::new(),
         can_witness: false,
         sealed_state: None,
+        renewed: false,
         witness_store: None,
         serving_since: None,
     };
@@ -1220,6 +1223,7 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
             version: String::new(),
             can_witness: false,
             sealed_state: None,
+            renewed: false,
             witness_store: None,
             serving_since: None,
         };
@@ -1297,6 +1301,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     version: String::new(),
                     can_witness: false,
                     sealed_state: None,
+                    renewed: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1318,6 +1323,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     version: String::new(),
                     can_witness: false,
                     sealed_state: None,
+                    renewed: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1339,6 +1345,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     version: String::new(),
                     can_witness: false,
                     sealed_state: None,
+                    renewed: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1614,6 +1621,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 version: String::new(),
                 can_witness: false,
                 sealed_state: None,
+                renewed: false,
                 witness_store: None,
                 serving_since: None,
             },
@@ -1635,6 +1643,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 version: String::new(),
                 can_witness: false,
                 sealed_state: None,
+                renewed: false,
                 witness_store: None,
                 serving_since: None,
             },
@@ -7590,6 +7599,75 @@ async fn a_peer_load_is_fresh_for_three_periods_from_its_first_sighting() {
     assert_eq!(peer.seen.unwrap().load.actor_room, None);
 }
 
+/// ADR 0051: a heartbeat that lies in the bucket says nothing of whether its process lives.
+/// The next one of that process does; one of another process under that id begins anew.
+#[test]
+fn a_peer_is_known_to_live_by_its_second_heartbeat() {
+    let view = |instance: &str, written_at_ms| {
+        let node = NodeInfo {
+            instance: Some(instance.into()),
+            written_at_ms,
+            ..node_info("p")
+        };
+        HashMap::from([("p".to_owned(), Peer::of(&node, 10_000).unwrap())])
+    };
+    let mut before = view("one", 1_000);
+    assert!(!before["p"].renewed);
+    for (instance, written, renewed) in [
+        ("one", 1_000, false),
+        ("one", 2_000, true),
+        ("one", 2_000, true),
+        ("two", 3_000, false),
+        ("two", 3_000, false),
+        // Its clock went back: another heartbeat all the same.
+        ("two", 500, true),
+    ] {
+        let mut now = view(instance, written);
+        carry_first_seen(&before, &mut now);
+        assert_eq!(now["p"].renewed, renewed, "{instance} at {written}");
+        before = now;
+    }
+}
+
+/// ADR 0051: a node says that it serves the app by a line. What it saw counts at once; that
+/// it serves only once it was seen to live, and not while it says that it refuses.
+#[tokio::test]
+async fn a_peer_vouches_for_a_line_once_it_is_known_to_live() {
+    use wasmkeep_cluster::sealed_state::{SealedState, Seen};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = ClusterConfig::over_one_client("b", "http://b", store);
+    config.version = Some("0.20.0".into());
+    let b = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let mut state = SealedState {
+        keys: vec![0],
+        seen: Some(Seen {
+            number: 0,
+            oldest: 0,
+            used: "unused".into(),
+        }),
+        ..SealedState::default()
+    };
+    let said = |state: &SealedState, renewed| {
+        let info = NodeInfo {
+            sealed_state: Some(state.clone()),
+            written_at_ms: now_ms(),
+            ..node_info("a")
+        };
+        let mut peer = Peer::of(&info, 10_000).unwrap();
+        peer.renewed = renewed;
+        b.peers.write().unwrap().insert("a".into(), peer);
+        let said = b.seen_by_peers();
+        (said.seen.len(), said.serving.len())
+    };
+    assert_eq!(said(&state, false), (1, 0));
+    assert_eq!(said(&state, true), (1, 1));
+    state.unread = Some("denied".into());
+    assert_eq!(said(&state, true), (1, 0));
+    state.unread = None;
+    state.refused = Some("half-way".into());
+    assert_eq!(said(&state, true), (1, 0));
+}
+
 /// ADR 0040, section 14: a peer's settle time counts from when this node
 /// first saw it `serving`, across refreshes of the same process; another
 /// state, or a new process, starts it again.
@@ -10303,6 +10381,7 @@ async fn a_witness_whose_process_stops_is_away_not_leaving() {
     let me = node("me");
     let peer = |drain: Option<DrainState>, can_witness: bool, store: u8| Peer {
         sealed_state: None,
+        renewed: false,
         plain: Some("http://w".into()),
         tls: Some("https://w:7443".into()),
         app: "t/default".into(),

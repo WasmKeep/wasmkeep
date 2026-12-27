@@ -26,7 +26,7 @@ finalized at 0.20 before a node of 0.21 takes it over. [Its notes](docs/changelo
 If you have TypeScript components built with an SDK before 0.20.1, or C and Zig ones built before 0.20.2, build them
 again: [0.20.1](docs/changelog/0.20.1.md) and [0.20.2](docs/changelog/0.20.2.md) say why.
 
-**Next, in this order:** 0.22, actor state encrypted in the bucket, and an end to the second implementation of maps, trees,
+**Next, in this order:** 0.22, actor state encrypted in the bucket if you turn it on (its files are not), and an end to the second implementation of maps, trees,
 rooms and databases in TypeScript; what makes building an app easier (a test kit, a browser client, an easier
 install); connections to the outside; and running it (limits and usage per app, a record of changes, alerts).
 
@@ -79,15 +79,9 @@ Tell us [what you miss](https://github.com/WasmKeep/wasmkeep/issues).
 
 In no fixed order, and with no date:
 
-- **Actor state encrypted in the bucket**, per app and opt-in
-  ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
-  It comes after 0.21. Backups,
-  restores and checks of an encrypted app are in the sources, and so are its keys;
-  the nodes' part is being built. No release encrypts anything yet, and none serves an
-  encrypted app.
-- **An app's files encrypted too**, after its actor state
-  ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
-  Until then, files stay readable in the bucket.
+- **An app's files encrypted too** ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
+  0.22 encrypts the state of an app's actors, if you turn it on
+  ([how](docs/deploy/encrypting-an-app.md)); files stay readable in the bucket.
 - **Long SQL of one app that weighs less on the others.**
 - **Alerts:** a node that tells you when something needs you. This needs a design
   first; today there are [metrics and a file of alert rules](docs/monitoring.md).

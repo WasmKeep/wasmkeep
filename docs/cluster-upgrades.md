@@ -6,9 +6,13 @@ safely). Which way a cluster moves between two versions is what the
 upgrading page of the release you move to says
 ([0.15.0](deploy/upgrading-to-0.15.md), [0.16.0](deploy/upgrading-to-0.16.md),
 [0.17](deploy/upgrading-to-0.17.md), [0.18](deploy/upgrading-to-0.18.md),
-[0.19](deploy/upgrading-to-0.19.md), [0.20](deploy/upgrading-to-0.20.md), [0.21](deploy/upgrading-to-0.21.md)):
+[0.19](deploy/upgrading-to-0.19.md), [0.20](deploy/upgrading-to-0.20.md), [0.21](deploy/upgrading-to-0.21.md),
+[0.22](deploy/upgrading-to-0.22.md)):
 it is the rule for that release, and this page does not override it.
 
+- **From 0.21 to 0.22: one node at a time**, with each app finalized at 0.21 first.
+  [Upgrading to 0.22](deploy/upgrading-to-0.22.md) has the order, what is gone from the SDKs, and what cannot be undone
+  from which moment.
 - **From 0.20 (0.20.1 or later) to 0.21: one node at a time**, with each app finalized at 0.20 first.
   [Upgrading to 0.21](deploy/upgrading-to-0.21.md) has the order, what to build again, and what cannot be undone
   from which moment.
@@ -79,17 +83,18 @@ page says; these are the checks and the commands it uses.
   the floor, and a whole-app restore leaves the higher of the target's
   and the backup's
   ([backup and restore](deploy/backup-and-restore.md#the-upgrade-floor-and-the-deploys-format)).
-  For an app whose state is encrypted, which no release does yet, the object
+  For an app whose state is encrypted (from 0.22), the object
   has one more line, `state-sealed`: do not remove it. **Upgrade `wasmkeep` on every machine that
-  runs its commands too**, a backup host for one, before you encrypt an app then: with
+  runs its commands too**, a backup host for one, before you encrypt an app: with
   a version from before that line, `wasmkeep backup` ends with "the upgrade floor
   of TENANT/APP ... is unreadable", and completes no run for **any** app it was to
-  cover. `state seal`, the command that will encrypt an app, asks you to say that this
+  cover. `state seal`, the command that encrypts an app, asks you to say that this
   is done; `wasmkeep backup list --from ARCHIVE` shows which
   version wrote each run of an archive. An interrupted `state seal` can leave the line on an app
   that is not encrypted. That stops the same old commands, and nodes whose
   credentials may not read `formats/TENANT/APP/state-keys/`: give them GET and
-  LIST there, and run `state seal` again.
+  LIST there, and run `state seal` again. Nodes that start then may refuse the app, whatever
+  their rights ([what to do](deploy/encrypting-an-app.md#2-encrypt-from-now-on)).
 - **`wasmkeep cluster upgrade status`** shows, per app, each node's
   version, the floor, and one state: `one version`, `mixed`, `finalize
   pending` (every live node runs the new version, the floor is still the

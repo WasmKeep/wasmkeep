@@ -36,9 +36,8 @@ checks and retry deadlines. Integers are JSON decimal strings to preserve
 64-bit precision; blobs are base64 objects. Hashed long actor names cannot
 be reversed: use `actor sql` with the original name for those actors.
 
-No release encrypts actor state in the bucket yet. For an app that is, once one
-does, give the app's secrets key with
-`--secrets-key FILE`. Without it, or with another, the lists and the history
+For an app whose state is [encrypted in the bucket](deploy/encrypting-an-app.md), give
+the app's secrets key with `--secrets-key FILE`. Without it, or with another, the lists and the history
 are still shown, since names and sizes are not encrypted, and a query is
 refused, naming the key it needs
 ([more](actor-data-access.md#an-app-that-is-encrypted-in-the-bucket)). Query

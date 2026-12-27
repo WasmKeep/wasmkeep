@@ -23,9 +23,8 @@ like the bucket. On Unix it is created with permissions `0600`.
 
 ## An app that is encrypted in the bucket
 
-No release encrypts actor state in the bucket yet; these commands can read it
-already ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md)). Give
-the app's secrets key, the file `serve --secrets-key` takes: `0600`, owned by
+These commands read an app whose state you [encrypted](deploy/encrypting-an-app.md)
+too. Give the app's secrets key, the file `serve --secrets-key` takes: `0600`, owned by
 the user who runs the command, and given twice during a key change.
 
 ```bash
@@ -224,9 +223,8 @@ actor,** with an older command either: a node of 0.18 lets the actor run at once
 restore first waits up to about 45 seconds. An actor of a sharded map is refused
 unless [the map is held](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 
-For an app that is encrypted in the bucket (no release encrypts one yet, and 0.19
-restores into none), give
-its key with `--secrets-key`, and the backup's with `--from-secrets-key` if it is
+For an app that is encrypted in the bucket (from 0.22; 0.21 and before restore into
+none), give its key with `--secrets-key`, and the backup's with `--from-secrets-key` if it is
 another. What is staged is then encrypted too. An actor of an encrypted backup is
 refused for an app that is not encrypted: it would be in the clear there.
 

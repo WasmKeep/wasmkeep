@@ -41,6 +41,21 @@ build that calls one while the module loads stops, and says what to deploy inste
 
 ### Added
 
+- **The state of an app's actors can be encrypted in the bucket** ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)),
+  and so in the backups made once that has ended, with a key that the bucket does not hold. It is off until you turn it on, app by app,
+  and there is no way back. **Files and static assets are not encrypted**
+  ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)), nor names, sizes and times, nor a node's own disk. What was in
+  the clear before stays in earlier backups and in the bucket's old versions, if it keeps any.
+  - `wasmkeep state seal` begins it while the app is served. The nodes then write what was there before again, encrypted,
+    and `state seal --finish` ends it: from then on nothing in the clear is taken.
+  - `state rotate-key` changes the data key, `secrets rotate-key` the secrets key; `state try-copy` tries a copy of it.
+    **Whoever loses the secrets key loses the state and its backups.**
+  - `state give-up-sealing` leaves an app as it was that could not be encrypted, `state was-restored` helps with one that
+    was restored by a version before 0.20.
+  - `cluster status`, `state status`, `cluster verify` and `cluster diagnose --app` say how an app stands and what is missing.
+  - **To do if you want it:** every node at 0.22 and the app finalized, a copy of the key elsewhere, every machine that runs
+    `wasmkeep backup` at 0.19 or later ([before you encrypt](../deploy/encrypted-state.md),
+    [from start to end](../deploy/encrypting-an-app.md)). Nothing to do if you do not.
 - **A client of a big room can be disconnected at once** (#1119), when its access is taken away:
   `room::Client::disconnect` in Rust, `room.Client.disconnect` in TypeScript and Python, and the same in Go, C and Zig.
   It closes every connection that the client has to the room, with the code 4403, and says how many. Let your front
@@ -51,6 +66,10 @@ build that calls one while the module loads stops, and says what to deploy inste
 
 ### Changed
 
+- **A node looks whether its app's state is encrypted,** with one or two requests: when it starts, when its lease begins anew,
+  and when the app changed (a deploy, or a command that changed its secrets or keys); none at rest. If its credentials may not
+  GET or LIST `formats/TENANT/APP/state-keys/` it looks once a minute, logs a warning, and serves the
+  app as before ([rights](../deploy/encrypted-state.md#1-rights-on-the-bucket)).
 - **A node's heartbeat says fewer words.** The 25 that only a node of 0.19 of the same app read are gone. `multi-app` stays, for
   a process of 0.19 that serves several apps under the same prefix; it goes in a later version. Nothing to do.
 

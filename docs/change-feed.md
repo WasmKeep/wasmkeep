@@ -26,7 +26,7 @@ Repeat the command with a scheduler, without overlapping invocations: the state 
 
 ## An app that is encrypted in the bucket
 
-No release encrypts actor state in the bucket yet; the feed can read it already.
+The feed reads an app whose state you [encrypted](deploy/encrypting-an-app.md) too.
 Give the app's secrets key with `--secrets-key FILE`
 ([more](actor-data-access.md#an-app-that-is-encrypted-in-the-bucket)). Without
 it, or with another, the command exits 1 before it creates a directory, a file

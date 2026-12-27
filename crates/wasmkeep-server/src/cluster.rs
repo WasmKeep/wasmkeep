@@ -992,6 +992,10 @@ pub(crate) struct Peer {
     pub(crate) can_witness: bool,
     /// What it says of how the app is encrypted (ADR 0051).
     pub(crate) sealed_state: Option<wasmkeep_cluster::sealed_state::SealedState>,
+    /// This process saw one heartbeat of the peer's process, and then a later one: it wrote
+    /// that while this process ran. Of the first alone nobody knows whether its process
+    /// still lives, or whether another has started in its place.
+    pub(crate) renewed: bool,
     /// Its witness store's id, from its heartbeat (ADR 0046).
     pub(crate) witness_store: Option<wasmkeep_cluster::witness::StoreId>,
     /// Since when this node has seen it `serving` on line 9 without a
@@ -1047,6 +1051,11 @@ pub(crate) fn carry_first_seen(old: &HashMap<String, Peer>, new: &mut HashMap<St
         }
     }
     for (id, peer) in new.iter_mut() {
+        // The horizon is one for all: this is when each was written, by whatever clock.
+        let before = old.get(id);
+        let before = before.map(|p| (p.instance.as_deref(), p.believed_until_ms, p.renewed));
+        let now = (peer.instance.as_deref(), peer.believed_until_ms);
+        peer.renewed = wasmkeep_cluster::sealed_state::standing::is_renewed(before, now);
         if peer.serving_since.is_none() {
             continue;
         }
@@ -1085,6 +1094,7 @@ impl Peer {
             version: node.version.clone(),
             can_witness: node.can_witness,
             sealed_state: node.sealed_state.clone(),
+            renewed: false,
             witness_store: node.witness_store,
             serving_since: (node.drain == Some(DrainState::Serving))
                 .then(tokio::time::Instant::now),
@@ -1463,7 +1473,10 @@ impl Cluster {
         });
         let peers = Arc::downgrade(&cluster);
         cluster.sealing.ask_peers(Box::new(move || {
-            peers.upgrade().map_or_else(Vec::new, |c| c.seen_by_peers())
+            peers
+                .upgrade()
+                .map(|c| c.seen_by_peers())
+                .unwrap_or_default()
         }));
         if refuse_plaintext {
             tracing::info!(
@@ -2723,6 +2736,7 @@ impl Cluster {
             can_place: false,
             can_load_moves: false,
             believed_until_ms: u64::MAX,
+            renewed: true,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
             seen: None,

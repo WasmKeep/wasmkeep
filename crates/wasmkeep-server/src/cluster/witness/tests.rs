@@ -1166,6 +1166,13 @@ async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
                 .await
                 .unwrap();
         }
+        // Of an app of which it does not know whether it is encrypted it takes nothing for
+        // landed.
+        let unknown = c
+            .witness_sweep_read(Some(tail), &held, &Removed::default())
+            .await;
+        assert_eq!(unknown.unwrap().last, None);
+        c.sealing().gate(c.lease_epoch()).await.unwrap();
         let read = c
             .witness_sweep_read(Some(tail), &held, &Removed::default())
             .await
@@ -2173,6 +2180,7 @@ async fn digests_not_found_leave_the_sweeps_places_to_the_others() {
 async fn a_drop_says_what_showed_it() {
     use wasmkeep_cluster::node_lease::OwnerRecord;
     let rig = Rig::new("").await;
+    rig.c.sealing().gate(rig.c.lease_epoch()).await.unwrap();
     for name in ["over", "lost", "gone"] {
         assert!(!rig.holds("chat", name));
     }

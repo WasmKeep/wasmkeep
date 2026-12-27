@@ -181,7 +181,7 @@ a line `RUN: written by VERSION`. Change a script that matches the end of a line
 ## Encrypting an app's state
 
 **0.19 encrypts nothing**, and nothing has to be done for it. If you mean to encrypt an
-app with a later release, you can [prepare it](encrypted-state.md) now: rights, keys and
+app with 0.22 or later, you can [prepare it](encrypted-state.md) now: rights, keys and
 jobs. `wasmkeep cluster diagnose --bucket URL --app TENANT/APP`, on each node, says what
 is missing. Nothing else does: a 0.19 node does not look for those rights and does not
 warn.

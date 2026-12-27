@@ -6,10 +6,10 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **The state of an app's actors can be encrypted in the bucket,** and in its backups, with a key that the bucket does not hold. It is off until you turn it on, app by app, and then there is no way back. Files are not encrypted.
 - **A client of a big room can be disconnected at once,** when its access is taken away: `disconnect` of the room's client, in every SDK.
 - **TypeScript: the classes behind a sharded map, a counting tree, a big room and a database are gone** (deprecated in 0.20 and 0.21). A release has them as components, and the data stays. A build that calls one says what to deploy. What you deployed runs on.
-- `check` and `repair` of a map in TypeScript are `shard.Operator` alone, through `map-operator.wasm`.
-- Some old names in TypeScript, Go, C and Zig went, for the one that every SDK has.
+- Some old names in TypeScript, Go, C and Zig went, for the one that every SDK has; `check` and `repair` of a map in TypeScript are `shard.Operator` alone.
 
 [Full notes](docs/changelog/unreleased.md)
 

@@ -309,8 +309,10 @@ fn parse_outcome(rest: &str) -> bool {
             .any(|o| last.strip_suffix(o.suffix()).is_some_and(request_id))
 }
 
-/// A fresh id for a delete request: 16 hex digits, from the standard
-/// library's randomly seeded hasher and the clock.
+/// A fresh random id: 16 hex digits, from the standard library's randomly seeded hasher
+/// and the clock. Not for a request to delete or restore an actor, which takes
+/// [`new_ordered_request_id`]: a node reads the time in such an id ([`asked_at_ms`]), and
+/// a random one that happens to begin with one ends the request as too old.
 pub fn new_request_id() -> String {
     use std::hash::{BuildHasher as _, Hasher as _};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();

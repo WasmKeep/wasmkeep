@@ -180,36 +180,42 @@ pub(super) async fn recreate_when_quiet(app: &AppRef, late: Duration) -> bool {
     }
 }
 
-/// The app's wrapped data keys (ADR 0051, section 2), as stand-in objects
-/// under their names.
-const STATE_KEYS: [&str; 4] = [
-    "formats/default/shop/state-keys/0000000000000000.0123456789abcdef",
-    "formats/default/shop/state-keys/0000000000000000.id",
-    "formats/default/shop/state-keys/current",
-    "formats/default/shop/state-keys-retired/0123456789abcdef",
-];
-
-async fn plant_state_keys(store: &Arc<dyn ObjectStore>) {
-    for key in STATE_KEYS {
-        let body = key.as_bytes().to_vec();
-        store.put(&key.into(), body.into()).await.unwrap();
-    }
+/// The app gets a data key, as `state seal` draws it before it encrypts anything, and the mark
+/// of a secrets key that was given up. All that is there for it.
+async fn plant_state_keys(store: &Arc<dyn ObjectStore>) -> Vec<(String, Vec<u8>)> {
+    let key = wasmkeep_server::secrets::SecretsKey::generate().unwrap();
+    let app = wasmkeep_server::state_keys::StateKeys::new(Arc::clone(store), "", "default", "shop");
+    app.first(std::slice::from_ref(&key)).await.unwrap();
+    let retired = "formats/default/shop/state-keys-retired/0123456789abcdef";
+    store.put(&retired.into(), "x".into()).await.unwrap();
+    let keys = state_keys(store).await;
+    // Its reservation, its one wrapped copy, `current` and that mark.
+    assert_eq!(keys.len(), 4, "{keys:?}");
+    keys
 }
 
-async fn assert_state_keys_kept(store: &Arc<dyn ObjectStore>) {
-    for key in STATE_KEYS {
-        let kept = store.get(&key.into()).await.unwrap().bytes().await.unwrap();
-        assert_eq!(&kept[..], key.as_bytes());
+async fn state_keys(store: &Arc<dyn ObjectStore>) -> Vec<(String, Vec<u8>)> {
+    use futures_util::StreamExt as _;
+    let mut keys = Vec::new();
+    let mut listed = store.list(Some(&"formats/default/shop".into()));
+    while let Some(meta) = listed.next().await {
+        let at = meta.unwrap().location;
+        if at.as_ref().contains("/state-keys") {
+            let body = store.get(&at).await.unwrap().bytes().await.unwrap();
+            keys.push((at.to_string(), body.to_vec()));
+        }
     }
+    keys.sort();
+    keys
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&store).await.unwrap();
-    // Nodes that know nothing of data keys serve beside them, and no step
-    // below removes one: a backup of the app could still be restored.
-    plant_state_keys(&store).await;
+    // The app has a data key and is not encrypted: nodes without a secrets key serve it, and
+    // no step below removes one of these: a backup of the app could still be restored.
+    let data_keys = plant_state_keys(&store).await;
     let dirs = [
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
@@ -252,7 +258,7 @@ async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
         let r = send(node.addr, "GET", "/actor/t/x/durable", "").await;
         assert_eq!(r.status, 503, "{}", r.body);
     }
-    assert_state_keys_kept(&store).await;
+    assert_eq!(state_keys(&store).await, data_keys);
     // Everything of the app is gone but the tombstone: histories, records,
     // versions, secrets; and the nodes' local files.
     let app = app_ref(&store);
@@ -308,7 +314,7 @@ async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
         "a deleted actor came back from a disk"
     );
     assert_eq!(read(c.addr, "x").await, "0");
-    assert_state_keys_kept(&store).await;
+    assert_eq!(state_keys(&store).await, data_keys);
 }
 
 /// An app below the oldest floor (ADR 0043, section 5) is not taken over, and

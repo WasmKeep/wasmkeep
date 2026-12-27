@@ -51,7 +51,7 @@ the backup. The recorded-head setting
 another prefix, run `wasmkeep app format --enable` again there.
 
 **Format 3** is a run in which an app is encrypted in the bucket
-([below](#an-app-that-is-encrypted-in-the-bucket)). No release encrypts one yet;
+([below](#an-app-that-is-encrypted-in-the-bucket), from 0.22);
 0.19 reads such a run. Every other run is written as
 before. **Upgrade your backup jobs to 0.19 before the first such run:** an older
 `wasmkeep` refuses it, with `unknown or inconsistent backup format` (the message
@@ -294,10 +294,9 @@ anew](../designing-for-hot-actors.md#when-some-clients-cannot-join-or-hear-nothi
 
 ### An app that is encrypted in the bucket
 
-No release encrypts actor state in the bucket yet
-([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). 0.19 makes and
-verifies backups of such an app, and refuses to restore one: that takes the release
-that encrypts. They take the app's secrets key, the
+From 0.22 an app's state can be [encrypted in the bucket](encrypting-an-app.md), and then it
+is in its backups too. Its [files](../files.md) are not. 0.19 to 0.21 make and verify backups of
+such an app, and refuse to restore one. All of these commands take the app's secrets key, the
 file `serve --secrets-key` takes: `create` and `restore` replay each actor.
 
 ```bash
@@ -314,6 +313,11 @@ wasmkeep backup restore --from s3://archive/prod --app acme/shop \
 the bucket does, encrypted, and the app's data keys, wrapped under the secrets
 key. The live bucket is not needed. **Keep the secrets key away from the archive,
 and for as long as the runs made under it**: without it, nothing opens them.
+
+**After a restore of the whole app,** a node may refuse it with `went-back`: the run is from
+before a change of the data key, or from before the app was encrypted, and a node that stopped
+later still said what it had seen of the app before. A node remembers what others said for as
+long as it runs. Start that node again.
 
 **The app's files are not encrypted**
 ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)), in the bucket or in a

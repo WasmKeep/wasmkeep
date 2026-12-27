@@ -7,7 +7,7 @@ use wasmkeep_cluster::app_format::{
 };
 use wasmkeep_cluster::sealed_state::{SealedState, Seen};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
-use wasmkeep_cluster::upgrade::{STATE_SEALING_BUILT, STATE_SEALING_RELEASE};
+use wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
 
 use super::*;
 use crate::sealed::{ObjectName, seal};
@@ -727,6 +727,8 @@ struct Raced {
     denies: Option<usize>,
     /// This write is done and gets no answer, and the request after it none either.
     loses: Option<usize>,
+    /// This write is done at once, and answered after longer than a command has.
+    slow: Option<usize>,
     /// These are denied, each time: a kind of request, in a folder.
     forbids: Option<(&'static str, &'static str)>,
     /// What was denied last: "GET key".
@@ -741,6 +743,10 @@ impl Raced {
     }
 
     async fn request(&self, what: &str, of: &str) -> object_store::Result<()> {
+        if self.slow.is_some() {
+            // No bucket answers at once.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         let nth = self
             .requests
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -787,6 +793,7 @@ async fn raced(app: &StateKeys, of: impl FnOnce(&mut Raced)) -> Arc<Raced> {
         keeps: false,
         denies: None,
         loses: None,
+        slow: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -847,6 +854,9 @@ impl ObjectStore for Meanwhile {
         let done = self.0.inner.put_opts(at, payload, options).await;
         if lost {
             return Err(super::failure());
+        }
+        if Some(self.0.sent() - 1) == self.0.slow {
+            tokio::time::sleep(2 * operate::MARK_BACK_WITHIN).await;
         }
         done
     }
@@ -963,6 +973,7 @@ async fn a_data_key_drawn_while_the_old_key_is_retired_is_not_lost() {
                     keeps: false,
                     denies: None,
                     loses: None,
+                    slow: None,
                     forbids: None,
                     denied: Mutex::default(),
                     absent: None,
@@ -1037,6 +1048,7 @@ async fn a_kept_copy_that_goes_away_is_missed_before_the_next_delete() {
                 keeps: false,
                 denies: None,
                 loses: None,
+                slow: None,
                 forbids: None,
                 denied: Mutex::default(),
                 absent: None,
@@ -1080,6 +1092,7 @@ fn denying_and_drawn(
         keeps: false,
         denies: Some(at),
         loses: None,
+        slow: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -1255,6 +1268,7 @@ async fn a_missing_permission_stops_the_end_of_a_change_of_key() {
                 keeps: false,
                 denies: None,
                 loses: None,
+                slow: None,
                 forbids: Some((kind, folder)),
                 denied: Mutex::default(),
                 absent: None,
@@ -1571,6 +1585,7 @@ async fn a_copy_that_stays_after_its_delete_ends_the_run() {
         keeps: true,
         denies: None,
         loses: None,
+        slow: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -1601,6 +1616,7 @@ async fn a_bucket_that_remembers_what_was_absent_is_refused() {
         keeps: false,
         denies: None,
         loses: None,
+        slow: None,
         forbids: None,
         denied: Mutex::default(),
         absent: Some(Mutex::default()),
@@ -1704,32 +1720,33 @@ async fn a_mark_is_no_data_key() {
     );
 }
 
-/// This build's operator, whatever the app: refused, naming the release, with
-/// no request sent.
+/// This build's operator, and an app that is not finalized at the release that seals state:
+/// a node from before could still start on it. Refused, naming that release and what to do,
+/// and nothing is written.
 #[tokio::test]
-async fn nothing_is_sealed_or_rotated_before_its_release() {
+async fn nothing_is_sealed_or_rotated_below_its_release() {
     let (bucket, app) = new_app();
     let keys = two_keys();
     app.first(&keys).await.unwrap();
+    let before_it = Minor {
+        minor: STATE_SEALING_RELEASE.minor - 1,
+        ..STATE_SEALING_RELEASE
+    };
+    put_at(&app, FLOOR, &floor::encode(before_it)).await;
+    put_at(&app, FORMAT, app_format::ENABLED_BODY).await;
     let before = all(&app).await;
-    let requests = |plan: MutexGuard<'_, Plan>| (plan.reads, plan.writes);
-    let sent = requests(bucket.plan());
-    let operator = Operator::new(bucket.clone(), "prod", "acme", "shop");
-    if STATE_SEALING_BUILT {
-        return;
-    }
+    let operator = Operator::new(bucket, "prod", "acme", "shop");
+    assert_eq!(operator.check_built(), Ok(()));
     for refused in [
         operator.seal(&keys, &keys[0], Wait::none()).await.map(drop),
         operator.rotate(&keys, None, Wait::none()).await.map(drop),
         operator.plan_rewrite(&keys, 0).await.map(drop),
     ] {
-        assert_eq!(refused, Err(OperateError::NotBuilt));
         let said = refused.unwrap_err().to_string();
-        // No version is promised.
-        assert!(said.contains("arrives with a later release"), "{said}");
-        assert!(!said.contains(|c: char| c.is_ascii_digit()), "{said}");
+        for part in [&STATE_SEALING_RELEASE.to_string(), "finalize"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
     }
-    assert_eq!(requests(bucket.plan()), sent);
     assert_eq!(all(&app).await, before);
 }
 
@@ -1999,6 +2016,73 @@ async fn giving_up_looks_once_more_after_it_read_the_history() {
     assert!(seen >= 4, "{seen}");
 }
 
+/// The write that takes the mark off fails, and may still be on its way: whatever is there
+/// by then, it says so. And a restore that is asked for while the history is read is seen
+/// before that write.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_failed_may_still_take_the_mark_off() {
+    let (app, sealed) = half_way().await;
+    let root = StateRoot::new("prod", "acme", "shop");
+    let request = root.bucket_key(
+        wasmkeep_cluster::state_root::Family::Restores,
+        "cart/78/0123456789abcdef",
+    );
+    let (mut unsure, mut pending) = (0, 0);
+    for nth in 0..40 {
+        for restore in [false, true] {
+            let raced = raced(&app, |plan| {
+                plan.at = nth;
+                plan.objects.push(match restore {
+                    true => (StorePath::from(request.as_str()), b"x".to_vec()),
+                    false => (app.path(CURRENT), sealed.clone()),
+                });
+                plan.forbids = Some(("PUT", "prod/formats/"));
+            })
+            .await;
+            let store = Arc::new(Meanwhile(Arc::clone(&raced)));
+            let operator = Operator::new(store, "prod", "acme", "shop").with_built(NEXT);
+            let said = operator.give_up().await.unwrap_err();
+            if raced.denied.lock().unwrap().is_some() {
+                assert!(
+                    matches!(said, OperateError::MarkMayBeOff(_)),
+                    "{nth}: {said}"
+                );
+                unsure += 1;
+            } else if restore {
+                assert!(matches!(said, OperateError::RestoresPending(_)), "{said}");
+                pending += 1;
+            }
+        }
+    }
+    // Before the history is read, and while it is: its list, and each of its objects.
+    assert!(unsure > 0 && pending >= 8, "{unsure}, {pending}");
+}
+
+/// The write that takes the mark off is done, and its answer takes longer than the command has
+/// for putting it back; meanwhile `state seal` went to its end. It is put back all the same.
+#[tokio::test(start_paused = true)]
+async fn a_slow_answer_does_not_keep_the_mark_from_going_back() {
+    let (app, sealed) = half_way().await;
+    let mut back = 0;
+    for nth in 0..40 {
+        let raced = raced(&app, |plan| {
+            plan.slow = Some(nth);
+            plan.at = nth + 1;
+            plan.objects.push((app.path(CURRENT), sealed.clone()));
+        })
+        .await;
+        let after = app_in(raced.inner.clone());
+        let store = Arc::new(Meanwhile(raced));
+        let operator = Operator::new(store, "prod", "acme", "shop").with_built(NEXT);
+        let said = operator.give_up().await;
+        if body_of(&after, CURRENT).await.unwrap() == sealed {
+            assert_eq!(after.marked().await, Ok(Marked::Sealed), "{nth}: {said:?}");
+            back += 1;
+        }
+    }
+    assert!(back > 5, "{back}");
+}
+
 /// It cannot say what became of the mark: then it says so, and what to run.
 #[tokio::test(start_paused = true)]
 async fn giving_up_without_an_answer_says_that_the_mark_may_be_gone() {
@@ -2063,6 +2147,9 @@ async fn an_app_is_not_given_up_beside_a_restore_or_what_else_is_encrypted() {
         "control/asks/",
     )
     .await;
+    // Nobody can say what that is.
+    let ask = "prod/control/asks/acme/shop/0123456789abcdef";
+    not(ask, b"{", "cannot be read").await;
     assert!(operator.give_up().await.unwrap());
 }
 

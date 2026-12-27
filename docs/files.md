@@ -9,6 +9,11 @@ design is [ADR 0030](adr/0030-files-and-static-assets.md); static files
 served as they are deployed are [static assets](static-assets.md), a
 separate feature.
 
+**Files are not encrypted in the bucket,** also not those of an app whose state is
+[encrypted](deploy/encrypting-an-app.md): whoever can read the bucket can read them
+([#967](https://github.com/WasmKeep/wasmkeep/issues/967)). Encrypt what must not be read
+before you write it.
+
 ## Writing and reading
 
 Rust (`wasmkeep_sdk::blobs`, in actors and in fronts):

@@ -261,7 +261,7 @@ async fn a_request_carried_out_without_its_outcome_is_ended_with_one() {
         &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
         "t",
         "unended",
-        &wasmkeep_cluster::control::new_request_id(),
+        &wasmkeep_cluster::control::new_ordered_request_id(),
     )
     .unwrap();
     *flaky.fail_puts_of.lock().unwrap() = Some(format!("{key}.done"));
@@ -308,7 +308,7 @@ async fn a_delete_whose_request_is_written_again_is_carried_out_once() {
         &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
         "t",
         "again",
-        &wasmkeep_cluster::control::new_request_id(),
+        &wasmkeep_cluster::control::new_ordered_request_id(),
     )
     .unwrap();
     *flaky.fail_puts_of.lock().unwrap() = Some(format!("{key}.done"));
@@ -345,7 +345,7 @@ async fn an_ended_delete_request_takes_no_actor() {
         &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
         "t",
         "kept",
-        &wasmkeep_cluster::control::new_request_id(),
+        &wasmkeep_cluster::control::new_ordered_request_id(),
     )
     .unwrap();
     let done = wasmkeep_cluster::control::DeleteOutcome::Done.key(&key);
@@ -453,7 +453,7 @@ async fn a_request_older_than_it_may_live_deletes_nothing() {
         &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
         "t",
         "old",
-        &wasmkeep_cluster::control::new_request_id(),
+        &wasmkeep_cluster::control::new_ordered_request_id(),
     )
     .unwrap();
     let ttl = Duration::from_millis(wasmkeep_cluster::control::DELETE_TTL_MS);

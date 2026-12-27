@@ -605,7 +605,7 @@ pub const FORMATS: &[Format] = &[
     // An app's data key, wrapped, with its reservation and `current` beside
     // it under `formats/<tenant>/<app>/state-keys/` (ADR 0051): written by
     // `wasmkeep-server`'s `state_keys`, whose `operate` asks this row and the
-    // one above, and refuses until [`STATE_SEALING_BUILT`]. `since`
+    // one above, and refuses without [`STATE_SEALING_BUILT`]. `since`
     // changes as the row above says.
     row(
         "wasmkeep-state-key 1",
@@ -626,19 +626,17 @@ pub const FORMATS: &[Format] = &[
 ];
 
 /// Whether this build seals the state of an app that opts in (ADR 0051):
-/// every reader and every writer of history, on a node and in the CLI, does.
-/// Until then `wasmkeep state seal` and `wasmkeep state rotate-key` refuse, and
-/// a node serves no app that is sealed. Set by the change that opens the gate, in
-/// a minor version's first release, and by nothing else: there is no flag or
-/// setting that turns it on.
-pub const STATE_SEALING_BUILT: bool = false;
+/// every reader and every writer of history, on a node and in the CLI, does. It does
+/// since 0.22. No app is sealed by that: `wasmkeep state seal` does it, once the app is
+/// finalized at [`STATE_SEALING_RELEASE`]. A build without it would refuse that command,
+/// and serve no app that is sealed.
+pub const STATE_SEALING_BUILT: bool = true;
 
 /// The release that seals state: the `since` of the rows `wasmkeep-sealed 1`,
-/// `wasmkeep-state-key 1` and `backup run format 3`, and always above this build's
-/// version while [`STATE_SEALING_BUILT`] is off (a test holds both). It has no
-/// number yet, and this one is none that a release could have: whoever opens the
-/// gate puts the real one here. What a person reads says [`sealing_release`].
-pub const STATE_SEALING_RELEASE: Minor = m(0, 1000);
+/// `wasmkeep-state-key 1` and `backup run format 3`: a minor version's first release,
+/// since floors are minor versions. Every reader and every writer is in it. What a person
+/// reads says [`sealing_release`].
+pub const STATE_SEALING_RELEASE: Minor = m(0, 22);
 
 /// The first version that backs up a sealed app and verifies such a backup, given
 /// its key: before the one that lets an app be sealed. An older `wasmkeep backup`

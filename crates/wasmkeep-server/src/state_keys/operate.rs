@@ -6,12 +6,14 @@
 //! Nothing here reads a terminal, prints, or asks: what a command shows is in
 //! what it returns, so a node can call the same code.
 //!
-//! All of it refuses until [`STATE_SEALING_BUILT`], before it reads or writes
-//! anything.
+//! All of it refuses in a build without [`STATE_SEALING_BUILT`], before it reads or writes
+//! anything, and for an app that is not finalized at the release that seals state.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::time::Instant;
 
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
@@ -306,8 +308,11 @@ impl From<DeployError> for OperateError {
     }
 }
 
-/// How often the mark is tried again, a second apart, that must go back to the floor.
-const MARK_AGAIN: usize = 5;
+/// How long after the mark was taken off the floor it is tried to put it back, if it must go
+/// back, and how long after a try that failed the next one comes. A node believes only
+/// later that the mark is gone.
+pub(crate) const MARK_BACK_WITHIN: Duration = Duration::from_secs(30);
+const MARK_AGAIN: Duration = Duration::from_secs(1);
 
 /// What [`Operator::seal`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,14 +705,26 @@ impl Operator {
         }
         // The one other place where something is: what its maps were asked, and answered.
         // However old it is.
-        let plain = |under: Option<u64>| under.is_none();
+        let any = std::cell::Cell::new(false);
+        let plain = |under: Option<u64>| {
+            any.set(any.get() || under.is_some());
+            under.is_none()
+        };
         let root = self.full_root();
         let (sealed, _) = crate::asks::refused_by(self.store.as_ref(), &root, plain, 0)
             .await
             .map_err(crate::state_keys::bucket("read", "control/asks/"))?;
         if let Some(at) = sealed.first() {
-            let why = format!("one of its maps was asked something in {at}, not in the clear");
-            return Err(OperateError::Encrypted(why));
+            return Err(match any.get() {
+                true => OperateError::Encrypted(format!(
+                    "what one of its maps was asked is encrypted: {at}"
+                )),
+                false => OperateError::App(format!(
+                    "what a map was asked, or answered, cannot be read, so nobody can say whether \
+                     it is encrypted: {at}. Once no `map check` and no `map repair` runs, delete \
+                     it, and run this again. Nothing written"
+                )),
+            });
         }
         Ok(true)
     }
@@ -724,7 +741,10 @@ impl Operator {
             return Ok(false);
         }
         // The history took its time: a `state seal` may have gone to its end meanwhile.
+        // Or somebody asked for a restore.
+        self.check_none_pending().await?;
         self.check_still_unused().await?;
+        let began = Instant::now();
         let unmarked = self.keys.unmark().await;
         // Whatever came of that, for a write that is told as failed may be done: unless the
         // line is read now and says "not encrypted", the mark goes back. A `state seal` that
@@ -735,17 +755,19 @@ impl Operator {
                 Err(e) => Err(OperateError::MarkMayBeOff(e.to_string())),
             };
         };
+        // Once whatever happens, however long the rest took: then for as long as there is time.
+        // Nodes wait longer before they believe that the mark is gone.
         let mut back = self.keys.mark().await;
-        for _ in 0..MARK_AGAIN {
-            if back.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        while back.is_err() && began.elapsed() + MARK_AGAIN < MARK_BACK_WITHIN {
+            tokio::time::sleep(MARK_AGAIN).await;
             back = self.keys.mark().await;
         }
-        match back {
-            Ok(()) => Err(why),
-            Err(e) => Err(OperateError::MarkMayBeOff(format!("{why}; and {e}"))),
+        match (back, unmarked) {
+            (Ok(()), Ok(())) => Err(why),
+            // It is there now. What takes it off may still be on its way.
+            (Err(e), _) | (Ok(()), Err(e)) => {
+                Err(OperateError::MarkMayBeOff(format!("{why}; and {e}")))
+            }
         }
     }
 

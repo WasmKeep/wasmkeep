@@ -770,8 +770,9 @@ async fn revoke(
                 // third is written_at), then the heartbeat's fields: id,
                 // address, version, app, cluster address, pins, drain
                 // state, reads secrets, take, then the load once known
-                // (payload line 10).
-                assert!(matches!(lines.len(), 12 | 13), "{old}");
+                // (payload line 10), and how the app's encryption stands once
+                // the node has looked.
+                assert!(matches!(lines.len(), 12..=14), "{old}");
                 lines[2] = &now;
                 lines[8] = &pin;
                 format!("{}\n", lines.join("\n"))

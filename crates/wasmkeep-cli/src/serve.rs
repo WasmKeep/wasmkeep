@@ -136,7 +136,7 @@ pub(super) struct ServeArgs {
     /// `state seal` or `state rotate-key` (ADR 0051); this node's own actors
     /// keep theirs as it is meanwhile, and `--finish` waits for them.
     /// `[process] resealing = false` in a node file says the same.
-    #[arg(long, hide = !wasmkeep_cluster::upgrade::STATE_SEALING_BUILT)]
+    #[arg(long)]
     pub(super) no_resealing: bool,
 
     /// Never remove released node leases (ADR 0020, amendment of
