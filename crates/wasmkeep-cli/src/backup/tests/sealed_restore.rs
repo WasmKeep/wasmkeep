@@ -15,6 +15,11 @@ use wasmkeep_server::state_keys::{Current, StateKeyError, StateKeys, Use};
 
 use crate::sealed_app::{seal_app, secrets_key};
 
+/// A version that encrypts: this build's, once that is the first that does or a later one.
+pub(super) fn seals() -> Minor {
+    STATE_SEALING_RELEASE.max(wasmkeep_cluster::upgrade::this_minor().unwrap())
+}
+
 const FORMATS: &str = "formats/acme/shop/";
 const ACTORS: &str = "state/acme/shop/actors/";
 
@@ -68,7 +73,7 @@ impl App {
         let (key, file) = secrets_key(dir.path(), "key");
         let other = secrets_key(dir.path(), "other");
         let source = dynamic(&app.source);
-        set_floor(&source, STATE_SEALING_RELEASE).await;
+        set_floor(&source, seals()).await;
         seal_app(&source, &root(""), &key, used).await;
         let mut new = Self {
             app,
@@ -130,7 +135,7 @@ impl App {
         let mut args = restore_args(run, in_place);
         args.deploy = Some(DeployChoice::Backup);
         args.bucket = "s3://source".into();
-        args.writer = Some(STATE_SEALING_RELEASE);
+        args.writer = Some(seals());
         args.secrets = given(&[&self.file]);
         args
     }
@@ -270,7 +275,7 @@ async fn an_encrypted_app_comes_back_encrypted() {
             }
             assert_eq!(
                 floor_at_prefix(&target, prefix).await,
-                STATE_SEALING_RELEASE.to_string(),
+                seals().to_string(),
                 "{at}"
             );
         }
@@ -340,7 +345,7 @@ async fn an_app_with_data_keys_of_its_own_keeps_them() {
     for (in_place, encrypted) in [(true, true), (false, true), (true, false), (false, false)] {
         let live = if in_place {
             let live = dynamic(&Arc::new(app.plain.fork()));
-            set_floor(&live, STATE_SEALING_RELEASE).await;
+            set_floor(&live, seals()).await;
             live
         } else {
             empty()
@@ -1094,7 +1099,7 @@ async fn the_alarm_of_an_encrypted_actor_with_a_long_name_comes_back() {
     };
     let path = format!("{ACTORS}counter/{encoded}/{}", snapshot_key(id));
     put(&f.source, &path, bytes, false).await.unwrap();
-    set_floor(&f.source, STATE_SEALING_RELEASE).await;
+    set_floor(&f.source, seals()).await;
     let (key, file) = secrets_key(f._dir.path(), "key");
     seal_app(&f.source, &root(""), &key, Use::SealedOnly).await;
     let mut args = f.args();
@@ -1102,7 +1107,7 @@ async fn the_alarm_of_an_encrypted_actor_with_a_long_name_comes_back() {
     let run = create(&args, &f.source, "", &f.dest, "").await.unwrap();
     let target = empty();
     let mut args = restore_args(&run, false);
-    args.writer = Some(STATE_SEALING_RELEASE);
+    args.writer = Some(seals());
     args.secrets = given(&[&file]);
     restore_now(&args, &f.dest, &target).await.unwrap();
     let alarms = list_bounded(&target, "state/acme/shop/alarms/")
@@ -1520,7 +1525,7 @@ async fn a_new_place_gets_the_format_that_an_encrypted_app_needs() {
     assert_eq!(everything(&other).await, before);
 
     let live: Store = Arc::new(app.plain.fork());
-    set_floor(&live, STATE_SEALING_RELEASE).await;
+    set_floor(&live, seals()).await;
     app.restore(&app.args(&app.run, true), &live).await.unwrap();
     assert!(!records_heads(&live, "").await);
 }

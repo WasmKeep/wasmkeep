@@ -210,7 +210,7 @@ async fn a_run_whose_parts_do_not_agree_is_refused() {
         }
         let target: Store = Arc::new(object_store::memory::InMemory::new());
         let mut args = restore_args(&id, false);
-        args.writer = Some(wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE);
+        args.writer = Some(super::sealed_restore::seals());
         args.secrets = crate::SecretsKeyArgs {
             files: vec![app.file.clone()],
         };
