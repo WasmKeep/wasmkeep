@@ -188,6 +188,13 @@ const fn row(name: &'static str, since: Minor, rule: Rule, unknown: &'static str
 /// A manifest number inherits the words of those below it; they are
 /// listed highest first, the order a refusal names them in.
 pub const FORMATS: &[Format] = &[
+    // ADR 0059. Older nodes never open this root.
+    row(
+        "wasmkeep-usage 1",
+        m(0, 25),
+        Rule::Extend,
+        "later_versions_keep_form_one_meanings_and_zero_retired_counts_breaks_need_a_new_word",
+    ),
     // The heartbeat and the node lease: they carry the gates.
     row(
         "wasmkeep-node 3",
@@ -549,6 +556,15 @@ pub const FORMATS: &[Format] = &[
         m(0, 12),
         Rule::Local,
         "a_missing_or_unknown_store_id_is_never_replaced",
+    ),
+    // Beside the store, for each store of the data directory (#1046). A binary
+    // from before it does not read the file, and drops the lease's words that go
+    // with it: nothing is compared then.
+    row(
+        "wasmkeep-witness-beat 1",
+        m(0, 25),
+        Rule::Local,
+        "a_beat_that_cannot_be_read_stops_the_start",
     ),
     // The node's own: the data directory's layout (ADR 0043, section 2's table): written
     // at start before any change to that layout. A later number refuses

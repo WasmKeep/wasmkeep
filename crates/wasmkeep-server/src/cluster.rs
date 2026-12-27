@@ -619,6 +619,13 @@ pub(crate) struct Cluster {
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
+    /// Whether the node's witness store is open, or it opens none; `Some(false)` if
+    /// it could not be opened, and the start fails. The first lease write waits for
+    /// it: that write destroys what tells an older copy.
+    witness_known: tokio::sync::watch::Sender<Option<bool>>,
+    /// What the lease that this start replaces says of the node's witness stores,
+    /// as the start check read it last ([`Self::compare_witness`]).
+    witness_said: std::sync::Mutex<Vec<wasmkeep_cluster::witness::beat::Said>>,
     /// The last restore of the whole app, as read at the start: none ends
     /// while a node of the app runs.
     pub(crate) restored_to: std::sync::OnceLock<wasmkeep_cluster::restored_to::RestoredTo>,
@@ -1114,7 +1121,7 @@ impl Peer {
 /// The three clients a node uses to reach its peers.
 pub(crate) struct Clients {
     /// Forwarded requests.
-    request: Client<ClusterConnector, Incoming>,
+    request: Client<ClusterConnector, crate::metrics::usage::CountBody<Incoming>>,
     /// WebSocket upgrades sent to another node.
     upgrade: Client<ClusterConnector, http_body_util::Empty<bytes::Bytes>>,
     /// `actors.call` to another node.
@@ -1178,20 +1185,31 @@ impl Cluster {
         // Every bucket request this node makes goes through here (leases,
         // heartbeats, alarms, replication), counted for the metrics page.
         let writes = Arc::<crate::counted_store::Writes>::default();
-        let store =
-            crate::counted_store::counted_with(Arc::clone(&config.store), Arc::clone(&writes));
+        let account = crate::counted_store::Account::new(&config.prefix, root.tenant(), root.app());
+        let store = crate::counted_store::counted_with(
+            Arc::clone(&config.store),
+            Arc::clone(&writes),
+            Some(Arc::clone(&account)),
+        );
         let (fences_due, fences_due_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reads_wanted, reads_wanted_rx) = tokio::sync::mpsc::unbounded_channel();
         let (known, questions) = hello::Known::new();
-        let store_once =
-            crate::counted_store::counted_with(Arc::clone(&config.store_once), Arc::clone(&writes));
+        let store_once = crate::counted_store::counted_with(
+            Arc::clone(&config.store_once),
+            Arc::clone(&writes),
+            Some(Arc::clone(&account)),
+        );
         let bucket =
             ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone()).with_once(store_once);
         let file_requests = config.file_requests.as_ref().map_or_else(
             || crate::blobs::FileRequests::unproven(Arc::clone(&store)),
             |requests| {
                 requests.wrapped(&config.prefix, &config.node_id, |store| {
-                    crate::counted_store::counted_with(store, Arc::clone(&writes))
+                    crate::counted_store::counted_with(
+                        store,
+                        Arc::clone(&writes),
+                        Some(Arc::clone(&account)),
+                    )
                 })
             },
         );
@@ -1284,7 +1302,8 @@ impl Cluster {
         // Writes held by a witness (ADR 0046): the witness answers on the
         // cluster port only, so only a node with one announces the word,
         // unless its configuration withholds it.
-        if !config.withhold_witness && transport.tls.is_some() {
+        let opens_witness = !config.withhold_witness && transport.tls.is_some();
+        if opens_witness {
             membership.set_witness_enabled(true);
         }
         let sealing = Arc::new(sealing::Sealing::new(
@@ -1325,6 +1344,8 @@ impl Cluster {
             .with_report(report_owners_event),
             witness_gate: Mutex::new(None),
             local_witness: std::sync::OnceLock::new(),
+            witness_known: tokio::sync::watch::Sender::new((!opens_witness).then_some(true)),
+            witness_said: std::sync::Mutex::default(),
             restored_to: std::sync::OnceLock::new(),
             #[cfg(test)]
             witness_sent: Mutex::default(),
@@ -2243,6 +2264,14 @@ impl Cluster {
             }
             Identity::Taken(stopped, _) => return Some(stopped.words()),
             Identity::Refused(_) => return Some("the bucket does not enforce conditional writes"),
+            Identity::NoRestoreMark(_) => {
+                return Some("the app's restore mark could not be read");
+            }
+            Identity::WitnessDisk(_) => {
+                return Some(
+                    "this node's witness store could not be compared with its lease, or not set aside as an older copy",
+                );
+            }
             Identity::BelowFloor(_) => {
                 return Some(
                     "the app's upgrade floor is not one that this node's version serves, or is unreadable",
@@ -3171,7 +3200,7 @@ impl Cluster {
     /// Whether the deploy with this `seq`, under which a map was held for a
     /// restore, is still the current one.
     pub(crate) async fn hold_stands(&self, seq: u64) -> HoldNow {
-        let app = crate::apps::AppRef::new(
+        let app = crate::apps::AppRef::on_app_store(
             Arc::clone(&self.store),
             self.root.prefix(),
             self.root.tenant(),

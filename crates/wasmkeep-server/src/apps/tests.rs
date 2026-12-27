@@ -868,7 +868,7 @@ async fn a_restore_called_off_then_an_upgrade_keeps_what_the_store_holds() {
     app.put_once(RECREATED, b"one".to_vec()).await.unwrap();
     app.prepare_local(&local).await.unwrap();
     // As 0.12.0 opened it: no epoch on record.
-    let held = Witness::open_at(data.path(), "default/shop", None).unwrap();
+    let held = Witness::open_compared(data.path(), "default/shop", None).unwrap();
     held.hold_for_test("counter/a", 4);
     assert!(!held.empty());
     drop(held);
@@ -877,7 +877,7 @@ async fn a_restore_called_off_then_an_upgrade_keeps_what_the_store_holds() {
     app.put_once("restored", b"r1".to_vec()).await.unwrap();
     let (_, witness) = app.prepare_local_and_witness(&local).await.unwrap();
     assert!(!witness.recreated_since);
-    let w = Witness::open_at(data.path(), "default/shop", Some(&witness)).unwrap();
+    let w = Witness::open_compared(data.path(), "default/shop", Some(&witness)).unwrap();
     assert!(!w.empty(), "the store forgot what it held");
 }
 

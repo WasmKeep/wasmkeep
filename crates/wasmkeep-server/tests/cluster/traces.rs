@@ -561,3 +561,53 @@ async fn a_guest_set_traceparent_does_not_cross_to_another_node() {
             )
     );
 }
+
+/// The three nodes share one metrics registry in this test. A second
+/// count at either owner would appear in the same total.
+#[tokio::test(flavor = "multi_thread")]
+async fn usage_counts_a_forward_once_across_three_nodes() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let [a, _b, _c] = three(&store, &dirs).await;
+    let totals = || {
+        let page =
+            wasmkeep_server::metrics::render_for(a.service.gauges(), a.service.metrics_identity());
+        let value = |name: &str, extra: &str| {
+            let prefix =
+                format!("wasmkeep_app_{name}_total{{tenant=\"default\",app=\"default\"{extra}}} ");
+            page.lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        [
+            value("requests", ""),
+            value("bytes", ",peer=\"client\",direction=\"received\""),
+            value("bytes", ",peer=\"client\",direction=\"sent\""),
+        ]
+    };
+    let [requests, received, sent] = totals();
+    let r = exchange(a.addr, "POST /actor/t/x/body-len HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nConnection: close\r\n\r\nabcde").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("b")));
+    assert_eq!(r.body.trim(), "5");
+    let sent = sent + r.body.len() as u64;
+    assert_eq!(totals(), [requests + 1, received + 5, sent]);
+
+    let r = send(a.addr, "GET", &through(), "").await;
+    assert!(r.body.starts_with("200:200:"), "{}", r.body);
+    let sent = sent + r.body.len() as u64;
+    assert_eq!(totals(), [requests + 2, received + 5, sent]);
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/actor/t/y/ws", a.addr))
+        .await
+        .unwrap();
+    for frame in [Message::text("one"), Message::binary(vec![0; 7])] {
+        ws.send(frame.clone()).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), frame);
+    }
+    assert_eq!(totals(), [requests + 3, received + 15, sent + 10]);
+}

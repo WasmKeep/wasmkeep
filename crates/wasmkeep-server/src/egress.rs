@@ -566,6 +566,7 @@ pub(crate) fn guest_wasi_builder() -> wasmtime_wasi::WasiCtxBuilder {
 /// long as the actor stays resident.
 #[derive(Debug, Clone)]
 pub struct EgressHooks {
+    usage: Option<Arc<crate::metrics::usage::Usage>>,
     readers: Arc<Mutex<http_stream::Readers>>,
     pub(crate) replica_stop: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
     policy: Arc<EgressPolicy>,
@@ -627,6 +628,7 @@ impl Drop for OpenRequest {
 /// The event a request was sent in, to tell when it has ended.
 #[derive(Debug)]
 struct SentIn {
+    usage: Option<Arc<crate::metrics::usage::Usage>>,
     events: tokio::sync::watch::Receiver<u64>,
     event: u64,
 }
@@ -649,10 +651,16 @@ impl Default for EgressHooks {
 }
 
 impl EgressHooks {
+    pub(crate) fn with_usage(mut self, usage: &Arc<crate::metrics::usage::Usage>) -> Self {
+        self.usage = Some(Arc::clone(usage));
+        self
+    }
+
     /// Hooks enforcing `policy`, with a fresh per-store budget.
     pub fn new(policy: Arc<EgressPolicy>) -> Self {
         Self {
             policy,
+            usage: None,
             readers: Arc::default(),
             replica_stop: None,
             requests: Arc::new(tokio::sync::Semaphore::new(PER_ACTOR_REQUESTS)),
@@ -686,13 +694,19 @@ impl EgressHooks {
     fn sent_in(&self) -> SentIn {
         let mut events = self.events.subscribe();
         let event = *events.borrow_and_update();
-        SentIn { events, event }
+        SentIn {
+            events,
+            event,
+            usage: self.usage.clone(),
+        }
     }
 
     /// Resolves once the event current now has ended (or the hooks are
     /// gone).
     fn event_end(&self) -> impl Future<Output = ()> + Send + 'static {
-        let SentIn { mut events, event } = self.sent_in();
+        let SentIn {
+            mut events, event, ..
+        } = self.sent_in();
         async move {
             let _ = events.wait_for(|n| *n != event).await;
         }
@@ -1101,6 +1115,8 @@ async fn exchange(
         .build()
         .map_err(|_| Error::HttpRequestUriInvalid)?;
 
+    let sent = sent_in.usage.as_ref().map(|u| Arc::clone(&u.service.sent));
+    let req = req.map(|body| crate::metrics::usage::CountBody::new(body, sent));
     let send = async move {
         let mut res = tokio::time::timeout(first_byte_timeout, sender.send_request(req))
             .await
@@ -1197,6 +1213,14 @@ impl http_body::Body for ResponseBody {
             }))),
             Poll::Ready(Some(Ok(frame))) => {
                 self.timeout.reset();
+                if let Some(data) = frame.data_ref()
+                    && let Some(usage) = &self.sent_in.usage
+                {
+                    usage
+                        .service
+                        .received
+                        .fetch_add(data.len() as u64, Ordering::Relaxed);
+                }
                 Poll::Ready(Some(Ok(crate::front::strip_wasmkeep_trailers(frame))))
             }
             Poll::Pending => {

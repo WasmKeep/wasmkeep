@@ -181,6 +181,7 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
             c.invalidate_node_lease(false);
             return;
         }
+        c.witness_beat().await;
         let (payload, claims) = c.membership.lease_payload_numbered();
         lease.set_payload(payload);
         let sent_ms = now_ms();
@@ -344,7 +345,7 @@ impl Cluster {
             }
             if let Err(why) = self.read_restored_to().await {
                 tracing::error!("{why}");
-                self.identity.send_replace(Identity::Refused(why));
+                self.identity.send_replace(Identity::NoRestoreMark(why));
                 return None;
             }
             Some(floor)
@@ -374,10 +375,23 @@ impl Cluster {
                 };
                 let expected = match checked {
                     (Identity::Unique, expected, replaced) => {
+                        // The app's start opens the witness store beside this
+                        // check, which takes no time at all for a node that was
+                        // away for long.
+                        if !self.witness_open().await {
+                            return None;
+                        }
                         // The nodes listed again, right before the write.
                         if let Some(why) = self.version_recheck(&listed.0, listed.1).await {
                             tracing::error!("{why}");
                             self.identity.send_replace(Identity::VersionSkew(why));
+                            return None;
+                        }
+                        // The witness's disk, by the lease that the write
+                        // replaces: after it nothing would tell an older copy.
+                        if let Err(why) = self.compare_witness().await {
+                            tracing::error!("{why}");
+                            self.identity.send_replace(Identity::WitnessDisk(why));
                             return None;
                         }
                         // Before the write: the twin check reads it only once
@@ -464,12 +478,14 @@ impl Cluster {
             if !unanswered && *stop.borrow() {
                 return Ok(false);
             }
+            self.witness_beat().await;
             lease.set_payload(self.membership.lease_payload());
             // Bounded as a renewal: a first write slower than that leaves
             // the next renewal too little of the lease.
             let attempt = Duration::from_millis(self.renewals.attempt_ms);
             match tokio::time::timeout(attempt, lease.start(expected)).await {
                 Ok(Ok(())) => {
+                    self.witness_began();
                     // Under a stop it is released at once: nothing may act
                     // on it meanwhile (section 4 of ADR 0020).
                     if !*stop.borrow() {
@@ -622,6 +638,11 @@ impl Cluster {
         if self.identity_taken() {
             return;
         }
+        // Ends short of the stop's limit, so the last try's outcome is known
+        // before the limit passes (and the stop reports it truly).
+        let deadline = tokio::time::Instant::now() + self.lease_attempt + RELEASE_RETRIES
+            - RELEASE_STOP_MARGIN;
+        self.witness_beat().await;
         let mut payload = self.membership.lease_payload();
         if self
             .stopped_complete
@@ -631,10 +652,6 @@ impl Cluster {
             payload = wasmkeep_cluster::node_lease::stopped_complete(&payload, instance);
         }
         lease.set_payload(payload);
-        // Ends short of the stop's limit, so the last try's outcome is known
-        // before the limit passes (and the stop reports it truly).
-        let deadline = tokio::time::Instant::now() + self.lease_attempt + RELEASE_RETRIES
-            - RELEASE_STOP_MARGIN;
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let error =
@@ -672,10 +689,12 @@ impl Cluster {
     /// for one attempt timeout and [`RELEASE_RETRIES`] more. In flight: a
     /// renewal (one attempt timeout), or, during the start, a first write
     /// that got no answer and the one more try a stop allows
-    /// ([`Self::first_write`]: two renewal attempts).
+    /// ([`Self::first_write`]: two renewal attempts). Before either, the
+    /// witness's beat, on a slow disk ([`super::witness::BEAT_WAIT`]).
     pub(crate) fn node_lease_stop_limit(&self) -> Duration {
         let first_write = Duration::from_millis(self.renewals.attempt_ms) * 2;
-        self.lease_attempt.max(first_write) + self.lease_attempt + RELEASE_RETRIES
+        let in_flight = self.lease_attempt.max(first_write) + super::witness::BEAT_WAIT;
+        in_flight + self.lease_attempt + RELEASE_RETRIES
     }
 
     /// A clean stop, after the actors' releases: stops the lease task and

@@ -797,6 +797,7 @@ mod tests {
             sealed_state: None,
             pool_claims: Default::default(),
             witness_store: None,
+            witness_says: Default::default(),
             can_trace: false,
             process: None,
         }

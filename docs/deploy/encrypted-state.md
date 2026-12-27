@@ -69,6 +69,9 @@ each app `T/A` that you want to encrypt:
 | **Whoever gives encrypting it up** (`state give-up-sealing`) | GET and LIST, and PUT of `floor` | It takes a line off the floor. It reads all of the history (first bytes), `control/` and `nodes/` |
 | **Whoever says that the app was restored** (`state was-restored`) | GET and LIST | It writes beside the app's state: PUT of `state/T/A/was-restored` and of `apps/T/A/changed` |
 
+- The [saved usage permissions](three-nodes.md) are separate. Nodes can
+  write `usage/` without write access to `formats/`. A usage reader needs
+  no data keys.
 - **LIST is not optional.** On S3 it is `s3:ListBucket` on the *bucket*, with a
   condition on the prefix if you use one. Without it S3 answers "denied" and not "not
   there" for an object that does not exist, so nobody can tell an app that is not

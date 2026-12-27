@@ -10,6 +10,14 @@
 # durations are starting points: adjust them to your traffic.
 #
 # Check the file after editing it: promtool check rules alerts.yml
+#
+# One cause can fire two: WasmKeepNodeNotReady, and the alert that names the
+# reason. Group them by instance in Alertmanager.
+#
+# critical = wake someone. Writes are at risk, a node or app is down,
+# the disk is almost full or the node has no lease.
+# warning = look at it today.
+# Test changes with: promtool test rules alerts.test.yml
 
 groups:
   - name: wasmkeep
@@ -172,6 +180,133 @@ groups:
             for the actors' ownership. A few while nodes catch up with a
             deploy or a secrets change are expected; this long, the node is
             stuck. Its logs and cluster status say which.
+
+      - alert: WasmKeepWitnessDiskOlder
+        expr: wasmkeep_witness_older_stores > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} was started from an older copy of its disk"
+          description: >-
+            Its witness store lacked later writes, so it was set aside in the
+            data directory and answers nothing. Actors whose last writes only
+            the right disk has answer 503 until it is back, or until you accept
+            the loss: wasmkeep cluster verify names them. See "A witness with
+            an older disk" in docs/cluster-operations.md. The alert ends once
+            the folder witness-older-... is removed.
+
+      - alert: WasmKeepWitnessOwed
+        expr: wasmkeep_witness_owed_oldest_seconds > 600
+        labels:
+          severity: critical
+        annotations:
+          summary: "Writes on {{ $labels.instance }} have waited over ten minutes for the bucket"
+          description: >-
+            The witness still holds acknowledged writes that have not reached
+            the bucket. Losing this disk could lose those writes. Keep the
+            data directory intact and check the node log for the failed retries.
+
+      - alert: WasmKeepResealStuck
+        expr: wasmkeep_reseal_actors{state="stuck"} > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "History sealing is stuck for {{ $labels.tenant }}/{{ $labels.app }} on {{ $labels.instance }}"
+          description: >-
+            The node has been unable to seal old actor history for ten minutes.
+            Some data may still be in plain text or need the old key to restore.
+            Look up the stuck actors and the first error in the node log.
+
+      - alert: WasmKeepStateKeysDenied
+        # If encrypted state blocks service, the app refusal already pages.
+        expr: >-
+          wasmkeep_state_keys_denied == 1
+            unless ignoring (tenant, app, reason)
+              (wasmkeep_not_ready{reason="cannot serve the app's encrypted state"} == 1)
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "State key reads denied for {{ $labels.tenant }}/{{ $labels.app }} on {{ $labels.instance }}"
+          description: >-
+            The bucket denied access to the app's state keys. This node
+            cannot check whether the app uses encryption and may refuse it.
+            Check GET and LIST permissions on formats/{{ $labels.tenant }}/{{ $labels.app }}/state-keys/.
+
+      - alert: WasmKeepDiskAlmostFull
+        expr: wasmkeep_not_ready{reason="disk almost full"} == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The data disk is almost full on {{ $labels.instance }}"
+          description: >-
+            The data disk is below the free space limit. The node is out of
+            service and writes may run out of space. Check the volume holding
+            --data-dir and expand it without deleting actor or witness files.
+
+      - alert: WasmKeepLeaseLost
+        expr: >-
+          wasmkeep_not_ready{reason=~"bucket unreachable [(]node lease not renewed[)]|this node holds no lease"} == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} has no valid node lease"
+          description: >-
+            The node has been without a valid lease for two minutes. It cannot
+            hold actors and callers may get a 503 until peers take over.
+            Check lease writes to the bucket from this node.
+
+      - alert: WasmKeepNodeAlone
+        expr: >-
+          count by (job, cluster, tenant, app) (
+            group by (job, cluster, tenant, app, node) (wasmkeep_info{node!=""})
+          ) == 1
+            and
+          max_over_time(
+            count by (job, cluster, tenant, app) (
+              group by (job, cluster, tenant, app, node) (wasmkeep_info{node!=""})
+            )[1d:5m]
+          ) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Only one node is visible for {{ $labels.tenant }}/{{ $labels.app }}"
+          description: >-
+            Prometheus has seen only one node id for this app for ten minutes,
+            and more within the last day. If its peers are down, nobody can
+            take over if it stops.
+            Check the scrape targets and compare them with cluster status.
+
+      - alert: WasmKeepAppRefused
+        expr: >-
+          wasmkeep_not_ready{reason=~"cannot apply the deployed version|cannot open the app's secrets|cannot serve the app's encrypted state"} == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} refuses an app: {{ $labels.reason }}"
+          description: >-
+            A running app cannot accept events on this node. Requests may
+            return 503 until another node takes over. Check the node log
+            for the app name and the failed version or missing key.
+
+      - alert: WasmKeepPoolFull
+        expr: >-
+          wasmkeep_connect_pool_connections{state="in_use"}
+            >= ignoring (state) (wasmkeep_connect_pool_claim{state="confirmed"} > 0)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pool {{ $labels.binding }} is full for {{ $labels.tenant }}/{{ $labels.app }} on {{ $labels.instance }}"
+          description: >-
+            All connections in this node's share have been busy for five
+            minutes. Calls to the database may wait or time out.
+            Check for long transactions and blocked queries on this binding.
 
       - alert: WasmKeepNodeDown
         expr: up{job="wasmkeep"} == 0

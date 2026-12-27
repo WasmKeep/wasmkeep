@@ -116,6 +116,7 @@ file at the tag `v0.19.0`.
 | 2026-12-24 | Snapshots under steady writes: a takeover replayed up to 1,140 segments, where other classes replay about 64 | [Writing](../protocols/witnesses.md#writing) |
 | 2026-12-25 | A witness starts the takeover of an actor whose owner is gone. Acknowledged writes stayed on its disk alone for as long as nobody called the actor. | [Without a call](../protocols/witnesses.md#without-a-call) |
 | 2026-12-26 | An owner that gives an actor up keeps what it had acknowledged on the witness, for its own next takeover. With the witness dead, the actor was down though its owner lived and had every write. Keeping the actor instead, and sending on, was rejected: it changes the path of every write, and does not help when the lease runs out too. | [When the owner lives and the witness does not](../protocols/witnesses.md#when-the-owner-lives-and-the-witness-does-not) |
+| 2026-12-27 | A store whose disk is put back from an older copy is found out by its own lease, before it answers (#1046). The copy has the right id, so a takeover was answered without the newest writes. Counting the openings was rejected: a copy is nearly always taken while the process runs. The number goes out with the lease that is written anyway, so changes of the last 2 s are not covered; closing that takes a write to the bucket before "held", which is what the level avoids. | [An older copy of the disk](../protocols/witnesses.md#an-older-copy-of-the-disk) |
 
 ## Alternatives
 

@@ -489,7 +489,12 @@ impl Sealing {
             root: root.clone(),
             app,
             store: Arc::clone(store),
-            keys: StateKeys::new(Arc::clone(store), root.prefix(), root.tenant(), root.app()),
+            keys: StateKeys::on_app_store(
+                Arc::clone(store),
+                root.prefix(),
+                root.tenant(),
+                root.app(),
+            ),
             attempt,
             peers: std::sync::OnceLock::new(),
             anew: std::sync::OnceLock::new(),

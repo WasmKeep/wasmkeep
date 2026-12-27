@@ -101,6 +101,7 @@ fn only_nodes_of_the_version_before_are_refused() {
         sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
+        witness_says: Default::default(),
         can_trace: false,
         process: None,
     };
@@ -1260,6 +1261,11 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
     config.lease = LeaseConfig::new(1_800, 200, 200, 100).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    // Its lease waits for its witness store.
+    let dir = tempfile::tempdir().unwrap();
+    let witness = super::witness::Witness::open_at(dir.path(), "t/default", None).unwrap();
+    let witness = Arc::new(witness);
+    a.witness_started(&witness);
     let tls = Arc::clone(a.tls().unwrap());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while a.published_ms.load(std::sync::atomic::Ordering::Relaxed) == 0 {
@@ -3559,6 +3565,7 @@ async fn a_fenced_node_s_pins_are_not_trusted() {
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
+    config.withhold_witness = true;
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     a.identity().await.unwrap();
     let pin = "ab".repeat(32);
@@ -4535,6 +4542,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
+        witness_says: Default::default(),
         can_trace: false,
         process: None,
     };
@@ -4704,6 +4712,7 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
+        witness_says: Default::default(),
         can_trace: false,
         process: None,
     }
@@ -7723,6 +7732,7 @@ pub(super) fn node_info(id: &str) -> NodeInfo {
         sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
+        witness_says: Default::default(),
         can_trace: false,
         process: None,
     }

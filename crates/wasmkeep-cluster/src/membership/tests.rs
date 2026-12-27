@@ -180,6 +180,7 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
         sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
+        witness_says: Default::default(),
         can_trace: false,
         process: None,
     };
@@ -231,6 +232,7 @@ fn tls_node() -> NodeInfo {
         sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
+        witness_says: Default::default(),
         can_trace: false,
         process: None,
     }
@@ -461,6 +463,7 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
         sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
+        witness_says: Default::default(),
         can_trace: false,
         process: None,
     })
@@ -815,6 +818,7 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
+        witness_says: Default::default(),
         can_trace: false,
         ..loaded_node()
     };
@@ -1004,12 +1008,40 @@ fn a_forgotten_mark_is_not_a_node() {
     );
 }
 #[test]
-fn an_0_11_heartbeat_reader_ignores_the_appended_store_key() {
+fn an_0_11_heartbeat_reader_ignores_the_appended_store_keys() {
     let mut node = tls_node();
     node.load = Some(Load::default());
     let old_body = format3(&node, NodeState::Live, "beef");
-    node.witness_store = Some(crate::witness::StoreId([0xab; 16]));
+    let id = crate::witness::StoreId([0xab; 16]);
+    node.witness_store = Some(id);
+    // And the words of 0.25 (#1046), which a node of 0.23 skips as this one does.
+    let mark = "7:000000000000beef".parse().unwrap();
+    node.witness_says = crate::witness::beat::Says {
+        beat: Some(mark),
+        past: vec![crate::witness::beat::Said {
+            store: id,
+            beat: mark,
+        }],
+        older: vec![id],
+    };
     let body = format3(&node, NodeState::Live, "beef");
+    assert_eq!(
+        NodeInfo::decode(&body).unwrap().witness_says,
+        node.witness_says
+    );
+    // Whoever fences the node, or releases it, leaves them in its lease.
+    let words = crate::node_lease::tail(&body);
+    let words = crate::node_lease::stopped_complete(words, "beef");
+    let fence = NodeLeaseObject {
+        state: NodeState::Fenced,
+        instance: Some("beef".into()),
+        written_at_ms: 9,
+    }
+    .encode_with(&words);
+    assert_eq!(
+        NodeInfo::decode(&fence).unwrap().witness_says,
+        node.witness_says
+    );
     assert_eq!(
         NodeInfo::decode(&body).unwrap().witness_store,
         node.witness_store

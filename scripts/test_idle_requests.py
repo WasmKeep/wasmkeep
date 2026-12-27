@@ -68,7 +68,8 @@ class IdleAccounting(unittest.TestCase):
     def test_the_part_that_grows_with_the_square_of_the_apps(self):
         # Each app's listing reads the bodies of every app's nodes.
         for apps, per_second in [(1, 1.1), (2, 2.4), (5, 7.5), (10, 20)]:
-            self.assertAlmostEqual(bench.model_rates(apps, 'b')['get', 'nodes'], per_second)
+            self.assertAlmostEqual(bench.model_rates(apps, 'b')['get', 'nodes'],
+                                   per_second + 3 * apps / 86400)
             bench.check_model(self.fixture(apps), apps, 'b', 120)
         # Bodies read once a period by every app, as before 0.17, or never
         # at a listing: neither is what the model says.
@@ -101,6 +102,18 @@ class IdleAccounting(unittest.TestCase):
             counts['get', 'state/idle/app0/blob-usage', 404] = caught
             with self.assertRaisesRegex(AssertionError, 'app0/blob-usage'):
                 bench.check_model(counts, 2, 'b', 120)
+
+    def test_usage_is_counted_once_per_turn_under_the_correct_node(self):
+        counts = self.fixture(1)
+        key = 'usage/idle/app0/2026-12-27/b-0-' + '0' * 32
+        counts['put', key, 200] = 1
+        bench.check_model(counts, 1, 'b', 120)
+        counts['put', key, 200] = 2
+        with self.assertRaisesRegex(AssertionError, 'PUT usage/'):
+            bench.check_model(counts, 1, 'b', 120)
+        counts['put', key.replace('b-0', 'c-0'), 200] = 1
+        with self.assertRaisesRegex(AssertionError, 'unmodeled'):
+            bench.check_model(counts, 1, 'b', 120)
 
     def test_a_missing_or_unknown_request_fails(self):
         for pointer in bench.POINTERS:

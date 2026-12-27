@@ -340,11 +340,10 @@ async fn landings_are_told_one_at_a_time_and_the_last_counts() {
     .await
     .unwrap();
     let told = w.landed.lock().unwrap().clone();
-    assert_eq!(
-        (told[0], told.last(), told.len()),
-        (1, Some(&8), 2),
-        "{told:?}"
-    );
+    // The first call says how far the bucket was when it began: more than one
+    // segment, if they landed close together.
+    assert!(told[0] < 8, "{told:?}");
+    assert_eq!((told.last(), told.len()), (Some(&8), 2), "{told:?}");
 }
 
 /// The runtime that told a landing is gone, or its task panicked: the next landing is

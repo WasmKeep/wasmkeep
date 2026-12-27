@@ -137,6 +137,14 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         &store,
         &prefix,
     )?;
+    // A witness store answers once it heard every app that is served from it.
+    let witnessing = entries.iter().filter(|(args, _)| !args.no_witness);
+    supervisor
+        .process()
+        .serve_from(witnessing.filter_map(|(args, _)| {
+            let (tenant, name) = args.app.as_ref()?;
+            Some((args.data_dir.clone(), format!("{tenant}/{name}")))
+        }));
     let shared = Arc::new(Shared {
         presigner,
         assets_cache: wasmkeep_server::assets::Cache::new(base.assets_cache_bytes),
@@ -161,10 +169,16 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
             .with_sockets(connector_sockets),
     });
     let mut specs = Vec::new();
+    let mut usage = Vec::new();
     for (i, (mut args, hostnames)) in entries.into_iter().enumerate() {
         args.blob_link_base = crate::link_base(&args, &hostnames);
         let floors = (file.apps[i].min_resident, file.apps[i].max_resident);
         let (tenant, name) = args.app.clone().context("an [[app]] names its app")?;
+        usage.push((
+            tenant.clone(),
+            name.clone(),
+            args.node_id.clone().context("no node id")?,
+        ));
         let (shared, args) = (Arc::clone(&shared), Arc::new(args));
         let build: wasmkeep_server::BuildRuntime = Arc::new(move || {
             let (shared, args) = (Arc::clone(&shared), Arc::clone(&args));
@@ -209,7 +223,9 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
             public_listener.local_addr()?,
             cluster_listener.local_addr()?
         );
-        supervisor
+        let writer =
+            crate::app_usage::Writer::start(usage, Some(bucket), base.data_dir.clone(), None);
+        let result = supervisor
             .serve_apps(
                 wasmkeep_server::Listeners {
                     public: public_listener,
@@ -221,7 +237,9 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
                 stop_signal,
                 limits,
             )
-            .await?;
+            .await;
+        writer.finish().await;
+        result?;
         anyhow::Ok(())
     })
 }

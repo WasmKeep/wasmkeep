@@ -221,6 +221,17 @@ impl<S> Gated<S> {
         )
     }
 
+    fn wrote(&self, result: &std::task::Poll<std::io::Result<usize>>) {
+        if let Some(usage) = &self.checked.policy.usage
+            && let std::task::Poll::Ready(Ok(n)) = result
+        {
+            usage
+                .connector
+                .sent
+                .fetch_add(*n as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn refused(&self) -> bool {
         self.armed.load(std::sync::atomic::Ordering::SeqCst) && !self.checked.permitted()
     }
@@ -239,7 +250,17 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Gated<S> {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Some(usage) = &self.checked.policy.usage
+            && buf.filled().len() > before
+        {
+            usage.connector.received.fetch_add(
+                (buf.filled().len() - before) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        result
     }
 }
 
@@ -252,7 +273,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Gated<S> {
         if self.refused() {
             return std::task::Poll::Ready(Err(revoked_write()));
         }
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        let result = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.wrote(&result);
+        result
     }
 
     fn poll_write_vectored(
@@ -263,7 +286,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Gated<S> {
         if self.refused() {
             return std::task::Poll::Ready(Err(revoked_write()));
         }
-        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        let result = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.wrote(&result);
+        result
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -293,6 +318,7 @@ pub(crate) type Resolver = Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAd
 /// same policy.
 #[derive(Clone)]
 pub struct ConnectPolicy {
+    pub(crate) usage: Option<Arc<crate::metrics::usage::Usage>>,
     allow: Vec<AllowConnection>,
     /// A binding's own `allow-connection` (#627): checked as well as
     /// `allow` and the rest, never instead. `None` for the node's policy.
@@ -412,6 +438,7 @@ impl ConnectPolicy {
     pub fn allowing(allow: Vec<AllowConnection>) -> Self {
         Self {
             allow,
+            usage: None,
             scope: None,
             revoked: Arc::default(),
             allow_ports: Vec::new(),

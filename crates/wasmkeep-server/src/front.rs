@@ -1522,9 +1522,13 @@ impl HttpComponent {
         let mut req = req;
         let mut trace = crate::traces::Span::child("front");
         trace.inject(&mut req);
-        let (mut store, meter) = self.runtime.new_metered_async_store_with_budget(
-            self.host(actors, Arc::clone(&version.env)),
+        let usage = crate::metrics::usage::for_service(actors);
+        let mut host = self.host(actors, Arc::clone(&version.env));
+        host.egress = host.egress.with_usage(usage);
+        let (mut store, meter) = self.runtime.new_counted_async_store(
+            host,
             self.cpu_budget,
+            Arc::clone(&usage.front_ns),
         );
         let (sender, receiver) = tokio::sync::oneshot::channel();
         // The client's trailers lose the host's range as its headers did.

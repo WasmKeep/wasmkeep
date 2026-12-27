@@ -9,6 +9,7 @@
 //! shares it, and must publish the same cluster address under the same
 //! bucket prefix. One node id joins a process once at a time.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -18,6 +19,12 @@ use wasmkeep_cluster::object_store::ObjectStoreBucket;
 
 use super::{Clients, Cluster, ClusterConfig, ClusterPlaintext};
 use crate::cluster_tls::{ClusterConnector, ClusterTls};
+
+/// `data` without links, so that one directory has one name; as given if it is not
+/// there.
+fn real(data: &Path) -> PathBuf {
+    std::fs::canonicalize(data).unwrap_or_else(|_| data.to_owned())
+}
 
 /// A node process: what its apps share. Made with [`NodeProcess::new`]
 /// and given to the app's [`ClusterConfig::process`]; a cluster made
@@ -35,6 +42,8 @@ pub struct NodeProcess {
     places: std::sync::atomic::AtomicU64,
     /// Set by a supervisor serving several apps ([`Self::serve_several`]).
     several: AtomicBool,
+    /// The apps it is to serve from each data directory ([`Self::serve_from`]).
+    stores: Mutex<std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<String>>>,
 }
 
 impl std::fmt::Debug for NodeProcess {
@@ -66,7 +75,25 @@ impl NodeProcess {
             joined: Mutex::new(std::collections::BTreeMap::new()),
             places: std::sync::atomic::AtomicU64::new(0),
             several: AtomicBool::new(false),
+            stores: Mutex::default(),
         })
+    }
+
+    /// Names every app (`tenant/app`) that the process will serve with a witness
+    /// store, each with its data directory, before the first of them starts: a
+    /// store answers for none before it heard all of its own (ADR 0046, amendment
+    /// of 2026-12-27). Without this it waits for those that have opened it.
+    pub fn serve_from(&self, apps: impl IntoIterator<Item = (PathBuf, String)>) {
+        let mut stores = self.stores.lock().unwrap_or_else(|p| p.into_inner());
+        for (data, app) in apps {
+            stores.entry(real(&data)).or_default().insert(app);
+        }
+    }
+
+    /// The apps named for the data directory `data`.
+    pub(crate) fn apps_from(&self, data: &Path) -> std::collections::BTreeSet<String> {
+        let stores = self.stores.lock().unwrap_or_else(|p| p.into_inner());
+        stores.get(&real(data)).cloned().unwrap_or_default()
     }
 
     /// The process's name, if it has one.
@@ -990,6 +1017,29 @@ mod tests {
             ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(store));
         config.process = Some(Arc::clone(process));
         config
+    }
+
+    /// Two data directories have two stores, and a link to one is that one.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_knows_the_apps_of_each_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&one, &link).unwrap();
+        let process = NodeProcess::new();
+        assert!(process.apps_from(&one).is_empty());
+        process.serve_from([
+            (one.clone(), "t/a".to_owned()),
+            (link.clone(), "t/b".to_owned()),
+            (two.clone(), "t/c".to_owned()),
+        ]);
+        let apps = |data| process.apps_from(data).into_iter().collect::<Vec<_>>();
+        assert_eq!(apps(&one), ["t/a", "t/b"]);
+        assert_eq!(apps(&link), ["t/a", "t/b"]);
+        assert_eq!(apps(&two), ["t/c"]);
     }
 
     #[tokio::test]

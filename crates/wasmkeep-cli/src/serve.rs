@@ -1269,9 +1269,20 @@ fn serve_on(
             metrics,
             metrics_hosts: args.metrics_hosts.clone(),
         };
+        let (tenant, name) = match (args.app, project) {
+            (Some(names), _) => names,
+            (_, Some(p)) => (p.tenant, p.name),
+            _ => ("default".into(), wasmkeep_server::IMPLICIT_APP_NAME.into()),
+        };
+        let node = args.node_id.unwrap_or_else(|| "standalone".into());
+        let writer = crate::app_usage::Writer::start(
+            vec![(tenant, name, node)], args.bucket, args.data_dir, kit,
+        );
+        let result = supervisor.serve(listeners, app, || stop.wait(), limits).await;
+        writer.finish().await;
         // The app deleted, or its node id lost (another process found
         // running with it): the process exits with the reason, non-zero.
-        if let Some(why) = supervisor.serve(listeners, app, || stop.wait(), limits).await? {
+        if let Some(why) = result? {
             anyhow::bail!("{why}");
         }
         Ok(())

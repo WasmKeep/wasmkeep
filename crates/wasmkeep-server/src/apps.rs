@@ -356,13 +356,26 @@ impl AppRef {
     /// App `app` of `tenant`, under the bucket key prefix `prefix` (may be
     /// empty).
     pub fn new(store: Arc<dyn ObjectStore>, prefix: &str, tenant: &str, app: &str) -> Self {
+        let store = crate::counted_store::for_app(store, prefix, tenant, app);
+        Self::with_store(store, prefix, tenant, app)
+    }
+
+    /// The cluster or app store already counts usage.
+    pub(crate) fn on_app_store(
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        tenant: &str,
+        app: &str,
+    ) -> Self {
+        Self::with_store(crate::counted_store::nested(store), prefix, tenant, app)
+    }
+
+    fn with_store(store: Arc<dyn ObjectStore>, prefix: &str, tenant: &str, app: &str) -> Self {
         let prefix = if prefix.is_empty() || prefix.ends_with('/') {
             prefix.to_owned()
         } else {
             format!("{prefix}/")
         };
-        // Counted for the metrics page while `serve` follows the app.
-        let store = crate::counted_store::counted(store);
         Self {
             deletes: Arc::clone(&store),
             store,
@@ -383,7 +396,7 @@ impl AppRef {
     /// keeps the client given to [`Self::new`].
     #[must_use]
     pub fn with_collector_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
-        self.deletes = crate::counted_store::counted(store);
+        self.deletes = crate::counted_store::for_app(store, &self.prefix, &self.tenant, &self.app);
         self
     }
 
@@ -807,7 +820,7 @@ impl AppRef {
     #[must_use]
     pub fn state_keys(&self) -> crate::state_keys::StateKeys {
         let store = Arc::clone(&self.store);
-        crate::state_keys::StateKeys::new(store, &self.prefix, &self.tenant, &self.app)
+        crate::state_keys::StateKeys::on_app_store(store, &self.prefix, &self.tenant, &self.app)
     }
 
     /// Before a node serves the app (ADR 0028): refuses an app with a

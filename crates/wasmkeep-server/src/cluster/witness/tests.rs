@@ -595,8 +595,8 @@ fn a_finished_tenure_is_removed_with_its_directory() {
 #[test]
 fn an_app_created_again_never_meets_its_old_tenures() {
     let dir = tempfile::tempdir().unwrap();
-    let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
-    let other = Witness::open_at(dir.path(), "t/shop2", Some(&epoch("first"))).unwrap();
+    let w = Witness::open_compared(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
+    let other = Witness::open_compared(dir.path(), "t/shop2", Some(&epoch("first"))).unwrap();
     let id = w.id();
     for generation in [8, 9] {
         assert_eq!(
@@ -615,11 +615,11 @@ fn an_app_created_again_never_meets_its_old_tenures() {
     );
     drop(w);
     // The same epoch: the same app, everything kept.
-    let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
+    let w = Witness::open_compared(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
     assert!(!w.empty());
     assert_eq!(w.node.state().store.tenures(), 3);
     drop(w);
-    let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("second"))).unwrap();
+    let w = Witness::open_compared(dir.path(), "t/shop", Some(&epoch("second"))).unwrap();
     assert!(w.empty());
     assert_eq!(w.node.state().store.tenures(), 1, "the other app's");
     assert!(!other.empty());
@@ -644,7 +644,7 @@ fn an_app_created_again_never_meets_its_old_tenures() {
     assert!(matches!(sealed, Ok(Message::Tail { entries, .. }) if entries.len() == 1));
     drop(w);
     // Kept across a restart at the new epoch.
-    let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("second"))).unwrap();
+    let w = Witness::open_compared(dir.path(), "t/shop", Some(&epoch("second"))).unwrap();
     assert!(!w.empty());
     // A deleted app's tenures go when its node stops serving it.
     assert_eq!(w.forget_app().unwrap(), (1, 32));
@@ -680,7 +680,7 @@ fn a_store_with_no_epoch_forgets_an_app_created_again_since_the_node_served_it()
         recreated_since: true,
         evidence: Some(evidence.clone()),
     };
-    let w = Witness::open_at(dir.path(), "t/shop", Some(&again)).unwrap();
+    let w = Witness::open_compared(dir.path(), "t/shop", Some(&again)).unwrap();
     assert!(w.empty());
     assert!(!other.empty());
     assert!(!evidence.exists(), "acted on, and the epoch recorded");
@@ -690,7 +690,7 @@ fn a_store_with_no_epoch_forgets_an_app_created_again_since_the_node_served_it()
     );
     drop(w);
     // The epoch is on record now: the same answer again changes nothing.
-    let w = Witness::open_at(dir.path(), "t/shop", Some(&again)).unwrap();
+    let w = Witness::open_compared(dir.path(), "t/shop", Some(&again)).unwrap();
     assert!(!w.empty());
 }
 
@@ -711,7 +711,9 @@ fn two_apps_of_one_tenant_starting_together_keep_their_own_epochs() {
                 std::thread::spawn(move || {
                     start.wait();
                     let name = format!("t/{app}");
-                    let w = Witness::open_at(&path, &name, Some(&epoch(app))).unwrap();
+                    let w = Witness::open_compared(&path, &name, Some(&epoch(app))).unwrap();
+                    // The store answers once both were compared.
+                    start.wait();
                     let id = w.id();
                     w.apply(segment(id, "counter/a", 1, 1), None).unwrap();
                 })
@@ -723,7 +725,7 @@ fn two_apps_of_one_tenant_starting_together_keep_their_own_epochs() {
         for app in ["a", "b"] {
             let record = path.join(format!("witness-apps/t/{app}.epoch"));
             assert_eq!(fs::read_to_string(record).unwrap(), app, "round {round}");
-            let w = Witness::open_at(&path, &format!("t/{app}"), Some(&epoch(app))).unwrap();
+            let w = Witness::open_compared(&path, &format!("t/{app}"), Some(&epoch(app))).unwrap();
             assert!(!w.empty(), "round {round}: {app} lost what its store held");
         }
     }
@@ -766,10 +768,10 @@ fn a_store_with_no_epoch_on_record_keeps_its_tenures() {
     let id = w.id();
     w.apply(append(id, 1), None).unwrap();
     drop(w);
-    let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
+    let w = Witness::open_compared(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
     assert!(!w.empty());
     drop(w);
-    let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
+    let w = Witness::open_compared(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
     assert!(!w.empty());
 }
 
@@ -1433,7 +1435,7 @@ async fn a_call_between_two_steps_stops_the_sweep() {
 #[test]
 fn an_error_opening_the_store_names_its_cause() {
     let why = |data: &Path, epoch: Option<&crate::apps::WitnessEpoch>| {
-        Witness::open_at(data, "t/shop", epoch)
+        Witness::open_compared(data, "t/shop", epoch)
             .unwrap_err()
             .to_string()
     };
@@ -1524,13 +1526,13 @@ fn closing(
 fn an_app_starting_while_the_store_closes_waits_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
-    let w = Witness::open_at(&path, "t/a", Some(&epoch("a"))).unwrap();
+    let w = Witness::open_compared(&path, "t/a", Some(&epoch("a"))).unwrap();
     let id = w.id();
     w.apply(segment(id, "counter/a", 1, 1), None).unwrap();
     let (hold, closed) = closing(&path, w);
     let opened = within({
         let path = path.clone();
-        move || Witness::open_at(&path, "t/b", Some(&epoch("b"))).map_err(|e| e.to_string())
+        move || Witness::open_compared(&path, "t/b", Some(&epoch("b"))).map_err(|e| e.to_string())
     });
     // Not refused, and not open either, while the store is closing.
     let early = opened.recv_timeout(Duration::from_millis(300));
@@ -1540,7 +1542,7 @@ fn an_app_starting_while_the_store_closes_waits_for_it() {
     closed.recv_timeout(SOON).unwrap();
     let b = opened.recv_timeout(SOON).unwrap().unwrap();
     assert_eq!(b.id(), id, "the same store");
-    let a = Witness::open_at(&path, "t/a", Some(&epoch("a"))).unwrap();
+    let a = Witness::open_compared(&path, "t/a", Some(&epoch("a"))).unwrap();
     assert!(!a.empty(), "what it held is kept");
 }
 
@@ -1552,14 +1554,14 @@ fn starts_and_a_failed_start_while_the_store_closes_all_end() {
     for round in 0..20 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        let w = Witness::open_at(&path, "t/a", Some(&epoch("a"))).unwrap();
+        let w = Witness::open_compared(&path, "t/a", Some(&epoch("a"))).unwrap();
         // A directory where the record of `bad`'s epoch goes.
         fs::create_dir_all(path.join("witness-apps/t/bad.epoch")).unwrap();
         let (hold, closed) = closing(&path, w);
         let start = |app: &'static str| {
             let path = path.clone();
             within(move || {
-                Witness::open_at(&path, &format!("t/{app}"), Some(&epoch(app)))
+                Witness::open_compared(&path, &format!("t/{app}"), Some(&epoch(app)))
                     .map_err(|e| e.to_string())
             })
         };
@@ -1582,7 +1584,7 @@ fn starts_and_a_failed_start_while_the_store_closes_all_end() {
         }
         let again = within(move || {
             drop(open);
-            Witness::open_at(&path, "t/c", Some(&epoch("c"))).map(|w| w.id())
+            Witness::open_compared(&path, "t/c", Some(&epoch("c"))).map(|w| w.id())
         });
         again.recv_timeout(SOON).unwrap().unwrap();
     }
@@ -1596,7 +1598,8 @@ fn a_store_that_does_not_finish_closing_fails_the_start() {
     let path = dir.path().to_path_buf();
     let w = Witness::open(&path, "t/a").unwrap();
     let (hold, closed) = closing(&path, w);
-    let why = Witness::open_inner(&path, "t/b", Duration::from_millis(100)).unwrap_err();
+    let why =
+        Witness::open_inner(&path, "t/b", Duration::from_millis(100), BTreeSet::new()).unwrap_err();
     let why = why.to_string();
     assert!(
         why.contains("waited 100ms for this process to close"),
@@ -1620,7 +1623,7 @@ fn a_busy_registry_does_not_use_up_the_wait() {
     let (hold, closed) = closing(&path, w);
     let registry = STORES.lock().unwrap();
     let opened = within(move || {
-        Witness::open_inner(&path, "t/b", Duration::from_secs(1))
+        Witness::open_inner(&path, "t/b", Duration::from_secs(1), BTreeSet::new())
             .map(|w| w.id())
             .map_err(|e| e.to_string())
     });
@@ -2332,4 +2335,414 @@ async fn an_absent_record_is_no_removal_without_its_ground() {
         }
         assert_eq!(dropped, usize::from(case == "none"), "{case}");
     }
+}
+
+/// Every file of `from`, in `to`, whose node is not running.
+fn copy(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir_all(to).unwrap();
+    for path in files(from) {
+        let at = to.join(path.strip_prefix(from).unwrap());
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::copy(&path, at).unwrap();
+    }
+}
+
+/// A lease's number of `store`, of another run than any here.
+fn said(store: StoreId, number: u64) -> Said {
+    let beat = beat::Mark { number, run: 7 };
+    Said { store, beat }
+}
+
+/// [`Witness::open_at`] in a process that serves `t/a` and `t/b`.
+fn open_of_two(data: &Path, app: &str) -> Witness {
+    let serves = BTreeSet::from(["t/a".to_owned(), "t/b".to_owned()]);
+    Witness::open_among(data, app, None, serves).unwrap()
+}
+
+/// `w`'s lease written, not for the first time: its beat first. What it then says.
+fn leased(w: &Witness) -> Vec<Said> {
+    w.began();
+    w.raise();
+    let (store, says) = w.says();
+    says.all(Some(store))
+}
+
+fn held(w: &Witness) -> bool {
+    let id = w.id();
+    w.apply(append(id, 1), None) == Ok(Message::Held { store: id })
+}
+
+/// ADR 0046, amendment of 2026-12-27: before its app's lease was compared the store
+/// answers nothing, and an older copy never does.
+#[test]
+fn an_older_copy_is_set_aside_before_it_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, copied) = (dir.path().join("data"), dir.path().join("copy"));
+    fs::create_dir(&data).unwrap();
+    let w = Witness::open(&data, "t/shop").unwrap();
+    let id = w.id();
+    leased(&w);
+    copy(&data, &copied);
+    assert!(held(&w));
+    let lease = leased(&w);
+    drop(w);
+    let right = dir.path().join("right");
+    copy(&data, &right);
+
+    // The copy, twice over: the second time the lease names the new store.
+    let mut lease = lease;
+    for _ in 0..2 {
+        copy(&copied, &data);
+        let w = Witness::open_at(&data, "t/shop", None).unwrap();
+        assert_eq!(w.id(), id, "nothing but the lease tells");
+        assert_eq!(
+            w.apply(append(id, 1), None),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        w.compare(&lease).unwrap();
+        assert_ne!(w.id(), id);
+        let seal = Message::Seal {
+            store: id,
+            actor: "counter/a".into(),
+            generation: 1,
+            head: Position::default(),
+        };
+        let new = w.id();
+        assert_eq!(w.apply(seal, None), Ok(Message::Failed { store: new }));
+        assert!(held(&w), "the new one takes writes");
+        let aside = data.join(format!("{OLDER}{}", beat::hex(id)));
+        assert!(aside.join("id").exists());
+        lease = leased(&w);
+        assert_eq!(w.says().1.older, [id]);
+        // Its folder gone, nothing is said of it any more.
+        fs::remove_dir_all(aside).unwrap();
+        assert_eq!(w.says().1.older, []);
+    }
+    copy(&right, &data);
+    let w = Witness::open_at(&data, "t/shop", None).unwrap();
+    w.compare(&lease).unwrap();
+    assert_eq!(w.id(), id);
+    assert_eq!(w.node.state().store.entries().count(), 1);
+}
+
+/// A store that cannot be opened next, once.
+pub(super) static REFUSED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The older store is out of the way, and the disk gives no fresh one: nothing is
+/// answered, by the old one either, and the next try goes on from there.
+#[test]
+fn an_older_copy_answers_nothing_though_no_fresh_store_can_be_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(dir.path()).unwrap();
+    let w = Witness::open(&data, "t/shop").unwrap();
+    let id = w.id();
+    let lease = [said(id, 9)];
+    *REFUSED.lock().unwrap() = Some(data.join("witness"));
+    assert!(w.compare(&lease).is_err());
+    assert!(!held(&w));
+    assert!(!data.join("witness").exists());
+    w.compare(&lease).unwrap();
+    assert!(w.id() != id && held(&w));
+    assert_eq!(w.says().1.older, [id]);
+    assert_eq!(set_aside_in(&data).unwrap().len(), 1);
+}
+
+/// The older store cannot even be moved: it is known to be older, and answers for no
+/// app, those included whose own leases say nothing against it.
+#[tokio::test(start_paused = true)]
+async fn an_older_copy_that_cannot_be_moved_answers_for_no_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = open_of_two(dir.path(), "t/a");
+    let b = open_of_two(dir.path(), "t/b");
+    a.compare(&[]).unwrap();
+    fs::rename(dir.path().join("witness"), dir.path().join("elsewhere")).unwrap();
+    assert!(b.compare(&[said(b.id(), 9)]).is_err());
+    tokio::time::advance(HEARD_WAIT).await;
+    assert!(!held(&a));
+    fs::rename(dir.path().join("elsewhere"), dir.path().join("witness")).unwrap();
+    b.compare(&[said(b.id(), 9)]).unwrap();
+    assert!(held(&a) && held(&b));
+}
+
+/// Nor while it waits to be moved, behind a write of the beat that hangs.
+#[tokio::test(start_paused = true)]
+async fn an_older_copy_that_waits_to_be_moved_answers_for_no_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Witness::open(dir.path(), "t/a").unwrap();
+    let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
+    let id = a.id();
+    assert!(!held(&a), "b is not compared");
+    tokio::time::advance(HEARD_WAIT).await;
+    assert!(held(&a));
+    let writing = a.node.beating.lock().unwrap();
+    std::thread::scope(|scope| {
+        let comparing = scope.spawn(|| b.compare(&[said(id, 9)]).unwrap());
+        while !a.node.found_older.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(!held(&a));
+        drop(writing);
+        comparing.join().unwrap();
+    });
+    assert!(a.id() != id && held(&a) && held(&b));
+}
+
+/// Two apps in one process, the second one started late: the store it finds out is
+/// replaced under the first one too, whose lease goes on naming both.
+#[tokio::test(start_paused = true)]
+async fn an_older_copy_found_by_a_later_app_is_set_aside_for_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, copied) = (dir.path().join("data"), dir.path().join("copy"));
+    fs::create_dir(&data).unwrap();
+    let a = Witness::open(&data, "t/a").unwrap();
+    let b = Witness::open(&data, "t/b").unwrap();
+    let id = a.id();
+    let a_lease = leased(&a);
+    leased(&b);
+    copy(&data, &copied);
+    assert!(held(&b));
+    let b_lease = leased(&b);
+    drop((a, b));
+
+    copy(&copied, &data);
+    let a = open_of_two(&data, "t/a");
+    a.compare(&a_lease).unwrap();
+    assert_eq!(a.id(), id);
+    // This process is to serve b, which is waited for, and then not any longer.
+    assert_eq!(
+        a.apply(append(id, 1), None),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(leased(&a), a_lease, "nor is a number drawn");
+    tokio::time::advance(HEARD_WAIT).await;
+    assert!(held(&a));
+    let numbers = leased(&a);
+    let b = open_of_two(&data, "t/b");
+    b.compare(&b_lease).unwrap();
+    let new = b.id();
+    assert!(new != id && a.id() == new);
+    assert_eq!((a.empty(), a.node.shares().bytes), (true, 0));
+    assert_eq!(
+        a.apply(append(id, 2), None),
+        Ok(Message::Failed { store: new })
+    );
+    assert!(held(&a) && held(&b));
+    let said = leased(&a);
+    // a held something on the copy: its lease goes on saying so.
+    assert!(said.contains(&numbers[0]) && said.iter().any(|s| s.store == new));
+    assert!(leased(&b).contains(&b_lease[0]));
+}
+
+/// Two apps that start together: the store answers neither before both leases were
+/// compared, so the right disk is known when it comes back.
+#[test]
+fn a_store_answers_once_every_app_that_opened_it_was_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Witness::open_at(dir.path(), "t/a", None).unwrap();
+    let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
+    a.compare(&[]).unwrap();
+    assert!(!held(&a));
+    b.compare(&[]).unwrap();
+    assert!(held(&a) && held(&b));
+    // One whose start ends before that is waited for no more; and a store that
+    // answers goes on, whoever opens it.
+    drop((a, b));
+    let a = Witness::open_at(dir.path(), "t/a", None).unwrap();
+    let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
+    a.compare(&[]).unwrap();
+    assert!(!held(&a));
+    drop(b);
+    assert!(held(&a));
+    let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
+    assert!(held(&a) && !held(&b));
+}
+
+/// An app that this node serves no more has a line in the beat's file, which stays,
+/// and nobody to compare it: the store answers the others at once.
+#[test]
+fn an_app_that_is_served_no_more_is_not_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Witness::open(dir.path(), "t/a").unwrap();
+    let b = Witness::open(dir.path(), "t/b").unwrap();
+    let b_lease = leased(&b);
+    let a_lease = leased(&a);
+    drop((a, b));
+    let serves = BTreeSet::from(["t/a".to_owned()]);
+    let a = Witness::open_among(dir.path(), "t/a", None, serves).unwrap();
+    let id = a.id();
+    a.compare(&a_lease).unwrap();
+    assert!(held(&a));
+    leased(&a);
+    drop(a);
+    // Served again, later: its lease says its number still, and the disk has it.
+    let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
+    b.compare(&b_lease).unwrap();
+    assert_eq!(b.id(), id);
+}
+
+/// A disk that hangs while another app's number is written keeps no app from its
+/// first lease: the comparison waits for nothing, unless the store is older.
+#[test]
+fn a_comparison_waits_for_no_beat_that_is_being_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Witness::open(dir.path(), "t/a").unwrap();
+    let b = Witness::open_at(dir.path(), "t/b", None).unwrap();
+    let writing = a.node.beating.lock().unwrap();
+    b.compare(&[said(StoreId([9; 16]), 5)]).unwrap();
+    assert!(held(&b));
+    drop(writing);
+}
+
+/// Killed at any step of the beat, the disk is never behind its own lease.
+#[test]
+fn the_right_disk_is_never_taken_for_an_older_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lease = Vec::new();
+    for step in 0..12 {
+        let w = Witness::open_at(dir.path(), "t/shop", None).unwrap();
+        let id = w.id();
+        w.compare(&lease).unwrap();
+        assert_eq!(w.id(), id, "step {step}");
+        assert_eq!(w.says().1.older, []);
+        assert!(held(&w));
+        let file = dir.path().join(format!("{BEAT}{}", beat::hex(id)));
+        match step % 4 {
+            // Before anything, and with the temporary file half written.
+            0 => {}
+            1 => {
+                let temp = format!(".{BEAT}{}.pending", beat::hex(id));
+                fs::write(dir.path().join(temp), b"was").unwrap();
+            }
+            // On disk, no lease written.
+            2 => {
+                let before = fs::read(&file).ok();
+                w.raise();
+                assert_eq!(fs::read(&file).ok(), before, "before its first lease");
+                w.began();
+                w.raise();
+                assert_ne!(fs::read(&file).ok(), before);
+            }
+            _ => lease = leased(&w),
+        }
+    }
+    assert_eq!(lease.len(), 1);
+}
+
+/// A disk that does not take the number: the lease keeps the last one that is on
+/// it, and the next one it takes stands for all that changed.
+#[test]
+fn a_number_the_disk_refuses_is_not_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    let file = dir.path().join(format!("{BEAT}{}", beat::hex(w.id())));
+    fs::create_dir(&file).unwrap();
+    assert_eq!(leased(&w), []);
+    fs::remove_dir(&file).unwrap();
+    let first = leased(&w)[0].beat.number;
+    assert!(held(&w));
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert_eq!(leased(&w)[0].beat.number, first);
+    fs::remove_dir(&file).unwrap();
+    assert!(leased(&w)[0].beat.number > first);
+}
+
+/// A beat that is not this store's is refused by name, not taken for none.
+#[test]
+fn a_beat_that_cannot_be_read_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Witness::open(dir.path(), "t/shop").unwrap().id();
+    let name = format!("{BEAT}{}", beat::hex(id));
+    fs::write(dir.path().join(&name), b"wasmkeep-witness-beat 2\n").unwrap();
+    let why = Witness::open_at(dir.path(), "t/shop", None).unwrap_err();
+    assert!(why.to_string().contains(&name), "{why}");
+}
+
+/// A node that was away for long has nothing to wait for in its start check, so its
+/// lease task is ahead of the store's opening: the lease it finds stays as it is
+/// until the store was compared with it.
+#[tokio::test(start_paused = true)]
+async fn no_lease_is_written_before_the_store_is_open_and_compared() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState};
+    let dir = tempfile::tempdir().unwrap();
+    let id = Witness::open(dir.path(), "acme/shop").unwrap().id();
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let was = said(id, 9);
+    let info = || {
+        let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&store),
+            String::new(),
+        );
+        let m = wasmkeep_cluster::membership::Membership::new(
+            bucket,
+            crate::cluster::SystemClock,
+            "n",
+            "http://n",
+            9_000,
+            1_000,
+        );
+        let m = m.unwrap().with_app("acme/shop");
+        m.set_witness_source(Box::new(move || {
+            let says = Says {
+                beat: Some(was.beat),
+                ..Says::default()
+            };
+            (Some(id), says)
+        }));
+        m.lease_payload()
+    };
+    let before = NodeLeaseObject {
+        state: NodeState::Fenced,
+        instance: Some("beef".into()),
+        written_at_ms: 1,
+    }
+    .encode_with(&info());
+    let key = object_store::path::Path::from("nodes/n");
+    store.put(&key, before.clone().into()).await.unwrap();
+    let floor = object_store::path::Path::from("formats/acme/shop/floor");
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    let this = wasmkeep_cluster::app_format::floor::encode(this);
+    store.put(&floor, this.into()).await.unwrap();
+    let read = async || store.get(&key).await.unwrap().bytes().await.unwrap();
+
+    let mut config =
+        super::super::ClusterConfig::over_one_client("n", "http://n", Arc::clone(&store));
+    config.cluster_tls = Some(super::super::ClusterTlsConfig::new("https://n.test:7443"));
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "acme", "shop");
+    let c = Cluster::new(&config, &root).unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(read().await, before, "written without the store");
+
+    let w = Arc::new(Witness::open_at(dir.path(), "acme/shop", None).unwrap());
+    c.witness_started(&w);
+    for _ in 0..6_000 {
+        if read().await != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(w.id(), id, "the lease said a later change");
+    let now = super::super::NodeInfo::decode(&read().await).unwrap();
+    assert_eq!(now.witness_store, Some(w.id()));
+    assert_eq!(now.witness_says.past, [was]);
+    assert_eq!(now.witness_says.older, [id]);
+}
+
+/// A store that cannot be opened ends the app's start, and its lease task with it,
+/// which would otherwise keep the node's id in the process for good.
+#[tokio::test(start_paused = true)]
+async fn a_start_without_its_store_leaves_no_lease_task() {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = super::super::ClusterConfig::over_one_client("n", "http://n", store);
+    config.cluster_tls = Some(super::super::ClusterTlsConfig::new("https://n.test:7443"));
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "acme", "shop");
+    let c = Cluster::new(&config, &root).unwrap();
+    let mut done = c.lease_done.subscribe();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(!*done.borrow(), "it waits for the store");
+    c.witness_not_opened();
+    let ended = tokio::time::timeout(Duration::from_secs(60), done.wait_for(|d| *d));
+    assert!(ended.await.unwrap().is_ok());
 }

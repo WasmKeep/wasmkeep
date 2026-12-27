@@ -39,10 +39,16 @@
 //! can be behind the bucket; a taker proves the head its record carries
 //! with the real `local_heads::prove`.
 //!
+//! The sixth ([`tail_simulate`]) is an owner that lives without its witness.
+//! The seventh (`support/witness_older.rs`) is a witness whose disk is put back
+//! from an older copy, found out by its beat.
+//!
 //! All mutants run the same seed range as the safe implementation.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/witness_older.rs"]
+mod older;
 #[allow(dead_code, unreachable_pub)]
 #[path = "support/witness.rs"]
 mod support;

@@ -53,6 +53,8 @@ at the start of `serve`'s exit line, followed there by the details:
 | `this node's lease object holds something this version cannot read` | an unreadable object under this id |
 | `this node's lease is being removed by cluster forget` | the mark of a `wasmkeep cluster forget` under this id that the command did not remove |
 | `the bucket does not enforce conditional writes` | the bucket check at start failed |
+| `the app's restore mark could not be read` | what the last restore of the app left in the bucket is nothing this version can read; a newer one may have written it |
+| `this node's witness store could not be compared with its lease, or not set aside as an older copy` | the disk refused the move or did not answer within 10 s, or the store was closed before that; the log says which ([what to do](cluster-operations.md#a-witness-with-an-older-disk)) |
 | `the app's upgrade floor is not one that this node's version serves, or is unreadable` | the app's upgrade floor (`formats/<tenant>/<app>/floor`, written by a finalized upgrade) names a newer minor version than this binary, or cannot be read; or the app has actors in the bucket or registered nodes and was not finalized at 0.19; the node does not start |
 | `a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized` | a live node of the app more than one minor version away, or an upgrade floor more than one below this binary ([upgrading](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize)); the node does not start |
 | ``the app's generation floor does not say `markers none`: ...`` | an app of a bucket from before 0.10 that was never cleaned ([how](cluster-operations.md#removing-the-per-actor-lease-markers)); the node does not start |
@@ -307,7 +309,7 @@ its first request.
 | `wasmkeep_placement_apart_total{tenant,app,outcome}` | counter | Wake-ups of an actor kept apart from a companion (a room and its pusher by default, [ADR 0041, amendment](adr/0041-placement-at-wake-up.md#amendment-2026-11-22-keeping-a-room-and-its-pusher-apart)) on the node holding that companion: `sent` (to another node, as a drain sends it), `alone` (no other node could take it: woken here). `alone` rising on a cluster of several nodes means the others are draining or suspected. |
 | `wasmkeep_state_keys_denied{tenant,app}` | gauge | 1 while this node's credentials may not read whether the app's state is encrypted in the bucket ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md)). Not in 0.19, whose nodes do not look: `wasmkeep cluster diagnose --app` says it. An app that was never encrypted is served as before; an encrypted one is refused by this node. Absent until the first denied read. Do: give the credentials GET and LIST on `formats/TENANT/APP/state-keys/`. |
 | `wasmkeep_resealing{tenant,app}` | gauge | 1 while this node seals an app's old history again, after its state was encrypted or its data key rotated ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md)). Only of an app that you encrypted |
-| `wasmkeep_reseal_actors{tenant,app,state}` | gauge | The actors it is not done with: `waiting`, `collecting` (their old objects go after the retention window) and `stuck`. Alert on `stuck` that stays above 0: the log says why, by actor |
+| `wasmkeep_reseal_actors{tenant,app,state}` | gauge | The actors it is not done with: `waiting`, `collecting` (their old objects go after the retention window) and `stuck`. If `stuck` stays above 0, the log says why for each actor. |
 | `wasmkeep_resealed_actors_total{tenant,app,outcome}` | counter | Actors looked at for it, by outcome |
 | `wasmkeep_restore_left_out_objects_total{tenant,app}` | counter | Objects that an encrypted app takes no more, left out as an actor was restored: they came after `--finish`, from a machine whose clock had stood still or from somebody who may write to the bucket. Any increase: the log names the actor and the object; `wasmkeep cluster verify` finds them all |
 | `wasmkeep_sealed_writes_refused_total{tenant,app}` | counter | Writes of an app's actors that this node did not send, because the app's state is, or may be, encrypted in the bucket and this node may not write it ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md)): it was encrypted while the node held actors, under a key the node cannot open, or what says how it is encrypted is wrong. A strict write got an error. A batched class lost the writes it had not been told were kept. Absent until the first. Any increase: `wasmkeep cluster status` says why, with the secrets key that is missing, and the node's log has an ERROR line that names the app, at most one every 10 s. |
@@ -356,7 +358,7 @@ its first request.
 | `wasmkeep_connect_errors_total{tenant,app,binding,kind,error}` | counter | Connector calls that failed, by the failure's kind (never its text): `not_allowed`, `unavailable`, `timeout`, `unknown_outcome`, `too_large`, `sql` (PostgreSQL or MySQL), `server` (Redis or NATS), `no_responders`, `jetstream`, `bucket`, `conflict`. Transactions' calls included. |
 | `wasmkeep_connect_failovers_total{tenant,app,binding,change}` | counter | Changes of server a binding followed: `primary` (a new connection of a PostgreSQL, MySQL or Redis Sentinel binding went to another host than the last), `server` (the same for a NATS or Redis binding listing several servers), `topology` (a Redis cluster's map replaced by a different one), `moved` (a slot moved by a `MOVED` redirect). A `read-only` binding's standbys are not counted. A rise outside a planned failover: the database is flapping. |
 | `wasmkeep_connect_breaker_state{tenant,app,binding}` | gauge | The binding's [circuit breaker](connect-postgres.md#when-the-server-is-down) on this node: 0 closed, 1 open (calls answer `unavailable("breaker open")` at once, nothing dialled), 2 half-open (one call through). Open after 5 failures in a row to reach the server, for 1 s doubling to 5 s; half-open once a call comes after the pause. 0 again when the binding's pool is replaced or closed. |
-| `wasmkeep_connect_breaker_trips_total{tenant,app,binding}` | counter | Times the breaker opened, a failed half-open call included. Alert on a rise: the binding's server is not answering from this node. |
+| `wasmkeep_connect_breaker_trips_total{tenant,app,binding}` | counter | Times the breaker opened, a failed half-open call included. A rise means the binding's server is not answering from this node. |
 | `wasmkeep_connect_lent_connections{tenant,app,binding}` | gauge | PostgreSQL connections lent to open transactions across calls; at most `pool - 1` (all of a pool of 1). |
 | `wasmkeep_connect_begin_wait_seconds{tenant,app,binding}` | histogram | How long `begin` waited for its connection, a refused one included. |
 | `wasmkeep_connect_rollback_seconds{tenant,app,binding}` | histogram | How long the node took to finish a rollback of a PostgreSQL transaction across calls, including returning or closing its connection. Observed when the rollback routine completes: guest rollback, a dropped handle, event end, an idle transaction's timeout or closure. Revoking an idle transaction's binding closes its connection without sending `ROLLBACK` and is observed near 0. A statement interrupted by revocation, a broken or timed-out statement, and a refused `COMMIT` bypass the routine and are not observed; a refused `COMMIT` is excluded even when its reset succeeds and the connection is reused. `ROLLBACK` and its reset share a one-second bound, so values near 1 s indicate a slow rollback or reset followed by closing the connection. |
@@ -440,7 +442,8 @@ its first request.
 | `wasmkeep_owner_tails_total{outcome}`, `wasmkeep_owner_tails_bytes` | counter, gauge | Copies in memory of acknowledged writes that only the witness was known to have, of actors that this node gave up ([why](protocols/witnesses.md#when-the-owner-lives-and-the-witness-does-not)): `kept`; `no_room` (over 64 MiB in the process, so that actor waits for its witness if it is dead); `expired` (after an hour). `kept` that goes up means that uploads to the bucket fail: look there. |
 | `wasmkeep_witness_sweeps_total{outcome}` | counter | Tenures of an app served here that this node's witness store held bytes of, with no call about them for an hour (a day before 0.18.1; counted from this process's start for one not called about since), that the store's sweep judged ([ADR 0046](adr/0046-a-write-acknowledged-once-another-node-holds-it.md), amendments of 2026-12-12, 2026-12-15 and 2026-12-23): `over` (the actor's ownership record shows that no takeover can ask for the tenure any more: dropped), `loss_accepted` (as `over`, after `wasmkeep actor accept-loss`: the bucket may never have held those bytes; counted as `over` once a later hold of the actor was released), `removed` (as `over`, the actor and its record were removed), `dropped` (the bucket shows every segment the tenure held: the last one returned with the same bytes, each earlier one listed; what it held up to there was dropped, as the landing its owner never told would have dropped it; a tenure dropped in steps is counted once a pass, and one a call stopped part way is counted again when a later pass drops the rest), `not_in_bucket` (neither shows it: kept; the tenure is still held, or its owner was cut off before they landed), `unnamed` (an actor whose name the witness holds as a digest, that a listing of its class's ownership records did not show: kept, looked for again a day later, and taken as removed if that one does not show it either) and `failed` (the bucket did not answer, or the store's disk failed: kept). Each kept tenure is judged again an hour later. Steady `not_in_bucket` on a node whose `wasmkeep_witness_bytes` does not fall means bytes that may be the only copy of acknowledged writes: a takeover of their actor seals them, or `wasmkeep actor accept-loss` gives them up. |
 | `wasmkeep_witness_owed_total{outcome}` | counter | Tries of this node to bring writes into the bucket that only its witness store held, their owner gone and nobody calling the actor ([ADR 0046](adr/0046-a-write-acknowledged-once-another-node-holds-it.md), amendment of 2026-12-25): `home` (the actor was taken over, so the bucket has them) or `failed` (not this time: tried again after 15 s, then ever later, up to 5 minutes), each with a log line. Some `failed` before a `home` are normal while the owner's lease runs out. |
-| `wasmkeep_witness_owed_oldest_seconds` | gauge | How long the oldest of those writes are owed since a first try failed; 0 without any. Alert above 600: acknowledged writes are on this node's disk alone and do not reach the bucket. Keep its data directory, and read why in its log. |
+| `wasmkeep_witness_owed_oldest_seconds` | gauge | How long the oldest of those writes are owed since a first try failed; 0 without any. Above 600 seconds, acknowledged writes are on this node's disk alone and do not reach the bucket. Keep its data directory, and read why in its log. |
+| `wasmkeep_witness_older_stores` | gauge | Witness stores set aside because the node was started from an older copy of its disk; 0 without any. It stays until the folder is removed. Alert above 0: actors may wait for the right disk ([what to do](cluster-operations.md#a-witness-with-an-older-disk)). |
 | `wasmkeep_witness_swept_bytes_total` | counter | Bytes the sweep dropped. |
 | `wasmkeep_witness_name_list_pages_total` | counter | List requests (1,000 keys each) of ownership records by that sweep, for the actors it holds by a digest of their name; also counted in `wasmkeep_bucket_requests_total{operation="list",family="owners"}`. Still at rest: it asks only while such a tenure is due. |
 | `wasmkeep_witness_tails_started_total` | counter | Takeovers that sealed a tail's store and start uploading what it returned, counted once each, before the first upload, with an `INFO` line naming the actor, the tail's generation, its store's node (`witness`) and id (`store`), the head sealed at and the segments returned. A takeover cut between its seal and its uploads shows as a start with no `tails_total{outcome="uploaded"}` after it, and the next taker logs a start of its own. Tails covered by a later generation, and stores that do not answer, never start. |
@@ -455,6 +458,115 @@ its first request.
 Not there yet: traps by reason
 (`wasmkeep_events_total{outcome="failed"}` and
 `wasmkeep_cpu_budget_exceeded_total` cover them for now).
+
+### Live app usage
+
+Each configured app has these counters from the first scrape. They start again
+when the process restarts. Sum the rates across nodes. For example, this gives
+the average number of resident actors over five minutes for each app.
+
+```promql
+sum by (tenant, app) (rate(wasmkeep_app_resident_actor_seconds_total[5m]))
+```
+
+| Metric | Type | What it tells you |
+|---|---|---|
+| `wasmkeep_app_requests_total{tenant,app}` | counter | Outside requests, including upgrade attempts, static assets and file links served by a node. |
+| `wasmkeep_app_guest_seconds_total{tenant,app,kind}` | counter | Time charged while guest code runs on its thread, for `actor` and `front`. |
+| `wasmkeep_app_sql_seconds_total{tenant,app}` | counter | Time charged for guest SQLite statements on the worker thread. |
+| `wasmkeep_app_resident_actor_seconds_total{tenant,app}` | counter | Time from mailbox registration to removal, summed over actors. Two actors resident for one second add two seconds. |
+| `wasmkeep_app_bucket_requests_total{tenant,app,operation}` | counter | Store calls under the app's keys, with the same operations as [bucket requests](#bucket-requests). |
+| `wasmkeep_app_bytes_total{tenant,app,peer,direction}` | counter | Bytes `sent` or `received` by the node, by peer. |
+
+The node that takes the client request counts it once, even if another node
+runs it. This includes refusals after routing to a running app. Health checks,
+requests rejected before routing, calls between actors, front calls and alarms
+add nothing. On a shared plaintext port a forward can be unsigned. A client
+that supplies both the forward mark and the app header can look like a peer.
+Use the separate cluster port and refuse plaintext hops to avoid this.
+
+Guest work counts where it runs. The runtime adds each stretch of guest code
+between Wasmtime hooks, including start functions. Host calls and time waiting
+to resume are excluded. The meter starts with elapsed time capped at two epoch
+ticks per stretch. It switches to the thread CPU clock after an epoch check
+or a stretch longer than a quarter tick. Even then, stretches up to 50 µs
+use elapsed time. Preemption can raise the estimate. SQLite uses its own
+thread CPU clock and includes failed statements. Both meters fall back to
+elapsed time outside Linux and macOS.
+
+Each peer has its own counting point.
+
+- `client` counts HTTP body data read or handed to HTTP at ingress. A WebSocket
+  counts text and binary payloads at the actor, even through a relay. Local
+  channels count at the handoff to the channel. Framing, control messages,
+  HTTP headers and TLS are excluded.
+- `service` counts HTTP body data as the node sends a guest request or reads
+  its answer, including streams.
+- `connector` counts reads and writes at the connector socket. This includes
+  protocol and TLS bytes, also for an external S3 binding.
+- `bucket` counts upload data submitted to the store, including parts, and
+  download data read from it. A range counts only the bytes returned.
+  Listings, metadata and copies within the bucket add no bytes.
+
+For bucket calls and bytes, the node checks the configured prefix and the
+app's exact `apps/`, `state/` and `formats/` roots. Other work, including
+node leases, uses `tenant=""` and `app="unattributed"`. Listings use their
+prefix. Copies and renames use the source. A delete counts per key.
+A multipart upload counts once at its start. The node cannot see retries
+inside the S3 library, extra listing pages or direct downloads by signed
+link. A failed upload may have sent less than the store accepted. These
+counts measure work at the node and cannot confirm delivery.
+
+### Saved app usage
+
+`serve` saves the [live app counters](#live-app-usage) every five minutes
+and at a clean stop. Read them even after a restart or an app deletion.
+
+```bash
+wasmkeep app usage --app acme/shop --bucket s3://example/prod
+wasmkeep app usage --all --month 2026-11 --bucket s3://example/prod --csv
+wasmkeep app usage --all --day 2026-12-27 --data-dir .wasmkeep/data --json
+```
+
+Dates are UTC. Without a date the command reads this month. The table
+shows requests, actor and front time together, SQLite time, actor-hours,
+bucket calls and bytes sent to clients. JSON and CSV give every counter
+in [the stored units](adr/0059-saved-app-usage.md#text-form). JSON has a
+`warnings` array. CSV has a separate row for each warning. Read columns
+by header name. Later versions may add columns. Shared bucket work,
+including saving usage, stays on the live page as unattributed work.
+There is no estimate of stored bytes or of the provider's bill.
+
+If the command cannot read or decode one object, it skips that object.
+All three formats name the key and say it was not counted. The exit
+code stays 0. Check warnings before using the totals. A failed listing
+still fails the command.
+
+One process writes one total per app and day. A restart adds another
+object. Only days with work have one. App background reads count as work.
+Reusing an app name adds to the same report. With no bucket, read the
+server's data directory. A bare component or `--actor` uses `default/default`.
+
+A start without a final sample leaves the time after the last write
+unconfirmed. The process may still be running. When peers wrote, the
+command warns about gaps longer than twice the larger sampling interval
+at the two ends. That is ten minutes for two five-minute intervals.
+The node may have been idle or absent. The command prints UTC intervals
+and never fills them in. It checks live heartbeats
+for releases before 0.25. Membership today cannot prove who ran last month.
+An entire process can be invisible if it died before its first write.
+Samples fall on five-minute boundaries. Writes follow up to 60 seconds
+later. A crash can lose five minutes plus that delay and the time to
+write. A failed write can extend that window. A later successful write
+recovers the running total. A clean stop skips the delay and waits up
+to two seconds, including any write in progress.
+
+If the node logs that it cannot save usage, check write access to
+`usage/` or free space on the local disk. It continues counting, tries
+again at the next turn and repeats the warning at most once an hour.
+The daily collector keeps 13 months. After 1,000 deletions it continues
+at the next sample. A [bucket lifecycle rule](deploy/buckets.md#rules-of-the-bucket)
+can also handle expiry.
 
 ### Attributing a slow publish
 
@@ -601,7 +713,7 @@ index, replication, restores and following a deployed app. `operation` is
 
 `family` is what the key holds, read from where the bucket's layout puts
 it (the same set as the `family` attribute of the `bucket` trace span):
-`nodes` (node leases and heartbeats), `control` (drain intents and their change marker), `formats`, `apps` (deploy pointers, manifests, components, secrets), `assets`, `wal`, `snapshot`, `history` (the rest of an actor's history), `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs` (files, their usage and sweeps), `other`. A listing takes the family of its prefix, a copy or a
+`nodes` (node leases and heartbeats), `control` (drain intents and their change marker), `formats`, `usage` (saved app counters), `apps` (deploy pointers, manifests, components, secrets), `assets`, `wal`, `snapshot`, `history` (the rest of an actor's history), `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs` (files, their usage and sweeps), `other`. A listing takes the family of its prefix, a copy or a
 rename that of its source; a listing of a whole root or of no prefix, and
 a delete that failed before naming its key, are `other`. The set is fixed,
 so the series are bounded. `sum by (family)` of a `rate()` is what each
@@ -726,46 +838,107 @@ dashboard queries a metric the page does not have.
 
 ### Alerts worth having
 
-These are in [`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml)
-as Prometheus rules, with one more for a node Prometheus cannot scrape
-(`up == 0` for a minute): a node that is down exports nothing, so none of
-the rules below would say so. Load the file with `rule_files:` in
-`prometheus.yml` and check it with `promtool check rules` after editing.
-It assumes a scrape job named `wasmkeep`. The rules on durable write
-latency, failed events, bucket errors and refused admissions wait 5
-minutes before they fire, the one on `unavailable` refusals 15 (see
-below), and those on readiness and on an app that does not run 2. Two of the
-rules below hold
-"when no node was lost": a rule cannot know that, so they fire on every
-fence and failover, a deliberate kill included, and their text says so.
-The [Compose example](../deploy/compose/README.md#with-prometheus-and-grafana)
-loads the file. A test (`the_alert_rules_use_only_metrics_that_exist`)
-fails if a rule names a metric the page does not have.
+Load [the rules](../deploy/prometheus/alerts.yml) with `rule_files` in
+`prometheus.yml`. The [Compose example](../deploy/compose/README.md#with-prometheus-and-grafana)
+loads them. Use the job name `wasmkeep` and keep the `instance` label.
+Keep stopped nodes in the scrape targets. A node that disappears from
+the target list has no `up` sample.
 
-- `wasmkeep_node_lease_failures_total` increasing on any node: two failures
-  in a row and the node drops every actor it holds.
-- `increase(wasmkeep_node_fences_total[15m])` above 0 when no node was lost.
-- `histogram_quantile(0.99, rate(wasmkeep_durable_write_seconds_bucket[5m]))`
-  above 1 s.
-- `rate(wasmkeep_events_total{outcome="failed"}[5m])` above 1% of all events
-  for a class.
-- `/_wasmkeep/ready` failing on any node for 2 minutes.
-- `wasmkeep_app_up == 0` for 2 minutes (`WasmKeepAppDown`): an app of a node
-  that serves several does not run there, while the others do.
-- `rate(wasmkeep_bucket_requests_total{status="error"}[5m])` above 0 for
-  5 minutes.
-- `increase(wasmkeep_failovers_total[15m])` above 0 when no node was lost.
-- `increase(wasmkeep_failover_waits_total{outcome=~"expired|over_cap"}[15m])`
-  above 0 (`WasmKeepFailoverWaitsFailed`): callers kept for a takeover got
-  a 503 all the same.
-- `rate(wasmkeep_admission_refused_total{reason=~"capacity|overloaded|wrong_app"}[5m])`
-  above 0 for 5 minutes (`WasmKeepAdmissionRefused`, by reason): the node
-  is full, or traffic reaches nodes of another app. `access` refusals are
-  the classes' own rules at work and are not alerted on.
-- `rate(wasmkeep_admission_refused_total{reason="unavailable"}[5m])` above
-  0 for 15 minutes (`WasmKeepAdmissionUnavailable`): a few such refusals
-  while nodes catch up with a deploy or a secrets change are expected;
-  this long, the node is stuck.
+#### Critical means wake someone
+
+- `WasmKeepNodeDown` fires after a minute of failed scrapes.
+- `WasmKeepDiskAlmostFull` fires after two minutes below the free space limit.
+- `WasmKeepLeaseLost` fires after two minutes without a valid node lease.
+- `WasmKeepAppRefused` fires after two minutes when a running app cannot
+  use its deployed version, secrets or encrypted state.
+- `WasmKeepNodeNotReady` fires after two minutes not ready, whatever the
+  reason. The three above name theirs, so one cause can fire two alerts.
+  Group them by `instance` in Alertmanager.
+- `WasmKeepAppDown` means an app failed to run for two minutes on a process
+  that can still serve other apps.
+- `WasmKeepWitnessOwed` fires as soon as the oldest write still owed to
+  the bucket is over ten minutes old. Preserve the witness disk.
+- `WasmKeepWitnessDiskOlder` fires at once when a node was started from an
+  older copy of its disk, and ends when the set aside folder is removed
+  ([what to do](cluster-operations.md#a-witness-with-an-older-disk)).
+
+#### Warning means look at it today
+
+- `WasmKeepNodeLeaseWriteFailing` counts any failed lease write in five minutes.
+- `WasmKeepNodeFenced` reports a fence in the last 15 minutes.
+- `WasmKeepFailover` reports a takeover in the last 15 minutes.
+- `WasmKeepFailoverWaitsFailed` reports a 503 during a takeover in the last
+  15 minutes. Check whether the wait expired or the queue was full.
+- `WasmKeepDurableWritesSlow` means the 99th percentile stayed above
+  one second for five minutes.
+- `WasmKeepEventsFailing` means over 1% of a class's events failed for five minutes.
+- `WasmKeepBucketErrors` means bucket requests failed in every five-minute
+  window for five minutes.
+- `WasmKeepAdmissionRefused` uses the same windows for `capacity`,
+  `overloaded` or `wrong_app` refusals.
+- `WasmKeepAdmissionUnavailable` waits 15 minutes for repeated
+  `unavailable` refusals. A few during a deploy are normal.
+- `WasmKeepResealStuck` means actors stayed stuck for ten minutes.
+  Waiting for the retention window is normal.
+- `WasmKeepStateKeysDenied` reports three minutes of denied key reads.
+  If encrypted state blocks service, the app refusal takes priority.
+- `WasmKeepNodeAlone` means Prometheus saw only one distinct node id for
+  an app for ten minutes, and more within the last day. Check the targets before assuming a peer failed.
+  Give each cluster a distinct `cluster` target label if they share a job.
+  A cluster that always had one node stays quiet, and so does a process
+  with no node id.
+- `WasmKeepPoolFull` means all connections in a binding's confirmed share
+  were busy for five minutes. This requires `pool-total` and a positive share.
+
+A clean drain releases actors. Killing a node can cause a fence or a
+takeover even during a planned upgrade. The [tests](../deploy/prometheus/alerts.test.yml)
+check a clean rolling upgrade with 30 seconds per node, firing and recovery.
+Run both checks from the repository root.
+
+```sh
+promtool check rules deploy/prometheus/alerts.yml
+promtool test rules deploy/prometheus/alerts.test.yml
+```
+
+### Numbers to check during an incident
+
+The [metrics list](#metrics) gives the names and labels for each of these
+checks. Compare counters over the same time window on each node.
+
+- **Slow writes or takeovers.** Compare the share of strict witness tenures
+  with backlog waits, takeover waits and upload retries. Check failed uploads,
+  dropped events, refused sealed writes and retained tails. If witness bytes
+  keep growing, check how often sweeps report `not_in_bucket`.
+- **Missing peers.** Compare heartbeat age with the lease horizon (10 seconds
+  by default). Check listing time, early reads, failed reads, stale leases,
+  lease conflicts and failed removals. Compare placement refusals with
+  misplaced actors and moves that found no target.
+- **Refused calls.** Break down unavailable requests by cause. Check signature
+  refusals, dropped signatures and calls signed before start. A few after a
+  restart are normal. A steady rise warrants checking the clocks.
+- **Database waits.** Compare claimed connections with the total and each
+  node's share with its confirmed claim. Check calls without a share, breaker
+  trips, failovers, rollback times and abandoned transactions.
+- **Old or missing data.** Check failed snapshots, restores, objects left out
+  of restores, and failed deletes of actors or history. Compare overdue expiry
+  work with skipped sweeps and dropped passes.
+- **Slow requests or disconnects.** Check scheduling lag, slow routes, front
+  calls and errors, asset digest mismatches, rate limits and alarm retries.
+  Compare queued bytes with the cap and requested socket limits with effective
+  limits. Check unreadable owners, owner closes, queue refusals, channel closes
+  and failed handshakes. Check dropped logs, dropped spans and export failures
+  if the records look incomplete.
+
+### Backup age
+
+`wasmkeep backup create` runs once and exits. Monitor the exit status of
+the service the timer starts. Also check when it last succeeded so a
+missed run is visible. The node has no backup age metric.
+
+Run `wasmkeep backup list --from ARCHIVE` against the [backup archive](deploy/backup-and-restore.md).
+Find the newest `complete` run with `0 failed`. Its id starts with the UTC
+start time (`YYYYMMDDTHHMMSSZ`). Report a missing run or one older than
+your backup interval plus the time you allow for a run to finish.
 
 ## What actors print
 

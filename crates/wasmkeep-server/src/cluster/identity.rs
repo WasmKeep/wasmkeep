@@ -20,6 +20,12 @@ pub(crate) enum Identity {
     /// The bucket breaks a guarantee leases rely on; why, for the operator
     /// ([`Cluster::check_bucket`]).
     Refused(String),
+    /// The app's restore mark could not be read; why
+    /// ([`Cluster::read_restored_to`]).
+    NoRestoreMark(String),
+    /// The node's witness store could not be compared with its lease, or is an older
+    /// copy that could not be set aside; why ([`Cluster::compare_witness`]).
+    WitnessDisk(String),
     /// The app's upgrade floor is above this binary's minor version, or
     /// unreadable; why, for the operator ([`Cluster::read_floor`]).
     BelowFloor(String),
@@ -331,6 +337,8 @@ impl Cluster {
             Ok(
                 Identity::Taken(_, why)
                 | Identity::Refused(why)
+                | Identity::NoRestoreMark(why)
+                | Identity::WitnessDisk(why)
                 | Identity::BelowFloor(why)
                 | Identity::VersionSkew(why)
                 | Identity::MarkersLeft(why),
@@ -1123,6 +1131,12 @@ impl Cluster {
                 continue;
             }
             if tokio::time::Instant::now() >= deadline {
+                // Of the very version that the first write is conditioned on.
+                *self.witness_said.lock().unwrap_or_else(|p| p.into_inner()) = last
+                    .as_ref()
+                    .and_then(|(body, _)| decode(body))
+                    .map(|i| i.witness_says.all(i.witness_store))
+                    .unwrap_or_default();
                 // Format 3 only: a process of an older version writes
                 // without conditions, so a copy of its body proves nothing.
                 let replaced = last

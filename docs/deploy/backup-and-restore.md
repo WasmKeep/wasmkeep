@@ -1443,6 +1443,7 @@ app's actor state is under its own root, `state/<tenant>/<app>/` (written
 | `R actors/<class>/<name>/wal/` | One object for every write an actor committed (a segment) | Created once, never changed |
 | `R actors/<class>/<name>/snapshot/` | The whole database, every 64 writes | Created once, never changed |
 | `R owners/<class>/<name>` | Which node holds the actor, with a generation that grows by one at every hold | Replaced when the actor changes hands |
+| `usage/<tenant>/<app>/<YYYY-MM-DD>/<node>-<start>` | [App counters](../monitoring.md#saved-app-usage) for one process and UTC day | Replaced every five minutes and at a clean stop. Kept for 13 months |
 | `nodes/<id>` | Each node's heartbeat, which is its lease | Replaced every 2 s |
 | `R alarms/...` | The index of pending alarms, by due time | Created and deleted as alarms change |
 | `R moves/...` | Requests to move one actor (`actor move`) | By the operator; deleted when done or 5 minutes old |
@@ -1463,6 +1464,11 @@ app's actor state is under its own root, `state/<tenant>/<app>/` (written
 | `R leases/<class>/<name>` | One small marker per actor, left by nodes up to 0.9 | No longer; nodes ignore them |
 | `probe/` | The object a node's start check writes to test conditional writes | Deleted right after the check |
 | `diagnose/` | Scratch objects of `wasmkeep cluster diagnose` ([buckets](buckets.md)) | Deleted when the run ends |
+
+An app backup excludes `usage/`. A restore leaves any saved usage at the
+destination alone. So do `app delete` and a new deploy under the same name.
+A copy of the entire bucket prefix or data directory includes usage.
+Keep that directory separate when copying an app back.
 
 History objects are deleted only by garbage collection, by the node that
 holds the actor, after a newer snapshot of its own was acknowledged, and

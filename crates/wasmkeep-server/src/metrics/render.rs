@@ -38,6 +38,7 @@ pub(super) fn render_page(
     let apps: Vec<String> = identities.iter().map(Identity::app_labels).collect();
     let mut out = String::new();
     ALLOCATOR.render(&mut out);
+    render_usage(&mut out, m, runs);
     let head = |out: &mut String, name: &str, kind: &str, help: &str| {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} {kind}");
@@ -222,6 +223,17 @@ pub(super) fn render_page(
         out,
         "wasmkeep_witness_owed_oldest_seconds {}",
         super::witness_owed_oldest()
+    );
+    head(
+        &mut out,
+        "wasmkeep_witness_older_stores",
+        "gauge",
+        "Witness stores that this node found to be older copies of its disk and set aside, while their folders are in its data directory.",
+    );
+    let _ = writeln!(
+        out,
+        "wasmkeep_witness_older_stores {}",
+        crate::cluster::witness::older_stores()
     );
     counter(
         &mut out,
@@ -1562,4 +1574,101 @@ pub(super) fn render_page(
         );
     }
     out
+}
+
+fn render_usage(out: &mut String, m: &Metrics, runs: &[AppRun]) {
+    let apps: Vec<_> = runs
+        .iter()
+        .map(|run| {
+            let (tenant, app) = run.name.split_once('/').unwrap_or(("", &run.name));
+            let labels = app_labels(tenant, app);
+            let usage = m.usage.get_in(&labels, &[]);
+            (labels, usage)
+        })
+        .collect();
+    let head = |out: &mut String, name: &str, help: &str| {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
+    };
+    let name = "wasmkeep_app_requests_total";
+    head(
+        out,
+        name,
+        "Outside requests at ingress, including upgrades.",
+    );
+    for (labels, u) in &apps {
+        let _ = writeln!(
+            out,
+            "{name}{{{labels}}} {}",
+            u.requests.load(Ordering::Relaxed)
+        );
+    }
+    let seconds = |v: &AtomicU64| Duration::from_nanos(v.load(Ordering::Relaxed)).as_secs_f64();
+    let name = "wasmkeep_app_guest_seconds_total";
+    head(
+        out,
+        name,
+        "Guest execution time charged by the runtime, excluding host calls.",
+    );
+    for (labels, u) in &apps {
+        for (kind, value) in [("actor", &u.actor_ns), ("front", &u.front_ns)] {
+            let _ = writeln!(out, "{name}{{{labels},kind=\"{kind}\"}} {}", seconds(value));
+        }
+    }
+    let name = "wasmkeep_app_sql_seconds_total";
+    head(out, name, "Time charged for guest SQLite statements.");
+    for (labels, u) in &apps {
+        let _ = writeln!(out, "{name}{{{labels}}} {}", seconds(&u.sql_ns));
+    }
+    let name = "wasmkeep_app_resident_actor_seconds_total";
+    head(
+        out,
+        name,
+        "Seconds with a registered mailbox, summed over actors.",
+    );
+    for (labels, u) in &apps {
+        let _ = writeln!(
+            out,
+            "{name}{{{labels}}} {}",
+            u.residence.elapsed().as_secs_f64()
+        );
+    }
+
+    // An empty tenant cannot name a configured app.
+    let buckets = apps
+        .iter()
+        .map(|(labels, u)| (labels.as_ref(), u.bucket.as_ref()))
+        .chain(std::iter::once((
+            "tenant=\"\",app=\"unattributed\"",
+            m.unattributed.as_ref(),
+        )));
+    let name = "wasmkeep_app_bucket_requests_total";
+    head(out, name, "Bucket operations by key ownership.");
+    for (labels, bucket) in buckets.clone() {
+        for (operation, count) in BUCKET_OPERATIONS.iter().zip(&bucket.calls) {
+            let _ = writeln!(
+                out,
+                "{name}{{{labels},operation=\"{operation}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+    }
+    let name = "wasmkeep_app_bytes_total";
+    head(out, name, "Bytes sent and received by this node, by peer.");
+    let mut traffic = |labels: &str, peer: &str, t: &usage::Traffic| {
+        for (direction, value) in [("sent", &t.sent), ("received", &t.received)] {
+            let _ = writeln!(
+                out,
+                "{name}{{{labels},peer=\"{peer}\",direction=\"{direction}\"}} {}",
+                value.load(Ordering::Relaxed)
+            );
+        }
+    };
+    for (labels, u) in &apps {
+        traffic(labels, "client", &u.client);
+        traffic(labels, "service", &u.service);
+        traffic(labels, "connector", &u.connector);
+    }
+    for (labels, bucket) in buckets {
+        traffic(labels, "bucket", &bucket.bytes);
+    }
 }
