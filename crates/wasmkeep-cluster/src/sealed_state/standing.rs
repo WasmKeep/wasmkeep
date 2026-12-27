@@ -961,6 +961,20 @@ mod tests {
         assert!(matches!(fresh.reason(), Some(Reason::WentBack { .. })));
     }
 
+    /// Nodes come and go for as long as a process runs. What it forgets of them is never the
+    /// furthest line.
+    #[test]
+    fn the_furthest_that_anybody_said_is_never_forgotten() {
+        let mut standing = plain();
+        let unused = line(0, Use::Unused);
+        standing.hears(&[(line(0, Use::Sealed), "first".to_owned())]);
+        for n in 0..3 * REMEMBERED {
+            standing.hears(&[(unused, format!("n{n}"))]);
+        }
+        told(&mut standing, answer(Found::Line(unused, Ok(()))));
+        assert!(matches!(standing.reason(), Some(Reason::WentBack { by, .. }) if by == &["first"]));
+    }
+
     /// Found by the simulation. In the middle of an epoch the line may not be read any
     /// more, the floor says nothing, and a live node says that the app is encrypted: the
     /// node went on in the clear until its next epoch.

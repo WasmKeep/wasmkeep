@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // test code
 
 use super::*;
+use crate::state_keys::MARK_BACK_WITHIN;
 use object_store::memory::InMemory;
 use object_store::{GetOptions, GetResult, PutPayload};
 
@@ -955,8 +956,13 @@ async fn given_up(app: &App, node: &Sealing) {
     }
     app.unmark().await;
     look().await;
-    refused(node.gate(1).await);
-    tokio::time::advance(UNMARKED_FOR).await;
+    // For as long as the command may take to put it back, and longer.
+    for part in [MARK_BACK_WITHIN, UNMARKED_FOR - MARK_BACK_WITHIN - AGAIN] {
+        tokio::time::advance(part).await;
+        look().await;
+        refused(node.gate(1).await);
+    }
+    tokio::time::advance(AGAIN).await;
     look().await;
     node.gate(1).await.unwrap();
 }
