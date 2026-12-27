@@ -2214,16 +2214,31 @@ async fn inits(node: &Node) -> u32 {
 async fn an_alarm_of_an_actor_that_cannot_start_waits_its_pause() {
     let dir = tempfile::tempdir().unwrap();
     let a = an_alarm_of_a_class_that_cannot_start(dir.path(), |_| {}).await;
+    // The alarm was set just before. Compiled now: a busy machine takes seconds for it.
+    let set = tokio::time::Instant::now();
+    let (broken, mended) = (test_actor_class(&a, true), test_actor_class(&a, false));
     // Due at 0.3 s, then after 1 s, 2 s and 4 s: three tries.
-    tokio::time::sleep(Duration::from_millis(5_000)).await;
+    tokio::time::sleep_until(set + Duration::from_millis(5_000)).await;
     // A deploy that mends nothing: one try within a second, then the next pause, of 8 s.
-    deploy_test_actor(&a, 3, true);
-    tokio::time::sleep(Duration::from_millis(4_600)).await;
-    deploy_test_actor(&a, 4, false);
+    deploy_class(&a, 3, &broken, true);
+    let again = tokio::time::Instant::now();
+    tokio::time::sleep_until(again + Duration::from_millis(4_600)).await;
+    deploy_class(&a, 4, &mended, false);
+    // What was due by then, however long the machine stood still. `late`: from the alarm to `set`.
+    let late = Duration::from_secs(1);
+    let before = [300, 1_300, 3_300, 7_300, 15_300, 31_300];
+    let before = before
+        .iter()
+        .filter(|ms| Duration::from_millis(**ms) <= again - set + late);
+    let after = u32::from(again.elapsed() + late >= Duration::from_secs(8));
+    let due = u32::try_from(before.count()).unwrap() + 1 + after;
     // And the first start. The mended class has the bytes of that one, for which `on-init` ran
     // already.
     let n = inits(&a).await;
-    assert!((4..=5).contains(&n), "on-init ran {n} times");
+    assert!(
+        (4..=1 + due).contains(&n),
+        "on-init ran {n} times, {due} tries were due"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
