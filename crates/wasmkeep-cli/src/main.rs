@@ -8,6 +8,7 @@ mod actor_restore;
 mod actor_where;
 mod app_delete;
 mod app_format_cmd;
+mod app_usage;
 mod inspect;
 use wasmkeep_cli::backup;
 use wasmkeep_cli::{open_bucket_unchecked, parse_app, parse_bucket};
@@ -119,7 +120,7 @@ enum Command {
     /// optionally a front, its wasmkeep.toml, a README, .gitignore and an
     /// .env.local example. It builds and runs with `wasmkeep dev`.
     New(new_cmd::NewArgs),
-    /// Act on a whole app, through its bucket.
+    /// Manage an app or read saved usage.
     #[command(subcommand)]
     App(AppCommand),
     /// An app of a project file on a node that can be killed at a write, for the tests of
@@ -180,6 +181,8 @@ fn assets_collect_in(
 
 #[derive(Debug, Subcommand)]
 enum AppCommand {
+    /// Sum saved usage by app for a UTC day or month (default this month).
+    Usage(app_usage::Args),
     /// Delete an app (ADR 0028): writes its tombstone first, from which
     /// deploys refuse the app and its nodes stop serving it within a few
     /// seconds (closing its WebSockets with 1001); then, once no live node
@@ -841,6 +844,7 @@ fn main() -> anyhow::Result<()> {
         Command::Actor(ActorCommand::Where(args)) => actor_where::run(&args),
         Command::Actor(ActorCommand::List(args)) => actor_list::run(&args),
         Command::Actor(ActorCommand::AcceptLoss(args)) => actor_accept_loss(&args),
+        Command::App(AppCommand::Usage(args)) => app_usage::run(&args),
         Command::App(AppCommand::Delete(args)) => app_delete::run(&args),
         Command::App(AppCommand::Format(args)) => app_format_cmd::run(&args),
         Command::Map(command) => map_cmd::run(&command),

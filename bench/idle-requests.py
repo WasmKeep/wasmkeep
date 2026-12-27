@@ -61,7 +61,7 @@ def metrics(addr):
 
 # The server's `family` label (crates/wasmkeep-server/src/counted_store.rs);
 # scripts/test_idle_requests.py checks this copy against its table.
-FAMILIES = ('nodes', 'control', 'formats', 'apps', 'assets', 'wal', 'snapshot', 'history',
+FAMILIES = ('nodes', 'control', 'formats', 'usage', 'apps', 'assets', 'wal', 'snapshot', 'history',
             'owners', 'leases', 'alarms', 'moves', 'deletes', 'restores', 'ended', 'blobs',
             'other')
 STATE = {'owners': 'owners', 'leases': 'leases', 'alarms': 'alarms', 'moves': 'moves',
@@ -71,11 +71,11 @@ STATE = {'owners': 'owners', 'leases': 'leases', 'alarms': 'alarms', 'moves': 'm
 
 def key_family(key):
     parts = key.split('/')
-    while parts and parts[0] not in ('state', 'apps', 'nodes', 'control', 'formats'):
+    while parts and parts[0] not in ('state', 'apps', 'nodes', 'control', 'formats', 'usage'):
         parts.pop(0)
     root, rest = (parts[0], parts[1:]) if parts else (None, [])
     at = lambda i: rest[i] if len(rest) > i else None
-    if root in ('nodes', 'control', 'formats'):
+    if root in ('nodes', 'control', 'formats', 'usage'):
         return root
     if root == 'apps':
         return 'assets' if at(2) == '_assets' else 'apps'
@@ -131,15 +131,20 @@ def model(apps, node):
     {(operation, key): (loops that send it, requests a second of them all)}.
     Every request must be here, and at this rate."""
     expected = {}
+    # The daily usage sweep lists and reads membership once per process.
+    daily = 1 / 86400
+    if node == 'a':
+        expected['list', 'usage/'] = 1, daily
     for app in range(apps):
         for peer in 'abc':
             # Once a period for the whole process, and again at each app's
             # own listing: the part that grows with the square of the apps.
-            expected['get', f'nodes/{peer}-{app}'] = 1 + apps, 1 / PERIOD + apps / LISTING
+            expected['get', f'nodes/{peer}-{app}'] = 2 + apps, 1 / PERIOD + apps / LISTING + daily
         expected['get', f'apps/idle/app{app}/changed'] = 1, 1 / PERIOD
         for pointer in POINTERS:
             expected['get', f'apps/idle/app{app}/{pointer}'] = 1, 1 / MINUTE
         expected['put', f'nodes/{node}-{app}'] = 1, 1 / RENEWAL
+        expected['put', f'usage/idle/app{app}/'] = 1, 1 / 300
         state = f'state/idle/app{app}'
         expected['get', f'{state}/blob-usage'] = 1, 1 / MINUTE
         for prefix in ('moves', 'deletes', 'restores', 'alarms'):
@@ -149,7 +154,7 @@ def model(apps, node):
     expected['get', 'control/changed'] = apps, apps / PERIOD
     expected['list', 'control/drain/'] = apps, apps / MINUTE
     removals = apps / REMOVAL if node == 'a' else 0
-    expected['list', 'nodes/'] = apps, apps / LISTING + removals
+    expected['list', 'nodes/'] = apps + 1, apps / LISTING + removals + daily
     return expected
 
 
@@ -161,6 +166,15 @@ def check_model(counts, apps, node, elapsed):
     expected = model(apps, node)
     measured = Counter()
     for (op, key, status), count in counts.items():
+        if op == 'put' and key.startswith('usage/'):
+            # The day and process start vary. Check the node and app before
+            # summing all replacements of the same app.
+            parts = key.split('/')
+            if len(parts) == 5 and re.fullmatch(r'app[0-9]+', parts[2]):
+                app = parts[2][3:]
+                if (re.fullmatch(r'\d{4}-\d{2}-\d{2}', parts[3])
+                        and re.fullmatch(rf'{node}-{app}-[0-9a-f]{{32}}', parts[4])):
+                    key = '/'.join(parts[:3]) + '/'
         if (op, key) not in expected:
             raise AssertionError(f'unmodeled {op.upper()}: {key} ({count} in {elapsed:.0f} s)')
         if status != 200 and (op, status) != ('get', 404):

@@ -1433,6 +1433,9 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
             };
         assert!(
             row.since <= this
+                // The independent usage root can land before the 0.24 bump.
+                || (row.name == "wasmkeep-usage 1" && row.since == v(0, 25)
+                    && row.rule == Rule::Extend && this == v(0, 23))
                 || (of_sealed && row.since == this.next())
                 || (row.since == this.next()
                     && matches!(row.rule, Rule::Gate(_) | Rule::Extend | Rule::Local)),

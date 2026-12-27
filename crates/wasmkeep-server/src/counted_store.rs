@@ -51,6 +51,8 @@ impl Account {
         let prefix = prefix.trim_matches('/');
         let slash = if prefix.is_empty() { "" } else { "/" };
         Arc::new(Self {
+            // usage/ is operator work. Counting a midnight PUT against
+            // the app would start another day of work on its own.
             roots: ["apps", "state", "formats"]
                 .map(|root| format!("{prefix}{slash}{root}/{tenant}/{app}")),
             bucket: Arc::clone(&crate::metrics::usage::usage(tenant, app).bucket),
@@ -312,9 +314,9 @@ fn count(operation: &str, family: &str, status: &str, took: Duration) {
 
 /// `family` of `wasmkeep_bucket_requests_total` and of the `bucket` trace
 /// span: what a key holds. Every value [`key_family`] returns.
-pub(crate) const FAMILIES: [&str; 17] = [
-    "nodes", "control", "formats", "apps", "assets", "wal", "snapshot", "history", "owners",
-    "leases", "alarms", "moves", "deletes", "restores", "ended", "blobs", "other",
+pub(crate) const FAMILIES: [&str; 18] = [
+    "nodes", "control", "formats", "usage", "apps", "assets", "wal", "snapshot", "history",
+    "owners", "leases", "alarms", "moves", "deletes", "restores", "ended", "blobs", "other",
 ];
 
 /// What a key holds, read at the place the layout puts it: the first
@@ -331,6 +333,7 @@ pub(crate) fn key_family(key: &str) -> &'static str {
         // cluster-wide requests and their change marker.
         Some("control") => "control",
         Some("formats") => "formats",
+        Some("usage") => "usage",
         // `apps/<tenant>/<app>/...`: a deploy, or its static assets.
         Some("apps") => match parts.nth(2) {
             Some("_assets") => "assets",
@@ -359,7 +362,7 @@ pub(crate) fn key_family(key: &str) -> &'static str {
         _ => "other",
     }
 }
-const ROOTS: [&str; 5] = ["state", "apps", "nodes", "control", "formats"];
+const ROOTS: [&str; 6] = ["state", "apps", "nodes", "control", "formats", "usage"];
 
 /// Counts and times the call that began at `started`.
 fn record<T>(
@@ -921,6 +924,7 @@ mod tests {
             ("apps/acme/shop/_assets/content/abc", "assets"),
             ("apps/acme/shop/current", "apps"),
             ("nodes/a", "nodes"),
+            ("prod/usage/t/a/2026-12-27/n-1", "usage"),
             ("control/changed", "control"),
             ("pre/control/drain/node-b", "control"),
             ("state/acme/shop/blob-usage", "blobs"),

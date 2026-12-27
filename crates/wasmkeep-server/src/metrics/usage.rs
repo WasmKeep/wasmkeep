@@ -80,3 +80,59 @@ impl<B: Body<Data = bytes::Bytes> + Unpin> Body for CountBody<B> {
         self.inner.size_hint()
     }
 }
+
+/// Numeric fields of a process sample, in the order returned by [`usage_snapshot`].
+pub const USAGE_FIELDS: [&str; 21] = [
+    "requests",
+    "actor_ns",
+    "front_ns",
+    "sql_ns",
+    "resident_ns",
+    "client_sent",
+    "client_received",
+    "service_sent",
+    "service_received",
+    "connector_sent",
+    "connector_received",
+    "bucket_sent",
+    "bucket_received",
+    "bucket_get",
+    "bucket_head",
+    "bucket_put",
+    "bucket_delete",
+    "bucket_list",
+    "bucket_copy",
+    "bucket_rename",
+    "bucket_multipart",
+];
+
+/// Read the live counters without resetting them or rounding to seconds.
+pub fn usage_snapshot(tenant: &str, app: &str) -> [u64; USAGE_FIELDS.len()] {
+    let u = usage(tenant, app);
+    let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    let [get, head, put, delete, list, copy, rename, multipart] =
+        u.bucket.calls.each_ref().map(read);
+    [
+        read(&u.requests),
+        read(&u.actor_ns),
+        read(&u.front_ns),
+        read(&u.sql_ns),
+        u64::try_from(u.residence.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        read(&u.client.sent),
+        read(&u.client.received),
+        read(&u.service.sent),
+        read(&u.service.received),
+        read(&u.connector.sent),
+        read(&u.connector.received),
+        read(&u.bucket.bytes.sent),
+        read(&u.bucket.bytes.received),
+        get,
+        head,
+        put,
+        delete,
+        list,
+        copy,
+        rename,
+        multipart,
+    ]
+}

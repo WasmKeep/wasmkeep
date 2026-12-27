@@ -2357,6 +2357,15 @@ pub(crate) struct AppRun {
 
 mod render;
 pub(crate) mod usage;
+pub use usage::{USAGE_FIELDS, usage_snapshot};
+
+/// Count background bucket calls separately from the app's own work.
+/// The wrapper has its own write tracker, outside runtime shutdown.
+pub fn usage_store(
+    store: Arc<dyn object_store::ObjectStore>,
+) -> Arc<dyn object_store::ObjectStore> {
+    crate::counted_store::counted(store)
+}
 use render::{render_page, render_with};
 
 #[cfg(test)]

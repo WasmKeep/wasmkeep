@@ -188,6 +188,13 @@ const fn row(name: &'static str, since: Minor, rule: Rule, unknown: &'static str
 /// A manifest number inherits the words of those below it; they are
 /// listed highest first, the order a refusal names them in.
 pub const FORMATS: &[Format] = &[
+    // ADR 0059. Older nodes never open this root.
+    row(
+        "wasmkeep-usage 1",
+        m(0, 25),
+        Rule::Extend,
+        "usage_reads_later_lines_and_versions",
+    ),
     // The heartbeat and the node lease: they carry the gates.
     row(
         "wasmkeep-node 3",

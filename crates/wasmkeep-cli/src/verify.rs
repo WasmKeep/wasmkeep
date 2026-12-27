@@ -1329,6 +1329,7 @@ impl Run {
     /// format setting.
     async fn apps(&self) -> anyhow::Result<BTreeSet<(String, String)>> {
         let mut apps = BTreeSet::new();
+        // usage/ belongs to the operator. It survives removal of the app.
         for family in ["apps", "state", "formats"] {
             let base = format!("{}{family}/", self.prefix);
             for tenant in self.folders(&base).await? {

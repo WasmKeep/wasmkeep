@@ -41,6 +41,10 @@ that much free beside the databases.
   is where an app's upgrade floor is, and the keys that open its state once it is
   encrypted ([before you encrypt](encrypted-state.md)). Nothing brings an app's state
   back without them. A rule under `state/*/*/blobs/`, as above, is another matter.
+- Keep current objects under `usage/` for 13 months. WasmKeep removes
+  older days in batches of up to 1,000. Exclude this root from shorter
+  expiry rules. On a versioned bucket, set a separate rule for noncurrent
+  versions under `usage/`. Each replacement can leave one behind.
 - **Versioning is worth turning on**, where your provider has it: it brings back what
   was deleted or written over by mistake. The bucket then grows until a rule removes
   old versions; let that rule wait for as long as you need to notice
