@@ -64,6 +64,7 @@ pub(super) fn state(
             &crate::metrics::app_labels("t", "default"),
             address.class(),
         ),
+        usage: Arc::default(),
         app_labels: crate::metrics::app_labels("t", "default"),
         app_name: Arc::from("t/default"),
         moves: Arc::default(),

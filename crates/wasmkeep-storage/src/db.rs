@@ -143,6 +143,7 @@ pub struct StateDir {
 /// Opens and deletes actor databases.
 #[derive(Debug, Clone)]
 pub struct Storage {
+    sql_ns: Option<Arc<AtomicU64>>,
     config: StorageConfig,
     /// Where this root's databases live.
     state: StateDir,
@@ -183,7 +184,15 @@ impl Storage {
             config,
             state,
             open: Arc::default(),
+            sql_ns: None,
         }
+    }
+
+    /// Add time charged to guest SQL in databases opened here, in nanoseconds.
+    #[must_use]
+    pub fn with_sql_counter(mut self, total: Arc<AtomicU64>) -> Self {
+        self.sql_ns = Some(total);
+        self
     }
 
     /// Where this root's databases live.
@@ -237,6 +246,7 @@ impl Storage {
             crate::files::create_dir_all_synced(dir, &self.config.data_dir)?;
         }
         let mut db = open_retrying(&path, &self.config)?;
+        db.sql_ns = self.sql_ns.clone();
         *self
             .open
             .lock()
@@ -434,6 +444,7 @@ pub struct ActorDb {
     max_result_bytes: usize,
     max_wal_bytes: u64,
     /// SQL CPU time this event, and the budget for it.
+    sql_ns: Option<Arc<AtomicU64>>,
     sql_cpu_used: Duration,
     max_sql_cpu: Duration,
     /// What stops the guest's statements: the CPU deadline of the running
@@ -1151,6 +1162,7 @@ impl ActorDb {
             max_call_bytes: config.max_call_bytes,
             max_result_bytes: config.max_result_bytes,
             max_wal_bytes: config.max_wal_bytes,
+            sql_ns: None,
             sql_cpu_used: Duration::ZERO,
             max_sql_cpu: config.max_sql_cpu_per_event,
             guest_stops,
@@ -1720,7 +1732,11 @@ impl ActorDb {
             // If this fails, the next call tries again.
             let _ = self.ready();
         }
-        self.sql_cpu_used += Duration::from_nanos(thread_cpu_ns().saturating_sub(cpu_start));
+        let ns = thread_cpu_ns().saturating_sub(cpu_start);
+        self.sql_cpu_used += Duration::from_nanos(ns);
+        if let Some(total) = &self.sql_ns {
+            total.fetch_add(ns, Ordering::Relaxed);
+        }
         let wal_stopped = self.wal_stopped.swap(false, Ordering::Relaxed);
         result.map_err(|e| {
             // Told to stop, SQLite may name another error on its way out.
@@ -2990,6 +3006,23 @@ mod tests {
             tenant: "t".into(),
         };
         crate::Storage::new(config, state).open("c", "a").unwrap()
+    }
+
+    #[test]
+    fn sql_counter_matches_guest_charges_across_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let total = Arc::new(AtomicU64::new(0));
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        db.sql_ns = Some(Arc::clone(&total));
+        let mut charged = Duration::ZERO;
+        for _ in 0..2 {
+            db.query("SELECT 1", &[]).unwrap();
+            db.query("SELECT * FROM absent", &[]).unwrap_err();
+            charged += db.sql_cpu_used;
+            db.end_event().unwrap();
+            assert_eq!(Duration::from_nanos(total.load(Ordering::Relaxed)), charged);
+        }
+        assert!(!charged.is_zero());
     }
 
     fn assert_fence_kept(change: impl FnOnce(&mut ActorDb)) {

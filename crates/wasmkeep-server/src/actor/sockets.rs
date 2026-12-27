@@ -561,6 +561,17 @@ impl ServiceInner {
         self.sockets.remove(id);
     }
 
+    /// Count payloads at the actor end. A relay copies opaque bytes.
+    /// A local channel delivers the same messages through run_leg.
+    fn received(&self, msg: &WsMessage) {
+        if matches!(msg, WsMessage::Text(_) | WsMessage::Binary(_)) {
+            self.usage
+                .client
+                .received
+                .fetch_add(msg.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Owns one upgraded socket, accepted by [`Self::accept_socket`]: sends
     /// what the actor queued for it, then turns each message into an
     /// event, in order.
@@ -589,6 +600,7 @@ impl ServiceInner {
         // not release its reservations while that half is still alive.
         let writer_permit = Arc::clone(&permit);
         let writer_registration = Arc::clone(&registration);
+        let sent_bytes = Arc::clone(&self.usage.client.sent);
         let mut writer = tokio::spawn(async move {
             let _permit = writer_permit;
             let _registration = writer_registration;
@@ -602,10 +614,15 @@ impl ServiceInner {
                 };
                 let size = crate::websocket::queued_size(&msg);
                 let bytes = crate::websocket::WritingBytes(Arc::clone(&queued), size);
+                let payload =
+                    matches!(msg, WsMessage::Text(_) | WsMessage::Binary(_)).then(|| msg.len());
                 let sent = sink.send(msg).await;
                 drop(bytes);
                 if sent.is_err() {
                     break;
+                }
+                if let Some(n) = payload {
+                    sent_bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             let _ = sink.close().await;
@@ -699,6 +716,9 @@ impl ServiceInner {
                 }
             }
             pinged = false;
+            if let Ok(msg) = &frame {
+                self.received(msg);
+            }
             let msg = match frame {
                 Ok(WsMessage::Text(t)) => WsMessageWit::Text(t.to_string()),
                 Ok(WsMessage::Binary(b)) => WsMessageWit::Binary(b.to_vec()),
@@ -788,6 +808,7 @@ impl ServiceInner {
             ..
         } = leg;
         // The rest of `leg` (its done mark) drops when this returns.
+        let sent_bytes = Arc::clone(&self.usage.client.sent);
         let mut leg_close = close;
         let writer_registration = Arc::clone(&registration);
         let writer_permit = Arc::clone(&permit);
@@ -817,7 +838,10 @@ impl ServiceInner {
                         return;
                     }
                     permit = data.reserve() => match permit {
-                        Ok(permit) => permit.send(crate::channels::Item { msg, charge: bytes }),
+                        Ok(permit) => {
+                            sent_bytes.fetch_add(msg.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            permit.send(crate::channels::Item { msg, charge: bytes });
+                        }
                         Err(_) => return,
                     },
                 }
@@ -868,6 +892,7 @@ impl ServiceInner {
                 }
                 next = crate::channels::from_client(&mut client_close, from_client.recv()) => match next {
                     Ok(crate::channels::LegIn::Message(msg)) => {
+                        self.received(&msg);
                         let size = msg.len();
                         let msg = match msg {
                             WsMessage::Text(t) => WsMessageWit::Text(t.to_string()),

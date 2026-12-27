@@ -426,6 +426,47 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
+    #[tokio::test]
+    async fn service_usage_counts_each_body_once() {
+        for (app, size) in [("shop", 4), ("blog", 7)] {
+            let usage = crate::metrics::usage::usage("acme", app);
+            let hooks = EgressHooks::default().with_usage(&usage);
+            let (socket, mut peer) = tokio::io::duplex(4096);
+            let req = request("POST", "http://example.org/", vec![], vec![1; size]).unwrap();
+            let serve = async {
+                let mut buf = [0; 1024];
+                let payload = vec![1; size];
+                let mut n = 0;
+                while !buf[..n].ends_with(&payload) {
+                    let read = peer.read(&mut buf[n..]).await.unwrap();
+                    assert_ne!(read, 0);
+                    n += read;
+                }
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz")
+                    .await
+                    .unwrap();
+            };
+            let (_, result) = tokio::join!(
+                serve,
+                exchange(
+                    Box::new(socket),
+                    Arc::default(),
+                    req,
+                    hooks.sent_in(),
+                    DEFAULT_TIMEOUT,
+                    DEFAULT_TIMEOUT,
+                    DEFAULT_TIMEOUT
+                )
+            );
+            let (response, io) = result.unwrap();
+            drop(peer);
+            let (body, _) = tokio::join!(response.into_body().collect(), io);
+            assert_eq!(body.unwrap().to_bytes(), "xyz");
+            assert_eq!(usage.service.sent.load(Ordering::Relaxed), size as u64);
+            assert_eq!(usage.service.received.load(Ordering::Relaxed), 3);
+        }
+    }
+
     async fn start(hooks: &EgressHooks, limit: u32, size: usize) -> (u64, DuplexStream) {
         let permit = hooks.reserve().unwrap();
         let id = permit.id;

@@ -29,6 +29,9 @@ pub mod fds;
 mod front;
 pub mod guest_log;
 mod guest_tables;
+#[cfg(test)]
+#[path = "../tests/support/guests.rs"]
+mod guests;
 mod http;
 mod local_layout;
 mod logging;

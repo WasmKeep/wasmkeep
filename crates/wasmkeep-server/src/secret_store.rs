@@ -173,7 +173,7 @@ impl SecretStore {
         Self {
             // Counted for the metrics page, like the app's deploy reads:
             // `serve` polls `secrets/current` every few seconds.
-            store: crate::counted_store::counted(store),
+            store: crate::counted_store::for_app(store, prefix, tenant, app),
             prefix: prefix.trim_matches('/').to_owned(),
             tenant: tenant.to_owned(),
             app: app.to_owned(),

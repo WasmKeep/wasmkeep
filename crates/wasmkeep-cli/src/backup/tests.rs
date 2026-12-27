@@ -1696,6 +1696,38 @@ async fn restore_empty_refuses_nonempty_and_tombstone() {
 }
 
 #[tokio::test]
+async fn backup_and_restore_leave_usage_with_each_site() {
+    let f = Fixture::new().await;
+    let key = "usage/acme/shop/2026-12-27/n-00000000000000000000000000000001";
+    put(&f.source, key, b"source".to_vec(), false)
+        .await
+        .unwrap();
+    let id = f.create().await;
+    assert_eq!(
+        optional(&f.source, key).await.unwrap().unwrap().as_slice(),
+        b"source"
+    );
+    assert!(optional(&f.dest, key).await.unwrap().is_none());
+    for expected in [None, Some(b"target".to_vec())] {
+        let target: Store = Arc::new(object_store::memory::InMemory::new());
+        if let Some(body) = &expected {
+            put(&target, key, body.clone(), false).await.unwrap();
+        }
+        restore::execute(
+            &restore_args(&id, false),
+            &f.dest,
+            "",
+            &target,
+            "",
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(optional(&target, key).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
 async fn restore_replays_head_seeds_generation_and_rebuilds_alarm() {
     let mut f = Fixture::new().await;
     f.increment().await;

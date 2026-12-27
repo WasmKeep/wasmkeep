@@ -407,6 +407,10 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   A node refuses a hop between nodes that names another app. `nodes/`,
   `cluster/` and `control/drain/` stay shared by the prefix: fencing and
   draining name a node, not an app.
+- Saved usage reveals app names, traffic and activity times. Scope access
+  to [the usage keys](deploy/three-nodes.md) separately. An app backup
+  reader needs no access to them. Deleting an app leaves those records
+  with the operator for the rest of the retention period.
 - One bucket prefix is one trust domain: every node on it signs calls with
   the same cluster secret, whatever app or tenant it serves.
 

@@ -339,10 +339,12 @@ expiry, for an app [finalized](deploy/upgrading-to-0.17.md) at 0.17 or later. St
 | Released node lease removal, on the remover only (the lowest-id live node of each app) | 1 LIST of `nodes/` a round, every ttl plus grace (15 s), keys and dates only; no GET while no lease is old enough to judge | +0.067 LIST/s on that node, per app it removes for |
 | File sweep records (`blob-sweeps/`), on the collecting node only | 1 LIST per minute, even with no records. With a record due, the app's record format is also read, once per lease epoch (1 GET, and the nodes' heartbeats if it is enabled) | +0.017 LIST/s on that node |
 | Hourly file epoch cleanup and usage count, on the collecting node only | With no files: 4 GETs (two fresh reads each of `recreated` and `restored`), 2 LISTs and 1 PUT | +0.0011 GET/s, +0.0006 LIST/s, +0.0003 PUT/s on that node; code-derived, outside the short measurement |
+| [Saved usage](monitoring.md#saved-app-usage) per active app and node | 1 PUT every 5 minutes, 12 per hour. A clean stop and retries of earlier days can add PUTs | +0.0033 PUT/s per app with work, including its regular bucket calls |
+| Usage cleanup, daily per process | 1 LIST of `nodes/` and 1 GET per node. The lowest live writer also checks its heartbeat with HEAD, lists `usage/` and sends up to 1,000 DELETEs | Outside the short measurement. A restart or a full batch can repeat the pass |
 | Readiness and the node file | Readiness uses local state; the node file is read locally at start | 0 bucket GET/s |
 | Idle expiry, on one node, for an app whose classes expire | 2 LISTs (`owners/<class>/`, `alarms/`) every 10 minutes for a small app; at most 10 pages of `alarms/` and 10 pages of `owners/<class>/` per class per pass | 0.003 LIST/s on that node |
 
-**Between hourly passes: 1.883 GET/s, 0.500 PUT/s and 0.117 LIST/s
+**Before usage writes and hourly or daily passes: 1.883 GET/s, 0.500 PUT/s and 0.117 LIST/s
 per process, plus 0.017 LIST/s on the collecting node and 0.067 LIST/s on
 the lease remover.** Both are the lowest-id node, so in a two-minute window
 that node lists `nodes/` 12 times (4 scheduled listings, 8 remover rounds)
@@ -361,7 +363,7 @@ lists `nodes/` on its own every ten periods and reads every object again.
 Thus at default periods the GET rate per process is
 **A × (N + 2) / 3 + N × A² / 30 + 7 × A / 60**: the heartbeats once a period
 with the two change markers, the listings' reads, then what is read once a
-minute. PUTs are A / 2, LISTs 0.117 × A, plus 0.083 × A on the lowest-id
+minute. Before saved usage, PUTs are A / 2, LISTs 0.117 × A, plus 0.083 × A on the lowest-id
 node. For three processes, requests a second of each (the lowest-id node's
 0.083 LIST/s an app left out), the last column what each app more adds:
 
@@ -372,6 +374,7 @@ node. For three processes, requests a second of each (the lowest-id node's
 | 5 | 8.92 | 2.50 | 2.50 | 0.58 | 14.50 | +3.10 |
 | 10 | 17.83 | 10.00 | 5.00 | 1.17 | 34.00 | +3.90 |
 
+Add A / 300 PUT/s for saved usage when all apps do work.
 Hourly passes add the small collector-only costs above.
 Old node objects left under `nodes/` also cost reads until forgotten.
 

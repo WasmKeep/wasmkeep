@@ -847,9 +847,26 @@ Usage: `wasmkeep new [OPTIONS] --lang <LANG> <DIR>`
 
 ### `wasmkeep app`
 
-Act on a whole app, through its bucket
+Manage an app or read saved usage
 
 Usage: `wasmkeep app [OPTIONS] <COMMAND>`
+
+#### `wasmkeep app usage`
+
+Sum saved usage by app for a UTC day or month (default this month)
+
+Usage: `wasmkeep app usage [OPTIONS]`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--app <T/A>` |  | Read one app, even after deletion |
+| `--all` |  | Read every app with saved usage, including deleted apps |
+| `--day <YYYY-MM-DD>` |  | Sum one UTC day |
+| `--month <YYYY-MM>` |  | Sum one UTC month. |
+| `--bucket <BUCKET>` |  | Read usage and live node versions under s3://BUCKET[/PREFIX] |
+| `--data-dir <DATA_DIR>` |  | Read local usage under the data directory of a standalone server |
+| `--json` |  | Print all counters and coverage warnings as JSON |
+| `--csv` |  | Print all counters as CSV with a separate row per warning |
 
 #### `wasmkeep app delete`
 

@@ -67,6 +67,16 @@ rest of what WasmKeep needs from a bucket before you use it
 ([what an idle cluster asks](../cluster.md#what-an-idle-cluster-asks-of-the-bucket)),
 none on OVHcloud.
 
+For a role scoped to `prod/`, include `s3:PutObject` on
+`arn:aws:s3:::acme-wasmkeep/prod/usage/acme/shop/*` for a node of
+`acme/shop`. Any node can become the collector. If you use
+[WasmKeep cleanup](buckets.md#rules-of-the-bucket), give collectors
+`s3:DeleteObject` on `arn:aws:s3:::acme-wasmkeep/prod/usage/*` and
+`s3:ListBucket` on `arn:aws:s3:::acme-wasmkeep` with `s3:prefix` matching
+`prod/usage/*`. Readers need LIST and `s3:GetObject` on the selected usage
+and on `prod/nodes/*` to check versions. They need no app state or secrets.
+A denied usage write leaves serving and the live counters running.
+
 The bucket is the cluster's source of truth and its root of trust: whoever
 can write to it can run code on the cluster (deployed components live
 there) and impersonate nodes (the inter-node secret lives there). Give its

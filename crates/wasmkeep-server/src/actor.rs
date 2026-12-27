@@ -503,6 +503,7 @@ impl Drop for Starting {
 struct ServiceInner {
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     app_labels: Arc<str>,
+    usage: Arc<crate::metrics::usage::Usage>,
     /// Its app, `tenant/app`, for log lines (ADR 0038, section 9).
     app_name: Arc<str>,
     /// Its app's shares of the process's budgets (ADR 0038, section 8),
@@ -992,7 +993,7 @@ impl ActorService {
     /// section 4) under this app runtime's key.
     pub(crate) async fn blob_link(
         &self,
-        req: hyper::Request<hyper::body::Incoming>,
+        req: hyper::Request<crate::metrics::usage::CountBody<Incoming>>,
     ) -> Response<HyperOutgoingBody> {
         let deleted = self
             .inner
@@ -1753,6 +1754,10 @@ impl ActorService {
     #[must_use = "dropping the guard at once stops the runtime"]
     pub fn starting(&self) -> Starting {
         Starting(Some(self.clone()))
+    }
+
+    pub(crate) fn usage(&self) -> &Arc<crate::metrics::usage::Usage> {
+        &self.inner.usage
     }
 
     /// Its app's metric labels ([`crate::metrics::app_labels`]).

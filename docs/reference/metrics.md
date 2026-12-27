@@ -19,6 +19,20 @@ or the other way round. It checks names only; types, labels and meanings are kep
   `increase()` sees the first event. Families keyed by class or app appear at their first event.
 - Counters count from the start of the process; use `rate()` or `increase()`.
 
+## Live app usage
+
+These counters start at zero for each configured app. A process restart resets them.
+See [Monitoring](../monitoring.md#live-app-usage) for the counting points and exclusions.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_app_requests_total` | counter | app | Outside HTTP requests and upgrade attempts at the node that accepted the client connection. A forward adds nothing at the owner. |
+| `wasmkeep_app_guest_seconds_total` | counter | app, `kind` (`actor`, `front`) | Seconds charged for completed guest segments, including instantiation. Host calls and waits are excluded. Short stretches use elapsed time. Longer work switches to thread CPU time on Linux and macOS. |
+| `wasmkeep_app_sql_seconds_total` | counter | app | Guest SQLite statement time, including failed statements. Thread CPU seconds on Linux and macOS. Elapsed seconds elsewhere. |
+| `wasmkeep_app_resident_actor_seconds_total` | counter | app | Seconds with a registered mailbox, summed over actors. Includes actors still resident at scrape time. |
+| `wasmkeep_app_bucket_requests_total` | counter | app, `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`) | Store calls by key. Each deleted key counts once. Keys outside the app roots use `tenant=""`, `app="unattributed"`. |
+| `wasmkeep_app_bytes_total` | counter | app, `peer` (`client`, `service`, `connector`, `bucket`), `direction` (`sent`, `received`) | Bytes from the node's point of view. Counts HTTP bodies, WebSocket message payloads, connector socket bytes and bucket object data. Bucket bytes use the same ownership rule as bucket calls. |
+
 ## Node
 
 | Metric | Type | Labels | Meaning |
@@ -168,7 +182,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_bucket_requests_total` | counter | `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`), `status` (`ok`, `not_found`, `precondition`, `error`), `family` (`nodes`, `control`, `formats`, `apps`, `assets`, `wal`, `snapshot`, `history`, `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs`, `other`) | Requests to the bucket, by what the key holds. |
+| `wasmkeep_bucket_requests_total` | counter | `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`), `status` (`ok`, `not_found`, `precondition`, `error`), `family` (`nodes`, `control`, `formats`, `usage`, `apps`, `assets`, `wal`, `snapshot`, `history`, `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs`, `other`) | Requests to the bucket, by what the key holds. |
 | `wasmkeep_bucket_request_seconds` | histogram | `operation`, `status` | How long a bucket request took; a listing counts to its end or drop. |
 | `wasmkeep_restore_read_seconds` | histogram | none | One object a restore read from the bucket, resends included. |
 | `wasmkeep_early_objects_total` | counter | `outcome` (`read`, `used`, `dropped`) | Objects of an actor's history read while its node was suspected dead: each one read, then used by the restore on this node or dropped. |

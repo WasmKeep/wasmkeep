@@ -459,6 +459,115 @@ Not there yet: traps by reason
 (`wasmkeep_events_total{outcome="failed"}` and
 `wasmkeep_cpu_budget_exceeded_total` cover them for now).
 
+### Live app usage
+
+Each configured app has these counters from the first scrape. They start again
+when the process restarts. Sum the rates across nodes. For example, this gives
+the average number of resident actors over five minutes for each app.
+
+```promql
+sum by (tenant, app) (rate(wasmkeep_app_resident_actor_seconds_total[5m]))
+```
+
+| Metric | Type | What it tells you |
+|---|---|---|
+| `wasmkeep_app_requests_total{tenant,app}` | counter | Outside requests, including upgrade attempts, static assets and file links served by a node. |
+| `wasmkeep_app_guest_seconds_total{tenant,app,kind}` | counter | Time charged while guest code runs on its thread, for `actor` and `front`. |
+| `wasmkeep_app_sql_seconds_total{tenant,app}` | counter | Time charged for guest SQLite statements on the worker thread. |
+| `wasmkeep_app_resident_actor_seconds_total{tenant,app}` | counter | Time from mailbox registration to removal, summed over actors. Two actors resident for one second add two seconds. |
+| `wasmkeep_app_bucket_requests_total{tenant,app,operation}` | counter | Store calls under the app's keys, with the same operations as [bucket requests](#bucket-requests). |
+| `wasmkeep_app_bytes_total{tenant,app,peer,direction}` | counter | Bytes `sent` or `received` by the node, by peer. |
+
+The node that takes the client request counts it once, even if another node
+runs it. This includes refusals after routing to a running app. Health checks,
+requests rejected before routing, calls between actors, front calls and alarms
+add nothing. On a shared plaintext port a forward can be unsigned. A client
+that supplies both the forward mark and the app header can look like a peer.
+Use the separate cluster port and refuse plaintext hops to avoid this.
+
+Guest work counts where it runs. The runtime adds each stretch of guest code
+between Wasmtime hooks, including start functions. Host calls and time waiting
+to resume are excluded. The meter starts with elapsed time capped at two epoch
+ticks per stretch. It switches to the thread CPU clock after an epoch check
+or a stretch longer than a quarter tick. Even then, stretches up to 50 µs
+use elapsed time. Preemption can raise the estimate. SQLite uses its own
+thread CPU clock and includes failed statements. Both meters fall back to
+elapsed time outside Linux and macOS.
+
+Each peer has its own counting point.
+
+- `client` counts HTTP body data read or handed to HTTP at ingress. A WebSocket
+  counts text and binary payloads at the actor, even through a relay. Local
+  channels count at the handoff to the channel. Framing, control messages,
+  HTTP headers and TLS are excluded.
+- `service` counts HTTP body data as the node sends a guest request or reads
+  its answer, including streams.
+- `connector` counts reads and writes at the connector socket. This includes
+  protocol and TLS bytes, also for an external S3 binding.
+- `bucket` counts upload data submitted to the store, including parts, and
+  download data read from it. A range counts only the bytes returned.
+  Listings, metadata and copies within the bucket add no bytes.
+
+For bucket calls and bytes, the node checks the configured prefix and the
+app's exact `apps/`, `state/` and `formats/` roots. Other work, including
+node leases, uses `tenant=""` and `app="unattributed"`. Listings use their
+prefix. Copies and renames use the source. A delete counts per key.
+A multipart upload counts once at its start. The node cannot see retries
+inside the S3 library, extra listing pages or direct downloads by signed
+link. A failed upload may have sent less than the store accepted. These
+counts measure work at the node and cannot confirm delivery.
+
+### Saved app usage
+
+`serve` saves the [live app counters](#live-app-usage) every five minutes
+and at a clean stop. Read them even after a restart or an app deletion.
+
+```bash
+wasmkeep app usage --app acme/shop --bucket s3://example/prod
+wasmkeep app usage --all --month 2026-11 --bucket s3://example/prod --csv
+wasmkeep app usage --all --day 2026-12-27 --data-dir .wasmkeep/data --json
+```
+
+Dates are UTC. Without a date the command reads this month. The table
+shows requests, actor and front time together, SQLite time, actor-hours,
+bucket calls and bytes sent to clients. JSON and CSV give every counter
+in [the stored units](adr/0059-saved-app-usage.md#text-form). JSON has a
+`warnings` array. CSV has a separate row for each warning. Read columns
+by header name. Later versions may add columns. Shared bucket work,
+including saving usage, stays on the live page as unattributed work.
+There is no estimate of stored bytes or of the provider's bill.
+
+If the command cannot read or decode one object, it skips that object.
+All three formats name the key and say it was not counted. The exit
+code stays 0. Check warnings before using the totals. A failed listing
+still fails the command.
+
+One process writes one total per app and day. A restart adds another
+object. Only days with work have one. App background reads count as work.
+Reusing an app name adds to the same report. With no bucket, read the
+server's data directory. A bare component or `--actor` uses `default/default`.
+
+A start without a final sample leaves the time after the last write
+unconfirmed. The process may still be running. When peers wrote, the
+command warns about gaps longer than twice the larger sampling interval
+at the two ends. That is ten minutes for two five-minute intervals.
+The node may have been idle or absent. The command prints UTC intervals
+and never fills them in. It checks live heartbeats
+for releases before 0.25. Membership today cannot prove who ran last month.
+An entire process can be invisible if it died before its first write.
+Samples fall on five-minute boundaries. Writes follow up to 60 seconds
+later. A crash can lose five minutes plus that delay and the time to
+write. A failed write can extend that window. A later successful write
+recovers the running total. A clean stop skips the delay and waits up
+to two seconds, including any write in progress.
+
+If the node logs that it cannot save usage, check write access to
+`usage/` or free space on the local disk. It continues counting, tries
+again at the next turn and repeats the warning at most once an hour.
+The daily collector keeps 13 months. After 1,000 deletions it continues
+at the next sample. A [bucket lifecycle rule](deploy/buckets.md#rules-of-the-bucket)
+can also handle expiry.
+
 ### Attributing a slow publish
 
 Read the three timing histograms for the room's `tenant`, `app` and
@@ -604,7 +713,7 @@ index, replication, restores and following a deployed app. `operation` is
 
 `family` is what the key holds, read from where the bucket's layout puts
 it (the same set as the `family` attribute of the `bucket` trace span):
-`nodes` (node leases and heartbeats), `control` (drain intents and their change marker), `formats`, `apps` (deploy pointers, manifests, components, secrets), `assets`, `wal`, `snapshot`, `history` (the rest of an actor's history), `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs` (files, their usage and sweeps), `other`. A listing takes the family of its prefix, a copy or a
+`nodes` (node leases and heartbeats), `control` (drain intents and their change marker), `formats`, `usage` (saved app counters), `apps` (deploy pointers, manifests, components, secrets), `assets`, `wal`, `snapshot`, `history` (the rest of an actor's history), `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs` (files, their usage and sweeps), `other`. A listing takes the family of its prefix, a copy or a
 rename that of its source; a listing of a whole root or of no prefix, and
 a delete that failed before naming its key, are `other`. The set is fixed,
 so the series are bounded. `sum by (family)` of a `rate()` is what each

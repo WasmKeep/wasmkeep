@@ -1098,6 +1098,7 @@ fn app_delete_removes_both_prefixes_and_keeps_the_tombstone() {
         "p/state/acme/legacy/owners/c/n",
         "p/state/acme/other/owners/c/n",
         "p/apps/acme/legacy-two/current",
+        "p/usage/acme/legacy/2026-12-27/n-00000000000000000000000000000001",
     ];
     rt.block_on(async {
         for k in keys {
@@ -1151,6 +1152,7 @@ fn app_delete_removes_both_prefixes_and_keeps_the_tombstone() {
             "p/apps/acme/legacy/changed",
             "p/apps/acme/legacy/deleted",
             "p/state/acme/other/owners/c/n",
+            "p/usage/acme/legacy/2026-12-27/n-00000000000000000000000000000001",
         ]
     );
     let (out, said) = run("acme", "legacy");

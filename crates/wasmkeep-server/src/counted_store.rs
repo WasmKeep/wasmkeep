@@ -24,26 +24,115 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result, UploadPart,
 };
 
+use crate::metrics::usage::BucketUsage;
 use crate::metrics::{METRICS, inc};
+use std::sync::atomic::Ordering::Relaxed;
+
+// In BUCKET_OPERATIONS order.
+enum Operation {
+    Get,
+    Head,
+    Put,
+    Delete,
+    List,
+    Copy,
+    Rename,
+    Multipart,
+}
+
+#[derive(Debug)]
+pub(crate) struct Account {
+    roots: [String; 3],
+    bucket: Arc<BucketUsage>,
+}
+
+impl Account {
+    pub(crate) fn new(prefix: &str, tenant: &str, app: &str) -> Arc<Self> {
+        let prefix = prefix.trim_matches('/');
+        let slash = if prefix.is_empty() { "" } else { "/" };
+        Arc::new(Self {
+            // usage/ is operator work. Counting a midnight PUT against
+            // the app would start another day of work on its own.
+            roots: ["apps", "state", "formats"]
+                .map(|root| format!("{prefix}{slash}{root}/{tenant}/{app}")),
+            bucket: Arc::clone(&crate::metrics::usage::usage(tenant, app).bucket),
+        })
+    }
+
+    fn owns(&self, key: &str) -> bool {
+        self.roots.iter().any(|root| {
+            key.strip_prefix(root)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Attribution {
+    App(Arc<Account>),
+    Shared,
+    // Some readers (for example, an app's state keys) wrap a store
+    // already counted by the cluster. Preserve the old series on both
+    // wrappers. Only the innermost wrapper records usage.
+    Nested,
+}
+
+impl Attribution {
+    fn request(&self, key: Option<&Path>, op: Operation) -> Option<&Arc<BucketUsage>> {
+        let bucket = match self {
+            Self::Nested => return None,
+            Self::App(a) if key.is_some_and(|key| a.owns(key.as_ref())) => &a.bucket,
+            _ => &METRICS.unattributed,
+        };
+        inc(&bucket.calls[op as usize]);
+        Some(bucket)
+    }
+}
+
+pub(crate) fn for_app(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    tenant: &str,
+    app: &str,
+) -> Arc<dyn ObjectStore> {
+    counted_with(
+        store,
+        Arc::default(),
+        Some(Account::new(prefix, tenant, app)),
+    )
+}
 
 /// `store`, with each request counted.
 pub(crate) fn counted(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-    counted_with(store, Arc::default())
+    counted_with(store, Arc::default(), None)
 }
 
 /// [`counted`], its writes noted in `writes`.
 pub(crate) fn counted_with(
     store: Arc<dyn ObjectStore>,
     writes: Arc<Writes>,
+    account: Option<Arc<Account>>,
 ) -> Arc<dyn ObjectStore> {
     Arc::new(Counted {
+        attribution: account.map_or(Attribution::Shared, Attribution::App),
         inner: store,
         writes,
     })
 }
 
+/// Keep the original request and duration series on a reader that
+/// wraps an app store. The store underneath already counts usage.
+pub(crate) fn nested(inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    Arc::new(Counted {
+        attribution: Attribution::Nested,
+        inner,
+        writes: Arc::default(),
+    })
+}
+
 #[derive(Debug)]
 struct Counted {
+    attribution: Attribution,
     inner: Arc<dyn ObjectStore>,
     writes: Arc<Writes>,
 }
@@ -159,6 +248,7 @@ fn answered<T>(result: &Result<T>) -> bool {
 /// abort. Given up in between, its outcome is not known.
 #[derive(Debug)]
 struct Upload {
+    bucket: Option<Arc<BucketUsage>>,
     inner: Box<dyn MultipartUpload>,
     writing: Writing,
 }
@@ -166,6 +256,12 @@ struct Upload {
 #[async_trait]
 impl MultipartUpload for Upload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        if let Some(bucket) = &self.bucket {
+            bucket
+                .bytes
+                .sent
+                .fetch_add(data.content_length() as u64, Relaxed);
+        }
         self.inner.put_part(data)
     }
 
@@ -218,9 +314,9 @@ fn count(operation: &str, family: &str, status: &str, took: Duration) {
 
 /// `family` of `wasmkeep_bucket_requests_total` and of the `bucket` trace
 /// span: what a key holds. Every value [`key_family`] returns.
-pub(crate) const FAMILIES: [&str; 17] = [
-    "nodes", "control", "formats", "apps", "assets", "wal", "snapshot", "history", "owners",
-    "leases", "alarms", "moves", "deletes", "restores", "ended", "blobs", "other",
+pub(crate) const FAMILIES: [&str; 18] = [
+    "nodes", "control", "formats", "usage", "apps", "assets", "wal", "snapshot", "history",
+    "owners", "leases", "alarms", "moves", "deletes", "restores", "ended", "blobs", "other",
 ];
 
 /// What a key holds, read at the place the layout puts it: the first
@@ -237,6 +333,7 @@ pub(crate) fn key_family(key: &str) -> &'static str {
         // cluster-wide requests and their change marker.
         Some("control") => "control",
         Some("formats") => "formats",
+        Some("usage") => "usage",
         // `apps/<tenant>/<app>/...`: a deploy, or its static assets.
         Some("apps") => match parts.nth(2) {
             Some("_assets") => "assets",
@@ -265,7 +362,7 @@ pub(crate) fn key_family(key: &str) -> &'static str {
         _ => "other",
     }
 }
-const ROOTS: [&str; 5] = ["state", "apps", "nodes", "control", "formats"];
+const ROOTS: [&str; 6] = ["state", "apps", "nodes", "control", "formats", "usage"];
 
 /// Counts and times the call that began at `started`.
 fn record<T>(
@@ -323,6 +420,12 @@ impl ObjectStore for Counted {
         opts: PutOptions,
     ) -> Result<PutResult> {
         let writing = self.writes.begin(location)?;
+        if let Some(bucket) = self.attribution.request(Some(location), Operation::Put) {
+            bucket
+                .bytes
+                .sent
+                .fetch_add(payload.content_length() as u64, Relaxed);
+        }
         let started = Instant::now();
         record(
             "put",
@@ -340,6 +443,10 @@ impl ObjectStore for Counted {
     ) -> Result<Box<dyn MultipartUpload>> {
         let writing = self.writes.begin(location)?;
         let started = Instant::now();
+        let bucket = self
+            .attribution
+            .request(Some(location), Operation::Multipart)
+            .cloned();
         let begun = record(
             "multipart",
             key_family(location.as_ref()),
@@ -348,7 +455,11 @@ impl ObjectStore for Counted {
             self.inner.put_multipart_opts(location, opts).await,
         );
         match begun {
-            Ok(inner) => Ok(Box::new(Upload { inner, writing })),
+            Ok(inner) => Ok(Box::new(Upload {
+                inner,
+                writing,
+                bucket,
+            })),
             // Nothing was begun that could be completed.
             Err(e) => writing.ended(Err(e)),
         }
@@ -356,25 +467,60 @@ impl ObjectStore for Counted {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let operation = if options.head { "head" } else { "get" };
+        let bucket = self.attribution.request(
+            Some(location),
+            if options.head {
+                Operation::Head
+            } else {
+                Operation::Get
+            },
+        );
         let started = Instant::now();
-        record(
+        let mut result = record(
             operation,
             key_family(location.as_ref()),
             started,
             crate::traces::bucket(operation, location.as_ref()),
             self.inner.get_opts(location, options).await,
-        )
+        )?;
+        // A GET can be dropped after only part of the object was read.
+        // With the optional fs feature a file is not a bucket stream.
+        #[allow(irrefutable_let_patterns)]
+        if operation == "get"
+            && let Some(bucket) = bucket
+            && let object_store::GetResultPayload::Stream(stream) = result.payload
+        {
+            let received = Arc::clone(&bucket.bytes.received);
+            result.payload = object_store::GetResultPayload::Stream(
+                stream
+                    .inspect(move |item| {
+                        if let Ok(bytes) = item {
+                            received.fetch_add(bytes.len() as u64, Relaxed);
+                        }
+                    })
+                    .boxed(),
+            );
+        }
+        Ok(result)
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let started = Instant::now();
-        record(
+        let bucket = self.attribution.request(Some(location), Operation::Get);
+        let result = record(
             "get",
             key_family(location.as_ref()),
             started,
             crate::traces::bucket("get", location.as_ref()),
             self.inner.get_ranges(location, ranges).await,
-        )
+        )?;
+        if let Some(bucket) = bucket {
+            bucket
+                .bytes
+                .received
+                .fetch_add(result.iter().map(|b| b.len() as u64).sum(), Relaxed);
+        }
+        Ok(result)
     }
 
     fn delete_stream(
@@ -395,8 +541,14 @@ impl ObjectStore for Counted {
             writing.end(true);
         }
         let mut all_answered = true;
+        let attribution = self.attribution.clone();
+        let locations = locations.inspect(move |item| {
+            if let Ok(key) = item {
+                attribution.request(Some(key), Operation::Delete);
+            }
+        });
         self.inner
-            .delete_stream(locations)
+            .delete_stream(locations.boxed())
             .map(Some)
             .chain(futures_util::stream::once(async { None }))
             .filter_map(move |r| {
@@ -419,6 +571,7 @@ impl ObjectStore for Counted {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.attribution.request(prefix, Operation::List);
         counted_listing(
             prefix,
             crate::traces::bucket("list", prefix.map_or("", |p| p.as_ref())),
@@ -431,6 +584,7 @@ impl ObjectStore for Counted {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.attribution.request(prefix, Operation::List);
         counted_listing(
             prefix,
             crate::traces::bucket("list", prefix.map_or("", |p| p.as_ref())),
@@ -440,6 +594,7 @@ impl ObjectStore for Counted {
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let started = Instant::now();
+        self.attribution.request(prefix, Operation::List);
         record(
             "list",
             key_family(prefix.map_or("", |p| p.as_ref())),
@@ -452,6 +607,7 @@ impl ObjectStore for Counted {
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         let writing = self.writes.begin(to)?;
         let started = Instant::now();
+        self.attribution.request(Some(from), Operation::Copy);
         record(
             "copy",
             key_family(from.as_ref()),
@@ -464,6 +620,7 @@ impl ObjectStore for Counted {
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
         let writing = self.writes.begin(to)?;
         let started = Instant::now();
+        self.attribution.request(Some(from), Operation::Rename);
         record(
             "rename",
             key_family(from.as_ref()),
@@ -553,7 +710,7 @@ mod tests {
         });
         let writes = Arc::<Writes>::default();
         writes.lease_at(Path::from("nodes/a"));
-        let store = counted_with(Arc::clone(&slow) as _, Arc::clone(&writes));
+        let store = counted_with(Arc::clone(&slow) as _, Arc::clone(&writes), None);
         (slow, writes, store)
     }
 
@@ -767,6 +924,7 @@ mod tests {
             ("apps/acme/shop/_assets/content/abc", "assets"),
             ("apps/acme/shop/current", "apps"),
             ("nodes/a", "nodes"),
+            ("prod/usage/t/a/2026-12-27/n-1", "usage"),
             ("control/changed", "control"),
             ("pre/control/drain/node-b", "control"),
             ("state/acme/shop/blob-usage", "blobs"),

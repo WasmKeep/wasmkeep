@@ -41,6 +41,14 @@ that much free beside the databases.
   is where an app's upgrade floor is, and the keys that open its state once it is
   encrypted ([before you encrypt](encrypted-state.md)). Nothing brings an app's state
   back without them. A rule under `state/*/*/blobs/`, as above, is another matter.
+- Keep current objects under `usage/` for 13 months. Choose either
+  WasmKeep cleanup or a bucket lifecycle rule. For WasmKeep, grant
+  `s3:ListBucket` and `s3:DeleteObject` for that prefix. It removes up to
+  1,000 old records per pass. For bucket cleanup, expire current objects
+  under that prefix after 400 days. Include the cluster prefix, for
+  example `prod/usage/`. You can withhold delete access there. A warning
+  about that missing right is then expected. On a versioned bucket,
+  set a separate rule for noncurrent versions under the same prefix.
 - **Versioning is worth turning on**, where your provider has it: it brings back what
   was deleted or written over by mistake. The bucket then grows until a rule removes
   old versions; let that rule wait for as long as you need to notice

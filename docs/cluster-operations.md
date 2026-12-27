@@ -121,6 +121,9 @@ diagnose --bucket s3://wasmkeep-demo` runs WasmKeep's bucket conformance
 checks under a scratch prefix and prints a verdict: required behaviour
 observed by these checks (exit 0), not safe (1), or no verdict (2). See [Buckets](deploy/buckets.md).
 
+Both `cluster status` and `cluster verify` ignore `usage/`. It can name
+an app that no longer exists. Read it with [`app usage`](monitoring.md#saved-app-usage).
+
 ### Verifying a bucket
 
 `wasmkeep cluster verify` checks that what the bucket holds is whole:

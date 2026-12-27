@@ -186,7 +186,38 @@ impl<S> std::fmt::Debug for Mailboxes<S> {
     }
 }
 
+/// Time spent with mailboxes registered, summed across actors.
+/// Only registration, removal and a scrape touch this lock.
+#[derive(Debug, Default)]
+pub struct ResidentTime(Mutex<Residence>);
+
+#[derive(Debug, Default)]
+struct Residence {
+    last: Option<tokio::time::Instant>,
+    actors: u32,
+    elapsed: Duration,
+}
+
+impl ResidentTime {
+    fn update(&self, change: impl FnOnce(u32) -> u32) -> Duration {
+        let mut r = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let now = tokio::time::Instant::now();
+        if let Some(last) = r.last.replace(now) {
+            let actors = r.actors;
+            r.elapsed += now.saturating_duration_since(last) * actors;
+        }
+        r.actors = change(r.actors);
+        r.elapsed
+    }
+
+    /// Includes the time of actors still resident at this instant.
+    pub fn elapsed(&self) -> Duration {
+        self.update(|n| n)
+    }
+}
+
 struct Inner<S> {
+    resident_time: std::sync::OnceLock<Arc<ResidentTime>>,
     config: MailboxConfig,
     factory: Box<Factory<S>>,
     observer: std::sync::OnceLock<Box<Observer<S>>>,
@@ -287,6 +318,7 @@ impl<S: Send + 'static> Mailboxes<S> {
                 config,
                 factory: Box::new(move |address, residency| Box::pin(factory(address, residency))),
                 observer: std::sync::OnceLock::new(),
+                resident_time: std::sync::OnceLock::new(),
                 step,
                 actors: Mutex::new(HashMap::new()),
                 closed: tokio::sync::watch::Sender::new(false),
@@ -301,6 +333,14 @@ impl<S: Send + 'static> Mailboxes<S> {
                 tries: std::sync::atomic::AtomicUsize::new(0),
                 before_take: std::sync::OnceLock::new(),
             }),
+        }
+    }
+
+    /// Install once before submitting any work.
+    pub fn count_residence(&self, total: Arc<ResidentTime>) {
+        let actors = lock(&self.inner);
+        if self.inner.resident_time.set(Arc::clone(&total)).is_ok() {
+            total.update(|n| n + actors.len() as u32);
         }
     }
 
@@ -756,6 +796,9 @@ impl<S: Send + 'static> Mailboxes<S> {
             .try_send(job)
             .map_err(|error| (MailboxError::Gone(address.clone()), error.into_inner()));
         actors.insert(address.clone(), entry);
+        if let Some(time) = self.inner.resident_time.get() {
+            time.update(|n| n + 1);
+        }
         // Spawned with the registry unlocked: a runtime shutting down drops
         // the task inside `spawn`, and its registration then takes the
         // registry's lock to remove itself (and the job queued above, with
@@ -1289,6 +1332,9 @@ impl<S> Registration<S> {
             .is_some_and(|e| e.tx.same_channel(&self.tx))
         {
             actors.remove(&self.address);
+            if let Some(time) = self.inner.resident_time.get() {
+                time.update(|n| n - 1);
+            }
         }
     }
 }
@@ -1669,6 +1715,30 @@ mod admission_tests {
 
     fn touch(_: &mut ()) -> BoxFuture<'_, ()> {
         Box::pin(async {})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resident_time_counts_live_and_retired_mailboxes_once() {
+        let pool = ResidentPool::new(4);
+        let a = app(&pool, 0);
+        let b = app(&pool, 0);
+        let first = Arc::new(ResidentTime::default());
+        let second = Arc::new(ResidentTime::default());
+        a.count_residence(Arc::clone(&first));
+        b.count_residence(Arc::clone(&second));
+        a.submit(&addr("one"), touch).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        a.submit(&addr("two"), touch).await.unwrap();
+        b.submit(&addr("one"), touch).await.unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(first.elapsed(), Duration::from_secs(5));
+        a.close();
+        while a.resident() != 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(first.elapsed(), Duration::from_secs(5));
+        assert_eq!(second.elapsed(), Duration::from_secs(3));
     }
 
     #[tokio::test]

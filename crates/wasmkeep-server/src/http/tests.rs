@@ -341,3 +341,78 @@ async fn a_body_that_failed_or_went_over_the_cap_is_not_read_on() {
     drop(body);
     assert_eq!(read_in_the_end(read).await, MAX_BODY_BYTES + frame as u64);
 }
+
+#[tokio::test]
+async fn live_usage_follows_the_host_on_one_node() {
+    use crate::guests;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let root = tempfile::tempdir().unwrap();
+    let runtime = crate::test_runtime();
+    let actor = guests::build_guest("tests/guests/test-actor", "test_actor");
+    let front = guests::build_guest("tests/guests/test-front", "test_front");
+    let component = guests::compile(&runtime, &actor);
+    let front = HttpComponent::new(runtime.clone(), &guests::compile(&runtime, &front)).unwrap();
+    let names = ["shop", "blog"];
+    let table = Arc::new(apps::AppTable::new(
+        &names.map(|app| (format!("acme/{app}"), vec![format!("{app}.test")])),
+        16,
+    ));
+    for (slot, name) in table.slots.iter().zip(names) {
+        let mut config = crate::ActorConfig::new(root.path().join(name));
+        config.tenant = "acme".into();
+        config.app = name.into();
+        let actors = ActorService::new(
+            runtime.clone(),
+            config,
+            vec![("t".into(), component.clone(), actor.clone())],
+        )
+        .unwrap();
+        slot.set(apps::SlotState::Running(App {
+            actors: Some(actors),
+            front: Some(front.clone()),
+        }));
+    }
+    for (host, path, payload) in [("shop", "/actor/t/x/body-len", "hello"), ("blog", "/", "")] {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (_keep, stop) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(serve_connection(
+            server,
+            Served::Table(Arc::clone(&table)),
+            None,
+            Duration::from_secs(5),
+            stop,
+            "127.0.0.1:1".parse().unwrap(),
+        ));
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}.test\r\nContent-Length: {}\r\nx-wasmkeep-forwarded: 1\r\nx-wasmkeep-app: acme/shop\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).await.unwrap();
+        task.await.unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 "), "{raw}");
+    }
+    let page = Metered::Table(table).page();
+    for app in names {
+        let value = |metric: &str, extra: &str| {
+            let prefix =
+                format!("wasmkeep_app_{metric}_total{{tenant=\"acme\",app=\"{app}\"{extra}}} ");
+            page.lines()
+                .find_map(|l| l.strip_prefix(&prefix))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let actor = app == "shop";
+        assert_eq!(value("requests", ""), 1.);
+        assert_eq!(
+            value("bytes", ",peer=\"client\",direction=\"received\""),
+            if actor { 5. } else { 0. }
+        );
+        assert_eq!(value("guest_seconds", ",kind=\"actor\"") > 0., actor);
+        assert_eq!(value("guest_seconds", ",kind=\"front\"") > 0., !actor);
+        assert_eq!(value("sql_seconds", "") > 0., actor);
+        assert_eq!(value("resident_actor_seconds", "") > 0., actor);
+    }
+}

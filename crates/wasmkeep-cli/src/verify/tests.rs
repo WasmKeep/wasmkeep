@@ -455,6 +455,21 @@ async fn what_lags_or_is_left_alone_is_not_a_problem() {
 }
 
 #[tokio::test]
+async fn usage_does_not_create_an_app_or_enter_verification() {
+    let store = whole_bucket().await;
+    let before = check(&store, true).await;
+    put(
+        &store,
+        "p/q/usage/acme/gone/2026-12-27/n-00000000000000000000000000000001",
+        b"later".to_vec(),
+    )
+    .await;
+    let after = check(&store, true).await;
+    assert!(after.whole());
+    assert_eq!(after.to_json()["apps"], before.to_json()["apps"]);
+}
+
+#[tokio::test]
 async fn a_deleted_app_is_not_checked() {
     let store = whole_bucket().await;
     put(&store, &root().bucket_key(Family::Owners, "c/a"), vec![0]).await;

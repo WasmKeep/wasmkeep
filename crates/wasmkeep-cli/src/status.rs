@@ -1,6 +1,7 @@
 //! `wasmkeep cluster status`: what the bucket says about a cluster, read
 //! without asking any node. Heartbeats (`nodes/<id>`) give the nodes; each
 //! app's `apps/<tenant>/<app>/current` gives its deploy. Nothing is written.
+//! `usage/` can outlive every deploy and never identifies a current app.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -2846,6 +2847,12 @@ mod tests {
                 ..membership::Load::default()
             };
             beat_with(&store, "a", NOW, false, "acme/shop", Some(load)).await;
+            put(
+                &store,
+                "demo/usage/acme/gone/2026-12-27/n-00000000000000000000000000000001",
+                "saved",
+            )
+            .await;
             put(
                 &store,
                 "demo/apps/acme/shop/current",

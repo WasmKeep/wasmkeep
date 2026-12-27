@@ -151,6 +151,7 @@ pub(super) struct ActorState {
     pub(super) uncounted_here: Option<u64>,
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     pub(super) app_labels: Arc<str>,
+    pub(super) usage: Arc<crate::metrics::usage::Usage>,
     /// Its app, `tenant/app`, for log lines (ADR 0038, section 9).
     pub(super) app_name: Arc<str>,
     pub(super) class: Arc<ActorClass>,
@@ -2472,7 +2473,7 @@ impl ActorState {
             let mut host = ActorHost::new(
                 db,
                 Arc::clone(&self.sockets),
-                crate::egress::EgressHooks::new(Arc::clone(&self.egress)),
+                crate::egress::EgressHooks::new(Arc::clone(&self.egress)).with_usage(&self.usage),
             );
             host.replica = self.replica().cloned();
             host.deleter = Some((self.storage.clone(), self.address.clone()));
@@ -2496,7 +2497,11 @@ impl ActorState {
                 .cluster
                 .as_ref()
                 .map(|c| (Arc::clone(c), self.address.clone()));
-            let (mut store, meter) = self.runtime.new_metered_async_store(host);
+            let (mut store, meter) = self.runtime.new_counted_async_store(
+                host,
+                self.runtime.cpu_budget(),
+                Arc::clone(&self.usage.actor_ns),
+            );
             let started = std::time::Instant::now();
             // Instantiation executes guest start functions, which can wait on
             // host I/O just like an event. Keep both the wall and ownership

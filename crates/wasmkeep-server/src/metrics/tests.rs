@@ -1107,3 +1107,156 @@ fn witness_starts_and_round_trips_are_counted() {
         ) > seals
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn live_usage_on_the_page_keeps_two_apps_apart() {
+    use http_body_util::{BodyExt, Full};
+    use wasmkeep_runtime::{ActorAddress, MailboxConfig, Mailboxes};
+
+    let apps = ["shop", "blog"].map(|app| Identity {
+        app: app.into(),
+        ..shop()
+    });
+    let page = || render_with(&METRICS, Gauges::default(), &apps);
+    let fresh = page();
+    for name in [
+        "requests",
+        "sql_seconds",
+        "guest_seconds",
+        "resident_actor_seconds",
+        "bucket_requests",
+        "bytes",
+    ] {
+        assert!(fresh.contains(&format!("# TYPE wasmkeep_app_{name}_total counter\n")));
+    }
+    let a = usage::usage("acme", "shop");
+    let b = usage::usage("acme", "blog");
+    let mail = Mailboxes::new(MailboxConfig::default(), |_| async { Ok(()) });
+    mail.count_residence(Arc::clone(&a.residence));
+    mail.submit(&ActorAddress::new("acme", "c", "one").unwrap(), |_| {
+        Box::pin(async {})
+    })
+    .await
+    .unwrap();
+    tokio::time::advance(Duration::from_millis(750)).await;
+
+    for _ in 0..3 {
+        inc(&a.requests);
+        a.actor_ns.fetch_add(2_000_000, Ordering::Relaxed);
+        a.front_ns.fetch_add(3_000_000, Ordering::Relaxed);
+        a.sql_ns.fetch_add(4_000_000, Ordering::Relaxed);
+    }
+    inc(&b.requests);
+    for (n, traffic) in [
+        (1, &a.client),
+        (3, &a.service),
+        (5, &a.connector),
+        (7, &a.bucket.bytes),
+    ] {
+        for (size, counter) in [(n, &traffic.sent), (n + 1, &traffic.received)] {
+            let body = Full::new(bytes::Bytes::from(vec![0; size]));
+            let counted = usage::CountBody::new(body, Some(Arc::clone(counter)));
+            assert_eq!(
+                http_body::Body::size_hint(&counted).exact(),
+                Some(size as u64)
+            );
+            assert_eq!(counted.collect().await.unwrap().to_bytes().len(), size);
+        }
+    }
+    let page = page();
+    for (app, scale) in [("shop", 1.0), ("blog", 0.0)] {
+        let check = |metric: &str, labels: &str, expected: f64| {
+            let series =
+                format!("wasmkeep_app_{metric}_total{{tenant=\"acme\",app=\"{app}\"{labels}}}");
+            assert_eq!(series_value(&fresh, &series), 0.0);
+            assert_eq!(series_value(&page, &series), expected, "{series}");
+            assert_eq!(page.matches(&format!("\n{series} ")).count(), 1);
+        };
+        check("requests", "", if app == "shop" { 3.0 } else { 1.0 });
+        check("guest_seconds", ",kind=\"actor\"", 0.006 * scale);
+        check("guest_seconds", ",kind=\"front\"", 0.009 * scale);
+        check("sql_seconds", "", 0.012 * scale);
+        check("resident_actor_seconds", "", 0.75 * scale);
+        for (peer, n) in [
+            ("client", 1.),
+            ("service", 3.),
+            ("connector", 5.),
+            ("bucket", 7.),
+        ] {
+            for (direction, value) in [("sent", n), ("received", n + 1.)] {
+                check(
+                    "bytes",
+                    &format!(",peer=\"{peer}\",direction=\"{direction}\""),
+                    value * scale,
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn bucket_usage_counts_each_operation_under_the_exact_app_root() {
+    use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
+    let raw: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // The operator's prefix can itself contain a root name.
+    let store = |app| crate::counted_store::for_app(Arc::clone(&raw), "p/state", "acme", app);
+    let a = store("shop");
+    let b = store("shop2");
+    let reference = crate::apps::AppRef::new(Arc::clone(&raw), "p/state", "acme", "shop");
+    reference.state_keys().glance().await.unwrap();
+    let nested = crate::counted_store::nested(Arc::clone(&a));
+    let key = Path::from("p/state/state/acme/shop/actors/c/a");
+    let copy = Path::from("p/state/apps/acme/shop/file");
+    let moved = Path::from("p/state/formats/acme/shop/floor");
+    nested.put(&key, "abcdef".into()).await.unwrap();
+    a.head(&key).await.unwrap();
+    drop(a.get(&key).await.unwrap());
+    assert_eq!(nested.get_range(&key, 2..5).await.unwrap(), "cde");
+    a.get_ranges(&key, &[0..1, 3..5]).await.unwrap();
+    a.copy(&key, &copy).await.unwrap();
+    a.rename(&copy, &moved).await.unwrap();
+    a.delete(&moved).await.unwrap();
+    let mut upload = a.put_multipart(&copy).await.unwrap();
+    upload.put_part("gh".into()).await.unwrap();
+    upload.put_part("ij".into()).await.unwrap();
+    upload.complete().await.unwrap();
+    a.list_with_delimiter(Some(&Path::from("p/state/apps/acme/shop")))
+        .await
+        .unwrap();
+    let other = Path::from("p/state/apps/acme/shop2/file");
+    b.put(&other, "xyz".into()).await.unwrap();
+    b.get(&other).await.unwrap().bytes().await.unwrap();
+    a.head(&other).await.unwrap();
+    let shared = Path::from("p/state/nodes/a");
+    a.put(&shared, "node".into()).await.unwrap();
+    b.get(&shared).await.unwrap().bytes().await.unwrap();
+    drop(b.list(None));
+    assert!(
+        b.get(&Path::from("state/acme/shop2/wrong-prefix"))
+            .await
+            .is_err()
+    );
+    let ids = ["shop", "shop2"].map(|app| Identity {
+        app: app.into(),
+        ..shop()
+    });
+    let page = render_with(&METRICS, Gauges::default(), &ids);
+    for (tenant, app, calls, bytes) in [
+        ("acme", "shop", [4, 1, 1, 1, 1, 1, 1, 1], [10, 6]),
+        ("acme", "shop2", [1, 0, 1, 0, 0, 0, 0, 0], [3, 3]),
+        ("", "unattributed", [2, 1, 1, 0, 1, 0, 0, 0], [4, 4]),
+    ] {
+        let labels = format!("tenant=\"{tenant}\",app=\"{app}\"");
+        for (op, count) in BUCKET_OPERATIONS.iter().zip(calls) {
+            let series =
+                format!("wasmkeep_app_bucket_requests_total{{{labels},operation=\"{op}\"}}");
+            assert_eq!(series_value(&page, &series), f64::from(count), "{series}");
+        }
+        for (direction, n) in ["sent", "received"].into_iter().zip(bytes) {
+            let series = format!(
+                "wasmkeep_app_bytes_total{{{labels},peer=\"bucket\",direction=\"{direction}\"}}"
+            );
+            assert_eq!(series_value(&page, &series), f64::from(n), "{series}");
+        }
+    }
+}
