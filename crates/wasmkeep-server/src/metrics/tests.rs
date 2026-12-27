@@ -411,14 +411,34 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(exprs.matches("- alert: ").count(), 12, "{exprs}");
-    // A fresh node's page: the rules' series are there from the start,
-    // except those keyed by class, which a class's first event adds.
+    assert_eq!(exprs.matches("- alert: ").count(), 20, "{exprs}");
+    let cases = include_str!("../../../../deploy/prometheus/alerts.test.yml");
+    for name in exprs
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("- alert: "))
+    {
+        assert!(
+            cases
+                .lines()
+                .any(|line| line.trim().strip_prefix("- alertname: ") == Some(name)),
+            "missing promtool case for {name}"
+        );
+    }
+    // Use a private registry for the series absent on a fresh node.
     let m = Metrics::seeded();
-    inc(&m
-        .events
-        .get(&[("class", "c"), ("kind", "request"), ("outcome", "failed")]));
-    let page = render_with(&m, Gauges::default(), &[Identity::default()]);
+    let id = shop();
+    let app = id.app_labels();
+    inc(&m.events.get_in(
+        &app,
+        &[("class", "c"), ("kind", "request"), ("outcome", "failed")],
+    ));
+    m.state_keys_denied.get_in(&app, &[]);
+    m.reseal_actors.get_in(&app, &[("state", "stuck")]);
+    m.connect_pool_connections
+        .get_in(&app, &[("binding", "main"), ("state", "in_use")]);
+    m.connect_pool_claim
+        .get_in(&app, &[("binding", "main"), ("state", "confirmed")]);
+    let page = render_with(&m, Gauges::default(), &[id]);
     let mut names = std::collections::BTreeSet::new();
     let mut rest = exprs.as_str();
     while let Some(at) = rest.find("wasmkeep_") {
@@ -441,6 +461,40 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         );
     }
     for (metric, label) in [
+        ("wasmkeep_not_ready", "reason=\"disk almost full\""),
+        (
+            "wasmkeep_not_ready",
+            "reason=\"bucket unreachable (node lease not renewed)\"",
+        ),
+        ("wasmkeep_not_ready", "reason=\"this node holds no lease\""),
+        (
+            "wasmkeep_not_ready",
+            "reason=\"cannot apply the deployed version\"",
+        ),
+        (
+            "wasmkeep_not_ready",
+            "reason=\"cannot open the app's secrets\"",
+        ),
+        (
+            "wasmkeep_not_ready",
+            "reason=\"cannot serve the app's encrypted state\"",
+        ),
+        ("wasmkeep_durable_write_seconds_bucket", "le=\""),
+        ("wasmkeep_app_up", "tenant=\"acme\",app=\"shop\""),
+        ("wasmkeep_info", "tenant=\"acme\",app=\"shop\",node=\"n1\""),
+        ("wasmkeep_state_keys_denied", "tenant=\"acme\",app=\"shop\""),
+        (
+            "wasmkeep_reseal_actors",
+            "tenant=\"acme\",app=\"shop\",state=\"stuck\"",
+        ),
+        (
+            "wasmkeep_connect_pool_connections",
+            "tenant=\"acme\",app=\"shop\",binding=\"main\",state=\"in_use\"",
+        ),
+        (
+            "wasmkeep_connect_pool_claim",
+            "tenant=\"acme\",app=\"shop\",binding=\"main\",state=\"confirmed\"",
+        ),
         ("wasmkeep_events_total", "outcome=\"failed\""),
         ("wasmkeep_events_total", "class=\""),
         ("wasmkeep_bucket_requests_total", "status=\"error\""),
