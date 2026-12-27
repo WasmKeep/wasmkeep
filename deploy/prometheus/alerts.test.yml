@@ -1,0 +1,429 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+tests:
+  # A clean drain releases actors. No peer has to fence or take over.
+  # Two missed scrapes each, starting at 1m, 1m30s and 2m. The new
+  # versions start with fresh counters and briefly refuse requests.
+  - name: Three nodes upgrade in turn
+    interval: 15s
+    input_series:
+      - series: up{job="wasmkeep",instance="a"}
+        values: '1x3 0 0 1x74'
+      - series: wasmkeep_info{job="wasmkeep",instance="a",tenant="acme",app="shop",node="a",version="1"}
+        values: '1x3 stale'
+      - series: wasmkeep_info{job="wasmkeep",instance="a",tenant="acme",app="shop",node="a",version="2"}
+        values: '_x6 1x74'
+      - series: wasmkeep_ready{job="wasmkeep",instance="a"}
+        values: '1x3 stale _ 0 1x74'
+      - series: wasmkeep_app_up{job="wasmkeep",instance="a",tenant="acme",app="shop"}
+        values: '1x3 stale _ 0 1x74'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="a",reason="disk almost full"}
+        values: '0x3 stale _ 0x74'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="a",reason="bucket unreachable (node lease not renewed)"}
+        values: '0x3 stale _ 1 0x74'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="a",reason="cannot apply the deployed version"}
+        values: '0x3 stale _ 0x74'
+      - series: wasmkeep_node_lease_failures_total{job="wasmkeep",instance="a"}
+        values: '2x3 stale _ 0x74'
+      - series: wasmkeep_node_fences_total{job="wasmkeep",instance="a"}
+        values: '2x3 stale _ 0x74'
+      - series: wasmkeep_failovers_total{job="wasmkeep",instance="a"}
+        values: '2x3 stale _ 0x74'
+      - series: wasmkeep_failover_waits_total{job="wasmkeep",instance="a",kind="request",outcome="expired"}
+        values: '2x3 stale _ 0x74'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="a",le="0.1"}
+        values: '8x3 stale _ 0+1x74'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="a",le="5"}
+        values: '8x3 stale _ 0+1x74'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="a",le="+Inf"}
+        values: '8x3 stale _ 0+1x74'
+      - series: wasmkeep_events_total{job="wasmkeep",instance="a",tenant="acme",app="shop",class="room",kind="request",outcome="failed"}
+        values: '2x3 stale _ 0x74'
+      - series: wasmkeep_events_total{job="wasmkeep",instance="a",tenant="acme",app="shop",class="room",kind="request",outcome="ok"}
+        values: '2x3 stale _ 0+1x74'
+      - series: wasmkeep_bucket_requests_total{job="wasmkeep",instance="a",operation="put",family="wal",status="error"}
+        values: '2x3 stale _ 0x74'
+      - series: wasmkeep_admission_refused_total{job="wasmkeep",instance="a",reason="capacity"}
+        values: '2x3 stale _ 0x74'
+      - series: wasmkeep_admission_refused_total{job="wasmkeep",instance="a",reason="unavailable"}
+        values: '2x3 stale _ 0 1x74'
+      - series: wasmkeep_witness_owed_oldest_seconds{job="wasmkeep",instance="a"}
+        values: '0x3 stale _ 0x74'
+      - series: wasmkeep_reseal_actors{job="wasmkeep",instance="a",tenant="acme",app="shop",state="stuck"}
+        values: '0x3 stale _ 0x74'
+      - series: wasmkeep_state_keys_denied{job="wasmkeep",instance="a",tenant="acme",app="shop"}
+        values: '0x3 stale _ 0x74'
+      - series: wasmkeep_connect_pool_connections{job="wasmkeep",instance="a",tenant="acme",app="shop",binding="main",state="in_use"}
+        values: '1x3 stale _ 2 1x74'
+      - series: wasmkeep_connect_pool_claim{job="wasmkeep",instance="a",tenant="acme",app="shop",binding="main",state="confirmed"}
+        values: '2x3 stale _ 2x74'
+      - series: up{job="wasmkeep",instance="b"}
+        values: '1x5 0 0 1x72'
+      - series: wasmkeep_info{job="wasmkeep",instance="b",tenant="acme",app="shop",node="b",version="1"}
+        values: '1x5 stale'
+      - series: wasmkeep_info{job="wasmkeep",instance="b",tenant="acme",app="shop",node="b",version="2"}
+        values: '_x8 1x72'
+      - series: wasmkeep_ready{job="wasmkeep",instance="b"}
+        values: '1x5 stale _ 0 1x72'
+      - series: wasmkeep_app_up{job="wasmkeep",instance="b",tenant="acme",app="shop"}
+        values: '1x5 stale _ 0 1x72'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="b",reason="disk almost full"}
+        values: '0x5 stale _ 0x72'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="b",reason="bucket unreachable (node lease not renewed)"}
+        values: '0x5 stale _ 1 0x72'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="b",reason="cannot apply the deployed version"}
+        values: '0x5 stale _ 0x72'
+      - series: wasmkeep_node_lease_failures_total{job="wasmkeep",instance="b"}
+        values: '2x5 stale _ 0x72'
+      - series: wasmkeep_node_fences_total{job="wasmkeep",instance="b"}
+        values: '2x5 stale _ 0x72'
+      - series: wasmkeep_failovers_total{job="wasmkeep",instance="b"}
+        values: '2x5 stale _ 0x72'
+      - series: wasmkeep_failover_waits_total{job="wasmkeep",instance="b",kind="request",outcome="expired"}
+        values: '2x5 stale _ 0x72'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="b",le="0.1"}
+        values: '8x5 stale _ 0+1x72'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="b",le="5"}
+        values: '8x5 stale _ 0+1x72'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="b",le="+Inf"}
+        values: '8x5 stale _ 0+1x72'
+      - series: wasmkeep_events_total{job="wasmkeep",instance="b",tenant="acme",app="shop",class="room",kind="request",outcome="failed"}
+        values: '2x5 stale _ 0x72'
+      - series: wasmkeep_events_total{job="wasmkeep",instance="b",tenant="acme",app="shop",class="room",kind="request",outcome="ok"}
+        values: '2x5 stale _ 0+1x72'
+      - series: wasmkeep_bucket_requests_total{job="wasmkeep",instance="b",operation="put",family="wal",status="error"}
+        values: '2x5 stale _ 0x72'
+      - series: wasmkeep_admission_refused_total{job="wasmkeep",instance="b",reason="capacity"}
+        values: '2x5 stale _ 0x72'
+      - series: wasmkeep_admission_refused_total{job="wasmkeep",instance="b",reason="unavailable"}
+        values: '2x5 stale _ 0 1x72'
+      - series: wasmkeep_witness_owed_oldest_seconds{job="wasmkeep",instance="b"}
+        values: '0x5 stale _ 0x72'
+      - series: wasmkeep_reseal_actors{job="wasmkeep",instance="b",tenant="acme",app="shop",state="stuck"}
+        values: '0x5 stale _ 0x72'
+      - series: wasmkeep_state_keys_denied{job="wasmkeep",instance="b",tenant="acme",app="shop"}
+        values: '0x5 stale _ 0x72'
+      - series: wasmkeep_connect_pool_connections{job="wasmkeep",instance="b",tenant="acme",app="shop",binding="main",state="in_use"}
+        values: '1x5 stale _ 2 1x72'
+      - series: wasmkeep_connect_pool_claim{job="wasmkeep",instance="b",tenant="acme",app="shop",binding="main",state="confirmed"}
+        values: '2x5 stale _ 2x72'
+      - series: up{job="wasmkeep",instance="c"}
+        values: '1x7 0 0 1x70'
+      - series: wasmkeep_info{job="wasmkeep",instance="c",tenant="acme",app="shop",node="c",version="1"}
+        values: '1x7 stale'
+      - series: wasmkeep_info{job="wasmkeep",instance="c",tenant="acme",app="shop",node="c",version="2"}
+        values: '_x10 1x70'
+      - series: wasmkeep_ready{job="wasmkeep",instance="c"}
+        values: '1x7 stale _ 0 1x70'
+      - series: wasmkeep_app_up{job="wasmkeep",instance="c",tenant="acme",app="shop"}
+        values: '1x7 stale _ 0 1x70'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="c",reason="disk almost full"}
+        values: '0x7 stale _ 0x70'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="c",reason="bucket unreachable (node lease not renewed)"}
+        values: '0x7 stale _ 1 0x70'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="c",reason="cannot apply the deployed version"}
+        values: '0x7 stale _ 0x70'
+      - series: wasmkeep_node_lease_failures_total{job="wasmkeep",instance="c"}
+        values: '2x7 stale _ 0x70'
+      - series: wasmkeep_node_fences_total{job="wasmkeep",instance="c"}
+        values: '2x7 stale _ 0x70'
+      - series: wasmkeep_failovers_total{job="wasmkeep",instance="c"}
+        values: '2x7 stale _ 0x70'
+      - series: wasmkeep_failover_waits_total{job="wasmkeep",instance="c",kind="request",outcome="expired"}
+        values: '2x7 stale _ 0x70'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="c",le="0.1"}
+        values: '8x7 stale _ 0+1x70'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="c",le="5"}
+        values: '8x7 stale _ 0+1x70'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="c",le="+Inf"}
+        values: '8x7 stale _ 0+1x70'
+      - series: wasmkeep_events_total{job="wasmkeep",instance="c",tenant="acme",app="shop",class="room",kind="request",outcome="failed"}
+        values: '2x7 stale _ 0x70'
+      - series: wasmkeep_events_total{job="wasmkeep",instance="c",tenant="acme",app="shop",class="room",kind="request",outcome="ok"}
+        values: '2x7 stale _ 0+1x70'
+      - series: wasmkeep_bucket_requests_total{job="wasmkeep",instance="c",operation="put",family="wal",status="error"}
+        values: '2x7 stale _ 0x70'
+      - series: wasmkeep_admission_refused_total{job="wasmkeep",instance="c",reason="capacity"}
+        values: '2x7 stale _ 0x70'
+      - series: wasmkeep_admission_refused_total{job="wasmkeep",instance="c",reason="unavailable"}
+        values: '2x7 stale _ 0 1x70'
+      - series: wasmkeep_witness_owed_oldest_seconds{job="wasmkeep",instance="c"}
+        values: '0x7 stale _ 0x70'
+      - series: wasmkeep_reseal_actors{job="wasmkeep",instance="c",tenant="acme",app="shop",state="stuck"}
+        values: '0x7 stale _ 0x70'
+      - series: wasmkeep_state_keys_denied{job="wasmkeep",instance="c",tenant="acme",app="shop"}
+        values: '0x7 stale _ 0x70'
+      - series: wasmkeep_connect_pool_connections{job="wasmkeep",instance="c",tenant="acme",app="shop",binding="main",state="in_use"}
+        values: '1x7 stale _ 2 1x70'
+      - series: wasmkeep_connect_pool_claim{job="wasmkeep",instance="c",tenant="acme",app="shop",binding="main",state="confirmed"}
+        values: '2x7 stale _ 2x70'
+    # Check every evaluation, including the full wait for unavailable.
+    promql_expr_test:
+      - expr: count_over_time(ALERTS{alertstate="firing"}[21m])
+        eval_time: 20m
+        exp_samples: []
+
+  # Independent failures start at 30s. Gauges recover at 21m.
+  # At 37m even the last counter change has left the 15m windows.
+  - name: Failures and recovery
+    interval: 30s
+    input_series:
+      - series: wasmkeep_node_lease_failures_total{job="wasmkeep",instance="a"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_node_fences_total{job="wasmkeep",instance="a"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_failovers_total{job="wasmkeep",instance="a"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="a",le="0.1"}
+        values: '0x74'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="a",le="5"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_durable_write_seconds_bucket{job="wasmkeep",instance="a",le="+Inf"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_events_total{job="wasmkeep",instance="a",tenant="acme",app="shop",class="room",kind="request",outcome="failed"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_ready{job="wasmkeep",instance="a"}
+        values: '1 0x40 1x32'
+      - series: wasmkeep_app_up{job="wasmkeep",instance="b",tenant="acme",app="shop"}
+        values: '1 0x40 1x32'
+      - series: wasmkeep_bucket_requests_total{job="wasmkeep",instance="a",operation="put",family="wal",status="error"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_failover_waits_total{job="wasmkeep",instance="a",kind="request",outcome="expired"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_admission_refused_total{job="wasmkeep",instance="a",reason="capacity"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_admission_refused_total{job="wasmkeep",instance="a",reason="unavailable"}
+        values: '0+1x41 41x32'
+      - series: wasmkeep_witness_owed_oldest_seconds{job="wasmkeep",instance="a"}
+        values: '600 601+30x40 0x32'
+      - series: wasmkeep_reseal_actors{job="wasmkeep",instance="a",tenant="acme",app="shop",state="stuck"}
+        values: '0 1x40 0x32'
+      - series: wasmkeep_state_keys_denied{job="wasmkeep",instance="keys",tenant="acme",app="shop"}
+        values: '0 1x40 0x32'
+      - series: wasmkeep_ready{job="wasmkeep",instance="disk"}
+        values: '1 0x40 1x32'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="disk",reason="disk almost full"}
+        values: '0 1x40 0x32'
+      - series: wasmkeep_ready{job="wasmkeep",instance="lease"}
+        values: '1 0x40 1x32'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="lease",reason="bucket unreachable (node lease not renewed)"}
+        values: '0 1x40 0x32'
+      - series: wasmkeep_ready{job="wasmkeep",instance="start"}
+        values: '1 0x40 1x32'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="start",reason="this node holds no lease"}
+        values: '0 1x40 0x32'
+      - series: wasmkeep_ready{job="wasmkeep",instance="version"}
+        values: '1 0x40 1x32'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="version",reason="cannot apply the deployed version"}
+        values: '0 1x40 0x32'
+      - series: wasmkeep_ready{job="wasmkeep",instance="secrets"}
+        values: '1 0x40 1x32'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="secrets",reason="cannot open the app's secrets"}
+        values: '0 1x40 0x32'
+      - series: wasmkeep_ready{job="wasmkeep",instance="encrypted"}
+        values: '1 0x40 1x32'
+      - series: wasmkeep_not_ready{job="wasmkeep",instance="encrypted",reason="cannot serve the app's encrypted state"}
+        values: '0 1x40 0x32'
+      - series: wasmkeep_state_keys_denied{job="wasmkeep",instance="encrypted",tenant="acme",app="shop"}
+        values: '0 1x40 0x32'
+      - series: wasmkeep_info{job="wasmkeep",instance="one",tenant="acme",app="shop",node="one",version="1"}
+        values: '1x74'
+      # One node on purpose: it never had a peer.
+      - series: wasmkeep_info{job="wasmkeep",instance="solo",tenant="acme",app="solo",node="solo",version="1"}
+        values: '1x74'
+      - series: wasmkeep_info{job="wasmkeep",instance="two",tenant="acme",app="shop",node="two",version="1"}
+        values: '1 stale _x40 1x32'
+      - series: wasmkeep_connect_pool_connections{job="wasmkeep",instance="a",tenant="acme",app="shop",binding="main",state="in_use"}
+        values: '1 2x40 1x32'
+      - series: wasmkeep_connect_pool_claim{job="wasmkeep",instance="a",tenant="acme",app="shop",binding="main",state="confirmed"}
+        values: '2x74'
+      - series: up{job="wasmkeep",instance="down"}
+        values: '1 0x40 1x32'
+    alert_rule_test:
+      - alertname: WasmKeepNodeLeaseWriteFailing
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "a", "severity": "warning"}
+            exp_annotations:
+              summary: "a failed to write its node lease"
+              description: "A write of the node's lease (its heartbeat) failed or timed out. Two failures in a row and the lease runs out: the node reports not ready and drops every actor it holds. Look at the bucket's errors and latency from this node."
+      - alertname: WasmKeepNodeFenced
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "a", "severity": "warning"}
+            exp_annotations:
+              summary: "a fenced another node"
+              description: "This node fenced a node that had stopped renewing its lease: that node crashed or was cut off from the bucket. Expected when a node was lost or killed; otherwise find out which node stopped, and why."
+      - alertname: WasmKeepDurableWritesSlow
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"instance": "a", "severity": "warning"}
+            exp_annotations:
+              summary: "Durable writes are slow on a"
+              description: "The 99th percentile of exec-durable, until the write is in the bucket, has been above 1 s for 5 minutes: the bucket is slow as actors feel it."
+      - alertname: WasmKeepEventsFailing
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"class": "room", "severity": "warning"}
+            exp_annotations:
+              summary: "More than 1% of the events of class room fail"
+              description: "Events of this class trapped, were stopped by the host or returned an error, for more than 1% of all its events over 5 minutes. The nodes' logs name the actors and the errors."
+      - alertname: WasmKeepNodeNotReady
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "a", "severity": "critical"}
+            exp_annotations:
+              summary: "a has not been ready for 2 minutes"
+              description: "/_wasmkeep/ready answers 503 on this node, so a load balancer sends it no traffic. The wasmkeep_not_ready series at 1 of the same instance carries the reason."
+          - exp_labels: {"job": "wasmkeep", "instance": "disk", "severity": "critical"}
+            exp_annotations:
+              summary: "disk has not been ready for 2 minutes"
+              description: "/_wasmkeep/ready answers 503 on this node, so a load balancer sends it no traffic. The wasmkeep_not_ready series at 1 of the same instance carries the reason."
+          - exp_labels: {"job": "wasmkeep", "instance": "lease", "severity": "critical"}
+            exp_annotations:
+              summary: "lease has not been ready for 2 minutes"
+              description: "/_wasmkeep/ready answers 503 on this node, so a load balancer sends it no traffic. The wasmkeep_not_ready series at 1 of the same instance carries the reason."
+          - exp_labels: {"job": "wasmkeep", "instance": "start", "severity": "critical"}
+            exp_annotations:
+              summary: "start has not been ready for 2 minutes"
+              description: "/_wasmkeep/ready answers 503 on this node, so a load balancer sends it no traffic. The wasmkeep_not_ready series at 1 of the same instance carries the reason."
+          - exp_labels: {"job": "wasmkeep", "instance": "version", "severity": "critical"}
+            exp_annotations:
+              summary: "version has not been ready for 2 minutes"
+              description: "/_wasmkeep/ready answers 503 on this node, so a load balancer sends it no traffic. The wasmkeep_not_ready series at 1 of the same instance carries the reason."
+          - exp_labels: {"job": "wasmkeep", "instance": "secrets", "severity": "critical"}
+            exp_annotations:
+              summary: "secrets has not been ready for 2 minutes"
+              description: "/_wasmkeep/ready answers 503 on this node, so a load balancer sends it no traffic. The wasmkeep_not_ready series at 1 of the same instance carries the reason."
+          - exp_labels: {"job": "wasmkeep", "instance": "encrypted", "severity": "critical"}
+            exp_annotations:
+              summary: "encrypted has not been ready for 2 minutes"
+              description: "/_wasmkeep/ready answers 503 on this node, so a load balancer sends it no traffic. The wasmkeep_not_ready series at 1 of the same instance carries the reason."
+      - alertname: WasmKeepAppDown
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "b", "tenant": "acme", "app": "shop", "severity": "critical"}
+            exp_annotations:
+              summary: "acme/shop does not run on b"
+              description: "The node was given this app and serves the others without it: its start fails, and is tried again at most a minute apart. The node's log says why (\"the app's runtime did not start\"). An app deleted on purpose stays at 0 until its entry leaves the node file."
+      - alertname: WasmKeepBucketErrors
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"instance": "a", "severity": "warning"}
+            exp_annotations:
+              summary: "a gets errors from the bucket"
+              description: "At least one request to the bucket failed in every 5-minute window for 5 minutes (two errors a few minutes apart are enough): unreachable, refused credentials, throttling or a server error. The statuses not_found and precondition are routine and are not counted here."
+      - alertname: WasmKeepFailover
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "a", "severity": "warning"}
+            exp_annotations:
+              summary: "a took over actors from another node"
+              description: "This node took actors whose node was fenced, or stopped without releasing them. Expected when a node was lost or killed; otherwise find out which node stopped, and why."
+      - alertname: WasmKeepFailoverWaitsFailed
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"instance": "a", "outcome": "expired", "severity": "warning"}
+            exp_annotations:
+              summary: "a answered 503 to requests kept for a takeover (expired)"
+              description: "Requests for an actor whose node was dead or stopping got a 503 from this node. expired: the wait ran out before the actor was taken over (the wait is shorter than the takeover, or no node could fence the dead one). over_cap: the node already kept as many requests as it may, and answered at once."
+      - alertname: WasmKeepAdmissionRefused
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"instance": "a", "reason": "capacity", "severity": "warning"}
+            exp_annotations:
+              summary: "a refuses requests before they run (capacity)"
+              description: "Requests, WebSocket upgrades or actor calls were refused in every 5-minute window for 5 minutes. capacity: more actors awake at once than the node holds; overloaded: an actor's queue is full; wrong_app: nodes of two apps on one cluster port, or a front door sending one app's traffic to another app's nodes. access (the classes' own rules) is not counted here."
+      - alertname: WasmKeepAdmissionUnavailable
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"instance": "a", "severity": "warning"}
+            exp_annotations:
+              summary: "a cannot run actors it is asked for"
+              description: "Refusals with reason unavailable (503) in every 5-minute window for 15 minutes: a required value not set, the deployed version or the app's secrets not applied, or the bucket not answering for the actors' ownership. A few while nodes catch up with a deploy or a secrets change are expected; this long, the node is stuck. Its logs and cluster status say which."
+      - alertname: WasmKeepWitnessOwed
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "a", "severity": "critical"}
+            exp_annotations:
+              summary: "Writes on a have waited over ten minutes for the bucket"
+              description: "The witness still holds acknowledged writes that have not reached the bucket. Losing this disk could lose those writes. Keep the data directory intact and check the node log for the failed retries."
+      - alertname: WasmKeepResealStuck
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "a", "tenant": "acme", "app": "shop", "state": "stuck", "severity": "warning"}
+            exp_annotations:
+              summary: "History sealing is stuck for acme/shop on a"
+              description: "The node has been unable to seal old actor history for ten minutes. Some data may still be in plain text or need the old key to restore. Look up the stuck actors and the first error in the node log."
+      - alertname: WasmKeepStateKeysDenied
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "keys", "tenant": "acme", "app": "shop", "severity": "warning"}
+            exp_annotations:
+              summary: "State key reads denied for acme/shop on keys"
+              description: "The bucket denied access to the app's state keys. This node cannot check whether the app uses encryption and may refuse it. Check GET and LIST permissions on formats/acme/shop/state-keys/."
+      - alertname: WasmKeepDiskAlmostFull
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "disk", "reason": "disk almost full", "severity": "critical"}
+            exp_annotations:
+              summary: "The data disk is almost full on disk"
+              description: "The data disk is below the free space limit. The node is out of service and writes may run out of space. Check the volume holding --data-dir and expand it without deleting actor or witness files."
+      - alertname: WasmKeepLeaseLost
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "lease", "reason": "bucket unreachable (node lease not renewed)", "severity": "critical"}
+            exp_annotations:
+              summary: "lease has no valid node lease"
+              description: "The node has been without a valid lease for two minutes. It cannot hold actors and callers may get a 503 until peers take over. Check lease writes to the bucket from this node."
+          - exp_labels: {"job": "wasmkeep", "instance": "start", "reason": "this node holds no lease", "severity": "critical"}
+            exp_annotations:
+              summary: "start has no valid node lease"
+              description: "The node has been without a valid lease for two minutes. It cannot hold actors and callers may get a 503 until peers take over. Check lease writes to the bucket from this node."
+      - alertname: WasmKeepNodeAlone
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "tenant": "acme", "app": "shop", "severity": "warning"}
+            exp_annotations:
+              summary: "Only one node is visible for acme/shop"
+              description: "Prometheus has seen only one node id for this app for ten minutes, and more within the last day. If its peers are down, nobody can take over if it stops. Check the scrape targets and compare them with cluster status."
+      - alertname: WasmKeepAppRefused
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "version", "reason": "cannot apply the deployed version", "severity": "critical"}
+            exp_annotations:
+              summary: "version refuses an app: cannot apply the deployed version"
+              description: "A running app cannot accept events on this node. Requests may return 503 until another node takes over. Check the node log for the app name and the failed version or missing key."
+          - exp_labels: {"job": "wasmkeep", "instance": "secrets", "reason": "cannot open the app's secrets", "severity": "critical"}
+            exp_annotations:
+              summary: "secrets refuses an app: cannot open the app's secrets"
+              description: "A running app cannot accept events on this node. Requests may return 503 until another node takes over. Check the node log for the app name and the failed version or missing key."
+          - exp_labels: {"job": "wasmkeep", "instance": "encrypted", "reason": "cannot serve the app's encrypted state", "severity": "critical"}
+            exp_annotations:
+              summary: "encrypted refuses an app: cannot serve the app's encrypted state"
+              description: "A running app cannot accept events on this node. Requests may return 503 until another node takes over. Check the node log for the app name and the failed version or missing key."
+      - alertname: WasmKeepPoolFull
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "a", "tenant": "acme", "app": "shop", "binding": "main", "severity": "warning"}
+            exp_annotations:
+              summary: "Pool main is full for acme/shop on a"
+              description: "All connections in this node's share have been busy for five minutes. Calls to the database may wait or time out. Check for long transactions and blocked queries on this binding."
+      - alertname: WasmKeepNodeDown
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "down", "severity": "critical"}
+            exp_annotations:
+              summary: "Prometheus cannot scrape down"
+              description: "The node's metrics page has not answered for 1 minute: the process is down, or the metrics listener is unreachable. The other alerts say nothing about a node that is not scraped."
+    # The range query above must see even alerts which have cleared.
+    promql_expr_test:
+      - expr: count(count_over_time(ALERTS{alertstate="firing"}[38m]))
+        eval_time: 37m
+        exp_samples:
+          - labels: '{}'
+            value: 29
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 37m
+        exp_samples: []

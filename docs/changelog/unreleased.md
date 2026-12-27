@@ -12,6 +12,11 @@
 
 ### Added
 
+- The [20 Prometheus alerts](../monitoring.md#alerts-worth-having) cover
+  writes waiting for the bucket, stuck history sealing, denied state keys,
+  low disk space, lost leases, missing peers, app refusals and full pools.
+  Tests check firing, recovery and a rolling upgrade of three nodes.
+
 - [Stream an HTTP answer](../reference/api.md#stream-an-answer) in all six
   SDKs. Read bytes or complete server-sent events in groups of up to
   200 ms. A failed read reports the kind, whether the request may have
