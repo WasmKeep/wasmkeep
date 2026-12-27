@@ -69,7 +69,8 @@ none on OVHcloud.
 
 For a role scoped to `prod/`, include `s3:PutObject` on
 `arn:aws:s3:::acme-wasmkeep/prod/usage/acme/shop/*` for a node of
-`acme/shop`. Any node can become the collector. Give collectors
+`acme/shop`. Any node can become the collector. If you use
+[WasmKeep cleanup](buckets.md#rules-of-the-bucket), give collectors
 `s3:DeleteObject` on `arn:aws:s3:::acme-wasmkeep/prod/usage/*` and
 `s3:ListBucket` on `arn:aws:s3:::acme-wasmkeep` with `s3:prefix` matching
 `prod/usage/*`. Readers need LIST and `s3:GetObject` on the selected usage

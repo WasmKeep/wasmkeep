@@ -340,7 +340,7 @@ expiry, for an app [finalized](deploy/upgrading-to-0.17.md) at 0.17 or later. St
 | File sweep records (`blob-sweeps/`), on the collecting node only | 1 LIST per minute, even with no records. With a record due, the app's record format is also read, once per lease epoch (1 GET, and the nodes' heartbeats if it is enabled) | +0.017 LIST/s on that node |
 | Hourly file epoch cleanup and usage count, on the collecting node only | With no files: 4 GETs (two fresh reads each of `recreated` and `restored`), 2 LISTs and 1 PUT | +0.0011 GET/s, +0.0006 LIST/s, +0.0003 PUT/s on that node; code-derived, outside the short measurement |
 | [Saved usage](monitoring.md#saved-app-usage) per active app and node | 1 PUT every 5 minutes, 12 per hour. A clean stop and retries of earlier days can add PUTs | +0.0033 PUT/s per app with work, including its regular bucket calls |
-| Usage cleanup, daily per process | 1 LIST of `nodes/` and 1 GET per node. The lowest live writer also lists `usage/` and sends at most 1,000 DELETEs | Outside the short measurement. A restart can repeat the pass |
+| Usage cleanup, daily per process | 1 LIST of `nodes/` and 1 GET per node. The lowest live writer also checks its heartbeat with HEAD, lists `usage/` and sends up to 1,000 DELETEs | Outside the short measurement. A restart or a full batch can repeat the pass |
 | Readiness and the node file | Readiness uses local state; the node file is read locally at start | 0 bucket GET/s |
 | Idle expiry, on one node, for an app whose classes expire | 2 LISTs (`owners/<class>/`, `alarms/`) every 10 minutes for a small app; at most 10 pages of `alarms/` and 10 pages of `owners/<class>/` per class per pass | 0.003 LIST/s on that node |
 

@@ -1,11 +1,18 @@
 use super::*;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     /// Read one app, even after deletion.
-    #[arg(long, value_name="T/A", value_parser=crate::parse_app, required_unless_present="all", conflicts_with="all")]
+    #[arg(
+        long,
+        value_name = "T/A",
+        value_parser = crate::parse_app,
+        allow_hyphen_values = true,
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
     app: Option<(String, String)>,
     /// Read every app with saved usage, including deleted apps.
     #[arg(long)]
@@ -61,20 +68,23 @@ fn stamp(at: i64) -> String {
         .unwrap_or_default()
 }
 
+fn checkpoints<'a>(records: impl Iterator<Item = &'a Record>) -> BTreeMap<i64, u32> {
+    let mut times = BTreeMap::new();
+    for record in records {
+        for &at in &record.samples {
+            let interval = times.entry(at).or_insert(record.interval);
+            *interval = (*interval).max(record.interval);
+        }
+    }
+    times
+}
+
 impl App {
     fn warnings(&mut self, app: &str, until: i64, warnings: &mut Vec<String>) {
-        let all: BTreeSet<_> = self
-            .nodes
-            .values()
-            .flatten()
-            .flat_map(|r| r.samples.iter().copied())
-            .collect();
+        let all = checkpoints(self.nodes.values().flatten());
         for (node, records) in &mut self.nodes {
-            records.sort_by_key(|r| r.start);
-            let times: BTreeSet<_> = records
-                .iter()
-                .flat_map(|r| r.samples.iter().copied())
-                .collect();
+            records.sort_by_key(|r| (r.start, r.samples.last().copied(), r.closed));
+            let times = checkpoints(records.iter());
             for (i, record) in records.iter().enumerate() {
                 if !record.closed {
                     let last = record.samples[record.samples.len() - 1];
@@ -97,18 +107,22 @@ impl App {
             }
             // A peer at either edge can be the only evidence of silence
             // before the first sample or after the last one.
-            let Some(&first) = all.first() else { continue };
-            let Some(&last) = all.last() else { continue };
-            let mut from = first;
-            for to in times.iter().copied().chain([last]) {
-                if to - from > 600
-                    && (!times.contains(&from)
-                        || !times.contains(&to)
+            let Some((&first, &initial)) = all.first_key_value() else {
+                continue;
+            };
+            let Some(last) = all.last_key_value() else {
+                continue;
+            };
+            let (mut from, mut interval) = (first, initial);
+            for (&to, &next) in times.iter().chain([last]) {
+                if to - from > 2 * i64::from(interval.max(next))
+                    && (!times.contains_key(&from)
+                        || !times.contains_key(&to)
                         || all.range(from + 1..to).next().is_some())
                 {
                     warnings.push(format!("{app} {node} silent while peers wrote from {} to {}. May be idle or absent", stamp(from), stamp(to)));
                 }
-                from = to;
+                (from, interval) = (to, next);
             }
         }
     }
@@ -140,7 +154,6 @@ pub(super) async fn read(
     let base = root(prefix);
     let mut folder = base.clone();
     if let Some((tenant, app)) = &args.app {
-        wasmkeep_runtime::ActorAddress::new(tenant, app, "usage")?;
         folder = folder.join(tenant.as_str()).join(app.as_str());
         if let Some(day) = &args.day {
             folder = folder.join(day.as_str());
@@ -148,28 +161,41 @@ pub(super) async fn read(
     }
     let mut apps = BTreeMap::<String, App>::new();
     let mut warnings = Vec::new();
-    let mut objects = store.list(Some(&folder));
-    while let Some(meta) = objects.try_next().await? {
-        let key = &meta.location;
-        let Some(e) = entry(&base, key) else {
-            warnings.push(format!("Unrecognised usage key {key:?}"));
-            continue;
+    let load = async |key: Key| {
+        let Some(e) = entry(&base, &key) else {
+            return Err(format!("Unrecognised usage key {key} was not counted"));
         };
         if !(first..after).contains(&e.day) {
-            continue;
+            return Ok(None);
         }
-        let body = crate::status::metadata(store, key)
+        let record = crate::status::metadata(store, &key)
             .await
-            .with_context(|| format!("reading {key}"))?;
-        let record = Record::decode(&body, e.day).with_context(|| format!("reading {key}"))?;
-        let app = apps.entry(format!("{}/{}", e.tenant, e.app)).or_default();
+            .and_then(|body| Record::decode(&body, e.day))
+            .map_err(|error| format!("{key} was not counted. {error}"))?;
+        Ok(Some((e, record)))
+    };
+    let mut reads = store
+        .list(Some(&folder))
+        .map(|listed| async { Ok::<_, object_store::Error>(load(listed?.location).await) })
+        .buffered(16);
+    while let Some(result) = reads.try_next().await? {
+        let (e, record) = match result {
+            Ok(Some(pair)) => pair,
+            Ok(None) => continue,
+            Err(warning) => {
+                warnings.push(warning);
+                continue;
+            }
+        };
+        let app = apps.entry(e.app).or_default();
         for (total, n) in app.totals.iter_mut().zip(record.totals) {
             *total = total.checked_add(n).context("usage total overflow")?;
         }
-        app.nodes.entry(e.node.into()).or_default().push(record);
+        app.nodes.entry(e.node).or_default().push(record);
     }
+    warnings.sort_unstable();
     if args.bucket.is_some() {
-        match live(store, prefix).await {
+        match live(store, prefix, now()).await {
             Ok(nodes) => {
                 for node in nodes {
                     if old(&node) {
@@ -219,6 +245,11 @@ fn render(args: &Args, period: &str, apps: &BTreeMap<String, App>, warnings: &[S
     if args.csv {
         let _ = writeln!(out, "period_utc,app,{},warning", FIELDS.join(","));
         for (name, app) in apps {
+            let name = if name.contains([',', '"', '\r', '\n']) {
+                format!("\"{}\"", name.replace('"', "\"\""))
+            } else {
+                name.clone()
+            };
             let _ = writeln!(
                 out,
                 "{period},{name},{},",

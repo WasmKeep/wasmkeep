@@ -35,11 +35,12 @@ fn totals(n: u64) -> Totals {
 }
 
 #[test]
-fn usage_reads_later_lines_and_versions() {
+fn later_versions_keep_form_one_meanings_and_zero_retired_counts_breaks_need_a_new_word() {
     let day = parse_day("2026-12-27").unwrap();
     let start = at("2026-12-27T01:00:00Z").timestamp();
     let record = Record {
         start,
+        interval: INTERVAL,
         closed: true,
         samples: vec![start + 300, start + 600],
         totals: totals(13),
@@ -51,7 +52,18 @@ fn usage_reads_later_lines_and_versions() {
         "wasmkeep-usage 2\nextra 55\nfuture line with spaces",
     );
     assert_eq!(Record::decode(later.as_bytes(), day).unwrap(), record);
+    let retired = later.replace("requests 13", "requests 0");
+    let decoded = Record::decode(retired.as_bytes(), day).unwrap();
+    assert_eq!(decoded.totals[0], 0);
+    assert_eq!(decoded.totals[1..], record.totals[1..]);
+    assert!(text.contains("\ninterval 300\n"));
     for bad in [
+        retired.replace("requests 0\n", ""),
+        later.replace("wasmkeep-usage", "other-usage"),
+        text.replace(HEADER, "wasmkeep-usage 0"),
+        text.replace("interval 300\n", ""),
+        text.replace("interval 300", "interval 0"),
+        format!("{text}interval 300\n"),
         text.replace("requests 13", ""),
         format!("{text}requests 1\n"),
         text.replace("closed 1", "closed 2"),
@@ -239,9 +251,9 @@ async fn stop_waits_at_most_two_seconds() {
 }
 
 #[tokio::test]
-async fn retention_is_bounded_and_only_removes_our_old_keys() {
+async fn a_full_batch_resumes_next_turn_and_only_removes_our_old_keys() {
     let store = bucket();
-    let day = parse_day("2026-03-31").unwrap();
+    let day = at("2026-03-31T12:00:00Z");
     for i in 0..=DELETE_LIMIT {
         let path = Key::from(format!("p/usage/acme/shop/2025-02-27/n-{i:032x}"));
         store.put(&path, "old".into()).await.unwrap();
@@ -254,10 +266,26 @@ async fn retention_is_bounded_and_only_removes_our_old_keys() {
     ] {
         store.put(&Key::from(k), "keep".into()).await.unwrap();
     }
-    for left in [5, 4, 4] {
-        sweep(&store, "p", false, vec![], day).await.unwrap();
+    let mut collector = Collector::default();
+    for (minute, left) in [(0, 5), (5, 4)] {
+        collector
+            .turn(
+                &store,
+                "p",
+                false,
+                &[],
+                day + chrono::Duration::minutes(minute),
+            )
+            .await;
+        while !collector.pass.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(store.list(None).count().await, left);
     }
+    collector
+        .turn(&store, "p", false, &[], day + chrono::Duration::minutes(10))
+        .await;
+    assert!(collector.pass.is_none());
 }
 
 #[tokio::test]
@@ -302,7 +330,11 @@ async fn only_the_first_live_writer_sweeps_and_two_sweeps_are_safe() {
     let store = bucket();
     let key = Key::from("p/usage/acme/shop/2024-01-01/n-00000000000000000000000000000001");
     store.put(&key, "old".into()).await.unwrap();
-    let day = parse_day("2026-12-27").unwrap();
+    let day = now();
+    sweep(&store, "p", true, vec!["b".into()], day)
+        .await
+        .unwrap();
+    assert!(store.head(&key).await.is_ok());
     for (id, version) in [("a", "0.24.0"), ("b", "0.25.0"), ("c", "0.25.0")] {
         let body = format!(
             "wasmkeep-node 3\nlive beef\n{}\n{id}\nhttp://{id}\n{version}\nacme/shop\n\n\nserving\n\ntake\n",
@@ -347,4 +379,240 @@ fn requires_one_source_one_scope_and_at_most_one_period_and_format() {
     }
     assert!(parse_day("2026-02-29").is_none());
     assert!(parse_day("2026-1-01").is_none());
+}
+
+#[tokio::test]
+async fn legacy_names_round_trip_and_only_canonical_keys_are_collected() {
+    let store = bucket();
+    let base = root("p#1");
+    let end = at("2026-12-27T01:00:00Z");
+    let mut a = app(1, "2026-12-27T00:00:00Z");
+    a.tenant = "-AC_ME#".into();
+    a.app = "Shop_%23,West".into();
+    a.sample(end, totals(7), true);
+    a.flush(&store, &base).await.unwrap();
+    let key = store.list(None).try_next().await.unwrap().unwrap().location;
+    assert!(key.as_ref().contains("/-AC_ME%23/Shop_%2523,West/"));
+    for scope in [&["--all"][..], &["--app", "-AC_ME#/Shop_%23,West"]] {
+        let flags = [scope, &["--data-dir", "d", "--json"]].concat();
+        let text = report::read(&args(&flags), &store, "p#1", end)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["apps"][0]["app"], "-AC_ME#/Shop_%23,West");
+        assert_eq!(json["apps"][0]["requests"], 7);
+        assert_eq!(json["warnings"], serde_json::json!([]));
+    }
+    let csv = report::read(
+        &args(&["--all", "--data-dir", "d", "--csv"]),
+        &store,
+        "p#1",
+        end,
+    )
+    .await
+    .unwrap();
+    assert!(csv.contains(",\"-AC_ME#/Shop_%23,West\",7,"));
+    for other in ["%41", "%2F", "%FF"] {
+        let alias = Key::parse(key.as_ref().replace("-AC_ME", other)).unwrap();
+        store.put(&alias, "foreign".into()).await.unwrap();
+    }
+    sweep(&store, "p#1", false, vec![], at("2028-02-01T00:00:00Z"))
+        .await
+        .unwrap();
+    assert!(store.head(&key).await.is_err());
+    assert_eq!(store.list(None).count().await, 3);
+}
+
+#[tokio::test]
+async fn bad_objects_are_named_and_not_counted_in_every_format() {
+    let store = bucket();
+    let mut a = app(1, "2026-12-27T00:00:00Z");
+    let end = at("2026-12-27T01:00:00Z");
+    a.sample(end, totals(7), true);
+    a.flush(&store, &root("")).await.unwrap();
+    let bad = "usage/acme/shop/2026-12-27/b-00000000000000000000000000000001";
+    let large = bad.replace("/b-", "/c-");
+    store.put(&Key::from(bad), "invalid".into()).await.unwrap();
+    store
+        .put(&Key::from(large.as_str()), vec![0; (4 << 20) + 1].into())
+        .await
+        .unwrap();
+    for format in [None, Some("--json"), Some("--csv")] {
+        let mut flags = vec!["--all", "--data-dir", "d"];
+        flags.extend(format);
+        let text = report::read(&args(&flags), &store, "", end).await.unwrap();
+        assert!(text.contains(bad) && text.contains(&large) && text.contains("acme/shop"));
+        assert_eq!(text.matches("not counted").count(), 2);
+        if format == Some("--json") {
+            let json: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["apps"][0]["requests"], 7);
+            assert_eq!(json["warnings"].as_array().unwrap().len(), 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sixteen_reads_at_a_time_keep_warnings_in_key_order() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    let store: Store = Arc::new(ThrottledStore::new(
+        bucket(),
+        ThrottleConfig {
+            wait_get_per_call: Duration::from_secs(1),
+            ..Default::default()
+        },
+    ));
+    // 272 reads need 17 rounds at 16 per round, 16 at 17, and 19 at 15.
+    for i in (0..272).rev() {
+        let key = Key::from(format!("usage/acme/shop/2026-12-27/n-{i:032x}"));
+        store.put(&key, "bad".into()).await.unwrap();
+    }
+    let start = tokio::time::Instant::now();
+    let text = report::read(
+        &args(&["--all", "--data-dir", "d"]),
+        &store,
+        "",
+        at("2026-12-27T12:00:00Z"),
+    )
+    .await
+    .unwrap();
+    assert!((Duration::from_secs(17)..Duration::from_secs(18)).contains(&start.elapsed()));
+    let mut rest = text.as_str();
+    for i in 0..272 {
+        rest = rest.split_once(&format!("n-{i:032x}")).unwrap().1;
+    }
+}
+
+#[tokio::test]
+async fn silence_must_exceed_twice_the_larger_interval_at_either_end() {
+    let start = at("2026-12-27T00:00:00Z");
+    for (left, right, gap, warn) in [
+        (300, 450, 900, false),
+        (450, 300, 901, true),
+        (60, 90, 181, true),
+    ] {
+        let store = bucket();
+        for (node, offset, interval) in [("a", 0, left), ("b", 60, 60), ("a", gap, right)] {
+            let time = start.timestamp() + offset;
+            let record = Record {
+                start: time,
+                interval,
+                closed: true,
+                samples: vec![time],
+                totals: totals(1),
+            };
+            let body = record.encode();
+            let key = Key::from(format!("usage/acme/shop/2026-12-27/{node}-{time:032x}"));
+            store.put(&key, body.into()).await.unwrap();
+        }
+        let text = report::read(&args(&["--all", "--data-dir", "d"]), &store, "", start)
+            .await
+            .unwrap();
+        assert_eq!(text.contains("a silent"), warn, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_clock_fourteen_months_ahead_cannot_collect_history() {
+    let store = bucket();
+    let key = Key::from(format!(
+        "usage/acme/shop/{}/b-{:032x}",
+        now().date_naive(),
+        1
+    ));
+    store.put(&key, "keep".into()).await.unwrap();
+    let fast = now() + Months::new(14);
+    for written in [now(), fast] {
+        let body = format!(
+            "wasmkeep-node 3\nlive beef\n{}\nb\nhttp://b\n0.25.0\nacme/shop\n\n\nserving\n\ntake\n",
+            written.timestamp_millis()
+        );
+        store.put(&Key::from("nodes/b"), body.into()).await.unwrap();
+        sweep(&store, "", true, vec!["b".into()], fast)
+            .await
+            .unwrap();
+        assert!(store.head(&key).await.is_ok());
+    }
+}
+
+fn timed_writer(store: Store, token: u128) -> (Writer, impl Future<Output = ()>) {
+    let (stop, stopped) = oneshot::channel();
+    let (finished, done) = oneshot::channel();
+    let a = app(token, "2026-12-27T00:04:59Z");
+    let start = tokio::time::Instant::now();
+    let epoch = at("2026-12-27T00:04:59Z");
+    let clock = move || epoch + chrono::Duration::from_std(start.elapsed()).unwrap();
+    let worker = work(
+        vec![a],
+        Some((store, String::new())),
+        PathBuf::new(),
+        stopped,
+        finished,
+        clock,
+    );
+    (Writer { stop, done }, worker)
+}
+
+async fn saved(store: &Store) -> Record {
+    let key = store.list(None).try_next().await.unwrap().unwrap().location;
+    let body = crate::status::metadata(store, &key).await.unwrap();
+    Record::decode(&body, parse_day("2026-12-27").unwrap()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn sample_on_the_boundary_delay_only_the_put_and_skip_the_delay_on_stop() {
+    let store = bucket();
+    let service = wasmkeep_server::apps::AppRef::new(bucket(), "", "acme", "shop");
+    service.app_keys().await.unwrap();
+    let before = usage_snapshot("acme", "shop");
+    let (writer, worker) = timed_writer(store.clone(), 60_000);
+    tokio::join!(worker, async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(store.list(None).count().await, 0);
+        service.app_keys().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let first = saved(&store).await;
+        assert_eq!(first.samples, [at("2026-12-27T00:05:00Z").timestamp()]);
+        assert_eq!(first.totals, before);
+
+        // The second sample has been taken but its offset has not passed.
+        tokio::time::sleep(Duration::from_secs(245)).await;
+        service.app_keys().await.unwrap();
+        let stop = tokio::time::Instant::now();
+        writer.finish().await;
+        assert!(stop.elapsed() < Duration::from_secs(1));
+        let last = saved(&store).await;
+        assert!(last.closed);
+        assert_eq!(last.totals, usage_snapshot("acme", "shop"));
+        assert_ne!(last.totals, first.totals);
+        assert_eq!(last.samples.len(), 2);
+        assert_eq!(last.samples[0], first.samples[0]);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_during_a_slow_put_loses_at_most_the_last_sample() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    let store: Store = Arc::new(ThrottledStore::new(
+        bucket(),
+        ThrottleConfig {
+            wait_put_per_call: Duration::from_secs(10),
+            ..Default::default()
+        },
+    ));
+    let service = wasmkeep_server::apps::AppRef::new(bucket(), "", "acme", "shop");
+    service.app_keys().await.unwrap();
+    let (writer, worker) = timed_writer(store.clone(), 1_000);
+    tokio::join!(worker, async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let first = saved(&store).await;
+        assert_eq!(first.totals, usage_snapshot("acme", "shop"));
+        service.app_keys().await.unwrap();
+        // The next PUT runs from second 302 to 312.
+        tokio::time::sleep(Duration::from_secs(285)).await;
+        let stop = tokio::time::Instant::now();
+        writer.finish().await;
+        assert_eq!(stop.elapsed(), Duration::from_secs(2));
+        assert_eq!(saved(&store).await, first);
+        assert_ne!(first.totals, usage_snapshot("acme", "shop"));
+    });
 }

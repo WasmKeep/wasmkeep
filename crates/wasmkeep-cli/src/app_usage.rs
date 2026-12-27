@@ -18,23 +18,36 @@ pub(crate) use writer::Writer;
 
 type Store = Arc<dyn ObjectStore>;
 type Totals = [u64; FIELDS.len()];
+const INTERVAL: u32 = 300;
 const HEADER: &str = "wasmkeep-usage 1";
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Record {
     // UTC seconds since the epoch. Keep the successful sample times so a
     // later replacement cannot hide a long pause in writes.
     start: i64,
+    interval: u32,
     samples: Vec<i64>,
     closed: bool,
     totals: Totals,
 }
 
 impl Record {
+    fn new(start: i64) -> Self {
+        Self {
+            start,
+            interval: INTERVAL,
+            samples: Vec::new(),
+            closed: false,
+            totals: Totals::default(),
+        }
+    }
+
     fn encode(&self) -> String {
         let mut text = format!(
-            "{HEADER}\nstart {}\nclosed {}\n",
+            "{HEADER}\nstart {}\ninterval {}\nclosed {}\n",
             self.start,
+            self.interval,
             u8::from(self.closed)
         );
         for at in &self.samples {
@@ -48,13 +61,15 @@ impl Record {
 
     fn decode(body: &[u8], day: NaiveDate) -> anyhow::Result<Self> {
         let mut lines = std::str::from_utf8(body)?.lines();
+        // Later versions keep every form 1 name and its meaning. They
+        // write 0 for retired counters. A break needs a new first word.
         let version = lines
             .next()
             .and_then(|h| h.strip_prefix("wasmkeep-usage "))
             .context("missing usage header")?
             .parse::<u32>()?;
         ensure!(version >= 1, "invalid usage version");
-        let mut record = Self::default();
+        let mut record = Self::new(0);
         let mut seen = std::collections::BTreeSet::new();
         for line in lines {
             let (name, value) = line.split_once(' ').unwrap_or((line, ""));
@@ -64,6 +79,10 @@ impl Record {
                     continue;
                 }
                 "start" => record.start = value.parse()?,
+                "interval" => {
+                    record.interval = value.parse()?;
+                    ensure!(record.interval > 0, "invalid usage interval");
+                }
                 "closed" => {
                     ensure!(matches!(value, "0" | "1"), "invalid close flag");
                     record.closed = value == "1";
@@ -77,7 +96,7 @@ impl Record {
             }
             ensure!(seen.insert(name), "duplicate usage field {name}");
         }
-        ensure!(seen.len() == FIELDS.len() + 2, "missing usage field");
+        ensure!(seen.len() == FIELDS.len() + 3, "missing usage field");
         let midnight = day.and_time(chrono::NaiveTime::MIN).and_utc().timestamp();
         let mut previous = record.start;
         ensure!(
@@ -104,37 +123,36 @@ fn root(prefix: &str) -> Key {
     Key::from(prefix.trim_matches('/')).join("usage")
 }
 
-struct Entry<'a> {
-    tenant: &'a str,
-    app: &'a str,
+struct Entry {
+    app: String,
     day: NaiveDate,
-    node: &'a str,
+    node: String,
 }
 
-fn entry<'a>(base: &Key, path: &'a Key) -> Option<Entry<'a>> {
-    let mut parts = path
-        .as_ref()
-        .strip_prefix(base.as_ref())?
-        .strip_prefix('/')?
-        .split('/');
+fn entry(base: &Key, path: &Key) -> Option<Entry> {
+    // Old deployments can have any two nonempty segments. Only accept
+    // keys the writer could produce, including its exact escaping.
+    let prefix = format!("{base}/");
+    let relative = wasmkeep_cluster::object_store::written_key(&prefix, path)?;
+    let mut parts = relative.split('/');
     let tenant = parts.next()?;
     let app = parts.next()?;
     let day = parse_day(parts.next()?)?;
     let (node, start) = parts.next()?.rsplit_once('-')?;
     if parts.next().is_some()
-        || !wasmkeep_runtime::is_identifier(tenant)
-        || !wasmkeep_runtime::is_identifier(app)
+        || tenant.is_empty()
+        || app.is_empty()
         || membership::validate_node_id(node).is_err()
         || start.len() != 32
         || !start.bytes().all(|b| b.is_ascii_hexdigit())
+        || Key::from(relative.as_str()).as_ref() != path.as_ref().strip_prefix(&prefix)?
     {
         return None;
     }
     Some(Entry {
-        tenant,
-        app,
+        app: format!("{tenant}/{app}"),
         day,
-        node,
+        node: node.into(),
     })
 }
 
@@ -142,14 +160,22 @@ fn now() -> DateTime<Utc> {
     std::time::SystemTime::now().into()
 }
 
-async fn live(store: &Store, prefix: &str) -> anyhow::Result<Vec<membership::NodeInfo>> {
-    let directory = ObjectStoreBucket::new(store.clone(), prefix);
-    let mut nodes = membership::all_heartbeats(&directory).await?;
-    let horizon = wasmkeep_server::heartbeat_horizon_ms(
+fn horizon_ms() -> u64 {
+    wasmkeep_server::heartbeat_horizon_ms(
         wasmkeep_server::DEFAULT_HEARTBEAT,
         &wasmkeep_server::LeaseConfig::default_safe(),
-    );
-    let at = crate::status::now_ms();
+    )
+}
+
+async fn live(
+    store: &Store,
+    prefix: &str,
+    at: DateTime<Utc>,
+) -> anyhow::Result<Vec<membership::NodeInfo>> {
+    let directory = ObjectStoreBucket::new(store.clone(), prefix);
+    let mut nodes = membership::all_heartbeats(&directory).await?;
+    let at = u64::try_from(at.timestamp_millis())?;
+    let horizon = horizon_ms();
     nodes.retain(|n| membership::is_live(n, at, horizon));
     Ok(nodes)
 }

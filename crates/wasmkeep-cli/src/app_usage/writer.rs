@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use tokio::sync::oneshot;
 use wasmkeep_server::metrics::{usage_snapshot, usage_store};
 
-const INTERVAL_MS: u64 = 300_000;
+const INTERVAL_MS: u64 = INTERVAL as u64 * 1000;
 const DELETE_LIMIT: usize = 1000;
 
 pub(crate) struct Writer {
@@ -43,7 +43,7 @@ impl Writer {
                         .map(|(tenant, app, node)| App::new(tenant, app, node, token, start))
                         .collect();
                     rt.block_on(async {
-                        let mut store = match (&bucket, kit) {
+                        let store = match (&bucket, kit) {
                             (_, Some(opened)) => {
                                 let opened = opened?;
                                 Some((usage_store(opened.once), opened.prefix))
@@ -54,14 +54,13 @@ impl Writer {
                             )),
                             _ => None,
                         };
-                        work(apps, &mut store, dir, stopped).await;
+                        work(apps, store, dir, stopped, finished, now).await;
                         anyhow::Ok(())
                     })
                 };
                 if let Err(error) = run() {
                     tracing::warn!(%error, "cannot save app usage");
                 }
-                let _ = finished.send(());
             });
         if let Err(error) = spawned {
             tracing::warn!(%error, "cannot start saving app usage");
@@ -103,10 +102,7 @@ impl App {
             baseline: Totals::default(),
             day: start.date_naive(),
             sampled_at: start.timestamp(),
-            current: Record {
-                start: start.timestamp(),
-                ..Record::default()
-            },
+            current: Record::new(start.timestamp()),
             pending: Vec::new(),
         }
     }
@@ -123,18 +119,15 @@ impl App {
         current.closed = roll || stopping;
         self.sampled_at = at.timestamp();
         if roll {
-            if current.totals != Totals::default() {
-                current
+            let mut sealed = std::mem::replace(current, Record::new(midnight));
+            if sealed.totals != Totals::default() {
+                sealed
                     .samples
-                    .push(current.start.div_euclid(86400) * 86400 + 86400);
-                self.pending.push((self.day, std::mem::take(current)));
+                    .push(sealed.start.div_euclid(86400) * 86400 + 86400);
+                self.pending.push((self.day, sealed));
             }
             self.baseline = totals;
             self.day = day;
-            *current = Record {
-                start: midnight,
-                ..Record::default()
-            };
             self.pending.retain(|(d, _)| *d >= day - Months::new(13));
         }
     }
@@ -184,43 +177,70 @@ impl App {
 }
 
 async fn work(
+    apps: Vec<App>,
+    destination: Option<(Store, String)>,
+    dir: PathBuf,
+    stop: oneshot::Receiver<()>,
+    mut finished: oneshot::Sender<()>,
+    clock: impl Fn() -> DateTime<Utc>,
+) {
+    // Keep the PUTs in order, even at shutdown. Drop unfinished work
+    // when the caller's two seconds run out.
+    tokio::select! {
+        () = turns(apps, destination, dir, stop, clock) => { let _ = finished.send(()); }
+        () = finished.closed() => {}
+    }
+}
+
+async fn turns(
     mut apps: Vec<App>,
-    destination: &mut Option<(Store, String)>,
+    mut destination: Option<(Store, String)>,
     dir: PathBuf,
     mut stop: oneshot::Receiver<()>,
+    clock: impl Fn() -> DateTime<Utc>,
 ) {
     let remote = destination.is_some();
-    let mut swept = None;
+    let mut collector = Collector::default();
+    // All apps in this process share a random start id.
+    let Some(first) = apps.first() else { return };
+    let offset = Duration::from_millis((first.token % 60_001) as u64);
     let mut warned = None;
     loop {
-        let delay = INTERVAL_MS - crate::status::now_ms() % INTERVAL_MS;
-        let stopping = tokio::select! {
+        let delay = INTERVAL_MS - clock().timestamp_millis().unsigned_abs() % INTERVAL_MS;
+        let mut stopping = tokio::select! {
+            biased;
             result = &mut stop => if result.is_err() { return } else { true },
             () = tokio::time::sleep(Duration::from_millis(delay)) => false,
         };
-        let at = now();
-        for app in &mut apps {
-            app.sample(at, usage_snapshot(&app.tenant, &app.app), stopping);
+        let sample = |apps: &mut [App], stopping| {
+            let at = clock();
+            for app in apps {
+                app.sample(at, usage_snapshot(&app.tenant, &app.app), stopping);
+            }
+        };
+        sample(&mut apps, stopping);
+        if !stopping {
+            tokio::select! {
+                biased;
+                result = &mut stop => {
+                    if result.is_err() { return }
+                    stopping = true;
+                    sample(&mut apps, true);
+                }
+                () = tokio::time::sleep(offset) => {}
+            }
         }
         // Leave time for the next sample even if a backlog of old days
         // meets a slow store. Unsent final records stay in pending.
         let result = tokio::time::timeout(Duration::from_secs(120), async {
             if destination.is_none() {
                 std::fs::create_dir_all(&dir)?;
-                *destination = Some((local(&dir)?, String::new()));
+                destination = Some((local(&dir)?, String::new()));
             }
             let (store, prefix) = destination.as_ref().context("no usage store")?;
             let base = root(prefix);
-            if !stopping && swept != Some(at.date_naive()) {
-                swept = Some(at.date_naive());
-                let nodes = apps.iter().map(|a| a.node.clone()).collect();
-                let (store, prefix) = (store.clone(), prefix.clone());
-                tokio::spawn(async move {
-                    if let Err(error) = sweep(&store, &prefix, remote, nodes, at.date_naive()).await
-                    {
-                        tracing::warn!(%error, "could not clean up old app usage");
-                    }
-                });
+            if !stopping {
+                collector.turn(store, prefix, remote, &apps, clock()).await;
             }
             let mut result = Ok(());
             let mut writes =
@@ -247,38 +267,105 @@ async fn work(
     }
 }
 
+#[derive(Default)]
+struct Collector {
+    day: Option<NaiveDate>,
+    pass: Option<tokio::task::JoinHandle<bool>>,
+}
+
+impl Collector {
+    async fn turn(
+        &mut self,
+        store: &Store,
+        prefix: &str,
+        remote: bool,
+        apps: &[App],
+        at: DateTime<Utc>,
+    ) {
+        if self.pass.as_ref().is_some_and(|p| !p.is_finished()) {
+            return;
+        }
+        if let Some(pass) = self.pass.take()
+            && matches!(pass.await, Ok(true))
+        {
+            self.day = None;
+        }
+        if self.day == Some(at.date_naive()) {
+            return;
+        }
+        self.day = Some(at.date_naive());
+        let nodes = apps.iter().map(|a| a.node.clone()).collect();
+        let (store, prefix) = (store.clone(), prefix.to_owned());
+        self.pass = Some(tokio::spawn(async move {
+            match sweep(&store, &prefix, remote, nodes, at).await {
+                Ok(full) => full,
+                Err(error) => {
+                    tracing::warn!(error = %format_args!("{error:#}"), "could not clean up old app usage");
+                    false
+                }
+            }
+        }));
+    }
+}
+
+// True when the pass filled its batch. Resume on the next sample.
 async fn sweep(
     store: &Store,
     prefix: &str,
     remote: bool,
     ours: Vec<String>,
-    day: NaiveDate,
-) -> anyhow::Result<()> {
+    at: DateTime<Utc>,
+) -> anyhow::Result<bool> {
     if remote {
-        let nodes = live(store, prefix).await?;
-        if let Some(first) = nodes
+        let nodes = live(store, prefix, at)
+            .await
+            .context("check s3:ListBucket and s3:GetObject for nodes/")?;
+        let Some(first) = nodes
             .iter()
             .find(|n| !old(n) || n.version == wasmkeep_server::VERSION)
-            && !ours.contains(&first.id)
-        {
-            return Ok(());
+        else {
+            return Ok(false);
+        };
+        if !ours.contains(&first.id) {
+            return Ok(false);
+        }
+        // A fast clock can also date its own heartbeat in the future.
+        // Check the bucket's time on that same object before deleting.
+        let key = Key::from(prefix.trim_matches('/'))
+            .join("nodes")
+            .join(first.id.as_str());
+        let modified = store
+            .head(&key)
+            .await
+            .context("check s3:GetObject for nodes/")?
+            .last_modified;
+        if (at - modified).num_milliseconds() > horizon_ms() as i64 {
+            return Ok(false);
         }
     }
     let base = root(prefix);
-    let cutoff = day - Months::new(13);
+    let cutoff = at.date_naive() - Months::new(13);
     let mut objects = store.list(Some(&base));
     let mut left = DELETE_LIMIT;
-    while let Some(meta) = objects.try_next().await? {
+    let list_error = if remote {
+        "cannot list usage/ (check s3:ListBucket)"
+    } else {
+        "cannot list local usage/"
+    };
+    while let Some(meta) = objects.try_next().await.context(list_error)? {
         if entry(&base, &meta.location).is_some_and(|e| e.day < cutoff) {
             match store.delete(&meta.location).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) if remote => {
+                    return Err(e).context("cannot delete under usage/ (check s3:DeleteObject)");
+                }
                 Err(e) => return Err(e.into()),
             }
             left -= 1;
             if left == 0 {
-                break;
+                return Ok(true);
             }
         }
     }
-    Ok(())
+    Ok(false)
 }

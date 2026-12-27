@@ -529,9 +529,15 @@ Dates are UTC. Without a date the command reads this month. The table
 shows requests, actor and front time together, SQLite time, actor-hours,
 bucket calls and bytes sent to clients. JSON and CSV give every counter
 in [the stored units](adr/0059-saved-app-usage.md#text-form). JSON has a
-`warnings` array. CSV has a separate row for each warning. Shared bucket
-work, including saving usage, stays on the live page as unattributed work.
+`warnings` array. CSV has a separate row for each warning. Read columns
+by header name. Later versions may add columns. Shared bucket work,
+including saving usage, stays on the live page as unattributed work.
 There is no estimate of stored bytes or of the provider's bill.
+
+If the command cannot read or decode one object, it skips that object.
+All three formats name the key and say it was not counted. The exit
+code stays 0. Check warnings before using the totals. A failed listing
+still fails the command.
 
 One process writes one total per app and day. A restart adds another
 object. Only days with work have one. App background reads count as work.
@@ -539,19 +545,25 @@ Reusing an app name adds to the same report. With no bucket, read the
 server's data directory. A bare component or `--actor` uses `default/default`.
 
 A start without a final sample leaves the time after the last write
-unconfirmed. The process may still be running. A gap over ten minutes
-while peers wrote can also mean the node was idle or absent. The command
-prints UTC intervals and never fills them in. It checks live heartbeats
+unconfirmed. The process may still be running. When peers wrote, the
+command warns about gaps longer than twice the larger sampling interval
+at the two ends. That is ten minutes for two five-minute intervals.
+The node may have been idle or absent. The command prints UTC intervals
+and never fills them in. It checks live heartbeats
 for releases before 0.25. Membership today cannot prove who ran last month.
 An entire process can be invisible if it died before its first write.
-A crash normally loses at most five minutes. A failed write or a delayed
-sample can extend that window. A later successful write recovers the
-running total. A clean stop waits up to two seconds.
+Samples fall on five-minute boundaries. Writes follow up to 60 seconds
+later. A crash can lose five minutes plus that delay and the time to
+write. A failed write can extend that window. A later successful write
+recovers the running total. A clean stop skips the delay and waits up
+to two seconds, including any write in progress.
 
 If the node logs that it cannot save usage, check write access to
 `usage/` or free space on the local disk. It continues counting, tries
 again at the next turn and repeats the warning at most once an hour.
-The daily collector keeps 13 months. A backlog can take several days.
+The daily collector keeps 13 months. After 1,000 deletions it continues
+at the next sample. A [bucket lifecycle rule](deploy/buckets.md#rules-of-the-bucket)
+can also handle expiry.
 
 ### Attributing a slow publish
 
