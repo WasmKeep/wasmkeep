@@ -2029,7 +2029,8 @@ async fn a_floor_that_is_denied_is_asked_for_once_a_minute_at_rest() {
             Some((node.validity.epoch(), std::time::Instant::now()));
     };
     let period = Duration::from_secs(3);
-    let follows = Arc::clone(&node).follow_state_keys(Arc::default(), period);
+    let reads = Arc::<crate::apps::AppReads>::default();
+    let follows = Arc::clone(&node).follow_state_keys(Arc::clone(&reads), period);
     let follows = tokio::spawn(follows);
     let looks = async || {
         app.asked();
@@ -2045,6 +2046,16 @@ async fn a_floor_that_is_denied_is_asked_for_once_a_minute_at_rest() {
 
     app.fault(Some(Fault::FloorDenied));
     begins();
+    let denied = looks().await;
+    assert!((9..=11).contains(&denied), "{denied}");
+    // The change marker has it look at once, and then as before.
+    app.asked();
+    reads.marker_moves_now(None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        app.asked().first().map(String::as_str),
+        Some("GET /current")
+    );
     let denied = looks().await;
     assert!((9..=11).contains(&denied), "{denied}");
     assert_eq!(
