@@ -94,10 +94,21 @@ pub struct Peers {
     pub seen: Vec<(Current, String)>,
     /// The lines by which nodes serve the app now ([`SealedState::serves_by`]).
     pub serving: Vec<Current>,
-    /// The heartbeats of all nodes were read anew, in this lease epoch, for this answer. What
-    /// was read before the epoch began may be from before a conversion that did not wait for
-    /// this node.
-    pub anew: bool,
+    /// Since when they say so.
+    pub since: Since,
+}
+
+/// How old at the most the heartbeats are that [`Peers`] are made of. What was read before
+/// this node's lease epoch began may be from before a conversion that did not wait for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Since {
+    /// Nobody can say.
+    #[default]
+    Unknown,
+    /// Each node that this one knows of was read since it had its lease again.
+    Lease,
+    /// All nodes that there are were read for this answer.
+    Asked,
 }
 
 impl Peers {
@@ -253,8 +264,8 @@ enum Kind<W> {
     /// node goes on as it knew the app.
     IfItLasts(Reason<W>),
     /// It would write in the clear, by what the others said before its lease epoch began: they
-    /// are heard anew, and the bucket is asked again. Until then nothing is known.
-    Unheard,
+    /// are heard anew, at least so, and the bucket is asked again. Until then nothing is known.
+    Unheard(Since),
     /// The line may not be read, and the app never was encrypted: it is served.
     NeverSealed(Clear),
 }
@@ -291,7 +302,7 @@ impl<W> Verdict<W> {
         match self.kind {
             Kind::Fine(_, checked) => checked,
             Kind::Clear(Clear(given)) => given.flatten(),
-            Kind::NeverSealed(_) | Kind::Refuse(_) | Kind::IfItLasts(_) | Kind::Unheard => None,
+            Kind::NeverSealed(_) | Kind::Refuse(_) | Kind::IfItLasts(_) | Kind::Unheard(_) => None,
         }
     }
 
@@ -315,10 +326,14 @@ impl<W> Verdict<W> {
         matches!(self.kind, Kind::NeverSealed(_))
     }
 
-    /// Nothing is known before the other nodes are heard anew: see [`Peers::anew`].
+    /// Nothing is known before the other nodes are heard anew, with [`Peers::since`] at least
+    /// this.
     #[must_use]
-    pub fn is_unheard(&self) -> bool {
-        matches!(self.kind, Kind::Unheard)
+    pub fn unheard(&self) -> Option<Since> {
+        match self.kind {
+            Kind::Unheard(since) => Some(since),
+            _ => None,
+        }
     }
 
     /// This node cannot read how far it saw the app's encryption go.
@@ -551,10 +566,15 @@ impl<W: Clone + PartialEq> Standing<W> {
     pub fn judge(&self, epoch: u64, answer: Answer<W>) -> Verdict<W> {
         let heard = self.has_heard(&answer.peers.seen);
         let clear = self.may_write_in_the_clear(&answer, &heard);
-        let marked = answer.floor != Marked::Never;
-        if clear.is_given() && marked && !self.given_in(epoch) && !answer.peers.anew {
+        // Mark or no mark: it may have been put back with the line. Beside one, somebody began
+        // to encrypt the app: then a node that took another's place meanwhile is heard too.
+        let needs = match answer.floor {
+            Marked::Never => Since::Lease,
+            Marked::Sealed | Marked::Unclear => Since::Asked,
+        };
+        if clear.is_given() && !self.given_in(epoch) && answer.peers.since < needs {
             return Verdict {
-                kind: Kind::Unheard,
+                kind: Kind::Unheard(needs),
                 heard: Some(heard),
                 read: false,
                 denied: None,
@@ -760,7 +780,7 @@ impl<W: Clone + PartialEq> Standing<W> {
         if let Some(heard) = heard {
             self.hears(&heard);
         }
-        if kind == Kind::Unheard {
+        if matches!(kind, Kind::Unheard(_)) {
             self.learned = false;
             return;
         }
@@ -774,7 +794,7 @@ impl<W: Clone + PartialEq> Standing<W> {
         if read {
             self.line_said = match &kind {
                 Kind::Refuse(reason) | Kind::IfItLasts(reason) => Some(reason.clone()),
-                Kind::Fine(..) | Kind::Clear(_) | Kind::NeverSealed(_) | Kind::Unheard => None,
+                Kind::Fine(..) | Kind::Clear(_) | Kind::NeverSealed(_) | Kind::Unheard(_) => None,
             };
         }
         match kind {
@@ -806,7 +826,7 @@ impl<W: Clone + PartialEq> Standing<W> {
                 }
                 self.waiting = Some((since, reason));
             }
-            Kind::Unheard => {}
+            Kind::Unheard(_) => {}
         }
         self.denied = denied;
         self.epoch = Some(epoch);
@@ -895,7 +915,7 @@ mod tests {
         Answer {
             line,
             floor: Marked::Never,
-            peers: Peers::default(),
+            peers: saw(Vec::new()),
             there: None,
         }
     }
@@ -905,7 +925,7 @@ mod tests {
         Peers {
             seen,
             serving: Vec::new(),
-            anew: true,
+            since: Since::Asked,
         }
     }
 

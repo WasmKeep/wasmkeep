@@ -40,7 +40,7 @@ use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
 use wasmkeep_cluster::sealed_state::standing::{
-    Answer, Found, KeyFault, Node, Peers, Reason, Standing, Told, Verdict,
+    Answer, Found, KeyFault, Node, Peers, Reason, Since, Standing, Told, Verdict,
 };
 use wasmkeep_cluster::sealed_state::{Pass, SealedState, Writing};
 use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
@@ -329,8 +329,8 @@ async fn open_aside(
 /// See [`Cluster::seen_by_peers`].
 type PeersSeen = Box<dyn Fn() -> Peers + Send + Sync>;
 
-/// Reads the heartbeats of all nodes anew. `false`: that failed.
-type HearsAnew = Box<dyn Fn() -> futures_util::future::BoxFuture<'static, bool> + Send + Sync>;
+/// Reads the heartbeats of the other nodes anew, as [`Since`] says. `false`: that failed.
+type HearsAnew = Box<dyn Fn(Since) -> futures_util::future::BoxFuture<'static, bool> + Send + Sync>;
 
 /// What the bucket's answer to [`StateKeys::stand`] is, and the key, if it opens. `glance`:
 /// what stands there if that found no line, if somebody looked; `held`: the id of the key of a
@@ -771,17 +771,16 @@ impl Sealing {
         peers.map_or_else(Peers::default, |peers| peers())
     }
 
-    /// The heartbeats were read. Whoever of them saw the app encrypted takes this node's
+    /// The heartbeats were read, and `seen` is what they say. Whoever of them saw the app encrypted takes this node's
     /// permission to write in the clear away, now, and it looks at once: in an app that is
     /// being encrypted it hears of it so, now and then, before it reads the line.
-    pub(super) fn hears(self: &Arc<Self>) {
-        if !self.on() {
+    pub(super) fn hears(self: &Arc<Self>, seen: &[(Current, String)]) {
+        let mut known = self.known();
+        if !known.standing.asks() {
             return;
         }
-        let seen = self.peers().seen;
-        let mut known = self.known();
         let before = known.standing.must_look();
-        known.standing.hears(&seen);
+        known.standing.hears(seen);
         let looks = known.standing.must_look() && !before;
         drop(known);
         if looks && let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -952,9 +951,24 @@ impl Sealing {
         // Before the bucket is asked: a line that another node had seen by then
         // is not ahead of the one that the bucket has now.
         let mut peers = self.peers();
+        let mut tried = Since::Unknown;
+        // Before a lease epoch lets it write in the clear, what the others say has to be of that
+        // epoch. As a rule it is, by the rounds of the heartbeats.
+        let begins = {
+            let known = self.known();
+            !known.standing.given_in(epoch) && known.standing.line().is_none()
+        };
+        if begins && peers.since < Since::Lease {
+            tried = Since::Lease;
+            if self.hears_anew(tried).await {
+                peers = Peers {
+                    since: tried,
+                    ..self.peers()
+                };
+            }
+        }
         let (verdict, key) = loop {
             self.known().standing.hears(&peers.seen);
-            let anew = peers.anew;
             let asked = self.ask(epoch, whole, met.clone(), peers);
             let asked = tokio::time::timeout(self.attempt * ATTEMPTS, asked);
             let (answer, key) = match asked.await {
@@ -972,17 +986,18 @@ impl Sealing {
                 self.warn_of_denied(&known, &verdict, denied);
                 verdict
             };
-            if !verdict.is_unheard() {
+            let Some(needs) = verdict.unheard() else {
                 break (verdict, key);
-            }
+            };
             // It may be encrypted, and this node would go by what it knew before its lease
             // epoch began. The nodes that saw more say so: they are heard anew, and the line is
             // read once more, after them.
-            if anew || !self.hears_anew().await {
+            if tried >= needs || !self.hears_anew(needs).await {
                 return self.no_answer("the heartbeats of the other nodes could not be read");
             }
+            tried = needs;
             peers = Peers {
-                anew: true,
+                since: needs,
                 ..self.peers()
             };
         };
@@ -1042,8 +1057,7 @@ impl Sealing {
                 .is_none_or(|(line, _)| line.used == Use::Unused),
             Err(_) => false,
         };
-        // In a new lease epoch the mark may have come while this node had no lease: the one
-        // request more that such a look costs. An app with no mark needs nothing else.
+        // In a new lease epoch the mark may have come while this node had no lease.
         if unused
             && !self.marked()
             && !self.known().standing.given_in(epoch)
@@ -1093,9 +1107,9 @@ impl Sealing {
     }
 
     /// `false`: not every heartbeat was read.
-    async fn hears_anew(&self) -> bool {
+    async fn hears_anew(&self, since: Since) -> bool {
         match self.anew.get() {
-            Some(anew) => anew().await,
+            Some(anew) => anew(since).await,
             // Nobody is there to be heard.
             None => true,
         }
@@ -1720,6 +1734,15 @@ impl Cluster {
     /// by whose MAC it cannot check, or that is gone. It asks for nothing, and is
     /// worth what the heartbeats are.
     pub(super) fn seen_by_peers(&self) -> Peers {
+        // Before the view is read: it may be newer than this says, and never older.
+        let since = self.heard_since();
+        let said = self.said_by_peers();
+        Peers { since, ..said }
+    }
+
+    /// The same without since when. While a view is made nothing else may be asked: that holds
+    /// the process's heartbeats.
+    pub(super) fn said_by_peers(&self) -> Peers {
         let now = now_ms();
         let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
         let live = peers
@@ -1730,6 +1753,29 @@ impl Cluster {
         Peers::of(live.iter().filter_map(|(id, peer)| {
             Some((id.as_str(), peer.sealed_state.as_ref()?, peer.renewed))
         }))
+    }
+
+    /// [`Since::Lease`] if the view is of this lease epoch.
+    fn heard_since(&self) -> Since {
+        let lease = *self.lease_since.lock().unwrap_or_else(|p| p.into_inner());
+        let viewed = self.viewed.load(std::sync::atomic::Ordering::Acquire);
+        // Its own entry says that somebody read since, also where it knows of no other node.
+        // What another runtime of the process read counts once it is in this one's view.
+        match lease.is_some_and(|at| self.transport.heard_since(&self.node_id, at, viewed)) {
+            true => Since::Lease,
+            false => Since::Unknown,
+        }
+    }
+
+    /// Reads the other nodes' heartbeats as `since` says, for this app's encryption.
+    pub(super) async fn hears_since(&self, since: Since) -> bool {
+        if since == Since::Asked {
+            // Of all nodes that there are: one that was replaced is known by nothing else.
+            return self.refresh_view(true).await;
+        }
+        // Once for all apps of the process, of which each may ask after a lapse.
+        let _one = self.transport.hears_anew.lock().await;
+        self.heard_since() >= since || self.refresh_known().await
     }
 
     /// How this app's state is encrypted.

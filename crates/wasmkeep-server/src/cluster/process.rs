@@ -184,6 +184,8 @@ impl NodeProcess {
                     nodes,
                     live: RwLock::default(),
                     heard: Mutex::default(),
+                    notes: std::sync::atomic::AtomicU64::new(0),
+                    hears_anew: tokio::sync::Mutex::default(),
                     keep_gone_ms: std::sync::atomic::AtomicU64::new(0),
                     lease_reads: Arc::new(
                         wasmkeep_cluster::node_lease::NewestReads::new()
@@ -299,6 +301,12 @@ pub(crate) struct Transport {
     /// read that fails changes nothing: its node stays as last read,
     /// trusted until that heartbeat's own horizon and no longer.
     heard: Mutex<Heard>,
+    /// How many times `heard` was written: a runtime whose view was made at this count has all
+    /// that is in it. Moved under its lock.
+    notes: std::sync::atomic::AtomicU64,
+    /// One round of reads at a time that an app's encryption asks for, for all of them
+    /// ([`Cluster::hears_since`]).
+    pub(super) hears_anew: tokio::sync::Mutex<()>,
     /// How long (ms) a node found gone stays in `heard` as gone: longer
     /// than any read of the process's apps may take, so that a read issued
     /// before lands while it is still remembered (the most any app asked,
@@ -598,6 +606,8 @@ impl Transport {
             }
         }
         let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+        self.notes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Heard { bodies, first_seen } = &mut *heard;
         let stopped_instance = |held: Option<&(std::time::Instant, Option<NodeInfo>)>| {
             held.and_then(|(_, b)| b.as_ref())
@@ -716,6 +726,21 @@ impl Transport {
             u64::try_from(keep.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Which note of the heartbeats is the last ([`Self::notes`]).
+    pub(super) fn notes(&self) -> u64 {
+        self.notes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether each node that may still write, and `own` too, was read since `at`, all of it in
+    /// a view that was made at `note`.
+    pub(super) fn heard_since(&self, own: &str, at: std::time::Instant, note: u64) -> bool {
+        let writers = self.heard_writers();
+        let heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+        let read = |id: &str| heard.bodies.get(id).is_some_and(|(sent, _)| *sent >= at);
+        // A node that came between the two locks moved the count.
+        self.notes() == note && read(own) && writers.iter().all(|id| read(id))
     }
 
     /// The nodes whose heartbeat as last read may still be written to: not

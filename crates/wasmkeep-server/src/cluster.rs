@@ -820,6 +820,12 @@ pub(crate) struct Cluster {
     pub(crate) alarm_deletes: Arc<tokio::sync::Semaphore>,
     /// This node's lease validity, shared with every hold.
     pub(crate) validity: Arc<NodeValidity>,
+    /// When this node's lease was last found valid again, its write acknowledged: what is read
+    /// after that is of this lease epoch.
+    lease_since: Mutex<Option<std::time::Instant>>,
+    /// The note of the process's heartbeats that its view was last made at
+    /// ([`process::Transport::notes`]); 0: none yet.
+    viewed: std::sync::atomic::AtomicU64,
     /// Run when a lease write finds the lease had run out, before every
     /// hold ends: the service closes its WebSockets there, so none is
     /// still open once the holds' releases are queued.
@@ -1416,6 +1422,8 @@ impl Cluster {
             lease_attempt: lease_attempt(&config.lease),
             alarm_deletes: Arc::new(tokio::sync::Semaphore::new(ALARM_DELETES)),
             validity: Arc::new(NodeValidity::new()),
+            lease_since: Mutex::new(None),
+            viewed: std::sync::atomic::AtomicU64::new(0),
             lapse_hook: std::sync::OnceLock::new(),
             lease_stop: tokio::sync::watch::Sender::new(false),
             lease_done: tokio::sync::watch::Sender::new(false),
@@ -1482,13 +1490,11 @@ impl Cluster {
                 .unwrap_or_default()
         }));
         let peers = Arc::downgrade(&cluster);
-        cluster.sealing.ask_peers_anew(Box::new(move || {
+        cluster.sealing.ask_peers_anew(Box::new(move |since| {
             let cluster = peers.upgrade();
             Box::pin(async move {
                 match cluster {
-                    // Of all nodes that there are: one that was replaced is known by nothing
-                    // else.
-                    Some(cluster) => cluster.refresh_view(true).await,
+                    Some(cluster) => cluster.hears_since(since).await,
                     None => false,
                 }
             })

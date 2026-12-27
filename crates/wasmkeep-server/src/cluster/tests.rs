@@ -7701,7 +7701,7 @@ async fn a_peers_serving_time_counts_without_a_break_and_restarts_with_its_proce
     assert_eq!(since(&restarted), Some(Duration::ZERO));
 }
 
-fn node_info(id: &str) -> NodeInfo {
+pub(super) fn node_info(id: &str) -> NodeInfo {
     NodeInfo {
         id: id.into(),
         address: "http://x".into(),

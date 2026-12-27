@@ -529,6 +529,8 @@ impl Cluster {
         // and its epoch, are published.
         if !self.validity.valid() {
             self.rearm_app_check();
+            let now = Some(std::time::Instant::now());
+            *self.lease_since.lock().unwrap_or_else(|p| p.into_inner()) = now;
         }
         if self.validity.publish(lease.valid_until_ms()) {
             tracing::warn!("this node's lease ran out: every actor it held is released");

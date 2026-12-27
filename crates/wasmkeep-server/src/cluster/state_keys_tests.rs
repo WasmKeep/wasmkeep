@@ -277,3 +277,97 @@ async fn an_ownership_record_is_read_under_the_prefix() {
         );
     }
 }
+
+/// A runtime of `process` whose lease begins now, with nothing of it in the background.
+fn runtime_in(
+    process: &Arc<super::process::NodeProcess>,
+    store: &Arc<dyn ObjectStore>,
+    id: &str,
+) -> Arc<Cluster> {
+    let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(store));
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
+    config.process = Some(Arc::clone(process));
+    let cluster = Cluster::new(&config, &StateRoot::new("", "t", id)).unwrap();
+    begins(&cluster);
+    cluster
+}
+
+/// Its lease is valid from now on, as after a write of it.
+fn begins(cluster: &Cluster) {
+    *cluster.lease_since.lock().unwrap() = Some(std::time::Instant::now());
+    let _ = cluster.validity.publish(Some(now_ms() + 60_000));
+}
+
+/// What node `id` of the app of `of` says: it saw the app stand so.
+fn says(of: &Cluster, id: &str, used: &str) -> NodeInfo {
+    let line = format!("sealed-state keys=0 seen=0:0:{used}");
+    NodeInfo {
+        app: of.serves.clone(),
+        written_at_ms: now_ms(),
+        lease: Some(wasmkeep_cluster::node_lease::NodeState::Live),
+        sealed_state: wasmkeep_cluster::sealed_state::SealedState::parse(&line),
+        ..super::tests::node_info(id)
+    }
+}
+
+fn read_now(cluster: &Cluster, nodes: Vec<NodeInfo>) {
+    use super::process::{HeartbeatRead, Heartbeats};
+    let found = |n: NodeInfo| (n.id.clone(), HeartbeatRead::Found(Box::new(n)));
+    let read = Heartbeats::Read(nodes.into_iter().map(found).collect());
+    cluster.apply_heartbeats(read, std::time::Instant::now());
+}
+
+/// ADR 0051, section 9: from the moment on at which a heartbeat is read that saw the app
+/// encrypted, this node writes nothing in the clear. And without its lease it reads nothing
+/// that would count once it has it again.
+#[tokio::test]
+async fn a_heartbeat_that_is_read_counts_at_once_and_nothing_does_without_a_lease() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let a = runtime_in(&super::process::NodeProcess::new(), &store, "a");
+    let _ = a.validity.publish(None);
+    let without = a.sealing_gate(a.validity.epoch()).await;
+    assert!(
+        matches!(without, Err(OwnershipError::Unavailable(_))),
+        "{without:?}"
+    );
+    assert_eq!(a.sealing().encrypts(), None);
+
+    begins(&a);
+    a.sealing_gate(a.validity.epoch()).await.unwrap();
+    assert_eq!(a.sealing().encrypts(), Some(false));
+    read_now(&a, vec![says(&a, "b", "unused")]);
+    assert_eq!(a.sealing().encrypts(), Some(false));
+    read_now(&a, vec![says(&a, "b", "sealed")]);
+    assert_eq!(a.sealing().encrypts(), None);
+}
+
+/// When the view of the other nodes is of this lease epoch: once each that the process knows
+/// of was read since the lease was back, and this node itself, all of it in this runtime's
+/// view.
+#[tokio::test]
+async fn a_view_is_of_a_lease_epoch_once_every_node_was_read_in_it() {
+    use wasmkeep_cluster::sealed_state::standing::Since;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let process = super::process::NodeProcess::new();
+    let a = runtime_in(&process, &store, "a");
+    let other = runtime_in(&process, &store, "o");
+    let since = |c: &Cluster| c.seen_by_peers().since;
+    assert_eq!(since(&a), Since::Unknown, "nothing was read");
+    let all = |c: &Cluster| ["a", "b", "o"].map(|id| says(c, id, "unused")).to_vec();
+    read_now(&a, all(&a));
+    assert_eq!(since(&a), Since::Lease);
+    // The other runtime is in no round yet: what was read is not in its view.
+    assert_eq!(since(&other), Since::Unknown);
+
+    begins(&a);
+    assert_eq!(since(&a), Since::Unknown, "read before");
+    let two = ["a", "b"].map(|id| says(&a, id, "unused"));
+    read_now(&a, two.to_vec());
+    assert_eq!(since(&a), Since::Unknown, "one was not");
+    read_now(&a, vec![says(&a, "o", "unused")]);
+    assert_eq!(since(&a), Since::Lease);
+    // Nor is what another runtime reads after that in this one's.
+    read_now(&other, all(&other));
+    assert_eq!(since(&other), Since::Lease);
+    assert_eq!(since(&a), Since::Unknown);
+}

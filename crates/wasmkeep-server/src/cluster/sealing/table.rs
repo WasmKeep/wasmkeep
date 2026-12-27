@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 use wasmkeep_cluster::sealed_state::standing::{
-    Answer, Found, KeyFault, Marked, Node, Peers, Standing, Writes, is_renewed,
+    Answer, Found, KeyFault, Marked, Node, Peers, Since, Standing, Writes, is_renewed,
 };
 use wasmkeep_cluster::sealed_state::{Current, SealedState, Use};
 
@@ -205,7 +205,8 @@ fn say(line: Found<String>, floor: Marked, peers: Peers) -> Said {
     }
 }
 
-fn tell(standing: &mut Standing<String>, epoch: u64, now: u64, said: Said) {
+fn tell(standing: &mut Standing<String>, epoch: u64, now: u64, mut said: Said) {
+    said.peers.since = Since::Asked;
     let verdict = standing.judge(epoch, said);
     standing.settle(epoch, now, now, verdict);
 }
@@ -399,15 +400,16 @@ impl Life {
         self.saw_a_line |= others.iter().any(|other| other.saw_a_line());
     }
 
-    /// Whether the node writes in the clear after `look`. In a new lease epoch it does so in an
-    /// app whose floor is marked only by what the others say in that epoch. And from the moment
+    /// Whether the node writes in the clear after `look`. In a new lease epoch it does so only by
+    /// what the others say in that epoch, whatever the floor says: a mark may have been taken
+    /// back with the line. And from the moment
     /// on at which somebody says that the app is encrypted it does not.
     fn lives(&mut self, look: &Look, errors: &[StateKeyError]) -> bool {
         self.hears(&look.others);
         let before = self.clone();
         let mut clear = self.looks(&look.others, look, errors);
         let new = before.ran_in != Some(look.epoch);
-        if clear && new && look.floor.is_some_and(|floor| floor != Marked::Never) {
+        if clear && new {
             *self = before;
             clear = match &look.anew {
                 Anew::Fails => false,
@@ -567,16 +569,16 @@ fn goes_wrong(past: Past, looks: &[Look], errors: &[StateKeyError]) -> Option<St
             Some(said) => {
                 // As `Sealing::read`.
                 let mut verdict = Some(standing.judge(look.epoch, said.clone()));
-                if verdict.as_ref().is_some_and(|verdict| verdict.is_unheard()) {
+                if verdict.as_ref().is_some_and(|v| v.unheard().is_some()) {
                     let others = match &look.anew {
                         Anew::Same => Some(&look.others),
                         Anew::Others(others) => Some(others),
                         Anew::Fails => None,
                     };
                     verdict = others.map(|others| {
-                        let anew = true;
+                        let since = Since::Asked;
                         let peers = Peers {
-                            anew,
+                            since,
                             ..peers(others)
                         };
                         standing.hears(&peers.seen);

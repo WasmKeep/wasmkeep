@@ -1326,15 +1326,17 @@ async fn a_node_that_stood_still_hears_the_others_before_it_goes_on() {
     node.ask_peers(Box::new(move || saw(says.lock().unwrap().clone())));
     let (now, listed) = (Arc::clone(&said), Arc::new(Mutex::new(None)));
     let (later, lists) = (line(0, 0, Use::Sealed), Arc::clone(&listed));
-    node.ask_peers_anew(Box::new(move || {
-        let answer = lists.lock().unwrap().unwrap_or_default();
-        if answer {
+    node.ask_peers_anew(Box::new(move |_| {
+        // At its start they say nothing of it yet.
+        let answer = *lists.lock().unwrap();
+        if answer == Some(true) {
             *now.lock().unwrap() = vec![(later, "b".to_owned())];
         }
-        Box::pin(std::future::ready(answer))
+        Box::pin(std::future::ready(answer != Some(false)))
     }));
     node.gate(1).await.unwrap();
     assert_eq!(node.encrypts(), Some(false));
+    *listed.lock().unwrap() = Some(false);
     app.keys.mark_for_tests().await;
     app.advance(line(0, 0, Use::Unused), later).await;
     app.put("current", older).await;
@@ -1347,16 +1349,63 @@ async fn a_node_that_stood_still_hears_the_others_before_it_goes_on() {
     assert!(why.contains("live node b saw"), "{why}");
 }
 
-/// An app that was never marked asks the others for nothing, in no lease epoch.
+/// An app that was never marked goes by the rounds of the heartbeats, once for each lease epoch,
+/// and never asks for a listing of all nodes. If the rounds were read since, it asks for nothing.
 #[tokio::test]
-async fn an_app_that_was_never_marked_needs_no_heartbeats() {
-    let app = App::new();
-    let node = app.node();
-    node.ask_peers_anew(Box::new(|| panic!("the heartbeats are read")));
-    for epoch in 1..4 {
-        node.gate(epoch).await.unwrap();
-        assert_eq!(node.encrypts(), Some(false));
+async fn an_app_that_was_never_marked_needs_no_listing() {
+    for read_since in [false, true] {
+        let app = App::new();
+        let node = app.node();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let asks = Arc::clone(&asked);
+        node.ask_peers_anew(Box::new(move |since| {
+            asks.lock().unwrap().push(since);
+            Box::pin(std::future::ready(true))
+        }));
+        if read_since {
+            node.ask_peers(Box::new(|| Peers {
+                since: Since::Lease,
+                ..Peers::default()
+            }));
+        }
+        for epoch in 1..4 {
+            node.gate(epoch).await.unwrap();
+            node.gate(epoch).await.unwrap();
+            again(&node, epoch).await;
+            assert_eq!(node.encrypts(), Some(false));
+        }
+        let expected = if read_since { 0 } else { 3 };
+        assert_eq!(*asked.lock().unwrap(), vec![Since::Lease; expected]);
     }
+}
+
+/// The floor's mark was put back with the line, as a restore of the app's whole prefix does:
+/// nothing says that the app is encrypted but the live nodes, and they are heard all the same.
+#[tokio::test]
+async fn a_mark_that_was_put_back_too_does_not_keep_the_others_from_being_heard() {
+    let app = App::sealed(Use::Unused).await;
+    let node = app.node();
+    let later = Arc::new(Mutex::new(Vec::new()));
+    let (says, answers) = (Arc::clone(&later), Arc::new(Mutex::new(true)));
+    let answer = Arc::clone(&answers);
+    // What the node knows is of before, until it asks.
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let knows = Arc::clone(&read);
+    node.ask_peers(Box::new(move || saw(knows.lock().unwrap().clone())));
+    node.ask_peers_anew(Box::new(move |_| {
+        read.lock().unwrap().clone_from(&says.lock().unwrap());
+        Box::pin(std::future::ready(*answer.lock().unwrap()))
+    }));
+    node.gate(1).await.unwrap();
+    assert_eq!(node.encrypts(), Some(false));
+    // Neither the mark nor the line says anything of what happened meanwhile.
+    *later.lock().unwrap() = vec![(line(0, 0, Use::Sealed), "b".to_owned())];
+    let why = refused(node.gate(2).await);
+    assert!(why.contains("live node b saw"), "{why}");
+
+    let node = app.node();
+    node.ask_peers_anew(Box::new(|_| Box::pin(std::future::ready(false))));
+    unavailable(node.gate(1).await);
 }
 
 /// Somebody saw the app encrypted, and this node hears of it between two looks: from then on
@@ -1386,7 +1435,7 @@ async fn a_node_that_hears_of_it_writes_nothing_before_it_looked() {
             app.advance(line(0, 0, Use::Unused), later).await;
         }
         *said.lock().unwrap() = vec![(later, "b".to_owned())];
-        node.hears();
+        node.hears(&said.lock().unwrap());
         assert!(writes(&node).is_err(), "it did not look yet");
         node.catches_up().await;
         if put_back {

@@ -1487,6 +1487,16 @@ impl Cluster {
         ok
     }
 
+    /// Reads the heartbeat of each node that the process knows of, or lists them if it knows of
+    /// none yet. `true`: every one was read.
+    pub(super) async fn refresh_known(&self) -> bool {
+        let held = self.transport.heard_writers();
+        match held.iter().any(|id| *id != self.node_id) {
+            true => self.refresh_first(held).await,
+            false => self.refresh_view(true).await,
+        }
+    }
+
     /// How long a listing of the listing task may take: it is off the
     /// read path, so a slow LIST still finds new nodes, late. Two read
     /// attempts, the scheduled interval, or 30 s, whichever is longest.
@@ -1840,7 +1850,12 @@ impl Cluster {
             *view = peers;
             *self.away_nodes.lock().unwrap_or_else(|p| p.into_inner()) = away;
         }
-        self.sealing.hears();
+        let note = self.transport.notes();
+        self.viewed
+            .store(note, std::sync::atomic::Ordering::Release);
+        if self.sealing.on() {
+            self.sealing.hears(&self.said_by_peers().seen);
+        }
         // The same bodies, for the requests kept until a dead node's
         // actors are free: no bucket request. Only those just read and
         // not older than a body of that lease the process already read

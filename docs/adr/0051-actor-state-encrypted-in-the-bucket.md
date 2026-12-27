@@ -1688,22 +1688,36 @@ again.
 whose heartbeat still counts, so while a node has its lease the app is not encrypted behind its back.
 Between two of its lease epochs it may be: the node stood still, or was cut off from the bucket, and
 the command did not wait for it. So in a new epoch neither what it did before nor what it heard
-before is enough. Where the line says that the app is not encrypted, it reads the floor once more.
-Without a mark there, that is all: an app that was never encrypted costs one GET more for each
-lease epoch, and no listing. With a mark, it reads the heartbeats of all nodes anew and then the
-line again; if they cannot be read, it knows nothing, acquires no actor, and asks again. Only an
-app that is half way pays for that. What the node ran before then counts again, once the others were
+before is enough. Where the line says that the app is not encrypted:
+
+- **It goes by what the others say in this epoch, mark or no mark:** each node that it knows of was
+  read since its lease was back. As a rule the rounds of the heartbeats did that already. If not, it
+  reads them, once for all apps of the process, before it reads the line. If one cannot be read, it
+  knows nothing, acquires no actor, and asks again.
+- **It reads the floor once more.** Beside a mark it reads a new listing of all nodes too, and the
+  line again: a node that took another's place meanwhile is known by nothing else. Only an app that
+  is half way pays for that.
+
+An app that was never encrypted so costs one GET more for each lease epoch, and a round of heartbeats
+if none was read since: nothing at rest. What the node ran before counts again, once the others were
 heard and said nothing later.
 
-**What stays open.** (A) The floor's mark is put back together with the line, as a restore of the
-app's whole prefix from before the encryption does: without a mark the node does not hear the others
-anew, and writes in the clear until its next read of their heartbeats, some seconds later. (B) No
-other node of the app is live when it comes back: nobody can say what it missed.
+What a node remembers of the floor cannot stand in for that GET: that there was no mark is what it
+would have to know, and the mark may have come while it was away. A floor that cannot be read is no
+answer, and the next request asks again.
+
+**What stays open:** no other node of the app that saw the later line is live when it comes back. Then
+nobody can say what it missed: it goes on by what it ran before, or, if the mark was put back as
+well, by the line. To refuse there would cost more than it closes: an app of one node that is half
+way would stop at each outage of the bucket longer than its lease, until somebody ends `state seal`
+or gives it up. And without a mark nothing tells such an app from one that was never encrypted, so
+all of those would have to refuse.
 
 This was missing in 0.22.0 and 0.23.0. A node that came back in the few seconds between the end of
 its lease and its fence, beside an older line that was put back in just that time, went by what it
 had heard before, and wrote in the clear although live nodes had seen the later line. The simulation
-found it at one seed of 20,000.
+found it at one seed of 20,000. Until 0.23.1 a node heard the others anew only beside a mark, so
+the same was left where the mark was put back too, as a restore of the app's whole prefix does.
 
 **When what such a node sent can still land:** each request of an actor's history asks for the
 lease each time it goes on, so nothing goes out after the lease is over, and `--finish` waits for

@@ -1197,6 +1197,17 @@ async fn a_node_that_begins_half_way_is_let_in_by_one_that_serves_the_app() {
 /// for a while. It takes no write until it has: a saw the later line.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_was_away_for_the_conversion_writes_nothing_beside_an_older_line() {
+    away_for_the_conversion(false).await;
+}
+
+/// The same after the app's whole prefix was put back as it was before: its floor says no more
+/// that anybody began to encrypt the app.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_was_away_for_the_conversion_writes_nothing_beside_an_older_floor() {
+    away_for_the_conversion(true).await;
+}
+
+async fn away_for_the_conversion(floor_too: bool) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&store).await.unwrap();
     let key = SecretsKey::generate().unwrap();
@@ -1226,6 +1237,8 @@ async fn a_node_that_was_away_for_the_conversion_writes_nothing_beside_an_older_
     }
     let line = StorePath::from("formats/default/shop/state-keys/current");
     let older = store.get(&line).await.unwrap().bytes().await.unwrap();
+    let floor = StorePath::from("formats/default/shop/floor");
+    let older_floor = store.get(&floor).await.unwrap().bytes().await.unwrap();
     away.store(true, Ordering::SeqCst);
     let operator = Operator::new(whole(&store), PREFIX, "default", "shop");
     let wait = Wait {
@@ -1235,6 +1248,11 @@ async fn a_node_that_was_away_for_the_conversion_writes_nothing_beside_an_older_
     let sealed = operator.beside_this_version().seal(keys, &key, wait).await;
     assert_eq!(sealed.unwrap().waiting, Vec::<String>::new());
     store.put(&line, older.into()).await.unwrap();
+    if floor_too {
+        let sealed = store.get(&floor).await.unwrap().bytes().await.unwrap();
+        assert_ne!(sealed, older_floor, "it was marked");
+        store.put(&floor, older_floor.into()).await.unwrap();
+    }
     // It says that it saw the later line, whether it looked at this one or not.
     let seen = said(&store, "a").await.unwrap().seen.unwrap();
     assert_eq!(seen.used, "sealed");
