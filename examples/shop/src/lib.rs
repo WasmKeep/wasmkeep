@@ -122,15 +122,30 @@ enum Action {
 }
 
 // These are the test provider's rules. A different API may use different statuses.
-fn decide(reply: Result<http::Fetched, String>, now: u64, pause: u64, deadline: u64) -> Action {
+fn decide(
+    reply: Result<http::Fetched, http::FetchError>,
+    keyed: bool,
+    now: u64,
+    pause: u64,
+    deadline: u64,
+) -> Action {
     let after = match reply {
-        Ok(r) if r.status == 200 && r.body.len() <= MAX_REPLY => return Action::Complete(r.body),
-        Ok(ref r) if r.status == 429 || (500..600).contains(&r.status) => {
+        Ok(r) if r.status == 200 && !r.truncated => return Action::Complete(r.body),
+        Ok(ref r) if keyed && (r.status == 429 || (500..600).contains(&r.status)) => {
             r.headers.get("retry-after")
         }
-        Ok(r) if (400..500).contains(&r.status) => return Action::Refused,
+        Ok(r) if r.status != 429 && (400..500).contains(&r.status) => return Action::Refused,
         Ok(_) => return Action::Check,
-        Err(_) => None, // The provider may already have charged the customer.
+        Err(e)
+            if matches!(
+                e.kind,
+                http::FetchKind::NotAllowed | http::FetchKind::InvalidRequest
+            ) =>
+        {
+            return Action::Check;
+        }
+        Err(e) if e.sent == http::Sent::No || keyed => None,
+        Err(_) => return Action::Check, // A charge may already have gone through.
     };
     let at = retry_at(now, pause, after);
     if at >= deadline {
@@ -165,8 +180,8 @@ fn deliver() -> Result<(), SqlError> {
     }
     let url = format!("{}{path}", env::get("PROVIDER_URL").unwrap_or_default());
     let headers = [("idempotency-key", key.as_str())];
-    let reply = http::fetch("POST", &url, &headers, body, Duration::ZERO, MAX_REPLY + 1);
-    match decide(reply, now_ms(), *pause as u64, deadline) {
+    let reply = http::fetch("POST", &url, &headers, body, Duration::ZERO, MAX_REPLY);
+    match decide(reply, !key.is_empty(), now_ms(), *pause as u64, deadline) {
         Action::Complete(body) => finish(200, &body),
         Action::Refused => finish(422, b"refused"),
         Action::Check => finish(409, b"check with provider"),
@@ -261,29 +276,41 @@ mod tests {
             Ok(http::Fetched {
                 status,
                 headers: [("Retry-After", "3")].into_iter().collect(),
+                truncated: false,
                 body: Vec::new(),
             })
         };
-        let action = |reply| decide(reply, 1000, 1000, 5000);
-        assert_eq!(action(Err("lost reply".into())), Action::Retry(2000));
+        let action = |reply| decide(reply, true, 1000, 1000, 5000);
+        let timeout = |sent| {
+            Err(http::FetchError {
+                sent,
+                kind: http::FetchKind::Timeout,
+                message: "timeout".into(),
+            })
+        };
+        assert_eq!(action(timeout(http::Sent::Maybe)), Action::Retry(2000));
+        let unkeyed = |sent| decide(timeout(sent), false, 1000, 1000, 5000);
+        assert_eq!(unkeyed(http::Sent::Maybe), Action::Check);
+        assert_eq!(unkeyed(http::Sent::No), Action::Retry(2000));
         assert_eq!(action(reply(429)), Action::Retry(4000));
         assert_eq!(action(reply(500)), Action::Retry(4000));
         assert_eq!(action(reply(400)), Action::Refused);
         assert_eq!(action(reply(302)), Action::Check);
-        assert_eq!(decide(reply(429), 1000, 1000, 4000), Action::Check);
+        assert_eq!(decide(reply(429), true, 1000, 1000, 4000), Action::Check);
     }
 
     #[test]
     fn a_prefix_is_never_an_answer() {
-        let answer = |len| {
+        let answer = |truncated| {
             let reply = http::Fetched {
                 status: 200,
                 headers: Default::default(),
-                body: vec![b'x'; len],
+                body: vec![b'x'; MAX_REPLY],
+                truncated,
             };
-            decide(Ok(reply), 1000, 1000, 5000)
+            decide(Ok(reply), true, 1000, 1000, 5000)
         };
-        assert_eq!(answer(MAX_REPLY), Action::Complete(vec![b'x'; MAX_REPLY]));
-        assert_eq!(answer(MAX_REPLY + 1), Action::Check);
+        assert_eq!(answer(false), Action::Complete(vec![b'x'; MAX_REPLY]));
+        assert_eq!(answer(true), Action::Check);
     }
 }

@@ -87,11 +87,46 @@ class FetchError(Exception):
     (the message then says `incomplete body`). The status of a response,
     404 or 500 included, is not an error."""
 
+    def __init__(self, message: str, kind: str = "invalid-request", sent: str = "no"):
+        super().__init__(message)
+        self.kind = kind
+        self.sent = sent
+
+
+def _outcome(code: str) -> Tuple[str, str]:
+    """Only the response future can prove that no byte left."""
+    if code in ("DNS-timeout", "connection-timeout"):
+        return "timeout", "no"
+    if code in (
+        "DNS-error", "destination-not-found", "destination-unavailable", "destination-IP-unroutable",
+        "connection-refused", "connection-terminated", "connection-limit-reached", "TLS-protocol-error",
+        "TLS-certificate-error", "TLS-alert-received",
+    ):
+        return "unavailable", "no"
+    if code in ("destination-IP-prohibited", "HTTP-request-denied"):
+        return "not-allowed", "no"
+    if code in ("connection-read-timeout", "connection-write-timeout", "HTTP-response-timeout"):
+        return "timeout", "maybe"
+    if code in (
+        "HTTP-request-length-required", "HTTP-request-method-invalid", "HTTP-request-URI-invalid",
+        "HTTP-request-URI-too-long",
+    ):
+        return "invalid-request", "no"
+    if code in (
+        "HTTP-request-body-size", "HTTP-request-header-section-size", "HTTP-request-header-size",
+        "HTTP-request-trailer-section-size", "HTTP-request-trailer-size",
+        "HTTP-response-header-section-size", "HTTP-response-header-size", "HTTP-response-body-size",
+        "HTTP-response-trailer-section-size", "HTTP-response-trailer-size",
+    ):
+        return "too-large", "maybe"
+    return "unknown-outcome", "maybe"
+
 
 class Fetched:
-    """A response."""
+    """A response. `truncated` means the limit stopped the read before a confirmed end."""
 
-    def __init__(self, status: int, header_list: List[Tuple[str, str]], body: bytes):
+    def __init__(self, status: int, header_list: List[Tuple[str, str]], body: bytes, truncated: bool = False):
+        self.truncated = truncated
         self.status = status
         # Every header in the order received, names in lower case.
         self.header_list = header_list
@@ -359,7 +394,10 @@ class _Item:
     def is_open(self) -> bool:
         return self.phase in (_HEAD, _BODY, _TRAILERS)
 
-    def end(self, response: Optional[Fetched] = None, error: Optional[str] = None) -> None:
+    def end(
+        self, response: Optional[Fetched] = None, error: Optional[str] = None,
+        code: str = "", *, head: bool = False,
+    ) -> None:
         """Ends the request, releasing what it holds, each resource before
         the one it came from."""
         for name in ("stream", "incoming", "trailers", "response", "future"):
@@ -368,11 +406,25 @@ class _Item:
                 setattr(self, name, None)
                 handle.__exit__(None, None, None)
         self.chunks = []
+        failure = None
+        if error is not None:
+            kind, sent = _outcome(code)
+            if self.phase == _QUEUED:
+                sent = "no"
+                if kind == "unknown-outcome":
+                    kind = "invalid-request"
+            elif not head:
+                sent = "maybe"
+                if code in ("connection read timeout", "HTTP response timeout"):
+                    kind = "timeout"
+                elif kind not in ("timeout", "too-large"):
+                    kind = "unknown-outcome"
+            failure = FetchError(error, kind, sent)
         self.phase = _DONE
-        self.result = FetchResult(response, None if error is None else FetchError(error))
+        self.result = FetchResult(response, failure)
 
-    def fetched(self) -> Fetched:
-        return Fetched(self.status, self.header_list, b"".join(self.chunks))
+    def fetched(self, truncated: bool = False) -> Fetched:
+        return Fetched(self.status, self.header_list, b"".join(self.chunks), truncated)
 
     def start(self) -> bool:
         """Builds the request and hands it to the host; False (and done) if
@@ -421,7 +473,7 @@ class _Item:
             self.future = _outgoing.handle(request, options)
         except Err as e:
             outgoing.__exit__(None, None, None)
-            self.end(error=f"{url}: {_describe(e)}")
+            self.end(error=f"{url}: {_describe(e)}", code=_code_name(e.value))
             return False
         self.outgoing = outgoing
         self.phase = _HEAD
@@ -453,7 +505,7 @@ class _Item:
             # Takes `outgoing`.
             OutgoingBody.finish(outgoing, None)
         except Err as e:
-            self.end(error=f"{self.request.url}: sending the body: {_describe(e)}")
+            self.end(error=f"{self.request.url}: sending the body: {_describe(e)}", code=_code_name(e.value))
 
     def advance(self) -> None:
         """Moves the request on as far as it goes without waiting."""
@@ -480,7 +532,7 @@ class _Item:
                         self.tries += 1
                         self.phase = _QUEUED
                         return
-                    self.end(error=f"{url}: {_code_name(code)}")
+                    self.end(error=f"{url}: {_code_name(code)}", code=_code_name(code), head=True)
                     continue
                 self.response = response = inner.value
                 self.status = response.status()
@@ -498,9 +550,9 @@ class _Item:
                 self.phase = _BODY
             elif self.phase == _BODY:
                 ended = False
-                while self.total < limit:
+                while True:
                     try:
-                        chunk = self.stream.read(min(65536, limit - self.total))
+                        chunk = self.stream.read(max(1, min(65536, limit - self.total)))
                     except Err as e:
                         # `closed` is the body's own end; a failed operation
                         # is a broken one (a reset, a close short of the
@@ -509,15 +561,20 @@ class _Item:
                         if isinstance(e.value, StreamError_Closed):
                             ended = True
                             break
-                        self.end(error=f"{url}: incomplete body: {_describe_stream_error(e)}")
+                        why = _describe_stream_error(e)
+                        if self.total == limit:
+                            break
+                        self.end(error=f"{url}: incomplete body: {why}", code=why)
                         return
+                    if self.total == limit:
+                        break  # Nonblocking EOF probe.
                     if not chunk:
                         return  # nothing yet
                     self.chunks.append(chunk)
                     self.total += len(chunk)
                 if not ended:
                     # At the limit: the rest is dropped unread (and not checked).
-                    self.end(response=self.fetched())
+                    self.end(response=self.fetched(truncated=True))
                     return
                 # Closed before the limit: the end, unless the trailers carry
                 # an error.
@@ -534,7 +591,8 @@ class _Item:
                 if not isinstance(got, Ok):
                     self.end(error=f"{url}: incomplete body: its trailers were already taken")
                 elif not isinstance(got.value, Ok):
-                    self.end(error=f"{url}: incomplete body: {_code_name(got.value.value)}")
+                    why = _code_name(got.value.value)
+                    self.end(error=f"{url}: incomplete body: {why}", code=why)
                 else:
                     # Trailers received are the future's child: released first.
                     if got.value.value is not None:

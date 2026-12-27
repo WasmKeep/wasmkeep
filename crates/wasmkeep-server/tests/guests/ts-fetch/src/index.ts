@@ -75,8 +75,10 @@ export default defineActor({
       const r = request(send, params(req.path, "url")[0] ?? "");
       try {
         const got = http.fetch(r.url, r);
+        if (params(req.path, "outcome").length) return got.truncated ? "cut" : "whole";
         return `${got.status}:${got.text()}`;
       } catch (e) {
+        if (params(req.path, "outcome").length && e instanceof http.FetchError) return `${e.kind} ${e.sent}`;
         return `error: ${(e as Error).message}`;
       }
     }

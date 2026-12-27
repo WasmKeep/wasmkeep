@@ -126,12 +126,19 @@ pub fn fetch(req: *wk.Request) !wk.Response {
         _ = params(query, "url", &url);
         _ = params(query, "send", &send);
         const n = std.fmt.parseInt(usize, send[0], 10) catch 0;
+        var flag: [1][:0]const u8 = undefined;
+        const outcome = params(query, "outcome", &flag) > 0;
         var got = wk.fetch(url[0].ptr, options(n)) catch {
+            if (outcome) {
+                const e = wk.lastFetchError().?;
+                return wk.reply(200, "{s} {s}", .{ e.kind, e.sent });
+            }
             put("error: ");
             put(wk.lastError());
             return wk.replyBytes(200, null, out_buf[0..out_len]);
         };
         defer got.deinit();
+        if (outcome) return wk.reply(200, "{s}", .{if (got.truncated()) "cut" else "whole"});
         line(&got);
     } else if (std.mem.eql(u8, path, "/fetch-all")) {
         var items: [max_batch][:0]const u8 = undefined;

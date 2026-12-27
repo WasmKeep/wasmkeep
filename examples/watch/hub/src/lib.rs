@@ -317,7 +317,7 @@ fn deliver() -> Result<(), String> {
             other => {
                 let error = match other {
                     Ok(r) => format!("HTTP {}", r.status),
-                    Err(e) => e,
+                    Err(e) => e.into(),
                 };
                 storage::exec(
                     "UPDATE alerts SET attempts = attempts + 1, last_error = ?2 WHERE seq = ?1",

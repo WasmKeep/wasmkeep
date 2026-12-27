@@ -74,7 +74,12 @@ class Fetch(Actor):
             return filed
         q = parse_qs(query)
         if req.method == "GET" and path == "/fetch":
-            return line(fetch_one(request(q.get("url", [""])[0], int(q.get("send", ["0"])[0]))))
+            result = fetch_one(request(q.get("url", [""])[0], int(q.get("send", ["0"])[0])))
+            if "outcome" in q:
+                if result.error:
+                    return f"{result.error.kind} {result.error.sent}"
+                return "cut" if result.response.truncated else "whole"
+            return line(result)
         if req.method == "GET" and path == "/fetch-all":
             batch = []
             for item in q.get("u", []):

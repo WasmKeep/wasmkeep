@@ -151,7 +151,17 @@ wk_response wk_fetch(wk_request *req) {
     wk_http_request r = request(url[0] ? url[0] : "", send[0] ? atol(send[0]) : 0);
     wk_http_response got;
     wk_http_fetch(&r, &got);
-    line(&out, &got);
+    if (strstr(query, "&outcome=1")) {
+      if (got.ok) {
+        put(&out, got.truncated ? "cut" : "whole", got.truncated ? 3 : 5);
+      } else {
+        put(&out, got.kind, strlen(got.kind));
+        put(&out, " ", 1);
+        put(&out, got.sent, strlen(got.sent));
+      }
+    } else {
+      line(&out, &got);
+    }
     wk_http_response_free(&got);
     free(url[0]);
     free(send[0]);

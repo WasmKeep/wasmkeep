@@ -902,6 +902,7 @@ impl http::Guest for TestActor {
                     .unwrap_or(0);
                 let body = vec![b'x'; send];
                 let method = if send > 0 { "POST" } else { "GET" };
+                let outcome = query_param(&full, "outcome").is_some();
                 match wasmkeep_sdk::http::fetch(
                     method,
                     &url,
@@ -910,6 +911,8 @@ impl http::Guest for TestActor {
                     std::time::Duration::from_secs(5),
                     4096,
                 ) {
+                    Ok(r) if outcome => if r.truncated { "cut" } else { "whole" }.to_owned(),
+                    Err(e) if outcome => format!("{:?} {:?}", e.kind, e.sent).to_lowercase(),
                     Ok(r) => format!("{}:{}", r.status, String::from_utf8_lossy(&r.body)),
                     Err(e) => format!("error: {e}"),
                 }

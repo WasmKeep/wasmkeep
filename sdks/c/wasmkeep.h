@@ -410,6 +410,11 @@ typedef struct wk_http_response {
    * `<url>: incomplete body: ...` for a body that broke before its end.
    * NULL when ok. */
   const char *error;
+  /* Static strings on failure. sent is "no" or "maybe". Both NULL on success. */
+  const char *kind;
+  const char *sent;
+  /* Reading stopped at the limit before confirming the end. */
+  bool truncated;
 } wk_http_response;
 
 /* Sends a request and waits for its response, as the Rust SDK's

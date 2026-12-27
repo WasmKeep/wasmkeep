@@ -4,6 +4,7 @@ same requests against a real server are in
 crates/wasmkeep-server/tests/fetch_langs.rs."""
 
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import host_stub  # noqa: F401 - before wasmkeep
@@ -200,6 +201,8 @@ class Host:
             chunk = reads.pop(0)
             if isinstance(chunk, Exception):
                 raise chunk
+            if len(chunk) > n:
+                reads.insert(0, chunk[n:])
             return chunk[:n]
 
         def stream():
@@ -246,6 +249,26 @@ class SplitUrl(unittest.TestCase):
 
 
 class Fetch(unittest.TestCase):
+    def test_outcomes(self):
+        path = Path(__file__).parents[3] / "crates/wasmkeep-sdk/src/fetch-vectors.txt"
+        for line in path.read_text().splitlines():
+            name, kind, sent = line.split()
+            host = Host({"a/": name.replace("-", "")})
+            with self.subTest(name), self.assertRaises(http.FetchError) as failure:
+                host.run(lambda: http.fetch("http://a/"))
+            self.assertEqual((failure.exception.kind, failure.exception.sent), (kind, sent))
+
+    def test_late_failures_stay_uncertain(self):
+        host = Host({"a/": (200, [b"abc"], "ConnectionTerminated"), "b/": (200, [], "ConnectionReadTimeout")})
+        got = host.run(lambda: http.fetch_all([http.FetchRequest("http://a/"), http.FetchRequest("http://b/")]))
+        self.assertEqual([(r.error.kind, r.error.sent) for r in got], [("unknown-outcome", "maybe"), ("timeout", "maybe")])
+
+    def test_exact_limit_and_prefix(self):
+        host = Host({"a/": (200, [b"abc"])})
+        for limit in (2, 3, 4):
+            r = host.run(lambda: http.fetch("http://a/", limit=limit))
+            self.assertEqual((r.body, r.truncated), (b"abc"[:limit], limit < 3))
+
     def test_a_response_and_its_resources_released_children_first(self):
         host = Host({"a/ok": (200, [b"hel", b"", b"lo"])})
         r = host.run(lambda: http.fetch("http://a/ok", headers={"x-one": "1"}))
@@ -296,6 +319,7 @@ class Fetch(unittest.TestCase):
             with self.subTest(url), self.assertRaises(http.FetchError) as e:
                 host.run(lambda: http.fetch(url))
             self.assertEqual(str(e.exception), want)
+            self.assertEqual(e.exception.sent, "maybe" if "incomplete body" in want else "no")
 
 
 class FetchAll(unittest.TestCase):

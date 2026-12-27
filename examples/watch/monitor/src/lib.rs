@@ -159,7 +159,7 @@ fn check(cfg: &Config) -> Check {
             ok: false,
             status: None,
             ms,
-            error: Some(e),
+            error: Some(e.into()),
         },
     }
 }

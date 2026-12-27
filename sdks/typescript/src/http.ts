@@ -28,10 +28,10 @@ import {
 import { poll, type Pollable } from "wasi:io/poll@0.2.12";
 import type { InputStream } from "wasi:io/streams@0.2.12";
 import { describe, describeStreamError as describeStreamErrorOf, dispose, streamErrorTag } from "./stream-error";
-import { FetchError, splitUrl } from "./url";
+import { FetchError, outcome, splitUrl } from "./url";
 import { HeaderList, fieldsToPairs, firstValues, pairsOf, type HeadersInit } from "./headers";
 
-export { FetchError } from "./url";
+export { FetchError, type FetchKind } from "./url";
 
 /** What to send. Every field is optional. */
 export interface FetchOptions {
@@ -59,6 +59,8 @@ export type FetchResult = { ok: true; response: Fetched } | { ok: false; error: 
 
 /** A response. */
 export interface Fetched {
+  /** Reading stopped at the limit before confirming the end. */
+  truncated: boolean;
   status: number;
   /** By name in lower case; of a repeated header, the first value.
    * @deprecated Use `fields`: it finds a name in any case, and has every value. */
@@ -217,8 +219,11 @@ function end(it: Item, result: FetchResult): void {
   it.result = result;
 }
 
-function failed(it: Item, message: string): void {
-  end(it, { ok: false, error: new FetchError(message) });
+function failed(it: Item, message: string, code = ""): void {
+  const [reason] = outcome(code);
+  const kind = code === "connection read timeout" || code === "HTTP response timeout" ? "timeout"
+    : reason === "timeout" || reason === "too-large" ? reason : "unknown-outcome";
+  end(it, { ok: false, error: new FetchError(message, kind, "maybe") });
 }
 
 /** An option's value: the default for none and for 0, as in every SDK. */
@@ -275,7 +280,8 @@ function start(it: Item): boolean {
       it.future = handle(request, requestOptions);
     } catch (e) {
       dispose(outgoing);
-      throw new FetchError(`${url}: ${describe(e)}`);
+      const [kind] = outcome(streamErrorTag(e) ?? "");
+      throw new FetchError(`${url}: ${describe(e)}`, kind === "unknown-outcome" ? "invalid-request" : kind, "no");
     }
     it.outgoing = outgoing;
     it.phase = "head";
@@ -318,7 +324,7 @@ function sendBody(it: Item): void {
   try {
     OutgoingBody.finish(outgoing, undefined);
   } catch (e) {
-    failed(it, `${it.request.url}: sending the body: ${describe(e)}`);
+    failed(it, `${it.request.url}: sending the body: ${describe(e)}`, streamErrorTag(e));
   }
 }
 
@@ -350,7 +356,8 @@ function advance(it: Item): void {
           it.phase = "queued";
           return;
         }
-        failed(it, `${url}: ${describe(result.val.val)}`);
+        const code = result.val.val;
+        end(it, { ok: false, error: new FetchError(`${url}: ${describe(code)}`, ...outcome(code.tag)) });
         continue;
       }
       const response = result.val.val;
@@ -369,10 +376,10 @@ function advance(it: Item): void {
       it.phase = "body";
     } else if (it.phase === "body") {
       let ended = false;
-      while (it.total < limit) {
+      for (;;) {
         let chunk: Uint8Array;
         try {
-          chunk = it.stream!.read(BigInt(Math.min(65_536, limit - it.total)));
+          chunk = it.stream!.read(BigInt(Math.max(1, Math.min(65_536, limit - it.total))));
         } catch (e) {
           // `closed` is the body's own end; `last-operation-failed` is a
           // broken one (a reset, a close short of the Content-Length or
@@ -381,16 +388,19 @@ function advance(it: Item): void {
             ended = true;
             break;
           }
-          failed(it, `${url}: incomplete body: ${describeStreamError(e)}`);
+          const why = describeStreamError(e);
+          if (it.total === limit) break;
+          failed(it, `${url}: incomplete body: ${why}`, why.split(":")[0]);
           return;
         }
+        if (it.total === limit) break; // Nonblocking EOF probe.
         if (chunk.length === 0) return; // nothing yet
         it.chunks.push(chunk);
         it.total += chunk.length;
       }
       if (!ended) {
         // At the limit, the rest is dropped unread (and not checked).
-        end(it, { ok: true, response: fetched(it) });
+        end(it, { ok: true, response: fetched(it, true) });
         return;
       }
       // Closed before the limit: the end, unless the trailers carry an error.
@@ -406,7 +416,7 @@ function advance(it: Item): void {
       // Trailers, when there are some, are the future's child: dropped first.
       if (ended.tag === "ok" && ended.val.tag === "ok" && ended.val.val) dispose(ended.val.val);
       if (ended.tag === "err") failed(it, `${url}: incomplete body: its trailers were already taken`);
-      else if (ended.val.tag === "err") failed(it, `${url}: incomplete body: ${describe(ended.val.val)}`);
+      else if (ended.val.tag === "err") failed(it, `${url}: incomplete body: ${describe(ended.val.val)}`, ended.val.val.tag);
       else end(it, { ok: true, response: fetched(it) });
       return;
     } else {
@@ -416,7 +426,7 @@ function advance(it: Item): void {
 }
 
 /** The response `it` read. */
-function fetched(it: Item): Fetched {
+function fetched(it: Item, truncated = false): Fetched {
   const bytes = new Uint8Array(it.total);
   let at = 0;
   for (const c of it.chunks) {
@@ -425,6 +435,7 @@ function fetched(it: Item): Fetched {
   }
   const decoder = new TextDecoder();
   return {
+    truncated,
     status: it.status!,
     headers: firstValues(it.headers!),
     headerList: it.headers!.map(([n, v]) => [n, v]),

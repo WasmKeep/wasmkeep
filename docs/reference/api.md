@@ -1689,6 +1689,46 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | Python, Go, C and Zig: writing a workflow. They start one, follow it, send it events and cancel it |
 
+## Outgoing HTTP
+
+`fetch` and each batch entry give a response or an error. A status such
+as 500 is a response. The error keeps its text and adds two fields.
+
+| SDK | Failure | Cut response |
+| --- | --- | --- |
+| Rust | `http::FetchError { kind, sent, message }` with `http::FetchKind` and `http::Sent` | `r.truncated` |
+| TypeScript | `http.FetchError` with `kind`, `sent` and `message` | `r.truncated` |
+| Python | `http.FetchError` with `kind`, `sent` and `str(e)` | `r.truncated` |
+| Go | `error` holding `*wasmkeep.FetchError` with `Kind`, `Sent` and `Message` | `r.Truncated` |
+| C | `wk_http_response` with `kind`, `sent` and `error` when `!ok` | `r.truncated` |
+| Zig | On `error.Fetch`, read `wk.lastFetchError().?` and `wk.lastError()`. In a batch use `r.failure().?` and `r.err()`. Details have `kind` and `sent`. | `r.truncated()` |
+
+`sent` is `no` only when no byte of this request left the host. Otherwise
+it is `maybe`. Rust uses `Sent::No` and `Sent::Maybe`. A timeout can give
+either. [Retry an uncertain write](../apis-outside.md#when-the-outcome-is-unknown)
+only with the same key and a provider that honours it.
+
+| Kind | Rust | Meaning |
+| --- | --- | --- |
+| `not-allowed` | `NotAllowed` | Host rules refused the address or port. |
+| `unavailable` | `Unavailable` | Lookup, connection or TLS failed, or the host had no slot. |
+| `timeout` | `Timeout` | A deadline passed. |
+| `unknown-outcome` | `UnknownOutcome` | Broken connection, incomplete reply or other uncertain failure. |
+| `invalid-request` | `InvalidRequest` | The request could not be built. |
+| `too-large` | `TooLarge` | A size limit or length check failed. |
+
+A response body cut at the requested limit still succeeds. At the limit
+the SDK checks for an immediate end without waiting for more data.
+`truncated` is true if the end was not confirmed. An exact fit with a
+delayed end marker can therefore be flagged. A break before the limit
+is an error.
+
+The [shared cases](../../crates/wasmkeep-sdk/src/fetch-vectors.txt) give
+the WASI code, kind and sent value for a failed response future on
+WasmKeep. Local validation and synchronous rejection happen before any
+send. Body and trailer failures are always uncertain. For privacy, a
+name with only blocked addresses looks like a failed lookup.
+
 ## Also available
 
 The `actor` world includes the standard `wasi:http/proxy` world: outbound HTTP (`wasi:http/outgoing-handler`), clocks, randomness and stdio (what an actor writes to stdout and stderr goes to the node's log, line by line, within `--guest-log-rate`), and the `wasi:io` streams `blobs` reads and writes files through. The `wasi:cli` interfaces most standard libraries import are present but empty: no arguments, environment or terminal. `wasi:filesystem` and `wasi:sockets`, which many toolchains import whether or not the code uses them, are linked but reach nothing: no directory is opened to the guest, and every socket and name lookup is refused. A component importing an interface the host does not provide is refused at deploy time.

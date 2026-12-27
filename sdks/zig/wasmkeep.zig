@@ -590,6 +590,19 @@ pub const FetchRequest = struct {
     options: FetchOptions = .{},
 };
 
+/// The strings are static. See lastError() or Fetched.err() for the message.
+pub const FetchError = struct {
+    kind: []const u8,
+    sent: []const u8,
+};
+
+var fetch_failure: ?FetchError = null;
+
+/// Details of error.Fetch until the next single fetch.
+pub fn lastFetchError() ?FetchError {
+    return fetch_failure;
+}
+
 /// What one request gave: a response, or why there is none (`err`). Call
 /// `deinit` when done, in both cases.
 pub const Fetched = struct {
@@ -602,6 +615,15 @@ pub const Fetched = struct {
 
     pub fn status(self: *const Fetched) u16 {
         return self.raw.status;
+    }
+
+    pub fn failure(self: *const Fetched) ?FetchError {
+        if (self.raw.ok) return null;
+        return .{ .kind = std.mem.span(self.raw.kind), .sent = std.mem.span(self.raw.sent) };
+    }
+
+    pub fn truncated(self: *const Fetched) bool {
+        return self.raw.truncated;
     }
 
     /// The whole body, or its first `limit` bytes.
@@ -647,7 +669,9 @@ fn toRequest(url: [*:0]const u8, o: FetchOptions) c.wk_http_request {
 pub fn fetch(url: [*:0]const u8, options: FetchOptions) Error!Fetched {
     var r: Fetched = undefined;
     const request = toRequest(url, options);
+    fetch_failure = null;
     if (!c.wk_http_fetch(&request, &r.raw)) {
+        fetch_failure = r.failure();
         r.deinit();
         return error.Fetch;
     }

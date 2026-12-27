@@ -89,6 +89,16 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 		opts.Body = []byte(strings.Repeat("x", send))
 	}
 	r, err := wasmkeep.Fetch(q.Get("url"), opts)
+	if q.Has("outcome") {
+		if err != nil {
+			e := err.(*wasmkeep.FetchError)
+			return wasmkeep.Text(200, e.Kind+" "+e.Sent)
+		}
+		if r.Truncated {
+			return wasmkeep.Text(200, "cut")
+		}
+		return wasmkeep.Text(200, "whole")
+	}
 	if err != nil {
 		return wasmkeep.Text(200, "error: "+err.Error())
 	}

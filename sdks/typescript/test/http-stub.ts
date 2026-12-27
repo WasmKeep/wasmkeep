@@ -6,8 +6,12 @@
 /** What each request sent: its headers and the chunks of its body. */
 export const sent: { headers: [string, Uint8Array][]; chunks: Uint8Array[]; finished: boolean }[] = [];
 let refusals = 0;
+let failure: string | undefined;
+let reply: Uint8Array = new Uint8Array();
+export function failHead(tag: string): void { failure = tag; }
+export function respond(bytes: Uint8Array): void { reply = bytes; }
 export function refuseNext(n: number): void { refusals = n; }
-export function reset(): void { sent.length = 0; refusals = 0; }
+export function reset(): void { sent.length = 0; refusals = 0; failure = undefined; reply = new Uint8Array(); }
 
 const disposable = { [Symbol.dispose]() {} };
 const closed = () => { throw { payload: { tag: "closed" } }; };
@@ -49,7 +53,16 @@ export class RequestOptions {
 }
 
 export class IncomingBody {
-    stream() { return { read: closed, subscribe: () => disposable, ...disposable }; }
+    stream() {
+        let left = reply;
+        function read(want: bigint) {
+            if (!left.length) return closed();
+            const part = left.subarray(0, Number(want));
+            left = left.subarray(part.length);
+            return part;
+        }
+        return { read, subscribe: () => disposable, ...disposable };
+    }
     static finish(_b: IncomingBody) {
         return { get: () => ({ tag: "ok", val: { tag: "ok", val: undefined } }), subscribe: () => disposable, ...disposable };
     }
@@ -60,7 +73,9 @@ export function httpErrorCode(_e: unknown) { return undefined; }
 
 export function handle(request: OutgoingRequest, _options: RequestOptions) {
     let answer: unknown;
-    if (refusals > 0) {
+    if (failure) {
+        answer = { tag: "ok", val: { tag: "err", val: { tag: failure } } };
+    } else if (refusals > 0) {
         refusals -= 1;
         answer = { tag: "ok", val: { tag: "err", val: { tag: "connection-limit-reached" } } };
     } else {
