@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use wasmtime::component::{Component, InstancePre, Linker};
@@ -176,14 +177,14 @@ impl Runtime {
     /// running longer than the CPU budget traps with
     /// [`CpuBudgetExceeded`](crate::CpuBudgetExceeded).
     pub fn new_store<T: 'static>(&self, data: T) -> Store<T> {
-        self.store(data, self.cpu_budget, Execution::Sync).0
+        self.store(data, self.cpu_budget, Execution::Sync, None).0
     }
 
     /// Like [`new_store`](Self::new_store), for stores driven with
     /// `*_async` calls: a running guest also yields to the executor on every
     /// epoch tick.
     pub fn new_async_store<T: 'static>(&self, data: T) -> Store<T> {
-        self.store(data, self.cpu_budget, Execution::Async).0
+        self.store(data, self.cpu_budget, Execution::Async, None).0
     }
 
     /// Like [`new_async_store`](Self::new_async_store), with its own CPU
@@ -200,7 +201,7 @@ impl Runtime {
         data: T,
         budget: Duration,
     ) -> (Store<T>, CpuMeter) {
-        self.store(data, budget, Execution::Async)
+        self.store(data, budget, Execution::Async, None)
     }
 
     /// The CPU budget stores get by default.
@@ -212,7 +213,19 @@ impl Runtime {
     /// across events (an actor's): call [`CpuMeter::reset_event`] at the start of
     /// each event so every event gets the full budget.
     pub fn new_metered_async_store<T: 'static>(&self, data: T) -> (Store<T>, CpuMeter) {
-        self.store(data, self.cpu_budget, Execution::Async)
+        self.store(data, self.cpu_budget, Execution::Async, None)
+    }
+
+    /// Like [`Self::new_metered_async_store_with_budget`]. Add each completed
+    /// guest segment to `total_ns`, including start functions and work before
+    /// a cancellation. Resetting the event leaves the total intact.
+    pub fn new_counted_async_store<T: 'static>(
+        &self,
+        data: T,
+        budget: Duration,
+        total_ns: Arc<AtomicU64>,
+    ) -> (Store<T>, CpuMeter) {
+        self.store(data, budget, Execution::Async, Some(total_ns))
     }
 
     // u64::MAX per event is effectively unlimited: even 10^12 units/second
@@ -223,6 +236,7 @@ impl Runtime {
         data: T,
         budget: Duration,
         execution: Execution,
+        total_ns: Option<Arc<AtomicU64>>,
     ) -> (Store<T>, CpuMeter) {
         let mut store = Store::new(&self.engine, data);
         // Wasmtime copies a call's strings and lists out of the guest
@@ -232,7 +246,7 @@ impl Runtime {
         if self.measure_fuel {
             let _ = store.set_fuel(u64::MAX); // Enabled by this runtime.
         }
-        let meter = cpu::install(&mut store, budget, self.epoch_tick, execution);
+        let meter = cpu::install(&mut store, budget, self.epoch_tick, execution, total_ns);
         (store, meter)
     }
 }

@@ -683,6 +683,19 @@ fn check_forward(raw: &str, base: &str, golden: &str) {
     assert_eq!(redact(raw, base, None), golden, "{raw}");
 }
 
+/// Only the client side of a streamed forward belongs to ingress.
+#[tokio::test]
+async fn usage_counts_the_client_side_of_a_forward() {
+    let me = sender("http://owner").await;
+    let mut req = forwarded(());
+    *req.uri_mut() = "/actor/room/a%20b/inner?q=1".parse().unwrap();
+    assert!(!from_node(&req));
+    me.prepare_forward("owner", "forward", &mut req)
+        .await
+        .unwrap();
+    assert!(from_node(&req));
+}
+
 /// A forward of a body read into memory.
 #[tokio::test]
 async fn a_buffered_forward_sends_these_bytes() {
@@ -711,7 +724,7 @@ async fn a_streamed_forward_sends_these_bytes() {
             let me = Arc::clone(&forwarder);
             async move {
                 let (parts, body) = req.into_parts();
-                let mut req = forwarded(body);
+                let mut req = forwarded(crate::metrics::usage::CountBody::new(body, None));
                 // As the client sent it, framing and all.
                 *req.headers_mut() = parts.headers;
                 Ok::<_, std::convert::Infallible>(me.forward("owner", req).await)

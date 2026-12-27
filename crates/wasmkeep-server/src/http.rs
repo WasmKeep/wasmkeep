@@ -15,7 +15,17 @@ use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
 use crate::cluster_tls::pinning::PinSet;
 pub use crate::front::HttpComponent;
+use crate::metrics::usage::{CountBody, for_service};
 use crate::{ActorService, Error};
+
+type ByteCounter = Option<Arc<std::sync::atomic::AtomicU64>>;
+
+fn ingress(actors: Option<&ActorService>, sent: &mut ByteCounter) -> ByteCounter {
+    let usage = for_service(actors);
+    crate::metrics::inc(&usage.requests);
+    *sent = Some(Arc::clone(&usage.client.sent));
+    Some(Arc::clone(&usage.client.received))
+}
 
 /// How long in-flight requests get to finish after shutdown is requested.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -74,7 +84,11 @@ pub const HEALTH_PATH: &str = "/_wasmkeep/health";
 pub const READY_PATH: &str = "/_wasmkeep/ready";
 
 impl App {
-    async fn route(&self, mut req: Request<Incoming>) -> Response<HyperOutgoingBody> {
+    async fn route(
+        &self,
+        mut req: Request<Incoming>,
+        sent: &mut ByteCounter,
+    ) -> Response<HyperOutgoingBody> {
         if crate::traces::recording()
             && let Some(node) = self.actors.as_ref().and_then(ActorService::traced_node)
         {
@@ -100,13 +114,16 @@ impl App {
                 {
                     match &self.actors {
                         Some(actors) => {
+                            let received = ingress(Some(actors), sent);
                             crate::traces::attribute("route", "file_link");
                             // The app's ingress rules hold here too: this
                             // branch returns before `prepare_ingress`.
                             if let Some(refused) = actors.admit_link(&req) {
                                 return refused;
                             }
-                            actors.blob_link(req).await
+                            actors
+                                .blob_link(req.map(|b| CountBody::new(b, received)))
+                                .await
                         }
                         None => text_response(StatusCode::NOT_FOUND, "not found\n"),
                     }
@@ -132,11 +149,20 @@ impl App {
             // A placed call refused so never ran: its sender runs it.
             return crate::cluster::hop_refusal(req.headers());
         }
-        if (req.extensions().get::<ArrivedOnClusterPort>().is_none()
-            || req.headers().contains_key(crate::cluster::FORWARDED))
-            && let Some(actors) = &self.actors
-            && let Some(response) = actors.prepare_ingress(&mut req)
-        {
+        let refusal = self
+            .actors
+            .as_ref()
+            .filter(|_| {
+                req.extensions().get::<ArrivedOnClusterPort>().is_none()
+                    || req.headers().contains_key(crate::cluster::FORWARDED)
+            })
+            .and_then(|actors| actors.prepare_ingress(&mut req));
+        let received = if crate::cluster::from_node(&req) {
+            None
+        } else {
+            ingress(self.actors.as_ref(), sent)
+        };
+        if let Some(response) = refusal {
             return response;
         }
         if declares_too_large(&req) {
@@ -163,7 +189,13 @@ impl App {
                 return actors.upgrade(&target.class, &target.name, req).await;
             }
             crate::traces::attribute("route", "actor");
-            return actors.handle(&target.class, &target.name, req).await;
+            return actors
+                .handle_routed(
+                    &target.class,
+                    &target.name,
+                    req.map(|b| CountBody::new(b, received)),
+                )
+                .await;
         }
         // `/actor/` never reaches the front, nor does anything that came in
         // on the cluster port (ADR 0023): the front runs on the node that
@@ -193,7 +225,12 @@ impl App {
         let mut response = match &self.front {
             Some(front) => {
                 crate::traces::attribute("route", "front");
-                front.serve(req, self.actors.as_ref()).await
+                front
+                    .serve(
+                        req.map(|b| CountBody::new(b, received)),
+                        self.actors.as_ref(),
+                    )
+                    .await
             }
             None => text_response(StatusCode::NOT_FOUND, "not found\n"),
         };
@@ -1034,7 +1071,9 @@ async fn serve_connection<I>(
                 Some(peer) => peer.is_live() && app.traced_sender(req, Some(peer)),
                 None => app.traced_sender(req, None),
             });
+            let mut sent = None;
             let answering = async {
+                let sent = &mut sent;
                 let result = trace
                     .run(async move {
                         #[cfg(test)]
@@ -1046,8 +1085,8 @@ async fn serve_connection<I>(
                         req.extensions_mut().insert(PeerAddress(peer));
                         let Some(cluster) = cluster else {
                             let response = match &app {
-                                Served::One(app) => app.route(req).await,
-                                Served::Table(t) => t.route_public(req, &first).await,
+                                Served::One(app) => app.route(req, sent).await,
+                                Served::Table(t) => t.route_public(req, &first, sent).await,
                             };
                             return Ok::<_, std::convert::Infallible>(response);
                         };
@@ -1080,7 +1119,7 @@ async fn serve_connection<I>(
                         req.extensions_mut()
                             .insert(ArrivedOnClusterPort(cluster.clone()));
                         let response = match &app {
-                            Served::One(app) => app.route(req).await,
+                            Served::One(app) => app.route(req, sent).await,
                             Served::Table(t) => t.route_cluster(req).await,
                         };
                         // Nor is an answer delivered to a peer whose pin lapsed while
@@ -1107,7 +1146,7 @@ async fn serve_connection<I>(
             // Boxed: a request's whole way through the node is large.
             let response = Box::pin(panicked::answered(answering)).await;
             trace.attribute("status", i64::from(response.status().as_u16()));
-            Ok::<_, std::convert::Infallible>(response)
+            Ok::<_, std::convert::Infallible>(response.map(|b| CountBody::new(b, sent)))
         }
     });
     // A hop carries the client's head and the node's own headers; the

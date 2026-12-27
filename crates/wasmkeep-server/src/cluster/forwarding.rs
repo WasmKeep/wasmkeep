@@ -482,7 +482,7 @@ pub(crate) trait ForwardBody:
 }
 
 /// A client's request, its body streaming through.
-impl ForwardBody for Incoming {
+impl ForwardBody for crate::metrics::usage::CountBody<Incoming> {
     fn client(clients: &Clients) -> Client<ClusterConnector, Self> {
         clients.request.clone()
     }
