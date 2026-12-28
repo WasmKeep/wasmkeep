@@ -105,6 +105,10 @@ Within 15 seconds the log says `a new certificate`, with its names and its end.
 certbot remembers these settings, and its timer renews. Check that with
 `sudo certbot renew --dry-run`.
 
+Our tests run the `openssl` command, a challenge in that folder and the script. We
+have not tried certbot itself or a real authority yet: if something differs, please
+[tell us](https://github.com/WasmKeep/wasmkeep/issues).
+
 ## What the node does
 
 - **A changed pair is taken when it is good:** both files are whole, the key is
@@ -136,8 +140,11 @@ certbot remembers these settings, and its timer renews. Check that with
   page holds up to six for about 30 seconds after its last request. If hundreds
   of people come from one address, or a CDN is in front, raise the limit; 0 is
   none.
-- **A stranger cannot shut you out.** The two ports together leave a tenth of
-  `--max-connections` (256 at most) to `--listen`, for your health checks. One
+- **Strangers can shut out your clients, not you.** Some 39
+  addresses that connect, stay silent and come again can hold every place of the two
+  ports. Your health checks and the nodes' own calls are not touched. If you expect
+  attacks, put a service in front that protects against them. The two ports leave a
+  tenth of `--max-connections` (256 at most) to `--listen`, for your checks. One
   address has 16 handshakes under way at once, and more wait. All handshakes together
   compute on a quarter of the processor's cores at most, one at least.
 - **TLS 1.3 and 1.2.** There is no setting for ciphers. Prefer a P-256 key
