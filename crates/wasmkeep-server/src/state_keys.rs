@@ -70,11 +70,11 @@ mod rights;
 pub use carry::{Adoption, Bring, Carried};
 pub use copies::Tried;
 pub use history::{History, Under};
-pub(crate) use operate::MARK_BACK_WITHIN;
 pub use operate::{
     Estimate, Finish, Finished, Left, Lost, OperateError, Operator, Rewrite, Rotated, Sealed, Wait,
     WithoutARecord,
 };
+pub(crate) use operate::{MARK_BACK_WITHIN, seen};
 pub use report::{Copy, Number, Report, Standing};
 pub use retire::{Kept, Retired, apps_with_data_keys};
 pub use rights::{Right, Rights, Unread};
@@ -678,6 +678,15 @@ pub enum Glance {
     Stands(Current),
 }
 
+/// What becomes of the oldest number taken when a data key is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Oldest {
+    /// It stays: what is there is still read.
+    Stays,
+    /// It is the one that is drawn.
+    Drawn,
+}
+
 /// How an app stands, and the data key that its line names, or why that does
 /// not open: see [`StateKeys::stand`].
 pub(crate) type Stand = (Current, Result<DataKey, StateKeyError>);
@@ -1068,7 +1077,7 @@ impl StateKeys {
     /// Nothing that was current before is changed by a failure.
     pub async fn first(&self, keys: &[SecretsKey]) -> Result<DataKey, StateKeyError> {
         if self.current().await?.is_none() {
-            match self.draw(keys, None).await {
+            match self.draw(keys, None, Oldest::Stays).await {
                 Err(StateKeyError::Moved(Some(_))) => {}
                 drawn => return drawn,
             }
@@ -1093,10 +1102,30 @@ impl StateKeys {
     /// current key stays as it was, but after a failed announcement, which
     /// says so.
     pub async fn rotate(&self, keys: &[SecretsKey], from: u64) -> Result<DataKey, StateKeyError> {
-        self.draw(keys, Some(from)).await
+        self.draw(keys, Some(from), Oldest::Stays).await
     }
 
-    async fn draw(&self, keys: &[SecretsKey], from: Option<u64>) -> Result<DataKey, StateKeyError> {
+    /// [`Self::rotate`], and nothing under number `from`, or an older one, is taken any more:
+    /// for an app of which nothing is left, before its name is used again
+    /// ([`crate::apps::AppRef::recreate`]). In one write, so that no reader sees the one
+    /// without the other.
+    ///
+    /// # Errors
+    /// Those of [`Self::rotate`].
+    pub(crate) async fn begin_anew(
+        &self,
+        keys: &[SecretsKey],
+        from: u64,
+    ) -> Result<DataKey, StateKeyError> {
+        self.draw(keys, Some(from), Oldest::Drawn).await
+    }
+
+    async fn draw(
+        &self,
+        keys: &[SecretsKey],
+        from: Option<u64>,
+        oldest: Oldest,
+    ) -> Result<DataKey, StateKeyError> {
         if keys.is_empty() {
             return Err(StateKeyError::NoSecretsKey);
         }
@@ -1150,7 +1179,11 @@ impl StateKeys {
             covered(&self.list().await?, keys, current)?;
             let next = Current {
                 number,
-                oldest: stands.map_or(0, |stands| stands.oldest),
+                oldest: match (oldest, stands) {
+                    (Oldest::Drawn, _) => number,
+                    (Oldest::Stays, Some(stands)) => stands.oldest,
+                    (Oldest::Stays, None) => 0,
+                },
                 used: stands.map_or(Use::Unused, |stands| stands.used),
             };
             let key = data_key(number, &plain);

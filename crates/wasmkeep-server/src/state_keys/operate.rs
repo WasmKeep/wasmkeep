@@ -40,6 +40,7 @@ mod was_restored;
 pub use estimate::Estimate;
 pub use finish::{Finish, Finished, Left};
 pub use nodes::Wait;
+pub(crate) use nodes::seen;
 pub use was_restored::WithoutARecord;
 
 /// Objects looked at before a first key is drawn: see [`Operator::seal`].

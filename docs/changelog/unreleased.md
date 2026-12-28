@@ -63,3 +63,11 @@
 - A node whose **clock was set back** while the bucket did not answer kept its actors for
   longer than its lease allowed, and another node could take them meanwhile. Its lease now
   also ends by a clock that nobody can set.
+
+- **An app whose state was encrypted, deleted and created again under the same name, still
+  opened the old app's state** if somebody with write access to the bucket had kept a copy and put
+  it back. Our record of the encryption said that it does not. `deploy --recreate` now gives such an
+  app a new data key and takes nothing under an older one. For that it needs the
+  secrets key: `wasmkeep deploy --recreate --secrets-key FILE`. Without it, it refuses and
+  changes nothing. Did you do this with 0.22 to 0.25?
+  [Two commands close it](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again).

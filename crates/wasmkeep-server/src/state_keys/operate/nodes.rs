@@ -48,7 +48,7 @@ impl Wait<'_> {
 }
 
 /// The furthest line that a node says it checked.
-pub(super) fn seen(node: &NodeInfo) -> Option<Current> {
+pub(crate) fn seen(node: &NodeInfo) -> Option<Current> {
     let said = node.sealed_state.as_ref()?;
     Current::seen(said.seen.as_ref()?)
 }
