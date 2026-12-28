@@ -2103,7 +2103,7 @@ impl Cluster {
         futures_util::stream::iter(due)
             .for_each_concurrent(FENCE_CONCURRENCY, |due| async move {
                 // The apps of this process find it due together, and one of them
-                // asks: one read for each death, whatever the node serves.
+                // fences it: the others need no read then.
                 let turn = self.transport.fence_turn(&due.node);
                 let mut ended = turn.lock().await;
                 let this = (due.instance.clone(), due.written_at_ms);
@@ -2126,8 +2126,9 @@ impl Cluster {
             .await;
     }
 
-    /// One fence, decided on a fresh read and conditional on it: whether the node is
-    /// known not to be live since.
+    /// One fence, decided on a fresh read and conditional on it: whether it landed. Only
+    /// that proves that this lease ended. A read that shows another end may be an old one,
+    /// of an instance before this one, and is no reason not to look again.
     async fn fence_one(&self, due: FenceDue) -> bool {
         let FenceDue {
             node,
@@ -2165,7 +2166,7 @@ impl Cluster {
             // need not wait for the next listing to ask.
             Fence::NotLive => {
                 self.failover.nudge(&node);
-                true
+                false
             }
             Fence::Alive => false,
             Fence::Unavailable => {

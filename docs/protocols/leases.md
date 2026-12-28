@@ -341,7 +341,9 @@ task of its own.
 
 **When.** At the moment rules 2 and 3 begin to hold, by this node's clock, not at its
 next round of reads, which is up to 3 s later. The read of rule 4 is the only one that
-costs: one for each death and each surviving node, whatever apps the node serves. The
+costs: one for each death and each surviving node. Of several apps in one process, one
+fences it, and the others then need no read. Only its own fence tells a process that a
+lease ended: a read that shows another end may be an old one, and it looks again. The
 survivors do not all ask at once. Each waits a little for each dead node: 50 ms for every
 node watched at most, never more than a second, drawn from the two names. When a
 hundred leases end in one second, each survivor reads each of the hundred once, spread

@@ -352,7 +352,7 @@ pub(crate) struct Transport {
     /// so a stale read is read again instead of freeing a record.
     pub(super) lease_reads: Arc<wasmkeep_cluster::node_lease::NewestReads>,
     /// For each node that an app of this process looked to fence: the turn to do so,
-    /// and the lease (its instance and date) last found not live or fenced.
+    /// and the lease (its instance and date) that one of them fenced last.
     fence_turns: Mutex<std::collections::HashMap<String, FenceTurn>>,
     /// The instances each node id ran under in this process, one runtime
     /// after another ([`Transport::note_instance`]): a heartbeat of an
@@ -484,7 +484,7 @@ type FenceTurn = Arc<tokio::sync::Mutex<Option<(String, u64)>>>;
 
 impl Transport {
     /// The turn to fence `node`, one for the apps of this process, with the lease that
-    /// the last one who had it found ended.
+    /// one of them fenced last.
     pub(super) fn fence_turn(&self, node: &str) -> FenceTurn {
         let mut turns = self.fence_turns.lock().unwrap_or_else(|p| p.into_inner());
         // Names that come once: those nobody uses go, when they are many.

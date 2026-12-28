@@ -5828,8 +5828,8 @@ async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
     assert_eq!(a.pending.local_head(&key), None);
 }
 
-/// A store that answers one read of an ownership record from an earlier
-/// copy of the bucket.
+/// A store that answers one read of an ownership record, or of the lease of b, from an
+/// earlier copy of the bucket.
 #[derive(Debug)]
 struct StaleOnce {
     inner: Arc<dyn ObjectStore>,
@@ -5866,7 +5866,8 @@ impl ObjectStore for StaleOnce {
         location: &StorePath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if location.as_ref().starts_with("state/t/default/owners/") {
+        let key = location.as_ref();
+        if key.starts_with("state/t/default/owners/") || key == "nodes/b" {
             let earlier = self.earlier.lock().unwrap().take();
             if let Some(earlier) = earlier {
                 return earlier.get_opts(location, options).await;
@@ -8018,6 +8019,58 @@ async fn a_dead_node_is_fenced_when_its_time_is_over() {
     assert!(after < Duration::from_secs(3), "{after:?}");
     let gets = store.gets_by_key.lock().unwrap().get("nodes/b").copied();
     assert_eq!(gets, Some(1));
+}
+
+/// The read of a fence is answered with an older body: the end of an instance that ran
+/// under the same id before. This says nothing of the one that died now, and it is fenced
+/// by the next look, not forgotten.
+#[tokio::test]
+async fn a_death_met_by_an_old_end_is_fenced_by_the_next_look() {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let stale = Arc::new(StaleOnce {
+        inner: Arc::clone(&bucket),
+        earlier: Mutex::new(None),
+    });
+    // Nothing of it runs but its fences: a 3 h ttl, as in the room test.
+    let store = Arc::clone(&stale) as Arc<dyn ObjectStore>;
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
+    config.heartbeat = Duration::from_secs(3_600);
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let key = StorePath::from("nodes/b");
+    let written = now_ms() - 4 * 3_600_000;
+    let body = live_lease_body("b", "beef", written).into_bytes();
+    bucket.put(&key, body.into()).await.unwrap();
+    let earlier: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let ended = live_lease_body("b", "cafe", written - 60_000).replace("\nlive ", "\nfenced ");
+    earlier.put(&key, ended.into_bytes().into()).await.unwrap();
+    *stale.earlier.lock().unwrap() = Some(earlier);
+    // Read again and again since its last write, and unchanged.
+    let watched = || {
+        let far = Some(now_ms() + 10_000_000);
+        a.validity.set_until(far);
+        let mut watch = a.fence_watch.lock().unwrap();
+        watch.own_lease(far, written);
+        watch.observe("b", "beef", written, written);
+    };
+    let started = std::time::Instant::now();
+    let soon = || assert!(started.elapsed() < Duration::from_secs(10), "never");
+    watched();
+    while stale.earlier.lock().unwrap().is_some() {
+        soon();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    loop {
+        let body = bucket.get(&key).await.unwrap().bytes().await.unwrap();
+        if String::from_utf8_lossy(&body).contains("\nfenced beef\n") {
+            break;
+        }
+        soon();
+        watched();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// A hundred leases that end in one moment (a rack, or a bucket that was away): one

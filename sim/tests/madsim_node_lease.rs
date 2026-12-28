@@ -152,6 +152,12 @@ enum Variant {
     UnconditionalFence,
     /// The look at the moment a lease and its grace end does not read the lease again.
     LookWithoutReading,
+    /// The correct rules, the peers' reads stale now and then, for a node that dies for good
+    /// ([`dies_for_good`]).
+    StalePeersDeath,
+    /// The same, and a node takes any end that a fence's read shows for the end of the
+    /// lease it looked at.
+    RemembersAnyEnd,
     /// An acquisition writes the record's generation again.
     ReuseGeneration,
     /// A fenced node's records are free at once, without the time bound.
@@ -303,6 +309,8 @@ impl Variant {
                 | Self::StaleUnpinOntoRead
                 | Self::StaleRunAcrossGap
                 | Self::StalePeersHotOperator
+                | Self::StalePeersDeath
+                | Self::RemembersAnyEnd
                 | Self::StaleFenceDatedNow
                 | Self::StaleGoneDropped
                 | Self::StaleUnpinAcrossGap
@@ -321,6 +329,14 @@ impl Variant {
                 | Self::StaleStickyUnpinsSuperseded
                 | Self::StaleStickyHotOperator
                 | Self::StaleStickyFencesNotSuperseded
+        )
+    }
+
+    /// Whether the peers' reads are stale now and then too.
+    fn stale_peers(self) -> bool {
+        matches!(
+            self,
+            Self::StalePeersHotOperator | Self::StalePeersDeath | Self::RemembersAnyEnd
         )
     }
 
@@ -880,6 +896,7 @@ async fn run_node(
     let breaks = Breaks {
         unconditional_fence: variant == Variant::UnconditionalFence,
         look_without_reading: variant == Variant::LookWithoutReading,
+        remembers_any_end: variant == Variant::RemembersAnyEnd,
         resolve_while_held: variant == Variant::ResolveWhileHeld,
         epoch_ignored: variant == Variant::EpochIgnored,
         pending_uncounted: false,
@@ -933,19 +950,14 @@ async fn run_node(
                 .await
                 .with_sticky(sticky.clone())
                 .judging(env, skew_ms),
-            // With `StalePeersHotOperator`, the peers' reads too (heartbeat
+            // With `stale_peers`, the peers' reads too (heartbeat
             // rounds, the fence watch, the start check). With the sticky
             // variants, only the bodies that stick: a replica that keeps
             // serving one body serves it to every read of the process, so
             // no current read confirms the newest held meanwhile.
-            peers: StaleNodes::connect(
-                served
-                    .clone()
-                    .filter(|_| variant == Variant::StalePeersHotOperator),
-                false,
-            )
-            .await
-            .with_sticky(sticky.clone()),
+            peers: StaleNodes::connect(served.clone().filter(|_| variant.stale_peers()), false)
+                .await
+                .with_sticky(sticky.clone()),
             records: StaleNodes::connect(served, unseen)
                 .await
                 .with_sticky(sticky)
@@ -1721,6 +1733,90 @@ fn each_broken_variant_is_caught() {
             seeds()
         );
     }
+}
+
+/// n1 dies, is fenced, comes back and dies for good soon after, so that its peers may still
+/// be served its first end. Whether its last lease is ended within two minutes. `None`: it
+/// was not live when it died.
+fn dies_for_good(seed: u64, variant: Variant) -> Option<bool> {
+    let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
+    rt.block_on(async move {
+        let handle = Handle::current();
+        let env = SimEnv(Instant::now());
+        let mut rng = Rng::new(seed ^ 0xDEAD);
+        let (store, shared) = (Store::default(), Arc::new(Mutex::new(Shared::default())));
+        let kept = Arc::clone(&store);
+        let _bucket = handle
+            .create_node()
+            .name("bucket")
+            .ip("10.0.0.1".parse().unwrap())
+            .init(move || bucket_node_with(Arc::clone(&store), bucket::Faults::default()))
+            .build();
+        let nodes: Vec<_> = (0..3usize)
+            .map(|slot| {
+                let i = u32::try_from(slot).unwrap() + 1;
+                let shared = Arc::clone(&shared);
+                let seed = seed ^ u64::from(i) << 40;
+                let node =
+                    handle
+                        .create_node()
+                        .name(format!("slot{slot}"))
+                        .ip(format!("10.0.1.{i}").parse().unwrap());
+                let run =
+                    move || run_node(slot, i, env, 0, seed, variant, true, Arc::clone(&shared));
+                node.init(run).build().id()
+            })
+            .collect();
+        let lease = || {
+            let kept = kept.lock().unwrap();
+            let body = kept.get(&format!("{NODES}n1"))?;
+            NodeLeaseObject::decode(&body.0)
+        };
+        // Every old body read begins the watch again, and one read in three is old: a
+        // quarter of the windows ends in a fence at best. Not one in two minutes is no bad
+        // luck.
+        let until = async |done: &dyn Fn(&NodeLeaseObject) -> bool| {
+            for _ in 0..12_000 {
+                if lease().is_some_and(|l| done(&l)) {
+                    return true;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        sleep(Duration::from_millis(3_000 + rng.below(500))).await;
+        handle.kill(nodes[0]);
+        if !until(&|l| l.state == NodeState::Fenced).await {
+            return Some(false);
+        }
+        let first = lease().unwrap().instance;
+        sleep(Duration::from_millis(rng.below(400))).await;
+        handle.restart(nodes[0]);
+        if !until(&|l| l.state == NodeState::Live && l.instance != first).await {
+            return None;
+        }
+        sleep(Duration::from_millis(rng.below(500))).await;
+        handle.kill(nodes[0]);
+        let last = lease().filter(|l| l.state == NodeState::Live)?;
+        Some(until(&|l| l.instance != last.instance || l.state != NodeState::Live).await)
+    })
+}
+
+/// Whatever old bodies its peers are served, a node that died is fenced in the end, and its
+/// actors are free. No check of safety sees one that never is.
+#[test]
+fn a_node_that_died_is_fenced_whatever_its_peers_were_served() {
+    let mut deaths = 0;
+    for seed in 0..seeds() {
+        let ended = dies_for_good(seed, Variant::StalePeersDeath);
+        assert_ne!(ended, Some(false), "seed {seed}: never fenced");
+        deaths += u64::from(ended.is_some());
+    }
+    assert!(deaths > seeds() / 2, "{deaths} deaths");
+    let caught = (0..seeds().max(400))
+        .find(|&seed| dies_for_good(seed, Variant::RemembersAnyEnd) == Some(false));
+    eprintln!("{deaths} deaths, all fenced; remembering any end: caught by seed {caught:?}");
+    assert!(caught.is_some(), "remembering any end was never caught");
 }
 
 /// The server's start as before ADR 0020's amendment of 2026-11-29

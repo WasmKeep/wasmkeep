@@ -62,6 +62,9 @@ pub struct Breaks {
     /// The look at the moment a peer's lease and grace end fences it as it was last
     /// read, without a new read: one that wrote since is fenced all the same.
     pub look_without_reading: bool,
+    /// A node remembers a lease as ended also when a fence's read showed some other end,
+    /// which may be an old one of an instance before, and never looks at it again.
+    pub remembers_any_end: bool,
     /// The resolver releases what an unresolved acquire wrote even while a
     /// hold of the actor lives here.
     pub resolve_while_held: bool,
@@ -417,6 +420,8 @@ pub struct LeaseTask<B, C> {
     owners: Owners<B, C>,
     peers_bucket: B,
     watch: FenceWatch,
+    /// By peer, the lease this process fenced last (the server's `fence_turns`).
+    fenced: HashMap<String, (String, u64)>,
     shared: Arc<Mutex<Shared>>,
     /// Its place in its process's reads, if it joined them
     /// ([`LeaseNode::try_start_in`]): its peers are read there.
@@ -639,6 +644,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             setup: setup.clone(),
             clock,
             watch: FenceWatch::new(&cfg, setup.attempt_ms),
+            fenced: HashMap::new(),
             owners: owners(buckets.task_records),
             peers_bucket: buckets.peers,
             lease,
@@ -1141,8 +1147,27 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         fence_turn_ms(&self.setup.id, peer, self.watch.watched())
     }
 
+    /// Fences the lease of `peer` that `instance` wrote at `written_at_ms`, on the fence's
+    /// own read, unless this process did: whether it did now.
+    async fn fence_unless_done(&mut self, peer: &str, instance: &str, written_at_ms: u64) -> bool {
+        let this = (instance.to_owned(), written_at_ms);
+        if self.fenced.get(peer) == Some(&this) {
+            return false;
+        }
+        let key = format!("{}{peer}", self.setup.nodes_prefix);
+        let (bucket, config) = (&self.peers_bucket, &self.setup.config);
+        let found = fence(bucket, &self.clock, config, &key, instance, written_at_ms).await;
+        let any_end = self.setup.breaks.remembers_any_end && found == Fence::NotLive;
+        if found == Fence::Fenced || any_end {
+            self.fenced.insert(peer.to_owned(), this);
+        }
+        found == Fence::Fenced
+    }
+
     /// The peers whose lease and grace ended since they were last read (the server's
-    /// `fences_ripe`), each fenced on the fence's own read.
+    /// `fences_ripe`), each fenced on the fence's own read. The server fences on a task of
+    /// its own. Here a slow fence holds the next renewal back, so leases run out more often
+    /// than they would there.
     async fn fence_ripe_peers(&mut self) {
         let until = lock(&self.shared).validity.until_ms;
         self.watch.own_lease(until, self.clock.now_ms());
@@ -1174,10 +1199,8 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                     None => false,
                 }
             } else {
-                let config = &self.setup.config;
-                let bucket = &self.peers_bucket;
-                fence(bucket, &self.clock, config, &key, &instance, written_at_ms).await
-                    == Fence::Fenced
+                self.fence_unless_done(&peer, &instance, written_at_ms)
+                    .await
             };
             if fenced {
                 lock(&self.shared).fences += 1;
@@ -1292,16 +1315,8 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                     && if self.setup.breaks.unconditional_fence {
                         self.overwrite_fenced(env, &key, &o).await
                     } else {
-                        fence(
-                            &self.peers_bucket,
-                            &self.clock,
-                            &cfg,
-                            &key,
-                            &instance,
-                            o.written_at_ms,
-                        )
-                        .await
-                            == Fence::Fenced
+                        self.fence_unless_done(peer, &instance, o.written_at_ms)
+                            .await
                     };
                 if fenced {
                     lock(&self.shared).fences += 1;
