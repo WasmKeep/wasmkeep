@@ -70,7 +70,7 @@
     "crates/wasmkeep-sdk/src/jobs/posix.rs": "36b6483dc1a4a7f295ea809f316f159de60903f3b2dbbf4b68c6283e254e4502",
     "crates/wasmkeep-sdk/src/jobs/rules.rs": "ccf056e9db5e9b6aed24cc2430b0b0709d7fcb61fb4bebdd24020320307a4f5b",
     "crates/wasmkeep-sdk/src/jobs/scheduler.rs": "e0de73ad1803c0120506846baea2be25e21e858a216f91eba6cb99637fbfa36d",
-    "crates/wasmkeep-sdk/src/jobs/scheduler/model.rs": "09dac68c66838a6e644a38ea160899ec7ea0224b1596119c7b5aa9b16a69aa7f",
+    "crates/wasmkeep-sdk/src/jobs/scheduler/model.rs": "c9d93c591a1f0e31585b21ec09c1048673177e1f1ace6784c0ca18c80800ee6b",
     "crates/wasmkeep-sdk/src/jobs/scheduler/store.rs": "4e5fd6ad81de496a915c9705650640193a4b479b2b548289a3d320b9fb11ba09",
     "crates/wasmkeep-sdk/src/jobs/zone.rs": "246e9e7535d6bbdd8b0d134f7de08e5958d5828bed79a953c922f42c1103cf01",
     "crates/wasmkeep-sdk/src/json.rs": "5c9cffa77417bb026ab603fe085167bc16215c20afb7789057cf1c05163d7662",

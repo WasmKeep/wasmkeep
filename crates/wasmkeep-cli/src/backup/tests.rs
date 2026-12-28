@@ -6723,17 +6723,45 @@ async fn with_scheduled_job(f: &Fixture) {
     .unwrap();
 }
 
+// Backup preserves decodable schedules even when this build cannot run them.
+// Keep the ordinary manifest supported; refusal tests need a future timeout.
+fn unsupported_job_manifest() -> Vec<u8> {
+    let bytes = std::str::from_utf8(JOB_MANIFEST)
+        .unwrap()
+        .replacen("12 25", "12 3600", 1)
+        .into_bytes();
+    let manifest = wasmkeep_server::apps::Manifest::decode(&bytes).unwrap();
+    let job = &manifest.jobs["nightly"];
+    assert_eq!(job.timeout_seconds, 3600);
+    assert!(!job.supported_timeout());
+    bytes
+}
+
+async fn with_unsupported_scheduled_job(f: &Fixture) -> Vec<u8> {
+    with_scheduled_job(f).await;
+    let manifest = unsupported_job_manifest();
+    put(
+        &f.source,
+        "apps/acme/shop/v1/manifest",
+        manifest.clone(),
+        true,
+    )
+    .await
+    .unwrap();
+    manifest
+}
+
 #[tokio::test]
-async fn backup_includes_the_exact_job_rules_and_restore_refuses_before_writing() {
+async fn backup_preserves_unsupported_job_rules_and_restore_refuses_before_writing() {
     let f = Fixture::new().await;
-    with_scheduled_job(&f).await;
+    let manifest = with_unsupported_scheduled_job(&f).await;
     let id = f.create().await;
     verify_now(&f.dest, "", &id, None).await.unwrap();
     assert_eq!(
-        read(&f.dest, &format!("data/{}", digest(JOB_MANIFEST)), MAX)
+        read(&f.dest, &format!("data/{}", digest(&manifest)), MAX)
             .await
             .unwrap(),
-        JOB_MANIFEST
+        manifest
     );
     let target: Store = Arc::new(object_store::memory::InMemory::new());
     let mut args = restore_args(&id, false);
@@ -6744,32 +6772,24 @@ async fn backup_includes_the_exact_job_rules_and_restore_refuses_before_writing(
     let err = restore::execute(&args, &f.dest, "", &target, "", std::time::Duration::ZERO)
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("nightly"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("job nightly: this build supports timeout_seconds"),
+        "{err:#}"
+    );
     assert!(history::list_objects(&target, "").await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn backup_keeps_a_timeout_beyond_this_build() {
     let f = Fixture::new().await;
-    with_scheduled_job(&f).await;
-    let text = std::str::from_utf8(JOB_MANIFEST)
-        .unwrap()
-        .replace("12 25", "12 3600");
-    put(
-        &f.source,
-        "apps/acme/shop/v1/manifest",
-        text.as_bytes().to_vec(),
-        true,
-    )
-    .await
-    .unwrap();
+    let manifest = with_unsupported_scheduled_job(&f).await;
     let id = f.create().await;
     verify_now(&f.dest, "", &id, None).await.unwrap();
     assert_eq!(
-        read(&f.dest, &format!("data/{}", digest(text.as_bytes())), MAX)
+        read(&f.dest, &format!("data/{}", digest(&manifest)), MAX)
             .await
             .unwrap(),
-        text.as_bytes()
+        manifest
     );
 }
 
@@ -6807,10 +6827,10 @@ async fn prune_keeps_job_rules_of_a_retained_previous_deploy() {
 }
 
 #[tokio::test]
-async fn restore_cannot_keep_a_deploy_with_jobs() {
+async fn restore_cannot_keep_a_deploy_with_an_unsupported_job() {
     let f = Fixture::new().await;
     let id = f.create().await;
-    with_scheduled_job(&f).await;
+    with_unsupported_scheduled_job(&f).await;
     let before = history::list_objects(&f.source, "").await.unwrap();
     let mut args = restore_args(&id, true);
     args.writer = Some(Minor {
@@ -6820,7 +6840,10 @@ async fn restore_cannot_keep_a_deploy_with_jobs() {
     let err = restore::execute(&args, &f.dest, "", &f.source, "", std::time::Duration::ZERO)
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("nightly"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("job nightly: this build supports timeout_seconds"),
+        "{err:#}"
+    );
     assert_eq!(history::list_objects(&f.source, "").await.unwrap(), before);
 }
 
@@ -6828,7 +6851,7 @@ async fn restore_cannot_keep_a_deploy_with_jobs() {
 async fn resume_in_clear_names_the_pinned_undo_if_keep_cannot_run() {
     let f = Fixture::new().await;
     let id = f.create().await;
-    with_scheduled_job(&f).await;
+    with_unsupported_scheduled_job(&f).await;
     let nonce = wasmkeep_cluster::control::new_request_id();
     let fence = "apps/acme/shop/restoring";
     let journal = json!({
@@ -6847,7 +6870,7 @@ async fn resume_in_clear_names_the_pinned_undo_if_keep_cannot_run() {
         .unwrap_err();
     let message = format!("{err:#}");
     for part in [
-        "nightly",
+        "job nightly: this build supports timeout_seconds",
         "clear",
         "before_restore",
         "--run saved-run",
@@ -6882,7 +6905,7 @@ async fn backup_and_prune_preserve_tzif1() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_late_deploy_with_jobs_leaves_keep_abortable() {
+async fn a_late_deploy_with_an_unsupported_job_leaves_keep_abortable() {
     let f = Fixture::new().await;
     let id = f.create().await;
     let mut args = restore_args(&id, true);
@@ -6914,7 +6937,7 @@ async fn a_late_deploy_with_jobs_leaves_keep_abortable() {
         put(
             &f.source,
             "apps/acme/shop/v2/manifest",
-            JOB_MANIFEST.to_vec(),
+            unsupported_job_manifest(),
             false,
         )
         .await
@@ -6924,7 +6947,10 @@ async fn a_late_deploy_with_jobs_leaves_keep_abortable() {
             .unwrap();
         restore.await.unwrap_err()
     };
-    assert!(format!("{err:#}").contains("nightly"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("job nightly: this build supports timeout_seconds"),
+        "{err:#}"
+    );
     let journal: Value =
         serde_json::from_slice(&read(&f.source, fence, META_MAX).await.unwrap()).unwrap();
     assert_eq!(journal["phase"], "prepare");

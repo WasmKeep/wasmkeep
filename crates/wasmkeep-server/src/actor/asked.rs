@@ -358,6 +358,7 @@ mod tests {
                 timeout_seconds: 1,
             },
         );
+        manifest.job_continuity.insert("nightly".into(), 1);
         let mut config = ActorConfig::new(dir);
         config.no_alarms = true;
         config.access.set("worker", crate::Access::Internal);

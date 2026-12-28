@@ -247,7 +247,10 @@ fn a_missing_view_retries_but_a_conflict_stops_the_alarm() {
         assert!(m.ask("apply", b"").is_err());
         m.wake().unwrap();
         assert_eq!(m.alarm(), None);
-        m.apply(2, &job()).unwrap();
+        // Restore the original view, including its continuity marker, rather
+        // than inheriting one from the deliberately conflicting view.
+        m.follow_with_continuity(2, 2, Some(&job()), &[]);
+        m.ask("apply", b"").unwrap();
         assert_eq!(m.alarm(), alarm);
     }
     m.db.execute("UPDATE scheduler SET form=2", []).unwrap();
