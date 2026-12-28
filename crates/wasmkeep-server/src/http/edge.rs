@@ -6,6 +6,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hyper::HeaderMap;
+use hyper::header::{HeaderName, HeaderValue};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -104,6 +106,29 @@ impl Drop for Place {
             }
         }
     }
+}
+
+/// Says for a client on the HTTPS port what a proxy would say of it, in the headers that
+/// every SDK and most frameworks read, and drops what it says itself: its address, the host
+/// that it asked for, and that it came over HTTPS. A hop to another node carries them on.
+pub(super) fn say_where_from(headers: &mut HeaderMap, address: IpAddr) {
+    let said = |n: &&HeaderName| {
+        // As the many libraries read it that take `_` and `-` for the same.
+        let n = n.as_str().replace('_', "-");
+        n.starts_with("x-forwarded") || matches!(n.as_str(), "forwarded" | "x-real-ip")
+    };
+    let said: Vec<_> = headers.keys().filter(said).cloned().collect();
+    for name in said {
+        headers.remove(name);
+    }
+    let mut hosts = headers.get_all(hyper::header::HOST).iter();
+    if let (Some(host), None) = (hosts.next().cloned(), hosts.next()) {
+        headers.insert("x-forwarded-host", host);
+    }
+    if let Ok(address) = HeaderValue::from_str(&address.to_canonical().to_string()) {
+        headers.insert("x-forwarded-for", address);
+    }
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
 }
 
 /// Takes connections from `listener` and gives each, with its place among `slots`, to
@@ -216,6 +241,45 @@ impl Https {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_says_nothing_of_where_it_comes_from() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("host", "shop.test:8443"),
+            ("x-forwarded-for", "192.0.2.9"),
+            ("x-forwarded-for", "192.0.2.10"),
+            ("x-forwarded-proto", "http"),
+            ("x-forwarded-proto-version", "h3"),
+            ("x-forwarded", "for=192.0.2.9"),
+            ("forwarded", "for=192.0.2.9"),
+            ("x-real-ip", "192.0.2.9"),
+            ("x_forwarded_for", "192.0.2.9"),
+            ("x_real-ip", "192.0.2.9"),
+            ("x-forward", "kept"),
+        ] {
+            headers.append(name, value.parse().unwrap());
+        }
+        say_where_from(&mut headers, "::ffff:192.0.2.1".parse().unwrap());
+        let mut left: Vec<_> = headers
+            .iter()
+            .map(|(n, v)| format!("{n}: {}", v.to_str().unwrap()))
+            .collect();
+        left.sort_unstable();
+        let want = [
+            "host: shop.test:8443",
+            "x-forward: kept",
+            "x-forwarded-for: 192.0.2.1",
+            "x-forwarded-host: shop.test:8443",
+            "x-forwarded-proto: https",
+        ];
+        assert_eq!(left, want);
+        // Which host it is, is not known: nothing is said.
+        headers.append("host", "other.test".parse().unwrap());
+        say_where_from(&mut headers, "2001:db8::1".parse().unwrap());
+        assert!(!headers.contains_key("x-forwarded-host"));
+        assert_eq!(headers["x-forwarded-for"], "2001:db8::1");
+    }
 
     #[test]
     fn an_address_has_its_share_and_gets_it_back() {
