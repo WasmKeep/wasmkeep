@@ -141,3 +141,46 @@ python3 -I bench/test_ledger_check.py
 ```
 
 `scripts/check.sh` runs it when the checker or its test changes.
+
+## One busy ledger
+
+Use a strict class. `POST ACTOR/batch?ids=x,y` takes one to ten distinct
+IDs. The comma-separated list is limited to 1,024 bytes. The ID rules
+above apply. A malformed list returns 400 before any write. The guest
+uses one transaction and one durable commit. It returns one `seq id` line
+per input on success. A retry can mix old and new entries. A repeated
+ID keeps its number. `GET ACTOR/head` returns the largest number or zero.
+
+On the node above, use a fresh actor name for each test.
+
+```sh
+target/release/ledgerload hot --target http://127.0.0.1:8081 \
+  --actors 1 --actor-prefix hot --mode queued --writers 10 --half-reads \
+  --duration 60 --log target/ledger-run/hot.log
+```
+
+Each writer waits for its answer. `single` uses the existing operation
+route. `prefilled` submits ten ready IDs per writer. `queued` allows one
+request in flight. It sends the first ID immediately and takes adjacent
+waiting IDs up to both limits. A GET ends the group. At most 64 writers
+can each have one pending job. In queued mode each holds at most one
+128-byte ID. Retries keep the group and its IDs. Use `--give-up-secs`
+and `--timeout-ms` to limit retries and each attempt.
+
+The generator always uses fresh IDs within a run. Use a distinct `--gen`
+for a second run on the same actor. It checks every ID and number before
+writing a single acknowledgement line for a group. In the example the
+first number belongs to x and the second to y.
+
+```text
+sent-batch 1.0 hot0 x,y
+ack-batch 1.1 hot0 x,y 1,2
+```
+
+The checker expects these fresh groups in input order with consecutive
+numbers. Even if no answer arrived, it rejects a partial group. The old
+single-ID log still works. An `err` counts one failed attempt. Reads have
+no write ID. They appear in the CSV statistics.
+
+See [the local run](../results/2026-12-28-a2bf5d02-dirty-hot-ledger/README.md)
+for the delay proxy, repeated trials and bucket cost estimate.
