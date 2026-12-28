@@ -3,7 +3,7 @@
 //! seals an app yet, so the tests seal the history that is there, and run the
 //! nodes as those of a version whose gate is open.
 
-use super::app_delete::{app_node_adjusted, delete, deploy, recreate_when_quiet};
+use super::app_delete::{app_node_adjusted, delete, deploy, recreate_when_quiet, state_keys};
 use super::prefixed::{PREFIX, Prefixed};
 use super::sealed_app::{seal_app, seal_history};
 use super::*;
@@ -1544,6 +1544,258 @@ async fn creating_an_encrypted_app_again_can_be_cut_off_and_needs_to_know() {
     assert!(again.to_string().contains("wasmkeep app delete"), "{again}");
     delete(&store).await.unwrap();
     assert!(recreate_when_quiet(&given, late).await);
-    assert_eq!(stands().await, (3, 3, Use::SealedOnly));
+    // The data key that was drawn for it is good: no other is drawn.
+    assert_eq!(stands().await, (2, 2, Use::SealedOnly));
     deploy(&store).await.unwrap();
+    // Deleted once more, it gets another.
+    delete(&store).await.unwrap();
+    assert!(recreate_when_quiet(&given, late).await);
+    assert_eq!(stands().await, (3, 3, Use::SealedOnly));
+}
+
+/// A bucket that holds the answer to one listing of the app's folder, once it has it, until it
+/// is let go.
+#[derive(Debug)]
+struct HeldListing {
+    store: Arc<dyn ObjectStore>,
+    held: Arc<tokio::sync::Notify>,
+    go: Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Display for HeldListing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeldListing")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for HeldListing {
+    async fn put_opts(
+        &self,
+        at: &StorePath,
+        body: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.store.put_opts(at, body, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        at: &StorePath,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.store.put_multipart_opts(at, options).await
+    }
+    async fn get_opts(
+        &self,
+        at: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.store.get_opts(at, options).await
+    }
+    fn delete_stream(
+        &self,
+        at: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.store.delete_stream(at)
+    }
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        let listed = self.store.list(prefix);
+        if prefix.is_none_or(|at| !at.as_ref().ends_with("apps/default/shop")) {
+            return listed;
+        }
+        let (held, go) = (Arc::clone(&self.held), Arc::clone(&self.go));
+        let whole = async move {
+            let all: Vec<_> = listed.collect().await;
+            held.notify_one();
+            go.notified().await;
+            futures_util::stream::iter(all)
+        };
+        futures_util::stream::once(whole).flatten().boxed()
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.store.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.store.copy_opts(from, to, options).await
+    }
+}
+
+/// Encrypts the app `default/shop`, as `state seal` leaves it.
+async fn encrypts(store: &Arc<dyn ObjectStore>, keys: &[SecretsKey], used: Use) -> StateKeys {
+    let app = StateKeys::new(whole(store), PREFIX, "default", "shop");
+    app.first(keys).await.unwrap();
+    let unused = app.current().await.unwrap().unwrap();
+    let line = wasmkeep_server::state_keys::Current { used, ..unused };
+    app.advance(keys, unused, line).await.unwrap();
+    app
+}
+
+/// Two operators create the app again at once. The second one checked, and goes on only when
+/// the first is done and the new app has written: it draws no data key, or what the app wrote
+/// would never be read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_is_created_again_by_two_at_once_loses_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    deploy(&store).await.unwrap();
+    let app = encrypts(&store, keys, Use::Sealed).await;
+    delete(&store).await.unwrap();
+
+    let late = Duration::from_millis(500);
+    let [held, go] = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
+    let slow: Arc<dyn ObjectStore> = Arc::new(HeldListing {
+        store: Arc::clone(&store),
+        held: Arc::clone(&held),
+        go: Arc::clone(&go),
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let second = shop(&slow).with_secrets_keys(keys.to_vec());
+    let second = tokio::spawn(async move { second.recreate(late).await });
+    held.notified().await;
+
+    let first = shop(&store).with_secrets_keys(keys.to_vec());
+    assert!(recreate_when_quiet(&first, late).await);
+    deploy(&store).await.unwrap();
+    let write = async |id: &str, count: &str| {
+        let data = tempfile::tempdir().unwrap();
+        let (node, follows) = app_node_adjusted(id, data.path(), &store, seals(keys))
+            .await
+            .unwrap();
+        settle().await;
+        let r = send_runnable(node.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, count), "{}", r.body);
+        follows.abort();
+        drop(node);
+        after_stopped(data.path()).await;
+    };
+    write("one", "1").await;
+    go.notify_one();
+    let ended = second.await.unwrap();
+    assert!(matches!(ended, Ok(false)), "{ended:?}");
+    let line = app.current().await.unwrap().unwrap();
+    assert_eq!((line.number, line.oldest), (1, 1));
+    write("two", "2").await;
+}
+
+/// A node that runs through the delete and the new creation of its app never serves the new
+/// one: neither one that follows the app, nor one whose follower stands still and whose lease
+/// was fenced. So what it knew of the app's data keys counts for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_never_stopped_does_not_serve_the_app_created_again() {
+    for follows_on in [true, false] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let key = SecretsKey::generate().unwrap();
+        let keys = std::slice::from_ref(&key);
+        deploy(&store).await.unwrap();
+        encrypts(&store, keys, Use::Sealed).await;
+        let data = tempfile::tempdir().unwrap();
+        let (node, follows) = app_node_adjusted("kept", data.path(), &store, seals(keys))
+            .await
+            .unwrap();
+        let post = async || {
+            let r = send(node.addr, "POST", "/actor/t/x/durable", "").await;
+            (r.status, r.body.trim().to_owned())
+        };
+        eventually("it serves the app", async || post().await.0 == 200).await;
+        if !follows_on {
+            follows.abort();
+        }
+        let ask = wasmkeep_server::apps::DeleteApp {
+            resume: None,
+            wait: Duration::from_secs(2),
+            force: true,
+            who: "test".into(),
+            late: Duration::from_secs(1),
+        };
+        wasmkeep_server::apps::delete_app(
+            Arc::clone(&store),
+            "",
+            "default",
+            "shop",
+            &ask,
+            &mut |_| {},
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        let given = shop(&store).with_secrets_keys(keys.to_vec());
+        assert!(recreate_when_quiet(&given, Duration::from_millis(500)).await);
+        deploy(&store).await.unwrap();
+        // Long past a lease.
+        for _ in 0..40 {
+            let answer = post().await;
+            assert_ne!(answer.0, 200, "follows: {follows_on}: {answer:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(all_state(&store).await.is_empty(), "it wrote");
+    }
+}
+
+/// Somebody puts the line of before the encryption back, before the app is created again: its
+/// floor says that it was encrypted. Encrypted once more, it takes nothing of the old one.
+#[tokio::test]
+async fn a_line_put_back_does_not_hide_that_the_deleted_app_was_encrypted() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let late = Duration::from_millis(500);
+    deploy(&store).await.unwrap();
+    let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+    app.first(keys).await.unwrap();
+    let at = StorePath::from("formats/default/shop/state-keys/current");
+    let unused = store.get(&at).await.unwrap().bytes().await.unwrap();
+    encrypts(&store, keys, Use::Sealed).await;
+    delete(&store).await.unwrap();
+    store.put(&at, unused.into()).await.unwrap();
+
+    let refused = shop(&store).recreate(Duration::ZERO).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("--secrets-key FILE"),
+        "{refused}"
+    );
+    let given = shop(&store).with_secrets_keys(keys.to_vec());
+    assert!(recreate_when_quiet(&given, late).await);
+    let line = app.current().await.unwrap().unwrap();
+    assert_eq!((line.number, line.oldest, line.used), (1, 1, Use::Unused));
+
+    // The same with one that says `sealed`, written once more after the delete: as it was after
+    // the last time that the app was created again, with all that lay beside it.
+    let to = wasmkeep_server::state_keys::Current {
+        used: Use::Sealed,
+        ..line
+    };
+    app.advance(keys, line, to).await.unwrap();
+    deploy(&store).await.unwrap();
+    let kept = state_keys(&store).await;
+    delete(&store).await.unwrap();
+    for (at, body) in kept {
+        store.put(&StorePath::from(at), body.into()).await.unwrap();
+    }
+    assert!(recreate_when_quiet(&given, late).await);
+    let line = app.current().await.unwrap().unwrap();
+    assert_eq!((line.number, line.oldest, line.used), (2, 2, Use::Sealed));
+
+    // Without any line, nobody can say what the app takes: its nodes would refuse it.
+    deploy(&store).await.unwrap();
+    delete(&store).await.unwrap();
+    for (at, _) in state_keys(&store).await {
+        store.delete(&StorePath::from(at)).await.unwrap();
+    }
+    let refused = given.recreate(Duration::ZERO).await.unwrap_err();
+    assert!(refused.to_string().contains("not there"), "{refused}");
 }

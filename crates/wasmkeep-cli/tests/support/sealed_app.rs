@@ -14,6 +14,7 @@ use wasmkeep_server::state_keys::{Current, StateKeys, Use};
 
 /// Draws the first data key of the app of `root`, wrapped under `key`, says
 /// that the app is `used`, and seals every plain object of its history.
+#[allow(dead_code)] // not every test crate
 pub async fn seal_app(
     store: &Arc<dyn ObjectStore>,
     root: &StateRoot,

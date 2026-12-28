@@ -194,7 +194,7 @@ async fn plant_state_keys(store: &Arc<dyn ObjectStore>) -> Vec<(String, Vec<u8>)
     keys
 }
 
-async fn state_keys(store: &Arc<dyn ObjectStore>) -> Vec<(String, Vec<u8>)> {
+pub(super) async fn state_keys(store: &Arc<dyn ObjectStore>) -> Vec<(String, Vec<u8>)> {
     use futures_util::StreamExt as _;
     let mut keys = Vec::new();
     let mut listed = store.list(Some(&"formats/default/shop".into()));

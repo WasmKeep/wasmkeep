@@ -5,6 +5,7 @@
 //! ```text
 //! formats/<tenant>/<app>/state-keys/<n:016x>.id                # who drew key n: "<data key id>\n"
 //! formats/<tenant>/<app>/state-keys/<n:016x>.<secrets key id>  # key n, wrapped under that secrets key
+//! formats/<tenant>/<app>/state-keys/<n:016x>.anew              # key n was drawn as the deleted app was created again
 //! formats/<tenant>/<app>/state-keys/current                    # how the app stands ([`Current`]), or "none\n"
 //! formats/<tenant>/<app>/state-keys-retired/<secrets key id>   # that secrets key was given up; it stays for good
 //! ```
@@ -106,6 +107,10 @@ const NONCE_INFO: &[u8] = b"wasmkeep-state nonce 1";
 const NONE: &[u8] = b"none\n";
 /// The reservation's suffix. No secrets key id is spelled so.
 const RESERVATION: &str = "id";
+/// The suffix of what [`StateKeys::is_anew`] reads. No secrets key id is spelled so.
+const ANEW: &str = "anew";
+/// What the key of its MAC is derived from a data key for, and the first field that covers.
+const ANEW_MAC: &str = "wasmkeep-state anew 1";
 /// Where the objects go that a bucket is tried with, each under a name of its
 /// own: several commands may run at once.
 const PROBES: &str = "probe/state-keys";
@@ -598,6 +603,18 @@ impl Proven for Current {
     }
 }
 
+/// What the MAC of [`ANEW`] covers.
+fn anew_of(place: &Place<'_>, number: u64, tombstone: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    push_field(&mut data, ANEW_MAC.as_bytes());
+    for field in place.fields() {
+        push_field(&mut data, field.as_bytes());
+    }
+    push_field(&mut data, object_name(number).as_bytes());
+    push_field(&mut data, tombstone.as_bytes());
+    data
+}
+
 fn mac_key(key: &DataKey) -> Result<hmac::Key, StateKeyError> {
     key.mac_key(CURRENT_MAC.as_bytes())
         .map_err(|_| StateKeyError::Cipher)
@@ -680,11 +697,11 @@ pub enum Glance {
 
 /// What becomes of the oldest number taken when a data key is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Oldest {
+enum Oldest<'a> {
     /// It stays: what is there is still read.
     Stays,
-    /// It is the one that is drawn.
-    Drawn,
+    /// It is the one that is drawn, for the new life of the app that this tombstone deleted.
+    Drawn { tombstone: &'a str },
 }
 
 /// How an app stands, and the data key that its line names, or why that does
@@ -1116,15 +1133,42 @@ impl StateKeys {
         &self,
         keys: &[SecretsKey],
         from: u64,
+        tombstone: &str,
     ) -> Result<DataKey, StateKeyError> {
-        self.draw(keys, Some(from), Oldest::Drawn).await
+        let oldest = Oldest::Drawn { tombstone };
+        self.draw(keys, Some(from), oldest).await
+    }
+
+    /// Whether `key` is the data key that [`Self::begin_anew`] drew for the app that `tombstone`
+    /// deleted. It says so beside the key, before the line names it, by a MAC that takes the key:
+    /// whoever may write to the bucket can put back what is there for an earlier tombstone, and
+    /// make none for this one.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(crate) async fn is_anew(
+        &self,
+        key: &DataKey,
+        tombstone: &str,
+    ) -> Result<bool, StateKeyError> {
+        let found = self.fetch(&copy_name(key.number(), ANEW)).await?;
+        let Some(mac) = found
+            .and_then(|(body, _)| String::from_utf8(body).ok())
+            .and_then(|body| unhex(body.strip_suffix('\n')?))
+        else {
+            return Ok(false);
+        };
+        let signer = key.mac_key(ANEW_MAC.as_bytes());
+        let signer = signer.map_err(|_| StateKeyError::Cipher)?;
+        let of = anew_of(&self.place(), key.number(), tombstone);
+        Ok(hmac::verify(&signer, &of, &mac).is_ok())
     }
 
     async fn draw(
         &self,
         keys: &[SecretsKey],
         from: Option<u64>,
-        oldest: Oldest,
+        oldest: Oldest<'_>,
     ) -> Result<DataKey, StateKeyError> {
         if keys.is_empty() {
             return Err(StateKeyError::NoSecretsKey);
@@ -1180,13 +1224,21 @@ impl StateKeys {
             let next = Current {
                 number,
                 oldest: match (oldest, stands) {
-                    (Oldest::Drawn, _) => number,
+                    (Oldest::Drawn { .. }, _) => number,
                     (Oldest::Stays, Some(stands)) => stands.oldest,
                     (Oldest::Stays, None) => 0,
                 },
                 used: stands.map_or(Use::Unused, |stands| stands.used),
             };
             let key = data_key(number, &plain);
+            if let Oldest::Drawn { tombstone } = oldest {
+                let signer = key.mac_key(ANEW_MAC.as_bytes());
+                let signer = signer.map_err(|_| StateKeyError::Cipher)?;
+                let mac = hmac::sign(&signer, &anew_of(&self.place(), number, tombstone));
+                let body = format!("{}\n", hex(mac.as_ref()));
+                self.create(&copy_name(number, ANEW), body.as_bytes())
+                    .await?;
+            }
             let next = next.sign(&key, &self.place())?;
             self.replace_current(before, version, next).await?;
             self.announce().await?;

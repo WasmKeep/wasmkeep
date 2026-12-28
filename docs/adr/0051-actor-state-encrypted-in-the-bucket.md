@@ -1353,8 +1353,10 @@ requests that build the parts they concern:
      without it before it changes anything. The number and the oldest one move in one
      write, before the tombstone goes. A node that had the deleted app stopped it, or was
      fenced, before its data went, and one that starts the new app reads the line first, so
-     none writes under the older number. Stopped in between, the app is still deleted, and a data key is left that
-     nothing uses. Where the deleted app was not `sealed-only`, an object in the clear
+     none writes under the older number. Stopped in between, the app is still deleted, and the next run goes on with
+     that data key: one is drawn for each delete, so of two commands at once the slower
+     one does not refuse what the new app wrote. A line that says `unused` while the app's
+     floor says that it was sealed is not believed. Where the deleted app was not `sealed-only`, an object in the clear
      of its history still opens, until `state seal --finish` in the new one.
      **Built in 0.26:** 0.22 to 0.25 did not do it
      ([what to do then](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again)).

@@ -641,6 +641,18 @@ pub(super) fn deploy(
     rt.block_on(change.finish(&result));
     if change.recreated() {
         println!("{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew");
+        // Not done by itself: a backup from before the encryption may be restored first.
+        if let Ok(Some(line)) = rt.block_on(app_ref.state_keys().current())
+            && line.used == wasmkeep_server::state_keys::Use::Sealed
+        {
+            println!(
+                "{tenant}/{name} is encrypted from its first write, and still takes state in the \
+                 clear. Unless you restore a backup from before it was encrypted, end that once \
+                 its nodes run: `wasmkeep state seal --finish --app {tenant}/{name} --bucket {} \
+                 --secrets-key FILE`",
+                args.bucket
+            );
+        }
     }
     if (again || change.recreated())
         && let Ok(Some(older)) = rt.block_on(app_ref.left_below_the_floor())

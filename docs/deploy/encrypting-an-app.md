@@ -226,10 +226,14 @@ wasmkeep deploy --app acme/shop --bucket s3://live/prod --recreate --secrets-key
 The app gets a new data key, and takes nothing under an older one. So whoever kept a copy of the
 old app's state, and may write to your bucket, cannot put it into the new app. Without the key the
 command refuses, and nothing changes. If you deleted the app before `--finish`, some of its state
-was still in the clear: run `state seal --finish` in the new app too, or that part can be put back.
+was still in the clear, and that part can be put back until you run `state seal --finish` in the new
+app too. The command says so. Restore a backup from before the encryption first, if you want one:
+after `--finish` it is refused.
 
 **Did you create an encrypted app again with 0.22 to 0.25?** Those did not do this. The
-two commands of [a new data key](#a-new-data-key), `rotate-key` and its `--finish`, close it.
+two commands of [a new data key](#a-new-data-key), `rotate-key` and its `--finish`, close it **from
+then on**, on each node as soon as it has read the change, some seconds later. What somebody had put back before looks like the app's own, and is encrypted again
+with the rest: if you do not trust it, look for actors that the new app never had.
 `--rewrite-current --oldest` does not: it refuses while the app's line is in order.
 
 ## When an actor stays closed
