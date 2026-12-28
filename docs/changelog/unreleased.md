@@ -49,6 +49,18 @@
   declared operator and the result. Use `--operator` or `WASMKEEP_OPERATOR`.
   Older commands leave gaps.
 
+- **Download links that point at a node take `Range` and `HEAD`**, as the bucket does
+  on a presigned link: a player can seek and a download can be resumed on a node
+  without a bucket too. `If-Range` takes the file's `ETag`, which these links now
+  send. [How a link answers](../files.md#parts-of-a-file).
+
+- `serve --max-open-downloads` (512 by default) bounds the downloads that are open
+  at once through a node's links. Past it, a link answers 503 with `Retry-After`.
+  `wasmkeep_blob_downloads_open` counts them.
+
+- [`wasmkeep app files`](../files.md#what-files-an-app-has) counts an app's files
+  in the bucket, their bytes, and the requests it takes to write each once more.
+
 ### Changed
 
 ### Fixed

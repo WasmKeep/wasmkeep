@@ -234,6 +234,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--connection <NAME=FILE>` |  | A connection's URL on this node, as NAME=FILE (ADR 0032): FILE holds the whole URL of the app's binding NAME, and wins over the app's `_connection` secret of that name. |
 | `--max-front-requests <N>` |  | Front requests running at once on this node; past it, 503 with `Retry-After: 1`. |
 | `--max-blob-bytes <BYTES>` | `1073741824` | One file's largest size, in bytes, for a streamed write of an actor's or the front's files (ADR 0030): at most 5 GiB, one presigned PUT's ceiling on S3. |
+| `--max-open-downloads <N>` | `512` | Downloads through node links open at once on this process, all apps together; past it, 503 with `Retry-After: 1`. |
 | `--max-app-blob-bytes <BYTES>` |  | The app's stored-bytes limit (ADR 0030, section 7): once the hourly count of its files is over it, writes and upload links are refused with `quota-exceeded` until a count is under it again. |
 | `--blob-links <BLOB_LINKS>` | `auto` | Links to actors' and the front's files (ADR 0030): `auto` presigns downloads on a bucket whose start proof passed and uses node links otherwise; `presigned` refuses to start when the proof fails; `node`: node links only. One of: auto, presigned, node. |
 | `--blob-link-endpoint <URL>` |  | The bucket's endpoint as browsers reach it, for presigned links (default: the one this node uses, `AWS_ENDPOINT` or the provider's). |
@@ -907,6 +908,19 @@ Usage: `wasmkeep app changes [OPTIONS] --bucket <BUCKET> <--app <TENANT/APP>|--a
 | `--until <TIME>` |  | Through this instant or UTC day, inclusive |
 | `--json` |  | Print an array of records |
 | `--csv` |  | Print a header and one row per record |
+
+#### `wasmkeep app files`
+
+Count an app's files in the bucket: how many, their bytes, those over 16 MiB, those that begin with the bytes WasmKeep marks sealed state with, and the requests it takes to write each once more.
+
+Usage: `wasmkeep app files [OPTIONS] --app <T/A> --bucket <BUCKET>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--app <T/A>` |  | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--probe` |  | Also ask the bucket whether the last request of a write in parts takes a condition. |
+| `--json` |  | Print the result as JSON |
 
 #### `wasmkeep app delete`
 

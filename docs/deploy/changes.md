@@ -155,7 +155,7 @@ need the history. Apply the same limits to exports and copies.
 | Excluded command or mode | Why |
 | --- | --- |
 | Previews, dry runs and declined plans | No change was approved. This includes map repair and upgrade validation without `--yes`. |
-| `inspect`, `app usage`, `app changes`, `app format` without `--enable` | They read the bucket or local data. |
+| `inspect`, `app usage`, `app files`, `app changes`, `app format` without `--enable` | They read the bucket or local data. `app files --probe` writes one scratch object and deletes it. |
 | `actor list`, `where`, `history`, `export`, `sql`, `map check` | They inspect data. A check may ask a node for an answer. |
 | `secrets list`, `state status`, `cluster status`, `cluster upgrade status`, `cluster verify` | They report on existing state. |
 | `cluster diagnose` and scratch probes | Test objects are temporary. |

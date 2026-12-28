@@ -3087,6 +3087,7 @@ fn every_cli_command_has_a_history_decision() {
         "secrets new-key",
         "state status",
         "app usage",
+        "app files",
         "app changes",
         "test-kit",
         "test-kit-node",

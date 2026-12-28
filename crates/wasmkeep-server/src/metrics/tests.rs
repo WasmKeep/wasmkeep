@@ -343,7 +343,9 @@ fn series_with_a_class_label_carry_the_tenant_and_app() {
                 "{l}"
             );
         } else if (l.starts_with("wasmkeep_front_") && !l.starts_with("wasmkeep_front_slots"))
-            || (l.starts_with("wasmkeep_blob_") && !l.starts_with("wasmkeep_blob_links_mode"))
+            || (l.starts_with("wasmkeep_blob_")
+                && !l.starts_with("wasmkeep_blob_links_mode")
+                && !l.starts_with("wasmkeep_blob_downloads_open"))
         {
             assert!(l.contains("{tenant=\"default\",app=\"default\","), "{l}");
         } else if !l.starts_with("wasmkeep_info{") && !l.starts_with("wasmkeep_app_") {

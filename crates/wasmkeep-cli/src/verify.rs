@@ -771,7 +771,7 @@ fn unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     const MIB: u64 = 1 << 20;
     if bytes >= 10 * MIB {
         format!("{} MiB", bytes / MIB)
@@ -1097,7 +1097,7 @@ fn seen_id(class: &str, encoded_name: &str) -> [u8; 16] {
 
 /// The keys under the folder `folder` (raw, ending in `/`), each relative
 /// to it, as one stream: nothing is kept.
-fn keys_under(
+pub(crate) fn keys_under(
     store: &Store,
     folder: &str,
 ) -> futures_util::stream::BoxStream<'static, anyhow::Result<(String, ObjectMeta)>> {
@@ -2828,7 +2828,7 @@ impl Run {
 /// The epoch of a file's key under `blobs/`,
 /// `<epoch>/<class>/<name id>/<incarnation>/<key>` or
 /// `<epoch>/_front/main/0/<key>`; `None` for any other key.
-fn file_epoch(rel: &str) -> Option<&str> {
+pub(crate) fn file_epoch(rel: &str) -> Option<&str> {
     let mut parts = rel.splitn(5, '/');
     let (epoch, class, id, incarnation, key) = (
         parts.next()?,

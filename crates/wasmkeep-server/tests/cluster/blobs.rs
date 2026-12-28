@@ -2,6 +2,9 @@
 //! calls of `wasmkeep:actor/blobs` reach the bucket under the app's root and
 //! epoch, each caller in its own namespace, from whichever node runs it.
 
+#[path = "blob_ranges.rs"]
+mod ranges;
+
 use super::*;
 use object_store::ObjectStoreExt as _;
 
@@ -1066,8 +1069,9 @@ async fn download_links_serve_the_file_with_the_headers_of_section_8() {
         assert_eq!(r.status, 403, "{key}: {}", r.body);
         assert!(r.body.starts_with("err:not-allowed:"), "{}", r.body);
     }
-    // GET only.
-    for method in ["HEAD", "PUT", "POST", "DELETE"] {
+    // GET and HEAD only.
+    assert_eq!(call(a.addr, "HEAD", &path, "", b"").await.status, 200);
+    for method in ["PUT", "POST", "DELETE"] {
         let r = call(a.addr, method, &path, "", b"").await;
         assert_eq!(r.status, 405, "{method}");
     }
