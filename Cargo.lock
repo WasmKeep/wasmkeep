@@ -3965,6 +3965,7 @@ dependencies = [
  "wasi-preview1-component-adapter-provider",
  "wasmkeep-cluster",
  "wasmkeep-runtime",
+ "wasmkeep-sdk",
  "wasmkeep-server",
  "wasmkeep-storage",
  "wasmparser 0.261.0",
@@ -4029,7 +4030,9 @@ dependencies = [
 name = "wasmkeep-sdk"
 version = "0.25.0"
 dependencies = [
+ "chrono",
  "rusqlite",
+ "sha2 0.10.9",
  "wasip2 2.0.2+wasi-0.2.12",
  "wasmkeep-sdk",
  "wit-bindgen 0.63.0",

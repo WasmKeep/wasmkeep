@@ -82,6 +82,52 @@ least one class.
 | `build` | optional | a command for the system shell (`sh -c`, `cmd.exe` on Windows), run in the file's directory before `component` is read |
 | `watch` | optional | files or directories of sources; `wasmkeep dev` runs `build` again when one changes (name sources, not what the build writes) |
 
+### `[jobs.<name>]` (preview only)
+
+**This version does not run scheduled jobs yet.** You can build the app
+and use `wasmkeep dev`. A project deploy prints the job plan and exits
+with an error before running builds or opening the bucket. It saves nothing.
+A rollback still reads only `[app]`.
+
+For example, to preview a weekday digest for an existing class named
+`worker`, add this table.
+
+```toml
+[jobs.digest]
+cron = "15 8 * * MON-FRI"
+timezone = "Europe/Paris"
+actor = "worker/digest"
+path = "/"
+```
+
+Use the same naming rules as for a class. Set `actor` to `CLASS/NAME`.
+The class must have `internal` access. A front cannot be a target.
+Set `path` to a request path starting with `/`.
+
+Give `cron` five fields in local time. They are minute (0 to 59), hour
+(0 to 23), day of month (1 to 31), month (1 to 12) and weekday (0 to 7).
+Sunday is 0 or 7. You can also use `JAN` to `DEC` and `SUN` to `SAT`.
+Use `*` for all values, commas for lists, a dash for a range and
+`/` for a step. For example, `0,30 8-16/2 * * MON-FRI` selects the hour
+and half hour every two hours from 08:00 through 16:30 on weekdays.
+
+A bare `*` in either day field leaves the choice to the other.
+When both specify values, either can match. This follows cron so that
+`0 9 1 * MON` includes every Monday and the first of every month.
+
+The preview skips missing times and uses the first 02:30 for `30 2 * * *`.
+Only a bare `*` in the hour field counts both occurrences of a repeated
+time, as in `*/5 * * * *` and `0 * * * *`.
+
+Only `timezone` is optional. It defaults to built-in `UTC`. For other
+zones use an IANA name such as `Asia/Tokyo`. At deploy, the command
+reads the named file under `/usr/share/zoneinfo`. It needs TZif version
+2, 3 or 4 with a future rule and no leap-second table. The plan shows
+the zone name, the SHA-256 digest of the file (of `UTC0` for built-in
+UTC) and the installed data version when available. It lists the next
+three planned times in that zone and UTC, before any start delay.
+It does not check for updates.
+
 <a id="ingress-limits"></a>
 
 ### `[limits.<name>]`

@@ -215,6 +215,9 @@ pub(crate) fn dev_scan(
 }
 
 pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> {
+    if !project.jobs.is_empty() {
+        tracing::warn!("This version does not run scheduled jobs yet.");
+    }
     // Connections (ADR 0032): the URLs file read and checked.
     let urls = match &project.dev.connections {
         Some(path) => crate::serve::read_connections_file(path)?,

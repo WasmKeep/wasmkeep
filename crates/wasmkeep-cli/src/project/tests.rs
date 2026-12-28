@@ -943,3 +943,135 @@ fn s3_connection_options_are_explicit() {
         );
     }
 }
+
+const JOB: &str = "[app]\ntenant = 'acme'\nname = 'news'\n\
+    [classes.worker]\ncomponent = 'worker.wasm'\n\
+    [jobs.digest]\ncron = '30 2 * * *'\nactor = 'worker/main'\npath = '/digest'\n";
+
+#[test]
+fn job_errors_point_to_the_key_and_show_a_correction() {
+    for (old, new, line, hint) in [
+        ("jobs.digest", "jobs.XXX", 6, "[jobs.name]"),
+        ("30 2 * * *", "0 30 2 * * *", 7, "without seconds"),
+        ("30 2 * * *", "30 2 31 FEB *", 7, "day that exists"),
+        ("30 2 * * *", "30 2 * * MOW", 7, "SUN-SAT"),
+        ("cron =", "crn =", 7, "cron, timezone, actor, path"),
+        (
+            "actor = 'worker/main'",
+            "actor = 123",
+            8,
+            "actor = \"worker/one\"",
+        ),
+        ("worker/main", "_front", 8, "CLASS/NAME"),
+        ("worker/main", "_front/main", 8, "internal class"),
+        ("worker/main", "missing/a", 8, "internal class"),
+        ("worker/main", "worker/..", 8, "CLASS/NAME"),
+        ("worker/main", "worker/a/b", 8, "CLASS/NAME"),
+        ("worker/main", "worker/", 8, "CLASS/NAME"),
+        ("path = '/digest'", "", 6, "path = \"/summary\""),
+        ("/digest", "relative", 9, "/summary"),
+        ("/digest", "//example.org", 9, "/summary"),
+        ("/digest", "/bad path", 9, "/summary"),
+        ("/digest", "/x#frag", 9, "/summary"),
+        (
+            "worker.wasm'",
+            "worker.wasm'\naccess = 'open'",
+            9,
+            "internal class",
+        ),
+    ] {
+        let err = parse_err(&JOB.replace(old, new));
+        assert!(
+            err.contains(&format!("wasmkeep.toml:{line}:")) && err.contains(hint),
+            "{new}: {err}"
+        );
+    }
+    for zone in [
+        "EST",
+        "/etc/localtime",
+        "../UTC",
+        "Europe/../UTC",
+        "Etc//GMT",
+        "right/UTC",
+        "posix/UTC",
+    ] {
+        let err = parse_err(&format!("{JOB}timezone = '{zone}'"));
+        assert!(
+            err.contains("wasmkeep.toml:10:") && err.contains("Europe/Paris"),
+            "{err}"
+        );
+    }
+    assert!(
+        parse_with(JOB, Path::new("wasmkeep.toml"), true)
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
+}
+
+#[test]
+fn named_zone_is_read_only_for_the_plan_and_utc_needs_no_files() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let project = parse_ok(&format!(
+        "{JOB}timezone = 'America/Toronto'\n\
+        [jobs.archive]\ncron = '15 0 * * *'\nactor = 'worker/other'\npath = '/archive'\n"
+    ));
+    let now = chrono::DateTime::parse_from_rfc3339("2024-03-09T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let utc = jobs::plan(&parse_ok(JOB), path, now).unwrap().join("\n");
+    assert!(
+        utc.contains("2024-03-10T02:30:00 UTC  2024-03-10T02:30:00Z"),
+        "{utc}"
+    );
+    let missing = jobs::plan(&project, path, now).unwrap_err().to_string();
+    assert!(
+        missing.contains("wasmkeep.toml:10:") && missing.contains("use UTC"),
+        "{missing}"
+    );
+    std::fs::create_dir(path.join("America")).unwrap();
+    let file = path.join("America/Toronto");
+    std::fs::write(&file, vec![0; wasmkeep_sdk::jobs::Zone::MAX_BYTES + 1]).unwrap();
+    let err = jobs::plan(&project, path, now).unwrap_err();
+    assert!(format!("{err:#}").contains("128 KiB"));
+    // Empty tables with a recurring rule so the test needs no host database.
+    let mut bytes = Vec::new();
+    for _ in 0..2 {
+        bytes.extend(b"TZif2");
+        bytes.extend([0; 31]);
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(4u32.to_be_bytes());
+        bytes.extend((-18000i32).to_be_bytes());
+        bytes.extend(b"\0\0EST\0");
+    }
+    bytes.extend(b"\nEST5EDT,M3.2.0,M11.1.0\n");
+    std::fs::write(&file, &bytes).unwrap();
+    std::fs::write(path.join("tzdata.zi"), "# version test123\n").unwrap();
+    let lines = jobs::plan(&project, path, now).unwrap().join("\n");
+    assert!(lines.contains("tzdata test123"));
+    assert!(lines.contains(&format!("SHA-256 {:x}", Sha256::digest(&bytes))));
+    assert_eq!(
+        lines.matches("Z\n").count() + usize::from(lines.ends_with('Z')),
+        6
+    );
+    assert!(lines.contains("2024-03-09T02:30:00 America/Toronto  2024-03-09T07:30:00Z"));
+    assert!(lines.contains("2024-03-11T02:30:00 America/Toronto  2024-03-11T06:30:00Z"));
+    assert!(lines.contains("2024-03-12T02:30:00 America/Toronto  2024-03-12T06:30:00Z"));
+    assert!(lines.find("archive").unwrap() < lines.find("digest").unwrap());
+}
+
+#[test]
+#[cfg(unix)]
+fn zone_alias_must_stay_inside_the_zone_database() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("database");
+    std::fs::create_dir_all(root.join("Etc")).unwrap();
+    let other = base.path().join("other");
+    std::fs::write(&other, "outside").unwrap();
+    std::os::unix::fs::symlink(other, root.join("Etc/Alias")).unwrap();
+    let project = parse_ok(&format!("{JOB}timezone = 'Etc/Alias'\n"));
+    let err = jobs::plan(&project, &root, 0).unwrap_err();
+    assert!(format!("{err:#}").contains("expected a file under"));
+}

@@ -179,6 +179,8 @@ REVIEWED_LITERALS = {
     CHANGELOG: ("`~/.wasi-sdk`",),
     # The names that a front lets in, as a pattern.
     "docs/build/react.md": ("(/^[a-z0-9-]{1,32}$/.test(list)",),
+    # A step in a cron expression, not a filename.
+    "docs/project-file.md": ("`*/5 * * * *`",),
     # A Redis URL's database index, not a filename.
     "docs/connect-redis.md": ("`/0` to `/9999`",),
     # Where the first hour installs the binary: a common place in anyone's home.

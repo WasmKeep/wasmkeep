@@ -414,6 +414,17 @@ pub(super) fn deploy(
         Some(p) => {
             project::refuse_flags(p, &version_flags(&args))?;
             let app = project::app(p, args.app.as_ref())?;
+            if !p.jobs.is_empty() {
+                // Even a recreate can write before the ordinary plan callback.
+                // Preview locally before running builds or opening the bucket.
+                let now = crate::restore_guard::now_ms();
+                let root = std::path::Path::new("/usr/share/zoneinfo");
+                let refusal = "This version does not run scheduled jobs yet.";
+                for line in project::jobs::plan(p, root, now).context(refusal)? {
+                    println!("{line}");
+                }
+                anyhow::bail!("{refusal} Remove the jobs to deploy.");
+            }
             if !args.rollback {
                 if !args.no_build {
                     project::run_builds(p)?;
