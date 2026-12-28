@@ -201,8 +201,8 @@ async fn small_puts_prefer_fast_connections() {
     let client = client();
     let (mut bucket, slow) = serial_puts(&client).await;
     assert_eq!(slow, 0);
-    assert_eq!(closed(), 1);
     assert!((bucket.slow)(bucket.closed.recv().await.unwrap()));
+    assert_eq!(closed(), 1);
     assert_eq!(bucket.accepts.load(Relaxed), 7);
     assert_eq!(metric("first_byte_seconds_count"), 96);
     assert_eq!(metric("connections"), 6);
@@ -290,16 +290,16 @@ async fn two_turn_slow_only_one_goes_per_pause() {
     }
     assert_eq!(closed(), 0);
     bucket.batch(&client, 4).await;
-    assert_eq!(closed(), 1);
     assert!(bucket.closed.recv().await.unwrap() < 2);
+    assert_eq!(closed(), 1);
     for _ in 0..12 {
         assert_eq!(bucket.batch(&client, 4).await, 1);
     }
     assert_eq!(closed(), 1);
     tokio::time::advance(super::PAUSE - Duration::from_secs(3)).await;
     bucket.batch(&client, 4).await;
-    assert_eq!(closed(), 2);
     assert!(bucket.closed.recv().await.unwrap() < 2);
+    assert_eq!(closed(), 2);
     assert_eq!(bucket.batch(&client, 4).await, 0);
 }
 
@@ -321,6 +321,7 @@ async fn large_uploads_and_downloads_do_not_teach_the_pool() {
     assert_eq!(bucket.accepts.load(Relaxed), 6);
     assert_eq!(metric("connections"), 6);
     bucket.batch(&client, 3).await;
+    assert_eq!(bucket.closed.recv().await.unwrap(), 0);
     assert_eq!(closed(), 1);
 }
 
@@ -495,14 +496,15 @@ async fn once_sends_one_signed_conditional_write_even_on_503() {
     let mut bucket = Bucket::new(|_| false).await;
     let attempts = wasmkeep_server::settle::Settle::new();
     let store = crate::once_store_of(
-        object_store::aws::AmazonS3Builder::new()
-            .with_bucket_name("test")
-            .with_access_key_id("id")
-            .with_secret_access_key("secret")
-            .with_region("us-east-1")
-            .with_endpoint(bucket.url.clone())
-            .with_allow_http(true)
-            .with_http_connector(super::Connector::kit(attempts.clone())),
+        super::Connector::kit(attempts.clone()).for_stores(
+            object_store::aws::AmazonS3Builder::new()
+                .with_bucket_name("test")
+                .with_access_key_id("id")
+                .with_secret_access_key("secret")
+                .with_region("us-east-1")
+                .with_endpoint(bucket.url.clone())
+                .with_allow_http(true),
+        ),
     )
     .unwrap();
     let write = || {
@@ -575,8 +577,8 @@ async fn a_server_idle_close_starts_new_history() {
     assert_eq!(closed(), 0);
     assert_eq!(bucket.accepts.load(Relaxed), 3);
     bucket.batch(&client, 2).await;
-    assert_eq!(closed(), 1);
     assert_eq!(bucket.closed.recv().await.unwrap(), 2);
+    assert_eq!(closed(), 1);
     tokio::time::advance(Duration::from_secs(91)).await;
     assert_eq!(metric("connections"), 0);
 }
@@ -709,7 +711,7 @@ async fn retirement_waits_for_the_last_body_byte() {
     let mut bucket = Bucket::new(|id| id == 0).await;
     let client = client();
     for _ in 0..4 {
-        bucket.batch(&client, 2).await;
+        bucket.transfer(&client, 2, 0, 0).await;
     }
     let mut jobs = JoinSet::new();
     for _ in 0..2 {
@@ -734,6 +736,266 @@ async fn retirement_waits_for_the_last_body_byte() {
     assert_eq!(bucket.batch(&client, 1).await, 0);
     assert_eq!(closed(), 0);
     assert_eq!(body.bytes().await.unwrap().len(), 1024);
-    assert_eq!(closed(), 1);
     assert_eq!(bucket.closed.recv().await.unwrap(), 0);
+    assert_eq!(closed(), 1);
+}
+
+// Admit reads first so the same lane can get the write every time.
+// All three requests reach the server before any answer.
+async fn mixed_batch(bucket: &mut Bucket, client: &HttpClient) {
+    let mut pending = Vec::new();
+    for ms in [20, 20, 150] {
+        let request = if ms == 20 {
+            hyper::Request::get(&bucket.url).body(HttpRequestBody::empty())
+        } else {
+            hyper::Request::put(&bucket.url).body(HttpRequestBody::from(vec![1]))
+        }
+        .unwrap();
+        let client = client.clone();
+        let job = tokio::spawn(async move { client.execute(request).await });
+        let a = bucket.arrivals.recv().await.unwrap();
+        let delay = if (bucket.slow)(a.connection) { 300 } else { ms };
+        pending.push((delay, a, job));
+    }
+    pending.sort_by_key(|p| p.0);
+    let mut elapsed = 0;
+    for (delay, a, job) in pending {
+        tokio::time::advance(Duration::from_millis(delay - elapsed)).await;
+        elapsed = delay;
+        a.reply(0);
+        job.await
+            .unwrap()
+            .unwrap()
+            .into_body()
+            .bytes()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_costs_keep_equal_connections_for_three_minutes() {
+    let mut bucket = Bucket::new(|_| false).await;
+    let client = client();
+    for _ in 0..1200 {
+        mixed_batch(&mut bucket, &client).await;
+    }
+    assert_eq!(closed(), 0);
+    assert_eq!(bucket.accepts.load(Relaxed), 3);
+    assert!(bucket.closed.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_costs_still_find_a_slow_connection() {
+    let mut bucket = Bucket::new(|id| id == 1).await;
+    let client = client();
+    for _ in 0..4 {
+        mixed_batch(&mut bucket, &client).await;
+        bucket.transfer(&client, 3, 0, 0).await;
+    }
+    assert_eq!(bucket.closed.recv().await.unwrap(), 1);
+    assert_eq!(closed(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn equal_lanes_reuse_the_last_returned_even_in_one_tick() {
+    let mut bucket = Bucket::new(|_| false).await;
+    let client = client();
+    let first = send(&client, &bucket.url);
+    let a = bucket.arrivals.recv().await.unwrap();
+    let second = send(&client, &bucket.url);
+    let b = bucket.arrivals.recv().await.unwrap();
+    let last = b.connection;
+    a.reply(0);
+    first.await.unwrap().unwrap();
+    b.reply(0);
+    second.await.unwrap().unwrap();
+    let next = send(&client, &bucket.url);
+    let a = bucket.arrivals.recv().await.unwrap();
+    assert_eq!(a.connection, last);
+    a.reply(0);
+    next.await.unwrap().unwrap();
+}
+
+#[test]
+fn each_kind_uses_its_own_times_until_they_expire() {
+    use super::{Kind, Lane, State};
+    let now = tokio::time::Instant::now();
+    let mut state = State {
+        lanes: vec![Lane::default(), Lane::default()],
+        returns: 0,
+        retired: None,
+    };
+    let client = load::plain();
+    for (lane, read, write) in [(0, 20, 200), (1, 50, 150)] {
+        state.lanes[lane].client = Some(client.clone());
+        let history = &mut state.lanes[lane].history;
+        history[Kind::Read as usize].record(Duration::from_millis(read), now);
+        history[Kind::Write as usize]
+            .record(Duration::from_millis(write), now + Duration::from_secs(1));
+    }
+    assert_eq!(state.take(Kind::Read).unwrap().0, 0);
+    state.lanes[0].client = Some(client.clone());
+    assert_eq!(state.take(Kind::Write).unwrap().0, 1);
+    state.lanes[1].client = Some(client);
+    state.refresh(now + super::FRESH, Duration::from_secs(90));
+    assert_eq!(state.take(Kind::Read).unwrap().0, 1);
+}
+
+// A slow lane ready to return, with a fast peer that just answered.
+fn slow_checkout(options: object_store::ClientOptions) -> super::Checkout {
+    use super::{Kind, Lane, Pool, State};
+    let now = tokio::time::Instant::now();
+    let mut lanes = vec![Lane::default(), Lane::default()];
+    for _ in 0..super::WINDOW {
+        lanes[0].history[Kind::Read as usize].record(super::FLOOR, now - Duration::from_secs(1));
+        lanes[1].history[Kind::Read as usize].record(Duration::from_millis(20), now);
+    }
+    super::Checkout {
+        pool: Arc::new(Pool {
+            state: std::sync::Mutex::new(State {
+                lanes,
+                retired: None,
+                returns: 0,
+            }),
+            idle: Duration::from_secs(90),
+            options,
+            overflow: Default::default(),
+            overflow_idle: 1,
+        }),
+        lane: Some((0, load::plain())),
+        overflow: None,
+        complete: true,
+    }
+}
+
+#[test]
+fn no_runtime_keeps_the_lane() {
+    let checkout = slow_checkout(Default::default());
+    let pool = checkout.pool.clone();
+    drop(checkout);
+    assert!(pool.lock().retired.is_none());
+    assert_eq!(pool.take(super::Kind::Read).unwrap().0, 0);
+    assert_eq!(closed(), 0);
+}
+
+#[test]
+fn failed_rebuild_returns_the_old_lane() {
+    let options = object_store::ClientOptions::new().with_proxy_url("http://[");
+    let checkout = slow_checkout(options);
+    let pool = checkout.pool.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async { drop(checkout) });
+    drop(runtime); // Join the blocking worker.
+    assert!(pool.lock().retired.is_some());
+    assert_eq!(pool.take(super::Kind::Read).unwrap().0, 0);
+    assert_eq!(closed(), 0);
+}
+
+#[test]
+fn retired_client_drops_outside_the_lock() {
+    #[derive(Debug)]
+    struct Check(Arc<super::Pool>, std::sync::mpsc::Sender<bool>);
+    #[async_trait::async_trait]
+    impl object_store::client::HttpService for Check {
+        async fn call(
+            &self,
+            _: super::HttpRequest,
+        ) -> Result<super::HttpResponse, super::HttpError> {
+            unreachable!()
+        }
+    }
+    impl Drop for Check {
+        fn drop(&mut self) {
+            let unlocked = self.0.state.try_lock().is_ok();
+            self.1.send(unlocked).unwrap();
+        }
+    }
+    let mut checkout = slow_checkout(Default::default());
+    let pool = checkout.pool.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    checkout.lane = Some((0, HttpClient::new(Check(pool.clone(), tx))));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async { drop(checkout) });
+    drop(runtime);
+    assert!(rx.try_recv().unwrap());
+    assert_eq!(closed(), 1);
+    assert_eq!(pool.take(super::Kind::Read).unwrap().0, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn metadata_uses_a_plain_client_and_stores_share_their_lane() {
+    use object_store::ObjectStore;
+    let mut bucket = Bucket::new(|_| false).await;
+    let builder = super::Connector::kit(wasmkeep_server::settle::Settle::new()).for_stores(
+        object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name("test")
+            .with_metadata_endpoint(&bucket.url)
+            .with_endpoint(&bucket.url)
+            .with_allow_http(true),
+    );
+    let regular = Arc::new(builder.clone().build().unwrap()) as Arc<dyn ObjectStore>;
+    let once = crate::once_store_of(builder).unwrap();
+    for (index, store) in [regular, once].into_iter().enumerate() {
+        let job = tokio::spawn(async move {
+            store
+                .put_opts(&"key".into(), "payload".into(), Default::default())
+                .await
+        });
+        for reply in [
+            "token",
+            "role",
+            r#"{"AccessKeyId":"id","SecretAccessKey":"secret","Token":"session","Expiration":"2099-01-01T00:00:00Z"}"#,
+        ] {
+            let a = bucket.arrivals.recv().await.unwrap();
+            assert_eq!(a.connection, 0);
+            a.answer
+                .send(hyper::Response::new(Full::new(Bytes::from_static(
+                    reply.as_bytes(),
+                ))))
+                .unwrap();
+        }
+        let a = bucket.arrivals.recv().await.unwrap();
+        assert_eq!(metric("connections"), index);
+        assert_eq!(a.connection, 1);
+        assert_eq!(a.headers["x-amz-security-token"], "session");
+        a.answer
+            .send(
+                hyper::Response::builder()
+                    .header("etag", r#""test""#)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .unwrap();
+        job.await.unwrap().unwrap();
+    }
+    assert_eq!(bucket.accepts.load(Relaxed), 2);
+    assert_eq!(metric("first_byte_seconds_count"), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn metadata_cannot_enable_http_for_the_bucket() {
+    let mut bucket = Bucket::new(|_| false).await;
+    let builder = super::Connector::kit(wasmkeep_server::settle::Settle::new()).for_stores(
+        object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name("test")
+            .with_metadata_endpoint(&bucket.url)
+            .with_allow_http(false),
+    );
+    let shared = builder.shared.clone();
+    builder.build().unwrap();
+    let provider = shared.credentials.lock().unwrap().clone().unwrap();
+    let store = shared.bucket.lock().unwrap().clone().unwrap();
+    let job = send(&provider, &bucket.url);
+    bucket.arrivals.recv().await.unwrap().reply(0);
+    job.await.unwrap().unwrap();
+    tokio::select! {
+        result = send(&store, &bucket.url) => { result.unwrap().unwrap_err(); }
+        _ = bucket.arrivals.recv() => panic!("bucket used metadata HTTP settings"),
+    }
+    assert_eq!(bucket.accepts.load(Relaxed), 1);
 }

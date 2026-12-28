@@ -28,7 +28,7 @@ pub fn parse_app(s: &str) -> Result<(String, String), String> {
 fn bucket_builder(
     bucket: &str,
     attempts: Option<&std::sync::Arc<wasmkeep_server::settle::Settle>>,
-) -> object_store::aws::AmazonS3Builder {
+) -> bucket_http::Stores {
     bucket_http::Connector::new(attempts.cloned())
         .for_stores(object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket))
 }
@@ -81,12 +81,9 @@ pub fn open_bucket_watched(url: &str) -> anyhow::Result<WatchedBucket> {
 
 /// Use a single DELETE for files. Some stores ignore conditions on bulk deletes.
 fn file_requests_of(
-    builder: object_store::aws::AmazonS3Builder,
+    builder: bucket_http::Stores,
 ) -> object_store::Result<wasmkeep_server::blobs::FileRequests> {
-    let single = builder.with_config(
-        object_store::aws::AmazonS3ConfigKey::DisableBulkDelete,
-        "true",
-    );
+    let single = builder.single_delete();
     Ok(wasmkeep_server::blobs::FileRequests::new(
         std::sync::Arc::new(single.clone().build()?),
         once_store_of(single)?,
@@ -175,7 +172,7 @@ pub fn open_bucket_once(
 }
 
 fn once_store_of(
-    builder: object_store::aws::AmazonS3Builder,
+    builder: bucket_http::Stores,
 ) -> object_store::Result<std::sync::Arc<dyn object_store::ObjectStore>> {
     let retry = object_store::RetryConfig {
         max_retries: 0,
@@ -495,8 +492,11 @@ mod collector_store_tests {
         for bulk in [true, false] {
             let (addr, deletes) = first_delete_unavailable().await;
             let store = once_store_of(
-                builder(addr)
-                    .with_config(AmazonS3ConfigKey::DisableBulkDelete, (!bulk).to_string()),
+                crate::bucket_http::Connector::kit(wasmkeep_server::settle::Settle::new())
+                    .for_stores(
+                        builder(addr)
+                            .with_config(AmazonS3ConfigKey::DisableBulkDelete, (!bulk).to_string()),
+                    ),
             )
             .unwrap();
             let error = store.delete(&path).await.unwrap_err();

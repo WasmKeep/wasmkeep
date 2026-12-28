@@ -1,9 +1,11 @@
 //! Prefer quick answers on the cluster bucket (ADR 0061). One stock
 //! object_store transport per HTTP/1 lane. The store still owns every retry.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -16,6 +18,7 @@ use object_store::client::{
     ReqwestConnector,
 };
 use object_store::{ClientConfigKey as Key, ClientOptions};
+use tokio::runtime::Handle;
 use tokio::time::Instant;
 use wasmkeep_server::{metrics, settle};
 
@@ -46,17 +49,14 @@ impl Connector {
         }
     }
 
-    // These store builders differ only in retry and delete policy. With
-    // static credentials there are no separate metadata endpoint options.
-    pub(crate) fn for_stores(self, builder: AmazonS3Builder) -> AmazonS3Builder {
-        if self.prefer_fast
-            && builder
-                .get_config_value(&AmazonS3ConfigKey::AccessKeyId)
-                .is_some()
-        {
-            builder.with_http_connector(Shared(self, Mutex::new(None)))
-        } else {
-            builder.with_http_connector(self)
+    pub(crate) fn for_stores(self, builder: AmazonS3Builder) -> Stores {
+        Stores {
+            builder,
+            shared: Arc::new(Shared {
+                connector: self,
+                bucket: Mutex::new(None),
+                credentials: Mutex::new(None),
+            }),
         }
     }
 
@@ -69,16 +69,83 @@ impl Connector {
     }
 }
 
-#[derive(Debug)]
-struct Shared(Connector, Mutex<Option<HttpClient>>);
+// Freeze the HTTP settings before sharing. Clones can change only retries
+// and bulk deletes. Neither changes ClientOptions for either destination.
+#[derive(Clone)]
+pub(crate) struct Stores {
+    builder: AmazonS3Builder,
+    shared: Arc<Shared>,
+}
 
-impl HttpConnector for Shared {
+impl Stores {
+    pub(crate) fn single_delete(mut self) -> Self {
+        self.builder = self
+            .builder
+            .with_config(AmazonS3ConfigKey::DisableBulkDelete, "true");
+        self
+    }
+
+    pub(crate) fn with_retry(mut self, retry: object_store::RetryConfig) -> Self {
+        self.builder = self.builder.with_retry(retry);
+        self
+    }
+
+    pub(crate) fn build(self) -> object_store::Result<object_store::aws::AmazonS3> {
+        // In object_store 0.14.2 AmazonS3Builder::build connects the
+        // credential provider first unless it has static keys. We never
+        // install a custom provider. S3 Express and the store then both
+        // use the original options. Give each build its own first call.
+        let provider = self
+            .builder
+            .get_config_value(&AmazonS3ConfigKey::AccessKeyId)
+            .is_none();
+        self.builder
+            .with_http_connector(ForStore {
+                shared: self.shared,
+                provider: AtomicBool::new(provider),
+            })
+            .build()
+    }
+}
+
+#[derive(Debug)]
+struct Shared {
+    connector: Connector,
+    bucket: Mutex<Option<HttpClient>>,
+    credentials: Mutex<Option<HttpClient>>,
+}
+
+#[derive(Debug)]
+struct ForStore {
+    shared: Arc<Shared>,
+    provider: AtomicBool,
+}
+
+impl HttpConnector for ForStore {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        let mut cached = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let connector = &self.shared.connector;
+        if !connector.prefer_fast {
+            return connector.connect(options);
+        }
+        let provider = self.provider.swap(false, Ordering::Relaxed);
+        let cache = if provider {
+            &self.shared.credentials
+        } else {
+            &self.shared.bucket
+        };
+        let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(client) = cached.as_ref() {
             return Ok(client.clone());
         }
-        let client = self.0.connect(options)?;
+        let client = if provider {
+            Connector {
+                prefer_fast: false,
+                attempts: connector.attempts.clone(),
+            }
+            .connect(options)?
+        } else {
+            connector.connect(options)?
+        };
         *cached = Some(client.clone());
         Ok(client)
     }
@@ -130,9 +197,10 @@ impl HttpConnector for Connector {
                 state: Mutex::new(State {
                     lanes,
                     retired: None,
+                    returns: 0,
                 }),
                 idle,
-                options: Arc::new(options),
+                options,
                 overflow: Mutex::new(Overflow::default()),
                 overflow_idle: overflow_idle.unwrap_or(usize::MAX),
             });
@@ -199,6 +267,12 @@ impl History {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Kind {
+    Read,
+    Write,
+}
+
 type Socket = (SocketAddr, SocketAddr);
 
 #[derive(Default, Debug)]
@@ -208,10 +282,22 @@ struct Lane {
     client: Option<HttpClient>,
     socket: Option<Socket>,
     idle_since: Option<Instant>,
-    history: History,
+    history: [History; 2],
+    returned: u64,
 }
 
 impl Lane {
+    fn score(&self, kind: Kind) -> Option<Duration> {
+        let own = &self.history[kind as usize];
+        if own.count > 0 {
+            return Some(own.median());
+        }
+        self.history
+            .iter()
+            .find(|h| h.count > 0)
+            .map(History::median)
+    }
+
     fn expired(&self, now: Instant, idle: Duration) -> bool {
         self.idle_since
             .is_some_and(|at| now.duration_since(at) >= idle)
@@ -219,7 +305,7 @@ impl Lane {
 
     fn forget(&mut self) {
         self.socket = None;
-        self.history = History::default();
+        self.history = Default::default();
     }
 }
 
@@ -227,6 +313,7 @@ impl Lane {
 struct State {
     lanes: Vec<Lane>,
     retired: Option<Instant>,
+    returns: u64,
 }
 
 impl State {
@@ -235,54 +322,63 @@ impl State {
             if lane.expired(now, idle) {
                 lane.forget();
             }
-            if lane
-                .history
-                .last
-                .is_some_and(|at| now.duration_since(at) >= FRESH)
-            {
-                lane.history = History::default();
+            for history in &mut lane.history {
+                if history
+                    .last
+                    .is_some_and(|at| now.duration_since(at) >= FRESH)
+                {
+                    *history = History::default();
+                }
             }
         }
     }
 
-    fn take(&mut self) -> Option<(usize, HttpClient)> {
-        // A warm, measured socket before an unmeasured one. A busy socket
-        // never participates, even if it was the quickest one.
+    fn take(&mut self, kind: Kind) -> Option<(usize, HttpClient)> {
         let (index, lane) = self
             .lanes
             .iter_mut()
             .enumerate()
             .filter(|(_, l)| l.client.is_some())
-            .min_by_key(|(_, l)| (l.socket.is_none(), l.history.count == 0, l.history.median()))?;
+            .min_by_key(|(_, l)| {
+                let score = l.score(kind);
+                (
+                    l.socket.is_none(),
+                    score.is_none(),
+                    score,
+                    Reverse(l.returned),
+                )
+            })?;
         lane.idle_since = None;
         Some((index, lane.client.take()?))
     }
 
-    fn retire_slow(&mut self, now: Instant) -> Option<usize> {
+    fn retire_slow(&mut self, now: Instant) -> Option<(usize, Lane)> {
         if self
             .retired
             .is_some_and(|at| now.duration_since(at) < PAUSE)
         {
             return None;
         }
-        let candidate = self
-            .lanes
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| {
-                l.client.is_some() && l.history.count == WINDOW && l.history.samples[0] >= FLOOR
-            })
-            .filter(|(_, l)| {
-                self.lanes
-                    .iter()
-                    .any(|peer| l.history.slower_than(&peer.history))
-            })
-            .max_by_key(|(_, l)| l.history.median());
-        let (index, _) = candidate?;
-        self.lanes[index] = Lane::default();
+        let mut worst = None;
+        for (index, lane) in self.lanes.iter().enumerate() {
+            if lane.client.is_none() {
+                continue;
+            }
+            for (kind, history) in lane.history.iter().enumerate() {
+                if history.count == WINDOW
+                    && history.samples[0] >= FLOOR
+                    && self
+                        .lanes
+                        .iter()
+                        .any(|peer| history.slower_than(&peer.history[kind]))
+                {
+                    worst = worst.max(Some((history.median(), index)));
+                }
+            }
+        }
+        let (_, index) = worst?;
         self.retired = Some(now);
-        metrics::bucket_slow_closed();
-        Some(index)
+        Some((index, std::mem::take(&mut self.lanes[index])))
     }
 }
 
@@ -308,7 +404,7 @@ impl Overflow {
 struct Pool {
     state: Mutex<State>,
     idle: Duration,
-    options: Arc<ClientOptions>,
+    options: ClientOptions,
     overflow: Mutex<Overflow>,
     overflow_idle: usize,
 }
@@ -329,28 +425,42 @@ impl Pool {
         self.overflow.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn take(&self) -> Option<(usize, HttpClient)> {
+    fn take(&self, kind: Kind) -> Option<(usize, HttpClient)> {
         let mut state = self.lock();
         state.refresh(Instant::now(), self.idle);
-        state.take()
+        state.take(kind)
     }
+}
 
-    fn replace(self: &Arc<Self>, index: usize) {
-        // The lane stays unavailable during a rebuild. Overflow works even
-        // if the runtime is shutting down or a new client cannot be built.
-        let pool = Arc::downgrade(self);
-        let options = self.options.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(
-                move || match ReqwestConnector::default().connect(&options) {
-                    Ok(client) => {
-                        if let Some(pool) = pool.upgrade() {
-                            pool.lock().lanes[index].client = Some(client);
-                        }
-                    }
-                    Err(_) => tracing::warn!("could not replace a bucket connection"),
-                },
-            );
+// Restore the old lane even if shutdown cancels the blocking job.
+struct Replacement {
+    pool: std::sync::Weak<Pool>,
+    index: usize,
+    lane: Lane,
+}
+
+impl Replacement {
+    fn build(mut self) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        match ReqwestConnector::default().connect(&pool.options) {
+            Ok(client) => {
+                metrics::bucket_slow_closed();
+                self.lane = Lane {
+                    client: Some(client),
+                    ..Lane::default()
+                };
+            }
+            Err(_) => tracing::warn!("could not replace a bucket connection"),
+        }
+    }
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.lock().lanes[self.index] = std::mem::take(&mut self.lane);
         }
     }
 }
@@ -407,16 +517,27 @@ impl Drop for Checkout {
             return;
         };
         let mut state = self.pool.lock();
+        // Two returns can have the same timestamp.
+        state.returns += 1;
+        let returned = state.returns;
         let lane = &mut state.lanes[index];
+        lane.returned = returned;
         lane.client = Some(client);
         lane.idle_since = Some(now);
         if !self.complete {
             lane.forget();
         }
         state.refresh(now, self.pool.idle);
-        if let Some(index) = state.retire_slow(now) {
+        if let Ok(runtime) = Handle::try_current()
+            && let Some((index, lane)) = state.retire_slow(now)
+        {
             drop(state);
-            self.pool.replace(index);
+            let replacement = Replacement {
+                pool: Arc::downgrade(&self.pool),
+                index,
+                lane,
+            };
+            runtime.spawn_blocking(move || replacement.build());
         }
     }
 }
@@ -449,12 +570,17 @@ fn large(request: &HttpRequest) -> bool {
 #[async_trait::async_trait]
 impl HttpService for Transport {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let kind = if request.body().content_length() == 0 {
+            Kind::Read
+        } else {
+            Kind::Write
+        };
         let mut lease = Checkout {
             pool: self.pool.clone(),
             lane: if large(&request) {
                 None
             } else {
-                self.pool.take()
+                self.pool.take(kind)
             },
             overflow: None,
             complete: false,
@@ -495,7 +621,7 @@ impl HttpService for Transport {
                         .upper()
                         .is_some_and(|n| n <= SMALL as u64)
                 {
-                    lane.history.record(elapsed, now);
+                    lane.history[kind as usize].record(elapsed, now);
                 }
             }
         } else if let Some(socket) = socket {

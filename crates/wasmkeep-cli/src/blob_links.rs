@@ -46,11 +46,16 @@ const STORED_TYPE: &str = "text/html";
 /// The client cannot be built.
 pub fn signer(bucket_url: &str, endpoint: Option<&str>) -> anyhow::Result<Arc<dyn Signer>> {
     let (bucket, _) = crate::parse_bucket(bucket_url)?;
-    let mut b = crate::bucket_builder(bucket, None);
+    let mut b = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket);
     if let Some(e) = endpoint {
         b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
     }
-    Ok(Arc::new(b.build().context("building the link signer")?))
+    Ok(Arc::new(
+        crate::bucket_http::Connector::new(None)
+            .for_stores(b)
+            .build()
+            .context("building the link signer")?,
+    ))
 }
 
 /// One case of the proof, for a message.

@@ -47,6 +47,12 @@ is unknown can take a lane. It gives the lane back when the body ends,
 fails or is dropped. Other requests keep moving. Leave fast overflow
 connections in the shared pool. There is no API to move one to a lane.
 
+Release a lane on the last frame. In hyper-util 0.1.21,
+`client/legacy/client.rs` can wait for the HTTP/1 sender to become
+ready in a separate task. There is no public signal here that the
+socket is back in the pool. The next request may open another socket
+on that lane. Do not delay it.
+
 Keep the existing DNS, TLS, proxy and timeout settings. An explicit
 idle limit reserves at least one place for overflow. Use fewer lanes
 if necessary. Keep just the plain client if fewer than two lanes fit,
@@ -56,8 +62,7 @@ HTTP/2 is allowed or the preference is off.
 
 Keep 32 measured lanes on a node and eight in a command. A quiet node
 opens no sockets until it sends a request and can reuse a single
-socket. A lane opens one only if all measured sockets are busy.
-Overflow handles bursts.
+socket. Overflow handles bursts.
 
 On Linux, one client retained about 78 KiB of heap before opening a
 socket. About 58 KiB came from the verifier and system roots. The
@@ -66,19 +71,37 @@ roots. We counted live allocation bytes across 128 clients in an
 optimized build after warmup. We measured the verifier's share by
 building clients without it in a separate run. No requests were sent.
 
-Build the clients at setup, 32 in about 40 ms. Eight and the shared
-client use about 700 KiB before sockets and buffers, 32 about 2.5 MiB. Cloning a client shares
-its connection pool too. The stock connector cannot share just the
-TLS configuration or roots between independent pools. With static
-credentials the node's four stores share one transport. For all four
-idle stores together we measured 708 KiB of heap with eight lanes, up
-from 317 KiB with the preference off. Retry and delete rules stay with each store.
-Keep clients separate when the credential provider may need different
-HTTP settings.
+Build clients at setup. Cloning a client shares its pool too. The
+stock connector cannot share just the TLS verifier across pools.
+With the preference on, the four stores share one transport.
+A credential provider gets a separate plain client. It can allow
+HTTP or use a different connect timeout. Freeze the settings before
+sharing. Each store keeps its own retry and delete rules.
+
+We measured all four idle stores together on Linux in a release build.
+Each of three runs used a fresh process. After five warmups we kept
+12 sets of stores alive. Setup is the middle of the three median times.
+Heap is the mean live allocation per set. No requests were sent.
+Without static keys we used the instance metadata provider.
+
+| Credentials | Preference | Setup | Live heap |
+| --- | --- | ---: | ---: |
+| Static keys | Off | 5.1 ms | 317 KiB |
+| Static keys | On | 42.2 ms | 2,585 KiB |
+| Instance metadata | Off | 10.0 ms | 629 KiB |
+| Instance metadata | On | 42.7 ms | 2,664 KiB |
+
+Previously, with the preference on, static keys took 45.3 ms and
+2,581 KiB. With instance metadata each store and each metadata client
+built its own 32 lanes. Those eight pools took 371.2 ms and 20.1 MiB.
 
 ## Choice and retirement
 
-Take the free measured connection with the lowest recent median.
+Keep two histories per socket. Requests without a body include reads,
+HEAD and DELETE. Requests with a body include small writes. For each
+free lane use the median for the request's kind. Use the other median
+only if this lane has no samples of that kind. Take the lowest median.
+Break ties in favor of the lane returned last.
 Use a free unmeasured connection or open a lane when needed.
 No probes or speculative sends. With only one connection we have
 no comparison.
@@ -87,16 +110,20 @@ Time each attempt from dispatch until its headers arrive. This is
 the first byte we can observe here. Score only requests up to 64 KiB
 with a response known to fit the same limit. A large transfer or
 a response of unknown length cannot teach the pool. Forget the old
-times on a changed socket, a lost answer, a close or a gap of 30 s.
+times on a changed socket, a lost answer or a close. Each history
+expires after 30 s without a sample of its kind.
 
+Compare only answers of the same kind for retirement.
 Require five answers under 100 ms on a peer. That peer must have
 answered since the candidate's penultimate answer. At least four of the
 last five on the candidate, including the latest, must take at least
 100 ms and at least three times that peer's median. This tolerates a
 single outlier and avoids cycling connections when all are slow.
-Retire at most one idle lane per transport in 30 s. Drop its client.
-Build the replacement on a blocking worker. Only a request opens a
-new socket. Overflow still works if the rebuild fails.
+Start at most one replacement per transport in 30 s. Leave the lane
+alone without a runtime handle. Otherwise take the idle lane out and
+build its replacement on a blocking worker. Drop the old client outside
+the lock on success. Put it back on failure or cancellation. Other
+requests can use overflow throughout. Only a request opens a socket.
 
 ## Limits
 
@@ -107,7 +134,9 @@ counts both lanes and overflow from their first response headers.
 A silent close can count until idle expiry.
 
 The loopback tests use a controlled clock for connection choice.
-They use wall time for 200 simultaneous writes and a write beside
+With overlapping 20 ms reads and 150 ms writes, all three sockets
+stay open for three minutes. A socket slow for both still gets closed.
+The tests use wall time for 200 simultaneous writes and a write beside
 50 stalled streams. The load test runs 100 callers for three seconds
 after warmup. Half the requests are reads. Four in ten are small
 writes and one in ten sends 128 KiB. Connections answer in 40 ms.
