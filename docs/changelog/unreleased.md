@@ -25,10 +25,10 @@
 
 - An actor with a **long history** is taken over sooner after its node died. The
   bucket lists 1,000 objects at a time, and a restore now asks for all parts of that
-  listing at once: where the bucket is far away and answers requests side by side,
-  10,000 objects take about the time of two requests and not of ten. Such
+  listing at once if one takes 100 ms or longer. With a bucket at a provider in another
+  town, 10,000 objects were listed in 0.8 s and not in 4.2 s. Such
   an actor's history is now also read while its node is only suspected dead, which
-  was left out for more than 4,096 objects. A restore of a long history makes one
+  was left out for more than 4,096 objects. Such a restore makes one
   listing request more, and `wasmkeep_bucket_requests_total` counts each part.
 
 ### Fixed

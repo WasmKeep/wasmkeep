@@ -314,9 +314,12 @@ early did not help: a listing of more than 4,096 objects had nothing read.
   segments go. What lies between is cut into ranges of 900 transactions, which fit a
   page each. The ranges meet, the first begins after the last key already listed and
   the last has no end, so **every key is still asked for** and the plan is the one of
-  the serial listing. Ten pages take the time of two where the way to the bucket is what
-  takes the time. A small store on one machine works on ten pages hardly faster than on one
-  after the other: there it gains nothing, and may cost a little.
+  the serial listing. Ten pages take the time of two.
+- **Only where a page takes 100 ms or more.** From a server to an S3 provider in another
+  town a page took 0.4 s, and 10,000 keys 0.8 s in ranges and 4.2 s page after page (the
+  medians of 12 rounds in turn, 2026-12-28). A small store beside the node works on ten pages
+  hardly faster than on one after the other: with 80 ms a page the ranges took longer, with
+  200 ms half the time. The first page tells which it is.
 - **Why not only what follows the newest snapshot**, which is one page: the newest
   snapshot may be a dead owner's. It landed late, above everything that the owner after
   it wrote, and a listing from there on misses that owner's acknowledged writes. The
@@ -330,7 +333,7 @@ early did not help: a listing of more than 4,096 objects had nothing read.
 - **Bounds.** A listing asks for at most 64 ranges, wider ones for a longer history.
   All listings of a node share 64 places, and each has one of its own besides: a
   hundred at once are not slower than before. Requests: one page more for each
-  listing of a long history.
+  listing in ranges.
 - **What is read early is found in two requests**, however long the history: the
   snapshots, then the segments from the newest owner's newest snapshot on. That is a
   guess at what the restore will need, and may be one: what is read early decides
