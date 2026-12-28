@@ -65,8 +65,13 @@ pub(crate) const FIRST: usize = 1024;
 pub(crate) enum FileForm {
     /// Not sealed.
     Plain,
-    /// Sealed, its header this long.
-    Sealed { header: usize },
+    /// Sealed.
+    Sealed {
+        /// How long its header is.
+        header: usize,
+        /// The data key number it names.
+        number: u64,
+    },
 }
 
 /// Whether the object that begins with `first` is a sealed file, and how long its header is.
@@ -92,7 +97,9 @@ pub(crate) fn form(first: &[u8]) -> Result<FileForm, SealedError> {
         .and_then(<[u8]>::first_chunk)
         .ok_or_else(cut)?;
     let header = FIXED + usize::from(u16::from_be_bytes(*kind)) + TAG_LEN;
-    Ok(FileForm::Sealed { header })
+    let number = first.get(8..).and_then(<[u8]>::first_chunk);
+    let number = u64::from_be_bytes(*number.ok_or_else(cut)?);
+    Ok(FileForm::Sealed { header, number })
 }
 
 impl ObjectName {
@@ -483,7 +490,7 @@ impl SealedFile {
         if name.holds != Holds::File {
             return Err(SealedError::NotAFile);
         }
-        let FileForm::Sealed { header } = form(first)? else {
+        let FileForm::Sealed { header, .. } = form(first)? else {
             return Err(SealedError::NotSealed);
         };
         let cut = || SealedError::CutShort(len.min(first.len() as u64));
@@ -541,6 +548,11 @@ impl SealedFile {
     /// The file's content type.
     pub(crate) fn kind(&self) -> &str {
         &self.kind
+    }
+
+    /// How long its object is.
+    pub(crate) fn object_len(&self) -> u64 {
+        object_len(self.size, self.header)
     }
 
     /// The data key it is sealed under.
