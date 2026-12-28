@@ -61,6 +61,12 @@ filter = 'binary(=actor_restore_large) | binary(=sealed_backup)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.default.overrides]]
+# An app is created again 40 s after its delete, and the end of a rotation waits two minutes
+# for what nodes may still send, then for a node to write the actors again.
+filter = 'binary(=recreate_encrypted)'
+slow-timeout = { period = "60s", terminate-after = 12 }
+
+[[profile.default.overrides]]
 # Two such nodes, and two waits of 30 s that the rules it checks ask for: about
 # 150 s, more on a loaded machine.
 filter = 'binary(=actor_restore_map) | binary(=shard_restored) | binary(=numbers_restored) | binary(=map_check)'

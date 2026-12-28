@@ -712,10 +712,13 @@ impl AppRef {
         Ok(Some((body, seen)))
     }
 
-    /// The data key number in use of a deleted app that was encrypted, whose data keys the
-    /// keys given open; `None`: it was not encrypted. Reads only.
-    async fn check_encrypted(&self, readers: &Readers) -> Result<Option<u64>, DeployError> {
-        use crate::state_keys::{NoAnswer, StateKeyError, Unread, Use};
+    /// How a deleted app that was encrypted stands, whose data keys the keys given open;
+    /// `None`: it was not encrypted. Reads only.
+    async fn check_encrypted(
+        &self,
+        readers: &Readers,
+    ) -> Result<Option<(crate::state_keys::Current, crate::sealed::DataKey)>, DeployError> {
+        use crate::state_keys::{Marked, NoAnswer, StateKeyError, Unread, Use};
         let app = self.name();
         let refused = |why: String| DeployError::Refused(format!("{app}: {why}. Nothing changed"));
         let keys = self.state_keys();
@@ -738,9 +741,24 @@ impl AppRef {
                 seen.shown()
             )));
         }
-        let Some(line) = line.filter(|line| line.used > Use::Unused) else {
-            return Ok(None);
-        };
+        // A line that says that it was not encrypted may have been put back. Its floor says so
+        // for good.
+        if line.is_none_or(|line| line.used == Use::Unused) {
+            let marked = keys.marked().await.map_err(|e| refused(e.to_string()))?;
+            match (marked, line) {
+                (Marked::Never | Marked::Unclear, _) => return Ok(None),
+                (Marked::Sealed, Some(_)) => {}
+                (Marked::Sealed, None) => {
+                    return Err(refused(format!(
+                        "its upgrade floor says that it was encrypted, and {}current is not \
+                         there: no node would serve the app that you create again. Bring that \
+                         folder back, from a backup or from versions the bucket kept, or use \
+                         another name",
+                        keys.folder()
+                    )));
+                }
+            }
+        }
         if self.secrets_keys.is_empty() {
             return Err(refused(format!(
                 "it was encrypted, and so is the app that you create again. So that nothing of \
@@ -750,9 +768,62 @@ impl AppRef {
             )));
         }
         // Its MAC, and that a key opens it.
-        match keys.read_current(&self.secrets_keys).await {
-            Ok(_) => Ok(Some(line.number)),
-            Err(e) => Err(refused(e.to_string())),
+        let read = keys.read_current(&self.secrets_keys).await;
+        read.map_err(|e| refused(e.to_string()))
+    }
+
+    /// Gives a deleted app that was encrypted a data key of its own for its new life, and
+    /// takes nothing under an older one from then on (ADR 0051, section 8, rule 1); once for
+    /// each tombstone. `false`: `seen`, the tombstone, is there no more.
+    ///
+    /// Another command may do the same at the same time, and be done with it, and the new app
+    /// may have written: whatever that is under must stay taken. So, in this order:
+    ///
+    /// 1. the line is read;
+    /// 2. the tombstone, `body`, is still there: whoever takes it away has given the app its
+    ///    data key before, so the line of 1 is from before that, or names that data key;
+    /// 3. a data key that was drawn for this tombstone stays. Else the next one is drawn, on the
+    ///    condition that the line still names that of 1.
+    async fn begin_anew(
+        &self,
+        body: &str,
+        seen: &object_store::ObjectMeta,
+    ) -> Result<bool, DeployError> {
+        let Some((line, key)) = self.check_encrypted(&self.readers().await?).await? else {
+            return Ok(true);
+        };
+        let keys = self.state_keys();
+        let refused = |e| {
+            DeployError::Refused(format!(
+                "{} was encrypted, and a new data key could not be drawn: {e}. It is still \
+                 deleted; run this again",
+                self.name()
+            ))
+        };
+        let anew = keys.is_anew(&key, body).await.map_err(refused)?;
+        if !self.is_still(seen).await? {
+            return Ok(false);
+        }
+        if anew && line.oldest == line.number {
+            return Ok(true);
+        }
+        let drawn = keys.begin_anew(&self.secrets_keys, line.number, body).await;
+        drawn.map_err(refused)?;
+        Ok(true)
+    }
+
+    /// Whether the tombstone is the one that was `seen`; `false`: there is none any more.
+    async fn is_still(&self, seen: &object_store::ObjectMeta) -> Result<bool, DeployError> {
+        match self.store.head(&self.path(TOMBSTONE)).await {
+            Ok(meta) if meta.e_tag == seen.e_tag && meta.last_modified == seen.last_modified => {
+                Ok(true)
+            }
+            Ok(_) => Err(DeployError::Refused(format!(
+                "{}'s tombstone changed while --recreate checked it; run it again",
+                self.name()
+            ))),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(provider(e)),
         }
     }
 
@@ -769,11 +840,10 @@ impl AppRef {
     /// another's.
     ///
     /// An app that was encrypted gets a new data key first, and takes nothing under an older
-    /// one any more (ADR 0051, section 8, rule 1). The name is not usable before that is
+    /// one any more ([`Self::begin_anew`]). The name is not usable before that is
     /// done: a node that had the app stopped it at the tombstone, and one that starts it reads
     /// the line first. Stopped in
-    /// between, the app is deleted as before, and a data key that nothing uses is left: run
-    /// again, this draws another.
+    /// between, the app is deleted as before: run again, this goes on with that data key.
     ///
     /// # Errors
     /// Something is left (run `app delete` again), too soon, or the bucket.
@@ -781,7 +851,6 @@ impl AppRef {
         let Some((body, seen)) = self.check_recreate(late).await? else {
             return Ok(false);
         };
-        let served = self.name();
         // The old life's floor, or none, stays under `formats/`, and leases of
         // its nodes may too: the new app is not to be taken for an old one that
         // no node of this version starts on (ADR 0043, section 5). Stopped after
@@ -796,26 +865,13 @@ impl AppRef {
         floor::raise(&keys, &floor, lowest)
             .await
             .map_err(|e| DeployError::Refused(format!("{}: {e}", self.name())))?;
-        if let Some(from) = self.check_encrypted(&self.readers().await?).await? {
-            let drawn = self.state_keys().begin_anew(&self.secrets_keys, from).await;
-            drawn.map_err(|e| {
-                DeployError::Refused(format!(
-                    "{served} was encrypted, and a new data key could not be drawn: {e}. It is \
-                     still deleted; run this again"
-                ))
-            })?;
+        if !self.begin_anew(&body, &seen).await? {
+            return Ok(false);
         }
         // The tombstone the wait was timed from is still the one there:
         // another `app delete` since would have to be waited out anew.
-        match self.store.head(&self.path(TOMBSTONE)).await {
-            Ok(meta) if meta.e_tag == seen.e_tag && meta.last_modified == seen.last_modified => {}
-            Ok(_) => {
-                return Err(DeployError::Refused(format!(
-                    "{served}'s tombstone changed while --recreate checked it; run it again"
-                )));
-            }
-            Err(object_store::Error::NotFound { .. }) => return Ok(false),
-            Err(e) => return Err(provider(e)),
+        if !self.is_still(&seen).await? {
+            return Ok(false);
         }
         self.store
             .put(&self.path(RECREATED), PutPayload::from(body.into_bytes()))

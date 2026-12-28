@@ -69,5 +69,6 @@
   it back. Our record of the encryption said that it does not. `deploy --recreate` now gives such an
   app a new data key and takes nothing under an older one. For that it needs the
   secrets key: `wasmkeep deploy --recreate --secrets-key FILE`. Without it, it refuses and
-  changes nothing. Did you do this with 0.22 to 0.25?
+  changes nothing. Use the command of 0.26 for it: an older one still creates the app without a
+  new data key. Did you do this with 0.22 to 0.25?
   [Two commands close it](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again).
