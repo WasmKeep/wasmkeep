@@ -61,7 +61,13 @@ impl Setup {
             .args(["--tls-cert", &self.path("cert.pem")])
             .args(["--tls-key", &self.path("key.pem")])
             .args(args)
-            .env("RUST_LOG", "trace")
+            // Keep TLS/key parsing and application logs at trace, but not
+            // compiler IR: compiling the guest otherwise writes hundreds of
+            // megabytes and the key scan can exceed the test's deadline.
+            .env(
+                "RUST_LOG",
+                "trace,cranelift_codegen=off,cranelift_frontend=off,wasmtime_internal_cranelift=off,regalloc2=off",
+            )
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(self.dir.path().join("serve.log")).unwrap());
         command
