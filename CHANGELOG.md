@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.25.0 (2026-12-28)
+
 - **Before you upgrade the command, give its keys one more right:** a deploy, a change to secrets and other changes now write to `changes/` first, and are refused without it. Backups are not concerned.
 - **Who changed what, and what each app uses:** `wasmkeep app changes` lists each change with its time, its operator and how it ended; `wasmkeep app usage` has requests, computing time, storage calls and bytes by day or month.
 - **A node put back from an older copy of its disk** finds that out and waits, where it could answer without the last writes.
 - **21 alerts** in place of 12, and links through a node that let a player seek and a download resume.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.25.0.md)
 
 ## 0.24.0 (2026-12-27)
 
@@ -172,16 +176,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.18.2.md)
 
-## 0.18.1 (2026-12-23)
-
-- Upgrade soon if your actors write with `RETURNING`: since 0.1.0, such a write could answer an error and be there all the same, so trying again could write twice.
-- Upgrade soon if they group writes with `SAVEPOINT`: after an error at the end of the group, its first part could be lost while a later part was kept.
-- A big room's clients are disconnected less often after a node restarts, and idle actors expire on a very slow bucket too.
-
-[Full notes](docs/changelog/0.18.1.md)
-
 ## Older versions
 
+- [0.18.1](docs/changelog/0.18.1.md) (2026-12-23): Upgrade soon if your actors write with `RETURNING`: since 0.1.0, such a write could answer an error and be there all the same, so trying again could write twice.
 - [0.18.0](docs/changelog/0.18.0.md) (2026-12-23, breaking): Make each `--connection` file private before you upgrade. A node does not start with one that others can open, which is how Kubernetes and Docker Swarm mount a secret by default. Restoring many small objects is 10 to 30 times faster. Cancelling a restore in place with 0.18 no longer loses the app's files. Run `wasmkeep backup verify` again on an archive you count on: it now reads the files too.
 - [0.17.6](docs/changelog/0.17.6.md) (2026-12-22): Upgrade soon if you use `expire-after-idle`: in rare cases, an actor could be deleted shortly after it was used.
 - [0.17.5](docs/changelog/0.17.5.md) (2026-12-22, breaking): Redis `SWAPDB` is refused, and so are blocks of statements (`IF`, `LOOP` and others) on MySQL and MariaDB. Upgrade soon if a node gives code you do not fully trust a Redis, Valkey, MySQL, MariaDB or PostgreSQL connection: what it lets through is checked more strictly.
