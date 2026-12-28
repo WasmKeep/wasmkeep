@@ -10,6 +10,7 @@ fn cell() -> Mutex<Option<Hold>> {
         generation: 3,
         version: Version("v".into()),
         previous: None,
+        died_at_ms: None,
         head: HoldHead {
             acknowledged: Some(Position::Empty),
             peers: Peers {

@@ -88,6 +88,7 @@ fn simulate(seed: u64, outside_the_cell: bool) -> Outcome {
             generation: 7,
             version: Version("v1".into()),
             previous: None,
+            died_at_ms: None,
             head: HoldHead::default(),
         })));
         // The node's validity in this hold's epoch.
@@ -266,6 +267,7 @@ fn replacement_floor(seed: u64, record_source: bool) -> bool {
         generation: 7,
         version: Version("v7".into()),
         previous: None,
+        died_at_ms: None,
         head: HoldHead::default(),
     }));
     hold_cell::verify(&cell, || true, at(live_txid)).unwrap();

@@ -794,6 +794,7 @@ fn proof_after_a_pass(seed: u64, breaks: PassBreak) -> Result<(bool, bool, u64),
         generation: gens,
         version: Version("v1".into()),
         previous: None,
+        died_at_ms: None,
         head: HoldHead {
             recorded: true,
             ..HoldHead::default()
@@ -856,6 +857,7 @@ fn proof_after_a_pass(seed: u64, breaks: PassBreak) -> Result<(bool, bool, u64),
             generation: record.generation + 1,
             version: Version(format!("v{}", n + 1)),
             previous: None,
+            died_at_ms: None,
             head: HoldHead {
                 inherited,
                 recorded: true,

@@ -16,6 +16,7 @@ fn hold(generation: u64, acknowledged: Option<Position>, inherited: Option<Requi
         generation,
         version: Version("v".into()),
         previous: None,
+        died_at_ms: None,
         head: HoldHead {
             acknowledged,
             inherited,

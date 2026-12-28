@@ -3274,6 +3274,7 @@ fn a_version_2_record_is_read_but_never_written_over() {
         generation: 6,
         version,
         previous: None,
+        died_at_ms: None,
         head: Default::default(),
     };
     let _ = hold;
@@ -4163,6 +4164,7 @@ mod peers {
                 generation: 6,
                 version,
                 previous: None,
+                died_at_ms: None,
                 head: HoldHead {
                     recorded: true,
                     peers: Peers {

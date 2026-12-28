@@ -621,6 +621,32 @@ pub(super) fn render_page(
     );
     m.restore_read_seconds
         .render(&mut out, "wasmkeep_restore_read_seconds", "");
+    head(
+        &mut out,
+        "wasmkeep_restore_part_seconds",
+        "histogram",
+        "The parts of a restore: tail (the witness's), list (each listing of the history), read (its objects, read and applied), whole (one that succeeded).",
+    );
+    for (part, h) in RESTORE_PARTS.iter().zip(&m.restore_part_seconds) {
+        h.render(
+            &mut out,
+            "wasmkeep_restore_part_seconds",
+            &format!("part=\"{part}\""),
+        );
+    }
+    head(
+        &mut out,
+        "wasmkeep_takeover_seconds",
+        "histogram",
+        "How long after a dead node's actors were free (its lease and the grace over) this node had fenced it (step=fenced), and took each actor (step=taken).",
+    );
+    for (step, h) in TAKEOVER_STEPS.iter().zip(&m.takeover_seconds) {
+        h.render(
+            &mut out,
+            "wasmkeep_takeover_seconds",
+            &format!("step=\"{step}\""),
+        );
+    }
     counter(
         &mut out,
         "wasmkeep_restore_failures_total",

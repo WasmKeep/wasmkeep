@@ -5,6 +5,8 @@
 //! ([`bucket`]) under a restore's rules: [`bounded_get`] and
 //! [`list_listed`].
 
+use crate::metrics::{RestorePart, restore_part};
+
 use super::*;
 use crate::cluster::sealing::NotOpened;
 use wasmkeep_storage::files::MadeWay;
@@ -1182,6 +1184,9 @@ impl Replica {
             &restored,
             started.elapsed(),
         );
+        if restored.is_ok() {
+            restore_part(RestorePart::Whole, started);
+        }
         restored
     }
 
@@ -1201,7 +1206,15 @@ impl Replica {
         let (floor, key) = lease.floor();
         // ADR 0046, rule 2: a tail the record carries is resolved first;
         // the restore must then list what the resolution saw.
-        let reach = match Self::resolve_tail(cluster, address, &lease).await {
+        let resolving = std::time::Instant::now();
+        let tail = lease
+            .peers()
+            .is_some_and(|p| p.tail.is_some() && !p.tail_resolved);
+        let resolved = Self::resolve_tail(cluster, address, &lease).await;
+        if tail {
+            restore_part(RestorePart::Tail, resolving);
+        }
+        let reach = match resolved {
             Ok(reach) => reach,
             Err(e) => {
                 if let (ReplicaError::Witness(_), Some(key)) = (&e, &key) {
@@ -1318,7 +1331,9 @@ impl Replica {
     ) -> Result<Self, ReplicaError> {
         let store = Arc::clone(&cluster.store);
         let prefix = format!("{}/", cluster.history_key(address));
+        let listing = std::time::Instant::now();
         let mut listed = list_listed(&store, &prefix, Some(READ_IDLE)).await?;
+        restore_part(RestorePart::List, listing);
         if let Some(without) = without.as_deref_mut() {
             without.take_out(cluster, &mut listed).await?;
         }
@@ -1466,9 +1481,11 @@ impl Replica {
             }
         }
         let below = replica.claimed_below(&plan, &listing, &sizes).await;
+        let reading = std::time::Instant::now();
         replica.checksum = replica
             .download(&plan, &keys, &sizes, &listed, cluster, floor, below)
             .await?;
+        restore_part(RestorePart::Read, reading);
         Ok(replica)
     }
 
