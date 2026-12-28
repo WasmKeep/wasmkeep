@@ -49,6 +49,10 @@ pub enum Error {
     #[error("cluster TLS: {0}")]
     ClusterTls(String),
 
+    /// The HTTPS port cannot be served.
+    #[error("HTTPS: {0}")]
+    Https(String),
+
     /// The heartbeat period and the lease timing do not fit together.
     #[error("lease timing: {0}")]
     LeaseTiming(String),

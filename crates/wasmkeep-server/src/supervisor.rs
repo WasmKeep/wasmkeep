@@ -42,6 +42,8 @@ pub struct Listeners {
     /// `localhost` (`--metrics-host`): scrapers that name the node by a
     /// dotted host name.
     pub metrics_hosts: Vec<String>,
+    /// The ports for clients from the internet, where no proxy is in front.
+    pub edge: crate::http::Edge,
 }
 
 /// The backlog `tokio::net::TcpListener::bind` passes on Linux and most
@@ -69,7 +71,7 @@ pub fn bind_port(addr: SocketAddr) -> std::io::Result<TcpSocket> {
 /// Listens on a port bound by [`bind_port`], logging it as `what` (at
 /// info level on target `wasmkeep`, the line tests and operators wait
 /// for).
-fn listen(socket: TcpSocket, what: Port) -> Result<TcpListener, crate::Error> {
+pub(crate) fn listen(socket: TcpSocket, what: Port) -> Result<TcpListener, crate::Error> {
     let addr = socket.local_addr()?;
     let listener = socket.listen(BACKLOG).map_err(|e| {
         crate::Error::Io(std::io::Error::new(
@@ -79,6 +81,7 @@ fn listen(socket: TcpSocket, what: Port) -> Result<TcpListener, crate::Error> {
     })?;
     match what {
         Port::Public => tracing::info!(target: "wasmkeep", "listening on http://{addr}"),
+        Port::Https => tracing::info!(target: "wasmkeep", "listening on https://{addr}"),
         Port::Metrics => tracing::info!(target: "wasmkeep", "metrics on http://{addr}/metrics"),
         Port::Cluster => tracing::info!(
             target: "wasmkeep",
@@ -90,8 +93,9 @@ fn listen(socket: TcpSocket, what: Port) -> Result<TcpListener, crate::Error> {
 
 /// Which port [`listen`] opens.
 #[derive(Clone, Copy)]
-enum Port {
+pub(crate) enum Port {
     Public,
+    Https,
     Metrics,
     Cluster,
 }
@@ -268,7 +272,8 @@ impl Supervisor {
                 }
             }
         };
-        let served = crate::http::serve_one(public, cluster, app, shutdown, limits).await;
+        let served =
+            crate::http::serve_one(public, cluster, listeners.edge, app, shutdown, limits).await;
         metrics.shutdown().await;
         served?;
         Ok(lost
@@ -297,6 +302,7 @@ impl Supervisor {
             cluster,
             metrics,
             metrics_hosts,
+            edge,
         } = listeners;
         if apps.len() > 1 {
             self.process.serve_several();
@@ -406,6 +412,7 @@ impl Supervisor {
         let served = crate::http::serve_served(
             public,
             cluster,
+            edge,
             crate::http::Served::Table(Arc::clone(&table)),
             stopping_on,
             limits,
@@ -598,6 +605,7 @@ mod tests {
                 metrics: Some(metrics),
                 cluster: None,
                 metrics_hosts: vec![],
+                edge: crate::http::Edge::default(),
             };
             let stop = Arc::new(tokio::sync::Notify::new());
             let stopped = Arc::clone(&stop);
@@ -699,6 +707,7 @@ mod tests {
             metrics: Some(metrics),
             cluster: None,
             metrics_hosts: vec![],
+            edge: crate::http::Edge::default(),
         };
         let (open, held) = tokio::sync::watch::channel(false);
         let build: BuildRuntime = Arc::new(move || {
@@ -764,6 +773,7 @@ mod tests {
             metrics: Some(metrics),
             cluster: None,
             metrics_hosts: vec![],
+            edge: crate::http::Edge::default(),
         };
         let fixed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let spec = |name: &str, starts: Arc<std::sync::atomic::AtomicBool>| AppSpec {

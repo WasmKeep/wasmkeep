@@ -1397,6 +1397,53 @@ pub(crate) mod pinning {
         rest.split_at_checked(len)
     }
 
+    /// When a certificate begins and ends to be valid, in seconds since 1970.
+    pub(crate) fn validity(cert: &[u8]) -> Option<(i64, i64)> {
+        let (cert, _) = der_element(cert, 0x30)?;
+        let (mut fields, _) = der_element(cert, 0x30)?;
+        // The version, the serial number, the algorithm and the issuer.
+        for tag in [0xa0, 0x02, 0x30, 0x30] {
+            match der_element(fields, tag) {
+                Some((_, rest)) => fields = rest,
+                // The version may be left out.
+                None if tag == 0xa0 => {}
+                None => return None,
+            }
+        }
+        let (times, _) = der_element(fields, 0x30)?;
+        let (begins, rest) = der_time(times)?;
+        let (ends, _) = der_time(rest)?;
+        Some((begins, ends))
+    }
+
+    /// The time at the start of `input`, and what follows it: `YYMMDDHHMMSSZ` for the
+    /// years 1950 to 2049, or `YYYYMMDDHHMMSSZ` (RFC 5280, section 4.1.2.5).
+    fn der_time(input: &[u8]) -> Option<(i64, &[u8])> {
+        let (text, rest) = der_element(input, 0x17).or_else(|| der_element(input, 0x18))?;
+        let text = std::str::from_utf8(text).ok().filter(|t| t.is_ascii())?;
+        let full = match text.len() {
+            13 if text < "5" => format!("20{text}"),
+            13 => format!("19{text}"),
+            _ => text.to_owned(),
+        };
+        if full.len() != 15 {
+            return None;
+        }
+        let (d, t) = full.split_at(8);
+        let written = format!(
+            "{}-{}-{}T{}:{}:{}",
+            &d[..4],
+            &d[4..6],
+            &d[6..],
+            &t[..2],
+            &t[2..4],
+            &t[4..]
+        );
+        // One before 1970 began long ago.
+        let at = crate::connect::s3::rfc3339(&written).map_or(0, |ms| ms / 1_000);
+        Some((i64::try_from(at).ok()?, rest))
+    }
+
     impl PinSet {
         /// Replaces the set: each live node's id with its pins, trusted
         /// until the given time (ms since the epoch: when its heartbeat

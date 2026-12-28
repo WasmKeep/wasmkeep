@@ -1,0 +1,271 @@
+use super::*;
+
+use std::os::unix::fs::PermissionsExt as _;
+
+#[path = "../../tests/support/certificates.rs"]
+mod certificates;
+use certificates::{made, made_for};
+
+struct Files {
+    _dir: tempfile::TempDir,
+    files: CertificateFiles,
+}
+
+impl Files {
+    fn of((cert, key): &(String, String)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let files = CertificateFiles {
+            cert: dir.path().join("cert.pem"),
+            key: dir.path().join("key.pem"),
+        };
+        let this = Self { _dir: dir, files };
+        this.cert(cert);
+        this.key(key);
+        this
+    }
+
+    fn cert(&self, text: &str) {
+        std::fs::write(&self.files.cert, text).unwrap();
+    }
+
+    fn key(&self, text: &str) {
+        std::fs::write(&self.files.key, text).unwrap();
+        self.mode(0o600);
+    }
+
+    fn mode(&self, mode: u32) {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&self.files.key, mode).unwrap();
+    }
+}
+
+fn load(files: &Files, hostnames: &[&str]) -> Result<Certificates, String> {
+    let hostnames = hostnames.iter().map(|h| (*h).to_owned()).collect();
+    Certificates::load(vec![files.files.clone()], hostnames)
+}
+
+fn served(all: &Certificates) -> String {
+    all.pairs[0].now().fingerprint.clone()
+}
+
+fn refused(all: &Certificates) -> Option<String> {
+    all.pairs[0].looked.lock().unwrap().1.clone()
+}
+
+/// Nothing of the key's body, nor of a line of it, is in `text`.
+fn holds_no_key(text: &str, key: &str) {
+    for line in key.lines().filter(|l| !l.starts_with("-----")) {
+        for part in line.as_bytes().chunks(12).filter(|p| p.len() == 12) {
+            let part = std::str::from_utf8(part).unwrap();
+            assert!(!text.contains(part), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_start_refuses_a_pair_that_cannot_work() {
+    let good = made(&["shop.test"], (-1, 90));
+    let other = made(&["shop.test"], (-1, 90));
+    let files = Files::of(&good);
+    load(&files, &[]).unwrap();
+    assert!(Certificates::load(vec![], vec![]).is_err());
+
+    let short = good.1.rfind("-----END").unwrap();
+    let broken = good
+        .1
+        .replacen("-----BEGIN PRIVATE KEY-----\n", "-----BEGIN ", 1);
+    for (key, why) in [
+        (other.1.as_str(), "not the key of"),
+        (&good.1[..short], "no whole private key"),
+        (broken.as_str(), "no whole private key"),
+        ("", "no whole private key"),
+        (good.0.as_str(), "no whole private key"),
+    ] {
+        files.key(key);
+        let e = load(&files, &[]).unwrap_err();
+        assert!(e.contains(why), "{e}");
+        holds_no_key(&e, &good.1);
+    }
+    files.key(&good.1);
+    for (cert, why) in [
+        ("", "no certificate"),
+        (good.1.as_str(), "no certificate"),
+        (&good.0[..200], "not whole"),
+    ] {
+        files.cert(cert);
+        let e = load(&files, &[]).unwrap_err();
+        assert!(e.contains(why), "{e}");
+        holds_no_key(&e, &good.1);
+    }
+    files.cert(&good.0);
+    for mode in [0o644, 0o660, 0o604] {
+        files.mode(mode);
+        let e = load(&files, &[]).unwrap_err();
+        assert!(e.contains("holds a private key"), "{mode:o}: {e}");
+    }
+    files.mode(0o600);
+    let all = load(&files, &[]).unwrap();
+    holds_no_key(&format!("{all:?} {:?}", all.pairs[0].now()), &good.1);
+}
+
+/// An expired one is served, and told: a node that restarts then does not take the plain
+/// port down with it.
+#[test]
+fn an_expired_certificate_does_not_stop_a_start() {
+    let files = Files::of(&made(&["shop.test"], (-90, -1)));
+    let all = load(&files, &[]).unwrap();
+    assert!(all.pairs[0].now().not_after < now());
+}
+
+#[test]
+fn the_dates_are_read_from_the_certificate() {
+    let day = |at: i64| at.div_euclid(86_400);
+    let files = Files::of(&made(&["shop.test"], (-3, 45)));
+    let all = load(&files, &[]).unwrap();
+    let of = all.pairs[0].now();
+    assert_eq!(
+        (day(of.not_before), day(of.not_after)),
+        (day(now()) - 3, day(now()) + 45)
+    );
+    // After 2049 the date is written in another form.
+    let files = Files::of(&made(&["shop.test"], (0, 40 * 365)));
+    let all = load(&files, &[]).unwrap();
+    assert_eq!(day(all.pairs[0].now().not_after), day(now()) + 40 * 365);
+    assert_eq!(utc(1_803_902_400), "2027-03-01 12:00 UTC");
+}
+
+#[test]
+fn a_changed_pair_is_taken_when_it_is_whole_and_good() {
+    let first = made(&["shop.test", "www.shop.test"], (-60, 30));
+    let next = made(&["shop.test", "www.shop.test"], (-1, 90));
+    for cert_first in [true, false] {
+        let files = Files::of(&first);
+        let all = load(&files, &["shop.test"]).unwrap();
+        let old = served(&all);
+        all.look_again();
+        assert_eq!((served(&all), refused(&all)), (old.clone(), None));
+        // One file is there before the other.
+        if cert_first {
+            files.cert(&next.0);
+        } else {
+            files.key(&next.1);
+        }
+        all.look_again();
+        assert_eq!(served(&all), old);
+        assert!(refused(&all).unwrap().contains("not the key of"));
+        if cert_first {
+            files.key(&next.1);
+        } else {
+            files.cert(&next.0);
+        }
+        all.look_again();
+        assert_ne!(served(&all), old);
+        assert_eq!(refused(&all), None);
+    }
+
+    let files = Files::of(&first);
+    let all = load(&files, &["shop.test"]).unwrap();
+    let old = served(&all);
+    let gone = made(&["shop.test"], (-90, -1));
+    let early = made(&["shop.test"], (2, 90));
+    let stranger = made(&["other.test"], (-1, 90));
+    let cut = (next.0[..300].to_owned(), next.1.clone());
+    let cases = [
+        (&gone, "it has expired"),
+        (&early, "it is not valid yet"),
+        (&stranger, "not for shop.test"),
+        (&cut, "not whole"),
+    ];
+    for ((cert, key), why) in cases {
+        files.cert(cert);
+        files.key(key);
+        all.look_again();
+        assert_eq!(served(&all), old, "{why}");
+        let said = refused(&all).unwrap();
+        assert!(said.contains(why), "{said}");
+        holds_no_key(&said, key);
+    }
+    // Open to others, or gone.
+    files.cert(&next.0);
+    files.key(&next.1);
+    files.mode(0o644);
+    all.look_again();
+    assert!(refused(&all).unwrap().contains("holds a private key"));
+    std::fs::remove_file(&files.files.key).unwrap();
+    all.look_again();
+    assert!(refused(&all).is_some());
+    assert_eq!(served(&all), old);
+    files.key(&next.1);
+    all.look_again();
+    assert_ne!(served(&all), old);
+}
+
+/// A pair that is refused for its dates alone is taken once they are right: its files do not
+/// change again.
+#[test]
+fn a_certificate_of_a_little_later_is_taken_then() {
+    let files = Files::of(&made(&["shop.test"], (-60, 30)));
+    let all = load(&files, &[]).unwrap();
+    let old = served(&all);
+    let (cert, key) = made_for(&["shop.test"], (2, 86_400));
+    files.cert(&cert);
+    files.key(&key);
+    all.look_again();
+    assert_eq!(refused(&all).as_deref(), Some("it is not valid yet"));
+    std::thread::sleep(Duration::from_secs(3));
+    all.look_again();
+    assert_eq!(refused(&all), None);
+    assert_ne!(served(&all), old);
+}
+
+/// Without a table of hostnames nobody says which names count: only a certificate for
+/// other names altogether is another server's.
+#[test]
+fn without_hostnames_only_a_strangers_certificate_is_refused() {
+    let files = Files::of(&made(&["www.shop.test", "old.test"], (-1, 30)));
+    let all = load(&files, &[]).unwrap();
+    let mut old = served(&all);
+    for (names, taken) in [
+        (&["www.shop.test"][..], true),
+        (&["other.test"], false),
+        (&["*.shop.test"], true),
+    ] {
+        let (cert, key) = made(names, (-1, 90));
+        files.cert(&cert);
+        files.key(&key);
+        all.look_again();
+        assert_eq!(served(&all) != old, taken, "{names:?}");
+        old = served(&all);
+    }
+}
+
+#[test]
+fn a_name_gets_its_own_certificate_then_a_wildcard_then_the_first() {
+    let of = |names: &[&str]| Files::of(&made(names, (-1, 90)));
+    let files = [
+        of(&["first.test"]),
+        of(&["*.shop.test"]),
+        of(&["www.shop.test"]),
+    ];
+    let pairs = files.iter().map(|f| f.files.clone()).collect();
+    let all = Certificates::load(pairs, vec![]).unwrap();
+    let nth = |name: Option<&str>| {
+        let key = all.choose(name).unwrap();
+        let is = |p: &Pair| Arc::ptr_eq(&p.now().key, &key);
+        all.pairs.iter().position(is).unwrap()
+    };
+    for (name, want) in [
+        (None, 0),
+        (Some("first.test"), 0),
+        (Some("unknown.test"), 0),
+        (Some("www.shop.test"), 2),
+        (Some("WWW.Shop.test"), 2),
+        (Some("a.shop.test"), 1),
+        // One label, no more and no fewer.
+        (Some("a.b.shop.test"), 0),
+        (Some("shop.test"), 0),
+    ] {
+        assert_eq!(nth(name), want, "{name:?}");
+    }
+    assert!(all.covers("a.shop.test") && !all.covers("shop.test"));
+}

@@ -191,7 +191,7 @@ pub(super) fn error(xml: &[u8]) -> Refusal {
 }
 
 /// Year, month and day of a day since 1970 (Howard Hinnant's `civil_from_days`).
-pub(super) fn civil(days: u64) -> (u64, u64, u64) {
+pub(crate) fn civil(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let (era, of_era) = (z / 146_097, z % 146_097);
     let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
@@ -226,7 +226,7 @@ fn numbers<const N: usize>(text: &str, between: char) -> Option<[u64; N]> {
 }
 
 /// `2026-12-26T18:27:25.000Z`, a listing's.
-pub(super) fn rfc3339(text: &str) -> Option<u64> {
+pub(crate) fn rfc3339(text: &str) -> Option<u64> {
     let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
     let (time, fraction) = time.split_once('.').unwrap_or((time, ""));
     if !fraction.bytes().all(|b| b.is_ascii_digit()) {

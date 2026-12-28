@@ -978,6 +978,12 @@ pub(super) fn render_page(
         "Connections closed because the client took nothing of a waiting answer for the write-idle limit.",
         m.write_idle_cuts.load(Ordering::Relaxed),
     );
+    family(
+        &mut out,
+        "wasmkeep_https_connections_total",
+        "Connections to the HTTPS port, by how their handshake ended.",
+        &m.https_connections,
+    );
     head(
         &mut out,
         "wasmkeep_parked_records",

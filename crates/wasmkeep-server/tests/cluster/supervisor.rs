@@ -98,6 +98,7 @@ async fn supervised_with(
                     cluster: cluster_port,
                     metrics: None,
                     metrics_hosts: Vec::new(),
+                    edge: wasmkeep_server::Edge::default(),
                 },
                 app,
                 move || {

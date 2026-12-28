@@ -807,6 +807,9 @@ pub(crate) struct Metrics {
     /// Connections closed because the peer took nothing of a waiting write
     /// for the write-idle limit, on any port.
     pub(crate) write_idle_cuts: AtomicU64,
+    /// Connections to the HTTPS port, by `outcome`: `ok`, `failed`,
+    /// `timed_out`, `address_full`.
+    pub(crate) https_connections: Family<AtomicU64>,
     /// Records kept for actors that hibernated with sockets open (a gauge,
     /// ADR 0024).
     pub(crate) parked_records: AtomicU64,
@@ -1708,6 +1711,11 @@ pub(crate) const BLOB_SWEEP_OUTCOMES: [&str; 6] = [
     "failed",
     "old_epoch",
 ];
+/// Counts a connection to the HTTPS port once its handshake ended with `outcome`, or it was
+/// closed before one.
+pub(crate) fn https_connection(outcome: &str) {
+    inc(&METRICS.https_connections.get(&[("outcome", outcome)]));
+}
 /// `outcome` of `wasmkeep_blob_node_link_requests_total`.
 pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 9] = [
     "ok",

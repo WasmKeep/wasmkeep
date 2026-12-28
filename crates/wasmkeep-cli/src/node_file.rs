@@ -14,6 +14,8 @@ pub(crate) struct NodeFile {
     pub(crate) process: Process,
     pub(crate) listen: Listen,
     pub(crate) limits: Limits,
+    /// `[listen] https`, `[[certificate]]` and `[limits] max-connections-per-address`.
+    pub(crate) edge: crate::edge::EdgeArgs,
     pub(crate) apps: Vec<AppEntry>,
 }
 
@@ -144,7 +146,7 @@ pub(crate) fn parse(text: &str, path: &Path) -> Result<NodeFile, String> {
 }
 
 /// The top-level tables, and the keys of each.
-const TOP: &[&str] = &["process", "listen", "limits", "app"];
+const TOP: &[&str] = &["process", "listen", "limits", "certificate", "app"];
 const PROCESS: &[&str] = &[
     "id",
     "data-dir",
@@ -163,6 +165,7 @@ const PROCESS: &[&str] = &[
 ];
 const LISTEN: &[&str] = &[
     "public",
+    "https",
     "public-advertise",
     "cluster",
     "cluster-advertise",
@@ -176,7 +179,9 @@ const LIMITS: &[&str] = &[
     "max-channels-per-socket",
     "max-channel-bytes-per-socket",
     "sqlite-heap-bytes",
+    "max-connections-per-address",
 ];
+const CERTIFICATE: &[&str] = &["cert", "key"];
 const APP: &[&str] = &[
     "name",
     "node-id",
@@ -304,6 +309,7 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
             }
         };
         file.listen.public = addr("public")?;
+        file.edge.https_listen = addr("https")?;
         file.listen.cluster = addr("cluster")?;
         file.listen.metrics = addr("metrics")?;
         for (host, span) in crate::project::strings(&src, t, "metrics-hosts", "[listen]")? {
@@ -347,9 +353,48 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         );
     }
 
+    file.edge.max_connections_per_address =
+        wasmkeep_server::ServeLimits::default().connections_per_address;
+    if let Some((key, all)) = get(root, "certificate") {
+        let expected = "certificate: expected [[certificate]] entries, each with cert and key";
+        let DeValue::Array(all) = all.get_ref() else {
+            return src.err(key.span(), expected);
+        };
+        for entry in all {
+            let DeValue::Table(t) = entry.get_ref() else {
+                return src.err(entry.span(), expected);
+            };
+            let what = "[[certificate]]";
+            known_keys(&src, t, what, CERTIFICATE)?;
+            for (key, paths) in [
+                ("cert", &mut file.edge.tls_cert),
+                ("key", &mut file.edge.tls_key),
+            ] {
+                let Some((path, _)) = string_at(&src, t, key, what)? else {
+                    return src.err(
+                        entry.span(),
+                        format!("{what} {key} is required (a PEM file)"),
+                    );
+                };
+                paths.push(dir.join(path));
+            }
+        }
+        if file.edge.https_listen.is_none() {
+            return src.err(
+                key.span(),
+                "[[certificate]] is for [listen] https, which the file does not have",
+            );
+        }
+    } else if file.edge.https_listen.is_some() {
+        return src.err(listen_at.clone(), "[listen] https needs a [[certificate]]");
+    }
+
     if let Some(t) = table(&src, root, "limits")? {
         known_keys(&src, t, "[limits]", LIMITS)?;
         file.limits.max_sockets_per_node = count(&src, t, "max-sockets-per-node", "[limits]")?;
+        if let Some(n) = count(&src, t, "max-connections-per-address", "[limits]")? {
+            file.edge.max_connections_per_address = n;
+        }
         file.limits.max_queued_bytes_per_node =
             count(&src, t, "max-queued-bytes-per-node", "[limits]")?;
         file.limits.max_queued_bytes_per_client =
@@ -915,6 +960,7 @@ impl NodeFile {
                 max_channel_bytes_per_socket: args.max_channel_bytes_per_socket,
                 sqlite_heap_bytes: args.sqlite_heap_bytes,
             },
+            edge: args.edge.clone(),
             apps: vec![AppEntry {
                 at: "the command line".to_owned(),
                 tenant,
@@ -1040,6 +1086,7 @@ impl NodeFile {
         args.cluster_advertise
             .clone_from(&self.listen.cluster_advertise);
         args.metrics_listen = self.listen.metrics;
+        args.edge.clone_from(&self.edge);
         args.metrics_hosts.clone_from(&self.listen.metrics_hosts);
         args.max_sockets_per_node = self.limits.max_sockets_per_node;
         args.max_queued_bytes_per_node = self.limits.max_queued_bytes_per_node;

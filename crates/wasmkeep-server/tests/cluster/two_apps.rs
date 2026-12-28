@@ -256,6 +256,7 @@ async fn process_limited(
                     cluster: Some(cluster),
                     metrics: None,
                     metrics_hosts: Vec::new(),
+                    edge: wasmkeep_server::Edge::default(),
                 },
                 specs,
                 move || {

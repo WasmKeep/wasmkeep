@@ -3947,6 +3947,7 @@ dependencies = [
  "hyper-util",
  "object_store",
  "parquet",
+ "rcgen",
  "reqwest",
  "ring",
  "rusqlite",
