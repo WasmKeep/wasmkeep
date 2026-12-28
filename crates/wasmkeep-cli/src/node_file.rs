@@ -14,7 +14,7 @@ pub(crate) struct NodeFile {
     pub(crate) process: Process,
     pub(crate) listen: Listen,
     pub(crate) limits: Limits,
-    /// `[listen] https`, `[[certificate]]` and `[limits] max-connections-per-address`.
+    /// `[listen] https`, `http` and `acme-webroot`, `[[certificate]]` and `[limits] max-connections-per-address`.
     pub(crate) edge: crate::edge::EdgeArgs,
     pub(crate) apps: Vec<AppEntry>,
 }
@@ -166,6 +166,9 @@ const PROCESS: &[&str] = &[
 const LISTEN: &[&str] = &[
     "public",
     "https",
+    "http",
+    "acme-webroot",
+    "https-public-port",
     "public-advertise",
     "cluster",
     "cluster-advertise",
@@ -310,6 +313,42 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         };
         file.listen.public = addr("public")?;
         file.edge.https_listen = addr("https")?;
+        file.edge.http_listen = addr("http")?;
+        if let Some(port) = positive(&src, t, "https-public-port", "[listen]")? {
+            let Ok(port) = u16::try_from(port) else {
+                return src.err(
+                    listen_at.clone(),
+                    "[listen] https-public-port is not a port",
+                );
+            };
+            file.edge.https_public_port = Some(port);
+        }
+        file.edge.acme_webroot =
+            string_at(&src, t, "acme-webroot", "[listen]")?.map(|(p, _)| dir.join(p));
+        for (has, key, needs, there) in [
+            (
+                file.edge.http_listen.is_some(),
+                "http",
+                "https",
+                file.edge.https_listen.is_some(),
+            ),
+            (
+                file.edge.acme_webroot.is_some(),
+                "acme-webroot",
+                "http",
+                file.edge.http_listen.is_some(),
+            ),
+            (
+                file.edge.https_public_port.is_some(),
+                "https-public-port",
+                "http",
+                file.edge.http_listen.is_some(),
+            ),
+        ] {
+            if has && !there {
+                return src.err(listen_at.clone(), format!("[listen] {key} needs {needs}"));
+            }
+        }
         file.listen.cluster = addr("cluster")?;
         file.listen.metrics = addr("metrics")?;
         for (host, span) in crate::project::strings(&src, t, "metrics-hosts", "[listen]")? {

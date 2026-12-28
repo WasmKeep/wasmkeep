@@ -291,6 +291,7 @@ impl Https {
         let certificates = wasmkeep_server::https::Certificates::load(files, vec![]).unwrap();
         let edge = wasmkeep_server::Edge {
             https: Some((socket, Arc::new(certificates))),
+            http: None,
         };
         (at, edge)
     }

@@ -82,6 +82,10 @@ pub(crate) fn listen(socket: TcpSocket, what: Port) -> Result<TcpListener, crate
     match what {
         Port::Public => tracing::info!(target: "wasmkeep", "listening on http://{addr}"),
         Port::Https => tracing::info!(target: "wasmkeep", "listening on https://{addr}"),
+        Port::Http => tracing::info!(
+            target: "wasmkeep",
+            "clients of http://{addr} are sent on to HTTPS"
+        ),
         Port::Metrics => tracing::info!(target: "wasmkeep", "metrics on http://{addr}/metrics"),
         Port::Cluster => tracing::info!(
             target: "wasmkeep",
@@ -96,6 +100,7 @@ pub(crate) fn listen(socket: TcpSocket, what: Port) -> Result<TcpListener, crate
 pub(crate) enum Port {
     Public,
     Https,
+    Http,
     Metrics,
     Cluster,
 }

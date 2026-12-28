@@ -2655,6 +2655,7 @@ fn node_lease_of(
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     };

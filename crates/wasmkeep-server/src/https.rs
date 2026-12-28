@@ -14,7 +14,7 @@ use rustls::sign::CertifiedKey;
 use zeroize::Zeroizing;
 
 /// How often the files are looked at.
-const LOOK_EVERY: Duration = Duration::from_secs(60);
+const LOOK_EVERY: Duration = Duration::from_secs(15);
 /// The largest file of certificates or of a key.
 const MAX_FILE: u64 = 1024 * 1024;
 
@@ -61,6 +61,33 @@ struct Pair {
     /// if they are not.
     looked: std::sync::Mutex<([u8; 32], Option<String>)>,
 }
+
+/// Those of this process, once they are served, for its metrics page and its heartbeat.
+static SERVED: std::sync::Mutex<std::sync::Weak<Certificates>> =
+    std::sync::Mutex::new(std::sync::Weak::new());
+
+/// The certificates that this process serves.
+pub(crate) fn served() -> Option<Arc<Certificates>> {
+    SERVED.lock().unwrap_or_else(|p| p.into_inner()).upgrade()
+}
+
+/// When the first of those ends, in seconds since 1970.
+pub(crate) fn first_end() -> Option<u64> {
+    let ends = served()?.states().into_iter().map(|s| s.not_after).min()?;
+    u64::try_from(ends).ok()
+}
+
+/// One certificate, for the metrics page.
+pub(crate) struct State {
+    /// The first name it is for.
+    pub(crate) name: String,
+    pub(crate) not_after: i64,
+    /// Its files hold another now, which is not taken.
+    pub(crate) refused: bool,
+}
+
+/// How long before its end a certificate that is still served is told of, once a day.
+const ENDS_SOON: i64 = 14 * 86_400;
 
 /// The certificates of the HTTPS port.
 #[derive(Debug)]
@@ -144,6 +171,10 @@ impl Certificates {
 
     /// Whether a certificate that is served is for `host`.
     pub(crate) fn covers(&self, host: &str) -> bool {
+        let address = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(address) = address.parse::<std::net::IpAddr>() {
+            return self.pairs.iter().any(|p| p.now().is_for_address(address));
+        }
         let covers = |p: &Pair| p.now().names.iter().any(|n| is_for(n, host));
         self.pairs.iter().any(covers)
     }
@@ -152,7 +183,8 @@ impl Certificates {
     /// first.
     fn choose(&self, name: Option<&str>) -> Option<Arc<CertifiedKey>> {
         let all: Vec<_> = self.pairs.iter().map(Pair::now).collect();
-        let named = name.map(str::to_ascii_lowercase).and_then(|name| {
+        let named = name.map(|n| n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase());
+        let named = named.and_then(|name| {
             all.iter().find(|c| c.names.contains(&name)).or_else(|| {
                 all.iter()
                     .find(|c| c.names.iter().any(|n| is_for(n, &name)))
@@ -161,9 +193,59 @@ impl Certificates {
         named.or(all.first()).map(|c| Arc::clone(&c.key))
     }
 
+    pub(crate) fn states(&self) -> Vec<State> {
+        let state = |p: &Pair| {
+            let of = p.now();
+            State {
+                name: of.names.first().cloned().unwrap_or_default(),
+                not_after: of.not_after,
+                refused: p
+                    .looked
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .1
+                    .is_some(),
+            }
+        };
+        // One line for a name: of two certificates for it, the one that ends first.
+        let mut all: std::collections::BTreeMap<String, State> = Default::default();
+        for new in self.pairs.iter().map(state) {
+            match all.get_mut(&new.name) {
+                Some(known) => {
+                    known.not_after = known.not_after.min(new.not_after);
+                    known.refused |= new.refused;
+                }
+                None => {
+                    all.insert(new.name.clone(), new);
+                }
+            }
+        }
+        all.into_values().collect()
+    }
+
+    /// Tells of each certificate that ends soon, or has.
+    fn tell_ends(&self) {
+        let now = now();
+        for state in self.states() {
+            if state.not_after - now < ENDS_SOON {
+                tracing::warn!(
+                    name = %state.name,
+                    ends = %utc(state.not_after),
+                    "a certificate ends soon, or has ended, and no newer one was taken from its files"
+                );
+            }
+        }
+    }
+
     /// Looks at the files again and again.
     pub(crate) async fn follow(self: Arc<Self>) {
+        *SERVED.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&self);
+        let mut told: Option<tokio::time::Instant> = None;
         loop {
+            if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(86_400)) {
+                told = Some(tokio::time::Instant::now());
+                self.tell_ends();
+            }
             tokio::time::sleep(self.look_every).await;
             let this = Arc::clone(&self);
             let looked = tokio::task::spawn_blocking(move || this.look_again()).await;
@@ -251,6 +333,14 @@ impl Pair {
 }
 
 impl Loaded {
+    fn is_for_address(&self, address: std::net::IpAddr) -> bool {
+        let address = rustls::pki_types::ServerName::IpAddress(address.into());
+        self.key.cert.first().is_some_and(|cert| {
+            webpki::EndEntityCert::try_from(cert)
+                .is_ok_and(|cert| cert.verify_is_valid_for_subject_name(&address).is_ok())
+        })
+    }
+
     fn tell(&self, files: &CertificateFiles, what: &str) {
         tracing::info!(
             cert = %files.cert.display(),
@@ -315,6 +405,7 @@ fn read(path: &Path, private: bool) -> Result<Zeroizing<Vec<u8>>, String> {
     let file = std::fs::File::open(path).map_err(failed)?;
     if private {
         crate::env::check_key_file(&file, path)?;
+        check_folders(path)?;
     }
     let size = file.metadata().map_err(failed)?.len();
     if size > MAX_FILE {
@@ -326,6 +417,20 @@ fn read(path: &Path, private: bool) -> Result<Zeroizing<Vec<u8>>, String> {
         .read_to_end(&mut bytes)
         .map_err(failed)?;
     Ok(bytes)
+}
+
+/// Refuses a key whose folder, or that of the file which a link leads to, others may write
+/// in: they could put another in its place.
+fn check_folders(path: &Path) -> Result<(), String> {
+    let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for path in [path, &real] {
+        let folder = match path.parent() {
+            Some(folder) if !folder.as_os_str().is_empty() => folder,
+            _ => Path::new("."),
+        };
+        crate::env::check_key_folder(folder)?;
+    }
+    Ok(())
 }
 
 fn parse(files: &CertificateFiles, cert: &[u8], key: &[u8]) -> Result<Loaded, String> {

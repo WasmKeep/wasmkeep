@@ -1010,6 +1010,7 @@ pub(super) fn render_page(
         "Connections to the HTTPS port, by how their handshake ended.",
         &m.https_connections,
     );
+    render_certificates(&mut out);
     head(
         &mut out,
         "wasmkeep_parked_records",
@@ -1643,6 +1644,43 @@ pub(super) fn render_page(
         );
     }
     out
+}
+
+/// The certificates of the HTTPS port, by the first name each is for. None without one.
+fn render_certificates(out: &mut String) {
+    let states = crate::https::served().map(|c| c.states());
+    let states = states.unwrap_or_default();
+    let head = |out: &mut String, name: &str, kind: &str, help: &str| {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    };
+    head(
+        out,
+        "wasmkeep_https_certificate_end_seconds",
+        "gauge",
+        "When a certificate of the HTTPS port ends, in seconds since 1970, by the first name it is for.",
+    );
+    for s in &states {
+        let labels = render_labels(&[("name", &s.name)]);
+        let _ = writeln!(
+            out,
+            "wasmkeep_https_certificate_end_seconds{{{labels}}} {}",
+            s.not_after
+        );
+    }
+    head(
+        out,
+        "wasmkeep_https_certificate_refused",
+        "gauge",
+        "1 while the files of a certificate of the HTTPS port hold another that is not taken: the log says why.",
+    );
+    for s in &states {
+        let labels = render_labels(&[("name", &s.name)]);
+        let _ = writeln!(
+            out,
+            "wasmkeep_https_certificate_refused{{{labels}}} {}",
+            u8::from(s.refused)
+        );
+    }
 }
 
 fn render_usage(out: &mut String, m: &Metrics, runs: &[AppRun]) {

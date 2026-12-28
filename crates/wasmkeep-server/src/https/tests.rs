@@ -269,3 +269,69 @@ fn a_name_gets_its_own_certificate_then_a_wildcard_then_the_first() {
     }
     assert!(all.covers("a.shop.test") && !all.covers("shop.test"));
 }
+
+/// Of two certificates for one name the page has one line, or it would not be read.
+#[test]
+fn a_name_has_one_state() {
+    let (a, b) = (
+        Files::of(&made(&["shop.test"], (-1, 90))),
+        Files::of(&made(&["shop.test"], (-1, 10))),
+    );
+    let pairs = vec![a.files.clone(), b.files.clone()];
+    let all = Certificates::load(pairs, vec![]).unwrap();
+    b.key("");
+    all.look_again();
+    let states = all.states();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].not_after, all.pairs[1].now().not_after);
+    assert!(states[0].refused);
+}
+
+/// As a client may write the name, with the dot of a full one; and by address, for a
+/// certificate that is for one.
+#[test]
+fn a_full_name_and_an_address_are_known() {
+    let of = |names: &[&str]| Files::of(&made(names, (-1, 90)));
+    let files = [
+        of(&["first.test"]),
+        of(&["shop.test"]),
+        of(&["192.0.2.1", "2001:db8::1"]),
+    ];
+    let pairs = files.iter().map(|f| f.files.clone()).collect();
+    let all = Certificates::load(pairs, vec![]).unwrap();
+    let key = all.choose(Some("Shop.test.")).unwrap();
+    assert!(Arc::ptr_eq(&key, &all.pairs[1].now().key));
+    for (host, ours) in [
+        ("192.0.2.1", true),
+        ("[2001:db8::1]", true),
+        ("192.0.2.2", false),
+        ("[2001:db8::2]", false),
+        ("shop.test", true),
+        ("other.test", false),
+    ] {
+        assert_eq!(all.covers(host), ours, "{host}");
+    }
+}
+
+/// The key is private and its folder is not: somebody could exchange it.
+#[test]
+fn a_folder_that_others_write_in_is_refused() {
+    let files = Files::of(&made(&["shop.test"], (-1, 90)));
+    let folder = files.files.key.parent().unwrap();
+    let set = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(folder, mode).unwrap();
+    };
+    set(0o777);
+    let e = load(&files, &[]).unwrap_err();
+    assert!(e.contains("can be exchanged"), "{e}");
+    // Also where a link leads to it.
+    let other = Files::of(&made(&["shop.test"], (-1, 90)));
+    std::fs::remove_file(&other.files.key).unwrap();
+    std::os::unix::fs::symlink(&files.files.key, &other.files.key).unwrap();
+    other.cert(&std::fs::read_to_string(&files.files.cert).unwrap());
+    let e = load(&other, &[]).unwrap_err();
+    assert!(e.contains("can be exchanged"), "{e}");
+    set(0o755);
+    load(&other, &[]).unwrap();
+}

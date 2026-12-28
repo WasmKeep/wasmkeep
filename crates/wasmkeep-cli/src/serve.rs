@@ -77,7 +77,7 @@ pub(super) struct ServeArgs {
         "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "connection", "access",
         "allow_connection", "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
         "front_cpu_budget_ms", "no_alarms", "blob_link_base", "max_app_blob_bytes",
-        "https_listen", "tls_cert", "tls_key", "max_connections_per_address",
+        "https_listen", "tls_cert", "tls_key", "http_listen", "acme_webroot", "https_public_port", "max_connections_per_address",
     ])]
     pub(super) node_file: Option<PathBuf>,
 

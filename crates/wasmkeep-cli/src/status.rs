@@ -867,6 +867,7 @@ impl Report {
         for n in &self.nodes {
             out.extend(wasmkeep_cli::waiting::older_stores(&n.info));
         }
+        out.extend(self.nodes.iter().filter_map(certificate_ends));
         for id in &self.unfinished_forgets {
             out.push(format!(
                 "{id}: forget did not finish; run `wasmkeep cluster forget {id}` (no node \
@@ -1028,6 +1029,9 @@ impl Report {
                     // copies of its disk, by id.
                     "witness_older": n.info.witness_says.older.iter()
                         .map(|id| wasmkeep_cluster::witness::beat::hex(*id)).collect::<Vec<_>>(),
+                    // When the first certificate of its HTTPS port ends; null
+                    // without that port.
+                    "https_ends_at": n.info.https_ends,
                     // Line 9, while live; null otherwise, or from a
                     // version without it.
                     "state": n.state().map(DrainState::as_str),
@@ -1554,6 +1558,25 @@ pub(crate) fn table<const N: usize>(out: &mut String, header: [&str; N], rows: &
     }
 }
 
+/// What to say of a live node whose certificate for HTTPS ends within 14 days, or has: as of
+/// the node's own last heartbeat.
+fn certificate_ends(n: &Node) -> Option<String> {
+    let left = i128::from(n.info.https_ends?) - i128::from(n.info.written_at_ms / 1_000);
+    if !n.live || left >= 14 * 86_400 {
+        return None;
+    }
+    let when = if left <= 0 {
+        "has ended: clients refuse it".to_owned()
+    } else {
+        format!("ends in {} days", left / 86_400)
+    };
+    Some(format!(
+        "{}: a certificate of its HTTPS port {when}; renew it (the node takes the new files \
+         within 15 seconds, and its log says why if it does not)",
+        n.info.id
+    ))
+}
+
 /// A duration for a warning: whole hours, minutes or seconds.
 fn rough(ms: u64) -> String {
     match ms {
@@ -1683,6 +1706,54 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// A certificate of a live node that ends soon, or has, is told with what to do.
+    #[test]
+    fn a_certificate_that_ends_is_shown() {
+        let day = 86_400;
+        let now = NOW / 1_000;
+        for (ends, says) in [
+            (Some(now + 14 * day), None),
+            (Some(now + 14 * day - 1), Some("ends in 13 days")),
+            (Some(now), Some("has ended")),
+            (Some(now - 1), Some("has ended")),
+            (None, None),
+        ] {
+            let m = Membership::new(
+                ObjectStoreBucket::new(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>, "demo"),
+                At(Arc::new(AtomicU64::new(NOW))),
+                "b",
+                "http://b:8080",
+                9_000,
+                1_000,
+            )
+            .unwrap()
+            .with_app("acme/shop");
+            let lease = wasmkeep_cluster::node_lease::NodeLeaseObject {
+                state: NodeState::Live,
+                instance: Some("i-b".into()),
+                written_at_ms: NOW,
+            };
+            let known = NodeInfo::decode(&lease.encode_with(&m.lease_payload()));
+            let info = NodeInfo {
+                https_ends: ends,
+                ..known.unwrap()
+            };
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            block_on(async {
+                let at = StorePath::from("demo/nodes/b");
+                let body = lease.encode_with(&info.payload());
+                store.put(&at, PutPayload::from(body)).await.unwrap();
+            });
+            let r = report(store);
+            let said = r.warnings().join("\n");
+            match says {
+                Some(says) => assert!(said.contains(says), "{said}"),
+                None => assert!(!said.contains("certificate"), "{said}"),
+            }
+            assert_eq!(r.to_json()["nodes"][0]["https_ends_at"], json!(ends));
+        }
     }
 
     /// ADR 0046: a node that set its witness store aside as an older copy says so

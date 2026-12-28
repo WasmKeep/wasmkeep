@@ -102,6 +102,7 @@ fn only_nodes_of_the_version_before_are_refused() {
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     };
@@ -4564,6 +4565,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     };
@@ -4734,6 +4736,7 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     }
@@ -7759,6 +7762,7 @@ pub(super) fn node_info(id: &str) -> NodeInfo {
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     }

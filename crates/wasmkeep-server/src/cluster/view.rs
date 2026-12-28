@@ -923,6 +923,8 @@ impl Cluster {
     /// Where this node's heartbeats read payload line 10, as each is built.
     pub(crate) fn set_load_source(&self, source: wasmkeep_cluster::membership::LoadSource) {
         self.membership.set_load_source(source);
+        self.membership
+            .set_https_ends_source(crate::https::first_end);
     }
 
     /// Whether the operator asked this node to drain, as last read.

@@ -656,6 +656,7 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     };

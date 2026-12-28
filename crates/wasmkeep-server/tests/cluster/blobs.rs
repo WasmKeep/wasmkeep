@@ -52,17 +52,17 @@ pub(super) async fn class_node_with(
     wasm: &[u8],
     configure: impl FnOnce(&mut ActorConfig),
 ) -> Node {
-    let edge = wasmkeep_server::Edge::default();
-    class_node_on(cluster, data, class, wasm, edge, configure).await
+    let ports = Default::default();
+    class_node_on(cluster, data, class, wasm, ports, configure).await
 }
 
-/// [`class_node_with`], with the ports of `edge` too.
+/// [`class_node_with`], with the ports of `edge` too, and these limits.
 pub(super) async fn class_node_on(
     cluster: Option<(&str, &Arc<dyn ObjectStore>)>,
     data: &Path,
     class: &str,
     wasm: &[u8],
-    edge: wasmkeep_server::Edge,
+    (edge, limits): (wasmkeep_server::Edge, wasmkeep_server::ServeLimits),
     configure: impl FnOnce(&mut ActorConfig),
 ) -> Node {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -114,7 +114,7 @@ pub(super) async fn class_node_on(
         edge,
         app,
         stopped,
-        wasmkeep_server::ServeLimits::default(),
+        limits,
     ));
     let serving = match cluster {
         Some((id, _)) => Serving::new(stop, Some(served), id, data, &service),
