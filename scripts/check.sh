@@ -57,6 +57,8 @@ python3 -I scripts/check-metrics-reference.py
 # Packages carry WIT copies; check missing, extra and changed files too.
 step 'WIT copies'
 python3 -I scripts/sync-wit.py --check
+step 'embedded scheduler inputs'
+python3 -I scripts/build-scheduler.py inputs
 # A tag's release text is its version's page, docs/changelog/X.Y.Z.md
 # (release.yml): a version bump adds the page in the same change.
 step 'release notes'

@@ -428,6 +428,7 @@ mod tests {
                 witness_says: Default::default(),
                 can_trace: false,
                 process: None,
+                https_ends: None,
             },
             live: true,
             stops: false,

@@ -1456,6 +1456,8 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151,wasm-tools@1.264.0
+      - name: Rebuild the embedded scheduler and compare its bytes and provenance
+        run: python3 -I scripts/build-scheduler.py check
       - name: Format, lint, build and validate each example
         run: ./scripts/languages.sh --rust-examples
       # The Rust SDK as a registry would receive it, and a consumer built
