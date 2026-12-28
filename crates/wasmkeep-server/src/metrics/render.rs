@@ -701,13 +701,13 @@ pub(super) fn render_page(
     counter(
         &mut out,
         "wasmkeep_lease_reads_behind_total",
-        "Node lease reads, made to judge an ownership record, older than a body this process read before: read again.",
+        "Node lease reads behind the newest known state, including live bodies read across a known fence: read again.",
         m.lease_reads_behind.load(Ordering::Relaxed),
     );
     counter(
         &mut out,
         "wasmkeep_lease_reads_stale_total",
-        "Ownership judgements refused because every node lease read was older than a body read before.",
+        "Ownership judgements refused because every node lease read was behind the newest known state.",
         m.lease_reads_stale.load(Ordering::Relaxed),
     );
     counter(

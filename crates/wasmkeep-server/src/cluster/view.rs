@@ -766,8 +766,13 @@ impl Cluster {
     ) {
         use control::Keys as _;
         use std::sync::atomic::Ordering::AcqRel;
+        // A failed marker read cannot service a pending command retry.
+        // Keep it for the next successful read, even if the marker is unchanged.
+        if marker.is_none() {
+            return;
+        }
         let again = self.asks_again.swap(false, AcqRel);
-        if marker.is_none() || (marker == *asked_with && !again) {
+        if marker == *asked_with && !again {
             return;
         }
         let keys = self.bounded_control();
