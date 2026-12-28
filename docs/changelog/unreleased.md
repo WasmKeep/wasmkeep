@@ -4,6 +4,8 @@
 
 ### Breaking changes
 
+[Upgrading to 0.25](../deploy/upgrading-to-0.25.md) has the order and what to change.
+
 - Before upgrading the CLI, grant `s3:PutObject` with `If-None-Match: *`
   under `changes/TENANT/APP/` in the bucket prefix. Check CI roles for
   `deploy`, `secrets set`, `secrets unset`, `secrets reset` and

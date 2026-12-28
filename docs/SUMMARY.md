@@ -64,6 +64,7 @@
 - [Upgrade a cluster to 0.16.0](deploy/upgrading-to-0.16.md)
 - [Upgrade a cluster to 0.17](deploy/upgrading-to-0.17.md)
 - [Upgrade a cluster to 0.18](deploy/upgrading-to-0.18.md)
+- [Upgrade a cluster to 0.25](deploy/upgrading-to-0.25.md)
 - [Upgrade a cluster to 0.24](deploy/upgrading-to-0.24.md)
 - [Upgrade a cluster to 0.23](deploy/upgrading-to-0.23.md)
 - [Upgrade a cluster to 0.22](deploy/upgrading-to-0.22.md)
