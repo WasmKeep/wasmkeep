@@ -213,6 +213,25 @@ are kept, since your backups need them: **a backup from before is as readable to
 the old key as it was.** To change the *secrets* key, which wraps the data keys, see
 [secrets in the bucket](../cluster-deploying.md#secrets-in-the-bucket).
 
+## Deleting the app and using its name again
+
+`wasmkeep app delete` leaves the app's data keys, since they open its backups. An app that you
+deploy again under the name is encrypted from its first write. Give the command the
+secrets key:
+
+```bash
+wasmkeep deploy --app acme/shop --bucket s3://live/prod --recreate --secrets-key /etc/wasmkeep/secrets.key ...
+```
+
+The app gets a new data key, and takes nothing under an older one. So whoever kept a copy of the
+old app's state, and may write to your bucket, cannot put it into the new app. Without the key the
+command refuses, and nothing changes. If you deleted the app before `--finish`, some of its state
+was still in the clear: run `state seal --finish` in the new app too, or that part can be put back.
+
+**Did you create an encrypted app again with 0.22 to 0.25?** Those did not do this. The
+two commands of [a new data key](#a-new-data-key), `rotate-key` and its `--finish`, close it.
+`--rewrite-current --oldest` does not: it refuses while the app's line is in order.
+
 ## When an actor stays closed
 
 After `--finish`, an object in the clear, or under a retired data key, is one that the app

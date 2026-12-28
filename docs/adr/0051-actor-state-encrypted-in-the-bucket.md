@@ -1348,8 +1348,16 @@ requests that build the parts they concern:
    as corrupt. Two commands raise it:
    - `rotate-key --finish`, once nothing is sealed under a lower one;
    - `deploy --recreate` of a sealed app, which draws a new number first. No
-     live history is left, so nothing is lost, and no object of the deleted
-     app opens in the new one.
+     live history is left, so nothing is lost, and no sealed object of the deleted
+     app opens in the new one. It takes the secrets key (`--secrets-key`), and refuses
+     without it before it changes anything. The number and the oldest one move in one
+     write, before the tombstone goes. A node that had the deleted app stopped it, or was
+     fenced, before its data went, and one that starts the new app reads the line first, so
+     none writes under the older number. Stopped in between, the app is still deleted, and a data key is left that
+     nothing uses. Where the deleted app was not `sealed-only`, an object in the clear
+     of its history still opens, until `state seal --finish` in the new one.
+     **Built in 0.26:** 0.22 to 0.25 did not do it
+     ([what to do then](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again)).
 
    A restore into another prefix draws a new number and does **not** raise
    it, since the copy's history keeps its bytes. The copy's new objects do

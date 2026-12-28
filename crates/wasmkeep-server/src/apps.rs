@@ -233,6 +233,8 @@ fn stamp_ms(meta: &object_store::ObjectMeta) -> u64 {
 pub struct AppRef {
     recorder: Option<Arc<dyn crate::operator::Recorder>>,
     recreate_on_deploy: bool,
+    /// See [`AppRef::with_secrets_keys`].
+    secrets_keys: Vec<crate::secrets::SecretsKey>,
     store: Arc<dyn ObjectStore>,
     /// `<prefix>apps/<tenant>/<app>/`
     base: String,
@@ -386,6 +388,7 @@ impl AppRef {
         Self {
             recorder: None,
             recreate_on_deploy: false,
+            secrets_keys: Vec::new(),
             deletes: Arc::clone(&store),
             store,
             base: format!("{prefix}apps/{tenant}/{app}/"),
@@ -407,6 +410,14 @@ impl AppRef {
     ) -> Self {
         self.recorder = Some(recorder);
         self.recreate_on_deploy = recreate;
+        self
+    }
+
+    /// The same app, with the secrets keys that open its data keys: what [`Self::recreate`]
+    /// takes for one that was encrypted.
+    #[must_use]
+    pub fn with_secrets_keys(mut self, keys: Vec<crate::secrets::SecretsKey>) -> Self {
+        self.secrets_keys = keys;
         self
     }
 
@@ -658,6 +669,7 @@ impl AppRef {
             .map_err(|why| {
                 DeployError::Refused(format!("{}: {why}; the tombstone is kept", self.name()))
             })?;
+        self.check_encrypted(&readers).await?;
         // A collection pass sends no delete once it can read the tombstone
         // (#563), and a delete it sent before lands within `late` of it.
         // When the tombstone's write landed, on the bucket's clock: its
@@ -700,6 +712,50 @@ impl AppRef {
         Ok(Some((body, seen)))
     }
 
+    /// The data key number in use of a deleted app that was encrypted, whose data keys the
+    /// keys given open; `None`: it was not encrypted. Reads only.
+    async fn check_encrypted(&self, readers: &Readers) -> Result<Option<u64>, DeployError> {
+        use crate::state_keys::{NoAnswer, StateKeyError, Unread, Use};
+        let app = self.name();
+        let refused = |why: String| DeployError::Refused(format!("{app}: {why}. Nothing changed"));
+        let keys = self.state_keys();
+        let line = match keys.current().await {
+            Ok(line) => line,
+            // Credentials that never needed to read there: its floor tells whether it was.
+            Err(StateKeyError::Bucket(NoAnswer::Denied { .. })) => {
+                return match keys.unread().await.map_err(|e| refused(e.to_string()))? {
+                    Unread::Never(_) => Ok(None),
+                    Unread::Sealed(why) | Unread::Unknown(why) => Err(refused(why)),
+                };
+            }
+            Err(e) => return Err(refused(e.to_string())),
+        };
+        let mut seen = readers.live().filter_map(crate::state_keys::seen);
+        if let Some(seen) = seen.find(|seen| line.is_none_or(|line| line.is_behind(seen))) {
+            return Err(refused(format!(
+                "a live node saw its state-keys/current say `{}`, and what is there now is older: \
+                 `wasmkeep state status` says what there is",
+                seen.shown()
+            )));
+        }
+        let Some(line) = line.filter(|line| line.used > Use::Unused) else {
+            return Ok(None);
+        };
+        if self.secrets_keys.is_empty() {
+            return Err(refused(format!(
+                "it was encrypted, and so is the app that you create again. So that nothing of \
+                 the deleted one opens in it, it gets a new data key, which takes the secrets key: \
+                 add `--secrets-key FILE`, as in `wasmkeep deploy --app {app} --recreate \
+                 --secrets-key FILE ...`, with the file that its nodes have"
+            )));
+        }
+        // Its MAC, and that a key opens it.
+        match keys.read_current(&self.secrets_keys).await {
+            Ok(_) => Ok(Some(line.number)),
+            Err(e) => Err(refused(e.to_string())),
+        }
+    }
+
     /// `deploy --recreate` (ADR 0028): removes the tombstone, only once
     /// nothing else is left under the app's two prefixes, and leaves the
     /// marker nodes compare their local files with
@@ -711,6 +767,13 @@ impl AppRef {
     /// writes, against the stamp of a probe this writes plus the time
     /// elapsed since it was read; no machine's clock is compared with
     /// another's.
+    ///
+    /// An app that was encrypted gets a new data key first, and takes nothing under an older
+    /// one any more (ADR 0051, section 8, rule 1). The name is not usable before that is
+    /// done: a node that had the app stopped it at the tombstone, and one that starts it reads
+    /// the line first. Stopped in
+    /// between, the app is deleted as before, and a data key that nothing uses is left: run
+    /// again, this draws another.
     ///
     /// # Errors
     /// Something is left (run `app delete` again), too soon, or the bucket.
@@ -733,6 +796,15 @@ impl AppRef {
         floor::raise(&keys, &floor, lowest)
             .await
             .map_err(|e| DeployError::Refused(format!("{}: {e}", self.name())))?;
+        if let Some(from) = self.check_encrypted(&self.readers().await?).await? {
+            let drawn = self.state_keys().begin_anew(&self.secrets_keys, from).await;
+            drawn.map_err(|e| {
+                DeployError::Refused(format!(
+                    "{served} was encrypted, and a new data key could not be drawn: {e}. It is \
+                     still deleted; run this again"
+                ))
+            })?;
+        }
         // The tombstone the wait was timed from is still the one there:
         // another `app delete` since would have to be waited out anew.
         match self.store.head(&self.path(TOMBSTONE)).await {
