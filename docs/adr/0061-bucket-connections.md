@@ -1,6 +1,6 @@
 # 0061. Prefer fast bucket connections
 
-- Status: proposed for 0.26
+- Status: accepted for 0.26
 - [Bucket settings](../deploy/buckets.md#connection-choice)
 - [Issue 1153](https://github.com/WasmKeep/wasmkeep/issues/1153)
 
