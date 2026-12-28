@@ -220,6 +220,8 @@ pub struct ActorConfig {
     pub placing: wasmkeep_cluster::placement::Asked,
     /// Public ingress rate limits for this app.
     pub limits: crate::apps::limits::Policies,
+    /// Node settings, independent of the deployed client rules.
+    pub app_limits: crate::AppLimits,
     /// `--max-unsent-age` (ADR 0034, section 3): how long a committed write
     /// of a batched actor may wait unsent behind the segment in flight
     /// before the actor stops starting events. 500 ms; kept within 100 ms
@@ -330,6 +332,7 @@ impl std::fmt::Debug for ActorConfig {
             peer_held,
             placing,
             limits,
+            app_limits,
             max_unsent_age,
             access,
             deploy_seq,
@@ -389,6 +392,7 @@ impl std::fmt::Debug for ActorConfig {
             .field("peer_held", peer_held)
             .field("placing", placing)
             .field("limits", limits)
+            .field("app_limits", app_limits)
             .field("max_unsent_age", max_unsent_age)
             .field("access", access)
             .field("deploy_seq", deploy_seq)
@@ -446,6 +450,7 @@ impl ActorConfig {
             peer_held: std::collections::BTreeSet::new(),
             placing: Default::default(),
             limits: Default::default(),
+            app_limits: Default::default(),
             max_unsent_age: DEFAULT_UNSENT_AGE,
             access: crate::access::AccessRules::default(),
             deploy_seq: 0,
@@ -550,6 +555,7 @@ struct ServiceInner {
     assets: std::sync::RwLock<Arc<crate::assets::State>>,
     limits: std::sync::RwLock<crate::apps::limits::Policies>,
     rate_limiter: crate::rate_limit::Limiter,
+    app_limits: crate::AppLimits,
     /// The log lines of events this node cannot run now, one per cause a
     /// minute (#663).
     not_now_warns: Arc<crate::warn_limit::WarnLimit>,

@@ -33,6 +33,7 @@
 //!   POST P to each address (comma-separated, P percent-encoded); answers
 //!   each entry as `/call` does, joined by ` | `, in input order
 //!   (`&times=N`: the batch N times in one event, the last one's answers)
+//! - `POST /burn` and `POST /on-alarm?do=burn` run the same finite busy loop.
 //! - `POST /sleep?ms=MS`: waits MS on the host clock (no CPU used), counts
 //!   in `slept`; `GET /slept`
 //! - `POST /durable`: adds 1 to `durable` with `exec-durable`; answers the
@@ -130,6 +131,14 @@ fn alarm_value() -> i64 {
     alarms::get_alarm().map_or(-1, |at| i64::try_from(at).unwrap_or(i64::MAX))
 }
 
+fn burn() -> u64 {
+    let mut n = 1_u64;
+    for _ in 0..20_000_000 {
+        n = core::hint::black_box(n.wrapping_mul(31).wrapping_add(1));
+    }
+    n
+}
+
 /// The `POST /on-alarm` modes, inside `on-alarm` (`at`: the time given).
 fn on_alarm_does(mode: i64, at: u64) {
     set("observed_before", alarm_value());
@@ -158,6 +167,9 @@ fn on_alarm_does(mode: i64, at: u64) {
                 Some(before) => alarms::set_alarm(before),
                 None => alarms::clear_alarm(),
             }
+        }
+        7 => {
+            burn();
         }
         _ => {}
     }
@@ -600,6 +612,7 @@ impl http::Guest for TestActor {
                     Some("rollback") => 4,
                     Some("open") => 5,
                     Some("restore") => 6,
+                    Some("burn") => 7,
                     _ => 0,
                 };
                 set("on_alarm_do", mode);
@@ -870,6 +883,7 @@ impl http::Guest for TestActor {
             }
             (Method::Post, "/ws-closed") => get("ws_closed").to_string(),
             (Method::Post, "/ws-close-code") => get("ws_close_code").to_string(),
+            (Method::Post, "/burn") => burn().to_string(),
             (Method::Post, "/sleep") => {
                 let ns = u64::try_from(num("ms")).unwrap_or(0) * 1_000_000;
                 wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();

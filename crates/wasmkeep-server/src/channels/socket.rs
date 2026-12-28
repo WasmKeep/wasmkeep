@@ -578,6 +578,9 @@ fn on_control(shared: &Arc<Shared>, control: ClientFrame) {
                     &shared.wake,
                 );
             };
+            if shared.actors.refuse_subscription() {
+                return refuse(&mut st, 429, 1, "", "rate");
+            }
             if st.going || st.close.is_some() || shared.actors.channels_draining() {
                 return refuse(&mut st, 503, 1, "node draining; reconnect", "unavailable");
             }

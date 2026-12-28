@@ -11,6 +11,7 @@
 pub mod access;
 mod actor;
 mod alarm;
+mod app_limits;
 pub mod apps;
 pub mod asks;
 pub mod assets;
@@ -41,6 +42,7 @@ pub mod metrics;
 pub mod operator;
 mod own_addresses;
 mod rate_limit;
+pub use app_limits::AppLimits;
 mod replica;
 mod scratch;
 pub mod sealed;

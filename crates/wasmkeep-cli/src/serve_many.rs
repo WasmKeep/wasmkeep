@@ -304,6 +304,7 @@ async fn start_runtime(
     let deployed = app_ref.version(&current.version).await?;
     require_rooted(&current, &tenant, &name, &shared.bucket)?;
     let mut config = ActorConfig::new(&args.data_dir);
+    config.app_limits = args.app_limits.clone();
     config.tenant = tenant.clone();
     config.app = name.clone();
     config.blob_epoch = blob_epoch;

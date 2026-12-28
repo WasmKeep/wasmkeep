@@ -77,6 +77,7 @@ pub(super) fn state(
         runtime,
         storage,
         limits: EventLimits {
+            cpu: Duration::from_millis(50),
             wall: Duration::from_secs(30),
             retry_initial: Duration::from_secs(1),
             retry_max: Duration::from_secs(10),

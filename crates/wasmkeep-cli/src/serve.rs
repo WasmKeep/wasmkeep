@@ -81,6 +81,10 @@ pub(super) struct ServeArgs {
     ])]
     pub(super) node_file: Option<PathBuf>,
 
+    /// Read once from the node file. Runtime restarts share its credit.
+    #[arg(skip)]
+    pub(super) app_limits: wasmkeep_server::AppLimits,
+
     /// URL the other nodes reach this one at, e.g. http://10.0.0.11:8080.
     #[arg(long, requires = "node_id")]
     pub(super) advertise: Option<String>,
@@ -839,6 +843,7 @@ fn serve_on(
         }
         wasmkeep_cli::prepare_data_root(&args.data_dir)?;
         let mut config = ActorConfig::new(&args.data_dir);
+        config.app_limits = args.app_limits.clone();
         config.max_blob_bytes = args.max_blob_bytes;
         config.max_app_blob_bytes = args.max_app_blob_bytes;
         config.blob_links.base = link_base(&args, &[]);

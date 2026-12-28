@@ -117,6 +117,7 @@ pub(super) enum Admitted {
 
 #[derive(Clone, Copy)]
 pub(super) struct EventLimits {
+    pub(super) cpu: Duration,
     pub(super) wall: Duration,
     pub(super) retry_initial: Duration,
     pub(super) retry_max: Duration,
@@ -2499,7 +2500,7 @@ impl ActorState {
                 .map(|c| (Arc::clone(c), self.address.clone()));
             let (mut store, meter) = self.runtime.new_counted_async_store(
                 host,
-                self.runtime.cpu_budget(),
+                self.limits.cpu,
                 Arc::clone(&self.usage.actor_ns),
             );
             let started = std::time::Instant::now();

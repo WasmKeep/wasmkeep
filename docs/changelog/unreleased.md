@@ -6,6 +6,10 @@
 
 ### Added
 
+- Operators can [limit each app](../deploy/several-apps.md) on a node.
+  Set its request rate, burst and CPU time per actor event. Metrics show
+  the limits and refusals.
+
 - Nodes and commands [prefer fast bucket connections](../deploy/buckets.md#connection-choice)
   and close idle ones that stay slow. Busy lanes never hold up a request.
   Set `WASMKEEP_BUCKET_PREFER_FAST=0`

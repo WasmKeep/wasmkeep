@@ -124,6 +124,7 @@ pub(crate) struct AppEntry {
     pub(crate) max_resident: Option<usize>,
     pub(crate) max_front_requests: Option<usize>,
     pub(crate) front_cpu_budget_ms: Option<u64>,
+    pub(crate) app_limits: wasmkeep_server::AppLimits,
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) no_alarms: bool,
     /// Where its node links point (ADR 0030, section 4).
@@ -204,6 +205,9 @@ const APP: &[&str] = &[
     "max-resident",
     "max-front-requests",
     "front-cpu-budget-ms",
+    "requests-per-second",
+    "request-burst",
+    "actor-cpu-budget-ms",
     "data-dir",
     "no-alarms",
     "blob-link-base",
@@ -707,6 +711,26 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         a.max_front_requests = positive(&src, t, "max-front-requests", what)?;
         a.front_cpu_budget_ms = positive(&src, t, "front-cpu-budget-ms", what)?
             .map(|n| u64::try_from(n).unwrap_or(u64::MAX));
+        let rate = positive(&src, t, "requests-per-second", what)?;
+        let burst = positive(&src, t, "request-burst", what)?;
+        match (rate, burst) {
+            (None, None) => {}
+            (Some(rate), Some(burst)) => a
+                .app_limits
+                .set_request_rate(rate, burst)
+                .map_err(|e| format!("{}: {what} {e}", a.at))?,
+            _ => {
+                return src.err(
+                    header..header,
+                    format!("{what} set requests-per-second and request-burst together"),
+                );
+            }
+        }
+        a.app_limits.actor_cpu = positive(&src, t, "actor-cpu-budget-ms", what)?
+            .map(|n| std::time::Duration::from_millis(n as u64));
+        if a.app_limits.configured() && file.listen.cluster.is_none() {
+            return src.err(header..header, format!("{what} app limits need a cluster listener ([listen] cluster and cluster-advertise)"));
+        }
         a.data_dir = string_at(&src, t, "data-dir", what)?.map(|(p, _)| dir.join(p));
         a.no_alarms = boolean(&src, t, "no-alarms", what)?;
         a.max_app_blob_bytes = positive(&src, t, "max-app-blob-bytes", what)?
@@ -920,9 +944,14 @@ impl NodeFile {
         Ok(())
     }
 
-    /// Refuses `--cluster-plaintext accept` (`accept`) with several apps
-    /// (ADR 0038, section 5); one app keeps today's behaviour.
+    /// Only a separate port distinguishes clients from peers (ADRs 0038 and 0064).
     pub(crate) fn check_plaintext(&self, accept: bool) -> Result<(), String> {
+        if accept && self.apps.iter().any(|a| a.app_limits.configured()) {
+            return Err(format!(
+                "{}: app limits require mutual TLS. Remove --cluster-plaintext accept",
+                self.path.display()
+            ));
+        }
         if accept && self.several() {
             return Err(format!(
                 "{}: several apps in one process talk to other nodes on the cluster port only: \
@@ -943,6 +972,16 @@ impl NodeFile {
                  session of the node",
                 self.path.display()
             ));
+        }
+        if self.apps.len() > 1 {
+            for a in &self.apps {
+                if !a.app_limits.limits_requests() {
+                    out.push(format!(
+                        "{}: {}/{} has no requests-per-second limit on this node",
+                        a.at, a.tenant, a.name
+                    ));
+                }
+            }
         }
         out
     }
@@ -1021,6 +1060,7 @@ impl NodeFile {
                 max_resident: None,
                 max_front_requests: args.max_front_requests,
                 front_cpu_budget_ms: Some(args.front_cpu_budget_ms),
+                app_limits: args.app_limits.clone(),
                 data_dir: None,
                 no_alarms: args.no_alarms,
                 blob_link_base: args.blob_link_base.clone(),
@@ -1081,6 +1121,19 @@ impl NodeFile {
 
     fn apply_app(&self, a: &AppEntry, args: &mut crate::ServeArgs) -> anyhow::Result<()> {
         self.apply_traces(args);
+        if let Some(cpu) = a.app_limits.actor_cpu
+            && cpu > std::time::Duration::from_millis(args.cpu_budget_ms)
+        {
+            anyhow::bail!(
+                "{}: {}/{} actor-cpu-budget-ms {} exceeds --cpu-budget-ms {}",
+                a.at,
+                a.tenant,
+                a.name,
+                cpu.as_millis(),
+                args.cpu_budget_ms
+            );
+        }
+        args.app_limits = a.app_limits.clone();
         args.app = Some((a.tenant.clone(), a.name.clone()));
         args.node_id.clone_from(&a.node_id);
         // The process's switch, for each of its apps (ADR 0041).

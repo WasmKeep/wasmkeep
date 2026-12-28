@@ -74,6 +74,7 @@
 - [Upgrade a cluster to 0.19](deploy/upgrading-to-0.19.md)
 - [Upgrading before 0.15](deploy/upgrading-before-0.15.md)
 - [An upgrade, a verify and a trace](deploy/operating.md)
+- [Several apps on one node](deploy/several-apps.md)
 - [Monitoring](monitoring.md)
 - [Troubleshooting](troubleshooting.md)
 - [Resuming destructive operations](operations.md)
@@ -264,3 +265,4 @@ are designs, not available capabilities. -->
 - [0060 Operator changes (0.25)](adr/0060-operator-changes.md)
 - [0061 Prefer fast bucket connections (0.26)](adr/0061-bucket-connections.md)
 
+- [0064 Operator limits per app](adr/0064-operator-limits-per-app.md)

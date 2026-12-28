@@ -388,6 +388,42 @@ impl ActorService {
         tracing::info!(classes_changed = changed, front_changed, "secrets applied");
     }
 
+    /// One public attempt. Never set the signed client-rule bit here.
+    fn refuse_app_request(&self) -> bool {
+        if self.inner.app_limits.take() {
+            return false;
+        }
+        crate::metrics::inc(&self.usage().rate_refusals);
+        true
+    }
+
+    pub(crate) fn refuse_subscription(&self) -> bool {
+        if !self.inner.app_limits.limits_requests() {
+            return false;
+        }
+        crate::metrics::inc(&self.usage().requests);
+        self.refuse_app_request()
+    }
+
+    fn app_rate_limit(
+        &self,
+    ) -> Option<hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>> {
+        if !self.refuse_app_request() {
+            return None;
+        }
+        let mut response = crate::http::text_response(
+            hyper::StatusCode::TOO_MANY_REQUESTS,
+            "app request limit exceeded\n",
+        );
+        // The rate is a positive integer per second. One token always
+        // takes at most a second to earn, rounded up for Retry-After.
+        response.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from_static("1"),
+        );
+        Some(response)
+    }
+
     /// Preserve ingress metadata through read-only routing. Admission must
     /// finish before a local mailbox is created, woken or reserved.
     pub(crate) fn prepare_ingress<B>(
@@ -403,6 +439,9 @@ impl ActorService {
             .is_none_or(|cluster| cluster.no_node_sends_here(req))
         {
             crate::cluster::strip_forward_marks(req.headers_mut());
+            if let Some(response) = self.app_rate_limit() {
+                return Some(response);
+            }
         }
         {
             let _classes = read_lock(&self.inner.classes);
@@ -472,6 +511,9 @@ impl ActorService {
         &self,
         req: &hyper::Request<B>,
     ) -> Option<hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>> {
+        if let Some(response) = self.app_rate_limit() {
+            return Some(response);
+        }
         let _classes = read_lock(&self.inner.classes);
         let limits = read_lock(&self.inner.limits);
         let pending = self

@@ -469,6 +469,22 @@ Not there yet: traps by reason
 (`wasmkeep_events_total{outcome="failed"}` and
 `wasmkeep_cpu_budget_exceeded_total` cover them for now).
 
+### App limits
+
+Check each node separately. A node with a full bucket cannot help one
+that has run out. See [the node file](reference/node-file.md#request-and-actor-limits).
+
+| Metric | Type | What it tells you |
+|---|---|---|
+| `wasmkeep_app_requests_per_second{tenant,app}` | gauge | Tokens earned per second on this node. |
+| `wasmkeep_app_request_burst{tenant,app}` | gauge | Maximum tokens, also the starting balance. |
+| `wasmkeep_app_actor_cpu_budget_seconds{tenant,app}` | gauge | Effective guest CPU budget per actor event, including the node default. |
+| `wasmkeep_app_limit_refusals_total{tenant,app,reason}` | counter | An empty app bucket (`reason="request_rate"`) refused an HTTP request, an upgrade or a subscription. |
+
+The rate, burst and refusal series appear for apps with a rate limit.
+CPU traps still count in `wasmkeep_cpu_budget_exceeded_total`. The
+[client rules](project-file.md) have their own counters.
+
 ### Live app usage
 
 Each configured app has these counters from the first scrape. They start again
@@ -489,7 +505,9 @@ sum by (tenant, app) (rate(wasmkeep_app_resident_actor_seconds_total[5m]))
 | `wasmkeep_app_bytes_total{tenant,app,peer,direction}` | counter | Bytes `sent` or `received` by the node, by peer. |
 
 The node that takes the client request counts it once, even if another node
-runs it. This includes refusals after routing to a running app. Health checks,
+runs it. This includes refusals after routing to a running app. With an
+app request limit, each channel subscription also counts once, even if
+refused. Other frames add nothing. Health checks,
 requests rejected before routing, calls between actors, front calls and alarms
 add nothing. On a shared plaintext port a forward can be unsigned. A client
 that supplies both the forward mark and the app header can look like a peer.
