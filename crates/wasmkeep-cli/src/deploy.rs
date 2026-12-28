@@ -163,6 +163,12 @@ pub(super) struct DeployArgs {
     #[arg(long, conflicts_with = "rollback")]
     recreate: bool,
 
+    /// With --recreate, the secrets key file of an app that was encrypted: it gets a new
+    /// data key, so that nothing of the deleted app opens in the new one. Repeatable, during
+    /// a change of secrets key.
+    #[arg(long = "secrets-key", value_name = "FILE", requires = "recreate")]
+    secrets_keys: Vec<PathBuf>,
+
     /// Deploy over a current version whose manifest, or a configuration, is
     /// gone from the bucket, which refuses every other deploy and rollback.
     /// The app keeps its actors and files. Without the manifest, nothing of
@@ -474,9 +480,11 @@ pub(super) fn deploy(
     } else {
         Operation::Deploy
     };
+    let secrets_keys = state_cmd::load_keys(&args.secrets_keys)?;
     let change = recording.change(&store, &prefix, Some((tenant, name)), operation);
     let app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name)
         .with_collector_store(deletes)
+        .with_secrets_keys(secrets_keys)
         .for_operator(change.clone(), args.recreate);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

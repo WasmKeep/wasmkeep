@@ -149,7 +149,7 @@ fn ask() -> DeleteApp {
     }
 }
 
-async fn delete(store: &Arc<dyn ObjectStore>) -> Result<String, DeployError> {
+pub(super) async fn delete(store: &Arc<dyn ObjectStore>) -> Result<String, DeployError> {
     wasmkeep_server::apps::delete_app(
         Arc::clone(store),
         "",

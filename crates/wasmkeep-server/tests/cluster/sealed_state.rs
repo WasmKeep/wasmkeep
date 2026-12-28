@@ -3,7 +3,7 @@
 //! seals an app yet, so the tests seal the history that is there, and run the
 //! nodes as those of a version whose gate is open.
 
-use super::app_delete::{app_node_adjusted, deploy};
+use super::app_delete::{app_node_adjusted, delete, deploy, recreate_when_quiet};
 use super::prefixed::{PREFIX, Prefixed};
 use super::sealed_app::{seal_app, seal_history};
 use super::*;
@@ -1385,4 +1385,165 @@ async fn an_app_that_is_not_sealed_is_not_asked_about_at_rest() {
         drop(node);
         after_stopped(data.path()).await;
     }
+}
+
+/// The app `default/shop`, as an operator's command names it: under the prefix that its
+/// data keys are bound to.
+fn shop(store: &Arc<dyn ObjectStore>) -> wasmkeep_server::apps::AppRef {
+    wasmkeep_server::apps::AppRef::new(whole(store), PREFIX, "default", "shop")
+}
+
+/// Everything under the app's `state/`, with the bodies.
+async fn all_state(store: &Arc<dyn ObjectStore>) -> Vec<(StorePath, bytes::Bytes)> {
+    let folder = StorePath::from("state/default/shop");
+    let listed: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
+    let mut all = Vec::new();
+    for one in listed {
+        let body = store.get(&one.location).await.unwrap().bytes().await;
+        all.push((one.location, body.unwrap()));
+    }
+    all
+}
+
+/// An encrypted app is deleted, and its name used again. Somebody who kept a copy of the old
+/// objects and may write to the bucket puts them back. Nothing of the deleted app opens in the
+/// new one (ADR 0051, section 8, rule 1).
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_of_a_deleted_app_opens_in_the_one_created_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store).await.unwrap();
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+    app.first(keys).await.unwrap();
+    let unused = app.current().await.unwrap().unwrap();
+    let sealed = wasmkeep_server::state_keys::Current {
+        used: Use::Sealed,
+        ..unused
+    };
+    app.advance(keys, unused, sealed).await.unwrap();
+
+    let data = tempfile::tempdir().unwrap();
+    let (node, follows) = app_node_adjusted("old", data.path(), &store, seals(keys))
+        .await
+        .unwrap();
+    for n in 1..=7 {
+        let r = send_runnable(node.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, n.to_string().as_str()));
+    }
+    follows.abort();
+    drop(node);
+    after_stopped(data.path()).await;
+    let kept = all_state(&store).await;
+    assert!(kept.iter().any(|(_, body)| body.starts_with(b"WKSEAL")));
+
+    delete(&store).await.unwrap();
+    assert!(all_state(&store).await.is_empty());
+    // Without the secrets key, or with another, nothing changes.
+    let before = app.current().await.unwrap().unwrap();
+    let other = SecretsKey::generate().unwrap();
+    for (given, says) in [
+        (Vec::new(), "--recreate --secrets-key FILE"),
+        (vec![other], "not under one given"),
+    ] {
+        let refused = shop(&store).with_secrets_keys(given);
+        let refused = refused.recreate(Duration::ZERO).await.unwrap_err();
+        assert!(refused.to_string().contains(says), "{refused}");
+    }
+    assert_eq!(app.current().await.unwrap(), Some(before));
+    assert!(shop(&store).tombstone().await.unwrap().is_some());
+
+    let given = shop(&store).with_secrets_keys(keys.to_vec());
+    assert!(recreate_when_quiet(&given, Duration::from_millis(500)).await);
+    let line = app.current().await.unwrap().unwrap();
+    assert_eq!((line.number, line.oldest, line.used), (1, 1, before.used));
+    deploy(&store).await.unwrap();
+    for (at, body) in kept {
+        store.put(&at, body.into()).await.unwrap();
+    }
+
+    // A node that never saw the app, and one that knew it under the older line, with the files
+    // that it kept.
+    let fresh = tempfile::tempdir().unwrap();
+    for (n, (id, dir)) in [("new", fresh.path()), ("old", data.path())]
+        .into_iter()
+        .enumerate()
+    {
+        let (node, follows) = app_node_adjusted(id, dir, &store, seals(keys))
+            .await
+            .unwrap();
+        settle().await;
+        let r = send_runnable(node.addr, "POST", "/actor/t/y/durable", "").await;
+        assert_eq!(
+            (r.status, r.body.trim()),
+            (200, (n + 1).to_string().as_str())
+        );
+        let r = send(node.addr, "GET", "/actor/t/x/durable", "").await;
+        assert_eq!(r.status, 500, "{id}: the old app's state: {}", r.body);
+        follows.abort();
+        drop(node);
+        after_stopped(dir).await;
+    }
+    // What the new app wrote is under the number that is taken.
+    let folder = StorePath::from("state/default/shop/actors/t/y");
+    let written: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
+    assert!(!written.is_empty());
+    for one in written {
+        let body = store.get(&one.location).await.unwrap().bytes().await;
+        assert_eq!(body.unwrap()[..16], *b"WKSEAL\0\x01\0\0\0\0\0\0\0\x01");
+    }
+}
+
+/// Creating an encrypted app again is cut off after its new data key was drawn, before the
+/// tombstone went: it is still deleted, and run again it goes to its end. Credentials that
+/// may not read the data keys do it for an app that never was encrypted, and for no other.
+#[tokio::test]
+async fn creating_an_encrypted_app_again_can_be_cut_off_and_needs_to_know() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let late = Duration::from_millis(500);
+    let narrow = || {
+        let narrow: Arc<dyn ObjectStore> = Arc::new(NoRights(Arc::clone(&store)));
+        wasmkeep_server::apps::AppRef::new(whole(&narrow), PREFIX, "default", "shop")
+            .with_secrets_keys(keys.to_vec())
+    };
+    deploy(&store).await.unwrap();
+    delete(&store).await.unwrap();
+    assert!(recreate_when_quiet(&narrow(), late).await);
+
+    deploy(&store).await.unwrap();
+    let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+    app.first(keys).await.unwrap();
+    let unused = app.current().await.unwrap().unwrap();
+    let line = wasmkeep_server::state_keys::Current {
+        used: Use::SealedOnly,
+        ..unused
+    };
+    app.advance(keys, unused, line).await.unwrap();
+    delete(&store).await.unwrap();
+    let refused = narrow().recreate(Duration::ZERO).await.unwrap_err();
+    assert!(refused.to_string().contains("is encrypted"), "{refused}");
+
+    let given = shop(&store).with_secrets_keys(keys.to_vec());
+    // It died right after its data key was drawn: that is all there is of it.
+    app.rotate(keys, 0).await.unwrap();
+    // Its delete goes elsewhere: as when the command dies right before it.
+    let cut_off = given.clone();
+    let cut_off = cut_off.with_collector_store(Arc::new(Prefixed(Arc::new(InMemory::new()))));
+    assert!(recreate_when_quiet(&cut_off, late).await);
+    let stands = async || {
+        let line = app.current().await.unwrap().unwrap();
+        (line.number, line.oldest, line.used)
+    };
+    assert_eq!(stands().await, (2, 2, Use::SealedOnly));
+    assert!(given.tombstone().await.unwrap().is_some());
+    assert!(deploy(&store).await.is_err(), "it is still deleted");
+    // As for every app: it says to finish the delete first.
+    let again = given.recreate(Duration::ZERO).await.unwrap_err();
+    assert!(again.to_string().contains("wasmkeep app delete"), "{again}");
+    delete(&store).await.unwrap();
+    assert!(recreate_when_quiet(&given, late).await);
+    assert_eq!(stands().await, (3, 3, Use::SealedOnly));
+    deploy(&store).await.unwrap();
 }

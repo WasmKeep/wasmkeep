@@ -229,7 +229,7 @@ pub(crate) struct GiveUpArgs {
     yes: bool,
 }
 
-fn load_keys(paths: &[PathBuf]) -> anyhow::Result<Vec<SecretsKey>> {
+pub(crate) fn load_keys(paths: &[PathBuf]) -> anyhow::Result<Vec<SecretsKey>> {
     let mut keys: Vec<SecretsKey> = Vec::new();
     for path in paths {
         let key = SecretsKey::load(path)?;
