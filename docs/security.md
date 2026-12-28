@@ -85,7 +85,7 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
   buffer instead, which may take them ten times in a row, about ten minutes,
   with no room reported in between. Behind a proxy it is the proxy that takes
   the bytes, so the limit is about the proxy. The cluster port has the same
-  limit, and the metrics listener one of 10 s. There is no per-address
+  limit, and the metrics listener one of 10 s. `--listen` has no per-address
   connection cap: behind a proxy or load balancer every client shares its
   address.
 - The metrics listener (`--metrics-listen`) answers `421` unless the
@@ -94,6 +94,18 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
   listener is not bound to loopback, a single-label name. Its request heads are at
   most 16 KiB, a scraper has 10 s to send them and to take a page, and a
   connection lasts at most 60 s.
+- The [HTTPS port](deploy/https.md) (`--https-listen`), for a node without a
+  proxy: 10 s for a handshake, and 256 connections for each client address
+  (`--max-connections-per-address`; an IPv6 network of 64 bits is one client),
+  shared with `--http-listen`, more closed before their handshake. An address has 16
+  handshakes under way, and all of them compute on a quarter of the cores. The two
+  ports leave a tenth of `--max-connections` (256 at most) to `--listen`. A host that
+  no certificate is for gets 421. An open
+  WebSocket is counted by the socket limits alone. What a client says of its
+  address, host and scheme (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`) and every
+  `x-wasmkeep-*` header is dropped, and the node sets `X-Forwarded-For`, `-Host`
+  and `-Proto` itself. `--listen` passes the first ones on as they come: open it to
+  a proxy only.
 - 10,000 connections per node (`--max-connections`); more wait in the
   kernel backlog. Accept errors back off instead of spinning.
 - Request bodies: 16 MB (413 when declared larger; a failed read past it).

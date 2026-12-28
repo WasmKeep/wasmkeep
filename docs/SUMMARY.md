@@ -51,6 +51,7 @@
 
 - [Where to run it](deploy/where-to-run.md)
 - [One server (VPS)](deploy/single-node.md)
+- [HTTPS without a proxy](deploy/https.md)
 - [Three nodes](deploy/three-nodes.md)
 - [Buckets: what WasmKeep needs](deploy/buckets.md)
 - [Who changed an app?](deploy/changes.md)

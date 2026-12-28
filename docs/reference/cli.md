@@ -189,6 +189,13 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--idle-timeout-secs <IDLE_TIMEOUT_SECS>` | `30` | Seconds an idle actor stays in memory before hibernating |
 | `--idle-memory-trim-secs <IDLE_MEMORY_TRIM_SECS>` | `60` | On Linux/glibc, sample actors + sockets every N seconds; trim at half the peak or zero, with a 60s minimum cooldown. |
 | `--listen <LISTEN>` | `127.0.0.1:8080` | Address to listen on. |
+| `--https-listen <ADDR>` |  | Serve HTTPS on this address too (e.g. `0.0.0.0:443`), for a server without a proxy in front. |
+| `--tls-cert <FILE>` |  | The certificate of --https-listen and those that signed it, PEM (certbot's `fullchain.pem`). |
+| `--tls-key <FILE>` |  | The private key of the --tls-cert in the same place, PEM. |
+| `--http-listen <ADDR>` |  | Plain HTTP on this address too (e.g. `0.0.0.0:80`), which sends every client on to --https-listen, for the names its certificates are for |
+| `--https-public-port <PORT>` |  | The port that clients reach --https-listen at, where --http-listen sends them on: only behind an address that maps ports, such as a container's. |
+| `--acme-webroot <DIR>` |  | Answer a certificate authority's challenges on --http-listen from this folder: the DIR of `certbot certonly --webroot -w DIR` |
+| `--max-connections-per-address <N>` | `256` | Connections one client address may hold on --https-listen and --http-listen, beside its open WebSockets; more are closed at once. |
 | `--node-id <NODE_ID>` |  | Join a cluster as this node (`[a-z0-9-]`, unique per node). |
 | `--app <APP>` |  | Serve the classes deployed for this app (TENANT/APP) with `wasmkeep deploy`, following new deploys. |
 | `--node-file <FILE>` |  | Serve the apps a node file lists (`wasmkeep-node.toml`, ADR 0038): the listeners, the node id and every per-app setting come from the file, so their flags are refused beside it. |

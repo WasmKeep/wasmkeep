@@ -136,6 +136,10 @@ REVIEWED_PATHS = {
     "docs/kv-and-queues.md": {"/setup"},
     "docs/deploy/three-nodes.md": {"/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache"},
     "docs/deploy/front-door.md": {"/actor"},
+    "docs/deploy/https.md": {
+        "/var/lib/wasmkeep/app", "/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache",
+        "/var/lib/wasmkeep/acme",
+    },
     "docs/deploy/single-node.md": {
         "/var/lib/wasmkeep",
         "/var/lib/wasmkeep/app", "/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache",
@@ -183,6 +187,8 @@ REVIEWED_LITERALS = {
     "docs/connect-redis.md": ("`/0` to `/9999`",),
     # Where the first hour installs the binary: a common place in anyone's home.
     "docs/tutorials/first-actor.md": ("~/.local/bin/", "~/.local/bin", "${f%.tar.gz}/wasmkeep"),
+    # A certificate's subject, as openssl writes it.
+    "docs/deploy/https.md": ("-subj /CN=shop.example.com",),
     "docs/deploy/single-node.md": (
         '"/var/backups/wasmkeep/$(date +%F-%H%M)"',
     ),

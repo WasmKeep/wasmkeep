@@ -11,6 +11,16 @@
   Set `WASMKEEP_BUCKET_PREFER_FAST=0`
   to turn this off (#1153).
 
+- **A node can serve HTTPS itself**, for a server without a proxy in front:
+  `serve --https-listen` with a certificate that you bring (`--tls-cert`,
+  `--tls-key`). A renewed one is taken without a restart, and no connection
+  closes for it. `--http-listen` sends clients on from plain HTTP and answers
+  certbot's challenges. On this port the node tells the app the client's address,
+  the host and the scheme itself, whatever the client says of them, and one
+  client address may hold 256 connections. The end of a certificate is a metric,
+  a line of `wasmkeep cluster status` and an alert. [The guide](../deploy/https.md),
+  and [when a proxy is less work](../deploy/https.md#https-without-a-proxy).
+
 ### Changed
 
 ### Fixed
