@@ -1,6 +1,6 @@
 //! A decision for one job at a time. No alarms, writes or calls here.
 //! Save the returned state before acting on a dispatch. On recovery,
-//! replay an unanswered attempt with the same id and attempt number.
+//! dispatch only unsent work. The scheduler settles saved starts first.
 
 use super::{Cron, Zone};
 use sha2::{Digest, Sha256};
@@ -47,7 +47,7 @@ pub struct Run {
 #[derive(Debug)]
 pub enum Event {
     Wake,
-    /// The caller knows that the previous scheduler is gone.
+    /// The caller has settled any unanswered start.
     Recover,
     /// None covers a trap, timeout or call failure.
     Reply {
@@ -89,7 +89,7 @@ pub struct State {
     pub(super) schedule: Option<Schedule>,
     pub(super) paused: bool,
     pub(super) next: Option<i64>,
-    // A manual run or resume during a clock step must not reopen a date.
+    // Resume or a new definition can repair a clock step.
     pub(super) through: i64,
     pub(super) active: Option<Run>,
     pub(super) retry: Option<i64>,
@@ -145,8 +145,8 @@ impl State {
             .saturating_add(1000 * i64::from(spread(&self.tenant, &self.app, &self.job, planned)))
     }
 
-    /// Time for a new start or retry. Recovery of an unanswered dispatch
-    /// uses Recover, even if the job has since been paused.
+    /// Time for a new start or retry. The scheduler keeps a separate
+    /// deadline while an attempt is unanswered, even during a pause.
     pub fn wake_ms(&self) -> Option<i64> {
         if self.active.is_some() {
             self.retry
@@ -253,20 +253,18 @@ impl State {
             return Action::Idle;
         }
         self.active = None;
-        if let (Some(next), Some(schedule)) = (self.next, &self.schedule) {
-            // A scheduled run consumed its own date. A manual one did not.
-            let from = if run.manual {
-                next
-            } else {
-                next.max(run.scheduled_ms.saturating_add(1))
-            };
-            self.missed = self.missed.saturating_add(schedule.cron.count(
-                &schedule.zone,
-                from,
-                now.saturating_add(1),
-            ));
+        // Manual work leaves the next date for the regular wake.
+        if !run.manual {
+            if let (Some(next), Some(schedule)) = (self.next, &self.schedule) {
+                let from = next.max(run.scheduled_ms.saturating_add(1));
+                self.missed = self.missed.saturating_add(schedule.cron.count(
+                    &schedule.zone,
+                    from,
+                    now.saturating_add(1),
+                ));
+            }
+            self.advance(now.max(run.scheduled_ms));
         }
-        self.advance(now.max(run.scheduled_ms));
         if success {
             Action::Done(run)
         } else {
@@ -306,14 +304,16 @@ impl State {
                 self.next = None;
                 Action::Idle
             }
-            Event::Resume if self.paused => {
+            Event::Resume if self.paused || self.through > now => {
                 self.paused = false;
+                self.through = now;
                 self.advance(now);
                 Action::Idle
             }
             Event::Change { revision, schedule } if revision > self.revision => {
                 self.revision = revision;
                 self.schedule = schedule;
+                self.through = now;
                 self.advance(now);
                 if self.retry.take().is_some() {
                     self.active = None;
@@ -322,7 +322,6 @@ impl State {
             }
             Event::Drained(run) if self.active == Some(run) && run.revision != self.revision => {
                 self.active = None;
-                self.advance(now);
                 Action::Idle
             }
             _ => Action::Idle,

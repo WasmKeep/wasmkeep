@@ -162,6 +162,7 @@ fn config_objects_are_canonical_and_read_back_unchanged() {
 #[test]
 fn version_debug_shows_no_value() {
     let v = Version {
+        manifest: Arc::new(two_classes()),
         assets: None,
         classes: vec![("c".into(), vec![0; 3])],
         access: AccessRules::default(),
@@ -1370,6 +1371,45 @@ fn s3_connection_options_survive_deploy() {
 const ELEVEN: &str = include_str!("../../../../scripts/mixed-version/manifest-11");
 const TEN: &str = include_str!("../../../../scripts/mixed-version/manifest-10");
 
+#[tokio::test]
+async fn startup_version_keeps_the_selected_current_and_exact_manifest() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let component = b"the verified component bytes";
+    let manifest = format!(
+        "wasmkeep-manifest 1\nclass worker {}\n",
+        hex(&Sha256::digest(component))
+    );
+    store
+        .put(&app.path("one/worker.wasm"), component.as_slice().into())
+        .await
+        .unwrap();
+    store
+        .put(&app.path("one/manifest"), manifest.clone().into())
+        .await
+        .unwrap();
+    store
+        .put(&app.path("current"), "one 7 3\n".into())
+        .await
+        .unwrap();
+    let selected = app.current().await.unwrap().unwrap();
+    // The new current has no objects here. Refetching would fail or mix
+    // sequence 8 with the component/manifest selected at sequence 7.
+    store
+        .put(&app.path("current"), "two 8 3\n".into())
+        .await
+        .unwrap();
+    let loaded = app.deployed_version(selected.clone()).await.unwrap();
+    assert_eq!(loaded.current, selected);
+    assert_eq!(loaded.version.manifest.format(), manifest);
+    assert_eq!(loaded.version.classes[0].1, component);
+    let copied = loaded.clone();
+    assert!(Arc::ptr_eq(
+        &copied.version.manifest,
+        &loaded.version.manifest
+    ));
+}
+
 #[test]
 fn mixed_version_manifest_fixtures() {
     assert_eq!(Manifest::parse(TEN).unwrap().format(), TEN);
@@ -1802,10 +1842,11 @@ fn job_timeout_is_checked_for_execution() {
 }
 
 #[test]
-fn scheduler_name_is_reserved_only_with_jobs() {
+fn scheduler_is_outside_the_class_grammar() {
     let manifest = Manifest::decode(ELEVEN.replace("counter", "wk-jobs").as_bytes()).unwrap();
-    let err = manifest.check_schedules().unwrap_err();
-    assert!(err.contains("wk-jobs") && err.contains("reserved"), "{err}");
+    manifest.check_schedules().unwrap();
+    assert!(Manifest::parse(&ELEVEN.replace("counter", "_jobs")).is_none());
+    assert!(Manifest::parse("wasmkeep-manifest 1\nclass _jobs a\n").is_none());
     let mut empty = manifest;
     empty.jobs.clear();
     empty.zones.clear();

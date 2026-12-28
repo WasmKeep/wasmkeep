@@ -57,10 +57,10 @@ pub use diff::Diff;
 pub use follow::{AppReads, change_marker_fallback, slow_follower_compiles};
 pub use manifest::{
     AllowConnection, CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL,
-    DEFAULT_TRANSACTION_TIMEOUT_MS, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES, MAX_CONNECTIONS,
-    MAX_MASTER_NAME, MAX_POOL, MAX_POOL_TOTAL, MAX_ROWS, MAX_TRANSACTION_TIMEOUT_MS, Manifest,
-    Part, Pooler, RedisMode, Version, VersionFront, allow_connection_from_text,
-    allow_connection_text, format_config,
+    DEFAULT_TRANSACTION_TIMEOUT_MS, DeployedVersion, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES,
+    MAX_CONNECTIONS, MAX_MASTER_NAME, MAX_POOL, MAX_POOL_TOTAL, MAX_ROWS,
+    MAX_TRANSACTION_TIMEOUT_MS, Manifest, Part, Pooler, RedisMode, Version, VersionFront,
+    allow_connection_from_text, allow_connection_text, format_config,
 };
 pub use readers::{Readers, RestoreCheck, live_nodes};
 
@@ -1121,6 +1121,30 @@ impl AppRef {
         self.version_from_manifest(version, &manifest).await
     }
 
+    /// Load the already selected deploy without rereading `current`. Its sequence
+    /// remains paired with the manifest and components in that version directory.
+    pub async fn deployed_version(&self, current: Current) -> Result<DeployedVersion, DeployError> {
+        let version = self.version(&current.version).await?;
+        Ok(DeployedVersion { current, version })
+    }
+
+    // Isolated scheduler tests use the same verified loader. Production keeps
+    // the runnable-manifest gate above until this build can advertise jobs.
+    #[cfg(test)]
+    pub(crate) async fn scheduler_startup_for_test(
+        &self,
+        current: Current,
+    ) -> Result<DeployedVersion, DeployError> {
+        let manifest = self.manifest(&current.version).await?;
+        manifest
+            .check_schedules()
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
+        let version = self
+            .version_from_manifest(&current.version, &manifest)
+            .await?;
+        Ok(DeployedVersion { current, version })
+    }
+
     async fn version_from_manifest(
         &self,
         version: &str,
@@ -1181,6 +1205,7 @@ impl AppRef {
             None => None,
         };
         Ok(Version {
+            manifest: Arc::new(manifest.clone()),
             assets,
             classes,
             access,

@@ -3446,6 +3446,16 @@ async fn status_reports_manifest_11_with_tzif1() {
         )
         .await
         .unwrap();
+    store
+        .put(
+            &StorePath::from("state/t/a/actors/_jobs/nightly/wal/1-1-0.ltx"),
+            "data".into(),
+        )
+        .await
+        .unwrap();
+    let report = read(store.clone(), "", "memory", 100, 100).await.unwrap();
+    assert_eq!(report.apps.len(), 1);
+    assert_eq!(report.apps[0].name, "t/a");
     let apps = read_apps(&store, "", "memory", None).await.unwrap();
     assert_eq!(apps[0].manifest_format, Some(11));
 }

@@ -1177,9 +1177,9 @@ fn job_project_bounds() {
 }
 
 #[test]
-fn scheduler_name_is_reserved_only_with_jobs() {
+fn scheduler_is_outside_the_class_grammar() {
     let text = JOB.replace("worker", "wk-jobs");
     parse_ok(text.split_once("[jobs.").unwrap().0);
-    let err = parse_err(&text);
-    assert!(err.contains("wk-jobs") && err.contains("reserved"), "{err}");
+    parse_ok(&text);
+    parse_err(&JOB.replace("worker", "_jobs"));
 }

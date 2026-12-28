@@ -105,6 +105,10 @@ pub(super) struct Reading {
     /// The data keys a run carries, of the apps that are read.
     held: BTreeMap<String, Held>,
     digests_asked: bool,
+    // Only during a whole-app restore. Each replay checks the row in
+    // the verified database, including actors without an alarm.
+    pub(super) restoring: Option<String>,
+    pub(super) job_sequence: std::sync::atomic::AtomicU64,
     /// Where databases are replayed; the system's directory without one.
     scratch: Option<Arc<Scratch>>,
 }
@@ -113,7 +117,7 @@ pub(super) struct Reading {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Address {
     pub(super) app: String,
-    class: String,
+    pub(super) class: String,
     encoded: String,
 }
 

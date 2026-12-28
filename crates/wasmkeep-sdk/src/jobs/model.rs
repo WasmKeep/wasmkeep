@@ -46,7 +46,7 @@ fn spread_is_stable_and_never_reaches_the_next_minute() {
 }
 
 #[test]
-fn twelve_saved_failures_bound_a_run_even_when_recovery_repeats_attempts() {
+fn twelve_failures_bound_a_run_even_with_unsent_dispatches() {
     let (mut s, mut run) = dispatch(initial(), 92_000, Event::Wake);
     let id = run.id;
     let mut now = 92_000;
@@ -115,7 +115,7 @@ fn manual_pause_resume_and_a_slow_run_keep_the_clock_schedule() {
             status: Some(200),
         },
     );
-    assert_eq!(s.next_ms(), Some(840_000));
+    assert_eq!(s.next_ms(), Some(660_000));
 }
 
 #[test]
@@ -249,7 +249,9 @@ fn property_one_active_and_only_the_latest_after_random_outages() {
                     assert_eq!(before, Some(run));
                     assert!(completed.insert(run.id));
                     assert_eq!(after.active(), None);
-                    next = (now / 60_000 + 1) * 60_000;
+                    if !run.manual {
+                        next = (now / 60_000 + 1) * 60_000;
+                    }
                 }
                 _ => assert_eq!(before.map(|r| r.id), after.active().map(|r| r.id)),
             }
@@ -258,25 +260,24 @@ fn property_one_active_and_only_the_latest_after_random_outages() {
     }
 }
 
-// A timeout can be saved even if the target committed. Lose the scheduler
-// on either side of that save. Later wakes must finish the original work
-// before considering any new date.
+// The target may already have committed. Finish that same work before
+// considering another date after a long outage.
 #[test]
-fn lost_answer_and_outage_across_a_retry_checkpoint() {
-    for saved_timeout in [false, true] {
+fn an_outage_across_a_retry_checkpoint() {
+    // A saved failure or a timeout reconstructed at the deadline.
+    for end in [92_100, 93_000] {
         let (admitted, original) = dispatch(initial(), 92_000, Event::Wake);
         let mut effects = BTreeSet::from([original.id]);
-        let (retry, _) = admitted.clone().step(
-            93_000,
+        let (checkpoint, _) = admitted.step(
+            end,
             Event::Reply {
                 run: original,
                 status: None,
             },
         );
-        let checkpoint = if saved_timeout { retry } else { admitted };
         let restart = 365 * 86_400_000_i64;
         let (s, replay) = dispatch(checkpoint, restart, Event::Recover);
-        assert_eq!(replay.attempt, if saved_timeout { 2 } else { 1 });
+        assert_eq!(replay.attempt, 2);
         assert_eq!(replay.scheduled_ms, original.scheduled_ms);
         assert!(!effects.insert(replay.id));
         assert_eq!(

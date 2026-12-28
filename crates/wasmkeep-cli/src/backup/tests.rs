@@ -6970,3 +6970,113 @@ async fn keep_needs_a_deploy_even_before_reading_imports() {
         .unwrap_err();
     assert_eq!(err.to_string(), "--deploy keep needs an existing deploy");
 }
+
+#[tokio::test]
+async fn scheduler_history_and_alarm_require_a_matching_or_newer_deploy() {
+    let f = Fixture::new().await;
+    let storage = Storage::new(
+        StorageConfig::new(f._dir.path()),
+        StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "acme".into(),
+        },
+    );
+    let mut db = storage.open("_jobs", "digest").unwrap();
+    db.exec(
+        "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT)",
+        &[],
+    )
+    .unwrap();
+    db.exec("INSERT INTO scheduler VALUES(1,1,'shop','7')", &[])
+        .unwrap();
+    // A later deploy can have opened this actor before it saved a row.
+    db.set_meta("deploy_seq", "8").unwrap();
+    db.set_alarm(123456).unwrap();
+    db.start_capture().unwrap();
+    let bytes = db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    let key = format!(
+        "state/acme/shop/actors/_jobs/digest/{}",
+        snapshot_key(SegmentId {
+            generation: 1,
+            txid: 1
+        })
+    );
+    put(&f.source, &key, bytes, false).await.unwrap();
+    // A deleted job can retain host metadata with no guest tables.
+    let mut deleted = storage.open("_jobs", "deleted").unwrap();
+    deleted.set_meta("deploy_seq", "1").unwrap();
+    deleted.start_capture().unwrap();
+    let boundary = deleted.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    put(
+        &f.source,
+        &key.replace("/digest/", "/deleted/"),
+        boundary,
+        false,
+    )
+    .await
+    .unwrap();
+    let behind = f.create().await;
+    let empty: Store = Arc::new(object_store::memory::InMemory::new());
+    let err = restore::execute(
+        &restore_args(&behind, false),
+        &f.dest,
+        "",
+        &empty,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("sequence 8"), "{err:#}");
+    assert!(optional(&empty, &key).await.unwrap().is_none());
+    put(
+        &f.source,
+        "apps/acme/shop/current",
+        b"v1 8 3\n".to_vec(),
+        true,
+    )
+    .await
+    .unwrap();
+    let id = f.create().await;
+    let older = Fixture::new().await;
+    let err = restore::execute(
+        &restore_args(&id, true),
+        &f.dest,
+        "",
+        &older.source,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("sequence 8"), "{err:#}");
+    assert!(
+        optional(&older.source, "apps/acme/shop/restoring")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    restore::execute(
+        &restore_args(&id, false),
+        &f.dest,
+        "",
+        &target,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(optional(&target, &key).await.unwrap().is_some());
+    let alarms = list_bounded(&target, "state/acme/shop/alarms/")
+        .await
+        .unwrap();
+    assert!(
+        alarms
+            .keys()
+            .filter_map(|k| wasmkeep_cluster::alarm_index::parse_listed(k))
+            .any(|a| a.class == "_jobs" && a.name == "digest" && a.entry.at == 123456),
+        "{alarms:?}"
+    );
+}

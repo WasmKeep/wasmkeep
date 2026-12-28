@@ -84,7 +84,7 @@ struct State {
 pub(crate) fn run(args: Args) -> anyhow::Result<()> {
     let address = SocketAddr::new(args.bind, args.port);
     check_bind(address)?;
-    wasmkeep_runtime::ActorAddress::new(&args.app.0, &args.app.1, "validation")?;
+    wasmkeep_runtime::ActorAddress::application(&args.app.0, &args.app.1, "validation")?;
     let bucket = args
         .bucket
         .or_else(|| std::env::var("WASMKEEP_BUCKET").ok())

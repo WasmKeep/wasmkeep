@@ -8,8 +8,8 @@ use std::sync::Arc;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 pub use wasmkeep_sdk::jobs::{
     Cron, DEFAULT_ATTEMPTS, Job, MAX_ATTEMPTS, MAX_CRON_BYTES, MAX_JOBS, MAX_PATH_BYTES,
-    MAX_TIMEOUT_SECONDS, MAX_ZONE_BYTES, RESERVED_CLASS, SCHEDULER_CLASS, Zone, valid_cron_text,
-    valid_path, valid_zone,
+    MAX_TIMEOUT_SECONDS, MAX_ZONE_BYTES, SCHEDULER_CLASS, Zone, valid_cron_text, valid_path,
+    valid_zone,
 };
 
 const STORED_TIMEOUT_SECONDS: u16 = 3600;
@@ -50,7 +50,7 @@ fn read(fields: &str, manifest: &Manifest) -> Result<Job, &'static str> {
         return Err("actor class must be internal");
     }
     let actor = text(field()?).ok_or("invalid actor name encoding")?;
-    wasmkeep_runtime::ActorAddress::new("app", class, &actor)
+    wasmkeep_runtime::ActorAddress::application("app", class, &actor)
         .map_err(|_| "invalid actor address")?;
     let path = field()?;
     if !valid_path(path) {
@@ -202,9 +202,6 @@ impl Manifest {
     }
 
     pub(super) fn check_schedules(&self) -> Result<(), String> {
-        if !self.jobs.is_empty() && self.classes.contains_key(SCHEDULER_CLASS) {
-            return Err(RESERVED_CLASS.into());
-        }
         for (name, rules) in &self.zones {
             Zone::from_tzif(rules).map_err(|why| format!("zone {name}: {why}"))?;
         }

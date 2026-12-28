@@ -56,7 +56,9 @@ def parse_caller(value: Optional[str]) -> Caller:
     tenant, class_name, name = parts
     if class_name == "_front":
         return Caller("front") if name == "main" else OUTSIDE
-    if not re.match("[a-z]", class_name) or re.search("%(?![0-9a-fA-F]{2})", name):
+    if class_name != "_jobs" and not re.match("[a-z]", class_name):
+        return OUTSIDE
+    if re.search("%(?![0-9a-fA-F]{2})", name):
         return OUTSIDE
     try:
         decoded = unquote_to_bytes(name).decode()

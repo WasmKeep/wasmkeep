@@ -171,6 +171,7 @@ impl ActorService {
             front,
             limits,
             None,
+            None,
         )
     }
 
@@ -192,7 +193,23 @@ impl ActorService {
         front: Option<&crate::front::DeployedFront>,
         limits: &crate::apps::limits::Policies,
         connections: Option<std::collections::BTreeMap<String, crate::apps::Connection>>,
+        manifest: Option<&crate::apps::Manifest>,
     ) -> Result<(), (String, Error)> {
+        use wasmkeep_sdk::jobs::SCHEDULER_CLASS;
+        let scheduler_version = if self.inner.scheduler.is_some() {
+            let manifest = manifest.ok_or_else(|| {
+                (
+                    SCHEDULER_CLASS.into(),
+                    Error::InvalidClass(SCHEDULER_CLASS.into(), "missing job snapshot".into()),
+                )
+            })?;
+            Some(Arc::new(scheduler::Version {
+                seq,
+                manifest: manifest.clone(),
+            }))
+        } else {
+            None
+        };
         crate::apps::limits::validate(limits)
             .map_err(|e| (FRONT_CLASS.to_owned(), Error::NotAFront(e)))?;
         // Linking is slow: done before taking the lock, the front's too.
@@ -208,7 +225,11 @@ impl ActorService {
             )),
             None => None,
         };
-        let rules = Arc::new(rules.clone());
+        let mut rules = rules.clone();
+        if scheduler_version.is_some() {
+            rules.set(SCHEDULER_CLASS, crate::Access::Internal);
+        }
+        let rules = Arc::new(rules);
         // Linking is slow: done before taking the lock.
         let mut linked = Vec::with_capacity(classes.len());
         for (name, component, bytes) in classes {
@@ -260,11 +281,37 @@ impl ActorService {
                 }),
             );
         }
+        // The platform class survives removal of the last job: its actors
+        // must still read absence and drain any unanswered attempt.
+        if scheduler_version.is_some() {
+            let class = map.get(SCHEDULER_CLASS).ok_or_else(|| {
+                (
+                    SCHEDULER_CLASS.into(),
+                    Error::InvalidClass(SCHEDULER_CLASS.into(), "missing scheduler class".into()),
+                )
+            })?;
+            built.insert(
+                SCHEDULER_CLASS.into(),
+                Arc::new(ActorClass {
+                    seq,
+                    rules: Arc::clone(&rules),
+                    ..(**class).clone()
+                }),
+            );
+        }
         let assets = Arc::new(
             read_lock(&self.inner.assets)
                 .switched(assets)
                 .map_err(|e| ("_assets".into(), Error::NotAFront(e.to_string())))?,
         );
+        // Lock order is classes, then snapshot. After the last fallible
+        // step, keep the snapshot locked through the sequence store:
+        // job_version must not observe half of this publication.
+        let mut scheduler = self
+            .inner
+            .scheduler
+            .as_ref()
+            .map(|slot| slot.write().unwrap_or_else(|p| p.into_inner()));
         *self.inner.assets.write().unwrap_or_else(|p| p.into_inner()) = assets.clone();
         assets.prefetch();
         // The version's bindings, after the last step that may fail and
@@ -275,6 +322,9 @@ impl ActorService {
             self.inner.connectors.set_bindings(connections);
         }
         *map = built;
+        if let Some((current, version)) = scheduler.as_mut().zip(scheduler_version) {
+            **current = version;
+        }
         // Under the class lock: before an event takes one of them.
         self.inner.alarms.deployed(seq);
         self.inner
@@ -299,6 +349,10 @@ impl ActorService {
         self.inner
             .deploy_seq
             .store(seq, std::sync::atomic::Ordering::SeqCst);
+        drop(scheduler);
+        if let Some(reconcile) = &self.inner.scheduler_reconcile {
+            reconcile.request(seq);
+        }
         Ok(())
     }
 
@@ -885,6 +939,7 @@ mod binding_swap_tests {
                     None,
                     &Default::default(),
                     Some(bindings(u16::try_from(seq).unwrap())),
+                    None,
                 )
                 .unwrap();
         }
@@ -936,6 +991,7 @@ mod rate_review_tests {
                 &Default::default(),
                 None,
                 &Default::default(),
+                None,
                 None,
             )
             .unwrap();

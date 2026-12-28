@@ -15,8 +15,7 @@ mod calendar_tests;
 #[cfg(test)]
 mod model;
 
-pub const SCHEDULER_CLASS: &str = "wk-jobs";
-pub const RESERVED_CLASS: &str = "Class wk-jobs is reserved for scheduled jobs. Rename the class.";
+pub const SCHEDULER_CLASS: &str = "_jobs";
 pub const MAX_JOBS: usize = 256;
 pub const MAX_CRON_BYTES: usize = 256;
 pub const MAX_PATH_BYTES: usize = 1024;
@@ -79,6 +78,17 @@ pub const CONTROL: &str = "/wasmkeep-jobs/v1/";
 pub const HOST_JOB: &str = "WASMKEEP_HOST_JOB";
 pub const JOB_NOT_SENT: &str = "job version changed before dispatch";
 pub const SEQUENCE_HEADER: &str = "x-wasmkeep-job-sequence";
+
+// Bump when changing the job or zone framing that the scheduler hashes.
+#[cfg(feature = "actor")]
+const DIGEST_ENCODING: i64 = 1;
+
+/// Shown by both the host deploy check and the scheduler.
+pub fn recovery(name: &str, reason: &str) -> String {
+    format!(
+        "{reason}. Check the deploy and node version. Use actor restore _jobs/{name} from a matching backup, then apply again."
+    )
+}
 
 /// The host selects the job by the actor's own name. Only an explicit
 /// absence means removal. A missing host value stops the event.

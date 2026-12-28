@@ -4,29 +4,23 @@ use super::*;
 use crate::wire::{Reader, Writer};
 use std::collections::BTreeMap;
 
-const INVALID: &str = "invalid scheduler row";
+pub(super) const INVALID: &str = "invalid scheduler row";
 
 pub(super) fn init(db: &mut impl Db) -> Result<(), String> {
     db.exec(
         "CREATE TABLE IF NOT EXISTS scheduler (
             id INTEGER PRIMARY KEY CHECK(id=1), form INTEGER NOT NULL,
-            app TEXT NOT NULL, seq TEXT NOT NULL, digest BLOB NOT NULL,
+            app TEXT NOT NULL, seq TEXT NOT NULL, encoding INTEGER NOT NULL, digest BLOB NOT NULL,
             revision TEXT NOT NULL, paused INTEGER NOT NULL, next_ms INTEGER,
-            active BLOB, retry_ms INTEGER, missed INTEGER NOT NULL, last TEXT,
+            active BLOB, retry_ms INTEGER, missed INTEGER NOT NULL,
             accepted BLOB NOT NULL, wake_ms INTEGER, started_ms INTEGER,
-            through_ms INTEGER NOT NULL)",
+            through_ms INTEGER NOT NULL, last_run BLOB, last_kind TEXT,
+            last_status INTEGER, last_started_ms INTEGER, last_finished_ms INTEGER,
+            last_failed INTEGER)",
         &[],
     )?;
-    if let Some(row) = db.query("SELECT form FROM scheduler", &[])?.first() {
-        check_form(&row[0])?;
-    }
-    Ok(())
-}
-
-fn check_form(form: &Value) -> Result<(), String> {
-    if form.as_i64() != Some(1) {
-        return Err("unknown scheduler form".into());
-    }
+    // Check form at entry. A failed init would block both show and
+    // the alarm that reports the fault and stops delivery.
     Ok(())
 }
 
@@ -47,7 +41,6 @@ pub(super) fn definition(bytes: &[u8]) -> Option<Job> {
     };
     (r.is_empty()
         && identifier(&job.class)
-        && job.class != SCHEDULER_CLASS
         && valid_cron_text(&job.cron)
         && valid_zone(&job.timezone)
         && valid_path(&job.path)
@@ -82,7 +75,7 @@ fn decode_run(bytes: &[u8]) -> Option<Run> {
             _ => return None,
         },
     };
-    (r.is_empty() && run.attempt > 0).then_some(run)
+    (r.is_empty() && run.revision > 0 && (1..=MAX_ATTEMPTS).contains(&run.attempt)).then_some(run)
 }
 
 fn requests(bytes: &[u8]) -> Option<BTreeMap<String, i64>> {
@@ -96,32 +89,42 @@ fn requests(bytes: &[u8]) -> Option<BTreeMap<String, i64>> {
         {
             return None;
         }
-        accepted.insert(key.into(), r.u64()?.try_into().ok()?);
+        if accepted
+            .insert(key.into(), r.u64()?.try_into().ok()?)
+            .is_some()
+        {
+            return None;
+        }
     }
     Some(accepted)
 }
 
 pub(super) struct Row {
     pub seq: u64,
+    pub encoding: i64,
     pub digest: Vec<u8>,
     pub state: State,
-    pub last: Option<String>,
+    pub last: Option<Last>,
     pub wake: Option<i64>,
     pub started: Option<i64>,
 }
 
+// Never call the target if the durable commit failed. It may have landed.
+pub(super) fn commit(db: &mut impl Env, row: Option<&Row>) -> Result<(), String> {
+    db.exec("BEGIN", &[])?;
+    let result = row
+        .map_or(Ok(()), |row| row.save(db))
+        .and_then(|()| db.arm(row.and_then(|row| row.wake)))
+        .and_then(|()| db.exec_durable("COMMIT", &[]).map(drop));
+    if result.is_err() {
+        let _ = db.exec("ROLLBACK", &[]);
+    }
+    result
+}
+
 impl Row {
-    // Never call the target if the durable commit failed. It may have landed.
     pub(super) fn commit(&self, db: &mut impl Env) -> Result<(), String> {
-        db.exec("BEGIN", &[])?;
-        let result = self
-            .save(db)
-            .and_then(|()| db.arm(self.wake))
-            .and_then(|()| db.exec_durable("COMMIT", &[]).map(drop));
-        if result.is_err() {
-            let _ = db.exec("ROLLBACK", &[]);
-        }
-        result
+        commit(db, Some(self))
     }
 
     fn save(&self, db: &mut impl Db) -> Result<(), String> {
@@ -131,10 +134,11 @@ impl Row {
             accepted.bytes(key.as_bytes()).u64(*until as u64);
         }
         db.exec(
-            "INSERT OR REPLACE INTO scheduler VALUES(1,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO scheduler VALUES(1,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             &[
                 s.app.as_str().into(),
                 self.seq.to_string().into(),
+                self.encoding.into(),
                 self.digest.as_slice().into(),
                 s.revision.to_string().into(),
                 s.paused.into(),
@@ -142,75 +146,162 @@ impl Row {
                 s.active.map(encode_run).into(),
                 s.retry.into(),
                 s.missed.into(),
-                self.last.as_deref().into(),
                 accepted.finish().into(),
                 self.wake.into(),
                 self.started.into(),
                 s.through.into(),
+                self.last.map(|l| encode_run(l.run)).into(),
+                self.last.map(|l| l.answer.kind()).into(),
+                self.last.and_then(|l| l.answer.status()).into(),
+                self.last.map(|l| l.started).into(),
+                self.last.map(|l| l.finished).into(),
+                self.last.map(|l| l.failed).into(),
             ],
         )?;
         Ok(())
     }
 }
 
-fn optional(v: &Value) -> Result<Option<i64>, String> {
+#[derive(Debug)]
+pub(super) enum Fault {
+    Storage(String),
+    Invalid(String),
+}
+
+impl From<&str> for Fault {
+    fn from(reason: &str) -> Self {
+        Self::Invalid(reason.into())
+    }
+}
+
+fn optional(v: &Value) -> Result<Option<i64>, Fault> {
     match v {
-        Value::Integer(n) => Ok(Some(*n)),
+        Value::Integer(n) if *n >= 0 => Ok(Some(*n)),
         Value::Null => Ok(None),
         _ => Err(INVALID.into()),
     }
 }
 
-pub(super) fn load(db: &mut impl Db, tenant: &str, app: &str, name: &str) -> Result<Row, String> {
-    let rows = db.query(
-        "SELECT form,app,seq,digest,revision,paused,next_ms,active,retry_ms,
-        missed,last,accepted,wake_ms,started_ms,through_ms FROM scheduler WHERE id=1",
-        &[],
-    )?;
+fn flag(v: &Value) -> Result<bool, Fault> {
+    match v.as_i64() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(INVALID.into()),
+    }
+}
+
+fn last(fields: &[Value], revision: u64) -> Result<Option<Last>, Fault> {
+    if fields.iter().all(Value::is_null) {
+        return Ok(None);
+    }
+    let [run, kind, status, started, finished, failed] = fields else {
+        return Err(INVALID.into());
+    };
+    let run = decode_run(run.as_bytes().ok_or(INVALID)?).ok_or(INVALID)?;
+    let answer = match (kind.as_str(), optional(status)?) {
+        (Some("success" | "status"), Some(n)) => Answer::Status(n.try_into().map_err(|_| INVALID)?),
+        (Some("timeout"), None) => Answer::Timeout,
+        (Some("trap"), None) => Answer::Trap,
+        (Some("cut_off"), None) => Answer::CutOff,
+        _ => return Err(INVALID.into()),
+    };
+    let failed = flag(failed)?;
+    if run.revision > revision
+        || Some(answer.kind()) != kind.as_str()
+        || (failed && answer.kind() == "success")
+    {
+        return Err(INVALID.into());
+    }
+    Ok(Some(Last {
+        run,
+        answer,
+        failed,
+        started: optional(started)?.ok_or(INVALID)?,
+        finished: optional(finished)?.ok_or(INVALID)?,
+    }))
+}
+
+pub(super) fn load(db: &mut impl Db, tenant: &str, app: &str, name: &str) -> Result<Row, Fault> {
+    // Form 1 writes columns in order. Check the common header before
+    // decoding that layout, even if a later form dropped some columns.
+    let rows = db
+        .query("SELECT * FROM scheduler LIMIT 2", &[])
+        .map_err(Fault::Storage)?;
     let mut state = State::empty(tenant, app, name);
-    let Some(r) = rows.first() else {
+    if rows.is_empty() {
         return Ok(Row {
             seq: 0,
+            encoding: DIGEST_ENCODING,
             digest: Vec::new(),
             state,
             last: None,
             wake: None,
             started: None,
         });
-    };
-    check_form(&r[0])?;
-    if r[1].as_str() != Some(app) {
+    }
+    let [row] = rows.as_slice() else {
         return Err(INVALID.into());
+    };
+    let [id, form, r @ ..] = row.as_slice() else {
+        return Err(INVALID.into());
+    };
+    if form.as_i64() != Some(1) {
+        return Err("unknown scheduler form".into());
+    }
+    if id.as_i64() != Some(1) || r.len() != 20 {
+        return Err(INVALID.into());
+    }
+    if r[0].as_str() != Some(app) {
+        return Err("scheduler row belongs to another app".into());
     }
     let number = |v: &Value| {
         v.as_str()
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or(INVALID)
     };
-    let seq = number(&r[2])?;
+    let seq = number(&r[1])?;
+    let encoding = r[2].as_i64().ok_or(INVALID)?;
+    let digest = r[3].as_bytes().ok_or(INVALID)?.to_vec();
     state.revision = number(&r[4])?;
-    state.paused = r[5].as_i64().ok_or(INVALID)? != 0;
+    state.paused = flag(&r[5])?;
     state.next = optional(&r[6])?;
     if !r[7].is_null() {
         state.active = Some(decode_run(r[7].as_bytes().ok_or(INVALID)?).ok_or(INVALID)?);
     }
     state.retry = optional(&r[8])?;
-    state.missed = r[9].as_i64().ok_or(INVALID)?;
-    state.accepted = requests(r[11].as_bytes().ok_or(INVALID)?).ok_or(INVALID)?;
-    state.through = r[14].as_i64().ok_or(INVALID)?;
-    if state.revision > seq
+    state.missed = optional(&r[9])?.ok_or(INVALID)?;
+    state.accepted = requests(r[10].as_bytes().ok_or(INVALID)?).ok_or(INVALID)?;
+    let wake = optional(&r[11])?;
+    let started = optional(&r[12])?;
+    state.through = optional(&r[13])?.ok_or(INVALID)?;
+    let last = last(&r[14..], state.revision)?;
+    if seq == 0
+        || encoding <= 0
+        || !matches!(digest.len(), 0 | 32)
+        || state.revision > seq
+        || (!digest.is_empty() && state.revision == 0)
+        || ((state.paused || digest.is_empty()) && state.next.is_some())
         || state
             .active
             .is_some_and(|run| run.revision > state.revision)
+        || (state.active.is_some() && wake.is_none())
+        || (state.active.is_none()
+            && (started.is_some() || state.retry.is_some() || wake != state.wake_ms()))
+        || (state.needs_drain() && started.is_none())
+        || (state.retry.is_some() && (started.is_some() || wake != state.retry))
+        || started.is_some_and(|at| {
+            wake.is_none_or(|end| end <= at || end - at > i64::from(MAX_TIMEOUT_SECONDS) * 1000)
+        })
     {
         return Err(INVALID.into());
     }
     Ok(Row {
         seq,
-        digest: r[3].as_bytes().ok_or(INVALID)?.to_vec(),
+        encoding,
+        digest,
         state,
-        last: r[10].as_str().map(str::to_owned),
-        wake: optional(&r[12])?,
-        started: optional(&r[13])?,
+        last,
+        wake,
+        started,
     })
 }

@@ -1,6 +1,6 @@
 //! A node answers what a command asks through the bucket ([`crate::asks`]).
 use super::*;
-use crate::asks::{Answer, Ask, Call, Called, Carried, Terms};
+use crate::asks::{Answer, Ask, Call, Called, Carried, JobCall, Terms};
 use crate::cluster::sealing::NotOpened;
 use crate::sealed::{DataKey, ObjectName};
 
@@ -72,16 +72,28 @@ async fn answer(
     let called = match call {
         // Said by each node: whoever asks reads one.
         Some(Err(why)) => Some(Carried::Plain(Called::Failed(why))),
+        // A frontend-only or older service must leave the shared job claim
+        // available to a node that installed the scheduler for this app.
+        Some(Ok((Call::Job(_), under))) if inner.scheduler.is_none() => {
+            let called = Called::Failed("this service does not run scheduled jobs".into());
+            Some(match under {
+                Some(under) => sealed_answer(cluster, key, &called, &under),
+                None => Carried::Plain(called),
+            })
+        }
         Some(Ok((call, under))) if cluster.claim_ask(key).await? => {
-            let (run, map, op) = (&ask.run, &call.map, &call.op);
-            tracing::info!(
-                run,
-                map,
-                op,
-                "a command asks for a call to a map's operator"
-            );
+            let run = &ask.run;
+            match &call {
+                Call::Map { map, op, .. } => tracing::info!(
+                    run,
+                    map,
+                    op,
+                    "a command asks for a call to a map's operator"
+                ),
+                Call::Job(_) => tracing::info!(run, "a command asks for a scheduled job operation"),
+            }
             let called = match cluster.claimed_in_time(key, ask.within_ms).await? {
-                true => made(inner, &call).await,
+                true => made(inner, ask.deploy, &call).await,
                 false => Called::Failed("the request came too late to this node".into()),
             };
             Some(match under {
@@ -260,20 +272,36 @@ async fn settle(inner: &Arc<ServiceInner>, maps: &[String]) -> Result<(), String
     }
 }
 
-async fn made(inner: &Arc<ServiceInner>, call: &Call) -> Called {
-    if !OPS.contains(&call.op.as_str()) {
-        return Called::Failed(format!(
-            "this node knows no call {:?} of an operator",
-            call.op
-        ));
+async fn made(inner: &Arc<ServiceInner>, deploy: u64, call: &Call) -> Called {
+    let (map, op, body) = match call {
+        Call::Map { map, op, body } => (map, op, body),
+        Call::Job(job) => {
+            use super::scheduler::Operation;
+            let operation = match job {
+                JobCall::Show { name } => Operation::Show(name),
+                JobCall::Pause { name } => Operation::Pause(name),
+                JobCall::Resume { name } => Operation::Resume(name),
+                JobCall::Run { name, request_id } => Operation::Run { name, request_id },
+            };
+            let service = ActorService {
+                inner: Arc::clone(inner),
+            };
+            return match service.operate_jobs(deploy, operation).await {
+                Ok(answer) => Called::Answered(200, answer.to_string().into_bytes()),
+                Err(why) => Called::Failed(why),
+            };
+        }
+    };
+    if !OPS.contains(&op.as_str()) {
+        return Called::Failed(format!("this node knows no call {:?} of an operator", op));
     }
     let request = CallRequest {
         method: "POST".into(),
-        path: format!("{CALLS}{}", call.op),
+        path: format!("{CALLS}{op}"),
         headers: Vec::new(),
-        body: call.body.clone(),
+        body: body.clone(),
     };
-    let target = match inner.call_target(&inner.tenant, &format!("{OPERATOR}/{}", call.map)) {
+    let target = match inner.call_target(&inner.tenant, &format!("{OPERATOR}/{map}")) {
         Ok(target) => target,
         Err(e) => return Called::Failed(said(e)),
     };
@@ -300,5 +328,157 @@ fn said(e: CallError) -> String {
         CallError::Reentrant => "the operator is in this call already".into(),
         CallError::TooLarge => "the request or the answer is too large".into(),
         CallError::Timeout => "the operator did not answer in time".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+    use crate::guests;
+
+    fn scheduled_service(dir: &std::path::Path) -> ActorService {
+        let runtime = crate::test_runtime();
+        let scheduler = guests::build_guest("components/scheduler", "wasmkeep_scheduler");
+        let target = guests::build_guest("tests/guests/job-target", "job_target");
+        let mut manifest = crate::apps::Manifest::parse(&format!(
+            "wasmkeep-manifest 2\nclass worker {}\naccess worker internal\n",
+            "a".repeat(64)
+        ))
+        .unwrap();
+        manifest.jobs.insert(
+            "nightly".into(),
+            wasmkeep_sdk::jobs::Job {
+                cron: "0 0 1 1 *".into(),
+                timezone: "UTC".into(),
+                class: "worker".into(),
+                actor: "main".into(),
+                path: "/ok".into(),
+                attempts: 1,
+                timeout_seconds: 1,
+            },
+        );
+        let mut config = ActorConfig::new(dir);
+        config.no_alarms = true;
+        config.access.set("worker", crate::Access::Internal);
+        ActorService::with_scheduler(
+            runtime.clone(),
+            config,
+            vec![("worker".into(), guests::compile(&runtime, &target), target)],
+            Some((
+                guests::compile(&runtime, &scheduler),
+                scheduler,
+                super::super::scheduler::Version { seq: 7, manifest },
+            )),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_claimed_job_uses_the_requested_deploy_and_the_typed_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = scheduled_service(dir.path());
+        let wire = br#"{"run":"r1","deploy":6,"within_ms":20000,"call":{"job":{"op":"show","name":"nightly"}}}"#;
+        let ask = Ask::decode(wire).unwrap();
+        let Some(Carried::Plain(call)) = ask.call else {
+            panic!("plain job call");
+        };
+        // The node moved to 7 after this request was selected/claimed at 6.
+        assert_eq!(
+            made(&service.inner, ask.deploy, &call).await,
+            Called::Failed("deploy changed".into())
+        );
+        assert!(service.inner.mailboxes.addresses().is_empty());
+        let Called::Answered(200, body) = made(&service.inner, 7, &call).await else {
+            panic!("the typed operator did not answer");
+        };
+        let shown: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(shown["sequence"], 7);
+        assert_eq!(shown["job"]["name"], "nightly");
+        assert!(
+            service
+                .inner
+                .mailboxes
+                .addresses()
+                .iter()
+                .all(|a| a.class() == wasmkeep_sdk::jobs::SCHEDULER_CLASS)
+        );
+        service.shutdown(Duration::from_secs(3)).await;
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_node_leaves_the_job_claim_for_a_capable_node() {
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        use wasmkeep_cluster::state_root::StateRoot;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let root = StateRoot::new("", "default", "default");
+        let cluster = |id: &str| {
+            let mut config =
+                crate::ClusterConfig::over_one_client(id, "http://127.0.0.1:9", Arc::clone(&store));
+            config.sealing.on = false;
+            Cluster::new(&config, &root).unwrap()
+        };
+        let (front, worker) = (cluster("front-only"), cluster("job-worker"));
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let mut config = ActorConfig::new(dirs[0].path());
+        config.no_alarms = true;
+        config.deploy_seq = 7;
+        let unsupported = ActorService::new(crate::test_runtime(), config, Vec::new()).unwrap();
+        let supported = scheduled_service(dirs[1].path());
+        let key = crate::asks::key(&root, &wasmkeep_cluster::control::new_ordered_request_id());
+        let ask = Ask {
+            run: "mixed".into(),
+            deploy: 7,
+            within_ms: 60_000,
+            held: Vec::new(),
+            call: Some(Carried::Plain(Call::Job(JobCall::Show {
+                name: "nightly".into(),
+            }))),
+        };
+        store
+            .put(&key.clone().into(), ask.encode().into())
+            .await
+            .unwrap();
+        answer(&unsupported.inner, &front, &key).await.unwrap();
+        let claim = crate::asks::claim_key(&key);
+        assert!(
+            matches!(
+                store.head(&claim.clone().into()).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "a node without the scheduler must not claim the job"
+        );
+        let read = async |node: &str| {
+            let at = crate::asks::answer_key(&key, node);
+            let body = store.get(&at.into()).await.unwrap().bytes().await.unwrap();
+            Answer::decode(&body).unwrap()
+        };
+        assert_eq!(
+            read("front-only").await.called,
+            Some(Carried::Plain(Called::Failed(
+                "this service does not run scheduled jobs".into()
+            )))
+        );
+        assert!(unsupported.inner.mailboxes.addresses().is_empty());
+        answer(&supported.inner, &worker, &key).await.unwrap();
+        let claimed = store
+            .get(&claim.into())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&claimed[..], b"job-worker\n");
+        let Some(Carried::Plain(Called::Answered(200, body))) = read("job-worker").await.called
+        else {
+            panic!("the capable node must answer the same request");
+        };
+        let shown: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(shown["sequence"], 7);
+        assert_eq!(shown["job"]["name"], "nightly");
+        drop((front, worker));
+        unsupported.shutdown(Duration::from_secs(3)).await;
+        supported.shutdown(Duration::from_secs(3)).await;
     }
 }

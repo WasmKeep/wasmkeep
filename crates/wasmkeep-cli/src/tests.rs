@@ -3062,6 +3062,9 @@ fn every_cli_command_has_a_history_decision() {
         "app delete",
         "app format",
         "map repair",
+        "app jobs pause",
+        "app jobs resume",
+        "app jobs run",
         "backup restore",
     ];
     const EXCLUDED: &[&str] = &[
@@ -3086,6 +3089,8 @@ fn every_cli_command_has_a_history_decision() {
         "actor where",
         "actor list",
         "map check",
+        "app jobs list",
+        "app jobs show",
         "secrets list",
         "secrets new-key",
         "state status",
@@ -3121,4 +3126,65 @@ fn every_cli_command_has_a_history_decision() {
     let mut seen = Vec::new();
     visit(&super::Cli::command(), "", &mut seen);
     assert_eq!(seen.len(), WRITES.len() + EXCLUDED.len(), "{seen:?}");
+}
+
+#[test]
+fn jobs_commands_are_closed_and_manual_runs_require_an_explicit_id() {
+    use clap::Parser as _;
+    for args in [
+        vec!["jobs", "list", "--app", "acme/shop", "--json"],
+        vec!["jobs", "show", "--app", "acme/shop", "nightly"],
+        vec![
+            "jobs",
+            "pause",
+            "--app",
+            "acme/shop",
+            "nightly",
+            "--operator",
+            "Julien",
+        ],
+        vec!["jobs", "resume", "--app", "acme/shop", "nightly"],
+        vec![
+            "jobs",
+            "run",
+            "--app",
+            "acme/shop",
+            "nightly",
+            "--request-id",
+            "manual-é-17",
+        ],
+    ] {
+        let parsed = super::Cli::try_parse_from(
+            ["wasmkeep", "app"]
+                .into_iter()
+                .chain(args)
+                .chain(["--bucket", "s3://test"]),
+        );
+        assert!(parsed.is_ok(), "{parsed:?}");
+    }
+    for args in [
+        vec!["jobs", "run", "--app", "acme/shop", "nightly"],
+        vec![
+            "jobs",
+            "run",
+            "--app",
+            "acme/shop",
+            "nightly",
+            "--request-id",
+            "",
+        ],
+        vec!["jobs", "show", "--app", "acme/shop", "../nightly"],
+        vec!["jobs", "list", "--app", "acme/shop", "--allow-unrecorded"],
+        vec!["jobs", "apply", "--app", "acme/shop", "nightly"],
+    ] {
+        assert!(
+            super::Cli::try_parse_from(
+                ["wasmkeep", "app"]
+                    .into_iter()
+                    .chain(args)
+                    .chain(["--bucket", "s3://test"])
+            )
+            .is_err()
+        );
+    }
 }

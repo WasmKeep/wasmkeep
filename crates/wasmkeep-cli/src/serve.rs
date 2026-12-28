@@ -916,10 +916,11 @@ fn serve_on(
                 else {
                     return anyhow::Ok(None);
                 };
-                let Some(deployed) = stop.or(app_ref.version(&current.version)).await else {
+                let Some(deployed) = stop.or(app_ref.deployed_version(current)).await else {
                     return anyhow::Ok(None);
                 };
-                anyhow::Ok(Some((current, deployed?)))
+                let deployed = deployed?;
+                anyhow::Ok(Some((deployed.current, deployed.version)))
             })?
             else {
                 tracing::info!("shutting down");

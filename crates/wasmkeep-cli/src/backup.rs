@@ -1284,6 +1284,54 @@ async fn check_boundary(
     }
     Ok(())
 }
+
+/// Read the fence from a verified scheduler database. Never inspect an
+/// app class for a table of this name.
+pub fn scheduler_sequence(
+    database: &std::path::Path,
+    verified: &wasmkeep_storage::readonly::Verification,
+    app: &str,
+) -> anyhow::Result<u64> {
+    use wasmkeep_storage::{SqlValue, readonly};
+    // The host can record the new deploy before the guest saves its row.
+    let host = readonly::backup_deploy_seq(database)?
+        .map(|s| s.parse::<u64>())
+        .transpose()
+        .context("invalid scheduler deploy sequence")?
+        .unwrap_or(0);
+    // A deletion leaves only host tables, including its deploy fence.
+    if verified.tables.is_empty() {
+        return Ok(host);
+    }
+    let rows = readonly::query(database, "SELECT id,form,app,seq FROM scheduler LIMIT 2")
+        .context("cannot check scheduler row")?;
+    let seq = match rows.values.as_slice() {
+        [] => return Ok(host),
+        [row] => match row.as_slice() {
+            [
+                SqlValue::Integer(1),
+                SqlValue::Integer(1),
+                SqlValue::Text(owner),
+                SqlValue::Text(seq),
+            ] if owner == app => seq,
+            _ => bail!("invalid scheduler form or wrong app. Choose a matching backup."),
+        },
+        _ => bail!("invalid scheduler row. Choose a matching backup."),
+    };
+    let seq = seq.parse::<u64>().context("invalid scheduler sequence")?;
+    ensure!(seq > 0, "invalid scheduler sequence");
+    Ok(seq.max(host))
+}
+
+/// A restore must not put the scheduler ahead of the version it will see.
+pub fn check_scheduler_sequence(required: u64, deploy: u64) -> anyhow::Result<()> {
+    ensure!(
+        required <= deploy,
+        "Scheduler sequence {required} exceeds deploy {deploy}. Choose a matching backup or a newer deploy."
+    );
+    Ok(())
+}
+
 async fn replay(
     reading: &Reading,
     dest: &Store,
@@ -1323,6 +1371,18 @@ async fn replay(
             && result.raw_checksum == number(actor, "checksum")?,
         "replay differs from recorded head/checksum"
     );
+    if let Some(app) = &reading.restoring {
+        let address = reading::Address::of(prefix)?;
+        if address.app == *app && address.class == wasmkeep_server::apps::jobs::SCHEDULER_CLASS {
+            let (_, name) = app.split_once('/').context("invalid app")?;
+            let seq =
+                scheduler_sequence(&tmp.path().join("verified.db"), &result.verification, name)
+                    .with_context(|| format!("checking {prefix}"))?;
+            reading
+                .job_sequence
+                .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let (alarm, indexed) =
         wasmkeep_storage::readonly::backup_alarm(&tmp.path().join("verified.db"))?;
     ensure!(

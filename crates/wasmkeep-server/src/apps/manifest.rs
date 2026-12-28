@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{ROOTED_TOKEN, Writes, limits};
 use crate::access::AccessRules;
@@ -266,10 +267,22 @@ impl std::fmt::Debug for Changes {
     }
 }
 
+/// One selected deploy and the version loaded from its immutable directory.
+#[derive(Clone, Debug)]
+pub struct DeployedVersion {
+    /// The selected pointer; loading never rereads `current`.
+    pub current: Current,
+    /// The data belonging to `current.version`.
+    pub version: Version,
+}
+
 /// What a node runs for one version (ADR 0013). Its `Debug` shows names
 /// and sizes, never a configuration value.
 #[derive(Clone)]
 pub struct Version {
+    /// The exact manifest used to load this version, including embedded zone rules.
+    /// Shared by clones and deliberately omitted from `Debug`.
+    pub manifest: Arc<Manifest>,
     /// Verified static assets of this version.
     pub assets: Option<crate::assets::Deployed>,
     /// Each class's component bytes.
@@ -1188,9 +1201,8 @@ impl Manifest {
                     manifest.assets = Some(d.into());
                 }
                 (Some("previous"), Some(v), None, None) => manifest.previous = Some(v.to_owned()),
-                // `_front` is never a class (no class of that name ever
-                // linked, in any format): it names the front.
-                (Some("class"), Some(n), Some(d), None) if n != FRONT => {
+                // Only app classes can supply components.
+                (Some("class"), Some(n), Some(d), None) if wasmkeep_runtime::is_identifier(n) => {
                     manifest.classes.insert(n.to_owned(), d.to_owned());
                 }
                 // At most one front, named `main`.

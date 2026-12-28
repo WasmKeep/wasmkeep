@@ -3,7 +3,7 @@ use super::app_delete::{app_node_following, app_ref};
 use super::*;
 use wasmkeep_cluster::control::{self, Keys as _};
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
-use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried, Terms};
+use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried, JobCall, Terms};
 
 /// Files the request, and gives what these nodes answer.
 async fn answers(
@@ -55,12 +55,12 @@ async fn every_node_answers_a_command_and_one_makes_its_call() {
 
     let keys = ObjectStoreBucket::new(Arc::clone(&store), String::new());
     let root = wasmkeep_server::StateRoot::new("", "default", "shop");
-    let ask = async |deploy: u64, within_ms: u64, op: &str| -> Vec<Option<Called>> {
-        let call = Call {
-            map: "users".into(),
-            op: op.into(),
-            body: b"hello".to_vec(),
-        };
+    let map = |op: &str| Call::Map {
+        map: "users".into(),
+        op: op.into(),
+        body: b"hello".to_vec(),
+    };
+    let ask = async |deploy: u64, within_ms: u64, call: Call| -> Vec<Option<Called>> {
         let ask = Ask {
             run: "test".into(),
             deploy,
@@ -92,19 +92,40 @@ async fn every_node_answers_a_command_and_one_makes_its_call() {
         first
     };
     // The operator's answer, whatever it is: this one is no operator.
-    let called = the_call(ask(deploy, 60_000, "check").await);
+    let called = the_call(ask(deploy, 60_000, map("check")).await);
     assert!(matches!(called, Called::Answered(..)), "{called:?}");
-    let Called::Failed(why) = the_call(ask(deploy, 60_000, "clear-aside").await) else {
+    let Called::Failed(why) = the_call(ask(deploy, 60_000, map("clear-aside")).await) else {
         panic!("it was made");
     };
     assert!(why.contains("knows no call \"clear-aside\""), "{why}");
-    let Called::Failed(why) = the_call(ask(deploy, 0, "check").await) else {
+    let Called::Failed(why) = the_call(ask(deploy, 0, map("check")).await) else {
         panic!("it was made late");
     };
     assert!(why.contains("too late"), "{why}");
-    for other in [deploy - 1, deploy + 1] {
-        assert_eq!(ask(other, 60_000, "check").await, [None, None]);
+    let job = || {
+        Call::Job(JobCall::Show {
+            name: "nightly".into(),
+        })
+    };
+    for within in [0, 60_000] {
+        let unsupported = Some(Called::Failed(
+            "this service does not run scheduled jobs".into(),
+        ));
+        assert_eq!(
+            ask(deploy, within, job()).await,
+            [unsupported.clone(), unsupported]
+        );
     }
+    for other in [deploy - 1, deploy + 1] {
+        assert_eq!(ask(other, 60_000, map("check")).await, [None, None]);
+        assert_eq!(ask(other, 60_000, job()).await, [None, None]);
+    }
+    assert!(
+        keys.list_keys(&asks::folder(&root))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A node says that nothing of before a hold runs on it only once that is so: an event
@@ -232,7 +253,7 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
     let keys = ObjectStoreBucket::new(Arc::clone(&store), String::new());
     let at = wasmkeep_server::StateRoot::new("", "default", "shop");
     let row = "alice@example.org";
-    let call = || Call {
+    let call = || Call::Map {
         map: "users".into(),
         op: "check".into(),
         body: row.into(),
@@ -305,8 +326,8 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
         assert!(why.contains("run the command again"), "{why}");
     }
 
-    let made = async |of: &str| {
-        let sealed = asker.carry(of, call(), terms).await.unwrap();
+    let made = async |of: &str, call: Call| {
+        let sealed = asker.carry(of, call, terms).await.unwrap();
         assert!(matches!(sealed, Carried::Sealed(_)));
         let called = ask(of, sealed.clone(), true).await;
         let nodes = ["node-a", "node-b"].into_iter().zip(called);
@@ -316,8 +337,26 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
         assert!(matches!(called, Carried::Sealed(_)), "{called:?}");
         asker.read(of, node, &sealed, called).await
     };
-    let said = made(&key()).await;
+    let said = made(&key(), call()).await;
     assert!(matches!(said, Called::Answered(..)), "{said:?}");
+    // The same envelope carries a manual id; a disabled service answers through
+    // the same sealed path without interpreting it as a map or actor call.
+    let job = Call::Job(JobCall::Run {
+        name: "nightly".into(),
+        request_id: row.into(),
+    });
+    let job_key = key();
+    let carried = asker.carry(&job_key, job, terms).await.unwrap();
+    let replies = ask(&job_key, carried.clone(), true).await;
+    for (node, reply) in ["node-a", "node-b"].into_iter().zip(replies) {
+        let Some(reply @ Carried::Sealed(_)) = reply else {
+            panic!("unsupported must be sealed");
+        };
+        assert_eq!(
+            asker.read(&job_key, node, &carried, reply).await,
+            Called::Failed("this service does not run scheduled jobs".into())
+        );
+    }
     // One that was sealed for another deploy, and one that is put back later than its id
     // says: neither is made, though each opens.
     let changed = key();
@@ -358,5 +397,5 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
         };
         assert!(why.contains("rotated since"), "{why}");
     }
-    assert!(matches!(made(&key()).await, Called::Answered(..)));
+    assert!(matches!(made(&key(), call()).await, Called::Answered(..)));
 }

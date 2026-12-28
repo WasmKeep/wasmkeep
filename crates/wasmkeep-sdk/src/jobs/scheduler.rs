@@ -6,11 +6,11 @@ use crate::{Value, actors, http, json, wire};
 use sha2::{Digest, Sha256};
 
 mod store;
-use store::{Row, init, load};
+use store::{Fault, Row, init, load};
 #[cfg(test)]
 pub(super) mod model;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answer {
     Status(u16),
     Timeout,
@@ -18,7 +18,53 @@ enum Answer {
     CutOff,
 }
 
+impl Answer {
+    fn status(self) -> Option<u16> {
+        if let Self::Status(n) = self {
+            Some(n)
+        } else {
+            None
+        }
+    }
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Status(200..=299) => "success",
+            Self::Status(_) => "status",
+            Self::Trap => "trap",
+            Self::Timeout => "timeout",
+            Self::CutOff => "cut_off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Last {
+    run: Run,
+    answer: Answer,
+    started: i64,
+    finished: i64,
+    failed: bool,
+}
+
+impl Last {
+    fn show(self, name: &str) -> String {
+        format!(
+            r#"{{"run":{},"revision":{},"kind":"{}","status":{},"started_ms":{},"finished_ms":{},"failed":{}}}"#,
+            payload(name, self.run),
+            self.run.revision,
+            self.answer.kind(),
+            time(self.answer.status().map(i64::from)),
+            self.started,
+            self.finished,
+            self.failed
+        )
+    }
+}
+
 trait Env: Db {
+    fn alarm(&self) -> Option<i64>;
+    fn warn(&mut self, message: &str);
     fn now(&self) -> i64;
     fn arm(&mut self, at: Option<i64>) -> Result<(), String>;
     fn current(&self) -> Option<String>;
@@ -38,6 +84,7 @@ struct Current {
     app: String,
     seq: u64,
     job: Option<Job>,
+    encoding: i64,
     digest: Vec<u8>,
     schedule: Option<Schedule>,
 }
@@ -58,6 +105,7 @@ impl Current {
                 app,
                 seq,
                 job: None,
+                encoding: DIGEST_ENCODING,
                 digest: Vec::new(),
                 schedule: None,
             });
@@ -81,6 +129,7 @@ impl Current {
             app,
             seq,
             job: Some(job),
+            encoding: DIGEST_ENCODING,
             digest,
             schedule: Some(schedule),
         })
@@ -88,41 +137,86 @@ impl Current {
 }
 
 impl Row {
-    fn follow(mut self, current: Current, now: i64, drained: bool) -> Result<Self, String> {
-        if self.state.app != current.app || current.seq < self.seq {
-            return Err("older or foreign deploy".into());
+    fn finish(mut self, run: Run, started: i64, end: i64, answer: Answer) -> Self {
+        let draining = self.state.needs_drain();
+        let event = if draining {
+            Event::Drained(run)
+        } else {
+            Event::Reply {
+                run,
+                status: answer.status(),
+            }
+        };
+        let (state, outcome) = self.state.step(end, event);
+        self.state = state;
+        self.last = Some(Last {
+            run,
+            answer,
+            started,
+            finished: end,
+            failed: draining || matches!(outcome, Action::Failed(_)),
+        });
+        self.started = None;
+        self.wake = self.state.wake_ms();
+        self
+    }
+
+    // While started is set, wake is the deadline saved by that attempt.
+    // Keep it even when the next definition has a different timeout.
+    fn follow(mut self, current: Current, now: i64) -> Result<(Self, bool), Fault> {
+        if current.seq < self.seq {
+            return Err(Fault::Invalid(format!(
+                "Scheduler sequence {} exceeds deploy {}",
+                self.seq, current.seq
+            )));
         }
+        let mut dirty = self.seq != current.seq || self.encoding != current.encoding;
+        let same_sequence = self.seq == current.seq;
+        if same_sequence
+            && self.encoding != current.encoding
+            && self.digest.is_empty() == current.digest.is_empty()
+        {
+            // A sequence names one immutable version. Only its encoding changed.
+            self.digest.clone_from(&current.digest);
+        }
+        self.encoding = current.encoding;
         if self.digest != current.digest {
-            if self.seq == current.seq {
+            if same_sequence {
                 return Err("different definition at the same sequence".into());
             }
             self.digest = current.digest;
-            let change = Event::Change {
-                revision: current.seq,
-                schedule: current.schedule,
-            };
-            self.state = self.state.step(now, change).0;
-            self.wake = self.state.wake_ms();
-            if self.state.active().is_none() {
-                self.started = None;
+            self.state = self
+                .state
+                .step(
+                    now,
+                    Event::Change {
+                        revision: current.seq,
+                        schedule: current.schedule,
+                    },
+                )
+                .0;
+            if self.started.is_none() {
+                if let Some(run) = self.state.active() {
+                    self.state = self.state.step(now, Event::Drained(run)).0;
+                }
+                self.wake = self.state.wake_ms();
             }
         } else {
             self.state.schedule = current.schedule;
         }
         self.seq = current.seq;
         if let Some(run) = self.state.active() {
-            if self.state.needs_drain() {
-                // An accepted manual run with no start never left this actor.
-                if drained || self.started.is_none() {
-                    self.state = self.state.step(now, Event::Drained(run)).0;
-                    self.started = None;
-                    self.wake = self.state.wake_ms();
-                }
-            } else if current.job.is_none_or(|job| run.attempt > job.attempts) {
+            if !self.state.needs_drain() && current.job.is_none_or(|j| run.attempt > j.attempts) {
                 return Err("invalid active run".into());
             }
+            if let (Some(start), Some(deadline)) = (self.started, self.wake)
+                && now >= deadline
+            {
+                self = self.finish(run, start, deadline, Answer::Timeout);
+                dirty = true;
+            }
         }
-        Ok(self)
+        Ok((self, dirty))
     }
 }
 
@@ -138,7 +232,7 @@ fn control(
         return Err("only run takes a request id".into());
     }
     let event = match verb {
-        "apply" | "apply-drained" | "show" => None,
+        "apply" | "show" => None,
         "pause" => Some(Event::Pause),
         "resume" => Some(Event::Resume),
         "run" => Some(Event::Manual {
@@ -152,23 +246,21 @@ fn control(
     if expected != current.seq.to_string() {
         return Err("deploy changed".into());
     }
-    let old = load(db, tenant, &current.app, name)?;
-    let apply = matches!(verb, "apply" | "apply-drained");
-    let mut save = apply || old.seq != current.seq;
     let job = current.job.clone();
     let now = db.now();
-    let mut row = old.follow(current, now, verb == "apply-drained")?;
+    let (mut row, mut save) = load(db, tenant, &current.app, name)
+        .and_then(|row| row.follow(current, now))
+        .map_err(|e| match e {
+            Fault::Invalid(reason) => recovery(name, &reason),
+            Fault::Storage(e) => e,
+        })?;
     let answer = match (job, event) {
-        (Some(_), _) if row.state.needs_drain() => {
-            Err("drain the previous target before starting this job".into())
+        _ if verb == "apply" => {
+            save |= db.alarm() != row.wake;
+            Ok("{}".into())
         }
-        _ if apply => Ok("{}".into()),
         (None, _) => Err("missing job".into()),
-        (Some(job), None) => Ok(format!(
-            r#"{{"sequence":{},"job":{}}}"#,
-            row.seq,
-            row.show(&job)
-        )),
+        (Some(job), None) => Ok(row.operator_answer(&job, now, false)),
         (Some(job), Some(event)) => {
             let (state, action) = row.state.step(now, event);
             row.state = state;
@@ -176,7 +268,7 @@ fn control(
                 Action::Refused => {
                     Err("job paused or busy, invalid request id, or request window full".into())
                 }
-                Action::Duplicate => Ok(r#"{"duplicate":true}"#.into()),
+                Action::Duplicate => Ok(row.operator_answer(&job, now, true)),
                 _ => {
                     save = true;
                     // Accept now. Only the alarm calls the target.
@@ -185,7 +277,7 @@ fn control(
                     } else if row.state.active().is_none() {
                         row.wake = row.state.wake_ms();
                     }
-                    Ok(row.show(&job))
+                    Ok(row.operator_answer(&job, now, false))
                 }
             }
         }
@@ -218,7 +310,20 @@ fn payload(name: &str, run: Run) -> String {
 }
 
 impl Row {
-    fn show(&self, job: &Job) -> String {
+    fn operator_answer(&self, job: &Job, now: i64, duplicate: bool) -> String {
+        let duplicate = if duplicate {
+            r#","duplicate":true"#
+        } else {
+            ""
+        };
+        format!(
+            r#"{{"sequence":{},"job":{}{duplicate}}}"#,
+            self.seq,
+            self.show(job, now)
+        )
+    }
+
+    fn show(&self, job: &Job, now: i64) -> String {
         let s = &self.state;
         let active = s
             .active
@@ -227,6 +332,7 @@ impl Row {
             concat!(
                 r#"{{"name":{},"cron":{},"timezone":{},"class":{},"actor":{},"path":{},"#,
                 r#""attempts":{},"timeout_seconds":{},"revision":{},"paused":{},"next_ms":{},"wake_ms":{},"#,
+                r#""through_ms":{},"clock_ahead":{},"clock_repair":{},"draining":{},"#,
                 r#""active":{},"started_ms":{},"retry_ms":{},"missed":{},"last":{}}}"#
             ),
             quote(&s.job),
@@ -241,11 +347,20 @@ impl Row {
             s.paused,
             time(s.next),
             time(self.wake),
+            s.through,
+            s.through > now,
+            if s.through > now {
+                r#""Check the clock, then resume.""#
+            } else {
+                "null"
+            },
+            s.needs_drain(),
             active,
             time(self.started),
             time(s.retry),
             s.missed,
-            self.last.as_deref().unwrap_or("null")
+            self.last
+                .map_or_else(|| "null".into(), |last| last.show(&s.job))
         )
     }
 }
@@ -254,66 +369,57 @@ fn fire(db: &mut impl Env, tenant: &str, name: &str) -> Result<(), String> {
     let current = Current::read(db)?;
     let now = db.now();
     let job = current.job.clone();
-    let mut row = load(db, tenant, &current.app, name)?.follow(current, now, false)?;
+    let (mut row, _) =
+        match load(db, tenant, &current.app, name).and_then(|row| row.follow(current, now)) {
+            Ok(row) => row,
+            Err(Fault::Storage(e)) => return Err(e),
+            Err(Fault::Invalid(reason)) => {
+                // The host hides the delivered alarm. Clear it durably
+                // before logging. Leave the row for inspection.
+                store::commit(db, None)?;
+                db.warn(&recovery(name, &reason));
+                return Ok(());
+            }
+        };
     let Some(job) = job.filter(|_| row.wake.is_some_and(|at| at <= now)) else {
         return row.commit(db);
     };
-    let unanswered = row.started.is_some() && row.state.retry.is_none();
     let (state, action) = row.state.step(now, Event::Recover);
     row.state = state;
     let Action::Dispatch(run) = action else {
         row.wake = row.state.wake_ms();
         return row.commit(db);
     };
-    let started = *row.started.get_or_insert(now);
+    // No unanswered attempt is dispatched again. It waits for its
+    // deadline in follow, then retries with a new attempt number.
+    row.started = Some(now);
     row.wake = Some(now.saturating_add(i64::from(job.timeout_seconds) * 1000));
     row.commit(db)?;
-    let Some(answer) = db.post(row.seq, name, run, &job)? else {
-        // A deploy won the race with this call. It spent no attempt.
-        // A previous delivery of this attempt may still need a drain.
-        return row
-            .follow(Current::read(db)?, db.now(), !unanswered)?
-            .commit(db);
-    };
-    let end = db.now();
-    let status = if let Answer::Status(n) = answer {
-        Some(n)
+    let answer = db.post(row.seq, name, run, &job)?;
+    if let Some(answer) = answer {
+        row = row.finish(run, now, db.now(), answer);
     } else {
-        None
-    };
-    let (state, outcome) = row.state.step(end, Event::Reply { run, status });
-    row.state = state;
-    let kind = match (outcome, answer) {
-        (Action::Done(_), _) => "success",
-        (_, Answer::Status(_)) => "status",
-        (_, Answer::Trap) => "trap",
-        (_, Answer::Timeout) => "timeout",
-        (_, Answer::CutOff) => "cut_off",
-    };
-    row.last = Some(format!(
-        r#"{{"run":{},"revision":{},"kind":"{}","status":{},"started_ms":{},"finished_ms":{}}}"#,
-        payload(name, run),
-        run.revision,
-        kind,
-        time(status.map(i64::from)),
-        started,
-        end
-    ));
-    if row.state.active().is_none() {
+        // Save the refusal before the next host lookup. A node that
+        // refused the call can also withhold its view.
         row.started = None;
+        row.wake = Some(db.now().saturating_add(1000));
+        row.commit(db)?;
     }
-    row.wake = row.state.wake_ms();
-    // A deploy can land while the target runs. Save its answer but
-    // never arm a retry for a definition the host has withdrawn.
     if let Ok(current) = Current::read(db)
+        && current.app == row.state.app
         && current.seq > row.seq
     {
-        row = row.follow(current, end, false)?;
+        row = row
+            .follow(current, db.now())
+            .map_err(|_| "invalid new deploy")?
+            .0;
+    } else if answer.is_none() {
+        return Ok(());
     }
     row.commit(db)
 }
 
-// The host strips a guest's caller header. No class name may begin
+// The host strips a guest's caller header. No app class may begin
 // with an underscore. Check the complete address, including the tenant.
 fn allowed(tenant: &str, caller: &str) -> bool {
     caller == format!("{tenant}/_command/main")
@@ -325,7 +431,7 @@ impl crate::Actor for Scheduler {
     fn on_init() -> Result<(), String> {
         let me = actors::self_address();
         if me.class != SCHEDULER_CLASS || !identifier(&me.name) {
-            return Err("expected wk-jobs/<job name>".into());
+            return Err("expected _jobs/<job name>".into());
         }
         init(&mut Host)
     }
@@ -359,6 +465,12 @@ impl http::Guest for Scheduler {
 }
 
 impl Env for Host {
+    fn alarm(&self) -> Option<i64> {
+        crate::alarms::get_alarm().map(|at| at as i64)
+    }
+    fn warn(&mut self, message: &str) {
+        eprintln!("{message}");
+    }
     fn now(&self) -> i64 {
         crate::now_ms() as i64
     }

@@ -36,8 +36,12 @@ impl http::Guest for Target {
             .unwrap();
         assert_eq!(
             request.headers().get("x-wasmkeep-caller"),
-            [format!("default/wk-jobs/{name}").into_bytes()]
+            [format!("default/_jobs/{name}").into_bytes()]
         );
+        assert!(matches!(
+            wasmkeep_sdk::caller(&request),
+            wasmkeep_sdk::Caller::Actor(a) if a.class == "_jobs" && a.name == name
+        ));
         storage::exec_durable("INSERT INTO calls VALUES (?)", &[text.into()]).unwrap();
         match path.as_str() {
             "/wait" => std::thread::sleep(std::time::Duration::from_millis(700)),

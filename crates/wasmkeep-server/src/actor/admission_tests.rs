@@ -1296,7 +1296,7 @@ async fn a_host_call_limit_under_the_hosts_own_limits_is_refused() {
 
 /// Log lines written while a [`capture_logs`] guard lives.
 #[derive(Clone, Default)]
-struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Logs {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -1310,7 +1310,7 @@ impl std::io::Write for Logs {
 
 impl Logs {
     /// The lines that contain `message`.
-    fn lines(&self, message: &str) -> Vec<String> {
+    pub(super) fn lines(&self, message: &str) -> Vec<String> {
         String::from_utf8_lossy(&self.0.lock().unwrap())
             .lines()
             .filter(|l| l.contains(message))
@@ -1321,7 +1321,7 @@ impl Logs {
 
 /// Captures this thread's lines at INFO and above (a current-thread
 /// runtime's tasks included) until the guard drops.
-fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
     let logs = Logs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()

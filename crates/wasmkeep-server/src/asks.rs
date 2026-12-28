@@ -75,7 +75,7 @@ pub struct Ask {
     /// The maps that must be held where a node says that it has settled
     /// ([`Answer::settled`]): `CLASS/MAP`.
     pub held: Vec<String>,
-    /// A call to the operator of a map.
+    /// A call to a platform operator.
     pub call: Option<Carried<Call>>,
 }
 
@@ -88,15 +88,49 @@ pub enum Carried<T> {
     Sealed(Vec<u8>),
 }
 
-/// A call to `operator/<map>` (`crates/wasmkeep-sdk/src/shard/operator-vectors.txt`).
+/// A platform call. Map calls keep their original wire fields; job calls use
+/// a distinct closed payload that older map readers cannot read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Call {
-    /// The map's name.
-    pub map: String,
-    /// `check` or `repair`. A node refuses what it does not know.
-    pub op: String,
-    /// The call's body.
-    pub body: Vec<u8>,
+pub enum Call {
+    /// A call to `operator/<map>` (the SDK's shard operator protocol).
+    Map {
+        /// The map's name.
+        map: String,
+        /// `check` or `repair`. A node refuses what it does not know.
+        op: String,
+        /// The call's body.
+        body: Vec<u8>,
+    },
+    /// One named job operation; listing is bounded fanout by the command.
+    Job(JobCall),
+}
+
+/// The only scheduled-job operations carried through the bucket. There is no
+/// caller, actor address, custom path, or whole-list operation in this wire type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobCall {
+    /// Read one job.
+    Show {
+        /// The manifest's job name.
+        name: String,
+    },
+    /// Pause one job.
+    Pause {
+        /// The manifest's job name.
+        name: String,
+    },
+    /// Resume one job.
+    Resume {
+        /// The manifest's job name.
+        name: String,
+    },
+    /// Start one manual run with its deduplication id.
+    Run {
+        /// The manifest's job name.
+        name: String,
+        /// The operator-provided id, validated before mailbox admission.
+        request_id: String,
+    },
 }
 
 /// What a node answers.
@@ -139,7 +173,8 @@ impl Ask {
         ask.to_string().into_bytes()
     }
 
-    /// `None`: it is not one that this version reads. What a later one adds is ignored.
+    /// `None`: it is not one that this version reads. Unknown envelope fields
+    /// are ignored; the job call payload itself is closed.
     pub fn decode(body: &[u8]) -> Option<Self> {
         let v: Value = serde_json::from_slice(body).ok()?;
         let held = match v.get("held") {
@@ -149,6 +184,7 @@ impl Ask {
         let call = match v.get("call") {
             None => None,
             Some(call) => Some(match call.get("sealed") {
+                Some(_) if call.get("job").is_some() => return None,
                 Some(object) => Carried::Sealed(unhex(object.as_str()?)?),
                 None => Carried::Plain(Call::of_json(call)?),
             }),
@@ -165,15 +201,57 @@ impl Ask {
 
 impl Call {
     fn to_json(&self) -> Value {
-        json!({"map": self.map, "op": self.op, "body": hex(&self.body)})
+        match self {
+            Self::Map { map, op, body } => json!({"map": map, "op": op, "body": hex(body)}),
+            Self::Job(job) => json!({"job": job.to_json()}),
+        }
     }
 
     fn of_json(v: &Value) -> Option<Self> {
-        Some(Self {
+        if let Some(job) = v.get("job") {
+            // The only outer additions are the existing sealed request terms.
+            // In particular, a job can never also be a map or a sealed wrapper.
+            if v.as_object()?
+                .keys()
+                .any(|key| !matches!(key.as_str(), "job" | "deploy" | "within_ms"))
+            {
+                return None;
+            }
+            return JobCall::of_json(job).map(Self::Job);
+        }
+        Some(Self::Map {
             map: text(&v["map"])?,
             op: text(&v["op"])?,
             body: unhex(v["body"].as_str()?)?,
         })
+    }
+}
+
+impl JobCall {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Show { name } => json!({"op":"show", "name":name}),
+            Self::Pause { name } => json!({"op":"pause", "name":name}),
+            Self::Resume { name } => json!({"op":"resume", "name":name}),
+            Self::Run { name, request_id } => {
+                json!({"op":"run", "name":name, "request_id":request_id})
+            }
+        }
+    }
+
+    fn of_json(v: &Value) -> Option<Self> {
+        let fields = v.as_object()?.len();
+        let name = text(&v["name"])?;
+        match v["op"].as_str()? {
+            "show" if fields == 2 => Some(Self::Show { name }),
+            "pause" if fields == 2 => Some(Self::Pause { name }),
+            "resume" if fields == 2 => Some(Self::Resume { name }),
+            "run" if fields == 3 => Some(Self::Run {
+                name,
+                request_id: text(&v["request_id"])?,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -649,19 +727,57 @@ mod tests {
     }
 
     #[test]
+    fn jobs_have_a_closed_wire_that_old_map_readers_do_not_read() {
+        let calls = [
+            json!({"job":{"op":"show","name":"nightly"}}),
+            json!({"job":{"op":"pause","name":"nightly"}}),
+            json!({"job":{"op":"resume","name":"nightly"}}),
+            json!({"job":{"op":"run","name":"nightly","request_id":"manual-é-17"}}),
+        ];
+        // These are exactly the fields required by the old map decoder.
+        let old_map_reads = |v: &Value| {
+            text(&v["map"])
+                .zip(text(&v["op"]))
+                .zip(v["body"].as_str().and_then(unhex))
+                .is_some()
+        };
+        for call in calls {
+            assert!(!old_map_reads(&call));
+            let wire = json!({"run":"r1","deploy":7,"within_ms":20000,"call":call});
+            let body = wire.to_string().into_bytes();
+            let decoded = Ask::decode(&body).expect("the job wire must be readable");
+            assert_eq!(decoded.encode(), body);
+            assert_eq!(carries(&body), Carries::InTheClear);
+        }
+        for call in [
+            json!({"job":{"op":"list","name":"nightly"}}),
+            json!({"job":{"op":"run","name":"nightly"}}),
+            json!({"job":{"op":"show","name":"nightly","request_id":"extra"}}),
+            json!({"job":{"op":"show","name":"nightly","path":"/custom"}}),
+            json!({"job":{"op":"show","name":"nightly"},"map":"users","op":"check","body":""}),
+            json!({"job":{"op":"show","name":"nightly"},"sealed":"00ff"}),
+            json!({"job":{"op":"show","name":"nightly"},"caller":"command"}),
+        ] {
+            let wire = json!({"run":"r1","deploy":7,"within_ms":20000,"call":call});
+            assert!(Ask::decode(wire.to_string().as_bytes()).is_none(), "{wire}");
+        }
+    }
+
+    #[test]
     fn the_objects_are_what_another_version_reads() {
         let ask = Ask {
             run: "r1".into(),
             deploy: 7,
             within_ms: 20_000,
             held: vec!["kv/users".into()],
-            call: Some(Carried::Plain(Call {
+            call: Some(Carried::Plain(Call::Map {
                 map: "users".into(),
                 op: "check".into(),
                 body: vec![0, 255],
             })),
         };
         let text = r#"{"call":{"body":"00ff","map":"users","op":"check"},"deploy":7,"held":["kv/users"],"later":1,"run":"r1","within_ms":20000}"#;
+        assert_eq!(ask.encode(), text.replace(",\"later\":1", "").as_bytes());
         assert_eq!(Ask::decode(text.as_bytes()), Some(ask.clone()));
         assert_eq!(Ask::decode(&ask.encode()), Some(ask.clone()));
         let sealed = Ask {

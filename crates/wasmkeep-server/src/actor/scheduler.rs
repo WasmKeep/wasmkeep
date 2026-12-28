@@ -2,6 +2,12 @@
 use super::*;
 use wasmkeep_sdk::jobs::{self, SCHEDULER_CLASS};
 
+mod reconcile;
+pub(super) use reconcile::Reconciler;
+// The bucket adapter uses this entry point; production still installs no scheduler.
+mod operator;
+pub(in crate::actor) use operator::Operation;
+
 pub(super) struct Version {
     pub seq: u64,
     pub manifest: crate::apps::Manifest,
@@ -46,12 +52,13 @@ impl ServiceInner {
     }
 }
 
-// No command or follower starts this pass in a running node yet.
-#[cfg(test)]
+// Production services still install no scheduler. The isolated service
+// can opt into reconciliation through the same bounded command pass.
 mod commands {
     use super::*;
     use futures_util::{StreamExt, stream};
-    use serde_json::{Value as Json, json};
+    use serde_json::Value as Json;
+    use serde_json::json;
     use std::collections::BTreeMap;
 
     const PARALLEL: usize = 16;
@@ -80,7 +87,7 @@ mod commands {
                     &Arc::from([]),
                     target,
                     request,
-                    Duration::from_secs(8),
+                    Duration::from_secs(35),
                     &BodyBudget::one(),
                 )
                 .await
@@ -96,12 +103,12 @@ mod commands {
             version: &Version,
             op: &str,
         ) -> BTreeMap<String, Result<Json, String>> {
-            stream::iter(version.manifest.jobs.keys())
-                .map(|name| async move {
-                    (
-                        name.clone(),
-                        self.job_command(version.seq, name, op, &[]).await,
-                    )
+            let names: Vec<_> = version.manifest.jobs.keys().cloned().collect();
+            let seq = version.seq;
+            stream::iter(names)
+                .map(|name: String| async move {
+                    let answer = self.job_command(seq, &name, op, &[]).await;
+                    (name, answer)
                 })
                 .buffer_unordered(PARALLEL)
                 .collect()
@@ -125,14 +132,7 @@ mod commands {
                 .each_job(version, "show")
                 .await
                 .into_iter()
-                .map(|(name, result)| match result {
-                    Ok(mut answer)
-                        if answer["sequence"] == version.seq && answer["job"]["name"] == name =>
-                    {
-                        answer["job"].take()
-                    }
-                    _ => json!({"name":name, "unavailable":true}),
-                })
+                .map(|(name, result)| operator::list_row(version.seq, &name, result))
                 .collect();
             json!({"sequence":version.seq, "jobs":rows})
         }

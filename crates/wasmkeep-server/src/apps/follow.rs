@@ -414,6 +414,7 @@ impl AppRef {
         // outage alone is not evidence of a policy; a decoded policy is.
         service.set_rate_limits_pending(!manifest.limits.is_empty());
         let Version {
+            manifest: _,
             assets,
             classes,
             access,
@@ -464,6 +465,7 @@ impl AppRef {
                 // request of this version runs with the bindings of the
                 // one before.
                 Some(connections),
+                Some(&manifest),
             )
             .map_err(|(name, e)| {
                 if name == FRONT {

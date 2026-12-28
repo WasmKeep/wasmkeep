@@ -74,10 +74,10 @@ as long as it keeps that version. There is no separate object to collect.
 
 ## Scheduler in isolation
 
-Use one strict actor per job, `wk-jobs/NAME`. Each has its own SQLite
-database, alarm and history. It never expires. An app with jobs must
-rename any class called `wk-jobs`. Apps that have never used jobs keep
-the name. Only tests install the component in this build.
+Use one strict actor per job, `_jobs/NAME`. Each has its own SQLite
+database, alarm and history. It never expires. No app class can start
+with an underscore. An app can use `wk-jobs` with or without jobs.
+Only tests install the component in this build.
 
 The class has internal access. Only a platform command can reach it.
 The host checks the caller before routing. The actor checks the full
@@ -87,6 +87,10 @@ can name a class `_command`.
 ### Which version to follow
 
 Use the manifest and sequence the deploy follower installed together.
+The deploy swap retains the platform class even when the last job is
+removed. It publishes the snapshot with the classes and sequence only
+after every fallible preparation succeeds. Tests use this same swap;
+only their services install the scheduler component in this build.
 The follower already watches the app's change marker and checks
 `current` ([ADR 0008](0008-deploy-and-rolling-upgrades.md)).
 There is no extra bucket poll. No job reads the bucket or lists actors.
@@ -98,66 +102,152 @@ sequence and either that job with its exact zone bytes or an explicit
 absence. If that lookup fails, stop before applying or dispatching.
 After the durable write, the host checks the sequence and target again
 before routing the call. It takes the deadline from the same definition.
-A refusal at this check spends no attempt.
+Save a refusal as unsent before asking the host again. Keep the run id
+and attempt number. A refusal can never clear an earlier unanswered
+delivery. Wait for that delivery's deadline before trying again.
 
 A command names the sequence it expects. A node still on the previous
 version refuses the new command. A node known to be behind withholds
 the snapshot and wakes its follower. An actor already on a newer
-sequence cannot run on an older one. Alarm delivery retries.
+sequence cannot run on an older one. Alarm delivery retries a missing
+snapshot or a storage error.
 Before either the holder or the row has seen a change, the holder can
 still admit a call under the old version. Publication alone does not
 stop calls across a cluster.
 
 ### Stored form 1
 
-Keep one row. Store the form, app, highest sequence, digest of the job
-and zone bytes, and the sequence of the last change. Keep pause, next
-date, time already covered, alarm time, active run, attempt, retry,
-start, missed count, accepted request ids and last answer.
-Refuse any other form. An older sequence changes nothing. Refuse a
-different definition at the same sequence. An unchanged definition
-keeps its run and dates. Repeating apply repairs a lost alarm.
+Keep one row per actor. Store the form, app, highest deploy sequence,
+digest encoding, digest and revision. The revision is the sequence
+of the last change. Keep the pause flag, next date, time covered,
+missed count, accepted request ids and their expiry times. Store the
+active run, retry time, attempt start and alarm time. A run holds
+its id, revision, planned time, attempt number and manual flag.
+Keep the last run, kind, status, start, finish and failure flag in
+separate columns. Build the JSON answer on request.
 
-A change drops pending retries. On absence, clear the alarm and leave
-the row at rest. No sweep of old names is needed. An absent job with
-an alarm learns this on its next wake. One already asleep needs no
-message. A rollback has a higher sequence. It finds the pause, last
-answer and request ids at the same address.
+Encoding 1 hashes the framed job and zone bytes with SHA-256.
+Absence has an empty digest. Compare digests at the same sequence only
+within one encoding. On a change of encoding, use the same immutable
+version to compute the digest again. Keep the revision, dates and work.
+A change between presence and absence at one sequence is always an error.
+At a higher sequence, treat a different digest as a change.
+An unchanged apply writes only to repair a missing or wrong alarm.
+
+Refuse unknown forms. A writer of form 2 must first raise the app's
+upgrade floor to a release that reads it. Every node that can still
+serve the app must understand that form.
+
+A change drops pending retries and unsent work. Removal clears the
+alarm unless a start is unanswered. Keep its old deadline across
+changes and removal. Until then, `show` reports `draining` on a
+replacement. At the deadline record a timeout for the old run.
+Release the new schedule or clear the alarm if the job is gone.
+No separate command ends the wait. A rollback has a higher sequence.
+It finds the pause, last answer and request ids at the same address.
 
 Check the host again when the target answers. Save the answer even if
 the lookup fails. If the job went away, clear the alarm in that same
 commit. A later wake always checks the version before a retry.
 
-If a crash lost the answer, keep that run across removal. It blocks a
-new definition until the platform closes admission and drains the old
-target. Only then may the platform send `apply-drained`. The component
-cannot prove a cluster has drained. An accepted manual run that never
-left the actor needs no drain.
+### Recovery
+
+An invalid row, a different app, a sequence ahead of the host or a
+conflict at the same sequence stops delivery. Keep the row. Clear the
+alarm and log the reason once. `show` gives the reason and the remedy.
+Check that the node has caught up and can read this form. If it has,
+use `actor restore _jobs/NAME` with a matching backup and app. Apply
+again to repair the alarm. Deleting the actor loses the pause, last
+answer and request ids. Check the target's effects before resuming.
+
+The host also records a deploy before it lets an actor run. If that
+number is ahead, the host refuses even to open the job for a command.
+It gives the same recovery advice. Log the alarm failure once and wait
+for a deploy. Keep the alarm on disk for a node that is up to date.
+
+An in-place restore can keep an older deploy. A single actor can
+also come from a later backup. In the replayed database take the higher
+of the row sequence and the host's recorded deploy. Check that number
+before staging an actor. For a whole app, check
+the highest restored sequence against the chosen deploy. Check a
+kept deploy again under the restore fence. Refuse a lower sequence.
+Choose a matching backup or a newer deploy. Never lower the row's
+sequence to make it fit.
 
 ### Starting a version
 
 The platform posts to each job. The path after the initial slash is
 `wasmkeep-jobs/v1/SEQUENCE/apply`. The body carries no definition.
 A pass takes one version and returns failures by name. Keep at most
-16 calls in flight. Give each eight seconds. Start another as each
+16 calls in flight. Give each 35 seconds. Start another as each
 finishes. There is no shared timer for these jobs.
 
-The next step will connect this pass to each node's deploy follower.
-The follower requests it at startup and on each switch or rollback.
+The isolated service can start one reconciliation task. Startup requests
+a complete pass; a successful deploy swap requests its new sequence.
+Production services still install no scheduler in this build.
 Keep at most one pass active per app on that node. Retry a
 failed pass from the current snapshot after one second. Double the
 wait up to one minute. A newer sequence supersedes pending work.
+An active bounded pass finishes before another starts. Shutdown cancels
+the pass and stops the task before closing the actor mailboxes. Repeated
+startup requests cannot create a second task or revive a stopped one.
 If a node dies halfway, the other followers make their own passes.
 A lone node repeats the whole pass on restart, even if the sequence
 has not changed. No completion record can hide a missed name.
-A pass never asserts a drain on its own.
 
 ### Operator calls
 
 Use the same address and path with `show`, `pause`, `resume` or `run`
 in place of `apply`. List uses the same bound and timeout to ask each
 current name for `show`. Return rows in name order. Mark a missing or
-mismatched answer with the name and `unavailable: true`.
+mismatched answer with the name and `unavailable: true`. Include the
+reason when the call failed.
+
+The operator entry point takes an expected deploy sequence and a closed
+operation. It uses one installed snapshot and refuses a changed or
+unavailable sequence before routing. A service without the scheduler
+reports that jobs are unsupported, including for list. Each successful
+operator reply names the sequence and job; a duplicate manual request
+also carries `duplicate: true`. Check both identities before accepting
+an answer. The bucket adapter reaches this internal entry point only after
+claiming the request and checking its freshness. It passes the requested
+deploy sequence through to dispatch. Requests and replies use the existing
+sealed command path when the app is encrypted. A service without an installed
+scheduler, including a frontend-only node, reports unsupported without taking
+the shared job claim; a capable node can still claim and answer that request.
+A command prefers a matching successful reply to another node's unsupported
+reply.
+
+A job call has a distinct closed wire payload: a named `show`, `pause`,
+`resume` or `run` with a manual request id. It cannot carry a caller, actor
+address or custom path. Legacy map bytes are unchanged, and old map readers
+cannot read a job payload. The bucket transport carries no whole-list call;
+a command listing jobs uses bounded per-job `show` requests.
+
+`wasmkeep app jobs` provides `list`, `show`, `pause`, `resume` and `run`,
+with `--app TENANT/APP` and `--bucket`. It selects current once and reads that
+immutable manifest. List uses at most 16 requests at once, each bounded to
+75 seconds including bucket I/O and cleanup, and returns sorted unavailable
+rows for jobs that do not answer. Named replies must match both the selected
+sequence and job. Retries keep that sequence; they never retarget a new deploy.
+Run requires `--request-id`; reuse it for an uncertain retry. Mutations record
+intent before publication. An ambiguous publication or answer records an
+unknown outcome; an accepted manual run records requested. `--json` returns
+the full response. This build still installs no production scheduler and does
+not advertise job support.
+
+Commands wait in that job's mailbox. A `show` or `pause` behind a
+25 second call can wait for its answer and commit. The 35 second
+limit leaves five seconds after a full 30 second event. A pause
+does not interrupt a call. After a command timeout, check `show`
+before assuming the command failed: its outcome is unknown, and the
+mailbox may still commit it.
+
+If the time covered lies ahead of the clock, `show` gives `through_ms`,
+`clock_ahead` and a repair hint. Check the clock, then use `resume`
+even on a running schedule. Resume and a changed definition start
+the calendar again from now. This can reopen a date. Its run id stays
+the same. A manual start alone never resets the clock.
 
 A run request carries an id of 1 to 128 UTF-8 bytes. Keep up to 64
 accepted ids for a day. Check duplicates first. Refuse a new id while
@@ -168,13 +258,25 @@ reuse can start new work. Pause lets active work settle.
 
 Use the existing [alarm index](0009-alarms-in-a-cluster.md). Each job
 wakes on its holder at its own spread. After an outage, consider only
-the latest date. Count dates skipped during the outage or the run.
+the latest date. Count dates skipped during the outage or a planned
+run. A manual run leaves the calendar alone. After it ends, deliver
+the latest due date once, with its usual spread.
 A thousand jobs at midnight have a thousand independent alarms.
 The test uses separate actors. One manifest still holds at most 256 jobs.
 
-Commit the run and recovery alarm together before calling. An unanswered
-attempt repeats with the same id and number. Commit the result and
-next alarm together. Save success, status, trap, timeout or cut off.
+Commit the run and recovery alarm together before calling. For a saved
+start, the alarm is the start plus that attempt's timeout. Commit the
+result and next alarm together. Save success, status, trap, timeout
+or cut off.
+
+A 25 second call leaves about five seconds to save the answer.
+If the answer is lost, record a timeout at the saved deadline. Spend
+one attempt even if the actor died before sending. A retry keeps
+the run id and raises the attempt number. At the limit, `last.failed`
+is true and the run ends. An interruption is free only before a saved
+start or after a saved refusal. A failed write of the timeout itself
+can delay progress until storage recovers.
+
 Discard the reply after at most 4 KiB. No body goes into the row.
 As for [workflows](0019-workflows-as-an-sdk-pattern.md), the target
 must record the id with its effect. A timeout stops the wait.
@@ -193,3 +295,16 @@ with every node stopped. It refuses a deploy over it, a rollback from
 or to it, and a restore that would install or keep it. A node stops at
 startup. A follower keeps its previous version, reports unready and
 retries. A reader of 0.25 refuses the header itself.
+
+Startup keeps the selected `Current` paired with the loaded version. The
+loader retains its exact immutable manifest, including the embedded zone
+rules, without reading `current` again. The isolated scheduler service test
+uses that loaded snapshot and sequence for its first reconciliation pass.
+Production startup still uses the runnable-manifest gate and installs no
+scheduler.
+
+Rollback and restore already carry stored manifests, rather than the loaded
+`apps::Version` representation. Rollback copies the chosen manifest into a
+new version and advances the deploy sequence; restore checks the archived or
+kept manifest. Retaining the startup snapshot changes neither path nor their
+refusal to run jobs in this build.

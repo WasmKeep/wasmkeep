@@ -297,7 +297,10 @@ async fn start_runtime(
         .current()
         .await?
         .with_context(|| format!("{tenant}/{name} is not deployed yet"))?;
-    let deployed = app_ref.version(&current.version).await?;
+    let wasmkeep_server::apps::DeployedVersion {
+        current,
+        version: deployed,
+    } = app_ref.deployed_version(current).await?;
     require_rooted(&current, &tenant, &name, &shared.bucket)?;
     let mut config = ActorConfig::new(&args.data_dir);
     config.tenant = tenant.clone();

@@ -15,7 +15,15 @@ fn service(dir: &std::path::Path, no_alarms: bool, version: Version) -> ActorSer
     configured(config, version)
 }
 
-fn configured(mut config: ActorConfig, version: Version) -> ActorService {
+fn configured(config: ActorConfig, version: Version) -> ActorService {
+    configured_reconciliation(config, version, false)
+}
+
+fn configured_reconciliation(
+    mut config: ActorConfig,
+    version: Version,
+    reconcile: bool,
+) -> ActorService {
     let runtime = crate::test_runtime();
     let bytes = guests::build_guest("components/scheduler", "wasmkeep_scheduler");
     let scheduler = (guests::compile(&runtime, &bytes), bytes, version);
@@ -30,6 +38,7 @@ fn configured(mut config: ActorConfig, version: Version) -> ActorService {
         config,
         vec![("worker".into(), guests::compile(&runtime, &target), target)],
         Some(scheduler),
+        reconcile,
     )
     .unwrap()
 }
@@ -74,9 +83,94 @@ fn digest(path: &str) -> Version {
 }
 
 fn follow(svc: &ActorService, version: Version) {
-    let mut current = svc.inner.scheduler.as_ref().unwrap().write().unwrap();
-    svc.set_deploy_seq(version.seq);
-    *current = Arc::new(version);
+    deploy(svc, &version, "worker").unwrap();
+}
+
+fn deploy(svc: &ActorService, version: &Version, name: &str) -> Result<(), (String, Error)> {
+    let target = guests::build_guest("tests/guests/job-target", "job_target");
+    let classes = [(name.into(), guests::compile(svc.runtime(), &target), target)];
+    let mut access = crate::access::AccessRules::default();
+    access.set("worker", crate::Access::Internal);
+    svc.apply_deployed_assets(
+        None,
+        version.seq,
+        &classes,
+        &access,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        None,
+        &Default::default(),
+        None,
+        Some(&version.manifest),
+    )
+}
+
+#[tokio::test]
+async fn deploy_swaps_the_job_snapshot_and_keeps_the_private_scheduler() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), true, digest("/ok"));
+    apply(&svc).await;
+    ask(&svc, "digest", "pause", b"").await;
+
+    let next = version(2, digest("/fail").manifest.jobs);
+    let previous = svc.inner.job_version().unwrap();
+    assert!(deploy(&svc, &next, "_invalid").is_err());
+    assert_eq!(svc.deploy_seq(), 1);
+    assert!(Arc::ptr_eq(&previous, &svc.inner.job_version().unwrap()));
+    assert_eq!(
+        ask(&svc, "digest", "show", b"").await["job"]["paused"],
+        true
+    );
+
+    // Asset-index persistence is the last fallible preparation. A disk
+    // error there must leave both the code and the snapshot untouched.
+    let indexes = dir.path().join("assets/default/default/indexes");
+    std::fs::create_dir_all(&indexes).unwrap();
+    let refused = deploy(&svc, &next, "worker").unwrap_err();
+    assert_eq!(refused.0, "_assets");
+    assert_eq!(svc.deploy_seq(), 1);
+    assert!(Arc::ptr_eq(&previous, &svc.inner.job_version().unwrap()));
+    {
+        let classes = read(&svc.inner.classes);
+        assert_eq!(classes[CLASS].seq, 1);
+        assert_eq!(classes["worker"].seq, 1);
+    }
+    std::fs::remove_dir(&indexes).unwrap();
+
+    deploy(&svc, &next, "worker").unwrap();
+    {
+        let classes = read(&svc.inner.classes);
+        let scheduler = classes
+            .get(CLASS)
+            .expect("deploy must retain the scheduler");
+        assert_eq!(scheduler.seq, 2);
+        assert_eq!(classes["worker"].seq, 2);
+        assert_eq!(scheduler.rules.of(CLASS), crate::Access::Internal);
+        assert_eq!(scheduler.writes, crate::apps::Writes::Strict);
+    }
+    let current = svc
+        .inner
+        .job_version()
+        .expect("deploy must install the snapshot");
+    assert_eq!(current.seq, 2);
+    assert_eq!(current.manifest.jobs["digest"].path, "/fail");
+    assert!(svc.job_command(1, "digest", "apply", b"").await.is_err());
+    apply(&svc).await;
+    let show = ask(&svc, "digest", "show", b"").await;
+    assert_eq!(show["sequence"], 2);
+    assert_eq!(show["job"]["paused"], true);
+
+    deploy(&svc, &version(3, BTreeMap::new()), "worker").unwrap();
+    let current = svc.inner.job_version().unwrap();
+    assert_eq!(current.seq, 3);
+    assert!(current.manifest.jobs.is_empty());
+    assert!(svc.class_names().iter().any(|name| name == CLASS));
+    let why = svc.job_command(3, "digest", "show", b"").await.unwrap_err();
+    assert!(why.contains("missing job"), "{why}");
+    svc.shutdown(Duration::from_secs(3)).await;
 }
 
 async fn ask(svc: &ActorService, name: &str, op: &str, body: &[u8]) -> Json {
@@ -91,9 +185,272 @@ async fn apply(svc: &ActorService) {
     assert!(failed.is_empty(), "{failed:?}");
 }
 
+#[tokio::test]
+async fn reconciliation_replays_partial_startup_and_follows_a_newer_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = BTreeMap::from([("first".into(), job("/ok")), ("last".into(), job("/ok"))]);
+    let svc = service(dir.path(), true, version(1, jobs.clone()));
+    ask(&svc, "first", "apply", b"").await;
+    ask(&svc, "first", "pause", b"").await;
+    svc.shutdown(Duration::from_secs(3)).await;
+    drop(svc);
+    let mut config = ActorConfig::new(dir.path());
+    config.no_alarms = true;
+    let svc = configured_reconciliation(config, version(1, jobs.clone()), true);
+    async fn wait_for_jobs(svc: &ActorService, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let found = svc
+                    .inner
+                    .mailboxes
+                    .addresses()
+                    .iter()
+                    .filter(|address| address.class() == CLASS)
+                    .count();
+                if found == count {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the controller must apply every name without traffic");
+    }
+    wait_for_jobs(&svc, 2).await;
+    assert_eq!(ask(&svc, "first", "show", b"").await["job"]["paused"], true);
+    let mut jobs = jobs;
+    jobs.insert("new".into(), job("/ok"));
+    follow(&svc, version(2, jobs));
+    wait_for_jobs(&svc, 3).await;
+    assert_eq!(ask(&svc, "new", "show", b"").await["sequence"], 2);
+    let controller = svc.inner.scheduler_reconcile.as_ref().unwrap();
+    controller.start(Arc::downgrade(&svc.inner));
+    svc.begin_shutdown();
+    svc.shutdown(Duration::from_secs(3)).await;
+    // Neither another startup request nor a newer deploy revives a stop.
+    controller.start(Arc::downgrade(&svc.inner));
+    follow(
+        &svc,
+        version(3, BTreeMap::from([("after-stop".into(), job("/ok"))])),
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        !svc.inner
+            .mailboxes
+            .addresses()
+            .iter()
+            .any(|a| a.name() == "after-stop")
+    );
+}
+
+#[tokio::test]
+async fn startup_uses_the_loaded_job_snapshot_while_public_jobs_stay_disabled() {
+    use object_store::{ObjectStoreExt, path::Path};
+    use sha2::{Digest, Sha256};
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let app = crate::apps::AppRef::new(store.clone(), "", "default", "default");
+    let target = guests::build_guest("tests/guests/job-target", "job_target");
+    let mut manifest = crate::apps::Manifest::parse(&format!(
+        "wasmkeep-manifest 2\nclass worker {:x}\naccess worker internal\n",
+        Sha256::digest(&target)
+    ))
+    .unwrap();
+    // A complete fixed-zone TZif2 fixture. No system zone file is read.
+    let mut zone = Vec::new();
+    for _ in 0..2 {
+        zone.extend_from_slice(b"TZif2");
+        zone.extend_from_slice(&[0; 15]);
+        for n in [0u32, 0, 0, 0, 1, 4] {
+            zone.extend(n.to_be_bytes());
+        }
+        zone.extend_from_slice(&[0; 6]);
+        zone.extend_from_slice(b"UTC\0");
+    }
+    zone.extend_from_slice(b"\nUTC0\n");
+    let mut definition = job("/ok");
+    definition.timezone = "Test/Fixed".into();
+    manifest.jobs.insert("nightly".into(), definition);
+    manifest
+        .zones
+        .insert("Test/Fixed".into(), zone.clone().into());
+    let text = format!("wasmkeep-manifest 11\n{}", manifest.identity());
+    let key = |tail: &str| Path::from(format!("apps/default/default/{tail}"));
+    store
+        .put(&key("one/worker.wasm"), target.into())
+        .await
+        .unwrap();
+    store
+        .put(&key("one/manifest"), text.clone().into())
+        .await
+        .unwrap();
+    store
+        .put(&key("current"), "one 7 3\n".into())
+        .await
+        .unwrap();
+    let selected = app.current().await.unwrap().unwrap();
+    store
+        .put(&key("current"), "two 8 3\n".into())
+        .await
+        .unwrap();
+    let why = app
+        .deployed_version(selected.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("does not run scheduled jobs"), "{why}");
+    assert!(app.runnable_manifest("one").await.is_err());
+    let loaded = app.scheduler_startup_for_test(selected).await.unwrap();
+    assert_eq!(loaded.current.seq, 7);
+    assert_eq!(*loaded.version.manifest, manifest);
+    assert_eq!(&*loaded.version.manifest.zones["Test/Fixed"], &zone);
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = crate::test_runtime();
+    let bytes = guests::build_guest("components/scheduler", "wasmkeep_scheduler");
+    let component = guests::compile(&runtime, &bytes);
+    let snapshot = Version {
+        seq: loaded.current.seq,
+        manifest: (*loaded.version.manifest).clone(),
+    };
+    let classes = loaded
+        .version
+        .classes
+        .into_iter()
+        .map(|(name, bytes)| (name, guests::compile(&runtime, &bytes), bytes))
+        .collect();
+    let mut config = ActorConfig::new(dir.path());
+    config.no_alarms = true;
+    config.access = loaded.version.access;
+    config.deploy_seq = loaded.current.seq;
+    let svc = ActorService::with_scheduler(
+        runtime,
+        config,
+        classes,
+        Some((component, bytes, snapshot)),
+        true,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !svc
+            .inner
+            .mailboxes
+            .addresses()
+            .iter()
+            .any(|a| a.class() == CLASS)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the loaded job must start without traffic");
+    let show = ask(&svc, "nightly", "show", b"").await;
+    assert_eq!(show["sequence"], 7);
+    assert_eq!(show["job"]["name"], "nightly");
+    assert_eq!(svc.inner.job_version().unwrap().manifest, manifest);
+    svc.shutdown(Duration::from_secs(3)).await;
+}
+
 async fn list(svc: &ActorService) -> Json {
     let current = svc.inner.job_version().unwrap();
     svc.list_jobs(&current).await
+}
+
+#[tokio::test]
+async fn scheduler_history_is_visible_in_metrics_and_app_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), true, digest("/ok"));
+    let id = svc.metrics_identity();
+    let usage = || crate::metrics::usage_snapshot(&id.tenant, &id.app);
+    let before = usage();
+    apply(&svc).await;
+    assert!(svc.class_names().iter().any(|c| c == "_jobs"));
+    let actor_ns = crate::metrics::USAGE_FIELDS
+        .iter()
+        .position(|field| *field == "actor_ns")
+        .unwrap();
+    assert!(usage()[actor_ns] > before[actor_ns]);
+    let address = ActorAddress::new("default", CLASS, "digest").unwrap();
+    let header = crate::cluster::encode_address(&address);
+    assert_eq!(header, "default/_jobs/digest");
+    assert_eq!(crate::cluster::decode_address(&header), Some(address));
+    let page = crate::metrics::render_for(svc.gauges(), id);
+    assert!(page.contains(r#"class="_jobs""#));
+    svc.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn scheduler_alarm_logs_the_repair_once_and_leaves_the_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), true, digest("/ok"));
+    ask(&svc, "digest", "run", b"request").await;
+    svc.shutdown(Duration::from_secs(3)).await;
+    drop(svc);
+    let storage = Storage::new(
+        StorageConfig::new(dir.path()),
+        crate::state_dir(&crate::StateRoot::new("", "default", "default")),
+    );
+    // Only the row is ahead. The host can open this database.
+    storage
+        .open(CLASS, "digest")
+        .unwrap()
+        .exec("UPDATE scheduler SET seq='2'", &[])
+        .unwrap();
+
+    let (logs, _guard) = admission_tests::capture_logs();
+    let svc = service(dir.path(), false, digest("/ok"));
+    let repair = "actor restore _jobs/digest";
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while logs.lines(repair).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let why = svc.job_command(1, "digest", "show", &[]).await.unwrap_err();
+    assert!(why.contains("sequence 2") && why.contains(repair), "{why}");
+    assert_eq!(list(&svc).await["jobs"][0]["reason"], why);
+    svc.shutdown(Duration::from_secs(3)).await;
+    drop(svc);
+    assert_eq!(logs.lines(repair).len(), 1);
+    assert_eq!(
+        storage.open(CLASS, "digest").unwrap().alarm().unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn scheduler_alarm_waits_for_the_host_deploy_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let next = || version(2, digest("/ok").manifest.jobs);
+    let svc = service(dir.path(), true, next());
+    let run = ask(&svc, "digest", "run", b"request").await;
+    svc.shutdown(Duration::from_secs(3)).await;
+    drop(svc);
+
+    let (logs, _guard) = admission_tests::capture_logs();
+    let svc = service(dir.path(), false, digest("/ok"));
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while logs.lines("already ran deploy 2").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let lines = logs.lines("already ran deploy 2");
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("actor restore _jobs/digest"), "{lines:?}");
+    let why = svc.job_command(1, "digest", "show", &[]).await.unwrap_err();
+    assert!(why.contains("actor restore _jobs/digest"), "{why}");
+    // A sweep of the overdue alarm must not restart the retry loop.
+    let at = run["job"]["wake_ms"].as_u64().unwrap();
+    let address = ActorAddress::new("default", CLASS, "digest").unwrap();
+    svc.inner.alarms.sweep(address, at, Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(logs.lines("alarm: actor not ready").len(), 1);
+    follow(&svc, next());
+    svc.inner.alarms.deployed(2);
+    assert_eq!(result(&svc, "digest").await["run"], run["job"]["active"]);
+    svc.shutdown(Duration::from_secs(3)).await;
 }
 
 #[tokio::test]
@@ -164,7 +521,7 @@ async fn a_durable_manual_start_survives_restart_and_uses_the_alarm() {
     ask(&svc, "digest", "pause", b"").await;
     assert_eq!(list(&svc).await["jobs"][0]["paused"], true);
     ask(&svc, "digest", "resume", b"").await;
-    let run = ask(&svc, "digest", "run", b"request").await["active"].clone();
+    let run = ask(&svc, "digest", "run", b"request").await["job"]["active"].clone();
     assert_eq!(
         ask(&svc, "digest", "run", b"request").await["duplicate"],
         true
@@ -251,11 +608,11 @@ async fn a_slow_job_does_not_hold_up_another_actor_or_hide_it_from_list() {
     let second = result(&svc, "second").await;
     assert_eq!(second["kind"], "success");
     assert!(second["started_ms"].as_u64().unwrap() - due < 3000);
-    let listed = list(&svc).await;
+    let (listed, paused) = tokio::join!(list(&svc), svc.job_command(1, "first", "pause", b""));
     assert_eq!(listed["jobs"][0]["name"], "first");
-    assert_eq!(listed["jobs"][0]["unavailable"], true);
+    assert_eq!(listed["jobs"][0]["last"]["kind"], "timeout");
+    assert_eq!(paused.unwrap()["job"]["paused"], true);
     assert_eq!(listed["jobs"][1]["last"], second);
-    tokio::time::sleep(Duration::from_secs(17)).await;
     let first = result(&svc, "first").await;
     assert_eq!(first["kind"], "timeout");
     let end = first["finished_ms"].as_u64().unwrap();
@@ -298,8 +655,8 @@ async fn only_the_shared_target_serializes_two_jobs() {
     let y = result(&svc, "second").await;
     assert_eq!(x["kind"], "success");
     assert_eq!(y["kind"], "success");
-    assert_eq!(x["run"], a["active"]);
-    assert_eq!(y["run"], b["active"]);
+    assert_eq!(x["run"], a["job"]["active"]);
+    assert_eq!(y["run"], b["job"]["active"]);
     assert_ne!(x["run"]["run_id"], y["run"]["run_id"]);
     assert!(y["started_ms"].as_u64().unwrap() < x["finished_ms"].as_u64().unwrap());
     assert!(y["finished_ms"].as_u64().unwrap() >= x["started_ms"].as_u64().unwrap() + 1400);
@@ -313,7 +670,7 @@ async fn only_the_shared_target_serializes_two_jobs() {
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<Vec<Json>>(&calls.body).unwrap(),
-        [a["active"].clone(), b["active"].clone()]
+        [a["job"]["active"].clone(), b["job"]["active"].clone()]
     );
     svc.shutdown(Duration::from_secs(3)).await;
 }
@@ -349,7 +706,7 @@ async fn removal_during_dispatch_and_rollback_keep_the_answer_and_pause() {
     assert_eq!(row["paused"], true);
     assert!(row["wake_ms"].is_null());
     assert_eq!(row["last"]["kind"], "success");
-    assert_eq!(row["last"]["run"], accepted["active"]);
+    assert_eq!(row["last"]["run"], accepted["job"]["active"]);
     assert!(svc.job_command(1, "digest", "resume", b"").await.is_err());
     svc.shutdown(Duration::from_secs(3)).await;
 }
@@ -446,6 +803,6 @@ async fn repeat_a_partial_apply_after_restart_and_list_a_full_version() {
     assert_eq!(rows.len(), jobs::MAX_JOBS);
     assert!(rows.iter().all(|row| row["revision"] == 1));
     assert_eq!(rows[0]["paused"], true);
-    assert_eq!(rows[1]["active"], run["active"]);
+    assert_eq!(rows[1]["active"], run["job"]["active"]);
     svc.shutdown(Duration::from_secs(3)).await;
 }

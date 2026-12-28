@@ -9,11 +9,13 @@ struct Model {
     name: String,
     seq: u64,
     view: Option<String>,
-    before_call: Option<String>,
+    before_call: Option<Option<String>>,
     during: Option<String>,
     now: i64,
     cut: Option<usize>,
     boundary: usize,
+    delivering: bool,
+    warnings: Vec<String>,
     calls: Vec<(String, Run)>,
     effects: BTreeSet<[u8; 32]>,
     reply: Answer,
@@ -78,6 +80,8 @@ impl Model {
             now: 0,
             cut: None,
             boundary: 0,
+            delivering: false,
+            warnings: Vec::new(),
             calls: Vec::new(),
             effects: BTreeSet::new(),
             reply: Answer::Status(204),
@@ -114,12 +118,29 @@ impl Model {
         control(self, "acme", &name, &op, body)
     }
     fn wake(&mut self) -> Result<(), String> {
+        if self.alarm().is_none() {
+            return Ok(());
+        }
         let name = self.name.clone();
-        fire(self, "acme", &name)
+        self.delivering = true;
+        let result = fire(self, "acme", &name);
+        self.delivering = false;
+        result
     }
 }
 
 impl Env for Model {
+    fn alarm(&self) -> Option<i64> {
+        // The host hides the alarm it is delivering from the guest.
+        if self.delivering {
+            None
+        } else {
+            Model::alarm(self)
+        }
+    }
+    fn warn(&mut self, message: &str) {
+        self.warnings.push(message.to_owned());
+    }
     fn current(&self) -> Option<String> {
         self.view.clone()
     }
@@ -128,6 +149,7 @@ impl Env for Model {
     }
     fn arm(&mut self, at: Option<i64>) -> Result<(), String> {
         assert!(!self.db.is_autocommit());
+        self.delivering = false;
         self.exec("UPDATE alarm SET at=?", &[at.into()]).map(drop)
     }
     fn post(
@@ -147,7 +169,7 @@ impl Env for Model {
         assert_eq!(row.state.revision, run.revision);
         assert_eq!(row.state.step(self.now, Event::Wake).1, Action::Idle);
         if let Some(view) = self.before_call.take() {
-            self.view = Some(view);
+            self.view = view;
             return Ok(None);
         }
         self.calls.push((name.into(), run));
@@ -176,7 +198,7 @@ fn job() -> Job {
 }
 
 #[test]
-fn stale_missing_and_conflicting_views_cannot_run_or_modify_a_job() {
+fn a_missing_view_retries_but_a_conflict_stops_the_alarm() {
     let mut m = Model::new();
     m.apply(2, &job()).unwrap();
     let alarm = m.alarm();
@@ -184,23 +206,29 @@ fn stale_missing_and_conflicting_views_cannot_run_or_modify_a_job() {
     let writes = m.db.total_changes();
     assert!(m.apply(1, &job()).is_err());
     m.seq = 2;
+    m.view = None;
+    assert!(m.ask("apply", b"").is_err());
+    assert!(m.wake().is_err());
+    assert_eq!(m.alarm(), alarm);
+    assert_eq!(m.db.total_changes(), writes);
     for view in [
-        None,
-        Some(current_job("news", 1, None)),
-        Some(current_job("news", 1, Some((&job(), &[])))),
-        Some(current_job("news", 2, None)),
+        current_job("news", 1, None),
+        current_job("news", 1, Some((&job(), &[]))),
+        current_job("news", 2, None),
     ] {
-        m.view = view;
+        m.view = Some(view);
         assert!(m.ask("apply", b"").is_err());
-        assert!(m.wake().is_err());
+        m.wake().unwrap();
+        assert_eq!(m.alarm(), None);
+        m.apply(2, &job()).unwrap();
         assert_eq!(m.alarm(), alarm);
-        assert_eq!(m.db.total_changes(), writes);
     }
     m.db.execute("UPDATE scheduler SET form=2", []).unwrap();
-    assert!(init(&mut m).is_err());
+    init(&mut m).unwrap();
     assert!(m.apply(3, &job()).is_err());
     assert!(m.ask("show", b"").is_err());
-    assert!(m.wake().is_err());
+    m.wake().unwrap();
+    assert_eq!(m.alarm(), None);
     assert!(m.calls.is_empty());
 }
 
@@ -259,11 +287,13 @@ fn changing_an_unanswered_target_requires_a_drain() {
     m.cut = Some(m.boundary + 2);
     assert!(m.wake().is_err());
     job.actor = "changed".into();
-    assert!(m.apply(2, &job).is_err());
-    assert_eq!(m.alarm(), None);
+    m.apply(2, &job).unwrap();
+    assert_eq!(m.alarm(), Some(m.now + 25_000));
     m.wake().unwrap();
     assert!(m.calls.is_empty());
-    m.ask("apply-drained", b"").unwrap();
+    m.now = m.alarm().unwrap();
+    m.wake().unwrap();
+    assert_eq!(m.row().last.unwrap().answer, Answer::Timeout);
     m.now = m.alarm().unwrap();
     m.wake().unwrap();
     assert_eq!(m.calls.len(), 1);
@@ -302,44 +332,54 @@ pub(in crate::jobs) fn crash_pair(
     let mut m = Model::new();
     m.apply(1, &job).unwrap();
     m.now = now;
-    let row = Model::row;
-    let mut finished = None;
+    let mut attempt = 1;
     for cut in [first, second, 8] {
         if cut == 0 {
             continue;
         }
-        let before = row(&mut m);
+        if m.row().started.is_some() {
+            // The last answer never made it to disk. Settle that start
+            // before cutting the next delivery.
+            m.cut = None;
+            m.now = m.alarm().unwrap();
+            m.wake().unwrap();
+            assert_eq!(m.row().last.unwrap().answer, Answer::Timeout);
+            attempt += 1;
+        }
+        let before = m.row();
         let alarm = m.alarm().unwrap();
         assert_eq!(Some(alarm), before.wake);
-        if before.last.is_none() {
-            m.now = m.now.max(alarm);
-        }
+        m.now = m.now.max(alarm);
         m.crash_at(cut);
         let result = m.wake();
-        if before.last.is_none() && cut < 8 {
-            assert!(result.is_err());
-        }
+        assert_eq!(result.is_err(), cut < 8);
         assert!(m.db.is_autocommit());
-        let after = row(&mut m);
-        if let Some(active) = after.state.active() {
-            assert_eq!(active, run);
-            if cut > 1 {
-                assert_eq!(m.alarm(), Some(m.now + 1000));
-            }
-        }
-        if cut == 1 && before.last.is_none() {
+        let after = m.row();
+        assert_eq!(m.alarm(), after.wake);
+        if cut == 1 {
             assert_eq!(m.alarm(), Some(alarm));
             assert_eq!(before.state, after.state);
-        }
-        if let Some(last) = after.last {
-            assert!(last.contains("success"));
-            finished.get_or_insert(m.now);
+        } else if cut < 7 {
+            assert_eq!(after.state.active(), Some(Run { attempt, ..run }));
+            assert_eq!(m.alarm(), Some(m.now + 1000));
+        } else {
+            assert_eq!(after.last.unwrap().answer, Answer::Status(204));
             assert_eq!(after.state.active(), None);
             assert_eq!(m.alarm(), after.state.wake_ms());
+            break;
         }
     }
-    assert!(m.calls.iter().all(|(_, r)| *r == run));
-    (row(&mut m).state, finished.unwrap(), m.effects)
+    assert!(m.calls.iter().all(|(_, r)| *r
+        == Run {
+            attempt: r.attempt,
+            ..run
+        }));
+    assert!(
+        m.calls
+            .windows(2)
+            .all(|pair| pair[0].1.attempt < pair[1].1.attempt)
+    );
+    (m.row().state, m.now, m.effects)
 }
 
 #[test]
@@ -422,7 +462,7 @@ fn permanent_failures_stop_and_a_changed_revision_drops_a_retry() {
             m.now = m.alarm().unwrap();
             m.wake().unwrap();
             let row = m.row();
-            assert!(row.last.unwrap().contains(kind));
+            assert_eq!(row.last.unwrap().answer.kind(), kind);
             assert_eq!(m.calls.last().unwrap().1.attempt, n);
             assert_eq!(m.effects.len(), 1);
             if n < 3 {
@@ -482,7 +522,7 @@ fn a_thousand_midnight_actors_each_start_at_their_own_spread() {
 }
 
 #[test]
-fn a_manual_run_or_a_resume_during_a_clock_step_cannot_reopen_a_date() {
+fn only_resume_repairs_a_clock_step_after_a_manual_run() {
     let mut m = Model::new();
     m.apply(1, &job()).unwrap();
     m.now = 86_400_000 + 59_999;
@@ -494,7 +534,7 @@ fn a_manual_run_or_a_resume_during_a_clock_step_cannot_reopen_a_date() {
     assert_eq!(m.row().state.next_ms(), next);
     m.ask("pause", b"").unwrap();
     m.ask("resume", b"").unwrap();
-    assert_eq!(m.row().state.next_ms(), next);
+    assert_eq!(m.row().state.next_ms(), Some((m.now / 60_000 + 1) * 60_000));
 }
 
 #[test]
@@ -543,13 +583,7 @@ fn a_timeout_saved_or_lost_across_a_month_repeats_only_that_run() {
         m.wake().unwrap();
         assert_eq!(m.calls.len(), 2);
         assert_eq!(m.effects, BTreeSet::from([run.id]));
-        assert_eq!(
-            m.calls[1].1,
-            Run {
-                attempt: if cut == 6 { 1 } else { 2 },
-                ..run
-            }
-        );
+        assert_eq!(m.calls[1].1, Run { attempt: 2, ..run });
         assert!(m.alarm().unwrap() > m.now);
     }
 }
@@ -575,14 +609,15 @@ fn removal_during_a_call_saves_its_answer_and_rollback_keeps_pause() {
         assert_eq!(m.alarm(), None);
         assert_eq!(m.row().seq, 2);
         assert!(m.ask("run", b"new").is_err());
-        if cut == Some(6) {
-            assert!(m.apply(3, &job()).is_err());
-            m.ask("apply-drained", b"").unwrap();
-            assert!(m.row().last.is_none());
-        } else {
-            m.apply(3, &job()).unwrap();
-            assert!(m.row().last.unwrap().contains("500"));
-        }
+        m.apply(3, &job()).unwrap();
+        assert_eq!(
+            m.row().last.unwrap().answer,
+            if cut == Some(6) {
+                Answer::Timeout
+            } else {
+                Answer::Status(500)
+            }
+        );
         assert!(m.row().state.paused);
         assert!(m.row().state.active().is_none());
         assert_eq!(m.alarm(), None);
@@ -625,6 +660,38 @@ fn removal_on_wake_and_repeated_apply_are_atomic_even_after_a_cut() {
 }
 
 #[test]
+fn operator_answers_bind_mutations_and_duplicates_to_the_job_and_sequence() {
+    use crate::json::Json;
+    let mut m = Model::new();
+    m.apply(7, &job()).unwrap();
+    // A later deploy can keep the same definition revision. The response
+    // must name the deploy sequence, not substitute that revision.
+    m.follow(8, Some(&job()), &[]);
+    for (op, body, duplicate) in [
+        ("show", &b""[..], false),
+        ("pause", &b""[..], false),
+        ("resume", &b""[..], false),
+        ("run", &b"manual"[..], false),
+        ("run", &b"manual"[..], true),
+    ] {
+        let answer = m.ask(op, body).unwrap();
+        let answer = json::parse(&answer).unwrap();
+        assert_eq!(answer.get("sequence"), Some(&Json::Number(8.0)), "{op}");
+        let row = answer
+            .get("job")
+            .expect("operator answer must identify its job");
+        assert_eq!(row.get("name"), Some(&Json::String("digest".into())));
+        assert_eq!(row.get("revision"), Some(&Json::Number(7.0)));
+        assert_eq!(
+            answer.get("duplicate"),
+            duplicate.then_some(&Json::Bool(true))
+        );
+    }
+    assert!(m.calls.is_empty(), "only the alarm dispatches a manual run");
+    assert_eq!(m.row().state.accepted.len(), 1);
+}
+
+#[test]
 fn only_the_host_can_supply_the_definition() {
     let mut m = Model::new();
     m.follow(1, Some(&job()), &[]);
@@ -648,7 +715,11 @@ fn a_deploy_between_commit_and_post_cannot_spend_an_attempt() {
         let job = job();
         m.apply(1, &job).unwrap();
         m.now = m.alarm().unwrap();
-        m.before_call = Some(current_job("news", 2, (!removed).then_some((&job, &[]))));
+        m.before_call = Some(Some(current_job(
+            "news",
+            2,
+            (!removed).then_some((&job, &[])),
+        )));
         m.wake().unwrap();
         assert!(m.calls.is_empty());
         assert!(m.row().last.is_none());
@@ -662,5 +733,211 @@ fn a_deploy_between_commit_and_post_cannot_spend_an_attempt() {
             m.wake().unwrap();
             assert_eq!(m.calls[0].1, run);
         }
+    }
+}
+
+#[test]
+fn refused_without_a_view_then_changed() {
+    let mut m = Model::new();
+    let mut job = job();
+    m.apply(1, &job).unwrap();
+    m.now = m.alarm().unwrap();
+    m.before_call = Some(None);
+    m.wake().unwrap();
+    let row = load(&mut m, "acme", "news", "digest").unwrap();
+    assert_eq!(row.started, None);
+    assert!(row.last.is_none());
+    job.actor = "new".into();
+    m.apply(2, &job).unwrap();
+    m.now = m.alarm().unwrap();
+    m.wake().unwrap();
+    assert_eq!(m.calls.len(), 1);
+    assert_eq!(m.calls[0].1.revision, 2);
+}
+
+#[test]
+fn a_changed_job_waits_only_for_the_old_deadline() {
+    let mut m = Model::new();
+    let mut job = job();
+    m.apply(1, &job).unwrap();
+    m.now = m.alarm().unwrap();
+    let deadline = m.now + 25_000;
+    m.crash_at(4);
+    assert!(m.wake().is_err());
+    job.timeout_seconds = 1;
+    m.apply(2, &job).unwrap();
+    assert_eq!(m.alarm(), Some(deadline));
+    m.now = deadline - 1;
+    m.wake().unwrap();
+    assert_eq!(m.calls.len(), 1);
+    assert_eq!(m.alarm(), Some(deadline));
+    m.now = deadline;
+    m.wake().unwrap();
+    assert!(m.ask("show", b"").unwrap().contains(r#""kind":"timeout""#));
+    m.now = m.alarm().unwrap();
+    m.wake().unwrap();
+    assert_eq!(m.calls[1].1.revision, 2);
+}
+
+#[test]
+fn another_digest_encoding_at_the_same_sequence_preserves_work() {
+    let mut m = Model::new();
+    m.apply(1, &job()).unwrap();
+    m.ask("run", b"x").unwrap();
+    let before = m.row();
+    // A later host frames an extra default field for the same job.
+    let mut bytes = wire::Writer::default();
+    bytes.bytes(&job().encode()).bytes(&[]).bytes(b"default");
+    let later = Current {
+        encoding: 2,
+        digest: Sha256::digest(bytes.finish()).to_vec(),
+        ..Current::read(&m).unwrap()
+    };
+    assert_ne!(before.digest, later.digest);
+    let (updated, dirty) = m.row().follow(later, m.now).unwrap();
+    assert!(dirty);
+    assert_eq!(updated.encoding, 2);
+    assert_eq!(updated.state, before.state);
+    updated.commit(&mut m).unwrap();
+    // Switch back to the original host without rescheduling.
+    m.apply(1, &job()).unwrap();
+    assert_eq!(m.row().state, before.state);
+    assert_eq!(m.row().wake, before.wake);
+    assert_eq!(
+        m.query("SELECT encoding FROM scheduler", &[]).unwrap()[0][0].as_i64(),
+        Some(1)
+    );
+    let mut changed = job();
+    changed.actor = "other".into();
+    assert!(m.apply(1, &changed).is_err());
+}
+
+#[test]
+fn one_fast_clock_read_can_be_repaired() {
+    for resume in [true, false] {
+        let mut m = Model::new();
+        let mut job = job();
+        m.now = 365 * 86_400_000;
+        m.apply(1, &job).unwrap();
+        m.now = 1;
+        let shown = m.ask("show", b"").unwrap();
+        assert!(
+            shown.contains(r#""clock_ahead":true"#) && shown.contains("resume"),
+            "{shown}"
+        );
+        if resume {
+            m.ask("resume", b"").unwrap();
+        } else {
+            job.path = "/new".into();
+            m.apply(2, &job).unwrap();
+        }
+        assert_eq!(m.row().state.next, Some(60_000));
+        assert_eq!(m.alarm(), Some(92_000));
+    }
+}
+
+#[test]
+fn manual_work_leaves_the_planned_date_due_once() {
+    // Cross the date itself and, separately, the end of its spread.
+    for start in [59_999, 90_000] {
+        let mut m = Model::new();
+        m.apply(1, &job()).unwrap();
+        m.now = start;
+        m.ask("run", b"manual").unwrap();
+        m.elapsed = 25_000;
+        m.wake().unwrap();
+        assert_eq!(m.alarm(), Some(92_000));
+        m.now = 119_000;
+        m.wake().unwrap();
+        m.wake().unwrap();
+        assert_eq!(m.calls.len(), 2);
+        assert_eq!(m.calls[1].1.scheduled_ms, 60_000);
+        assert_eq!(m.row().state.missed, 1);
+    }
+}
+
+#[test]
+fn apply_only_writes_changes_and_repairs() {
+    let mut m = Model::new();
+    m.apply(1, &job()).unwrap();
+    let writes = m.db.total_changes();
+    m.apply(1, &job()).unwrap();
+    assert_eq!(m.db.total_changes(), writes);
+    m.exec("UPDATE alarm SET at=7", &[]).unwrap();
+    m.apply(1, &job()).unwrap();
+    assert_eq!(m.alarm(), Some(92_000));
+    m.apply(2, &job()).unwrap();
+    assert_eq!(m.row().seq, 2);
+}
+
+#[test]
+fn last_answer_is_structured_and_checked_before_show() {
+    let mut m = Model::new();
+    m.apply(1, &job()).unwrap();
+    m.now = 92_000;
+    m.wake().unwrap();
+    let fields = m
+        .query(
+            "SELECT last_run,last_kind,last_status,last_started_ms,last_finished_ms FROM scheduler",
+            &[],
+        )
+        .unwrap();
+    assert!(fields[0][0].as_bytes().is_some());
+    assert_eq!(fields[0][1].as_str(), Some("success"));
+    assert_eq!(fields[0][2].as_i64(), Some(204));
+    assert_eq!(fields[0][3].as_i64(), Some(m.now));
+    assert_eq!(fields[0][4].as_i64(), Some(m.now));
+    m.exec("UPDATE scheduler SET last_kind='made up'", &[])
+        .unwrap();
+    assert!(m.ask("show", b"").unwrap_err().contains("restore"));
+}
+
+#[test]
+fn broken_foreign_and_ahead_rows_stop_retrying_and_explain_recovery() {
+    for bad in [
+        "seq='9'",
+        "app='foreign'",
+        "active=X'00'",
+        "form=2",
+        "wake_ms=NULL",
+    ] {
+        let mut m = Model::new();
+        m.apply(1, &job()).unwrap();
+        m.now = 92_000;
+        m.exec(&format!("UPDATE scheduler SET {bad}"), &[]).unwrap();
+        m.wake().unwrap();
+        assert_eq!(m.alarm(), None);
+        let why = m.ask("show", b"").unwrap_err();
+        assert!(why.contains("restore"), "{why}");
+        m.wake().unwrap();
+        assert_eq!(m.warnings, [why]);
+        assert!(m.calls.is_empty());
+    }
+}
+
+#[test]
+fn losing_every_answer_commit_exhausts_the_attempts() {
+    // Fail after saving the start or just before saving the answer.
+    for cut in [2, 6] {
+        let mut m = Model::new();
+        m.apply(1, &job()).unwrap();
+        m.elapsed = 25_000;
+        for attempt in 1..=3 {
+            m.now = m.alarm().unwrap();
+            m.crash_at(cut);
+            assert!(m.wake().is_err());
+            assert_eq!(m.row().state.active().unwrap().attempt, attempt);
+            m.cut = None;
+            m.now = m.alarm().unwrap();
+            m.wake().unwrap();
+            assert_eq!(
+                m.calls.len(),
+                if cut == 2 { 0 } else { usize::from(attempt) }
+            );
+            assert!(m.ask("show", b"").unwrap().contains(r#""kind":"timeout""#));
+        }
+        assert!(m.row().state.active().is_none());
+        assert_eq!(m.effects.len(), usize::from(cut == 6));
+        assert!(m.ask("show", b"").unwrap().contains(r#""failed":true"#));
     }
 }

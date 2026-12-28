@@ -26,7 +26,7 @@ fn asker(app: &StateKeys, secrets: &[SecretsKey]) -> Asker {
 }
 
 fn call() -> Call {
-    Call {
+    Call::Map {
         map: "users".into(),
         op: "repair".into(),
         body: ROW.into(),

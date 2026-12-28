@@ -529,7 +529,8 @@ async fn verify_run(
 ) -> anyhow::Result<(Run, Reading)> {
     let (_, sp) = crate::parse_bucket(text(&run.complete, "source")?)?;
     let reading = Reading::of_run(keys, sp, &run.apps, lanes.scratch()).await;
-    let reading = reading.map_err(|e| reading::of_the_run(id, e))?;
+    let mut reading = reading.map_err(|e| reading::of_the_run(id, e))?;
+    reading.restoring = keys.only.map(|only| only.app.to_owned());
     let bodies = files::Bodies::Unread;
     let run = verify_read(
         &reading, archive, ap, id, run, None, bodies, partial, false, lanes,
@@ -1296,6 +1297,10 @@ async fn execute_in(
     // The backup's components built for WASI 0.3, as (version, class), and
     // the version its `current` names: what the restored app serves.
     let mut wasi3 = Vec::new();
+    let required = reading
+        .job_sequence
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let mut archived_seq = 0;
     let mut served_version = None;
     if choice == DeployChoice::Backup {
         let mut judged = Vec::new();
@@ -1313,6 +1318,7 @@ async fn execute_in(
             let bytes = blob(&near, ap, object).await?;
             if tail == "current" {
                 let current = apps::Current::parse(&bytes).context("invalid current in backup")?;
+                archived_seq = current.seq;
                 served_version = Some(current.version);
             } else if tail.split('/').count() == 2 && tail.ends_with("/manifest") {
                 manifests.push(
@@ -1343,6 +1349,7 @@ async fn execute_in(
                 }
             }
         }
+        check_scheduler_sequence(required, archived_seq)?;
     }
     let wasi3: Vec<String> = wasi3
         .into_iter()
@@ -1409,6 +1416,7 @@ async fn execute_in(
                 .current()
                 .await?
                 .context("--deploy keep needs an existing deploy")?;
+            check_scheduler_sequence(required, current.seq)?;
             let kept = gated.runnable_manifest(&current.version).await;
             if begun(journal) && journal["binding"]["in_place"] == true {
                 kept.with_context(|| format!(

@@ -203,7 +203,13 @@ impl ActorState {
             }
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "alarm: actor not ready");
             self.timing.delivered(Delivered::Deferred);
-            self.retry_alarm().await;
+            if self.behind_deploy && self.address.class() == wasmkeep_sdk::jobs::SCHEDULER_CLASS {
+                // This node cannot touch the newer database. The deploy
+                // follower was notified by the host's sequence check.
+                self.alarms.after_deploy(self.address.clone(), hint, self.class.seq);
+            } else {
+                self.retry_alarm().await;
+            }
             return;
         }
         let Some(live) = self.live.as_mut() else {

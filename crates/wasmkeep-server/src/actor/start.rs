@@ -18,7 +18,7 @@ impl ActorService {
         config: ActorConfig,
         classes: Vec<(String, Component, Vec<u8>)>,
     ) -> Result<Self, Error> {
-        Self::with_scheduler(runtime, config, classes, None)
+        Self::with_scheduler(runtime, config, classes, None, false)
     }
 
     // Only the isolation tests supply a scheduler. No deployed class
@@ -26,26 +26,16 @@ impl ActorService {
     pub(super) fn with_scheduler(
         runtime: Runtime,
         mut config: ActorConfig,
-        mut classes: Vec<(String, Component, Vec<u8>)>,
+        classes: Vec<(String, Component, Vec<u8>)>,
         scheduler: Option<(Component, Vec<u8>, scheduler::Version)>,
+        reconcile_jobs: bool,
     ) -> Result<Self, Error> {
-        use wasmkeep_sdk::jobs::{RESERVED_CLASS, SCHEDULER_CLASS as CLASS};
-        let scheduler = if let Some((component, bytes, version)) = scheduler {
-            if classes.iter().any(|(name, ..)| name == CLASS) {
-                return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
-                    RESERVED_CLASS,
-                )));
-            }
+        use wasmkeep_sdk::jobs::SCHEDULER_CLASS as CLASS;
+        if let Some((_, _, version)) = &scheduler {
             config.access.set(CLASS, crate::Access::Internal);
             config.expire_after_idle.remove(CLASS);
-            config.batched.remove(CLASS);
-            config.peer_held.remove(CLASS);
-            classes.push((CLASS.into(), component, bytes));
             config.deploy_seq = version.seq;
-            Some(std::sync::RwLock::new(Arc::new(version)))
-        } else {
-            None
-        };
+        }
         // A call the host takes must be lifted whole before the host's own
         // check can answer it: the runtime's host-call limit stays above a
         // storage call at its bound (with room for the call's framing) and
@@ -94,6 +84,23 @@ impl ActorService {
                 }),
             );
         }
+        let scheduler = if let Some((component, bytes, version)) = scheduler {
+            ActorAddress::new(&config.tenant, CLASS, "x")
+                .map_err(|e| Error::InvalidClass(CLASS.into(), e.to_string()))?;
+            let class = link_class(&runtime, &linker, CLASS, &component, &bytes)?;
+            map.insert(
+                CLASS.into(),
+                Arc::new(ActorClass {
+                    seq: version.seq,
+                    rules: Arc::clone(&rules),
+                    writes: crate::apps::Writes::Strict,
+                    ..class
+                }),
+            );
+            Some(std::sync::RwLock::new(Arc::new(version)))
+        } else {
+            None
+        };
         let classes: Classes = Arc::new(std::sync::RwLock::new(map));
         // The deployed version's front, linked like its classes: one that
         // does not link stops the start.
@@ -439,9 +446,12 @@ impl ActorService {
             .with_quota(config.max_app_blob_bytes)
             .with_labels(Arc::clone(&app_labels)),
         );
+        let scheduler_reconcile = (reconcile_jobs && scheduler.is_some())
+            .then(|| scheduler::Reconciler::new(config.deploy_seq));
         let service = Self {
             inner: Arc::new(ServiceInner {
                 scheduler,
+                scheduler_reconcile,
                 codeless,
                 blobs,
                 assets: std::sync::RwLock::new(assets),
@@ -535,6 +545,9 @@ impl ActorService {
             std::time::Instant::now(),
         );
         let _ = fire_to.set(Arc::downgrade(&service.inner));
+        if let Some(reconcile) = &service.inner.scheduler_reconcile {
+            reconcile.start(Arc::downgrade(&service.inner));
+        }
         tokio::spawn(sample_disk(Arc::downgrade(&service.inner), data_dir));
         memory::spawn(
             Arc::downgrade(&service.inner),

@@ -2317,6 +2317,10 @@ impl ActorState {
             inner.deploy_wakeup.notify_one();
             self.behind_deploy = true;
             self.drop_instance().await;
+            if self.address.class() == wasmkeep_sdk::jobs::SCHEDULER_CLASS {
+                let why = format!("The actor already ran deploy {recorded}. This node runs {node}");
+                return Err(wasmkeep_sdk::jobs::recovery(self.address.name(), &why));
+            }
             return Err(format!(
                 "the actor already ran deploy {recorded}; this node runs {node} and is updating"
             ));
