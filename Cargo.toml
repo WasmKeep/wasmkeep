@@ -48,6 +48,8 @@ bytes = "=1.12.1"
 # Outbound HTTP under an egress policy (crates/wasmkeep-server/src/egress.rs):
 # the same crates and features wasmtime-wasi-http's default sender uses.
 http = "=1.5.0"
+# The dates of the bucket's answers; hyper has it already.
+httpdate = "=1.0.3"
 http-body = "=1.1.0"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "tls12", "logging", "std"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }

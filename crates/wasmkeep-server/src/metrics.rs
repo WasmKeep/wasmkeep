@@ -2222,6 +2222,17 @@ pub(crate) fn takeover_step(step: TakeoverStep, after: Duration) {
     METRICS.takeover_seconds[step as usize].observe(after);
 }
 
+/// How far this node's clock is from the bucket's, and from the other nodes' (ms; ahead:
+/// positive); `i64::MIN`: not known.
+static CLOCK_OFFSETS: [std::sync::atomic::AtomicI64; 2] =
+    [const { std::sync::atomic::AtomicI64::new(i64::MIN) }; 2];
+
+pub(crate) fn clock_offsets(bucket: Option<i64>, nodes: Option<i64>) {
+    for (at, ms) in CLOCK_OFFSETS.iter().zip([bucket, nodes]) {
+        at.store(ms.unwrap_or(i64::MIN), Ordering::Relaxed);
+    }
+}
+
 /// A witness call this node made was answered after `elapsed`.
 pub(crate) fn witness_round_trip(call: WitnessCall, elapsed: Duration) {
     METRICS.witness_call_seconds[call as usize].observe(elapsed);

@@ -1767,6 +1767,8 @@ impl Cluster {
         // Against every heartbeat, live or not: a twin whose clock lags
         // may look stale.
         self.check_twin(all);
+        let mine = self.membership.process().unwrap_or(&self.node_id);
+        self.clocks.compare(all, mine);
         self.note_future_leases(all);
         // The view and the trust judge each heartbeat by its `written_at`,
         // or by when the process first read it if that is earlier (a clock

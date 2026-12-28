@@ -31,6 +31,7 @@ use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
 use crate::http::{ArrivedOnClusterPort, OriginalPath, text_response};
 
+mod clocks;
 mod failover_wait;
 mod forwarding;
 mod handoff;
@@ -726,6 +727,8 @@ pub(crate) struct Cluster {
     pub(crate) writes: Arc<crate::counted_store::Writes>,
     /// [`ClusterConfig::attempts`].
     attempts: Option<Arc<crate::settle::Settle>>,
+    /// Says how far this node's clock is from the others'. Nothing goes by it.
+    clocks: Arc<clocks::Clocks>,
     /// This node's stop was complete: its `released` lease says so.
     stopped_complete: std::sync::atomic::AtomicBool,
     /// Idle snapshots this node takes at once (ADR 0042, section 2): a
@@ -1317,6 +1320,11 @@ impl Cluster {
         sealing.keeps(config.history_retention, !config.idle_compaction);
         let said = Arc::clone(&sealing);
         let validity = Arc::new(NodeValidity::new());
+        let clocks = Arc::new(clocks::Clocks::new(&config.lease, config.attempts.clone()));
+        {
+            let clocks = Arc::clone(&clocks);
+            membership.set_clock_source(Box::new(move || clocks.bucket_offset_ms()));
+        }
         let lease = Arc::clone(&validity);
         membership.set_sealed_source(Box::new(move || {
             let now = lease.get();
@@ -1404,6 +1412,7 @@ impl Cluster {
             first_read: Mutex::new(config.first_read.clone()),
             writes,
             attempts: config.attempts.clone(),
+            clocks,
             stopped_complete: std::sync::atomic::AtomicBool::new(false),
             after_removal_wait: config.after_removal_wait.unwrap_or_else(|| {
                 Duration::from_millis(wasmkeep_cluster::node_lease::after_removal_wait_ms(

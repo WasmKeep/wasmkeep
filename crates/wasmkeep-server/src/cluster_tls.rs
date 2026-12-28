@@ -841,6 +841,7 @@ mod tests {
             witness_store: None,
             witness_says: Default::default(),
             can_trace: false,
+            clock_ms: None,
             process: None,
         }
     }

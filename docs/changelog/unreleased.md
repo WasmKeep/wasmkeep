@@ -16,6 +16,10 @@
   free they were fenced and taken) and `wasmkeep_restore_part_seconds` (the listing,
   the reads, what the witness held).
 
+- A node says how far its **clock is off** from the other nodes', and warns from 1 s on. `cluster
+  status` and `wasmkeep_clock_offset_milliseconds` show it. Nothing else changes: it is for
+  you to set the clock ([details](../protocols/leases.md#a-clock-that-is-off)).
+
 ### Changed
 
 - A dead node's actors are free **when its lease and the grace end**, about 15 s after

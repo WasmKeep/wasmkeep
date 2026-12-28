@@ -164,6 +164,7 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
     let a = Membership::new(&mem, At(&t), "a", "real:1", 3_000, 0).unwrap();
     run(a.heartbeat()).unwrap();
     let forged = NodeInfo {
+        clock_ms: None,
         id: "a".into(),
         address: "attacker:1".into(),
         version: "0".into(),
@@ -216,6 +217,7 @@ fn retired_heartbeat_headers_do_not_decode() {
 
 fn tls_node() -> NodeInfo {
     NodeInfo {
+        clock_ms: None,
         id: "a".into(),
         address: "http://10.0.0.1:8080".into(),
         version: "1".into(),
@@ -447,6 +449,7 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
     let reads_secrets = lines.next() == Some("secrets");
     lines.next();
     Some(NodeInfo {
+        clock_ms: None,
         id,
         address,
         version,
@@ -1149,4 +1152,26 @@ fn an_0_18_heartbeat_reader_passes_over_what_a_node_says_of_an_encrypted_app() {
     let before = a.lease_payload();
     a.set_sealed_source(Box::new(|| (false, None)));
     assert_eq!(a.lease_payload(), before);
+}
+
+/// How far a node's clock is from the bucket's, said and read, also negative; a node of
+/// before says nothing, and what does not read is nothing.
+#[test]
+fn a_heartbeat_says_how_far_its_clock_is_from_the_buckets() {
+    let node = NodeInfo {
+        clock_ms: Some(-4_321),
+        ..tls_node()
+    };
+    let text = String::from_utf8(node.payload()).unwrap();
+    assert!(
+        text.lines().nth(8).unwrap().contains(" clock=-4321"),
+        "{text}"
+    );
+    let read = |text: &str| {
+        let body = format!("wasmkeep-node 3\nlive i\n5\n{text}");
+        NodeInfo::decode(body.as_bytes()).unwrap().clock_ms
+    };
+    assert_eq!(read(&text), Some(-4_321));
+    assert_eq!(read(&text.replace(" clock=-4321", "")), None);
+    assert_eq!(read(&text.replace("clock=-4321", "clock=soon")), None);
 }
