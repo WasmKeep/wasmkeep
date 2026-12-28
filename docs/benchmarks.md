@@ -1395,7 +1395,7 @@ Native is `cargo build --release` on the workstation (it needs glibc
 A real bucket adds its PUT round trip to durable writes: 54 ms next to
 OVHcloud Object Storage, 587 ms from a desktop to R2
 ([measured](#three-nodes-against-a-real-bucket)).
-Failover is set by the node lease timings (15 to about 21 s after the
+Failover is set by the node lease timings (15 to about 16 s, and up to about 21 s before 0.26, after the
 node's last heartbeat) plus a restore; see
 [Running a cluster](cluster.md#how-it-works).
 

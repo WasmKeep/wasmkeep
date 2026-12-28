@@ -328,8 +328,10 @@ early did not help: a listing of more than 4,096 objects had nothing read.
   there from the first request to the last answer is listed. One that lands or goes
   meanwhile may be missing, and a plan with a hole is made again from a new listing,
   or refused, by the same rules as before.
-- **A bucket that lists in no order** (S3 directory buckets) is found out by the keys
-  themselves, and listed page after page.
+- **The parts rest on the order of the keys,** which S3 promises: a range ends at the first
+  key past it. A bucket that lists in no order (S3 directory buckets) is found out by the
+  keys it gave, and listed page after page. One that gave every key in order but one, past
+  the end of a range, would not be: what followed in that range would be missing.
 - **Bounds.** A listing asks for at most 64 ranges, wider ones for a longer history.
   All listings of a node share 64 places, and each has one of its own besides: a
   hundred at once are not slower than before. Requests: one page more for each

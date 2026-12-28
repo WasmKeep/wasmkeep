@@ -153,7 +153,7 @@ shards' or queues' tables once.
 - **The shard count is part of the data layout**: changing it moves keys,
   so it needs a migration (read every shard, write through the new count).
 - **Failover**: a shard or queue is one actor, so it is unavailable for a
-  failover window when its node dies: 15 to about 21 s after the node's
+  failover window when its node dies: 15 to about 16 s after the node's
   last write with the default timings (ADR 0020), then the restore.
   Pending alarms (push deliveries, expiry) fire a lease period plus grace
   after they were due, as for any actor.

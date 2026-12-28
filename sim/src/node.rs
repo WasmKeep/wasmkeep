@@ -1293,7 +1293,6 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         seen: Option<NodeLeaseObject>,
         seen_at: u64,
     ) {
-        let cfg = self.setup.config;
         let key = format!("{}{peer}", self.setup.nodes_prefix);
         match seen.filter(|o| o.state == NodeState::Live) {
             Some(o) => {

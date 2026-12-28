@@ -329,7 +329,11 @@ fn collecting_the_segment_under_the_snapshot_is_caught() {
 /// comes back.
 fn deletes_hold(rules: Rules, what: &str) {
     let (mut acked, mut deletes, mut wakes, mut generations, mut read_acks) = (0, 0, 0, 0, 0);
-    for seed in 0..seeds() {
+    let mut lapsed = 0;
+    // The race that `a_delete_acked_after_its_hold_ended_can_bring_data_back` shows comes
+    // once in some 60 seeds.
+    let seeds = seeds().max(1_000);
+    for seed in 0..seeds {
         let outcome = simulate(seed, rules, Duration::from_secs(30));
         match check(&outcome) {
             Ok(n) => acked += u64::try_from(n).unwrap(),
@@ -337,6 +341,7 @@ fn deletes_hold(rules: Rules, what: &str) {
         }
         deletes += u64::try_from(outcome.resets.iter().filter(|r| r.acked).count()).unwrap();
         wakes += outcome.wakes;
+        lapsed += outcome.lapsed_deletes;
         read_acks += outcome.read_acks;
         generations += outcome
             .acked
@@ -345,25 +350,27 @@ fn deletes_hold(rules: Rules, what: &str) {
             .max()
             .unwrap_or(0);
     }
-    assert!(acked > seeds() * 10, "too few writes ({acked})");
+    assert!(acked > seeds * 10, "too few writes ({acked})");
+    assert!(deletes > seeds, "too few acknowledged deletes ({deletes})");
+    assert!(wakes > seeds / 4, "parked holds rarely woken ({wakes})");
     assert!(
-        deletes > seeds(),
-        "too few acknowledged deletes ({deletes})"
-    );
-    assert!(wakes > seeds() / 4, "parked holds rarely woken ({wakes})");
-    assert!(
-        read_acks > seeds() / 4,
+        read_acks > seeds / 4,
         "deletes rarely acknowledged on a restore ({read_acks})"
     );
     assert!(
-        generations > seeds() * 3,
+        generations > seeds * 3,
         "ownership rarely changed ({generations})"
+    );
+    assert!(
+        lapsed >= 4,
+        "{lapsed} deletes ended after their hold with the lease valid"
     );
     eprintln!(
         "replication {what}: {} seeds x 30 s: {acked} acknowledged writes and {deletes} \
          acknowledged deletes ({read_acks} found carried out by a restore), none lost, \
-         nothing deleted back; {wakes} wakes",
-        seeds()
+         nothing deleted back; {wakes} wakes; {lapsed} deletes ended after their hold, the \
+         lease valid again",
+        seeds
     );
 }
 

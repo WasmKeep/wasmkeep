@@ -113,8 +113,9 @@ status`, `cluster verify`, draining, moving and deleting) and
   default), and once 15 s (the ttl plus a 5 s grace period) have passed
   since its last write, writes it **fenced**: no reader counts that node
   live any more, its actors are free, and the next request for one of
-  them starts it on another node (15 to about 16 s after the node's
-  last write). If its process was only cut off from the bucket, its next
+  them starts it on another node (mostly 15 to about 16 s after the
+  node's last write; 5 to 8 s more if the bucket does not answer the
+  fence, or if the peer had itself lost the bucket just before). If its process was only cut off from the bucket, its next
   write fails and it stops (a service manager restarts it). A node whose
   own lease runs out (the bucket unreachable for 8 s) drops every actor
   at once and takes them again, at new generations, once its lease is
@@ -178,8 +179,9 @@ status`, `cluster verify`, draining, moving and deleting) and
 
 ### When a node dies: what a caller sees
 
-Between a node's death and the takeover of its actors (15 to about 16 s
-after its last lease write, with the defaults), no node can run them. A
+Between a node's death and the takeover of its actors (mostly 15 to about
+16 s after its last lease write, with the defaults, and a second more for a
+request that was kept), no node can run them. A
 surviving node that gets a request for one of them does one of two
 things.
 

@@ -93,7 +93,7 @@ use wasmkeep_cluster::node_lease::{
     AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, ReadEvent, ReadFault,
     created_fence, fence_window_ms, frees, older_than, operator_fence, tail,
 };
-use wasmkeep_sim::check::{double_ownership, stop_process};
+use wasmkeep_sim::check::{DoubleOwnership, double_ownership, stop_process};
 use wasmkeep_sim::driver::{Claim, Env, SkewedClock};
 use wasmkeep_sim::node::{
     Breaks, Held, LeaseNode, NodeBuckets, NodeSetup, UNRESOLVED_WAIT_MS, take_fences,
@@ -1326,6 +1326,8 @@ async fn run_node(
 }
 
 struct Outcome {
+    /// The instances (as claims name them) whose live lease the operator deleted.
+    live_deleted: Vec<u64>,
     /// Writes of `live X` the bucket applied after a `fenced X` or
     /// `released X` under the same key ([`bucket::take_revived`]).
     revived: bucket::Revived,
@@ -1359,6 +1361,17 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
 /// no hold given up; halfway, the node holding the actor is killed for
 /// good, and each survivor asks for the actor once.
 fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool) -> Outcome {
+    simulate_sparing(seed, variant, duration, scenario, false)
+}
+
+/// `spared`: the same run, but a DELETE of the operator that meets a live lease leaves it.
+fn simulate_sparing(
+    seed: u64,
+    variant: Variant,
+    duration: Duration,
+    scenario: bool,
+    spared: bool,
+) -> Outcome {
     let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
     let shared = Arc::new(Mutex::new(Shared::default()));
     let out = Arc::clone(&shared);
@@ -1389,6 +1402,7 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
         take_fences();
         take_unpins();
         bucket::take_revived();
+        bucket::spare_live_leases(spared);
         // Slots 0 to 2 run n1 to n3; slot 3 runs n1's twin.
         for slot in 0..=TWIN {
             // No twin with the hot operator: it deletes a lease so often
@@ -1601,7 +1615,12 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
         revived.over_end
     );
     let s = out.lock().unwrap();
+    let live_deleted = bucket::live_leases_deleted();
     Outcome {
+        live_deleted: live_deleted
+            .iter()
+            .filter_map(|i| u64::from_str_radix(i, 16).ok())
+            .collect(),
         own_ended: s.own_ended,
         revived,
         claims: s.claims.clone(),
@@ -1921,7 +1940,7 @@ fn a_broken_move_or_take_is_caught() {
 /// shows the same reads judged as read give two owners.
 #[test]
 fn stale_lease_reads_never_free_a_held_record() {
-    let (mut acquired, mut behind) = (0, 0);
+    let (mut acquired, mut behind, mut out_of_band) = (0, 0, 0);
     let mut reasons: HashMap<&'static str, u64> = HashMap::new();
     // `WASMKEEP_SIM_SEED` runs that one seed's checks alone (no floors).
     let only = only_seed();
@@ -1932,7 +1951,11 @@ fn stale_lease_reads_never_free_a_held_record() {
     for seed in run {
         let o = simulate(seed, Variant::StaleReads, Duration::from_secs(30));
         if let Some(d) = double_ownership(&o.claims) {
-            panic!("seed {seed}: two owners under stale reads: {d:?}");
+            assert!(
+                by_a_live_lease_deleted(&o, &d),
+                "seed {seed}: two owners under stale reads: {d:?}"
+            );
+            out_of_band += 1;
         }
         if let Some(pair) = shared_generation(&o.holds) {
             panic!("seed {seed}: one generation, two holds under stale reads: {pair:?}");
@@ -1948,16 +1971,63 @@ fn stale_lease_reads_never_free_a_held_record() {
     }
     eprintln!(
         "{} seeds with stale lease reads: {acquired} acquisitions {reasons:?}, \
-         {behind} reads behind the newest read again",
+         {behind} reads behind the newest read again, {out_of_band} seeds with two owners \
+         after a live lease was deleted",
         seeds()
     );
     let floor = (seeds() / 20).max(1);
     assert!(acquired > seeds() * 5, "{acquired} acquisitions");
     assert!(behind >= floor, "{behind} reads behind, want {floor}");
+    // Once in some 100,000: more would hide something else.
+    assert!(out_of_band <= 1 + seeds() / 20_000, "{out_of_band} seeds");
     for r in ["fenced", "another instance"] {
         let n = reasons.get(r).copied().unwrap_or(0);
         assert!(n >= floor, "{n} acquisitions after {r:?}, want {floor}");
     }
+}
+
+/// Whether the two owners of `d` are the limit of leases deleted out of band (ADR 0020): the
+/// first one's live lease was deleted while it ran, another process of its id, or its own
+/// late create, then wrote over the absence, and its record was free.
+fn by_a_live_lease_deleted(o: &Outcome, d: &DoubleOwnership) -> bool {
+    let first = if d.a.generation < d.b.generation {
+        &d.a
+    } else {
+        &d.b
+    };
+    o.live_deleted.contains(&first.instance)
+}
+
+/// Seeds that gave two owners under stale reads with the correct rules, by that limit; the
+/// first only since nodes look between two rounds. A change of the schedule moves them:
+/// they stay a check that no such seed gives two owners without the mark.
+const LIVE_LEASE_DELETED: [u64; 4] = [62_766, 227_668, 277_031, 278_069];
+
+/// They are that limit and nothing else: with the mark, or not at all, and not at all in
+/// the same run whose operator's DELETEs leave a live lease alone.
+#[test]
+fn two_owners_under_stale_reads_need_a_live_lease_deleted() {
+    let run = Duration::from_secs(30);
+    let mut shown = 0;
+    let more = only_seed().map_or(0..seeds(), |s| s..s + 1);
+    for seed in LIVE_LEASE_DELETED.into_iter().chain(more) {
+        let o = simulate(seed, Variant::StaleReads, run);
+        if let Some(d) = double_ownership(&o.claims) {
+            shown += 1;
+            assert!(by_a_live_lease_deleted(&o, &d), "seed {seed}: {d:?}");
+        }
+        let o = simulate_sparing(seed, Variant::StaleReads, run, false, true);
+        assert!(o.live_deleted.is_empty());
+        if let Some(d) = double_ownership(&o.claims) {
+            panic!("seed {seed}: two owners and no live lease deleted: {d:?}");
+        }
+        assert!(shared_generation(&o.holds).is_none(), "seed {seed}");
+    }
+    eprintln!("two owners by a live lease deleted: {shown} seeds, none without");
+    assert!(
+        only_seed().is_some() || shown > 0,
+        "no known seed shows the limit any more: search again"
+    );
 }
 
 /// The node's epoch rule (a lapse ends every hold, even when the lease is
@@ -2185,19 +2255,15 @@ fn stale_peer_reads_with_a_hot_operator_never_free_a_held_record() {
 const KNOWN_STALE_PEERS: [u64; 1] = [34_915];
 
 /// The same, on the stale-reads variant (`StaleReads`): 37507.
-///
-/// Four of the first 300,000 seeds of `StaleReads` give two owners with the correct
-/// rules (62766, 227668, 277031 and 278069; the last three also before nodes looked
-/// between two rounds). In each the operator deletes a running process's live lease and
-/// n1's twin starts over the absence: the limit of leases deleted out of band.
 const KNOWN_STALE_READS: [u64; 1] = [37_507];
 
 /// Seeds where the hot operator deletes a running process's live lease,
 /// and a fence it created earlier, whose create had timed out, lands after
 /// that delete (ADR 0020, amendment of 2026-11-28). Dated by the
 /// operator's clock when sent, it freed the record that process holds
-/// (two owners, #303); dated ahead, it frees nothing early.
-const KNOWN_LATE_FENCE: [u64; 3] = [201_015, 87_854, 127_417];
+/// (two owners, #303); dated ahead, it frees nothing early. First shown by 87854 and 127417,
+/// which show nothing since nodes look between two rounds.
+const KNOWN_LATE_FENCE: [u64; 1] = [201_015];
 
 /// A seed where the hot operator reaches a created fence deleted out of
 /// band before its date (ADR 0020, amendment of 2026-11-28): a delete the
@@ -2399,7 +2465,8 @@ const KNOWN_ABSENT: u64 = 73_281;
 
 /// A lease gone for the unpin window dropped from the newest reads (the
 /// rule of ADR 0020's amendment of 2026-11-27, never released) is caught,
-/// under the plain stale reads: on seed 10077, before nodes looked between two rounds,
+/// under the plain stale reads. The case as first found (seed 10077, which shows nothing
+/// since nodes look between two rounds; the events of the seed below were not traced):
 /// n1 fenced n2's process, the operator's delete (its answer lost) landed,
 /// the key stayed absent past ttl plus grace and n1 dropped its entry; n2
 /// started again, created its lease and acquired; n1's next judging read
@@ -2420,9 +2487,9 @@ fn a_gone_lease_dropped_from_the_newest_reads_is_caught() {
 const KNOWN_GONE_DROPPED: u64 = 47_656;
 
 /// The unpin window counted across a gap with no reads is caught, under
-/// the plain stale reads, with no superseded instances kept: on seed 10239, before
-/// nodes looked between two rounds,
-/// n3 holds n1's `live` body of one instance and is served the `fenced`
+/// the plain stale reads, with no superseded instances kept. The case as first found (seed
+/// 10239, which shows nothing since nodes look between two rounds; the events of the seed
+/// below were not traced): n3 holds n1's `live` body of one instance and is served the `fenced`
 /// body of n1's earlier instance three times; it reads n1 no more for
 /// longer than ttl plus grace (its own renewals timing out); n1 restarts
 /// and acquires; the next judging read is served that `fenced` body
