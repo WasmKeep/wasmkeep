@@ -1203,9 +1203,6 @@ async fn execute_in(
         (None, Some(id)) => id.to_owned(),
         (None, None) => latest(archive, ap).await?.context("no latest run")?,
     };
-    if let Some(change) = change {
-        change.begin_with_details(Some(&id), None).await?;
-    }
     prune::pin(archive, ap, &id).await?;
     // Full verification is mandatory even on resume, before any target write.
     let root_key = key(ap, &format!("runs/{id}/root"));
@@ -1476,6 +1473,10 @@ async fn execute_in(
         None
     };
     let lock = key(&base, "restore-lock");
+    // Everything that refuses was asked: this is the first write to the target.
+    if let Some(change) = change {
+        change.begin_with_details(Some(&id), None).await?;
+    }
     let (lock_version, lock_nonce) = acquire_lock(target, &lock, &binding).await?;
     let result = async {
         nodes(args, target, tp).await?;

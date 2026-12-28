@@ -170,6 +170,10 @@ Older binaries and direct bucket writes can leave gaps. A command can
 also stop before its first write. For example, `deploy --recreate`
 checks the wait, restore fence and upgrade floor before showing a plan.
 
+A command that finds a reason to refuse before its first write leaves no
+record, and nothing else either. Where the check and the write are one
+step, as in `app delete`, the record says `failed` with the kind `refused`.
+
 ## Retention
 
 Only a write can confirm the right to create an intent. A deploy may

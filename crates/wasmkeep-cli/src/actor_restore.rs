@@ -187,9 +187,10 @@ async fn execute_in(
         wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), prefix.clone());
     if let Some(id) = &args.resume {
         let key = control::checked_restore_key(&root, &class, &name, id)?;
-        change.begin().await?;
         println!("Operation ID: {id}");
+        // Without the request there is nothing to write: this only looks for its end.
         if keys.get_body(&key).await?.is_some() {
+            change.begin().await?;
             let _ = crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY).await;
         }
         if wait(args, &keys, &key, id, None).await? {
@@ -234,7 +235,7 @@ async fn execute_in(
     let (export, source, run) = if let Some(archive) = &archive {
         let mut opens = secrets.clone();
         opens.extend(wasmkeep_cli::load_secrets_keys(&args.from_secrets)?);
-        // Export pins this exact run in the archive.
+        // Export pins this exact run in the archive: refused, a change leaves no pin there.
         change.begin().await?;
         let from = wasmkeep_cli::backup::export_actor(
             archive,

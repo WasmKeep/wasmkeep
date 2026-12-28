@@ -1545,6 +1545,8 @@ old_node_returns() { # old_node_returns WHEN [BINARY]
   local b=${2:-$old_bin} name its_label want log_from t0 answered="" rc="" secs said path code c_version up
   name=$(label "$b"); its_label=$("$b" --version | cut -d' ' -f2)
   want='older than the floor|upgrade was finalized at'
+  # One two minors back may not get that far: it does not link what the app's class imports.
+  [ "$b" = "$old_bin" ] || want="$want|a matching implementation was not found in the linker"
   log "---- step $step: node c new -> $name $1, which must not serve"
   if ! new cluster drain c --bucket "$BUCKET" >/dev/null; then fail "drain c refused"; fi
   wait_state c drained 90 || true

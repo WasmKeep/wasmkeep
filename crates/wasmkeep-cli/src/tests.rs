@@ -1568,6 +1568,7 @@ fn stable_id_actor_delete_timeout_finish_recreate_resume() {
             .collect::<Vec<_>>()
     };
     let before = app_keys();
+    let all = keys_of(&store);
     for unknown in ["deadbeef", "../../invalid"] {
         assert!(
             super::actor_delete_on(
@@ -1577,7 +1578,8 @@ fn stable_id_actor_delete_timeout_finish_recreate_resume() {
             )
             .is_err()
         );
-        assert_eq!(app_keys(), before);
+        // Refused: not even a record of it.
+        assert_eq!(keys_of(&store), all);
     }
 
     for _ in 0..2 {

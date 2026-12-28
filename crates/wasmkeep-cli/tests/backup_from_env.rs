@@ -177,13 +177,7 @@ async fn a_backup_restores_into_a_bucket_of_another_account_and_region() {
     // One environment reads one side only.
     let refused = backup(&recovery, &restore);
     assert!(!refused.status.success());
-    assert!(
-        recovery
-            .keys()
-            .await
-            .iter()
-            .all(|k| k.starts_with("prod/changes/"))
-    );
+    assert_eq!(recovery.keys().await, [""; 0]);
 
     let with_file = [&restore[..], &["--from-env", file]].concat();
     succeeded(&backup(&recovery, &with_file));
@@ -246,6 +240,39 @@ async fn archived(dir: &Path) -> (Arc<S3>, Arc<S3>, String) {
             .unwrap();
     }
     (live, archive, file)
+}
+
+/// Refused late, after the whole archive was checked: the target is as it was, without even
+/// a record of the try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_is_refused_writes_nothing_to_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, _archive, file) = archived(dir.path()).await;
+    let target = S3::start("recovery", "ap-south-1").await;
+    // The same floor, so that nothing refuses before the look at what is there.
+    let floor = Key::from("prod/formats/acme/shop/floor");
+    let body = live.store.get(&floor).await.unwrap().bytes().await.unwrap();
+    target.store.put(&floor, body.into()).await.unwrap();
+    let there = Key::from("prod/state/acme/shop/actors/cart/somebody/head");
+    let body = object_store::PutPayload::from_static(b"of another life");
+    target.store.put(&there, body).await.unwrap();
+    let before = target.keys().await;
+    let restore = [
+        "restore",
+        "--from",
+        "s3://archive/fleet",
+        "--from-env",
+        &file,
+        "--app",
+        "acme/shop",
+        "--bucket",
+        "s3://recovery/prod",
+    ];
+    let refused = backup(&target, &restore);
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("requires --in-place"), "{said}");
+    assert_eq!(target.keys().await, before);
 }
 
 #[tokio::test(flavor = "multi_thread")]

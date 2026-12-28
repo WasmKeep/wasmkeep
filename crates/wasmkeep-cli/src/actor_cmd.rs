@@ -418,6 +418,20 @@ pub(super) fn actor_delete_on(
             rt.block_on(check)?;
         }
     }
+    let dropped = || {
+        anyhow::anyhow!(
+            "the request to delete {actor} was dropped without an outcome (expired by a \
+             node's clock, or not an actor address): nothing is known to be deleted"
+        )
+    };
+    // One that nobody knows is refused, and leaves no record.
+    if args.resume.is_some()
+        && !listed(&keys)?
+            .iter()
+            .any(|(k, _)| *k == key || control::DeleteOutcome::of(k, &key).is_some())
+    {
+        return Err(dropped());
+    }
     let actor_name = Actor(class.clone(), name.clone());
     let op = if args.resume.is_some() {
         Operation::ActorDeleteResume(actor_name)
@@ -505,10 +519,7 @@ pub(super) fn actor_delete_on(
                 }
             }
             if !now.iter().any(|(k, _)| *k == key) {
-                anyhow::bail!(
-                    "the request to delete {actor} was dropped without an outcome (expired by a \
-                     node's clock, or not an actor address): nothing is known to be deleted"
-                );
+                return Err(dropped());
             }
             if std::time::Instant::now() >= deadline {
                 change.requested();
