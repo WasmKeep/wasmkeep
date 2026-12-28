@@ -1507,3 +1507,24 @@ async fn a_damaged_job_names_the_job_and_manifest() {
         report.to_text()
     );
 }
+
+#[tokio::test]
+async fn verify_accepts_tzif1() {
+    let store = whole_bucket().await;
+    let manifest = include_bytes!("../../../../scripts/mixed-version/manifest-11-tzif1");
+    put(&store, "p/q/apps/acme/shop/current", b"00ff 3 3\n".to_vec()).await;
+    put(
+        &store,
+        "p/q/apps/acme/shop/00ff/manifest",
+        manifest.to_vec(),
+    )
+    .await;
+    put(
+        &store,
+        "p/q/apps/acme/shop/00ff/counter.wasm",
+        b"\0asm\r\0\x01\0".to_vec(),
+    )
+    .await;
+    let report = check(&store, true).await;
+    assert_eq!(report.exit_code(), 0, "{}", report.to_text());
+}

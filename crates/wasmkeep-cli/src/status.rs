@@ -3429,3 +3429,23 @@ mod discovery_requests {
         }
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn status_reports_manifest_11_with_tzif1() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let manifest = include_bytes!("../../../scripts/mixed-version/manifest-11-tzif1");
+    store
+        .put(&StorePath::from("apps/t/a/current"), "v1 1 3\n".into())
+        .await
+        .unwrap();
+    store
+        .put(
+            &StorePath::from("apps/t/a/v1/manifest"),
+            manifest.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let apps = read_apps(&store, "", "memory", None).await.unwrap();
+    assert_eq!(apps[0].manifest_format, Some(11));
+}

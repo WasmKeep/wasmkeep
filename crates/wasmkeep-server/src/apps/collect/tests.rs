@@ -36,6 +36,7 @@ async fn lineage(n: usize) -> (Arc<dyn ObjectStore>, AppRef) {
     };
     for i in 0..n {
         let manifest = Manifest {
+            zones: BTreeMap::new(),
             jobs: BTreeMap::new(),
             assets: None,
             previous: (i > 0).then(|| format!("v{}", i - 1)),
@@ -197,6 +198,7 @@ async fn a_previous_that_is_not_a_version_id_ends_the_walk() {
     // address the whole app. The walk stops there instead.
     let (store, app) = lineage(8).await;
     let manifest = Manifest {
+        zones: BTreeMap::new(),
         jobs: BTreeMap::new(),
         assets: None,
         previous: Some("/".into()),
@@ -280,6 +282,7 @@ async fn version_dir(store: &Arc<dyn ObjectStore>, id: &str, previous: Option<Op
     put(store, &format!("apps/acme/shop/{id}/counter.wasm"), "wasm").await;
     if let Some(previous) = previous {
         let manifest = Manifest {
+            zones: BTreeMap::new(),
             jobs: BTreeMap::new(),
             assets: None,
             previous: previous.map(str::to_owned),

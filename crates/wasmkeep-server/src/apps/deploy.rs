@@ -732,6 +732,7 @@ impl AppRef {
             }
         }
         let mut manifest = Manifest {
+            zones: BTreeMap::new(),
             jobs: BTreeMap::new(),
             assets,
             previous: None,

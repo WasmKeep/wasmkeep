@@ -1236,12 +1236,6 @@ async fn execute_in(
     // Only deploy payloads and secrets are allowed to become target metadata;
     // in particular, a trailing slash must not normalize into a fence key.
     let source_app = format!("{}/", key(sp, &format!("apps/{name}")));
-    if app.get("files").is_none() {
-        let imports = imports_blobs(archive, ap, app, &source_app, target, &base, choice).await?;
-        if let Some(warning) = missing_files_warning(imports, app) {
-            eprintln!("{warning}");
-        }
-    }
     for object in array(app, "objects")? {
         let tail = text(object, "key")?
             .strip_prefix(&source_app)
@@ -1420,6 +1414,14 @@ async fn execute_in(
         Ok(())
     };
     check_kept().await?;
+    // Older backups need an import check. With keep it reads the target
+    // deploy, so report a missing deploy first.
+    if app.get("files").is_none() {
+        let imports = imports_blobs(archive, ap, app, &source_app, target, &base, choice).await?;
+        if let Some(warning) = missing_files_warning(imports, app) {
+            eprintln!("{warning}");
+        }
+    }
     if let (Some(floor), Some(note)) = (checked.raise, floor_note(&checked)) {
         eprintln!("WARNING: this restore sets the upgrade floor of {name} to {floor}; {note}.");
     }
@@ -1675,6 +1677,11 @@ async fn execute_in(
             }
             // Once more, while nothing is replaced: the undo backup takes its time.
             plan.check().await?;
+        }
+        // A deploy could have landed before the fence. Check again while
+        // an in-place restore can still be aborted. Check on resume too.
+        check_kept().await?;
+        if journal["phase"] == "prepare" {
             journal["phase"] = json!(if args.in_place { "clear" } else { "copy" });
             save_journal(target, &fence, &journal).await?;
         }
@@ -1683,8 +1690,6 @@ async fn execute_in(
         // a resume in clear or copy included: the nodes are listed again
         // after it, then the gate runs on the floor the target now has.
         // `--abort` leaves the floor.
-        // A deploy could have landed before the restore acquired its fence.
-        check_kept().await?;
         let checked = gated.check_restore(archived_floor, &manifests, begun(&journal)).await?;
         gated.settle_restored_floor(checked.raise).await?;
         if let Some(floor) = checked.raise {

@@ -98,13 +98,24 @@ cron = "15 8 * * MON-FRI"
 timezone = "Europe/Paris"
 actor = "worker/digest"
 path = "/"
+attempts = 12
+timeout_seconds = 25
 ```
 
-Use the same naming rules as for a class. Set `actor` to `CLASS/NAME`.
+Declare up to 256 jobs. Use the same naming rules as for a class.
+Set `actor` to `CLASS/NAME`.
 The class must have `internal` access. A front cannot be a target.
-Set `path` to a request path starting with `/`.
+The job sends a POST with no body. The path can include a query.
+Start it with exactly one `/`. Use up to 1,024 bytes of printable
+ASCII without spaces or `#`.
 
-Give `cron` five fields in local time. They are minute (0 to 59), hour
+Both numbers are optional. Set `attempts` to 1 through 100, including
+the first attempt. It defaults to 12. Set `timeout_seconds` to 1
+through 25 for each attempt. It defaults to 25.
+
+Give `cron` five fields in local time. The preview trims spaces and
+tabs and puts one space between fields. The result must fit in 256
+bytes of printable ASCII. The fields are minute (0 to 59), hour
 (0 to 23), day of month (1 to 31), month (1 to 12) and weekday (0 to 7).
 Sunday is 0 or 7. You can also use `JAN` to `DEC` and `SUN` to `SAT`.
 Use `*` for all values, commas for lists, a dash for a range and
@@ -119,17 +130,18 @@ The preview skips missing times and uses the first 02:30 for `30 2 * * *`.
 Only a bare `*` in the hour field counts both occurrences of a repeated
 time, as in `*/5 * * * *` and `0 * * * *`.
 
-Only `timezone` is optional. It defaults to built-in `UTC`. For other
+`timezone` is optional. It defaults to built-in `UTC`. For other
 zones use an IANA name such as `Asia/Tokyo`. At deploy, the command
 reads the named file under `/usr/share/zoneinfo`. It needs TZif version
 2, 3 or 4 with a future rule and no leap-second table. The plan shows
-the zone name, the SHA-256 digest of the file (of `UTC0` for built-in
-UTC) and the installed data version when available. It lists the next
+the zone name, the SHA-256 digest for each named file and the
+installed data version when available. It lists the next
 three planned times in that zone and UTC, before any start delay.
 It does not check for updates.
 
 [Manifest 11](adr/0062-scheduled-jobs-in-a-version.md) stores the exact
-zone rules with each job. This build can read that form for backup.
+rules once per named zone. UTC needs no file.
+This build can read that form for backup.
 It cannot publish it or serve an app that uses it.
 
 <a id="ingress-limits"></a>

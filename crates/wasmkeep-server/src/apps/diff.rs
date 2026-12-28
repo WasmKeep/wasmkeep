@@ -79,6 +79,7 @@ impl Diff {
         after: (&Manifest, &Settings),
     ) -> Self {
         let empty_manifest = Manifest {
+            zones: BTreeMap::new(),
             jobs: BTreeMap::new(),
             assets: None,
             previous: None,

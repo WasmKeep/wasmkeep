@@ -27,6 +27,7 @@ pub fn spread(tenant: &str, app: &str, job: &str, planned_ms: i64) -> u8 {
 pub struct Schedule {
     pub cron: Cron,
     pub zone: Zone,
+    pub attempts: u8,
 }
 
 /// The id identifies the work. The revision and attempt fence replies.
@@ -201,8 +202,18 @@ impl State {
             return Action::Idle;
         }
         let success = status.is_some_and(|s| (200..300).contains(&s));
-        if !success && run.attempt < 12 {
-            let delay = (1000_i64 << (run.attempt - 1)).min(300_000);
+        if !success
+            && self
+                .schedule
+                .as_ref()
+                .is_some_and(|job| run.attempt < job.attempts)
+        {
+            // From attempt ten on, the next delay is already at the cap.
+            let delay = if run.attempt >= 10 {
+                300_000
+            } else {
+                1000_i64 << (run.attempt - 1)
+            };
             self.retry = Some(now.saturating_add(delay));
             self.active = Some(Run {
                 attempt: run.attempt + 1,

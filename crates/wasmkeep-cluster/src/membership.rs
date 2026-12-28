@@ -23,6 +23,9 @@ use crate::node_lease::{NodeLeaseObject, NodeState};
 use crate::sealed_state::SealedState;
 use crate::witness::beat::{self, Says};
 
+/// Only builds that run scheduled jobs advertise support (ADR 0062).
+pub const RUNS_JOBS: bool = false;
+
 /// Listing heartbeats (and, in tests, writing them unconditionally).
 #[allow(async_fn_in_trait)]
 pub trait Directory {
@@ -928,7 +931,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // ADR 0046: announced once the whole feature is built.
             can_witness: self.witness_enabled(),
             can_wasi3: self.wasi3,
-            can_run_jobs: false,
+            can_run_jobs: RUNS_JOBS,
             pool_claims: self.pool_claims(),
             witness_store,
             witness_says,

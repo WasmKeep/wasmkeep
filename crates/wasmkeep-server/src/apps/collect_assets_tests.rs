@@ -724,3 +724,14 @@ async fn a_slow_read_of_the_app_stops_an_asset_pass_before_its_next_delete() {
     collector.await.unwrap().unwrap();
     assert_eq!(s.deleted.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn assets_collect_can_read_tzif1() {
+    let (s, a) = setup();
+    let old = content(&s, &a, 7200).await;
+    let text = include_str!("../../../../scripts/mixed-version/manifest-11-tzif1");
+    s.put(&a.manifest_path("v1"), text.into()).await.unwrap();
+    s.put(&a.path("current"), "v1 1 3\n".into()).await.unwrap();
+    assert_eq!(a.collect_assets(Duration::ZERO).await.unwrap(), 1);
+    assert!(s.head(&old).await.is_err());
+}

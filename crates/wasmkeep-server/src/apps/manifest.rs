@@ -376,7 +376,9 @@ pub(super) fn parse_config(bytes: &[u8]) -> Result<Vars, String> {
 /// configuration digests, and the version before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
-    /// Scheduled jobs in name order, including their exact zone rules (ADR 0062).
+    /// One file per named zone. UTC has no file (ADR 0062).
+    pub zones: BTreeMap<String, std::sync::Arc<[u8]>>,
+    /// Scheduled jobs in name order.
     pub jobs: BTreeMap<String, super::jobs::Job>,
     /// SHA-256 of the canonical static assets index (format 7).
     pub assets: Option<String>,
@@ -1031,6 +1033,9 @@ impl Manifest {
         for (binding, connection) in &self.connections {
             out.push_str(&connection.line(binding));
         }
+        for (name, rules) in &self.zones {
+            out.push_str(&super::jobs::zone_line(name, rules));
+        }
         for (name, job) in &self.jobs {
             out.push_str(&job.line(name));
         }
@@ -1101,16 +1106,6 @@ impl Manifest {
         Self::parse_table(text).ok_or_else(|| "invalid manifest".into())
     }
 
-    /// Inspection and backup can read more than this binary can run.
-    pub(super) fn require_support(&self) -> Result<(), String> {
-        if let Some((name, _)) = self.jobs.first_key_value() {
-            return Err(format!(
-                "job {name}: this version does not run scheduled jobs"
-            ));
-        }
-        Ok(())
-    }
-
     pub(super) fn parse_table(text: &str) -> Option<Self> {
         let mut lines = text.lines();
         let format = match lines.next()? {
@@ -1128,6 +1123,7 @@ impl Manifest {
             _ => return None,
         };
         let mut manifest = Self {
+            zones: BTreeMap::new(),
             jobs: BTreeMap::new(),
             assets: None,
             previous: None,

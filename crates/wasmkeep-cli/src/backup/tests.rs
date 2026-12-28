@@ -5011,25 +5011,7 @@ async fn legacy_backup_with_blob_imports_restores_successfully() {
     .await
     .unwrap();
     let id = f.create().await;
-    let run = load(&f.dest, "", &id).await.unwrap();
-    let mut app = run.apps[0].clone();
-    for field in ["files", "file_count", "blob_epoch"] {
-        app.as_object_mut().unwrap().remove(field);
-    }
-    let mut complete = run.complete.clone();
-    let app_key = complete["apps"][0]["key"].as_str().unwrap().to_owned();
-    complete["apps"][0]["sha256"] = json!(json_put(&f.dest, &app_key, &app, true).await.unwrap());
-    let hash = json_put(&f.dest, &format!("runs/{id}/complete"), &complete, true)
-        .await
-        .unwrap();
-    json_put(
-        &f.dest,
-        &format!("runs/{id}/root"),
-        &json!({"run":id,"sha256":hash}),
-        true,
-    )
-    .await
-    .unwrap();
+    let app = archive_before_files(&f, &id).await;
     let target: Store = Arc::new(object_store::memory::InMemory::new());
     let imported = restore::imports_blobs(
         &f.dest,
@@ -6813,4 +6795,115 @@ async fn restore_cannot_keep_a_deploy_with_jobs() {
         .unwrap_err();
     assert!(format!("{err:#}").contains("nightly"), "{err:#}");
     assert_eq!(history::list_objects(&f.source, "").await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn backup_and_prune_preserve_tzif1() {
+    let f = Fixture::new().await;
+    with_scheduled_job(&f).await;
+    let body = include_bytes!("../../../../scripts/mixed-version/manifest-11-tzif1");
+    put(&f.source, "apps/acme/shop/v1/manifest", body.to_vec(), true)
+        .await
+        .unwrap();
+    let id = f.create().await;
+    prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
+    verify_now(&f.dest, "", &id, None).await.unwrap();
+    assert_eq!(
+        read(&f.dest, &format!("data/{}", digest(body)), MAX)
+            .await
+            .unwrap(),
+        body
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_deploy_with_jobs_leaves_keep_abortable() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let mut args = restore_args(&id, true);
+    args.writer = Some(Minor {
+        major: 0,
+        minor: 26,
+    });
+    args.force = true; // Wait for late writes even with no nodes.
+    let late = wasmkeep_server::apps::LATE_WRITES;
+    let fence = "apps/acme/shop/restoring";
+    let current = "apps/acme/shop/current";
+    let err = {
+        let restore = restore::execute(&args, &f.dest, "", &f.source, "", late);
+        tokio::pin!(restore);
+        while optional(&f.source, fence).await.unwrap().is_none() {
+            tokio::select! {
+                result = &mut restore => panic!("restore ended before the fence: {result:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+            }
+        }
+        put(
+            &f.source,
+            "apps/acme/shop/v2/counter.wasm",
+            b"\0asm\r\0\x01\0".to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+        put(
+            &f.source,
+            "apps/acme/shop/v2/manifest",
+            JOB_MANIFEST.to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+        put(&f.source, current, b"v2 2 3\n".to_vec(), true)
+            .await
+            .unwrap();
+        restore.await.unwrap_err()
+    };
+    assert!(format!("{err:#}").contains("nightly"), "{err:#}");
+    let journal: Value =
+        serde_json::from_slice(&read(&f.source, fence, META_MAX).await.unwrap()).unwrap();
+    assert_eq!(journal["phase"], "prepare");
+    args.abort = true;
+    restore::execute(&args, &f.dest, "", &f.source, "", late)
+        .await
+        .unwrap();
+    assert!(optional(&f.source, fence).await.unwrap().is_none());
+    assert_eq!(read(&f.source, current, MAX).await.unwrap(), b"v2 2 3\n");
+}
+
+async fn archive_before_files(f: &Fixture, id: &str) -> Value {
+    let run = load(&f.dest, "", id).await.unwrap();
+    let mut app = run.apps[0].clone();
+    for field in ["files", "file_count", "blob_epoch"] {
+        app.as_object_mut().unwrap().remove(field);
+    }
+    let mut complete = run.complete.clone();
+    let app_key = complete["apps"][0]["key"].as_str().unwrap().to_owned();
+    complete["apps"][0]["sha256"] = json!(json_put(&f.dest, &app_key, &app, true).await.unwrap());
+    let hash = json_put(&f.dest, &format!("runs/{id}/complete"), &complete, true)
+        .await
+        .unwrap();
+    json_put(
+        &f.dest,
+        &format!("runs/{id}/root"),
+        &json!({"run":id,"sha256":hash}),
+        true,
+    )
+    .await
+    .unwrap();
+    app
+}
+
+#[tokio::test]
+async fn keep_needs_a_deploy_even_before_reading_imports() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    archive_before_files(&f, &id).await;
+    let mut args = restore_args(&id, true);
+    args.deploy = Some(DeployChoice::Keep);
+    let err = restore::execute(&args, &f.dest, "", &target, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "--deploy keep needs an existing deploy");
 }

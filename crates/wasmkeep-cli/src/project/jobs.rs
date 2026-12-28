@@ -1,6 +1,6 @@
 //! Job declarations and their local deploy preview.
 
-use super::{Class, Project, Source, Table, get, known_keys, string, table};
+use super::{Class, DeValue, Project, Source, Table, get, known_keys, string, table};
 use anyhow::Context;
 use chrono::{DateTime, TimeDelta};
 use std::collections::BTreeMap;
@@ -8,18 +8,17 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
-use wasmkeep_server::apps::jobs::{Cron, Job as Stored, UTC, Zone, valid_path, valid_zone};
+use wasmkeep_server::apps::jobs::{
+    Cron, DEFAULT_ATTEMPTS, Job as Stored, MAX_ATTEMPTS, MAX_CRON_BYTES, MAX_JOBS, MAX_PATH_BYTES,
+    MAX_TIMEOUT_SECONDS, MAX_ZONE_BYTES, Zone, valid_cron_text, valid_path, valid_zone,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Job {
     cron: Cron,
-    expression: String,
-    timezone: String,
+    pub(super) stored: Stored,
     zone_at: String,
     cron_at: String,
-    class: String,
-    actor: String,
-    path: String,
 }
 
 pub(super) fn parse(
@@ -34,6 +33,9 @@ pub(super) fn parse(
         return Ok(jobs);
     };
     for key in entries.keys() {
+        if jobs.len() == MAX_JOBS {
+            return src.err(key.span(), format!("use at most {MAX_JOBS} jobs"));
+        }
         let name = key.get_ref().as_ref();
         if !wasmkeep_runtime::is_identifier(name) {
             return src.err(
@@ -45,7 +47,19 @@ pub(super) fn parse(
         let fields = table(src, entries, name)
             .map_err(|e| format!("{e}. Use {what}."))?
             .ok_or_else(|| format!("{}: use {what}", src.at(key.span())))?;
-        known_keys(src, fields, &what, &["cron", "timezone", "actor", "path"])?;
+        known_keys(
+            src,
+            fields,
+            &what,
+            &[
+                "cron",
+                "timezone",
+                "actor",
+                "path",
+                "attempts",
+                "timeout_seconds",
+            ],
+        )?;
         let at =
             |field: &str| src.at(get(fields, field).map_or_else(|| key.span(), |(_, v)| v.span()));
         let required = |field: &str, example: &str| {
@@ -54,7 +68,34 @@ pub(super) fn parse(
                 .map_err(|e| format!("{e}. {hint}"))?
                 .ok_or_else(|| format!("{}: {hint}", at(field)))
         };
-        let expression = required("cron", "15 8 * * MON-FRI")?;
+        let number = |field: &str, default: u8, max: u8| {
+            let Some((_, value)) = get(fields, field) else {
+                return Ok(default);
+            };
+            let n = match value.get_ref() {
+                DeValue::Integer(n) => n.to_string().parse::<u8>().ok(),
+                _ => None,
+            };
+            n.filter(|n| (1..=max).contains(n)).ok_or_else(|| {
+                format!(
+                    "{}: {what} {field}: use an integer from 1 to {max}.",
+                    at(field)
+                )
+            })
+        };
+        let attempts = number("attempts", DEFAULT_ATTEMPTS, MAX_ATTEMPTS)?;
+        let timeout_seconds = number("timeout_seconds", MAX_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)?;
+        let expression = required("cron", "15 8 * * MON-FRI")?
+            .split([' ', '\t'])
+            .filter(|field| !field.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !valid_cron_text(&expression) {
+            return Err(format!(
+                "{}: {what} cron: use up to {MAX_CRON_BYTES} bytes of printable ASCII.",
+                at("cron")
+            ));
+        }
         let cron = Cron::parse(&expression).map_err(|e| {
             format!(
                 "{}: {what} cron: {e}. Example: cron = \"15 8 * * MON-FRI\".",
@@ -85,7 +126,7 @@ pub(super) fn parse(
         let path = required("path", "/summary")?;
         if !valid_path(&path) {
             return Err(format!(
-                "{}: {what} path: use a request path like /summary.",
+                "{}: {what} path: use a request path like /summary with up to {MAX_PATH_BYTES} bytes of printable ASCII without spaces or #.",
                 at("path")
             ));
         }
@@ -93,36 +134,24 @@ pub(super) fn parse(
             name.to_owned(),
             Job {
                 cron,
-                expression,
-                timezone,
+                stored: Stored {
+                    cron: expression,
+                    timezone,
+                    class: class.into(),
+                    actor: instance.into(),
+                    path,
+                    attempts,
+                    timeout_seconds,
+                },
                 zone_at,
                 cron_at: at("cron"),
-                class: class.into(),
-                actor: instance.into(),
-                path,
             },
         );
     }
     Ok(jobs)
 }
 
-impl Job {
-    pub(super) fn stored(&self, rules: Arc<[u8]>) -> Stored {
-        Stored {
-            cron: self.expression.clone(),
-            timezone: self.timezone.clone(),
-            rules,
-            class: self.class.clone(),
-            actor: self.actor.clone(),
-            path: self.path.clone(),
-        }
-    }
-}
-
 pub(super) fn read_zone(root: &Path, name: &str) -> anyhow::Result<(Zone, Arc<[u8]>)> {
-    if name == "UTC" {
-        return Ok((Zone::utc(), UTC.into()));
-    }
     let root = root.canonicalize()?;
     let path = root.join(name).canonicalize()?;
     anyhow::ensure!(
@@ -132,8 +161,9 @@ pub(super) fn read_zone(root: &Path, name: &str) -> anyhow::Result<(Zone, Arc<[u
     );
     let mut data = Vec::new();
     File::open(path)?
-        .take(Zone::MAX_BYTES as u64 + 1)
+        .take(MAX_ZONE_BYTES as u64 + 1)
         .read_to_end(&mut data)?;
+    anyhow::ensure!(data.len() <= MAX_ZONE_BYTES, "zone rules exceed 128 KiB");
     let zone = Zone::from_tzif(&data).map_err(anyhow::Error::msg)?;
     Ok((zone, data.into()))
 }
@@ -161,37 +191,47 @@ pub(crate) fn plan(project: &Project, root: &Path, now: i64) -> anyhow::Result<V
         project.path.display()
     )];
     let mut zones = BTreeMap::new();
-    if project.jobs.values().any(|job| job.timezone != "UTC")
+    if project
+        .jobs
+        .values()
+        .any(|job| job.stored.timezone != "UTC")
         && let Some(version) = version(root)
     {
         out.push(format!("  tzdata {version}"));
     }
+    let utc = Zone::utc();
     for (name, job) in &project.jobs {
-        let tz = &job.timezone;
-        let (zone, rules) = match zones.entry(tz) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(read_zone(root, tz).with_context(|| {
-                    format!(
-                        "{}: [jobs.{name}] timezone {tz}: install its zone data or use UTC",
-                        job.zone_at
-                    )
-                })?)
-            }
-        };
-        let stored = job.stored(Arc::clone(rules));
+        let stored = &job.stored;
+        let tz = &stored.timezone;
         out.push(format!(
-            "  {name}  {}  {tz}  POST {}/{} {}",
-            stored
-                .cron
-                .split_ascii_whitespace()
-                .collect::<Vec<_>>()
-                .join(" "),
+            "  {name}  {}  {tz}  POST {}/{} {}  attempts {}  timeout_seconds {}",
+            stored.cron,
             stored.class,
             stored.actor,
-            stored.path
+            stored.path,
+            stored.attempts,
+            stored.timeout_seconds
         ));
-        out.push(format!("    SHA-256 {}", stored.digest()));
+        let zone = if tz == "UTC" {
+            &utc
+        } else {
+            let (zone, rules) = match zones.entry(tz) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(read_zone(root, tz).with_context(|| {
+                        format!(
+                            "{}: [jobs.{name}] timezone {tz}: install its zone data or use UTC",
+                            job.zone_at
+                        )
+                    })?)
+                }
+            };
+            out.push(format!(
+                "    SHA-256 {}",
+                wasmkeep_server::assets::digest(rules)
+            ));
+            zone
+        };
         let mut at = now;
         for _ in 0..3 {
             at = job

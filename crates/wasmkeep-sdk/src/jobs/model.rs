@@ -5,6 +5,7 @@ fn schedule(cron: &str) -> Schedule {
     Schedule {
         cron: Cron::parse(cron).unwrap(),
         zone: Zone::utc(),
+        attempts: 12,
     }
 }
 
@@ -343,5 +344,30 @@ fn lost_answer_and_outage_across_a_retry_checkpoint() {
         );
         assert_eq!(s.next_ms(), Some(restart * 2 + 60_000));
         assert_eq!(effects.len(), 2);
+    }
+}
+
+#[test]
+fn each_job_sets_its_own_attempt_limit() {
+    for attempts in [1, 2, 100] {
+        let mut job = schedule("* * * * *");
+        job.attempts = attempts;
+        let mut state = State::new("acme", "news", "digest", 1, job, 0);
+        let mut now = 92_000;
+        for n in 1..=attempts {
+            let (active, run) = dispatch(state, now, Event::Wake);
+            assert_eq!(run.attempt, n);
+            let (next, action) = active.step(now, Event::Reply { run, status: None });
+            if n == attempts {
+                assert_eq!(action, Action::Failed(run));
+                break;
+            }
+            assert_eq!(action, Action::Idle);
+            if n >= 10 {
+                assert_eq!(next.wake_ms(), Some(now + 300_000));
+            }
+            now = next.wake_ms().unwrap();
+            state = next;
+        }
     }
 }

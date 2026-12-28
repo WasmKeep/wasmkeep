@@ -75,6 +75,10 @@ async fn serve_stops_at_manifest_11_before_asking_for_code() {
     for (text, reason) in [
         (ten, "v1/counter.wasm"),
         (eleven, "job nightly"),
+        (
+            include_str!("../../../scripts/mixed-version/manifest-11-tzif1"),
+            "TZif version",
+        ),
         ("wasmkeep-manifest 99\n", "unreadable v1/manifest"),
     ] {
         put("apps/acme/shop/v1/manifest", text.as_bytes().to_vec()).await;

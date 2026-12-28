@@ -1088,7 +1088,7 @@ fn the_project_and_the_exact_zone_file_determine_the_version_identity() {
     let file = root.path().join("Etc/GMT+5");
     let fixture = include_str!("../../../../scripts/mixed-version/manifest-11");
     let manifest = Manifest::parse(fixture).unwrap();
-    let mut bytes = manifest.jobs["nightly"].rules.to_vec();
+    let mut bytes = manifest.zones["Etc/GMT+5"].to_vec();
     std::fs::write(&file, &bytes).unwrap();
     let project = format!("{JOB}timezone = 'Etc/GMT+5'\n");
     let identity = |text: &str| {
@@ -1097,17 +1097,81 @@ fn the_project_and_the_exact_zone_file_determine_the_version_identity() {
             Manifest::parse("wasmkeep-manifest 2\nclass worker 11\naccess worker internal\n")
                 .unwrap();
         let (_, rules) = jobs::read_zone(root.path(), "Etc/GMT+5").unwrap();
+        m.zones.insert("Etc/GMT+5".into(), rules);
         m.jobs
-            .insert("digest".into(), project.jobs["digest"].stored(rules));
+            .insert("digest".into(), project.jobs["digest"].stored.clone());
         m.identity()
     };
     let before = identity(&project);
     assert_eq!(identity(&project), before);
     assert_ne!(identity(&project.replace("30 2", "31 2")), before);
-    assert_ne!(identity(&project.replace("30 2", "30  2")), before);
+    assert_eq!(identity(&project.replace("30 2", "30  2")), before);
+    assert_eq!(
+        identity(&project.replace("30 2 * * *", " 30\t2 * * * ")),
+        before
+    );
+    assert_eq!(
+        identity(&format!("{project}attempts = 12\ntimeout_seconds = 25")),
+        before
+    );
+    assert_ne!(identity(&format!("{project}attempts = 1")), before);
+    assert_ne!(identity(&format!("{project}timeout_seconds = 2")), before);
     // Change only the future rule in this valid test file.
     let hour = bytes.len() - 2;
     bytes[hour] = b'6';
     std::fs::write(&file, &bytes).unwrap();
     assert_ne!(identity(&project), before);
+}
+
+#[test]
+fn job_preview_uses_stored_limits_and_cron() {
+    let plan = |text: &str| {
+        jobs::plan(&parse_ok(text), Path::new("unused"), 0)
+            .unwrap()
+            .join("\n")
+    };
+    let custom = format!("{JOB}attempts = 100\ntimeout_seconds = 1\n");
+    let out = plan(
+        &custom
+            .replace("30 2", "  30  \t2")
+            .replace("/digest", "/digest?day=1"),
+    );
+    assert!(
+        out.contains("30 2 * * *  UTC  POST worker/main /digest?day=1"),
+        "{out}"
+    );
+    assert!(out.contains("attempts 100  timeout_seconds 1"), "{out}");
+    let out = plan(JOB);
+    assert!(out.contains("attempts 12  timeout_seconds 25"), "{out}");
+    assert!(!out.contains("SHA-256"), "{out}");
+    for bad in [
+        "attempts = 0",
+        "attempts = 101",
+        "timeout_seconds = 0",
+        "timeout_seconds = 26",
+        "attempts = '5'",
+        "timeout_seconds = 1.5",
+    ] {
+        let err = parse_err(&format!("{JOB}{bad}"));
+        assert!(
+            err.contains("wasmkeep.toml:10:") && err.contains("integer"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn job_project_bounds() {
+    let entries = |n| {
+        (0..n)
+            .map(|i| {
+                format!("[jobs.j{i}]\ncron = '0 0 * * *'\nactor = 'worker/main'\npath = '/'\n")
+            })
+            .collect::<String>()
+    };
+    assert_eq!(parse_ok(&format!("{JOB}{}", entries(255))).jobs.len(), 256);
+    assert!(parse_err(&format!("{JOB}{}", entries(256))).contains("256"));
+    assert!(parse_err(&JOB.replace("30", &"0".repeat(249))).contains("256"));
+    assert!(parse_err(&JOB.replace("'30 2 * * *'", "\"30\\r2 * * *\"")).contains("cron"));
+    assert!(parse_err(&JOB.replace("/digest", &format!("/{}", "a".repeat(1024)))).contains("1024"));
 }
