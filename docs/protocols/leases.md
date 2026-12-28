@@ -817,10 +817,11 @@ be used for longer, runs on the steady clock, or on both:
 | The watch before a fence | Steady; the dead node's date by the wall clock |
 | Waiting for an unresolved record; how long the app's word on record formats counts | Steady |
 | The start of a call that another node sent; the create of an operator's fence | The earlier of the two |
+| How long a peer's certificate is trusted: until its heartbeat's horizon, and no longer than that after the heartbeat was first read | The earlier of the two |
 | Writes that may still land at a clean stop (40 s); a witness's silence and retries | One that nobody sets. It may stand still in a sleep: then the wait is longer |
 
 These stay on the wall clock, since they hold a date that another machine wrote against
-this one's: when an actor of a fenced or released lease is free, how long a peer is trusted,
+this one's: when an actor of a fenced or released lease is free, whether a node is live,
 the age of a signature, the life of a request to delete or restore, the age of objects and
 marks, links and webhooks, and alarms. A steady clock cannot read such a date. Hints of
 where an actor lives, pauses between tries and moves stay there too: a wrong clock costs a
@@ -844,6 +845,9 @@ serves old bodies, a clock off by more than the skew, or a lease deleted by hand
   in the gap, and name another instance. The same goes for a `fenced` lease.
 - **A fence without an instance, deleted before its date,** together with old
   bodies. Never delete a fence.
+- **A clock that stays set back** by more than the skew once the bucket is there again.
+  The steady clock ends the lease that was held meanwhile. The next one carries the wrong
+  date, and the others count from it: this is a clock off by more than the skew, as any.
 - **A clock that stepped back** by more than ttl plus grace: an old body of the
   node may be dated after its successor's.
 - **An operator's clock far behind,** and a create that was given up and lands

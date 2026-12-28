@@ -1093,6 +1093,8 @@ async fn parts_that_a_bucket_does_not_answer_cost_one_silence() {
         (vec![List::Hang], READ_IDLE),
         (vec![List::Fail], Duration::ZERO),
     ] {
+        // Long after the one before: what is remembered of it is over.
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
         let start = tokio::time::Instant::now();
         // The first page, then what becomes of the parts.
         scripted.next_lists(std::iter::once(List::HangAfter(1_000)).chain(parts));
@@ -1103,6 +1105,7 @@ async fn parts_that_a_bucket_does_not_answer_cost_one_silence() {
         let parts = if waited.is_zero() { 1 } else { 10 };
         assert_eq!(scripted.lists(), 1 + parts + 1);
     }
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
     // The listing page after page then has its own tries, and says how it ends.
     scripted.next_lists(
         [List::HangAfter(1_000)]
@@ -1112,6 +1115,33 @@ async fn parts_that_a_bucket_does_not_answer_cost_one_silence() {
     );
     let why = bucket_error(list_to_restore(&store, prefix).await);
     assert!(why.contains("connection reset"), "{why}");
+}
+
+/// A bucket that did not answer parts is asked for none for a while: a hundred actors of a
+/// dead node do not each wait for it. Then it is tried again.
+#[tokio::test(start_paused = true)]
+async fn a_bucket_that_did_not_answer_parts_is_remembered() {
+    use crate::replica::restore::list_to_restore;
+    const PAGE: Duration = Duration::from_millis(300);
+    let (scripted, store, prefix) = long_history().await;
+    *scripted.page.lock().unwrap() = Some(PAGE);
+    scripted.next_lists(
+        [List::HangAfter(1_000)]
+            .into_iter()
+            .chain((0..10).map(|_| List::Hang)),
+    );
+    assert_eq!(list_to_restore(&store, prefix).await.unwrap().len(), 10_000);
+    for (later, lists, pages) in [(0, 1, 10), (240, 1, 10), (120, 11, 2)] {
+        tokio::time::sleep(Duration::from_secs(later)).await;
+        let start = tokio::time::Instant::now();
+        scripted.next_lists([]);
+        assert_eq!(list_to_restore(&store, prefix).await.unwrap().len(), 10_000);
+        assert_eq!(
+            (scripted.lists(), start.elapsed()),
+            (lists, PAGE * pages),
+            "{later}"
+        );
+    }
 }
 
 /// What is read before it is known who takes the actor is found in two requests,

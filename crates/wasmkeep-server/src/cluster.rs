@@ -3588,7 +3588,7 @@ pub(crate) fn now() -> Now {
 
 /// By how much a test has somebody set the wall clock back (ms).
 #[cfg(test)]
-static SET_BACK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SET_BACK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     let now = std::time::SystemTime::now()

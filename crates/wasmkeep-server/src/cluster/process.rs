@@ -930,6 +930,9 @@ impl Transport {
                     || (*until >= now && all.iter().any(|n| n.id == *id))
             });
         }
+        if let Some(tls) = &self.tls {
+            tls.forget_gone(all);
+        }
         if let Some(tls) = &self.tls
             && tls.refresh(nodes, horizon_ms)
         {

@@ -909,15 +909,6 @@ async fn s3_a_long_history_is_restored_whole() {
     .await;
 }
 
-/// The listings that the nodes of this process asked for so far.
-async fn listings(metrics: SocketAddr) -> u64 {
-    let page = get_raw(metrics, "/metrics").await.1;
-    let series = "wasmkeep_bucket_requests_total{operation=\"list\"";
-    let counts = page.lines().filter(|l| l.starts_with(series));
-    let count = |l: &str| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap();
-    counts.map(count).sum()
-}
-
 /// The takeover from `store`, whose listings take long enough for their parts to be asked
 /// for side by side.
 async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) {
@@ -927,6 +918,7 @@ async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) 
         ..Default::default()
     };
     let shared: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(store, far));
+    let (shared, log) = listings::Counted::over(&shared);
     use object_store::ObjectStoreExt as _;
     let lease = LeaseConfig::new(3_000, 500, 500, 100).unwrap();
     let mut duo = duo_on(shared, KEPT, 100, "t", test_actor_wasm(), false, lease).await;
@@ -949,7 +941,7 @@ async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) 
         duo.shared.put(&key, "x".into()).await.unwrap();
     };
     futures_util::StreamExt::for_each_concurrent(futures_util::stream::iter(keys), 128, put).await;
-    let before = listings(duo.metrics).await;
+    let before = log.len();
     duo.kill_a().await;
     let started = std::time::Instant::now();
     loop {
@@ -962,7 +954,12 @@ async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) 
         assert!(started.elapsed() < Duration::from_secs(20), "never taken");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let after = listings(duo.metrics).await;
+    // Of this history alone: a node lists the heartbeats and more meanwhile.
+    let requests = log.since(before);
+    let of_history = |r: &&listings::Logged| {
+        r.op == listings::Op::List && r.key.starts_with(&history.to_string())
+    };
+    let listings = requests.iter().filter(of_history).count();
     // What the metric says beside the same listing page after page.
     let started = std::time::Instant::now();
     let keys = actor_keys(&duo.shared, "early").await.len();
@@ -973,8 +970,11 @@ async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) 
     eprintln!("{keys} keys: {serial:?} page after page; {listing:?}");
     let bounds = page.lines().filter(|l| l.contains("part=\"list\",le="));
     eprintln!("{}", bounds.collect::<Vec<_>>().join("\n"));
-    let listings = after - before;
-    assert!(listings > 10, "{listings} requests: not in parts");
+    eprintln!("{listings} listings of the history");
+    assert!(
+        listings > 5,
+        "{listings} listings of the history: not in parts"
+    );
 }
 
 /// Objects written again under their keys since they were read early: the

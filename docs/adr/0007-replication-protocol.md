@@ -334,8 +334,12 @@ early did not help: a listing of more than 4,096 objects had nothing read.
   the end of a range, would not be: what followed in that range would be missing.
 - **The parts are an attempt,** one try each. If the bucket does not answer one of them for
   5 s, or refuses it, all is listed page after page. A bucket that works on one request
-  after the other would let the last of ten wait too long each time. At worst a restore so
-  waits for the first page and one silence of 5 s more than without parts.
+  after the other would let the last of ten wait too long each time. If all parts are asked
+  for at once, a restore so waits for the first page and one silence of 5 s more than
+  without parts. If the node's shared places are taken, its parts run one after the other,
+  and those that were answered before the silence are listed again: at most twice the time of
+  page after page, and the 5 s. The process then asks this bucket for no parts for five
+  minutes, so the actors of a dead node do not each pay for it.
 - **Bounds.** A listing asks for at most 64 ranges, wider ones for a longer history.
   All listings of a node share 64 places, and each has one of its own besides: a
   hundred at once are not slower than before. Requests: one page more for each

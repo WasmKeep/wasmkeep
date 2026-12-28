@@ -444,6 +444,42 @@ fn a_lease_counts_from_the_send_by_the_steady_clock_too() {
     assert!(!lease.is_valid(), "longer than it may by a clock set back");
 }
 
+/// A clock set back by just the time between two writes gives both one date. If neither
+/// was answered, nothing tells which of them landed, so the lease counts from the first.
+#[test]
+fn two_writes_of_one_date_count_from_the_first() {
+    use crate::lease::tests::{Mem, run};
+    use std::cell::Cell;
+    struct Two<'a>(&'a Cell<u64>, &'a Cell<u64>);
+    impl Clock for Two<'_> {
+        fn now_ms(&self) -> u64 {
+            self.0.get()
+        }
+        fn steady_ms(&self) -> u64 {
+            self.1.get()
+        }
+    }
+    let mem = Mem::default();
+    let (wall, steady) = (Cell::new(100_000), Cell::new(7_000));
+    let mut lease = NodeLease::new(&mem, Two(&wall, &steady), "nodes/a", "i1", cfg());
+    run(lease.start(None)).unwrap();
+    // The first lands, and its answer is lost.
+    wall.set(102_000);
+    steady.set(9_000);
+    mem.lose_next_reply.set(true);
+    run(lease.renew()).unwrap_err();
+    // Two seconds later the clock is set back by two. The next one is refused, since the
+    // version moved, and finds a write of its own, of this very date.
+    steady.set(11_000);
+    run(lease.renew()).unwrap();
+    let valid_for = cfg().ttl_ms() - cfg().safety_ms();
+    let until = lease.valid_until().unwrap();
+    assert_eq!(
+        (until.wall_ms, until.steady_ms),
+        (102_000 + valid_for, 9_000 + valid_for)
+    );
+}
+
 /// The turns of a hundred deaths at once lie apart, for one survivor and for all of
 /// them; those of three nodes are short.
 #[test]

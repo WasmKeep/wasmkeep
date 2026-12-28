@@ -1887,7 +1887,7 @@ impl Clock for SetClock {
     }
 
     fn steady_ms(&self) -> u64 {
-        self.env.now()
+        self.env.now() + wasmkeep_sim::driver::machine_start_ms()
     }
 }
 

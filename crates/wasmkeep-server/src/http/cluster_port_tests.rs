@@ -31,11 +31,13 @@ async fn start_app(
         .enumerate()
         .map(|(i, id)| (format!("n{i}"), vec![id.pin()]))
         .collect();
-    pins.replace(
-        listed
-            .iter()
-            .map(|(n, p)| (n.as_str(), p.as_slice(), u64::MAX)),
-    );
+    pins.replace(listed.iter().map(|(n, p)| {
+        (
+            n.as_str(),
+            p.as_slice(),
+            crate::cluster::now().plus(3_600_000),
+        )
+    }));
     let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cluster = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (public_addr, cluster_addr) = (public.local_addr().unwrap(), cluster.local_addr().unwrap());
@@ -231,9 +233,17 @@ async fn a_hop_from_a_sender_not_yet_listed_waits_for_the_next_listing() {
             .await
             .expect("an early listing is asked for");
         pins.replace([
-            ("n0", &[peer_pin][..], u64::MAX),
-            ("n1", &[server_pin][..], u64::MAX),
-            ("blog-m", &[peer_pin][..], u64::MAX),
+            ("n0", &[peer_pin][..], crate::cluster::now().plus(3_600_000)),
+            (
+                "n1",
+                &[server_pin][..],
+                crate::cluster::now().plus(3_600_000),
+            ),
+            (
+                "blog-m",
+                &[peer_pin][..],
+                crate::cluster::now().plus(3_600_000),
+            ),
         ]);
     });
     let text = get_tls_sent_by(run.cluster, &peer, server.pin(), "/actor/c/x", "blog-m").await;
@@ -273,9 +283,17 @@ async fn an_unlisted_senders_hop_waits_out_a_period_when_no_early_listing_is_mad
         // Asked, but not until the next period.
         tokio::time::sleep(period + Duration::from_millis(200)).await;
         pins.replace([
-            ("n0", &[peer_pin][..], u64::MAX),
-            ("n1", &[server_pin][..], u64::MAX),
-            ("blog-m", &[peer_pin][..], u64::MAX),
+            ("n0", &[peer_pin][..], crate::cluster::now().plus(3_600_000)),
+            (
+                "n1",
+                &[server_pin][..],
+                crate::cluster::now().plus(3_600_000),
+            ),
+            (
+                "blog-m",
+                &[peer_pin][..],
+                crate::cluster::now().plus(3_600_000),
+            ),
         ]);
     });
     let text = get_tls_sent_by(run.cluster, &peer, server.pin(), "/actor/c/x", "blog-m").await;

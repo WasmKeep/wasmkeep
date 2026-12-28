@@ -1630,8 +1630,11 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
         // The steady one first: standing still in between makes the lease shorter.
         let steady_ms = self.clock.steady_ms();
         let wall_ms = self.clock.now_ms();
-        // A date set back over one of these is of the write sent now.
-        self.sent.retain(|sent| sent.wall_ms != wall_ms);
+        // A clock set back can give a second write the date of an earlier one. Which of the
+        // two landed cannot be told then, so the date counts from the first.
+        if self.sent.iter().any(|sent| sent.wall_ms == wall_ms) {
+            return wall_ms;
+        }
         // A long outage: one that is older than these is not known if it is adopted.
         if self.sent.len() >= 64 {
             self.sent.remove(0);

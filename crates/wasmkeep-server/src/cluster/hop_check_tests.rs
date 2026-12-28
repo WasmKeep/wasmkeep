@@ -610,7 +610,7 @@ async fn a_hop_is_followed_only_from_a_node_that_traces() {
         crate::cluster_tls::pinning::Identity::generate("a", "a.test").unwrap(),
         crate::cluster_tls::pinning::Identity::generate("x", "x.test").unwrap(),
     );
-    let until = now_ms() + 60_000;
+    let until = now().plus(60_000);
     pins.replace([("a", &[ka.pin()][..], until), ("x", &[kx.pin()][..], until)]);
     let on_a = crate::http::ClusterPeer::for_test(ka.pin(), Arc::clone(&pins));
     let on_x = crate::http::ClusterPeer::for_test(kx.pin(), Arc::clone(&pins));

@@ -274,6 +274,17 @@ pub(super) async fn list_after(
     part(store, &under, Some(&after), limits, |_| false).await
 }
 
+/// How long a bucket that did not answer ranges is asked for none: a process has one, and a
+/// dead node leaves many actors to restore.
+const ONE_BY_ONE_FOR: Duration = Duration::from_secs(300);
+/// Since when it is so.
+static ONE_BY_ONE: std::sync::Mutex<Option<tokio::time::Instant>> = std::sync::Mutex::new(None);
+
+fn one_by_one() -> bool {
+    let since = ONE_BY_ONE.lock().unwrap_or_else(|p| p.into_inner());
+    since.is_some_and(|since| since.elapsed() < ONE_BY_ONE_FOR)
+}
+
 /// Ranges that all listings of this process ask for at once, beside the one that each
 /// may always ask for: so one alone is as quick as it can be, and a hundred together
 /// are never slower than page after page.
@@ -293,7 +304,8 @@ const FAR: Duration = Duration::from_millis(100);
 /// serial listing gives them, and in the same order. The ranges are an attempt, one try
 /// each: if the bucket does not answer one of them within the idle limit, or refuses it, all
 /// is listed page after page. A bucket that works on one request after the other would let
-/// the last of ten wait too long, again and again, though it answers each in good time. A bucket that lists in no order is listed
+/// the last of ten wait too long, again and again, though it answers each in good time. It is
+/// then asked for no ranges for [`ONE_BY_ONE_FOR`]. A bucket that lists in no order is listed
 /// serially.
 pub(super) async fn list_history(
     store: &dyn ObjectStore,
@@ -301,6 +313,9 @@ pub(super) async fn list_history(
     limits: ListLimits,
 ) -> Result<Vec<Listed>, ListError> {
     use wasmkeep_cluster::listing::{MOST, PAGE, STEP, rest};
+    if one_by_one() {
+        return list(store, prefix, limits).await;
+    }
     let under = Under::new(prefix);
     let mut ranges = None;
     let mut since = tokio::time::Instant::now();
@@ -325,6 +340,8 @@ pub(super) async fn list_history(
     match in_ranges(store, &under, &ranges, limits).await {
         Ok(rest) => objects.extend(rest),
         Err(e) => {
+            *ONE_BY_ONE.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(tokio::time::Instant::now());
             tracing::info!(prefix, error = ?e, "the parts of a listing were not answered side by side; listing page after page");
             return list(store, prefix, limits).await;
         }

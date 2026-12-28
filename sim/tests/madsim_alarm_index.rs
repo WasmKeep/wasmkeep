@@ -283,7 +283,7 @@ impl wasmkeep_cluster::lease::Clock for NodeClock {
     }
 
     fn steady_ms(&self) -> u64 {
-        self.now_ms()
+        self.now_ms() + wasmkeep_sim::driver::machine_start_ms()
     }
 }
 
