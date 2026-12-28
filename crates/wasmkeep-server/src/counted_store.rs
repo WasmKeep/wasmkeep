@@ -531,8 +531,8 @@ impl ObjectStore for Counted {
         // call), so a batched delete's time is shared out, not repeated.
         let mut last = Instant::now();
         let context = crate::traces::current();
-        // One write for the stream, as its requests carry many keys: under way from
-        // here until it ends, and known only if every key was answered.
+        // One write for the stream, as its requests carry many keys: under way from here
+        // until it ends or is dropped, and known only if every key was answered.
         let mut writing = match self.writes.begin(&Path::default()) {
             Ok(writing) => writing,
             Err(e) => return futures_util::stream::once(async { Err(e) }).boxed(),
@@ -540,24 +540,15 @@ impl ObjectStore for Counted {
         if crate::settle::is_harmless_if_late() {
             writing.end(true);
         }
-        let mut all_answered = true;
         let attribution = self.attribution.clone();
         let locations = locations.inspect(move |item| {
             if let Ok(key) = item {
                 attribution.request(Some(key), Operation::Delete);
             }
         });
-        self.inner
-            .delete_stream(locations.boxed())
-            .map(Some)
-            .chain(futures_util::stream::once(async { None }))
-            .filter_map(move |r| {
-                match &r {
-                    Some(r) => all_answered &= answered(r),
-                    None => writing.end(all_answered),
-                }
-                std::future::ready(r)
-            })
+        let delete = |keys| self.inner.delete_stream(keys);
+        let ended = move |known| writing.end(known);
+        crate::settle::heard_out(locations.boxed(), delete, answered, ended)
             .map(move |r| {
                 let started = std::mem::replace(&mut last, Instant::now());
                 crate::traces::with_context(context, || {
@@ -749,6 +740,102 @@ mod tests {
         store.put(&lease, "released".into()).await.unwrap();
         assert!(store.get(&k).await.unwrap().bytes().await.unwrap() == "x");
         assert!(soon(&writes).await);
+    }
+
+    /// Refuses each DELETE for its condition, as a bucket does that finds another version.
+    /// It takes the keys that are there before it answers the first.
+    #[derive(Debug)]
+    struct Refuses(InMemory);
+    impl fmt::Display for Refuses {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Refuses")
+        }
+    }
+    #[async_trait]
+    impl ObjectStore for Refuses {
+        async fn put_opts(&self, l: &Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
+            self.0.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.0.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> Result<GetResult> {
+            self.0.get_opts(l, o).await
+        }
+        fn delete_stream(
+            &self,
+            l: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            let keys = l.ready_chunks(16).flat_map(futures_util::stream::iter);
+            keys.map(|key| {
+                Err(object_store::Error::Precondition {
+                    path: key?.to_string(),
+                    source: "another version".into(),
+                })
+            })
+            .boxed()
+        }
+        fn list(&self, p: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.0.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> Result<ListResult> {
+            self.0.list_with_delimiter(p).await
+        }
+        async fn copy_opts(&self, a: &Path, b: &Path, o: CopyOptions) -> Result<()> {
+            self.0.copy_opts(a, b, o).await
+        }
+    }
+
+    /// A DELETE that the bucket refused was answered, and a stop after it is complete,
+    /// though whoever deletes one key stops listening at the refusal. The first answer of
+    /// several says nothing of the others.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_delete_was_answered() {
+        use object_store::ObjectStoreExt as _;
+        for (several, complete) in [(false, true), (true, false)] {
+            let writes = Arc::<Writes>::default();
+            let settle = crate::settle::Settle::new();
+            let refuses = Arc::new(Refuses(InMemory::new()));
+            let tracked = crate::settle::tracked(refuses, Arc::clone(&settle));
+            let store = counted_with(tracked, Arc::clone(&writes), None);
+            if several {
+                let keys = ["a", "b"].map(|k| Ok(Path::from(k)));
+                let mut deletes = store.delete_stream(futures_util::stream::iter(keys).boxed());
+                deletes.next().await.unwrap().unwrap_err();
+            } else {
+                store.delete(&Path::from("a")).await.unwrap_err();
+            }
+            let of_a_command = settle.unsettled_ms().is_none();
+            assert_eq!(
+                (soon(&writes).await, of_a_command),
+                (complete, complete),
+                "several: {several}"
+            );
+        }
+    }
+
+    /// A key that is an error itself is no key more that was heard of: the one after it is
+    /// under way when the stream is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_that_is_an_error_answers_for_no_other() {
+        let writes = Arc::<Writes>::default();
+        let refuses = Arc::new(Refuses(InMemory::new()));
+        let store = counted_with(refuses, Arc::clone(&writes), None);
+        let denied = object_store::Error::PermissionDenied {
+            path: "x".into(),
+            source: "not this one".into(),
+        };
+        let keys = [Ok(Path::from("a")), Err(denied), Ok(Path::from("b"))];
+        let mut deletes = store.delete_stream(futures_util::stream::iter(keys).boxed());
+        for _ in 0..2 {
+            deletes.next().await.unwrap().unwrap_err();
+        }
+        drop(deletes);
+        assert!(!soon(&writes).await, "the last one may still land");
     }
 
     /// Not while one is under way, nor for 40 s after one that was cut, or that got no

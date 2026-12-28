@@ -47,6 +47,11 @@
 
 ### Fixed
 
+- A **stop within 40 s after a start** was never complete, on a bucket that honours `If-Match`
+  on a delete, so the next start waited about 15 s. A delete that the bucket refused counted as one
+  that may still land, and each start of 0.21.0 and later sends one to find out what the bucket
+  honours.
+
 - A sharded-map repair waits for a restored target to resolve its closed range
   before finishing. If the target cannot answer in time, the repair asks to be
   continued with the map held; its final report includes any older rows that
