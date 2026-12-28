@@ -1,5 +1,5 @@
-//! The HTTPS port, for a node without a proxy in front: certificates changed under load,
-//! and one address that takes all it can.
+//! The HTTPS port, for a node without a proxy in front: what a client may say of itself,
+//! certificates changed under load, and one address that takes all it can.
 
 use super::*;
 
@@ -13,6 +13,9 @@ use wasmkeep_server::https::{CertificateFiles, Certificates};
 #[path = "../support/certificates.rs"]
 mod certificates;
 use certificates::made;
+#[path = "../support/tls_client.rs"]
+mod tls_client;
+use tls_client::trusting;
 
 const NAME: &str = "shop.example";
 
@@ -59,25 +62,6 @@ fn put(new: &Path, path: &Path, text: &str) {
         .write_all(text.as_bytes())
         .unwrap();
     std::fs::rename(new, path).unwrap();
-}
-
-/// A client that trusts `certs` (PEM) alone.
-fn trusting(certs: &[&str]) -> Arc<rustls::ClientConfig> {
-    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in certs {
-        let cert = CertificateDer::from_pem_slice(cert.as_bytes()).unwrap();
-        roots.add(cert).unwrap();
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    // Each handshake looks at the certificate.
-    config.resumption = rustls::client::Resumption::disabled();
-    Arc::new(config)
 }
 
 async fn shaken(tcp: TcpStream, client: &Arc<rustls::ClientConfig>) -> std::io::Result<Tls> {
@@ -143,6 +127,173 @@ async fn node_on(
     })
     .await;
     (node, at)
+}
+
+/// Two nodes, of which the first has the actors.
+struct Two {
+    a: (Node, SocketAddr),
+    b: (Node, SocketAddr),
+    client: Arc<rustls::ClientConfig>,
+    _files: Files,
+    _data: [tempfile::TempDir; 2],
+}
+
+async fn two(wasm: &[u8]) -> Two {
+    let pair = made(&[NAME], (-1, 90));
+    let files = Files::new(&pair);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let of = async |id, data: &tempfile::TempDir| {
+        node_on(Some((id, &store)), data.path(), wasm, files.certificates()).await
+    };
+    let (a, b) = (of("a", &data[0]).await, of("b", &data[1]).await);
+    settle().await;
+    Two {
+        a,
+        b,
+        client: trusting(&[&pair.0]),
+        _files: files,
+        _data: data,
+    }
+}
+
+/// What a client says to pass for another, at another place, or for a node.
+const FORGED: &str = "X-Forwarded-Proto: ftp\r\nX-Forwarded-Proto: http\r\n\
+    X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Host: evil.example\r\n\
+    X-Forwarded-Port: 1\r\nX-Forwarded-Server: evil\r\nX-Real-IP: 203.0.113.9\r\n\
+    Forwarded: for=203.0.113.9;proto=http;host=evil.example\r\n\
+    x-wasmkeep-caller: default/_front/main\r\nx-wasmkeep-forwarded: 1\r\nX-Kept: yes\r\n";
+
+/// The lines of a list of headers that are about where a request comes from.
+fn told_of(headers: &str) -> Vec<&str> {
+    let about = [
+        "x-forwarded",
+        "forwarded",
+        "x-real-ip",
+        "x-wasmkeep",
+        "x-kept",
+    ];
+    let mut told: Vec<_> = headers
+        .lines()
+        .filter(|l| about.iter().any(|a| l.starts_with(a)))
+        .collect();
+    told.sort_unstable();
+    told
+}
+
+const BY_THE_NODE: [&str; 4] = [
+    "x-forwarded-for: 127.0.0.1",
+    "x-forwarded-host: shop.example",
+    "x-forwarded-proto: https",
+    "x-kept: yes",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_https_a_client_is_where_it_is_and_not_where_it_says() {
+    let two = two(test_actor_wasm()).await;
+    let path = "/actor/t/owned/header?name=";
+    let own = get(two.a.1, &two.client, &format!("{path}x"), "").await;
+    assert_eq!(own.unwrap().status, 200);
+    for ((node, https), who) in [(&two.a, "the owner"), (&two.b, "another node")] {
+        let r = get(*https, &two.client, "/headers", FORGED).await.unwrap();
+        assert_eq!(told_of(&r.body), BY_THE_NODE, "{who}: {}", r.body);
+        // The plain port has a proxy in front, or nobody: it changes nothing of these.
+        let r = exchange(
+            TcpStream::connect(node.addr).await.unwrap(),
+            "/headers",
+            FORGED,
+        );
+        let r = r.await.unwrap();
+        assert!(
+            r.body.contains("x-forwarded-proto: ftp"),
+            "{who}: {}",
+            r.body
+        );
+        assert!(r.body.contains("x-forwarded-for: 203.0.113.9"), "{who}");
+        assert!(r.body.contains("x-real-ip: 203.0.113.9"), "{who}");
+
+        // The actor, here or a hop away.
+        for (name, want) in [
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-forwarded-host", NAME),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-port", "none"),
+            ("x-real-ip", "none"),
+            ("forwarded", "none"),
+            ("x-kept", "yes"),
+            ("x-wasmkeep-caller", "none"),
+        ] {
+            let asked = get(*https, &two.client, &format!("{path}{name}"), FORGED).await;
+            let asked = asked.unwrap();
+            assert_eq!(asked.status, 200, "{who}: {name}: {}", asked.body);
+            assert_eq!(asked.body.trim(), want, "{who}: {name}");
+        }
+    }
+}
+
+/// `scheme()` of an SDK, over both ports of two nodes.
+async fn scheme(wasm: &[u8]) {
+    let two = two(wasm).await;
+    let path = "/actor/t/owned/sdk/caller";
+    let own = get(two.a.1, &two.client, path, "").await.unwrap();
+    assert_eq!(own.body.trim(), format!("outside {NAME} https"));
+    for ((node, https), who) in [(&two.a, "the owner"), (&two.b, "another node")] {
+        for headers in ["", FORGED, "X-Forwarded-Proto: http\r\n"] {
+            let r = get(*https, &two.client, path, headers).await.unwrap();
+            let want = format!("outside {NAME} https");
+            assert_eq!(r.body.trim(), want, "{who}: {headers:?}");
+        }
+        for (headers, says) in [("", "http"), ("X-Forwarded-Proto: https\r\n", "https")] {
+            let tcp = TcpStream::connect(node.addr).await.unwrap();
+            let r = exchange(tcp, path, headers).await.unwrap();
+            let want = format!("outside {NAME} {says}");
+            assert_eq!(r.body.trim(), want, "{who}, plain: {headers:?}");
+        }
+    }
+}
+
+async fn scheme_in(guest: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/guests")
+        .join(guest);
+    if let Some(wasm) = skips::built(&path) {
+        scheme(&wasm).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheme_rust() {
+    scheme(test_actor_wasm()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheme_typescript() {
+    scheme_in("ts-fetch/ts_fetch.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheme_python() {
+    scheme_in("py-fetch/py_fetch.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheme_go() {
+    scheme_in("go-fetch/go_fetch.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheme_go_standard() {
+    scheme_in("go-fetch/go_fetch-std.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheme_c() {
+    scheme_in("c-fetch/c_fetch.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheme_zig() {
+    scheme_in("zig-fetch/zig_fetch.wasm").await;
 }
 
 type Socket = tokio_tungstenite::WebSocketStream<Tls>;

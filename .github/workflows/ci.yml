@@ -1153,7 +1153,7 @@ jobs:
             crates/wasmkeep-server/tests/{languages,chat,sharded_kv}.rs \
             crates/wasmkeep-server/tests/{patterns,jobs,workflows,fetch,db,room,front,connect}_langs.rs \
             crates/wasmkeep-server/tests/{workflows_ts,workflow_steps,connect_examples,connect_redis}.rs \
-            crates/wasmkeep-server/tests/cluster/{main,saved_langs,blobs}.rs \
+            crates/wasmkeep-server/tests/cluster/{main,saved_langs,blobs,https}.rs \
             crates/wasmkeep-cli/tests/{sharded_examples,todo_front}.rs
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: build every example
@@ -1235,7 +1235,7 @@ jobs:
       # `flush` and the durable delete of each language: written on one node,
       # the node killed, read on the other.
       - name: what each language was told is saved, on two nodes, and its files
-        run: cargo nextest run -p wasmkeep-server --test cluster --locked -E 'test(/^saved_langs/) | test(/sdk_keeps_files/)'
+        run: cargo nextest run -p wasmkeep-server --test cluster --locked -E 'test(/^saved_langs/) | test(/^https::scheme_/) | test(/sdk_keeps_files/)'
       # A NATS server with JetStream is a service with arguments, which `services`
       # cannot give.
       - name: nats-server

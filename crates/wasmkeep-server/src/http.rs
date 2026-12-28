@@ -1126,6 +1126,7 @@ async fn serve_connection<I>(
             if https {
                 // Nobody but a client is on this port: no header here is a node's.
                 apps::strip_node_headers(req.headers_mut());
+                edge::say_where_from(req.headers_mut(), peer.ip());
             }
             // Whose sampled flag is followed: a hop's from a node with
             // tracing on (ADR 0044, section 4), on this port a live peer's.
