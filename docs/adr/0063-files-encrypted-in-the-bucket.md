@@ -1,7 +1,7 @@
 # 0063. An app's files encrypted in the bucket
 
-- Status: proposed for 0.27. The form of section 2 is built, and nothing writes or reads
-  it yet
+- Status: proposed for 0.27. The form of section 2 and the reading of section 5 are
+  built. Nothing writes a sealed file yet, and no app can choose it
 - [Issue 967](https://github.com/WasmKeep/wasmkeep/issues/967)
 - Follows [ADR 0030](0030-files-and-static-assets.md) (files) and
   [ADR 0051](0051-actor-state-encrypted-in-the-bucket.md) (state, the data keys, and the
@@ -179,8 +179,57 @@ own in `state-keys/current`, with an oldest number that is taken, beside the one
 - **`cluster verify`** counts files and does not look into them. **`app files`** counts
   those that begin with the seven bytes, sealed or not, until it can tell them apart.
 
-## 5. What is still to be written here
+## 5. Reading
 
-Reading and writing through the form, the steps of an app's choice with the gate, the pass
+A guest and a link get the file: its bytes, its size and its content type. The `ETag` stays
+the object's. **No byte is given that was not checked first.**
+
+**How a file is judged depends on how the app stands,** and never on what a file looks like
+where nobody asked:
+
+| The app | A file in the clear | A sealed one |
+| --- | --- | --- |
+| made no choice, or has its links lead to nodes only | is given, and nobody looks at how it begins | is given as the bytes that lie there |
+| encrypts what it writes | is given | is opened |
+| takes sealed files only | **is refused** | is opened |
+
+For an app that made no choice not one request is different from before.
+
+**What is asked of the bucket** is no more than for a plain file, whose size and type come
+from a request too:
+
+| Read | Requests |
+| --- | --- |
+| The size and type: `head`, `HEAD`, each entry of a listing | the object's first 1,024 bytes |
+| The whole file | one, for the object. The header is read off its beginning |
+| A part | the first 1,024 bytes; then the chunks around the part, of the version that the first request read |
+
+A header that is longer than 1,024 bytes takes one more. An empty object has no first byte
+to ask for, so what it is comes from a second request. A listing reads the beginnings of its
+entries as it read their heads, at most as many at once.
+
+**A large file is never held.** An open answer has one chunk of it, and what the bucket sent
+beyond. Only `get`, which gives a guest all of a file of 16 MiB at most, has it whole.
+
+**An answer begins once its first chunk was good,** so what is wrong there, in the header, or
+with the object's length is an error, or a 503 from a link. A later chunk that is bad breaks
+the answer: a guest's stream ends with an error, a link's connection is closed before the
+length that was announced. The same goes for an object that ends early or goes on too long.
+It never looks like the end of the file.
+
+**A part of a file that is written again in between** is an error that says so, never bytes
+of two versions; a link looks again by itself, and gives the new version. On a store that
+answers whatever version is asked for, the header's key does not open the new chunks, and
+both requests are made again before anybody says that a file was altered.
+
+**A file that does not open is an error with its name and why,** to the app and in the log.
+A listing that meets one fails and names it: left out, nobody would know that it is there.
+
+**Links lead to nodes** from the step before the first sealed file on. A link to the bucket
+itself would give out the sealed bytes.
+
+## 6. What is still to be written here
+
+Writing through the form, the steps of an app's choice with the gate, the pass
 over old files, and what backup and restore check. Each is added with the change that
 builds it.
