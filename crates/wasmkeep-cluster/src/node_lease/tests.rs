@@ -332,6 +332,67 @@ fn the_watch_is_never_ready_before_the_object_is_stale() {
     assert!(w.observe("a", "i1", 1_000, 1_000 + stale + 1));
 }
 
+/// Between two readings a node is ripe at the moment that a reading would find it due,
+/// not before; with its turn on top; once; and never without this node's own lease, or
+/// before a window of it.
+#[test]
+fn a_watched_node_is_ripe_when_its_lease_and_grace_end() {
+    let stale = cfg().ttl_ms() + cfg().grace_ms();
+    let window = 5_333;
+    let at_once = |_: &str| 0;
+    let mut w = FenceWatch::new(&cfg(), 2_000);
+    assert_eq!(w.next_ripe_ms(0, at_once), None, "no lease of its own");
+    w.own_lease(Some(1_000_000), 0);
+    // Nobody watched: one seen now needs a window at least.
+    assert_eq!(w.next_ripe_ms(500, at_once), Some(500 + window));
+    assert!(!w.observe("a", "i1", 1_000, 1_000));
+    assert!(
+        !w.observe("a", "i1", 1_000, 12_000),
+        "seen again, unchanged"
+    );
+    assert!(!w.observe("b", "i2", 3_000, 12_000));
+    let ripe = 1_000 + stale + 1;
+    assert_eq!(w.next_ripe_ms(12_000, at_once), Some(ripe));
+    assert_eq!(w.take_ripe(ripe - 1, at_once), []);
+    let turn = |node: &str| if node == "a" { 40 } else { 0 };
+    assert_eq!(w.next_ripe_ms(12_000, turn), Some(ripe + 40));
+    assert_eq!(w.take_ripe(ripe + 39, turn), []);
+    let due = w.take_ripe(ripe + 40, turn);
+    assert_eq!(due, [("a".to_owned(), "i1".to_owned(), 1_000)]);
+    assert_eq!(w.take_ripe(ripe + 40, turn), [], "its watch starts over");
+    // Seen for less than a window: b waits for that, though its lease is over.
+    assert_eq!(w.watched(), 1);
+    assert_eq!(w.take_ripe(3_000 + stale, at_once), []);
+    // A lapse of this node's own: a window from its lease's return.
+    w.own_lease(None, 18_000);
+    assert_eq!(w.next_ripe_ms(18_001, at_once), None);
+    assert_eq!(w.take_ripe(30_000, at_once), []);
+    w.own_lease(Some(1_000_000), 30_000);
+    assert_eq!(w.take_ripe(30_000 + window - 1, at_once), []);
+    assert_eq!(w.take_ripe(30_000 + window, at_once).len(), 1);
+}
+
+/// The turns of a hundred deaths at once lie apart, for one survivor and for all of
+/// them; those of three nodes are short.
+#[test]
+fn the_turns_to_fence_lie_apart() {
+    for (me, node) in [("a", "b"), ("a", "c"), ("b", "c"), ("c", "a")] {
+        assert!(fence_turn_ms(me, node, 2) < 100);
+    }
+    assert_eq!(fence_turn_ms("a", "b", 0), 0);
+    let most_at_once = |turns: Vec<u64>| {
+        let mut slots = [0_u32; 10];
+        for turn in turns {
+            slots[usize::try_from(turn).unwrap() / 100] += 1;
+        }
+        slots.into_iter().max().unwrap()
+    };
+    let deaths = (0..100).map(|n| fence_turn_ms("a", &format!("rack-{n}"), 200));
+    assert!(most_at_once(deaths.collect()) < 25);
+    let survivors = (0..100).map(|n| fence_turn_ms(&format!("rack-{n}"), "a", 200));
+    assert!(most_at_once(survivors.collect()) < 25);
+}
+
 /// `wasmkeep cluster fence`: over a live object (fields kept), creating
 /// one when absent, nothing over a fence or an old format.
 #[test]

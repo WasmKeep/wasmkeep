@@ -339,6 +339,15 @@ The fence is conditional on that last read. If the other node wrote in between,
 the fence fails: that node is alive. A node fences 8 others at once at most, on a
 task of its own.
 
+**When.** At the moment rules 2 and 3 begin to hold, by this node's clock, not at its
+next round of reads, which is up to 3 s later. The read of rule 4 is the only one that
+costs: one for each death and each surviving node, whatever apps the node serves. The
+survivors do not all ask at once. Each waits a little for each dead node: 50 ms for every
+node watched at most, never more than a second, drawn from the two names. When a
+hundred leases end in one second, each survivor reads each of the hundred once, spread
+over about that second. A bucket that was away for all nodes ends no lease of another
+this way, since after a lapse of its own rule 2 begins again.
+
 A fence covers all actors of that process. The fenced node finds out at its next
 write, and stops.
 

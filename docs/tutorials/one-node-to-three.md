@@ -261,7 +261,7 @@ x-wasmkeep-node: b
 
 This one waits, then answers `4` from `b` or `c`: the value survived. A
 `GET` without a body is kept until a node takes the actor over, 15 to
-about 21 s after `a`'s last heartbeat (shortly before the kill), plus
+about 16 s after `a`'s last heartbeat (shortly before the kill), plus
 restoring the database from the bucket. `time` shows the wait. The node
 that took `alice` over now writes it:
 

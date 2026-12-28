@@ -220,6 +220,7 @@ impl NodeProcess {
                         wasmkeep_cluster::node_lease::NewestReads::new()
                             .with_report(report_lease_read),
                     ),
+                    fence_turns: Mutex::default(),
                     instances: Mutex::default(),
                     rounds: wasmkeep_cluster::membership::SharedReads::new(),
                     round_joined: Arc::new(tokio::sync::Notify::new()),
@@ -350,6 +351,9 @@ pub(crate) struct Transport {
     /// lease reads). Every app's ownership records are judged against it,
     /// so a stale read is read again instead of freeing a record.
     pub(super) lease_reads: Arc<wasmkeep_cluster::node_lease::NewestReads>,
+    /// For each node that an app of this process looked to fence: the turn to do so,
+    /// and the lease (its instance and date) last found not live or fenced.
+    fence_turns: Mutex<std::collections::HashMap<String, FenceTurn>>,
     /// The instances each node id ran under in this process, one runtime
     /// after another ([`Transport::note_instance`]): a heartbeat of an
     /// earlier one is a stopped predecessor's, never a twin's.
@@ -475,7 +479,21 @@ pub(super) enum Heartbeats {
     Read(Vec<(String, HeartbeatRead)>),
 }
 
+/// See [`Transport::fence_turn`].
+type FenceTurn = Arc<tokio::sync::Mutex<Option<(String, u64)>>>;
+
 impl Transport {
+    /// The turn to fence `node`, one for the apps of this process, with the lease that
+    /// the last one who had it found ended.
+    pub(super) fn fence_turn(&self, node: &str) -> FenceTurn {
+        let mut turns = self.fence_turns.lock().unwrap_or_else(|p| p.into_inner());
+        // Names that come once: those nobody uses go, when they are many.
+        if turns.len() >= 1_024 {
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        }
+        Arc::clone(turns.entry(node.to_owned()).or_default())
+    }
+
     /// When the process's next round of heartbeat reads is issued, if it
     /// is still to come.
     pub(super) fn next_round(&self) -> Option<tokio::time::Instant> {

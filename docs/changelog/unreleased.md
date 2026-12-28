@@ -13,6 +13,11 @@
 
 ### Changed
 
+- A dead node's actors are free **when its lease and the grace end**, about 15 s after
+  its last heartbeat, and not at the next round of heartbeat reads, up to 3 s
+  later. The other nodes look at that moment, with one read for each dead node, and
+  not all at once.
+
 - An actor with a **long history** is taken over sooner after its node died. The
   bucket lists 1,000 objects at a time, and a restore now asks for all parts of that
   listing at once: where the bucket is far away and answers requests side by side,

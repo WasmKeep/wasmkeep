@@ -1064,7 +1064,7 @@ The differences from Rust:
 - **Ordering**: oldest visible first; FIFO only with one consumer, batches
   of one and no retries.
 - **Failover**: a shard or queue is one actor, unavailable while another
-  node takes it over: 15 to about 21 s after its node's last heartbeat,
+  node takes it over: 15 to about 16 s after its node's last heartbeat,
   then a restore ([how](cluster.md#how-it-works),
   [measured on actors](benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)). Pending
   push deliveries and expiry are alarms, fired after a failover as for

@@ -385,7 +385,9 @@ fn a_delete_acked_after_its_hold_ended_can_bring_data_back() {
         ack_on_lease_only: true,
         ..SAFE_DELETING
     };
-    let seed = (0..seeds())
+    // Once in some 1,500 seeds: one that showed it first.
+    let seed = std::iter::once(2_001)
+        .chain(0..seeds())
         .find(|&s| {
             check(&simulate(s, rules, Duration::from_secs(30)))
                 .is_err_and(|e| e.contains("deleted data came back"))
@@ -487,7 +489,9 @@ fn actor_restore_racing_a_move_is_exercised() {
 /// seed passes every check, per pass and final. Returns the counts.
 fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
     let (mut acked, mut generations, mut t) = (0, 0, IdleCounts::default());
-    for seed in 0..seeds() {
+    // The rarest of what is counted shows once in some 50 seeds.
+    let seeds = seeds().max(400);
+    for seed in 0..seeds {
         let outcome = simulate(seed, rules, Duration::from_secs(30));
         match check(&outcome) {
             Ok(n) => acked += u64::try_from(n).unwrap(),
@@ -528,7 +532,7 @@ fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
          landed after their hold ended; {} restores compared without the snapshot; {} passes \
          stopped early: {} continuations, {} deleted, {} dropped for a changed record; {} \
          releases of a stopped pass left to the background, {} continued after their retry",
-        seeds(),
+        seeds,
         t.snapshots,
         t.passes,
         t.skipped,
@@ -545,9 +549,9 @@ fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
         t.pending_releases,
         t.continued_after_pending
     );
-    assert!(acked > seeds() * 10, "too few writes ({acked})");
+    assert!(acked > seeds * 10, "too few writes ({acked})");
     assert!(
-        generations > seeds() * 3,
+        generations > seeds * 3,
         "ownership rarely changed ({generations})"
     );
     t

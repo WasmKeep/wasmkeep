@@ -2261,11 +2261,7 @@ impl FenceWatch {
         };
         match self.watching.get(node) {
             Some((i, at, since)) if i == instance && *at == written_at_ms => {
-                // Also past its written_at plus ttl and grace, as `fence`
-                // checks: before that an attempt only starts the watch over.
-                let ready = now_ms >= since.saturating_add(self.window_ms)
-                    && now_ms >= valid_since.saturating_add(self.window_ms)
-                    && now_ms > written_at_ms.saturating_add(self.stale_ms);
+                let ready = now_ms >= self.ripe_at(valid_since, written_at_ms, *since);
                 if ready {
                     self.watching.remove(node);
                 }
@@ -2281,6 +2277,64 @@ impl FenceWatch {
         }
     }
 
+    /// From when on a node may be fenced whose object, written at `written_at_ms`,
+    /// was first seen at `since_ms`. Also past its written_at plus ttl and grace, as
+    /// `fence` checks: before that an attempt only starts the watch over.
+    fn ripe_at(&self, valid_since_ms: u64, written_at_ms: u64, since_ms: u64) -> u64 {
+        let watched = since_ms.max(valid_since_ms);
+        let stale = written_at_ms
+            .saturating_add(self.stale_ms)
+            .saturating_add(1);
+        watched.saturating_add(self.window_ms).max(stale)
+    }
+
+    /// When the first of the watched nodes may be fenced if none of them is seen again,
+    /// each `after` its own delay: then [`Self::take_ripe`] has it. Never later than
+    /// what a node seen from now on needs at least, so that a caller who asks again then
+    /// misses none. `None` while this node's own lease is not valid.
+    pub fn next_ripe_ms(&self, now_ms: u64, after: impl Fn(&str) -> u64) -> Option<u64> {
+        let valid_since = self.valid_since_ms?;
+        let ripe = self.watching.iter().map(|(node, (_, at, since))| {
+            let ripe = self.ripe_at(valid_since, *at, *since);
+            ripe.saturating_add(after(node))
+        });
+        let unseen = now_ms.saturating_add(self.window_ms);
+        Some(ripe.min().unwrap_or(unseen).min(unseen))
+    }
+
+    /// The nodes that may be fenced at `now_ms`, each `after` its own delay, as they
+    /// were last seen: (id, instance, `written_at`). Not one of them was read at this
+    /// moment. [`fence`] reads it, and leaves one alone that wrote since; so this asks
+    /// for no read of its own, and is no weaker than [`Self::observe`], after which the
+    /// same read follows. The watch of each starts over, whatever the outcome.
+    pub fn take_ripe(
+        &mut self,
+        now_ms: u64,
+        after: impl Fn(&str) -> u64,
+    ) -> Vec<(String, String, u64)> {
+        let Some(valid_since) = self.valid_since_ms else {
+            return Vec::new();
+        };
+        let ripe = |node: &str, at: u64, since: u64| {
+            let ripe = self.ripe_at(valid_since, at, since);
+            now_ms >= ripe.saturating_add(after(node))
+        };
+        let watching = self.watching.iter();
+        let due: Vec<_> = watching
+            .filter(|(node, (_, at, since))| ripe(node, *at, *since))
+            .map(|(node, (instance, at, _))| (node.clone(), instance.clone(), *at))
+            .collect();
+        for (node, ..) in &due {
+            self.watching.remove(node);
+        }
+        due
+    }
+
+    /// How many nodes are watched.
+    pub fn watched(&self) -> usize {
+        self.watching.len()
+    }
+
     /// Stops watching `node` (its object is no longer live, or gone).
     pub fn forget(&mut self, node: &str) {
         self.watching.remove(node);
@@ -2290,6 +2344,21 @@ impl FenceWatch {
     pub fn retain(&mut self, listed: impl Fn(&str) -> bool) {
         self.watching.retain(|node, _| listed(node));
     }
+}
+
+/// How long `me` waits once `node` may be fenced, among `watched` nodes: another time for
+/// each of the two, up to 50 ms for each node watched and a second at most. Every
+/// survivor of a dead node asks for its lease at that moment, and a survivor of a whole
+/// rack asks for each of its nodes: so they do not all ask at once, and the one that comes
+/// first has fenced it by the time most others read it.
+pub fn fence_turn_ms(me: &str, node: &str, watched: usize) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (me, node).hash(&mut hasher);
+    let most = u64::try_from(watched)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(50);
+    hasher.finish() % most.clamp(1, 1_000)
 }
 
 /// The header of the marker that replaced an actor's per-actor lease

@@ -2,7 +2,7 @@
 
 A WasmKeep cluster: three servers sharing one S3-compatible bucket, behind a
 load balancer. Any node can lose its machine; its actors continue on the
-others 15 to about 21 s after its last heartbeat, then a restore
+others 15 to about 16 s after its last heartbeat, then a restore
 ([how](../cluster.md#how-it-works)), with no acknowledged durable write
 lost ([measured](../benchmarks.md#three-nodes-against-a-real-bucket):
 twelve hours and 35 kills on
@@ -191,7 +191,7 @@ curl -i -X POST https://actors.example.com/actor/counter/alice
 Then stop that node (`systemctl stop wasmkeep` on `b`) and repeat the
 request: another node answers at once with `2`, the value preserved (a clean
 stop hands the node's actors over). Kill it instead (`kill -9`) to see a
-crash: the actor comes back 15 to about 21 s after `b`'s last heartbeat
+crash: the actor comes back 15 to about 16 s after `b`'s last heartbeat
 (10 s lease plus 5 s grace, then a peer fences it), plus a restore from
 the bucket. Restart `b`: it rejoins and takes on new actors.
 
@@ -263,7 +263,7 @@ it exits with 1 if no node is live. See
   without draining also works (`SIGTERM`, as `systemctl stop` sends): its
   actors move at once, and alarms of idle actors wait for the sweep. A
   node that is killed or crashes cannot hand over: its actors move after
-  a peer fences its heartbeat (15 to about 21 s after its last write) and
+  a peer fences its heartbeat (15 to about 16 s after its last write) and
   a restore, and their alarms arrive
   later still ([measured](../benchmarks.md#three-nodes-against-a-real-bucket)).
 - **Stop timeouts**: a clean stop can take up to about 31 s (10 s for
