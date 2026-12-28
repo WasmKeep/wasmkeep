@@ -468,6 +468,11 @@ of a change. So a repair (from 0.20) asks first, then only takes away, then conf
    One is taken on from its commit only if its target has no newer row at that moment, nor another of the same version.
    A target that only lacks rows gets them.
 
+Before finishing, a repair waits for a restored target of a fenced change to resolve
+its closed range. Its old rows may go aside and block the incoming copy; the final
+report must show that. If the target cannot resolve the range within the call's
+time, keep the map held and continue the repair as its answer requests.
+
 **Not the other way round.** As soon as the keeper is confirmed, a restored shard may serve what the
 map gives it. If another shard still served that range by a later map, there would be two. And if the list came
 after that, whoever stops at it and lifts the hold would have older rows served. A move and a commit come after the

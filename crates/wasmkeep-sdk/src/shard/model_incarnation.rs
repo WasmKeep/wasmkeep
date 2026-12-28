@@ -48,9 +48,11 @@ fn seeds_from(from: u64, n: u64) -> std::ops::Range<u64> {
 ///   its last step, the counters: it ended with that `check`, clean and with no list.
 /// - 8300065: a repair cancelled a change whose commit was on its way to the directory,
 ///   which made it once the source served again.
-const FAILED: [u64; 12] = [
+/// - 8500310: a restored target has not learnt the map's word when repair ends;
+///   once it does, its old rows block the source with no line in the report.
+const FAILED: [u64; 13] = [
     7_600_030, 7_600_377, 7_900_014, 7_600_012, 7_800_023, 7_800_139, 8_600_230, 8_600_127,
-    7_800_318, 8_100_034, 8_100_586, 8_300_065,
+    7_800_318, 8_100_034, 8_100_586, 8_300_065, 8_500_310,
 ];
 /// Those, but in a run that names its own seeds.
 fn failed() -> impl Iterator<Item = u64> {
