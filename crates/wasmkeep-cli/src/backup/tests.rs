@@ -2634,6 +2634,7 @@ fn node_lease_of(
 ) -> Vec<u8> {
     use wasmkeep_cluster::membership::NodeInfo;
     let info = NodeInfo {
+        clock_ms: None,
         id: id.into(),
         address: "http://n:8080".into(),
         version: "0.0.0".into(),

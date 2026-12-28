@@ -827,6 +827,42 @@ marks, links and webhooks, and alarms. A steady clock cannot read such a date. H
 where an actor lives, pauses between tries and moves stay there too: a wrong clock costs a
 request or a delay.
 
+### A clock that is off
+
+The steady clock does not help against a clock that is wrong all the time: what a node
+writes, the others count from. So each node finds out how far it is off, and draws the line
+itself.
+
+- **It measures against the bucket.** Each answer of the bucket has a date. The middle one of
+  the last three says how far this node's clock is from the bucket's, to about a second.
+  That stands in its heartbeat (`clock=<ms>`).
+- **It compares with the other nodes,** each time heartbeats were read. The middle of all of
+  them is right, so nodes that agree are right, however wrong the bucket's clock is. Of two
+  nodes, or two halves, that differ, those nearer to the bucket's clock are right. If both
+  are about as far from it, both are off. Several nodes of one process count once.
+- **The line is half of safety plus grace,** 3.5 s at the defaults: two nodes, each off by
+  less, are never both owner. From the skew on (1 s) a node says so in its log.
+
+| Beyond the line | |
+| --- | --- |
+| The node takes no actor and fences no node | It would find them free by a wrong clock |
+| It is not ready, and a start waits | Requests go to the others |
+| It keeps its actors. If its clock is **behind**, it acts for less long without the bucket, by what is beyond the line | The others count from a date that is too early. From about 11 s behind on nothing is left, and it stops acting |
+| All of that ends as soon as its clock is right | |
+
+A node that cannot measure says nothing and is not judged: one of an older version, one
+whose bucket sends no dates, one that is alone. A node that lost the bucket keeps its last
+comparison for 30 s, and the others count its word as long. A clock that is set is seen at
+once, without a new answer of the bucket.
+
+| Case | What happens | Test |
+| --- | --- | --- |
+| A node is seconds behind the others | It takes and fences nothing, is not ready, and acts for less long | `a_node_is_judged_by_the_other_nodes_clocks` |
+| The bucket's clock is wrong | Nothing | `nodes_are_judged_by_each_other_and_not_by_the_bucket` |
+| Two clocks on both sides of the bucket's | Both are off | `two_that_are_as_far_from_the_bucket_are_both_off` |
+| A node starts with a wrong clock | It writes no lease until the clock is right | `a_node_does_not_start_with_a_clock_that_is_off` |
+| A holder's clock is set back, then it loses the bucket | It stops before the others may take its actors | sim `clocks_that_are_compared_give_no_second_owner` |
+
 ## Known limits
 
 The first group can give an actor two owners. Each case needs a bucket that
@@ -847,7 +883,8 @@ serves old bodies, a clock off by more than the skew, or a lease deleted by hand
   bodies. Never delete a fence.
 - **A clock that stays set back** by more than the skew once the bucket is there again.
   The steady clock ends the lease that was held meanwhile. The next one carries the wrong
-  date, and the others count from it: this is a clock off by more than the skew, as any.
+  date, and the others count from it: this is [a clock that is off](#a-clock-that-is-off),
+  as any. What stays open is the time until it is compared, a round of heartbeat reads.
 - **A clock that stepped back** by more than ttl plus grace: an old body of the
   node may be dated after its successor's.
 - **An operator's clock far behind,** and a create that was given up and lands

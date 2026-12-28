@@ -81,6 +81,7 @@ async fn an_idle_peer_connection_is_not_reused() {
 #[test]
 fn only_nodes_of_the_version_before_are_refused() {
     let n = |id: &str, app: &str| NodeInfo {
+        clock_ms: None,
         id: id.into(),
         address: "http://x".into(),
         version: "0".into(),
@@ -4543,6 +4544,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         l.remove("node lease dated ahead").is_some()
     };
     let lease = |at: u64| NodeInfo {
+        clock_ms: None,
         id: "z".into(),
         address: "http://z:8080".into(),
         version: String::new(),
@@ -4713,6 +4715,7 @@ fn the_default_failover_wait_follows_the_lease_timing() {
 /// Node `id`'s lease as a listing shows it, written `age` ago.
 fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duration) -> NodeInfo {
     NodeInfo {
+        clock_ms: None,
         id: id.to_owned(),
         address: format!("http://{id}"),
         version: String::new(),
@@ -7738,6 +7741,7 @@ async fn a_peers_serving_time_counts_without_a_break_and_restarts_with_its_proce
 
 pub(super) fn node_info(id: &str) -> NodeInfo {
     NodeInfo {
+        clock_ms: None,
         id: id.into(),
         address: "http://x".into(),
         version: "0".into(),
@@ -8119,6 +8123,124 @@ async fn a_clock_set_back_gives_a_node_no_more_time() {
     assert!(!a.validity.valid_in(epoch) && !a.validity.valid());
     let after = started.elapsed();
     assert!(after >= Duration::from_millis(550), "{after:?}");
+}
+
+/// A node whose clock `off_ms` is measured against a bucket, and heartbeats of two others,
+/// which say `others_ms` of theirs and were written just now.
+fn beside_two(off_ms: i64, others_ms: i64) -> (Arc<Cluster>, Vec<NodeInfo>) {
+    let settle = crate::settle::Settle::new();
+    settle.dated(-off_ms);
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
+    config.heartbeat = Duration::from_secs(3_600);
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    config.attempts = Some(settle);
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let written = |id: &str| {
+        // Its own date for this moment: the bucket's time, and what it is off.
+        let at = now_ms().saturating_add_signed(others_ms - off_ms);
+        let body =
+            live_lease_body(id, "beef", at).replace("take", &format!("take clock={others_ms}"));
+        NodeInfo::decode(body.as_bytes()).unwrap()
+    };
+    let nodes = vec![written("b"), written("c")];
+    (a, nodes)
+}
+
+/// Nodes that agree are right, whatever the bucket's clock; one that is behind the others
+/// by more than half of safety and grace takes no actor, fences nobody, says it is not ready
+/// and acts for less long; and goes on at once when its clock is set right.
+#[tokio::test]
+async fn a_node_is_judged_by_the_other_nodes_clocks() {
+    let ready = |a: &Cluster| {
+        a.validity.set_until(Some(now_ms() + 60_000));
+        let left = a.validity.left_ms();
+        (a.clocks.beyond(), left)
+    };
+    // The bucket is ten seconds off for all of them.
+    let (a, nodes) = beside_two(10_000, 10_100);
+    a.compare_clocks(&nodes);
+    assert_eq!(a.clocks.off_ms().map(|ms| ms.abs() < 500), Some(true));
+    let (beyond, left) = ready(&a);
+    assert!(!beyond && left > 59_000, "{left}");
+
+    // Nobody else says anything: only a warning, whatever it is.
+    let (a, _) = beside_two(-9_000, 0);
+    a.compare_clocks(&[]);
+    assert_eq!((a.clocks.off_ms(), ready(&a).0), (None, false));
+
+    // Nine seconds behind the two others.
+    let (a, nodes) = beside_two(-9_000, 0);
+    a.compare_clocks(&nodes);
+    let (beyond, left) = ready(&a);
+    assert!(beyond && (54_000..55_000).contains(&left), "{left}");
+    // They are not heard any more, as when the bucket is away: it stays so for a while.
+    a.compare_clocks(&[]);
+    assert!(a.clocks.beyond());
+    let old = now_ms() - 4 * 3_600_000;
+    a.fence_watch
+        .lock()
+        .unwrap()
+        .own_lease(Some(now().plus(9_000_000)), at_wall(old));
+    a.fence_watch
+        .lock()
+        .unwrap()
+        .observe("b", "beef", old, at_wall(old));
+    assert!(a.fences_ripe().is_empty(), "it fences");
+    a.identity.send_replace(Identity::Unique);
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let refused = LeaseHold::acquire(&a, &x).await;
+    assert!(
+        matches!(&refused, Err(OwnershipError::Unavailable(why)) if why.contains("clock")),
+        "it takes an actor"
+    );
+    let why = a.not_ready();
+    assert!(why.is_some_and(|why| why.contains("clock")), "{why:?}");
+}
+
+/// A start with a clock too far from the others' waits, writes no lease, and goes on once
+/// the clock is right.
+#[tokio::test]
+async fn a_node_does_not_start_with_a_clock_that_is_off() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let settle = crate::settle::Settle::new();
+    settle.dated(0);
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let write = {
+        let store = Arc::clone(&store);
+        async move || {
+            for id in ["b", "c"] {
+                let at = now_ms() + SET_BACK_MS.load(SeqCst);
+                let body = live_lease_body(id, "beef", at).replace("take", "take clock=0");
+                let key = StorePath::from(format!("nodes/{id}"));
+                store.put(&key, body.into_bytes().into()).await.unwrap();
+            }
+        }
+    };
+    SET_BACK_MS.store(9_000, SeqCst);
+    write().await;
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
+    config.heartbeat = Duration::from_millis(300);
+    config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    config.attempts = Some(settle);
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let key = StorePath::from("nodes/a");
+    for _ in 0..40 {
+        write().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(store.get(&key).await.is_err(), "it wrote a lease");
+    }
+    assert!(a.clocks.beyond());
+    SET_BACK_MS.store(0, SeqCst);
+    let started = std::time::Instant::now();
+    while store.get(&key).await.is_err() {
+        write().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "it never starts"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// This process fenced a dead node, `cluster forget` removed the lease, and then a write of

@@ -2015,6 +2015,214 @@ fn a_clock_set_back_gives_no_second_owner() {
     assert!(caught.is_some(), "the wall clock alone was never caught");
 }
 
+/// What the clocks of two nodes do in [`off_clocks`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comparing {
+    /// As the server: each measures itself against the bucket, says it, and compares.
+    Both,
+    /// Nobody compares.
+    None,
+    /// They compare, but a node that is behind acts for as long as its lease says.
+    NotSooner,
+}
+
+/// Two nodes and a bucket with clocks of their own, seconds off. n1 holds the actor and loses
+/// the bucket; n2 takes it, if it may. When n1 could act last, when n2 could first if it did,
+/// and how far the two clocks lay apart.
+fn off_clocks(seed: u64, comparing: Comparing) -> Option<(u64, Option<u64>, i64)> {
+    use wasmkeep_cluster::clock_check::{Compared, Measured, Word, others};
+    let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
+    rt.block_on(async move {
+        let handle = Handle::current();
+        let env = SimEnv(Instant::now());
+        let mut rng = Rng::new(seed ^ 0xC20C);
+        let store = Store::default();
+        let bucket = handle
+            .create_node()
+            .name("bucket")
+            .ip("10.0.0.1".parse().unwrap())
+            .init(move || bucket_node_with(Arc::clone(&store), bucket::Faults::default()))
+            .build();
+        let mut off = |most: u64| {
+            i64::try_from(rng.below(2 * most + 1)).unwrap() - i64::try_from(most).unwrap()
+        };
+        // Any clock may be the wrong one, the bucket's too. Dates are 50 ms long here, as
+        // the lease is a tenth of a real one.
+        let bucket_off = off(3_000);
+        let skews = [off(1_500), off(1_500)];
+        // Heartbeats as they are in the bucket: by process, its word and its date.
+        type Words = Arc<Mutex<std::collections::BTreeMap<String, (Option<i64>, u64)>>>;
+        let words = Words::default();
+        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new((None, 0, None)));
+        let back_ms: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::default());
+        let mut nodes = Vec::new();
+        for (i, skew_ms) in (1..=2u64).zip(skews) {
+            let (seen, words, cut) = (Arc::clone(&seen), Arc::clone(&words), Arc::clone(&cut));
+            let run = move || {
+                let (seen, words, cut) = (Arc::clone(&seen), Arc::clone(&words), Arc::clone(&cut));
+                async move {
+                    let clock = SetClock {
+                        env,
+                        skew_ms,
+                        back_ms: if i == 1 {
+                            back_ms
+                        } else {
+                            Box::leak(Box::default())
+                        },
+                    };
+                    let setup = NodeSetup {
+                        id: format!("n{i}"),
+                        peers: vec![format!("n{}", 3 - i)],
+                        nodes_prefix: NODES.to_owned(),
+                        config: config(),
+                        attempt_ms: ATTEMPT_MS,
+                        breaks: Breaks::default(),
+                    };
+                    let buckets = NodeBuckets {
+                        lease: EpBucket::connect().await,
+                        task_records: EpBucket::connect().await,
+                        peers: EpBucket::connect().await,
+                        records: EpBucket::connect().await,
+                    };
+                    let instance = format!("{i:08x}");
+                    let started =
+                        LeaseNode::try_start(setup, &instance, clock, buckets, payload(i), &env);
+                    let (node, task) = started.await.unwrap();
+                    madsim::task::spawn_local(task.run(env));
+                    let compared = Arc::new(Compared::new(config()));
+                    if comparing == Comparing::Both {
+                        node.compare_by(Arc::clone(&compared));
+                    }
+                    let of_heartbeats = Arc::clone(&compared);
+                    madsim::task::spawn_local(async move {
+                        let mut steps = Rng::new(seed ^ i);
+                        let (id, mut measured) = (format!("n{i}"), Measured::default());
+                        loop {
+                            let connected =
+                                i == 2 || !cut.load(std::sync::atomic::Ordering::SeqCst);
+                            if connected {
+                                let sent = clock.steady_ms();
+                                sleep(Duration::from_millis(steps.below(20))).await;
+                                let date = env.now().saturating_add_signed(bucket_off) / 50 * 50;
+                                sleep(Duration::from_millis(steps.below(20))).await;
+                                measured.answered(sent, clock.steady_ms(), date, 50);
+                            }
+                            let (now, mine) = (clock.now(), measured.offset_ms(clock.now()));
+                            {
+                                let mut words = words.lock().unwrap();
+                                if connected {
+                                    words.insert(id.clone(), (mine, now.wall_ms));
+                                }
+                                let read = words.iter().filter(|_| connected);
+                                let read = read.map(|(process, (offset_ms, written_at_ms))| Word {
+                                    process,
+                                    offset_ms: *offset_ms,
+                                    written_at_ms: *written_at_ms,
+                                });
+                                let said = mine.map(|m| others((&id, now.wall_ms, m), read, 3_000));
+                                of_heartbeats.compare(mine, &said.unwrap_or_default(), now);
+                            }
+                            sleep(Duration::from_millis(100)).await;
+                        }
+                    });
+                    if i == 2 {
+                        while seen.lock().unwrap().0.is_none() {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    let hold = loop {
+                        // Not before it could compare, as a start does.
+                        if (i == 2 || compared.off_ms(clock.now()).is_some())
+                            && (comparing == Comparing::None || !compared.beyond(clock.now()))
+                            && let Ok(hold) = node.acquire(ACTOR, 1).await
+                        {
+                            break hold;
+                        }
+                        sleep(Duration::from_millis(5)).await;
+                    };
+                    if i == 2 {
+                        seen.lock().unwrap().2 = Some(env.now());
+                        return;
+                    }
+                    seen.lock().unwrap().0 = Some(env.now());
+                    loop {
+                        if node.may_act(&hold) {
+                            seen.lock().unwrap().1 = env.now();
+                        }
+                        sleep(Duration::from_millis(2)).await;
+                    }
+                }
+            };
+            let node = handle.create_node().name(format!("slot{i}"));
+            let node = node.ip(format!("10.0.1.{i}").parse().unwrap());
+            nodes.push(node.init(run).build());
+        }
+        for _ in 0..1_000 {
+            if seen.lock().unwrap().0.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        // n1's clock is the wrong one, and it takes nothing.
+        seen.lock().unwrap().0?;
+        // Now and then somebody sets its clock back while it is connected: its renewals go on,
+        // with dates that are too early.
+        let back = if rng.chance(70) { rng.below(2_000) } else { 0 };
+        back_ms.store(back, std::sync::atomic::Ordering::SeqCst);
+        sleep(Duration::from_millis(500 + rng.below(1_000))).await;
+        let net = NetSim::current();
+        cut.store(true, std::sync::atomic::Ordering::SeqCst);
+        net.clog_link(nodes[0].id(), bucket.id());
+        net.clog_link(bucket.id(), nodes[0].id());
+        sleep(Duration::from_secs(10)).await;
+        let (_, last, taken) = *seen.lock().unwrap();
+        let back = i64::try_from(back).unwrap();
+        Some((last, taken, skews[0] - back - skews[1]))
+    })
+}
+
+/// Clocks that are off by more than safety and grace cover, whichever is wrong, give no second
+/// owner: the one that is off takes nothing, and if it is behind it stops sooner.
+#[test]
+fn clocks_that_are_compared_give_no_second_owner() {
+    let two = |seed, comparing| match off_clocks(seed, comparing) {
+        Some((last, Some(taken), _)) => last >= taken,
+        _ => false,
+    };
+    let (mut taken, mut refused) = (0, 0);
+    for seed in 0..seeds() {
+        let Some((last, by, apart)) = off_clocks(seed, Comparing::Both) else {
+            refused += 1;
+            continue;
+        };
+        if let Some(by) = by {
+            taken += 1;
+            assert!(
+                last < by,
+                "seed {seed}: acted at {last}, taken at {by}, {apart} ms apart"
+            );
+        } else {
+            refused += 1;
+        }
+        // Within what one node may be off, nobody is kept from anything.
+        assert!(
+            by.is_some() || apart.abs() > 250,
+            "seed {seed}: {apart} ms, never taken"
+        );
+    }
+    eprintln!("compared: taken in {taken} seeds, refused in {refused}");
+    assert!(taken > 0 && refused > 0);
+    for (name, comparing) in [
+        ("not compared", Comparing::None),
+        ("not sooner", Comparing::NotSooner),
+    ] {
+        let caught = (0..seeds().max(2_000)).find(|&seed| two(seed, comparing));
+        eprintln!("{name}: two owners at seed {caught:?}");
+        assert!(caught.is_some(), "{name}: never caught");
+    }
+}
+
 /// The server's start as before ADR 0020's amendment of 2026-11-29
 /// (`StartOverOwnEnd`: unanswered first writes still tried again, but a
 /// failed condition after one goes back to the check, which takes its own

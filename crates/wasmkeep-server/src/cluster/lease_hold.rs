@@ -40,16 +40,23 @@ type Cell = Arc<Mutex<Option<Hold>>>;
 /// waiters learn of every change. One value: a read never sees a new
 /// validity with an old epoch.
 #[derive(Debug)]
-pub(crate) struct NodeValidity(tokio::sync::watch::Sender<Validity>);
+pub(crate) struct NodeValidity {
+    said: tokio::sync::watch::Sender<Validity>,
+    clocks: Arc<clocks::Clocks>,
+}
 
 impl NodeValidity {
-    pub(crate) fn new() -> Self {
-        Self(tokio::sync::watch::Sender::new(Validity::default()))
+    pub(crate) fn new(clocks: Arc<clocks::Clocks>) -> Self {
+        Self {
+            said: tokio::sync::watch::Sender::new(Validity::default()),
+            clocks,
+        }
     }
 
-    /// The validity as of now.
+    /// The validity as of now: until the lease's end, or sooner for a node whose clock is
+    /// too far behind ([`clocks::Clocks::shorten`]).
     pub(crate) fn get(&self) -> Validity {
-        *self.0.borrow()
+        self.clocks.shorten(*self.said.borrow(), now())
     }
 
     /// For how long the lease is valid yet (ms), by the clock that ends it first.
@@ -83,13 +90,17 @@ impl NodeValidity {
     pub(crate) fn publish(&self, until: Option<Until>) -> bool {
         let now = now();
         let mut lapsed = false;
-        self.0.send_modify(|v| lapsed = v.publish(until, now));
+        self.said.send_modify(|v| {
+            // Over sooner is over too.
+            *v = self.clocks.shorten(*v, now);
+            lapsed = v.publish(until, now);
+        });
         lapsed
     }
 
     /// Makes the lease invalid at once, for every hold so far.
     pub(crate) fn invalidate(&self) {
-        self.0.send_modify(Validity::invalidate);
+        self.said.send_modify(Validity::invalidate);
     }
 
     /// `request`, given up (`None`) as soon as the lease of `epoch`, the one
@@ -106,7 +117,8 @@ impl NodeValidity {
         let mut request = std::pin::pin!(request);
         loop {
             // Marked seen before the check, as in `LeaseHold::expiry`.
-            let left = changes.borrow_and_update().left_ms(now());
+            changes.borrow_and_update();
+            let left = self.left_ms();
             if !self.valid_in(epoch) {
                 return None;
             }
@@ -133,7 +145,7 @@ impl NodeValidity {
 
     /// Wakes on every change.
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<Validity> {
-        self.0.subscribe()
+        self.said.subscribe()
     }
 
     /// Sets the validity directly (tests).
@@ -144,13 +156,13 @@ impl NodeValidity {
             wall_ms,
             steady_ms: (now.steady_ms.saturating_add(wall_ms)).saturating_sub(now.wall_ms),
         });
-        self.0.send_modify(|v| v.until = until);
+        self.said.send_modify(|v| v.until = until);
     }
 
     /// Moves the epoch alone (tests).
     #[cfg(test)]
     pub(crate) fn bump_epoch(&self) {
-        self.0.send_modify(|v| v.epoch = v.epoch.wrapping_add(1));
+        self.said.send_modify(|v| v.epoch = v.epoch.wrapping_add(1));
     }
 }
 
@@ -833,6 +845,12 @@ impl LeaseHold {
         peer_held: bool,
     ) -> Result<Self, OwnershipError> {
         cluster.identity().await.map_err(OwnershipError::Refused)?;
+        // By which clock would it find the actor free?
+        if cluster.clocks.beyond() {
+            return Err(OwnershipError::Unavailable(
+                "this node's clock is too far from the other nodes': it takes no actor".into(),
+            ));
+        }
         let key = cluster.owner_key(address);
         let lock = cluster.pending.lock_of(&key);
         // From the read until the hold is registered (or the failure
@@ -1151,7 +1169,8 @@ impl LeaseHold {
             loop {
                 // Marked seen before the check: a change landing after it
                 // wakes the wait below at once, never a renewal later.
-                let left = changes.borrow_and_update().left_ms(now());
+                changes.borrow_and_update();
+                let left = view.validity.left_ms();
                 if !view.is_valid() {
                     return;
                 }
@@ -2597,7 +2616,7 @@ impl LeaseView {
     /// A view that is always valid (tests of code that takes one).
     #[cfg(test)]
     pub(crate) fn always_valid(generation: u64) -> Self {
-        let validity = NodeValidity::new();
+        let validity = NodeValidity::new(clocks::Clocks::new(LeaseConfig::default_safe(), None));
         let _ = validity.publish(Some(now().plus(u64::MAX)));
         Self {
             cell: Arc::new(Mutex::new(Some(Hold {

@@ -63,6 +63,9 @@ pub(super) enum FloorRead {
     NoAnswer(String),
 }
 
+/// How soon a start whose clock is off looks at the clocks again.
+const CLOCK_AGAIN: Duration = Duration::from_secs(5);
+
 /// What a node read under its own id before it was ready to start
 /// ([`ClusterConfig::first_read`]).
 #[derive(Debug, Clone)]
@@ -741,7 +744,15 @@ impl Cluster {
         if first.unread.iter().any(|(key, _)| *key != own) {
             tokio::time::sleep_until(at + self.alarm_overdue).await;
         }
-        let second = self.list_for_start().await;
+        let mut second = self.list_for_start().await;
+        // With a clock too far from the others' it does not start: it says so, and looks
+        // again until that is right.
+        self.compare_clocks(&second.nodes);
+        while self.clocks.beyond() {
+            tokio::time::sleep(CLOCK_AGAIN).await;
+            second = self.list_for_start().await;
+            self.compare_clocks(&second.nodes);
+        }
         if let Some(why) = self.skewed(&second) {
             return Some(why);
         }

@@ -760,6 +760,33 @@ impl Report {
             .collect()
     }
 
+    /// The live nodes whose clock is further from the middle of all than the skew: each with
+    /// how far, and beyond what it takes nothing on (the default timings), as the nodes
+    /// judge themselves.
+    fn clocks_off(&self) -> Vec<(&str, i64, u64)> {
+        use wasmkeep_cluster::clock_check::{limit_ms, off_by, warn_ms};
+        let config = wasmkeep_server::LeaseConfig::default_safe();
+        let limit = limit_ms(&config);
+        // Several nodes of a process have one clock.
+        let mut said = std::collections::BTreeMap::new();
+        for n in self.live() {
+            if let Some(ms) = n.info.clock_ms {
+                let process = n.info.process.as_deref().unwrap_or(&n.info.id);
+                said.entry(process).or_insert((n.info.id.as_str(), ms));
+            }
+        }
+        let mut found = Vec::new();
+        for (process, (node, ms)) in &said {
+            let others = said.iter().filter(|(p, _)| *p != process);
+            let others: Vec<i64> = others.map(|(_, (_, ms))| *ms).collect();
+            let off = off_by(*ms, &others, limit / 2).unwrap_or(0);
+            if off.unsigned_abs() > warn_ms(&config) {
+                found.push((*node, off, limit));
+            }
+        }
+        found
+    }
+
     /// What an operator should look at, one line each.
     pub(crate) fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -894,6 +921,19 @@ impl Report {
                 ));
             }
         }
+        for (node, off, limit) in self.clocks_off() {
+            let how = if off < 0 { "behind" } else { "ahead of" };
+            let what = if off.unsigned_abs() > limit {
+                "it takes no actor and fences no node until that is right"
+            } else {
+                "that is more than the skew allowed"
+            };
+            out.push(format!(
+                "the clock of {node} is {} {how} the other nodes': {what}. Set it, and look at \
+                 its time service",
+                rough(off.unsigned_abs())
+            ));
+        }
         // Beyond the skew nodes allow each other (the default timings).
         let skew = wasmkeep_server::LeaseConfig::default_safe().max_skew_ms();
         let ahead: Vec<String> = self
@@ -1015,6 +1055,9 @@ impl Report {
                     "live": n.live,
                     "age_ms": n.age_ms,
                     "written_at_ms": n.info.written_at_ms,
+                    // How far its clock is ahead of the bucket's, as it says; null from a
+                    // version that does not, or until it was measured.
+                    "clock_ms": n.info.clock_ms,
                     "version": n.info.version,
                     "app": n.info.app,
                     "address": n.info.address,
@@ -1899,6 +1942,61 @@ mod tests {
         assert!(text.contains("AWAY"), "{text}");
         assert!(text.contains("REBALANCE"), "{text}");
         assert!(text.contains("paused (f drains)"), "{text}");
+    }
+
+    /// A node whose clock is off from the others' is named, with how far, and what follows;
+    /// that all are off from the bucket is nobody's fault.
+    #[test]
+    fn a_node_whose_clock_is_off_is_named() {
+        let warned = |clocks: &[(&str, Option<i64>)]| {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            block_on(async {
+                for (id, ms) in clocks {
+                    beat(&store, id, NOW, false, "acme/shop").await;
+                    let key = StorePath::from(format!("demo/nodes/{id}"));
+                    let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+                    let mut node = NodeInfo::decode(&body).unwrap();
+                    node.clock_ms = *ms;
+                    let body = wasmkeep_cluster::node_lease::NodeLeaseObject {
+                        state: NodeState::Live,
+                        instance: node.instance.clone(),
+                        written_at_ms: NOW,
+                    }
+                    .encode_with(&node.payload());
+                    store.put(&key, PutPayload::from(body)).await.unwrap();
+                }
+            });
+            let r = report(store);
+            let warnings = r.warnings().into_iter();
+            let of_clocks = warnings.filter(|w| w.starts_with("the clock of"));
+            (
+                of_clocks.collect::<Vec<_>>(),
+                r.to_json()["nodes"][0]["clock_ms"].clone(),
+            )
+        };
+        let (off, clock) = warned(&[("a", Some(-8_000)), ("b", Some(100)), ("c", Some(-90))]);
+        assert_eq!((off.len(), clock), (1, json!(-8_000)), "{off:?}");
+        assert!(
+            off[0].contains("of a is 7 s behind") && off[0].contains("takes no actor"),
+            "{off:?}"
+        );
+        let (off, _) = warned(&[
+            ("a", Some(2_000)),
+            ("b", Some(100)),
+            ("c", None),
+            ("d", Some(0)),
+        ]);
+        assert!(
+            off.len() == 1 && off[0].contains("more than the skew"),
+            "{off:?}"
+        );
+        let (off, clock) = warned(&[("a", None), ("b", Some(9_000))]);
+        assert_eq!((off.len(), clock), (0, json!(null)), "{off:?}");
+        assert!(
+            warned(&[("a", Some(9_000)), ("b", Some(9_300))])
+                .0
+                .is_empty()
+        );
     }
 
     /// A live node lease dated ahead of this clock by more than the allowed

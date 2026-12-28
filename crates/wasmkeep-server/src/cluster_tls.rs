@@ -819,6 +819,7 @@ mod tests {
     /// A heartbeat as listed, written at `written_at_ms`.
     fn info(id: &str, address: Option<&str>, pins: Vec<Pin32>, written_at_ms: u64) -> NodeInfo {
         NodeInfo {
+            clock_ms: None,
             id: id.into(),
             address: "http://127.0.0.1:9".into(),
             version: "0".into(),

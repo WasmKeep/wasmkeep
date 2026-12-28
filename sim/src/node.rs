@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use wasmkeep_cluster::clock_check::Compared;
 use wasmkeep_cluster::holds::{self, Parked, PendingEntry, Validity};
 use wasmkeep_cluster::lease::{Bucket, Clock, LeaseConfig, Now, Until, Version};
 use wasmkeep_cluster::node_lease::{
@@ -176,6 +177,9 @@ pub struct Held {
 #[derive(Debug, Default)]
 struct Shared {
     validity: Validity,
+    /// Its clock among the others', if the simulation compares them
+    /// ([`LeaseNode::compare_by`]).
+    compared: Option<Arc<Compared>>,
     /// Live holds by record key.
     holds: HashMap<String, Hold>,
     /// Holds parked by hibernations with sockets open (ADR 0024).
@@ -208,6 +212,19 @@ struct Shared {
     inbox: Vec<(String, Option<NodeLeaseObject>, Now)>,
     /// When a round of peer reads last landed for this node.
     round_at: Option<u64>,
+}
+
+impl Shared {
+    /// The validity as the server's `NodeValidity` gives it.
+    fn valid_as_of(&self, now: Now) -> Validity {
+        let compared = self.compared.as_ref();
+        compared.map_or(self.validity, |c| c.shorten(self.validity, now))
+    }
+
+    /// Whether its clock is too far off to acquire or to fence.
+    fn beyond(&self, now: Now) -> bool {
+        self.compared.as_ref().is_some_and(|c| c.beyond(now))
+    }
 }
 
 /// A runtime of a process, as [`ProcessReads`] knows it: its shared state
@@ -665,6 +682,11 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         Some((node, task))
     }
 
+    /// From now on it acts by how its clock compares.
+    pub fn compare_by(&self, compared: Arc<Compared>) {
+        lock(&self.shared).compared = Some(compared);
+    }
+
     /// When a round of peer reads last landed for this node (its own, or
     /// its process's).
     pub fn last_round_ms(&self) -> Option<u64> {
@@ -720,7 +742,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
                 }
                 valid
             } else {
-                s.validity.valid_in(held.epoch, now)
+                s.valid_as_of(now).valid_in(held.epoch, now)
             }
     }
 
@@ -782,7 +804,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             let mut s = lock(&self.shared);
             // The resolver holds this actor (the server's lock per actor):
             // back off, as an acquisition waiting for that lock would.
-            if !s.acquiring.insert(key.to_owned()) {
+            if s.beyond(self.clock.now()) || !s.acquiring.insert(key.to_owned()) {
                 return Err(AcquireError::Unavailable);
             }
             s.validity.epoch
@@ -794,7 +816,8 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             if ignored {
                 s.validity.valid(clock.now())
             } else {
-                s.validity.valid_in(epoch, clock.now())
+                let now = clock.now();
+                s.valid_as_of(now).valid_in(epoch, now)
             }
         };
         let got = write(&valid).await;
@@ -1115,6 +1138,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
             {
                 let mut s = lock(&self.shared);
                 let until = self.until();
+                s.validity = s.valid_as_of(self.clock.now());
                 if s.validity.publish(until, self.clock.now()) && !self.setup.breaks.epoch_ignored {
                     let ended: Vec<Hold> = s.holds.drain().map(|(_, h)| h).collect();
                     s.pending
@@ -1166,6 +1190,9 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
     /// Fences the lease of `peer` that `instance` wrote at `written_at_ms`, on the fence's
     /// own read, unless this process did: whether it did now.
     async fn fence_unless_done(&mut self, peer: &str, instance: &str, written_at_ms: u64) -> bool {
+        if lock(&self.shared).beyond(self.clock.now()) {
+            return false;
+        }
         let now = self.clock.now_ms();
         let for_good = self.setup.breaks.remembers_for_good;
         if let Some((of, written, at)) = self.fenced.get(peer)
@@ -1197,6 +1224,9 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
     /// its own. Here a slow fence holds the next renewal back, so leases run out more often
     /// than they would there.
     async fn fence_ripe_peers(&mut self) {
+        if lock(&self.shared).beyond(self.clock.now()) {
+            return;
+        }
         let until = lock(&self.shared).validity.until;
         self.watch.own_lease(until, self.clock.now());
         let turns: HashMap<String, u64> = {

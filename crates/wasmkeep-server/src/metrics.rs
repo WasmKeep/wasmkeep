@@ -1974,7 +1974,7 @@ pub(crate) const FRONT_CALL_OUTCOMES: [&str; 4] = ["ok", "busy", "timeout", "fai
 /// [`crate::ActorService::not_ready`], of the cluster's readiness and the
 /// words of a stopped node. A reason not listed here is still rendered
 /// while it holds; a test keeps the list complete.
-pub(crate) const NOT_READY_REASONS: [&str; 28] = [
+pub(crate) const NOT_READY_REASONS: [&str; 29] = [
     "shutting down",
     "checking that no other process runs with this node id",
     "another process runs with this node id",
@@ -1992,6 +1992,7 @@ pub(crate) const NOT_READY_REASONS: [&str; 28] = [
     "the app's generation floor does not say `markers none`: run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14",
     "a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized",
     "cluster secret not loaded",
+    "this node's clock is too far from the other nodes'",
     "bucket unreachable (node lease not renewed)",
     "cluster identity not published for a heartbeat period yet",
     "calls that other nodes sign now are still refused after the start",
@@ -2220,6 +2221,17 @@ pub(crate) enum TakeoverStep {
 /// after that node's last lease write.
 pub(crate) fn takeover_step(step: TakeoverStep, after: Duration) {
     METRICS.takeover_seconds[step as usize].observe(after);
+}
+
+/// How far this node's clock is from the bucket's, and from the other nodes' (ms; ahead:
+/// positive); `None`: not known.
+static CLOCK_OFFSETS: [std::sync::atomic::AtomicI64; 2] =
+    [const { std::sync::atomic::AtomicI64::new(i64::MIN) }; 2];
+
+pub(crate) fn clock_offsets(bucket: Option<i64>, nodes: Option<i64>) {
+    for (at, ms) in CLOCK_OFFSETS.iter().zip([bucket, nodes]) {
+        at.store(ms.unwrap_or(i64::MIN), Ordering::Relaxed);
+    }
 }
 
 /// A witness call this node made was answered after `elapsed`.

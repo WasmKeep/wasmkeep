@@ -1767,6 +1767,7 @@ impl Cluster {
         // Against every heartbeat, live or not: a twin whose clock lags
         // may look stale.
         self.check_twin(all);
+        self.compare_clocks(all);
         self.note_future_leases(all);
         // The view and the trust judge each heartbeat by its `written_at`,
         // or by when the process first read it if that is earlier (a clock
@@ -2028,6 +2029,9 @@ impl Cluster {
     /// request.
     pub(super) fn fences_due(&self, all: &[NodeInfo], read: &[String]) -> Vec<FenceDue> {
         let now = now();
+        if self.clocks.beyond() {
+            return Vec::new();
+        }
         // One read: the validity the watch counts from and the epoch each
         // fence is checked against are the same.
         let validity = self.validity.get();
@@ -2072,7 +2076,10 @@ impl Cluster {
     /// The nodes whose lease and grace ended since they were last read, watched long
     /// enough: due for a fence by this node's clock, between two listings. No bucket
     /// request: the fence's own read tells whether the node wrote meanwhile.
-    fn fences_ripe(&self) -> Vec<FenceDue> {
+    pub(super) fn fences_ripe(&self) -> Vec<FenceDue> {
+        if self.clocks.beyond() {
+            return Vec::new();
+        }
         let now = now();
         let validity = self.validity.get();
         let mut watch = self.fence_watch.lock().unwrap_or_else(|p| p.into_inner());
@@ -2182,6 +2189,12 @@ impl Cluster {
             .saturating_add(lease.grace_ms());
         let after = Duration::from_millis(now_ms().saturating_sub(free));
         crate::metrics::takeover_step(step, after);
+    }
+
+    /// Holds this node's clock against what the heartbeats `all` say of theirs.
+    pub(super) fn compare_clocks(&self, all: &[NodeInfo]) {
+        let mine = self.membership.process().unwrap_or(&self.node_id);
+        self.clocks.compare(all, mine);
     }
 
     /// Logs, at most once a minute, other nodes' live leases dated ahead

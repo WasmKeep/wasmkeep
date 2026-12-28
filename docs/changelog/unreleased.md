@@ -16,6 +16,12 @@
   free they were fenced and taken) and `wasmkeep_restore_part_seconds` (the listing,
   the reads, what the witness held).
 
+- A node **notices that its clock is wrong**. Nodes compare their clocks with the bucket's
+  and with each other's. From 1 s on a node warns. From 3.5 s on it is not ready, takes no actor
+  and fences no node until its clock is right, and a node that starts waits for that. `cluster
+  status` names such a node, and `wasmkeep_clock_offset_milliseconds` shows how far it is
+  off ([details](../protocols/leases.md#a-clock-that-is-off)).
+
 ### Changed
 
 - A dead node's actors are free **when its lease and the grace end**, about 15 s after
