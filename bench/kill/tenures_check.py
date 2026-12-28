@@ -41,14 +41,13 @@ def waits(log):
     """For each write, (seconds until its first acknowledgement, or None; actor; when
     it was sent; the last attempt). The pauses of the clients are not in it."""
     sent, out, tried = {}, [], {}
-    with open(log, encoding="utf-8") as lines:
-        for words in map(str.split, lines):
-            at, op = float(words[1]), (words[2], words[3])
-            if words[0] == "sent":
-                sent[op] = at
-            elif words[0] == "ack" and op in sent:
-                out.append((at - sent[op], op[0], sent.pop(op), at))
-            tried[op] = at
+    for _, words in ledger_check.events(log, {}):
+        at, op = float(words[1]), (words[2], words[3])
+        if words[0] == "sent":
+            sent[op] = at
+        elif words[0] == "ack" and op in sent:
+            out.append((at - sent[op], op[0], sent.pop(op), at))
+        tried[op] = at
     return out + [(None, op[0], at, tried[op]) for op, at in sent.items()]
 
 
@@ -237,7 +236,8 @@ def judge(run, retention, deaths, quick):
     answered = True
     for class_, wanted in ACTORS.items():
         log = run / "logs" / f"{class_}.log"
-        sent, acked, _ = ledger_check.read_logs([log])
+        batches = {}
+        sent, acked, _ = ledger_check.read_logs([log], batches)
         verdict.valid(f"{class_}, all written to", len(set(sent.values())) == wanted, f"{len(set(sent.values()))} of {wanted}")
         all_sent, all_acked, missed = check.with_last(run, class_, sent, acked)
         more = len(all_sent) - len(sent)
@@ -246,7 +246,7 @@ def judge(run, retention, deaths, quick):
         where = dict(folders) if class_ == "ledgerh" else {"bucket at once": read / "bucket1", **folders}
         for name, folder in where.items():
             ids = (all_sent, all_acked) if name == "bucket after the stop" else (sent, acked)
-            summary, problems, silent = check.check_ids(folder, class_, *ids)
+            summary, problems, silent = check.check_ids(folder, class_, *ids, batches=batches)
             answered &= not silent
             verdict.gate(f"{class_} answers, {name}", not silent, f"not readable: {', '.join(silent)}" if silent else "every actor")
             verdict.gate(f"{class_}, {name}", bool(acked) and not ledger_check.violations(summary, problems),

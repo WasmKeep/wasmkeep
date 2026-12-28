@@ -32,6 +32,10 @@
 // A benchmark harness: a broken setup should stop the run loudly.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../ledger/src/batch.rs"]
+mod batch;
+mod hot;
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -52,6 +56,8 @@ struct Cli {
 enum Command {
     /// Sends operations and logs what was sent and acknowledged.
     Run(RunArgs),
+    /// Closed-loop writers on one warm ledger.
+    Hot(hot::Options),
     /// Writes each actor's `seq id` lines to a file.
     Export(ExportArgs),
 }
@@ -316,6 +322,7 @@ fn main() {
         .build()
         .unwrap();
     match Cli::parse().command {
+        Command::Hot(args) => runtime.block_on(hot::run(args)),
         Command::Run(args) => runtime.block_on(run(args)),
         Command::Export(args) => runtime.block_on(export(args)),
     }

@@ -842,6 +842,7 @@ mod tests {
             witness_says: Default::default(),
             https_ends: None,
             can_trace: false,
+            clock_ms: None,
             process: None,
         }
     }

@@ -104,6 +104,7 @@ fn only_nodes_of_the_version_before_are_refused() {
         witness_says: Default::default(),
         https_ends: None,
         can_trace: false,
+        clock_ms: None,
         process: None,
     };
     let nodes = [
@@ -4567,6 +4568,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         witness_says: Default::default(),
         https_ends: None,
         can_trace: false,
+        clock_ms: None,
         process: None,
     };
     a.note_future_leases(&[lease(now_ms())]);
@@ -4738,6 +4740,7 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         witness_says: Default::default(),
         https_ends: None,
         can_trace: false,
+        clock_ms: None,
         process: None,
     }
 }
@@ -7764,6 +7767,7 @@ pub(super) fn node_info(id: &str) -> NodeInfo {
         witness_says: Default::default(),
         https_ends: None,
         can_trace: false,
+        clock_ms: None,
         process: None,
     }
 }
@@ -8123,6 +8127,43 @@ async fn a_clock_set_back_gives_a_node_no_more_time() {
     assert!(!a.validity.valid_in(epoch) && !a.validity.valid());
     let after = started.elapsed();
     assert!(after >= Duration::from_millis(550), "{after:?}");
+}
+
+/// A node says in its heartbeat how far its clock is from the bucket's, and compares that with
+/// the others'. Nothing else changes: nine seconds behind it is as before, and says so.
+#[tokio::test]
+async fn a_node_says_how_far_its_clock_is_off_and_goes_on() {
+    let settle = crate::settle::Settle::new();
+    settle.dated(9_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
+    config.attempts = Some(settle);
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    let read = async || {
+        let body = store.get(&StorePath::from("nodes/a")).await.unwrap();
+        NodeInfo::decode(&body.bytes().await.unwrap()).unwrap()
+    };
+    let near = |ms: Option<i64>| ms.is_some_and(|ms| (ms + 9_000).abs() < 500);
+    let said = read().await.clock_ms;
+    assert!(near(said), "{said:?}");
+    // Two others, right by the bucket, wrote just now.
+    let written = |id: &str| {
+        let at = now_ms() + 9_000;
+        let body = live_lease_body(id, "beef", at).replace("take", "take clock=0");
+        NodeInfo::decode(body.as_bytes()).unwrap()
+    };
+    let nodes = [written("b"), written("c"), read().await];
+    assert!(near(a.clocks.compare(&nodes, "a")));
+    assert_eq!(a.clocks.compare(&nodes[2..], "a"), None, "alone");
+    let left = a.validity.left_ms();
+    assert!(a.node_lease_valid() && left > 5_000, "{left}");
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    assert!(
+        LeaseHold::acquire(&a, &x).await.is_ok(),
+        "it takes no actor"
+    );
 }
 
 /// This process fenced a dead node, `cluster forget` removed the lease, and then a write of

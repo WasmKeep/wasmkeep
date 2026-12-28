@@ -137,6 +137,9 @@ pub struct NodeInfo {
     /// 0038): the node ids of one process share its address and
     /// certificate. `None` from nodes that predate it or name none.
     pub process: Option<String>,
+    /// How far its clock is ahead of the bucket's, in ms, as it measured it
+    /// ([`crate::clock_check`]); `None` from a node that did not, or is older.
+    pub clock_ms: Option<i64>,
     /// A token random per process (heartbeat line 11, `instance=<hex>`):
     /// two processes writing this id's heartbeat show two tokens, which
     /// each notices in its next listing. `None` from nodes that predate it.
@@ -377,6 +380,9 @@ impl NodeInfo {
         if let Some(process) = &self.process {
             words.push(format!("process={process}"));
         }
+        if let Some(ms) = self.clock_ms {
+            words.push(format!("clock={ms}"));
+        }
         let mut out = format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             self.id,
@@ -443,6 +449,7 @@ impl NodeInfo {
             https_ends: words.https_ends,
             can_trace: words.can_trace,
             process: words.process,
+            clock_ms: words.clock_ms,
             instance: lease.instance,
             lease: Some(lease.state),
             load,
@@ -518,6 +525,9 @@ impl NodeInfo {
                 .iter()
                 .find_map(|w| number(w.strip_prefix("https-ends=")?)),
             can_trace: words.contains(&"traces"),
+            clock_ms: words
+                .iter()
+                .find_map(|w| w.strip_prefix("clock=")?.parse().ok()),
             process: words.iter().find_map(|w| {
                 let id = w.strip_prefix("process=")?;
                 validate_node_id(id).is_ok().then(|| id.to_owned())
@@ -612,6 +622,18 @@ impl std::fmt::Debug for SealedFn {
 /// is said of its disk ([`Membership::set_witness_source`]). The two of one moment.
 pub type WitnessSource = Box<dyn Fn() -> (Option<crate::witness::StoreId>, Says) + Send + Sync>;
 
+/// Gives this node's [`NodeInfo::clock_ms`] ([`Membership::set_clock_source`]).
+pub type ClockSource = Box<dyn Fn() -> Option<i64> + Send + Sync>;
+
+/// A [`ClockSource`], printable.
+struct ClockFn(ClockSource);
+
+impl std::fmt::Debug for ClockFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClockFn")
+    }
+}
+
 /// A [`WitnessSource`], printable.
 struct WitnessFn(WitnessSource);
 
@@ -656,6 +678,7 @@ pub struct Membership<D, C> {
     traces: bool,
     witness_source: std::sync::OnceLock<WitnessFn>,
     https_ends_source: std::sync::OnceLock<fn() -> Option<u64>>,
+    clock_source: std::sync::OnceLock<ClockFn>,
     witness: std::sync::atomic::AtomicBool,
     /// Published on line 11 as `pool:<binding>=<claim>` (ADR 0055), with
     /// the number of the last change ([`Self::set_pool_claims`]).
@@ -699,6 +722,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             traces: false,
             witness_source: std::sync::OnceLock::new(),
             https_ends_source: std::sync::OnceLock::new(),
+            clock_source: std::sync::OnceLock::new(),
             witness: std::sync::atomic::AtomicBool::new(false),
             ttl_ms,
             max_skew_ms,
@@ -716,6 +740,17 @@ impl<D: Directory, C: Clock> Membership<D, C> {
     /// It does not announce the witness capability. The first source set stays.
     pub fn set_witness_source(&self, source: WitnessSource) {
         let _ = self.witness_source.set(WitnessFn(source));
+    }
+
+    /// The process this node says it belongs to, if it says one.
+    pub fn process(&self) -> Option<&str> {
+        self.process.as_deref()
+    }
+
+    /// Reads from `source`, as each heartbeat is built, how far this node's clock is
+    /// from the bucket's. The first source set stays.
+    pub fn set_clock_source(&self, source: ClockSource) {
+        let _ = self.clock_source.set(ClockFn(source));
     }
 
     /// Whether this node announces the witness capability.
@@ -945,6 +980,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             https_ends: self.https_ends_source.get().and_then(|source| source()),
             can_trace: self.traces,
             process: self.process.clone(),
+            clock_ms: self.clock_source.get().and_then(|source| (source.0)()),
             instance: self.instance.clone(),
             lease: None,
             load,

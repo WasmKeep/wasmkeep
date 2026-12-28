@@ -18,6 +18,9 @@
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
 use wasmkeep_sdk::{Actor, params, storage};
 
+mod batch;
+use batch::{parse_ids, valid_id};
+
 struct Ledger;
 
 impl Actor for Ledger {
@@ -48,6 +51,18 @@ impl http::Guest for Ledger {
         match request.method() {
             Method::Get if last_segment(path) == "export" => export(out),
             Method::Post if last_segment(path) == "op" => operation(&target, out),
+            Method::Post if last_segment(path) == "batch" => batch(&target, out),
+            Method::Get if last_segment(path) == "head" => {
+                match storage::query("SELECT COALESCE(MAX(seq), 0) AS n FROM ops", &[]) {
+                    Ok(rows) => match rows.get(0, "n").and_then(|v| v.as_i64()) {
+                        Some(n) => {
+                            http::respond(out, 200, "text/plain", format!("{n}\n").as_bytes())
+                        }
+                        None => http::respond(out, 500, "text/plain", b"no head"),
+                    },
+                    Err(e) => http::respond(out, 500, "text/plain", e.to_string().as_bytes()),
+                }
+            }
             Method::Get => match storage::query("SELECT token FROM ledger ORDER BY rowid", &[]) {
                 Ok(rows) => {
                     let mut body = String::new();
@@ -119,12 +134,49 @@ fn operation(target: &str, out: ResponseOutparam) {
 /// first write was committed but not yet durable is not given early. A
 /// conflict takes no number, so the numbers have no hole.
 fn record_operation(id: &str) -> Result<i64, storage::SqlError> {
-    storage::exec_durable(
-        "INSERT INTO ops (seq, id) \
+    storage::exec_durable(INSERT, &params![id])?;
+    sequence(id)
+}
+
+const INSERT: &str = "INSERT INTO ops (seq, id) \
          SELECT COALESCE(MAX(seq), 0) + 1, ?1 FROM ops WHERE true \
-         ON CONFLICT (id) DO UPDATE SET seq = seq",
-        &params![id],
-    )?;
+         ON CONFLICT (id) DO UPDATE SET seq = seq";
+
+fn save_batch(ids: &[&str]) -> Result<(), storage::SqlError> {
+    storage::exec("BEGIN", &[])?;
+    for &id in ids {
+        if let Err(error) = storage::exec(INSERT, &params![id]) {
+            let _ = storage::exec("ROLLBACK", &[]);
+            return Err(error);
+        }
+    }
+    storage::exec_durable("COMMIT", &[])?;
+    Ok(())
+}
+
+fn batch(target: &str, out: ResponseOutparam) {
+    let Some(ids) = target
+        .split_once('?')
+        .and_then(|(_, q)| q.strip_prefix("ids="))
+        .and_then(parse_ids)
+    else {
+        http::respond(out, 400, "text/plain", b"expected batch?ids=id,id");
+        return;
+    };
+    let result = save_batch(&ids).and_then(|()| {
+        let mut body = String::new();
+        for id in ids {
+            body.push_str(&format!("{} {id}\n", sequence(id)?));
+        }
+        Ok(body)
+    });
+    match result {
+        Ok(body) => http::respond(out, 200, "text/plain", body.as_bytes()),
+        Err(e) => http::respond(out, 500, "text/plain", e.to_string().as_bytes()),
+    }
+}
+
+fn sequence(id: &str) -> Result<i64, storage::SqlError> {
     let rows = storage::query("SELECT seq FROM ops WHERE id = ?1", &params![id])?;
     rows.get(0, "seq")
         .and_then(|v| v.as_i64())
@@ -146,14 +198,6 @@ fn query_param<'a>(path_with_query: &'a str, name: &str) -> Option<&'a str> {
         let (key, value) = pair.split_once('=')?;
         (key == name).then_some(value)
     })
-}
-
-/// Ids are plain tokens, so they need no decoding and no escaping.
-fn valid_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
 }
 
 /// The `t` query parameter, if it is an integer.

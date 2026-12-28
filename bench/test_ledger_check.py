@@ -4,12 +4,14 @@
 import contextlib
 import io
 import os
+from pathlib import Path
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ledger_check  # noqa: E402
+from kill import check as kill  # noqa: E402
 
 
 def run(log_lines, exports):
@@ -37,6 +39,55 @@ GOOD = {"a0": ["1 g0-a0-1", "2 g0-a0-2"]}
 
 
 class LedgerCheck(unittest.TestCase):
+    batch = ["sent-batch 1 a0 x,y", "ack-batch 2 a0 x,y 1,2"]
+
+    def test_lost_tail_has_no_sequence_hole_but_fails(self):
+        status, out = run(self.batch, {"a0": ["1 x"]})
+        self.assertEqual(status, 1, out)
+        self.assertIn("acknowledged id y is missing", out)
+
+    def test_no_reply_still_requires_all_or_none(self):
+        for rows in ([], ["1 x", "2 y"]):
+            self.assertEqual(run(self.batch[:1], {"a0": rows})[0], 0)
+        status, out = run(self.batch[:1], {"a0": ["1 x"]})
+        self.assertEqual(status, 1, out)
+        self.assertIn("partial batch", out)
+
+    def test_a_batch_cannot_be_reordered_or_split_by_another_writer(self):
+        self.assertEqual(run(self.batch[:1], {"a0": ["1 y", "2 x"]})[0], 1)
+        self.assertEqual(run(self.batch[:1] + ["sent 2 a0 z"],
+                             {"a0": ["1 x", "2 z", "3 y"]})[0], 1)
+
+    def test_wrong_actor_cannot_acknowledge_an_id(self):
+        status, _ = run(["sent 1 a0 x", "ack 2 a1 x 1"], {"a0": ["1 x"]})
+        self.assertEqual(status, 1)
+
+    def test_whole_retry_and_legacy_write(self):
+        log = self.batch + self.batch + ["sent 3 a0 z", "ack 4 a0 z 3"]
+        self.assertEqual(run(log, {"a0": ["1 x", "2 y", "3 z"]})[0], 0)
+
+    def test_partial_or_mismatched_ack_is_a_log_fault(self):
+        for ack in ("ack-batch 2 a0 x,y 1", "ack-batch 2 a0 x 1",
+                    "ack 2 a0 x 1", "ack-batch 2 a1 x,y 1,2"):
+            self.assertEqual(run(self.batch[:1] + [ack], {"a0": ["1 x", "2 y"]})[0], 2)
+
+    def test_kill_gate_and_timing_keep_the_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "ops.log"
+            log.write_text("\n".join(self.batch + ["sent-batch 3 a0 z,w"]) + "\n")
+            batches = {}
+            sent, acked, _ = ledger_check.read_logs([log], batches)
+            (root / "ledger").mkdir()
+            (root / "ledger/a0.txt").write_text("1 x\n2 y\n3 z\n")
+            # Treating z,w as independent, unconfirmed writes misses the loss.
+            old, errors, _ = kill.check_ids(root, "ledger", sent, acked)
+            self.assertFalse(ledger_check.violations(old, errors))
+            summary, errors, _ = kill.check_ids(root, "ledger", sent, acked, batches)
+            self.assertTrue(ledger_check.violations(summary, errors))
+            self.assertEqual(kill.latencies(log)[0], [1000, 1000])
+            self.assertEqual(kill.longest_silence(log)["a0"], 1)
+
     def test_clean_run_passes(self):
         status, out = run(GOOD_LOG, GOOD)
         self.assertEqual(status, 0, out)

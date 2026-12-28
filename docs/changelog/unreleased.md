@@ -26,6 +26,10 @@
   a line of `wasmkeep cluster status` and an alert. [The guide](../deploy/https.md),
   and [when a proxy is less work](../deploy/https.md#https-without-a-proxy).
 
+- A node says how far its **clock is off** from the other nodes', and warns from 1 s on. `cluster
+  status` and `wasmkeep_clock_offset_milliseconds` show it. Nothing else changes: it is for
+  you to set the clock ([details](../protocols/leases.md#a-clock-that-is-off)).
+
 ### Changed
 
 - A dead node's actors are free **when its lease and the grace end**, about 15 s after

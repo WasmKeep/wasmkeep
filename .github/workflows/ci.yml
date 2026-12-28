@@ -709,10 +709,10 @@ jobs:
   # scarcest, and this is the slowest job. It runs nightly and in a run
   # started by hand, with the `macos` nextest profile: a test that fails
   # there is retried up to twice and reported as FLAKY, a test failing every
-  # time still fails the job. Two shards, each a build of its own (13 of
-  # its minutes): in one job, the tests outgrew the 90 minutes.
+  # time still fails the job. Four shards: two outgrew the 90-minute
+  # limit, with about 25 minutes spent building and tests still running.
   test-macos:
-    name: test shard (macos-latest, ${{ matrix.shard }}/2)
+    name: test shard (macos-latest, ${{ matrix.shard }}/4)
     timeout-minutes: 90
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
@@ -720,7 +720,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -744,7 +744,7 @@ jobs:
       # 2 s on this throwaway runner (Linux has 28,232 ports and 60 s).
       - name: More ephemeral ports, shorter TIME_WAIT
         run: sudo sysctl -w net.inet.ip.portrange.first=16384 net.inet.ip.portrange.hifirst=16384 net.inet.tcp.msl=1000
-      - run: cargo nextest run --workspace --locked --no-tests=pass --profile macos --partition hash:${{ matrix.shard }}/2
+      - run: cargo nextest run --workspace --locked --no-tests=pass --profile macos --partition hash:${{ matrix.shard }}/4
 
   # The required check, as for Linux. A shard stopped by its time limit is
   # `cancelled`, which would leave the whole run grey: it fails here.

@@ -827,6 +827,24 @@ marks, links and webhooks, and alarms. A steady clock cannot read such a date. H
 where an actor lives, pauses between tries and moves stay there too: a wrong clock costs a
 request or a delay.
 
+### A clock that is off
+
+A clock that is wrong all the time is not helped by the steady one: what a node writes, the
+others count from. Two nodes stay safe while their clocks are less than safety plus grace
+apart, 7 s at the defaults. No node enforces that. It only tells you, long before:
+
+- **Each node measures its clock** against the dates of the bucket's answers, by the middle
+  one of the last 15, and says it in its heartbeat (`clock=<ms>`). An answer that took over a
+  second, or that a cache kept, does not count.
+- **It compares with the other nodes.** The middle of all of them is taken as right, so the
+  bucket's clock may be wrong. Only between two nodes, or two halves, the bucket decides.
+- **From the skew on, 1 s, it warns** in its log. `wasmkeep_clock_offset_milliseconds` and
+  `wasmkeep cluster status` show every node's clock, and `unknown` where the bucket gives no
+  date or the node runs an older version.
+
+**Nothing goes by it.** The node takes actors, fences and serves as if it had not measured.
+Setting the clock is for the machine's time service (`timedatectl`, `chronyc tracking`).
+
 ## Known limits
 
 The first group can give an actor two owners. Each case needs a bucket that
@@ -847,7 +865,7 @@ serves old bodies, a clock off by more than the skew, or a lease deleted by hand
   bodies. Never delete a fence.
 - **A clock that stays set back** by more than the skew once the bucket is there again.
   The steady clock ends the lease that was held meanwhile. The next one carries the wrong
-  date, and the others count from it: this is a clock off by more than the skew, as any.
+  date, and the others count from it: this is [a clock that is off](#a-clock-that-is-off), as any.
 - **A clock that stepped back** by more than ttl plus grace: an old body of the
   node may be dated after its successor's.
 - **An operator's clock far behind,** and a create that was given up and lands

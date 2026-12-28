@@ -601,6 +601,21 @@ pub(super) fn render_page(
     m.node_lease_write_ms
         .0
         .render(&mut out, "wasmkeep_node_lease_write_milliseconds");
+    head(
+        &mut out,
+        "wasmkeep_clock_offset_milliseconds",
+        "gauge",
+        "How far this node's clock is ahead of the bucket's (to=bucket) and of the middle of all nodes' (to=nodes), to about a second; behind is negative. Absent while not known.",
+    );
+    for (to, ms) in ["bucket", "nodes"].iter().zip(&CLOCK_OFFSETS) {
+        let ms = ms.load(Ordering::Relaxed);
+        if ms != i64::MIN {
+            let _ = writeln!(
+                out,
+                "wasmkeep_clock_offset_milliseconds{{to=\"{to}\"}} {ms}"
+            );
+        }
+    }
     counter(
         &mut out,
         "wasmkeep_heartbeat_read_failures_total",
