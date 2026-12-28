@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -45,6 +46,63 @@ class Packaging(unittest.TestCase):
             artifact.write_bytes(artifact.read_bytes() + b"changed")
             with self.assertRaisesRegex(ValueError, "differs from its provenance"):
                 builder.verify(root)
+
+    def test_rebuild_reports_bytes_separately_and_retains_requested_evidence(self):
+        expected = b"expected component"
+        actual = b"rebuilt component"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guest = root / builder.GUEST
+            guest.mkdir(parents=True)
+            (guest / "wasmkeep_scheduler.wasm").write_bytes(expected)
+            metadata = {"artifact": {"bytes": len(expected), "sha256": builder.digest(expected)}}
+            (guest / "artifact.json").write_bytes(builder.encoded(metadata))
+            rebuilt = {"artifact": {"bytes": len(actual), "sha256": builder.digest(actual)}}
+            diagnostics = root / "diagnostics"
+            facts = {"rustc": "pinned compiler", "target": builder.TARGET}
+            with self.assertRaisesRegex(ValueError, "component bytes differ.*metadata differs"):
+                builder.check_rebuild(root, actual, rebuilt, diagnostics, facts)
+            self.assertEqual((diagnostics / "expected.wasm").read_bytes(), expected)
+            self.assertEqual((diagnostics / "rebuilt.wasm").read_bytes(), actual)
+            self.assertEqual(json.loads((diagnostics / "expected.json").read_bytes()), metadata)
+            self.assertEqual(json.loads((diagnostics / "rebuilt.json").read_bytes()), rebuilt)
+            report = json.loads((diagnostics / "comparison.json").read_bytes())
+            self.assertFalse(report["bytes_identical"])
+            self.assertEqual(report["metadata_keys_differ"], ["artifact"])
+            self.assertEqual(json.loads((diagnostics / "build-facts.json").read_bytes()), facts)
+
+    def test_metadata_only_mismatch_is_explicit_and_diagnostics_are_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guest = root / builder.GUEST
+            guest.mkdir(parents=True)
+            (guest / "wasmkeep_scheduler.wasm").write_bytes(b"same component")
+            (guest / "artifact.json").write_bytes(builder.encoded({"rustc": "expected"}))
+            with self.assertRaisesRegex(ValueError, "component bytes identical; metadata differs: rustc"):
+                builder.check_rebuild(root, b"same component", {"rustc": "different"})
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["crates"])
+            with patch.object(builder, "collect_build_facts", side_effect=AssertionError("not needed")):
+                builder.check_rebuild(root, b"same component", {"rustc": "expected"}, root / "unused")
+            self.assertFalse((root / "unused").exists())
+
+    def test_build_facts_select_public_dependency_paths_and_never_dump_environment(self):
+        def output(command, **kwargs):
+            if "metadata" in command:
+                self.assertIn("--offline", command)
+                return json.dumps({"packages": [
+                    {"source": "registry+https://github.com/rust-lang/crates.io-index",
+                     "manifest_path": str(Path.home() / ".cargo/registry/src/cache-id/pkg-1/Cargo.toml")},
+                    {"source": None, "manifest_path": "/private/local/Cargo.toml"},
+                ]})
+            return "selected tool version\n"
+
+        with patch.dict(os.environ, {"UNRELATED_SECRET": "must-not-appear"}), \
+                patch.object(builder.subprocess, "check_output", side_effect=output):
+            facts = builder.collect_build_facts(ROOT, "wasm-tools")
+        self.assertEqual(facts["registry_source_roots"], ["$HOME/.cargo/registry/src/cache-id"])
+        self.assertNotIn("must-not-appear", json.dumps(facts))
+        self.assertNotIn("/private/local", json.dumps(facts))
+        self.assertNotIn(str(Path.home()), json.dumps(facts))
 
     def test_release_refresh_hook_stops_on_failure_and_skips_older_branches(self):
         release = (ROOT / "scripts/release.sh").read_text()

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import tempfile
 import tomllib
@@ -94,6 +95,78 @@ def build(root, target_dir, wasm_tools):
     }
 
 
+def collect_build_facts(root, wasm_tools):
+    """Only selected tool/path facts, never the caller's environment."""
+    toolchain = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    home = str(Path.home())
+
+    def selected_output(command):
+        return subprocess.check_output(command, text=True).strip().replace(home, "$HOME")
+
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    dependencies = json.loads(subprocess.check_output([
+        "rustup", "run", toolchain, "cargo", "metadata", "--locked", "--offline",
+        "--format-version", "1", "--filter-platform", TARGET,
+        "--manifest-path", str(root / GUEST / "Cargo.toml"),
+    ], text=True))
+    registry_roots = sorted({str(Path(package["manifest_path"]).parent.parent).replace(home, "$HOME")
+                             for package in dependencies["packages"]
+                             if package.get("source") == "registry+https://github.com/rust-lang/crates.io-index"})
+    return {
+        "rustc": selected_output(["rustup", "run", toolchain, "rustc", "--version", "--verbose"]),
+        "cargo": selected_output(["rustup", "run", toolchain, "cargo", "--version", "--verbose"]),
+        "wasm_tools": selected_output([wasm_tools, "--version"]),
+        "host": {"system": platform.system(), "machine": platform.machine()},
+        "target": TARGET,
+        "profile": PROFILE,
+        "source_root": str(root).replace(home, "$HOME"),
+        "cargo_home": str(cargo_home).replace(home, "$HOME"),
+        "cargo_home_resolved": str(cargo_home.resolve()).replace(home, "$HOME"),
+        "registry_source_roots": registry_roots,
+    }
+
+
+def check_rebuild(root, data, metadata, diagnostics=None, facts=None, wasm_tools="wasm-tools"):
+    expected_data = (root / GUEST / "wasmkeep_scheduler.wasm").read_bytes()
+    expected_metadata = (root / GUEST / "artifact.json").read_bytes()
+    rebuilt_metadata = encoded(metadata)
+    same_bytes = expected_data == data
+    same_metadata = expected_metadata == rebuilt_metadata
+    if same_bytes and same_metadata:
+        return
+    expected = json.loads(expected_metadata)
+    changed = sorted(key for key in expected.keys() | metadata.keys()
+                     if expected.get(key) != metadata.get(key))
+    comparison = {
+        "bytes_identical": same_bytes,
+        "metadata_identical": same_metadata,
+        "metadata_keys_differ": changed,
+        "expected": {"sha256": digest(expected_data), "bytes": len(expected_data)},
+        "rebuilt": {"sha256": digest(data), "bytes": len(data)},
+    }
+    detail = "component bytes identical" if same_bytes else (
+        f"component bytes differ (expected {digest(expected_data)}, rebuilt {digest(data)})")
+    detail += "; metadata identical" if same_metadata else (
+        "; metadata differs: " + (", ".join(changed) or "serialization"))
+    if diagnostics is not None:
+        diagnostics.mkdir(parents=True, exist_ok=True)
+        for name, contents in (
+            ("expected.wasm", expected_data), ("rebuilt.wasm", data),
+            ("expected.json", expected_metadata), ("rebuilt.json", rebuilt_metadata),
+            ("comparison.json", encoded(comparison)),
+        ):
+            (diagnostics / name).write_bytes(contents)
+        # Keep the differing outputs even if querying a diagnostic tool fails.
+        if facts is None:
+            try:
+                facts = collect_build_facts(root, wasm_tools)
+            except (OSError, subprocess.CalledProcessError, ValueError) as error:
+                facts = {"collection_error": str(error).replace(str(Path.home()), "$HOME")}
+        (diagnostics / "build-facts.json").write_bytes(encoded(facts))
+        detail += f"; comparison saved in {diagnostics}"
+    raise ValueError("scheduler rebuild differs: " + detail)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["refresh", "check", "inputs"])
@@ -101,6 +174,8 @@ def main():
                         help="another checkout for a reproducibility comparison")
     parser.add_argument("--wasm-tools", default=os.environ.get("WASM_TOOLS", "wasm-tools"),
                         help=f"path to wasm-tools {WASM_TOOLS_VERSION}")
+    parser.add_argument("--diagnostics-dir", type=Path,
+                        help="on a check mismatch, retain expected/rebuilt bytes, provenance and selected build facts")
     args = parser.parse_args()
     root = args.source_root.resolve()
     if args.mode == "inputs":
@@ -120,8 +195,7 @@ def main():
         provenance.write_bytes(encoded(metadata))
         print(f"refreshed {artifact}: {len(data)} bytes, sha256 {digest(data)}")
     else:
-        if artifact.read_bytes() != data or provenance.read_bytes() != encoded(metadata):
-            raise ValueError("scheduler rebuild differs; refresh and review the artifact/provenance")
+        check_rebuild(root, data, metadata, args.diagnostics_dir, wasm_tools=args.wasm_tools)
         print(f"scheduler rebuild is identical: sha256 {digest(data)}")
 
 

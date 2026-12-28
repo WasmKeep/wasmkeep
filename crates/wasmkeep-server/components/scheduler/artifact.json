@@ -168,7 +168,7 @@
     "crates/wasmkeep-wit/wit/deps/random.wit": "48578c40213d5cab6650980905fa146a0be8c39c4433ee5e7e00637b87dbe08f",
     "crates/wasmkeep-wit/wit/deps/sockets.wit": "ad38dbf3b0bbdf34c0f2b608edcbfee04d71b443a63faff1f5e0053c3f84b377",
     "rust-toolchain.toml": "4736a944e87b329ba16be2c6aecb705f435a4b2ce405de2524af8da8b37bc271",
-    "scripts/build-scheduler.py": "1be5d197f0f3b2d52c52f54c646118b5101cee3539c1d72a756c785eb59406b5"
+    "scripts/build-scheduler.py": "23c1781b600b308d1de3c309d87a79bede2f73353dc7557c354653e2f9c01e0f"
   },
   "path_remapping": {
     "cargo_home": "/cargo",

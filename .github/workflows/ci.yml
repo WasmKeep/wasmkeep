@@ -1457,7 +1457,16 @@ jobs:
         with:
           tool: cargo-nextest@0.9.151,wasm-tools@1.264.0
       - name: Rebuild the embedded scheduler and compare its bytes and provenance
-        run: python3 -I scripts/build-scheduler.py check
+        id: scheduler-rebuild
+        run: python3 -I scripts/build-scheduler.py check --diagnostics-dir "$RUNNER_TEMP/scheduler-rebuild"
+      - name: Keep the differing scheduler and provenance
+        if: ${{ failure() && steps.scheduler-rebuild.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scheduler-rebuild-diagnostics
+          path: ${{ runner.temp }}/scheduler-rebuild
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Format, lint, build and validate each example
         run: ./scripts/languages.sh --rust-examples
       # The Rust SDK as a registry would receive it, and a consumer built
