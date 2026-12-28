@@ -714,7 +714,7 @@ fn precondition_failed() -> Reply {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
-    use futures_util::TryStreamExt as _;
+    use futures_util::{StreamExt as _, TryStreamExt as _};
     use object_store::path::Path;
     use object_store::{
         Attribute, Attributes, GetOptions, GetRange, ObjectStore, ObjectStoreExt as _, PutMode,
@@ -788,7 +788,12 @@ mod tests {
                 let key = Path::from(format!("many/{:02}/{n}", n % 7));
                 async move { store.put(&key, "x".into()).await }
             });
-            futures_util::future::try_join_all(puts).await.unwrap();
+            // Listing needs more than a page, not one socket per object.
+            futures_util::stream::iter(puts)
+                .buffer_unordered(32)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
             store.put(&Path::from("many/z"), "x".into()).await.unwrap();
             let many = Path::from("many");
             let listed: Vec<_> = store.list(Some(&many)).try_collect().await.unwrap();

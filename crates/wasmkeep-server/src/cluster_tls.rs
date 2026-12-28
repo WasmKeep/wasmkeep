@@ -8,7 +8,7 @@
 //! must match a pin it published in its heartbeat. Never plaintext to an
 //! address published as TLS.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
 use pinning::{Identity, Pin32, PinSet};
+use wasmkeep_cluster::lease::Until;
 use wasmkeep_cluster::membership::NodeInfo;
 
 /// Error type of a connection attempt.
@@ -61,6 +62,9 @@ pub(crate) struct ClusterTls {
     /// Counts listings applied by [`ClusterTls::refresh`]: a connection
     /// whose claim lapsed waits for the next one.
     listed: tokio::sync::watch::Sender<u64>,
+    /// By node, its last heartbeats (their dates), each with when it was first read, by the
+    /// steady clock.
+    first_read: std::sync::Mutex<HashMap<String, VecDeque<(u64, u64)>>>,
 }
 
 /// A cluster address as the heartbeats name it.
@@ -69,9 +73,9 @@ struct Claim {
     pins: Vec<Pin32>,
     /// When the heartbeat naming it was written (ms, its node's clock).
     written_at_ms: u64,
-    /// When that heartbeat stops being live (ms): trusted until then even if
+    /// When that heartbeat stops being live: trusted until then even if
     /// no listing succeeds in between, never after.
-    expires_at_ms: u64,
+    expires: Until,
     /// Two live heartbeats name it, written at the same millisecond:
     /// neither is trusted there.
     tied: bool,
@@ -103,6 +107,7 @@ impl ClusterTls {
             pins: Arc::new(PinSet::default()),
             by_address: RwLock::new(HashMap::new()),
             listed: tokio::sync::watch::Sender::new(0),
+            first_read: std::sync::Mutex::default(),
         })
     }
 
@@ -132,11 +137,44 @@ impl ClusterTls {
         &self.pins
     }
 
+    /// When each heartbeat of `nodes` was first read here. One that is applied again, since
+    /// nothing newer could be read, keeps its moment: so a wall clock that is set back does not
+    /// keep a peer trusted for longer than a horizon after that.
+    fn first_read(&self, nodes: &[NodeInfo]) -> HashMap<String, u64> {
+        // The apps of a process apply what they read at moments of their own, so an older
+        // heartbeat can come after a newer one.
+        const KEPT: usize = 8;
+        let now = crate::cluster::now().steady_ms;
+        let mut first = self.first_read.lock().unwrap_or_else(|p| p.into_inner());
+        let of = |n: &NodeInfo| {
+            let of_node = first.entry(n.id.clone()).or_default();
+            let known = of_node.iter().find(|(date, _)| *date == n.written_at_ms);
+            let at = known.map(|(_, at)| *at).unwrap_or_else(|| {
+                of_node.push_back((n.written_at_ms, now));
+                if of_node.len() > KEPT {
+                    of_node.pop_front();
+                }
+                now
+            });
+            (n.id.clone(), at)
+        };
+        nodes.iter().map(of).collect()
+    }
+
+    /// Forgets when a heartbeat was first read for the nodes that are not among `all`, every
+    /// object as last read. Not by who is live: one that no longer is would look so again
+    /// once a clock is set back, and must not begin anew.
+    pub(crate) fn forget_gone(&self, all: &[NodeInfo]) {
+        let mut first = self.first_read.lock().unwrap_or_else(|p| p.into_inner());
+        first.retain(|id, _| all.iter().any(|n| n.id == *id));
+    }
+
     /// Replaces what this node knows from the heartbeats (the live nodes,
     /// as listed): each node's pins, and each cluster address with the pins
     /// of the node whose heartbeat naming it is newest (a node restarted
     /// under another id at the same address is trusted there at once). Every
-    /// pin is trusted until its heartbeat's `written_at_ms + horizon_ms`,
+    /// pin is trusted until its heartbeat's `written_at_ms + horizon_ms`, and for `horizon_ms`
+    /// after that was first read by the steady clock,
     /// however long listings then fail.
     ///
     /// Returns whether an address this node knew was dropped or now has
@@ -144,7 +182,13 @@ impl ClusterTls {
     /// node's own address does not count (it never connects there), so its
     /// own heartbeat lapsing does not drop its connections to its peers.
     pub(crate) fn refresh(&self, nodes: &[NodeInfo], horizon_ms: u64) -> bool {
-        let expiry = |n: &NodeInfo| n.written_at_ms.saturating_add(horizon_ms);
+        let first_read = self.first_read(nodes);
+        let expiry = |n: &NodeInfo| Until {
+            wall_ms: n.written_at_ms.saturating_add(horizon_ms),
+            steady_ms: first_read
+                .get(&n.id)
+                .map_or(0, |at| at.saturating_add(horizon_ms)),
+        };
         self.pins.replace(
             nodes
                 .iter()
@@ -164,7 +208,7 @@ impl ClusterTls {
             let claim = Claim {
                 pins: n.tls_pins.clone(),
                 written_at_ms: n.written_at_ms,
-                expires_at_ms: expiry(n),
+                expires: expiry(n),
                 tied: false,
             };
             match by_address.entry(key) {
@@ -214,7 +258,7 @@ impl ClusterTls {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&key)
-                .is_some_and(|c| !c.tied && now_ms() > c.expires_at_ms)
+                .is_some_and(|c| !c.tied && !c.expires.is_ahead(crate::cluster::now()))
         })
     }
 
@@ -232,7 +276,7 @@ impl ClusterTls {
             Some(c) if c.tied => Err(format!(
                 "{key}: claimed by two live nodes at once; trusting neither"
             )),
-            Some(c) if now_ms() > c.expires_at_ms => Err(format!(
+            Some(c) if !c.expires.is_ahead(crate::cluster::now()) => Err(format!(
                 "{key}: the heartbeat naming it expired (not renewed by a read of the bucket since)"
             )),
             Some(c) if c.pins.is_empty() => {
@@ -254,9 +298,7 @@ impl ClusterTls {
 
 /// Wall clock in milliseconds since the Unix epoch.
 pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    crate::cluster::now().wall_ms
 }
 
 /// How often a connection that outlives its request (a relayed WebSocket)
@@ -799,7 +841,9 @@ mod tests {
             pool_claims: Default::default(),
             witness_store: None,
             witness_says: Default::default(),
+            https_ends: None,
             can_trace: false,
+            clock_ms: None,
             process: None,
         }
     }
@@ -1076,10 +1120,10 @@ mod tests {
     fn a_pin_published_by_two_node_ids_one_lapsing() {
         let k = Identity::generate("p", "p.test").unwrap();
         let pins = pinning::PinSet::default();
-        let now = now_ms();
+        let now = crate::cluster::now();
         pins.replace([
-            ("shop-1", &[k.pin()][..], now + 60_000),
-            ("blog-1", &[k.pin()][..], now.saturating_sub(1)),
+            ("shop-1", &[k.pin()][..], now.plus(60_000)),
+            ("blog-1", &[k.pin()][..], now.plus(0)),
         ]);
         assert!(
             pins.node_of_pin(&k.pin()).is_some(),
@@ -1090,16 +1134,55 @@ mod tests {
         assert!(!pins.publishes(&k.pin(), "other"));
         // The order of the listing does not matter (no last-insert wins).
         pins.replace([
-            ("blog-1", &[k.pin()][..], now.saturating_sub(1)),
-            ("shop-1", &[k.pin()][..], now + 60_000),
+            ("blog-1", &[k.pin()][..], now.plus(0)),
+            ("shop-1", &[k.pin()][..], now.plus(60_000)),
         ]);
         assert!(pins.publishes(&k.pin(), "shop-1"));
         assert!(!pins.publishes(&k.pin(), "blog-1"));
         pins.replace([
-            ("shop-1", &[k.pin()][..], now + 60_000),
-            ("blog-1", &[k.pin()][..], now.saturating_sub(1)),
+            ("shop-1", &[k.pin()][..], now.plus(60_000)),
+            ("blog-1", &[k.pin()][..], now.plus(0)),
         ]);
         assert_eq!(pins.node_of_pin(&k.pin()).as_deref(), Some("shop-1"));
+    }
+
+    /// The bucket is away, and somebody sets this node's clock back: a peer is trusted for no
+    /// longer than a horizon after its heartbeat was read, however often what was last read
+    /// is applied again.
+    #[tokio::test]
+    async fn a_clock_set_back_keeps_no_peer_trusted() {
+        let a = ClusterTls::generate("a", "https://a.test:7443").unwrap();
+        let b = Identity::generate("b", "b.test").unwrap();
+        let uri: Uri = "https://b.test:7443".parse().unwrap();
+        let read = [info(
+            "b",
+            Some("https://b.test:7443"),
+            vec![b.pin()],
+            now_ms(),
+        )];
+        a.refresh(&read, 500);
+        assert!(a.expected(&uri).is_ok() && a.pins().node_of_pin(&b.pin()).is_some());
+        crate::cluster::SET_BACK_MS.store(3_600_000, std::sync::atomic::Ordering::SeqCst);
+        // Two apps of this process, of which one had read it a heartbeat earlier.
+        let older = [info(
+            "b",
+            Some("https://b.test:7443"),
+            vec![b.pin()],
+            now_ms() - 1,
+        )];
+        for _ in 0..6 {
+            a.refresh(&older, 500);
+            a.refresh(&read, 500);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(a.expected(&uri).is_err(), "its address");
+        assert_eq!(a.pins().node_of_pin(&b.pin()), None, "its certificate");
+        assert!(!a.pins().publishes(&b.pin(), "b"));
+        // It was not live in between, and by the clock set back it is again.
+        a.refresh(&[], 500);
+        a.forget_gone(&read);
+        a.refresh(&read, 500);
+        assert!(a.expected(&uri).is_err(), "it begins anew");
     }
 
     #[tokio::test]
@@ -1226,6 +1309,7 @@ mod tests {
 /// Identity and pins (ADR 0011).
 pub(crate) mod pinning {
     use std::sync::Arc;
+    use wasmkeep_cluster::lease::Until;
 
     /// A node's TLS identity: a key and a self-signed certificate made in memory
     /// at start (never written anywhere), and the certificate's pin.
@@ -1298,10 +1382,10 @@ pub(crate) mod pinning {
     pub(crate) struct PinSet {
         /// Each live pin's nodes (one process's certificate is published
         /// by each of its node ids, ADR 0038), each with when its own
-        /// heartbeat expires (ms).
+        /// heartbeat expires.
         #[allow(clippy::type_complexity)]
         by_pin: std::sync::RwLock<
-            std::collections::HashMap<Pin32, std::collections::BTreeMap<String, u64>>,
+            std::collections::HashMap<Pin32, std::collections::BTreeMap<String, Until>>,
         >,
         /// Woken when a pin was not known (a peer refused, or one refusing
         /// us): the heartbeats are listed again sooner (rate-limited by the
@@ -1398,26 +1482,70 @@ pub(crate) mod pinning {
         rest.split_at_checked(len)
     }
 
+    /// When a certificate begins and ends to be valid, in seconds since 1970.
+    pub(crate) fn validity(cert: &[u8]) -> Option<(i64, i64)> {
+        let (cert, _) = der_element(cert, 0x30)?;
+        let (mut fields, _) = der_element(cert, 0x30)?;
+        // The version, the serial number, the algorithm and the issuer.
+        for tag in [0xa0, 0x02, 0x30, 0x30] {
+            match der_element(fields, tag) {
+                Some((_, rest)) => fields = rest,
+                // The version may be left out.
+                None if tag == 0xa0 => {}
+                None => return None,
+            }
+        }
+        let (times, _) = der_element(fields, 0x30)?;
+        let (begins, rest) = der_time(times)?;
+        let (ends, _) = der_time(rest)?;
+        Some((begins, ends))
+    }
+
+    /// The time at the start of `input`, and what follows it: `YYMMDDHHMMSSZ` for the
+    /// years 1950 to 2049, or `YYYYMMDDHHMMSSZ` (RFC 5280, section 4.1.2.5).
+    fn der_time(input: &[u8]) -> Option<(i64, &[u8])> {
+        let (text, rest) = der_element(input, 0x17).or_else(|| der_element(input, 0x18))?;
+        let text = std::str::from_utf8(text).ok().filter(|t| t.is_ascii())?;
+        let full = match text.len() {
+            13 if text < "5" => format!("20{text}"),
+            13 => format!("19{text}"),
+            _ => text.to_owned(),
+        };
+        if full.len() != 15 {
+            return None;
+        }
+        let (d, t) = full.split_at(8);
+        let written = format!(
+            "{}-{}-{}T{}:{}:{}",
+            &d[..4],
+            &d[4..6],
+            &d[6..],
+            &t[..2],
+            &t[2..4],
+            &t[4..]
+        );
+        // One before 1970 began long ago.
+        let at = crate::connect::s3::rfc3339(&written).map_or(0, |ms| ms / 1_000);
+        Some((i64::try_from(at).ok()?, rest))
+    }
+
     impl PinSet {
         /// Replaces the set: each live node's id with its pins, trusted
-        /// until the given time (ms since the epoch: when its heartbeat
-        /// stops being live).
+        /// until the given time (when its heartbeat stops being live).
         pub(crate) fn replace<'a>(
             &self,
-            nodes: impl IntoIterator<Item = (&'a str, &'a [Pin32], u64)>,
+            nodes: impl IntoIterator<Item = (&'a str, &'a [Pin32], Until)>,
         ) {
             let mut by_pin: std::collections::HashMap<
                 Pin32,
-                std::collections::BTreeMap<String, u64>,
+                std::collections::BTreeMap<String, Until>,
             > = std::collections::HashMap::new();
             for (node, pins, until) in nodes {
                 for pin in pins {
-                    let at = by_pin
+                    by_pin
                         .entry(*pin)
                         .or_default()
-                        .entry(node.to_owned())
-                        .or_insert(0);
-                    *at = (*at).max(until);
+                        .insert(node.to_owned(), until);
                 }
             }
             *self.by_pin.write().unwrap_or_else(|p| p.into_inner()) = by_pin;
@@ -1541,26 +1669,26 @@ pub(crate) mod pinning {
 
         /// Whether `node`'s own heartbeat, live now, publishes `pin`.
         pub(crate) fn publishes(&self, pin: &Pin32, node: &str) -> bool {
-            let now = super::now_ms();
+            let now = crate::cluster::now();
             self.by_pin
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(pin)
                 .and_then(|nodes| nodes.get(node))
-                .is_some_and(|until| now <= *until)
+                .is_some_and(|until| until.is_ahead(now))
         }
 
         /// Like `node_of`, for a pin already computed (once per
         /// connection, rather than hashing the certificate on every
         /// check).
         pub(crate) fn node_of_pin(&self, pin: &Pin32) -> Option<String> {
-            let now = super::now_ms();
+            let now = crate::cluster::now();
             self.by_pin
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(pin)?
                 .iter()
-                .find(|(_, until)| now <= **until)
+                .find(|(_, until)| until.is_ahead(now))
                 .map(|(node, _)| node.clone())
         }
     }
@@ -1807,11 +1935,13 @@ pub(crate) mod pinning {
                 .iter()
                 .map(|(id, i)| ((*id).to_owned(), vec![i.pin()]))
                 .collect();
-            set.replace(
-                owned
-                    .iter()
-                    .map(|(id, p)| (id.as_str(), p.as_slice(), u64::MAX)),
-            );
+            set.replace(owned.iter().map(|(id, p)| {
+                (
+                    id.as_str(),
+                    p.as_slice(),
+                    crate::cluster::now().plus(3_600_000),
+                )
+            }));
             set
         }
 

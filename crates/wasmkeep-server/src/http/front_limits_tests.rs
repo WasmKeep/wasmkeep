@@ -115,7 +115,7 @@ fn serve_pipe(
         serve_connection(
             stall::WriteIdle::new(server, idle),
             Served::One(App::default()),
-            None,
+            Arrival::Plain,
             Duration::from_secs(30),
             stop,
             "127.0.0.1:1".parse().unwrap(),

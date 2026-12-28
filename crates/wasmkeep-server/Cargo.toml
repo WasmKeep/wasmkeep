@@ -56,6 +56,7 @@ futures-util.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 wasmtime-wasi-http.workspace = true
+httpdate.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 tower-service.workspace = true

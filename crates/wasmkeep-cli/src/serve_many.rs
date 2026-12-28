@@ -198,10 +198,13 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         max_connections: shared.max_connections,
         cluster_connections: effective.cluster_connections,
         front_reservations: Some(shared.front_requests),
+        connections_per_address: file.edge.max_connections_per_address,
         ..wasmkeep_server::ServeLimits::default()
     };
     let public = file.listen.public.unwrap_or(base.listen);
     let cluster = file.listen.cluster.context("a cluster listener")?;
+    let hostnames = file.apps.iter().flat_map(|a| a.hostnames.clone());
+    let edge = crate::edge::bind(&file.edge, hostnames.collect())?;
     rt.block_on(async move {
         // Bound now, so a port in use stops the start at once; listened on
         // later, so a starting process refuses connections instead of holding
@@ -232,6 +235,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
                     cluster: Some(cluster_listener),
                     metrics,
                     metrics_hosts: file.listen.metrics_hosts.clone(),
+                    edge,
                 },
                 specs,
                 stop_signal,

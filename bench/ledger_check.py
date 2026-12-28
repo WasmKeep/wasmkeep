@@ -4,8 +4,10 @@
     ledger_check.py --log gen0.log [--log gen1.log ...] --exports DIR
 
 DIR holds one ACTOR.txt per actor (`ledgerload export`): `seq id` lines.
-Each log line is `sent TIME ACTOR ID`, `ack TIME ACTOR ID SEQ` or
-`err TIME ACTOR ID REASON`. Per actor, it checks that:
+Single writes use `sent TIME ACTOR ID`, `ack TIME ACTOR ID SEQ` or
+`err TIME ACTOR ID REASON`. Batches use sent-batch and ack-batch with
+comma-separated IDs and corresponding numbers. Each batch of fresh IDs
+must be wholly present or wholly absent. Per actor, it checks that:
 
   * every acknowledged id is in the export exactly once, and the number it
     was acknowledged with is the one the export holds;
@@ -28,34 +30,78 @@ class Bad(Exception):
     pass
 
 
-def read_logs(paths):
+def events(path, batches):
+    """Validate whole batch records before expanding them for per-ID checks.
+
+    A generator assigns fresh IDs to a group and retries that exact group.
+    No member can later be acknowledged separately.
+    """
+    with open(path, encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            words = line.split()
+            if not words:
+                continue
+            where = f"{path}:{number}"
+            if words[0] not in ("sent-batch", "ack-batch"):
+                if words[0] in ("sent", "ack") and len(words) >= 4 and words[3] in batches:
+                    raise Bad(f"{where}: individual record for batch member")
+                yield where, words
+                continue
+            ack = words[0] == "ack-batch"
+            if len(words) != 4 + ack:
+                raise Bad(f"{where}: malformed batch")
+            _, at, actor, group = words[:4]
+            ids = tuple(group.split(","))
+            if (not all(ids) or len(set(ids)) != len(ids) or len(ids) > 10
+                    or len(group.encode()) > 1024):
+                raise Bad(f"{where}: invalid batch members")
+            if ack:
+                seqs = words[4].split(",")
+                if (batches.get(ids[0]) != (actor, ids) or len(seqs) != len(ids)
+                        or not all(n.isdigit() and int(n) > 0 for n in seqs)
+                        or len(set(map(int, seqs))) != len(ids)):
+                    raise Bad(f"{where}: incomplete or unmatched batch acknowledgement")
+                for op, seq in zip(ids, seqs):
+                    yield where, ["ack", at, actor, op, seq]
+            else:
+                for op in ids:
+                    if batches.setdefault(op, (actor, ids)) != (actor, ids):
+                        raise Bad(f"{where}: changed batch")
+                    yield where, ["sent", at, actor, op]
+
+
+def read_logs(paths, batches=None):
     """Returns (sent, acked, errors): sent maps id to actor, acked maps id
     to (actor, seq set), errors counts `err` lines (retries) by reason."""
     sent, acked, errors = {}, {}, {}
+    if batches is None:
+        batches = {}
+    singles = set()
     for path in paths:
-        with open(path, encoding="utf-8") as handle:
-            for number, line in enumerate(handle, 1):
-                words = line.split()
-                if not words:
-                    continue
-                where = f"{path}:{number}"
-                kind = words[0]
-                if kind == "sent" and len(words) == 4:
-                    _, _, actor, op = words
-                    if sent.setdefault(op, actor) != actor:
-                        raise Bad(f"{where}: id {op} sent for two actors")
-                elif kind == "ack" and len(words) == 5:
-                    _, _, actor, op, seq = words
-                    if not seq.isdigit():
-                        raise Bad(f"{where}: bad sequence number {seq!r}")
-                    entry = acked.setdefault(op, (actor, set()))
-                    if entry[0] != actor:
-                        raise Bad(f"{where}: id {op} acknowledged for two actors")
-                    entry[1].add(int(seq))
-                elif kind == "err" and len(words) >= 5:
-                    errors[words[4]] = errors.get(words[4], 0) + 1
-                else:
-                    raise Bad(f"{where}: unrecognized line {line.strip()!r}")
+        for where, words in events(path, batches):
+            kind = words[0]
+            if kind in ("sent", "ack") and len(words) >= 4:
+                op = words[3]
+                if op not in batches:
+                    singles.add(op)
+                elif op in singles:
+                    raise Bad(f"{where}: ID reused in batch")
+            if kind == "sent" and len(words) == 4:
+                _, _, actor, op = words
+                if sent.setdefault(op, actor) != actor:
+                    raise Bad(f"{where}: id {op} sent for two actors")
+            elif kind == "ack" and len(words) == 5:
+                _, _, actor, op, seq = words
+                if not seq.isdigit():
+                    raise Bad(f"{where}: bad sequence number {seq!r}")
+                entry = acked.setdefault(op, (actor, set()))
+                if entry[0] != actor:
+                    raise Bad(f"{where}: id {op} acknowledged for two actors")
+                entry[1].add(int(seq))
+            elif kind == "err" and len(words) >= 5:
+                errors[words[4]] = errors.get(words[4], 0) + 1
+            else:
+                raise Bad(f"{where}: unrecognized record {words!r}")
     return sent, acked, errors
 
 
@@ -73,7 +119,7 @@ def read_export(path):
     return rows
 
 
-def check(sent, acked, exports):
+def check(sent, acked, exports, batches=None):
     """exports maps actor to [(seq, id)]. Returns (summary dict, problems)."""
     summary = {
         "actors": len(exports),
@@ -92,8 +138,13 @@ def check(sent, acked, exports):
     problems = []
     # An id acknowledged but never logged as sent is a log fault.
     for op, (actor, _) in acked.items():
+        if op in sent and sent[op] != actor:
+            problems.append(f"acknowledged id {op} belongs to another actor")
         if op not in sent:
             problems.append(f"acknowledged id {op} ({actor}) was never logged as sent")
+    groups = {}
+    for actor, ids in set((batches or {}).values()):
+        groups.setdefault(actor, []).append(ids)
     actors = set(exports) | set(sent.values())
     for actor in sorted(actors):
         rows = exports.get(actor)
@@ -105,6 +156,14 @@ def check(sent, acked, exports):
         for seq, op in rows:
             by_id.setdefault(op, []).append(seq)
             by_seq.setdefault(seq, []).append(op)
+        for ids in groups.get(actor, []):
+            present = [op in by_id for op in ids]
+            if any(present) and not all(present):
+                problems.append(f"{actor}: partial batch {ids}")
+            elif all(present):
+                first = by_id[ids[0]][0]
+                if any(by_id[op][0] != first + i for i, op in enumerate(ids)):
+                    problems.append(f"{actor}: batch out of order {ids}")
         for op, seqs in sorted(by_id.items()):
             if len(seqs) > 1:
                 summary["duplicates"] += 1
@@ -184,7 +243,8 @@ def main(argv=None):
     parser.add_argument("--exports", required=True, help="directory of ACTOR.txt exports")
     args = parser.parse_args(argv)
     try:
-        sent, acked, errors = read_logs(args.log)
+        batches = {}
+        sent, acked, errors = read_logs(args.log, batches)
         exports = {}
         for name in sorted(os.listdir(args.exports)):
             if name.endswith(".txt"):
@@ -192,7 +252,7 @@ def main(argv=None):
     except (Bad, OSError) as error:
         print(f"ledger_check: {error}", file=sys.stderr)
         return 2
-    summary, problems = check(sent, acked, exports)
+    summary, problems = check(sent, acked, exports, batches)
     print(report(summary, errors, problems))
     return 1 if violations(summary, problems) else 0
 

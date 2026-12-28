@@ -53,6 +53,7 @@ async fn an_answer_before_admission_closes_the_connection() {
     let task = tokio::spawn(serve_served(
         std::future::ready(Ok(listener)),
         None,
+        Edge::default(),
         Served::Table(table),
         async {
             let _ = stopped.await;
@@ -378,7 +379,7 @@ async fn live_usage_follows_the_host_on_one_node() {
         let task = tokio::spawn(serve_connection(
             server,
             Served::Table(Arc::clone(&table)),
-            None,
+            Arrival::Plain,
             Duration::from_secs(5),
             stop,
             "127.0.0.1:1".parse().unwrap(),

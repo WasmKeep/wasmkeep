@@ -20,6 +20,7 @@ pub(super) struct FenceDue {
 
 use super::process::Heartbeats;
 use wasmkeep_cluster::lease::BucketError;
+use wasmkeep_cluster::node_lease::fence_turn_ms;
 
 /// The nodes as one refresh saw them: id, instance, lease state, live.
 pub(super) type ViewShape = Vec<(String, Option<String>, Option<NodeState>, bool)>;
@@ -29,11 +30,27 @@ const FENCE_CONCURRENCY: usize = 8;
 
 /// Fences the nodes the listing finds due, on a task of its own, so a slow
 /// bucket during a fence never holds up the listing (review finding B3).
+///
+/// And those whose lease and grace end between two listings, at that moment and not at
+/// the next listing (ADR 0020, amendment of 2026-12-28): the fence reads the lease
+/// itself, so this costs no read.
 pub(super) async fn fence_loop(
     cluster: std::sync::Weak<Cluster>,
     mut due: tokio::sync::mpsc::UnboundedReceiver<Vec<FenceDue>>,
 ) {
-    while let Some(first) = due.recv().await {
+    loop {
+        let Some(c) = cluster.upgrade() else {
+            return;
+        };
+        let ripe = c.next_ripe_in();
+        drop(c);
+        let first = tokio::select! {
+            batch = due.recv() => match batch {
+                Some(batch) => batch,
+                None => return,
+            },
+            () = tokio::time::sleep(ripe) => Vec::new(),
+        };
         // Batches that queued while a fence was slow, merged: one fence per
         // node, as last found due.
         let mut merged: HashMap<String, FenceDue> = HashMap::new();
@@ -52,7 +69,12 @@ pub(super) async fn fence_loop(
         if c.identity_taken() {
             return;
         }
-        c.fence_due(merged.into_values().collect()).await;
+        for d in c.fences_ripe() {
+            merged.insert(d.node.clone(), d);
+        }
+        if !merged.is_empty() {
+            c.fence_due(merged.into_values().collect()).await;
+        }
     }
 }
 
@@ -901,6 +923,8 @@ impl Cluster {
     /// Where this node's heartbeats read payload line 10, as each is built.
     pub(crate) fn set_load_source(&self, source: wasmkeep_cluster::membership::LoadSource) {
         self.membership.set_load_source(source);
+        self.membership
+            .set_https_ends_source(crate::https::first_end);
     }
 
     /// Whether the operator asked this node to drain, as last read.
@@ -1745,6 +1769,8 @@ impl Cluster {
         // Against every heartbeat, live or not: a twin whose clock lags
         // may look stale.
         self.check_twin(all);
+        let mine = self.membership.process().unwrap_or(&self.node_id);
+        self.clocks.compare(all, mine);
         self.note_future_leases(all);
         // The view and the trust judge each heartbeat by its `written_at`,
         // or by when the process first read it if that is earlier (a clock
@@ -2005,13 +2031,13 @@ impl Cluster {
     /// as last read is neither seen again nor forgotten. No bucket
     /// request.
     pub(super) fn fences_due(&self, all: &[NodeInfo], read: &[String]) -> Vec<FenceDue> {
-        let now = now_ms();
+        let now = now();
         // One read: the validity the watch counts from and the epoch each
         // fence is checked against are the same.
         let validity = self.validity.get();
         {
             let mut watch = self.fence_watch.lock().unwrap_or_else(|p| p.into_inner());
-            watch.own_lease(validity.until_ms, now);
+            watch.own_lease(validity.until, now);
             watch.retain(|node| all.iter().any(|n| n.id == node));
             let mut due = Vec::new();
             for n in all
@@ -2036,6 +2062,37 @@ impl Cluster {
         }
     }
 
+    /// How long until [`Self::fences_ripe`] is worth asking.
+    fn next_ripe_in(&self) -> Duration {
+        let now = now();
+        let watch = self.fence_watch.lock().unwrap_or_else(|p| p.into_inner());
+        let turn = |node: &str| fence_turn_ms(&self.node_id, node, watch.watched());
+        // Without a valid lease there is nothing to wait for but the lease.
+        let wait = watch.next_ripe_in(now, turn).unwrap_or(1_000);
+        // At once is after the round that found it due and took it up already.
+        Duration::from_millis(wait.clamp(1, 1_000))
+    }
+
+    /// The nodes whose lease and grace ended since they were last read, watched long
+    /// enough: due for a fence by this node's clock, between two listings. No bucket
+    /// request: the fence's own read tells whether the node wrote meanwhile.
+    fn fences_ripe(&self) -> Vec<FenceDue> {
+        let now = now();
+        let validity = self.validity.get();
+        let mut watch = self.fence_watch.lock().unwrap_or_else(|p| p.into_inner());
+        watch.own_lease(validity.until, now);
+        let watched = watch.watched();
+        let turn = |node: &str| fence_turn_ms(&self.node_id, node, watched);
+        let ripe = watch.take_ripe(now, turn).into_iter();
+        ripe.map(|(node, instance, written_at_ms)| FenceDue {
+            node,
+            instance,
+            written_at_ms,
+            epoch: validity.epoch,
+        })
+        .collect()
+    }
+
     /// The fence task's side: fences the nodes found due, up to
     /// [`FENCE_CONCURRENCY`] at once. Each is asked right before it starts:
     /// a twin found since, a lapse since it was found due (the epoch moved:
@@ -2048,21 +2105,32 @@ impl Cluster {
         let attempt = u64::try_from(self.lease_attempt.as_millis()).unwrap_or(u64::MAX);
         futures_util::stream::iter(due)
             .for_each_concurrent(FENCE_CONCURRENCY, |due| async move {
-                let now = now_ms();
-                let room = self
-                    .validity
-                    .until()
-                    .is_some_and(|u| u.saturating_sub(now) >= attempt);
+                // The apps of this process find it due together, and one of them
+                // fences it: the others need no read then.
+                let turn = self.transport.fence_turn(&due.node);
+                let mut ended = turn.lock().await;
+                let (instance, written) = (due.instance.clone(), due.written_at_ms);
+                if let Some(own) = &*ended
+                    && own.still_ends(&instance, written)
+                {
+                    self.failover.nudge(&due.node);
+                    return;
+                }
+                let room = self.validity.left_ms() >= attempt;
                 if self.identity_taken() || self.validity.epoch() != due.epoch || !room {
                     return;
                 }
-                self.fence_one(due).await;
+                if self.fence_one(due).await {
+                    *ended = Some(super::process::OwnFence::landed(instance, written));
+                }
             })
             .await;
     }
 
-    /// One fence, decided on a fresh read and conditional on it.
-    async fn fence_one(&self, due: FenceDue) {
+    /// One fence, decided on a fresh read and conditional on it: whether it landed. Only
+    /// that proves that this lease ended. A read that shows another end may be an old one,
+    /// of an instance before this one, and is no reason not to look again.
+    async fn fence_one(&self, due: FenceDue) -> bool {
         let FenceDue {
             node,
             instance,
@@ -2086,21 +2154,38 @@ impl Cluster {
         match outcome {
             Fence::Fenced => {
                 crate::metrics::inc(&crate::metrics::METRICS.node_fences);
+                self.takeover_step(crate::metrics::TakeoverStep::Fenced, written_at);
                 tracing::warn!(
                     node = %node,
                     written_at_ms = written_at,
                     "fenced a node that stopped renewing its lease (ADR 0020)"
                 );
                 self.failover.nudge(&node);
+                true
             }
             // Fenced or released by another: requests kept for its actors
             // need not wait for the next listing to ask.
-            Fence::NotLive => self.failover.nudge(&node),
-            Fence::Alive => {}
+            Fence::NotLive => {
+                self.failover.nudge(&node);
+                false
+            }
+            Fence::Alive => false,
             Fence::Unavailable => {
                 tracing::warn!(node = %node, "fencing a stale node failed; watching it again");
+                false
             }
         }
+    }
+
+    /// This node did `step` of a takeover from a node whose last lease write was dated
+    /// `written_at_ms`.
+    pub(super) fn takeover_step(&self, step: crate::metrics::TakeoverStep, written_at_ms: u64) {
+        let lease = &self.lease_config;
+        let free = written_at_ms
+            .saturating_add(lease.ttl_ms())
+            .saturating_add(lease.grace_ms());
+        let after = Duration::from_millis(now_ms().saturating_sub(free));
+        crate::metrics::takeover_step(step, after);
     }
 
     /// Logs, at most once a minute, other nodes' live leases dated ahead

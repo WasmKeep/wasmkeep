@@ -32,6 +32,18 @@ pub trait Env {
     async fn sleep_ms(&self, ms: u64);
 }
 
+/// What the steady clock of the machine that asks is ahead of global time, in ms. Each
+/// machine's began when it was switched on, so none can be read against another's: one that
+/// is shows as a wait of days, or as none. The same after a restart of its process.
+pub fn machine_start_ms() -> u64 {
+    // Up to about 198 days, in no order of the machines.
+    #[cfg(madsim)]
+    let machine: u64 = madsim::plugin::node().to_string().parse().unwrap_or(0);
+    #[cfg(not(madsim))]
+    let machine: u64 = 0;
+    machine.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 30
+}
+
 /// A node's clock: global time shifted by a fixed skew.
 #[derive(Debug, Clone, Copy)]
 pub struct SkewedClock<G> {
@@ -45,6 +57,11 @@ impl<G: Fn() -> u64> Clock for SkewedClock<G> {
     fn now_ms(&self) -> u64 {
         // Simulations start far enough from zero that skew never underflows.
         self.global().saturating_add_signed(self.skew_ms)
+    }
+
+    fn steady_ms(&self) -> u64 {
+        // Global time as it is given: nobody sets this node's clock.
+        self.global().saturating_add(machine_start_ms())
     }
 }
 

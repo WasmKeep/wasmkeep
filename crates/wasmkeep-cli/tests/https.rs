@@ -1,0 +1,402 @@
+//! `wasmkeep serve --https-listen`, run as a binary: it serves with the files that it is
+//! given, and nothing it writes anywhere holds the private key.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
+
+#[path = "../../wasmkeep-server/tests/support/certificates.rs"]
+mod certificates;
+#[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+mod support;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use base64::Engine as _;
+
+const NAME: &str = "shop.example";
+const LIMIT: Duration = Duration::from_secs(120);
+
+struct Setup {
+    dir: tempfile::TempDir,
+    cert: String,
+    key: String,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let (cert, key) = certificates::made(&[NAME], (-1, 90));
+        let this = Self {
+            dir: tempfile::tempdir().unwrap(),
+            cert,
+            key,
+        };
+        this.write("cert.pem", &this.cert, 0o644);
+        this.write("key.pem", &this.key, 0o600);
+        this
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.path().join(name).display().to_string()
+    }
+
+    fn write(&self, name: &str, text: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = self.dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// `wasmkeep serve` with an HTTPS port and `args`, all of its log in `serve.log`.
+    fn serve(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
+        let (data, cache) = (self.path("data"), self.path("cache"));
+        command
+            .args(["serve", "--data-dir", &data, "--cache-dir", &cache])
+            .args(["--https-listen", "127.0.0.1:0"])
+            .args(["--tls-cert", &self.path("cert.pem")])
+            .args(["--tls-key", &self.path("key.pem")])
+            .args(args)
+            // Keep TLS/key parsing and application logs at trace, but not
+            // compiler IR: compiling the guest otherwise writes hundreds of
+            // megabytes and the key scan can exceed the test's deadline.
+            .env(
+                "RUST_LOG",
+                "trace,cranelift_codegen=off,cranelift_frontend=off,wasmtime_internal_cranelift=off,regalloc2=off",
+            )
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(self.dir.path().join("serve.log")).unwrap());
+        command
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("serve.log")).unwrap()
+    }
+
+    /// The ways the key could be written down: a piece of its secret number, as bytes, in
+    /// hexadecimal, as a list of numbers, and any line of the file.
+    fn traces(&self) -> Vec<Vec<u8>> {
+        let lines: Vec<&str> = self.key.lines().collect();
+        let body = lines[1..lines.len() - 1].concat();
+        let der = base64::engine::general_purpose::STANDARD.decode(&body);
+        let der = der.unwrap();
+        // PKCS #8, then ECPrivateKey: an octet string of 32 bytes.
+        let at = der.windows(2).position(|w| w == [0x04, 0x20]).unwrap() + 2;
+        let piece = &der[at + 4..at + 16];
+        let hex = |of: fn(&u8) -> String| piece.iter().map(of).collect::<String>().into_bytes();
+        let numbers: Vec<String> = piece.iter().map(u8::to_string).collect();
+        let mut all = vec![
+            piece.to_vec(),
+            hex(|b| format!("{b:02x}")),
+            hex(|b| format!("{b:02X}")),
+            numbers.join(", ").into_bytes(),
+            numbers.join(",").into_bytes(),
+        ];
+        // The line with the end of the number, wherever it is cut.
+        let secret = &body.as_bytes()[48..80];
+        all.extend(secret.windows(16).step_by(4).map(<[u8]>::to_vec));
+        all
+    }
+
+    fn assert_no_key(&self, what: &str, bytes: &[u8]) {
+        for trace in self.traces() {
+            let found = bytes.windows(trace.len()).any(|w| w == trace);
+            assert!(!found, "the private key is in {what}");
+        }
+    }
+
+    /// Every file under the test's directory but the key's own.
+    fn assert_no_key_in_files(&self, dir: &Path) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                self.assert_no_key_in_files(&path);
+            } else if path != self.dir.path().join("key.pem") {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                self.assert_no_key(&path.display().to_string(), &bytes);
+            }
+        }
+    }
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The address of the HTTPS port, from the log.
+fn https_of(log: &str) -> SocketAddr {
+    let at = log.split("listening on https://").nth(1).unwrap();
+    let end = at.find(|c: char| c.is_whitespace() || c == '\u{1b}');
+    at[..end.unwrap()].parse().unwrap()
+}
+
+async fn asked(setup: &Setup, at: SocketAddr, path: &str) -> (u16, String) {
+    let root = reqwest::Certificate::from_pem(setup.cert.as_bytes()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([root])
+        .resolve(NAME, at)
+        .build()
+        .unwrap();
+    let url = format!("https://{NAME}:{}{path}", at.port());
+    let r = client.get(url).send().await.unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+fn counter() -> PathBuf {
+    prebuilt::guest("examples/counter", "counter")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_serves_and_its_key_is_in_no_log_and_no_error() {
+    let setup = Setup::new();
+    // The key itself is what the search finds.
+    let found = setup.traces().len();
+    let own = setup.key.replace('\n', "");
+    let own = own.as_bytes();
+    let hits = |t: &Vec<u8>| own.windows(t.len()).any(|w| w == t);
+    assert!(
+        setup.traces().iter().filter(|t| hits(t)).count() >= 4,
+        "{found}"
+    );
+
+    let actor = format!("counter={}", counter().display());
+    let plain = ["--listen", "127.0.0.1:0", "--actor", actor.as_str()];
+    let mut child = Running(setup.serve(&plain).spawn().unwrap());
+    let log = setup.dir.path().join("serve.log");
+    support::listening_on(&mut child.0, &log, LIMIT);
+    let at = https_of(&setup.log());
+    assert_eq!(asked(&setup, at, "/actor/counter/a").await.0, 200);
+    // A client that does not know the certificate, and one that speaks no TLS.
+    assert!(reqwest::get(format!("https://{at}/")).await.is_err());
+    assert!(reqwest::get(format!("http://{at}/")).await.is_err());
+    drop(child);
+    let said = setup.log();
+    assert!(said.contains("handshake failed"), "{said}");
+    setup.assert_no_key("the log", said.as_bytes());
+
+    // What cannot be started says why, and nothing of the key.
+    let half = setup.key.len() / 2;
+    let one_line = setup.key.replace('\n', " ");
+    for (key, mode, why) in [
+        (setup.key.as_str(), 0o644, "holds a private key"),
+        (&setup.key[..half], 0o600, "no whole private key"),
+        (&one_line, 0o600, "no whole private key"),
+        (&setup.cert, 0o600, "no whole private key"),
+    ] {
+        setup.write("key.pem", key, mode);
+        let status = setup.serve(&plain).status().unwrap();
+        assert!(!status.success());
+        let said = setup.log();
+        assert!(said.contains(why), "{said}");
+        setup.assert_no_key("an error", said.as_bytes());
+    }
+    // A key in the certificate's place.
+    setup.write("key.pem", &setup.key, 0o600);
+    setup.write("cert.pem", &setup.key, 0o644);
+    assert!(!setup.serve(&plain).status().unwrap().success());
+    setup.assert_no_key("an error", setup.log().as_bytes());
+}
+
+fn wasmkeep(args: &[&str]) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+        .args(args)
+        .output();
+    let out = out.unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// A node on a bucket, and a backup of its app: the key is in neither, nor in what is on
+/// the node's disk. Needs an S3 bucket (`scripts/s3-suites.sh`).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_is_in_no_bucket_and_no_backup() {
+    use futures_util::TryStreamExt as _;
+    use object_store::{ObjectStore as _, ObjectStoreExt as _};
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
+        return;
+    };
+    let setup = Setup::new();
+    let base = format!("https-{}", wasmkeep_cluster::control::new_request_id());
+    let (live, archive) = (
+        format!("s3://{bucket}/{base}/live"),
+        format!("s3://{bucket}/{base}/archive"),
+    );
+    let actor = format!("counter={}", counter().display());
+    wasmkeep(&[
+        "deploy",
+        "--app",
+        "acme/shop",
+        "--bucket",
+        &live,
+        "--actor",
+        &actor,
+    ]);
+    let (plain, cluster) = (support::picked_port(), support::picked_port());
+    let args = [
+        "--app",
+        "acme/shop",
+        "--bucket",
+        &live,
+        "--node-id",
+        "a",
+        "--listen",
+        &plain.to_string(),
+        "--advertise",
+        &format!("http://{plain}"),
+        "--cluster-listen",
+        &cluster.to_string(),
+        "--cluster-advertise",
+        &format!("https://{cluster}"),
+    ];
+    let mut child = Running(setup.serve(&args).spawn().unwrap());
+    let log = setup.dir.path().join("serve.log");
+    support::listening_on(&mut child.0, &log, LIMIT);
+    let at = https_of(&setup.log());
+    assert_eq!(asked(&setup, at, "/actor/counter/a").await.0, 200);
+    let cache = setup.path("backup-cache");
+    let backup = [
+        "backup",
+        "create",
+        "--bucket",
+        &live,
+        "--to",
+        &archive,
+        "--app",
+        "acme/shop",
+        "--cache",
+        &cache,
+    ];
+    let out = wasmkeep(&backup);
+    setup.assert_no_key("what backup prints", &[out.stdout, out.stderr].concat());
+
+    let s3 = object_store::aws::AmazonS3Builder::from_env()
+        .with_bucket_name(bucket)
+        .build()
+        .unwrap();
+    let under = object_store::path::Path::from(base);
+    let all: Vec<_> = s3.list(Some(&under)).try_collect().await.unwrap();
+    let is_in = |part: &str| all.iter().any(|m| m.location.as_ref().contains(part));
+    assert!(is_in("/live/nodes/") && is_in("/archive/"), "{all:?}");
+    for meta in &all {
+        let body = s3.get(&meta.location).await.unwrap().bytes().await.unwrap();
+        setup.assert_no_key(meta.location.as_ref(), &body);
+    }
+    drop(child);
+    setup.assert_no_key_in_files(setup.dir.path());
+    for meta in &all {
+        // The node may have removed some since.
+        let _ = s3.delete(&meta.location).await;
+    }
+}
+
+/// The guide's way, but for certbot itself, which needs a public name: the first
+/// certificate is one that `openssl` signs, the node answers a challenge from the folder
+/// that certbot writes to, and the guide's hook brings the renewed pair, from links as
+/// certbot keeps them. The node takes it soon, and an open connection stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guides_hook_brings_a_renewed_certificate() {
+    let guide = include_str!("../../../docs/deploy/https.md");
+    let hook = guide
+        .split("<!-- test: certificate-hook -->\n```bash\n")
+        .nth(1);
+    let hook = hook.unwrap().split("```").next().unwrap();
+    // Root's files with the service's group, which this test is not root to make.
+    let hook = hook.replace("-m 640", "-m 600");
+    let mut setup = Setup::new();
+    setup.write("hook", &hook, 0o755);
+    let openssl = guide.split("sudo openssl req").nth(1).unwrap();
+    let openssl = openssl.split("sudo chown").next().unwrap();
+    let openssl = openssl
+        .replace("/etc/wasmkeep/tls", &setup.path("."))
+        .replace("shop.example.com", NAME);
+    let made = Command::new("sh")
+        .args(["-c", &format!("openssl req{openssl}")])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let first = std::fs::read_to_string(setup.path("cert.pem")).unwrap();
+    let renewed = std::mem::replace(&mut setup.cert, first);
+    let key = setup.key.clone();
+    std::fs::set_permissions(
+        setup.path("key.pem"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+
+    let actor = format!("counter={}", counter().display());
+    let webroot = setup.path("acme");
+    let args = [
+        "--listen",
+        "127.0.0.1:0",
+        "--actor",
+        &actor,
+        "--http-listen",
+        "127.0.0.1:0",
+        "--acme-webroot",
+        &webroot,
+    ];
+    let mut child = Running(setup.serve(&args).spawn().unwrap());
+    let log = setup.dir.path().join("serve.log");
+    support::listening_on(&mut child.0, &log, LIMIT);
+    let https = https_of(&setup.log());
+    // As `curl -k`: it is its own authority, which no client takes.
+    let any = reqwest::Client::builder()
+        .no_proxy()
+        .tls_danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let health = any.get(format!("https://{https}/_wasmkeep/health"));
+    assert_eq!(health.send().await.unwrap().status(), 200);
+    let of = Path::new(&webroot).join(".well-known/acme-challenge");
+    std::fs::create_dir_all(&of).unwrap();
+    std::fs::write(of.join("token"), "token.thumbprint").unwrap();
+    let said = setup.log();
+    let http = said.split("clients of http://").nth(1).unwrap();
+    let http = http.split_whitespace().next().unwrap();
+    let url = format!("http://{http}/.well-known/acme-challenge/token");
+    let answer = reqwest::get(url).await.unwrap().text().await.unwrap();
+    assert_eq!(answer, "token.thumbprint");
+
+    // certbot keeps versions in archive/, and links to them in live/.
+    let (archive, live) = (
+        setup.dir.path().join("archive"),
+        setup.dir.path().join("live"),
+    );
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::create_dir_all(&live).unwrap();
+    for (name, text) in [("fullchain", &renewed), ("privkey", &key)] {
+        let kept = archive.join(format!("{name}2.pem"));
+        std::fs::write(&kept, text).unwrap();
+        std::os::unix::fs::symlink(&kept, live.join(format!("{name}.pem"))).unwrap();
+    }
+    let group = Command::new("id").arg("-g").output().unwrap().stdout;
+    let ran = Command::new(setup.path("hook"))
+        .env("RENEWED_LINEAGE", &live)
+        .env("WASMKEEP_TLS", setup.dir.path())
+        .env("WASMKEEP_GROUP", String::from_utf8(group).unwrap().trim())
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    setup.cert = renewed;
+    let started = std::time::Instant::now();
+    while !setup.log().contains("a new certificate") {
+        assert!(started.elapsed() < Duration::from_secs(90));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // The renewed one alone is trusted now.
+    assert_eq!(asked(&setup, https, "/actor/counter/a").await.0, 200);
+}

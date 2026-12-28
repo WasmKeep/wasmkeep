@@ -203,7 +203,7 @@ because its callers are the app's own code:
   API (`query`, `exec`, `batch`, `read`) that a primitive could serve
   later.
 - Its limits are one actor's, and the guide says so: throughput, the
-  failover window (15 to about 21 s, ADR 0020), and the host's per-event
+  failover window (15 to about 16 s, ADR 0020), and the host's per-event
   budget on every request.
 - The format is JSON with tagged values, a little larger than KV's binary
   framing, in exchange for exact values in every SDK and readable logs.

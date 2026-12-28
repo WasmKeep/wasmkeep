@@ -194,8 +194,9 @@ directories only, with no capabilities and the system calls of an
 ordinary service. Both directories must exist before the start (as
 created above). If you move `--data-dir` or `--cache-dir`, change
 `ReadWritePaths` with it; to listen on port 80 or 443 yourself, without
-the proxy, add `AmbientCapabilities=CAP_NET_BIND_SERVICE` and the same
-capability to `CapabilityBoundingSet`. `systemd-analyze security wasmkeep`
+the proxy ([HTTPS without a proxy](https.md)), add
+`AmbientCapabilities=CAP_NET_BIND_SERVICE` and the same capability to
+`CapabilityBoundingSet`. `systemd-analyze security wasmkeep`
 shows what the unit still allows.
 
 ### What the file means here
@@ -221,7 +222,8 @@ not know stops the start, as everywhere.
 ## 4. Put a reverse proxy in front
 
 WasmKeep speaks plain HTTP/1.1 and listens on localhost by default. Let a
-reverse proxy handle TLS and public traffic. With
+reverse proxy handle TLS and public traffic. (If you have a certificate, the node
+can [serve HTTPS itself](https.md).) With
 [Caddy](https://caddyserver.com) (automatic HTTPS, WebSockets included):
 
 ```caddyfile

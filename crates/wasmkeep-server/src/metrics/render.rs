@@ -601,6 +601,21 @@ pub(super) fn render_page(
     m.node_lease_write_ms
         .0
         .render(&mut out, "wasmkeep_node_lease_write_milliseconds");
+    head(
+        &mut out,
+        "wasmkeep_clock_offset_milliseconds",
+        "gauge",
+        "How far this node's clock is ahead of the bucket's (to=bucket) and of the middle of all nodes' (to=nodes), to about a second; behind is negative. Absent while not known.",
+    );
+    for (to, ms) in ["bucket", "nodes"].iter().zip(&CLOCK_OFFSETS) {
+        let ms = ms.load(Ordering::Relaxed);
+        if ms != i64::MIN {
+            let _ = writeln!(
+                out,
+                "wasmkeep_clock_offset_milliseconds{{to=\"{to}\"}} {ms}"
+            );
+        }
+    }
     counter(
         &mut out,
         "wasmkeep_heartbeat_read_failures_total",
@@ -621,6 +636,32 @@ pub(super) fn render_page(
     );
     m.restore_read_seconds
         .render(&mut out, "wasmkeep_restore_read_seconds", "");
+    head(
+        &mut out,
+        "wasmkeep_restore_part_seconds",
+        "histogram",
+        "The parts of a restore: tail (the witness's), list (each listing of the history), read (its objects, read and applied), whole (one that succeeded).",
+    );
+    for (part, h) in RESTORE_PARTS.iter().zip(&m.restore_part_seconds) {
+        h.render(
+            &mut out,
+            "wasmkeep_restore_part_seconds",
+            &format!("part=\"{part}\""),
+        );
+    }
+    head(
+        &mut out,
+        "wasmkeep_takeover_seconds",
+        "histogram",
+        "How long after a dead node's actors were free (its lease and the grace over) this node had fenced it (step=fenced), and took each actor (step=taken).",
+    );
+    for (step, h) in TAKEOVER_STEPS.iter().zip(&m.takeover_seconds) {
+        h.render(
+            &mut out,
+            "wasmkeep_takeover_seconds",
+            &format!("step=\"{step}\""),
+        );
+    }
     counter(
         &mut out,
         "wasmkeep_restore_failures_total",
@@ -978,6 +1019,13 @@ pub(super) fn render_page(
         "Connections closed because the client took nothing of a waiting answer for the write-idle limit.",
         m.write_idle_cuts.load(Ordering::Relaxed),
     );
+    family(
+        &mut out,
+        "wasmkeep_https_connections_total",
+        "Connections to the HTTPS port, by how their handshake ended.",
+        &m.https_connections,
+    );
+    render_certificates(&mut out);
     head(
         &mut out,
         "wasmkeep_parked_records",
@@ -1611,6 +1659,43 @@ pub(super) fn render_page(
         );
     }
     out
+}
+
+/// The certificates of the HTTPS port, by the first name each is for. None without one.
+fn render_certificates(out: &mut String) {
+    let states = crate::https::served().map(|c| c.states());
+    let states = states.unwrap_or_default();
+    let head = |out: &mut String, name: &str, kind: &str, help: &str| {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    };
+    head(
+        out,
+        "wasmkeep_https_certificate_end_seconds",
+        "gauge",
+        "When a certificate of the HTTPS port ends, in seconds since 1970, by the first name it is for.",
+    );
+    for s in &states {
+        let labels = render_labels(&[("name", &s.name)]);
+        let _ = writeln!(
+            out,
+            "wasmkeep_https_certificate_end_seconds{{{labels}}} {}",
+            s.not_after
+        );
+    }
+    head(
+        out,
+        "wasmkeep_https_certificate_refused",
+        "gauge",
+        "1 while the files of a certificate of the HTTPS port hold another that is not taken: the log says why.",
+    );
+    for s in &states {
+        let labels = render_labels(&[("name", &s.name)]);
+        let _ = writeln!(
+            out,
+            "wasmkeep_https_certificate_refused{{{labels}}} {}",
+            u8::from(s.refused)
+        );
+    }
 }
 
 fn render_usage(out: &mut String, m: &Metrics, runs: &[AppRun]) {

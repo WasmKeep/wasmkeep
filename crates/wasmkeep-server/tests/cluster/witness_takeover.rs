@@ -639,6 +639,18 @@ async fn the_owner_killed_under_writes_loses_nothing_acknowledged() {
         value(&page, "wasmkeep_witness_tails_total{outcome=\"uploaded\"}"),
         1
     );
+    // What the pause was made of, on the page: the fence, the actor taken, and the
+    // parts of its restore. The tail's listing is its own.
+    let count = |series: &str| {
+        let (name, labels) = series.split_once('{').unwrap();
+        value(&page, &format!("{name}_count{{{labels}"))
+    };
+    assert_eq!(count("wasmkeep_takeover_seconds{step=\"fenced\"}"), 1);
+    assert_eq!(count("wasmkeep_takeover_seconds{step=\"taken\"}"), 1);
+    assert_eq!(count("wasmkeep_restore_part_seconds{part=\"tail\"}"), 1);
+    let restores = |part| count(&format!("wasmkeep_restore_part_seconds{{part=\"{part}\"}}"));
+    assert_eq!(restores("whole"), 2, "the first owner's, and the taker's");
+    assert!(restores("list") >= 2 && restores("read") == 1);
     // The taker's tenure is strict because it carried the tail.
     assert_eq!(
         value(

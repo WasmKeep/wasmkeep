@@ -653,6 +653,10 @@ mod tests {
         fn now_ms(&self) -> u64 {
             self.0.load(std::sync::atomic::Ordering::Relaxed)
         }
+
+        fn steady_ms(&self) -> u64 {
+            self.now_ms()
+        }
     }
 
     /// Every lease of the app, with the bucket's time of each; what is no lease and may

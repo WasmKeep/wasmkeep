@@ -66,11 +66,103 @@ pub trait Bucket {
     ) -> Result<Version, BucketError>;
 }
 
-/// This node's wall clock in milliseconds. Clocks of different nodes may
-/// differ by up to [`LeaseConfig::max_skew_ms`].
+/// This node's clocks, in milliseconds.
 pub trait Clock {
-    /// Milliseconds since the Unix epoch (or since the start of a simulation).
+    /// The wall clock: milliseconds since the Unix epoch (or since the start of a
+    /// simulation), which objects are dated by. Those of different nodes may differ by up to
+    /// [`LeaseConfig::max_skew_ms`]. Somebody may set it.
     fn now_ms(&self) -> u64;
+
+    /// A clock that nobody sets, since any moment, and that goes on while the machine
+    /// sleeps. It means nothing to another process.
+    fn steady_ms(&self) -> u64;
+
+    /// Both.
+    fn now(&self) -> Now {
+        Now {
+            wall_ms: self.now_ms(),
+            steady_ms: self.steady_ms(),
+        }
+    }
+}
+
+/// Where [`steady_ms`] begins, far from 0: a moment before the machine started has a number
+/// too.
+const STEADY_START: u64 = 1 << 42;
+
+/// A clock that nobody sets, in milliseconds since any moment: [`Clock::steady_ms`] of a
+/// real node. On Linux it is `CLOCK_BOOTTIME`, on macOS `CLOCK_MONOTONIC`, which both go on
+/// while the machine sleeps (`Instant` does not, on either). Elsewhere it is `Instant`, and
+/// a sleep shows by the wall clock alone.
+pub fn steady_ms() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        #[cfg(target_os = "linux")]
+        let clock = rustix::time::ClockId::Boottime;
+        #[cfg(target_os = "macos")]
+        let clock = rustix::time::ClockId::Monotonic;
+        let now = rustix::time::clock_gettime(clock);
+        let secs = u64::try_from(now.tv_sec).unwrap_or(0);
+        let ms = u64::try_from(now.tv_nsec / 1_000_000).unwrap_or(0);
+        STEADY_START.saturating_add(secs.saturating_mul(1_000).saturating_add(ms))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let start = START.get_or_init(std::time::Instant::now);
+        let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        STEADY_START.saturating_add(ms)
+    }
+}
+
+/// One moment by both clocks of a node ([`Clock::now`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Now {
+    pub wall_ms: u64,
+    pub steady_ms: u64,
+}
+
+impl Now {
+    /// `ms` by both clocks: for tests, and simulations of clocks that nobody sets.
+    pub fn both(ms: u64) -> Self {
+        Self {
+            wall_ms: ms,
+            steady_ms: ms,
+        }
+    }
+
+    /// `ms` later, by both clocks.
+    pub fn plus(self, ms: u64) -> Until {
+        Until {
+            wall_ms: self.wall_ms.saturating_add(ms),
+            steady_ms: self.steady_ms.saturating_add(ms),
+        }
+    }
+}
+
+/// The end of a time that this node may use, by both of its clocks: it is over as soon as
+/// one of them says so (ADR 0020, amendment of 2026-12-28, the steady clock).
+///
+/// The wall clock alone would give a node longer than it has if somebody set it back
+/// meanwhile, and another node counts the time from the date in an object, by a clock of
+/// its own. The steady one alone could miss a time in which the machine stood still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Until {
+    pub wall_ms: u64,
+    pub steady_ms: u64,
+}
+
+impl Until {
+    /// Whether it is still to come, by both clocks.
+    pub fn is_ahead(self, now: Now) -> bool {
+        self.left_ms(now) > 0
+    }
+
+    /// How long until then, by the clock that is there first.
+    pub fn left_ms(self, now: Now) -> u64 {
+        let wall = self.wall_ms.saturating_sub(now.wall_ms);
+        wall.min(self.steady_ms.saturating_sub(now.steady_ms))
+    }
 }
 
 /// Lease timing. Build with [`LeaseConfig::new`], which checks safety.
@@ -290,6 +382,10 @@ pub(crate) mod tests {
     impl Clock for At<'_> {
         fn now_ms(&self) -> u64 {
             self.0.get()
+        }
+
+        fn steady_ms(&self) -> u64 {
+            self.now_ms()
         }
     }
 

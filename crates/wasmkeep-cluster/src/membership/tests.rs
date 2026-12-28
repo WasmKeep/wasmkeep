@@ -84,6 +84,10 @@ impl Clock for At<'_> {
     fn now_ms(&self) -> u64 {
         self.0.get()
     }
+
+    fn steady_ms(&self) -> u64 {
+        self.now_ms()
+    }
 }
 
 fn run<F: Future>(f: F) -> F::Output {
@@ -160,6 +164,7 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
     let a = Membership::new(&mem, At(&t), "a", "real:1", 3_000, 0).unwrap();
     run(a.heartbeat()).unwrap();
     let forged = NodeInfo {
+        clock_ms: None,
         id: "a".into(),
         address: "attacker:1".into(),
         version: "0".into(),
@@ -182,6 +187,7 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     };
@@ -213,6 +219,7 @@ fn retired_heartbeat_headers_do_not_decode() {
 
 fn tls_node() -> NodeInfo {
     NodeInfo {
+        clock_ms: None,
         id: "a".into(),
         address: "http://10.0.0.1:8080".into(),
         version: "1".into(),
@@ -235,6 +242,7 @@ fn tls_node() -> NodeInfo {
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     }
@@ -445,6 +453,7 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
     let reads_secrets = lines.next() == Some("secrets");
     lines.next();
     Some(NodeInfo {
+        clock_ms: None,
         id,
         address,
         version,
@@ -467,6 +476,7 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     })
@@ -823,6 +833,7 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         ..loaded_node()
     };
@@ -1028,11 +1039,14 @@ fn an_0_11_heartbeat_reader_ignores_the_appended_store_keys() {
         }],
         older: vec![id],
     };
+    // And one of 0.26, which both skip.
+    node.https_ends = Some(1_803_902_400);
     let body = format3(&node, NodeState::Live, "beef");
     assert_eq!(
         NodeInfo::decode(&body).unwrap().witness_says,
         node.witness_says
     );
+    assert_eq!(NodeInfo::decode(&body).unwrap().https_ends, node.https_ends);
     // Whoever fences the node, or releases it, leaves them in its lease.
     let words = crate::node_lease::tail(&body);
     let words = crate::node_lease::stopped_complete(words, "beef");
@@ -1159,4 +1173,26 @@ fn this_node_never_claims_to_run_jobs() {
     assert!(!m.info().announces("jobs"));
     let payload = String::from_utf8(m.lease_payload()).unwrap();
     assert!(!payload.split_whitespace().any(|word| word == "jobs"));
+}
+
+/// How far a node's clock is from the bucket's, said and read, also negative; a node of
+/// before says nothing, and what does not read is nothing.
+#[test]
+fn a_heartbeat_says_how_far_its_clock_is_from_the_buckets() {
+    let node = NodeInfo {
+        clock_ms: Some(-4_321),
+        ..tls_node()
+    };
+    let text = String::from_utf8(node.payload()).unwrap();
+    assert!(
+        text.lines().nth(8).unwrap().contains(" clock=-4321"),
+        "{text}"
+    );
+    let read = |text: &str| {
+        let body = format!("wasmkeep-node 3\nlive i\n5\n{text}");
+        NodeInfo::decode(body.as_bytes()).unwrap().clock_ms
+    };
+    assert_eq!(read(&text), Some(-4_321));
+    assert_eq!(read(&text.replace(" clock=-4321", "")), None);
+    assert_eq!(read(&text.replace("clock=-4321", "clock=soon")), None);
 }

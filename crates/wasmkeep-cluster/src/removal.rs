@@ -923,6 +923,7 @@ mod tests {
             generation: 5,
             version: Version("v5".into()),
             previous: None,
+            died_at_ms: None,
             head: crate::hold_cell::HoldHead {
                 acknowledged,
                 ..Default::default()
@@ -1185,6 +1186,10 @@ mod tests {
     impl Clock for Clocked {
         fn now_ms(&self) -> u64 {
             self.0
+        }
+
+        fn steady_ms(&self) -> u64 {
+            self.now_ms()
         }
     }
 

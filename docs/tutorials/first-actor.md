@@ -321,7 +321,7 @@ time curl -fs --retry 60 --retry-delay 1 -d hit-3 localhost:8082/actor/counter/a
 3: hit-1, hit-2, hit-3
 ```
 
-It takes 15 to about 21 seconds after the node's last sign of life, then the time
+It takes 15 to about 16 seconds after the node's last sign of life, then the time
 to restore the database from the bucket. Both hits that were answered are there,
 and `hit-3` counts once, however often `curl` sent it.
 

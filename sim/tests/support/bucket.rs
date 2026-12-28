@@ -286,6 +286,57 @@ pub(crate) fn writes_watched() -> Vec<Replaced> {
     WATCHED.with(|w| w.borrow().1.clone())
 }
 
+/// What becomes of a DELETE that meets a node's live lease, by hand or by mistake: the
+/// limit of leases deleted out of band (ADR 0020).
+#[derive(Default)]
+struct LiveDeletes {
+    /// Not applied, though answered as if.
+    spared: bool,
+    /// The instances whose live lease one took, and when.
+    taken: Vec<(String, madsim::time::Instant)>,
+}
+
+thread_local! {
+    static LIVE_DELETES: std::cell::RefCell<LiveDeletes> =
+        std::cell::RefCell::new(LiveDeletes::default());
+}
+
+/// From now on, and for this simulation, a DELETE leaves a live lease alone if `spared`.
+#[allow(dead_code, reason = "not every simulation deletes leases")]
+pub(crate) fn spare_live_leases(spared: bool) {
+    LIVE_DELETES.with(|d| {
+        *d.borrow_mut() = LiveDeletes {
+            spared,
+            taken: Vec::new(),
+        }
+    });
+}
+
+/// The instances whose live lease a DELETE took since [`spare_live_leases`], and when.
+#[allow(dead_code, reason = "not every simulation deletes leases")]
+pub(crate) fn live_leases_deleted() -> Vec<(String, madsim::time::Instant)> {
+    LIVE_DELETES.with(|d| d.borrow().taken.clone())
+}
+
+/// Whether a DELETE that finds `body` is applied; one that takes a live lease is noted.
+fn deletes(body: Option<&Vec<u8>>) -> bool {
+    use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState};
+    let live = body
+        .and_then(|body| NodeLeaseObject::decode(body))
+        .filter(|l| l.state == NodeState::Live)
+        .and_then(|l| l.instance);
+    let Some(instance) = live else {
+        return true;
+    };
+    LIVE_DELETES.with(|d| {
+        let mut d = d.borrow_mut();
+        if !d.spared {
+            d.taken.push((instance, madsim::time::Instant::now()));
+        }
+        !d.spared
+    })
+}
+
 /// Notes a delete of `key` for the ends written under it.
 fn note_delete(key: &str) {
     ENDS.with(|e| {
@@ -395,8 +446,10 @@ fn apply(store: &Store, next: &AtomicU64, request: &[u8]) -> (u64, Vec<u8>) {
         }
         // Removes exactly this key; an absent key is fine (as on S3).
         "DELETE" => {
-            store.remove(key.as_str());
-            note_delete(key);
+            if deletes(store.get(key.as_str()).map(|(body, _)| body)) {
+                store.remove(key.as_str());
+                note_delete(key);
+            }
             b"OK\n0\n".to_vec()
         }
         // Unconditional overwrite: only a deliberately broken variant uses

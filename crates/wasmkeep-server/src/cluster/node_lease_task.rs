@@ -549,7 +549,7 @@ impl Cluster {
         if back {
             self.rearm_app_check();
         }
-        let lapsed = self.validity.publish(lease.valid_until_ms());
+        let lapsed = self.validity.publish(lease.valid_until());
         if back || lapsed {
             // Also if it ran out between the two questions. Until this is written nothing is of
             // the new epoch: it names its own.

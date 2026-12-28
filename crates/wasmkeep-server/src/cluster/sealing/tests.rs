@@ -2024,7 +2024,9 @@ async fn a_floor_that_is_denied_is_asked_for_once_a_minute_at_rest() {
     let node = Cluster::new(&config, &StateRoot::new("", "acme", "shop")).unwrap();
     let begins = || {
         node.validity.invalidate();
-        let _ = node.validity.publish(Some(now_ms() + 600_000));
+        let _ = node
+            .validity
+            .publish(Some(crate::cluster::now().plus(600_000)));
         *node.lease_since.lock().unwrap() =
             Some((node.validity.epoch(), std::time::Instant::now()));
     };

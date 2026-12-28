@@ -562,6 +562,7 @@ mod tests {
             generation: 3,
             version: Version("v".into()),
             previous: None,
+            died_at_ms: None,
             head: HoldHead::default(),
         }))
     }

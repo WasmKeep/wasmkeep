@@ -94,7 +94,7 @@ def check_counters(folder, attempts, top):
     return problems
 
 
-def check_ids(folder, class_, sent, acked):
+def check_ids(folder, class_, sent, acked, batches=None):
     """`ledger_check` on one class as read into `folder`, for the actors that
     could be read; and those that could not. An actor that does not answer has
     not lost its writes: it is a failure of its own."""
@@ -107,7 +107,7 @@ def check_ids(folder, class_, sent, acked):
             exports[actor] = [(int(seq), op) for seq, _, op in (line.partition(" ") for line in lines)]
     sent = {op: actor for op, actor in sent.items() if actor in exports}
     acked = {op: entry for op, entry in acked.items() if entry[0] in exports}
-    return (*ledger_check.check(sent, acked, exports), silent)
+    return (*ledger_check.check(sent, acked, exports, batches), silent)
 
 
 def with_last(run, class_, sent, acked):
@@ -121,18 +121,16 @@ def longest_silence(log):
     """For each actor, the longest it went without an acknowledgement, in seconds,
     from the first write sent to it to the last attempt made on it."""
     first, last, longest, tried = {}, {}, collections.Counter(), {}
-    with open(log, encoding="utf-8") as lines:
-        for line in lines:
-            words = line.split()
-            if len(words) < 4:
-                continue
-            at, actor = float(words[1]), words[2]
-            tried[actor] = at
-            if words[0] == "sent":
-                first.setdefault(actor, at)
-            elif words[0] == "ack":
-                longest[actor] = max(longest[actor], at - last.get(actor, first.get(actor, at)))
-                last[actor] = at
+    for _, words in ledger_check.events(log, {}):
+        if len(words) < 4:
+            continue
+        at, actor = float(words[1]), words[2]
+        tried[actor] = at
+        if words[0] == "sent":
+            first.setdefault(actor, at)
+        elif words[0] == "ack":
+            longest[actor] = max(longest[actor], at - last.get(actor, first.get(actor, at)))
+            last[actor] = at
     for actor, at in first.items():
         longest[actor] = max(longest[actor], tried[actor] - last.get(actor, at))
     return longest
@@ -156,15 +154,13 @@ def latencies(path):
     """Milliseconds from an id's first attempt to its first answer; and each
     actor's (sent, answered) times, for the gaps after a kill."""
     sent, took, answered = {}, [], collections.defaultdict(list)
-    with open(path, encoding="utf-8") as log:
-        for line in log:
-            words = line.split()
-            if words[0] == "sent":
-                sent[words[3]] = float(words[1])
-            elif words[0] == "ack" and words[3] in sent:
-                at = float(words[1])
-                took.append((at - sent.pop(words[3])) * 1000)
-                answered[words[2]].append(at)
+    for _, words in ledger_check.events(path, {}):
+        if words[0] == "sent":
+            sent[words[3]] = float(words[1])
+        elif words[0] == "ack" and words[3] in sent:
+            at = float(words[1])
+            took.append((at - sent.pop(words[3])) * 1000)
+            answered[words[2]].append(at)
     return took, answered
 
 
@@ -241,7 +237,8 @@ def judge(run, wanted_kills):
 
     for class_ in (*LEDGERS, "room"):
         log = run / "logs" / ("rooms.log" if class_ == "room" else f"{class_}.log")
-        sent, acked, errors = ledger_check.read_logs([log])
+        batches = {}
+        sent, acked, errors = ledger_check.read_logs([log], batches)
         where = dict(folders)
         if class_ != "ledgerh":
             where = {"bucket at once": read / "bucket1", **where}
@@ -254,7 +251,7 @@ def judge(run, wanted_kills):
             verdict.gate(f"{class_}, one more write through every node", more == 30 and not missed, f"{more - len(missed)} of 30 acknowledged")
         for name, folder in where.items():
             after = everything if name == "bucket after the stop" else (sent, acked)
-            summary, problems, silent = check_ids(folder, class_, *after)
+            summary, problems, silent = check_ids(folder, class_, *after, batches=batches)
             verdict.gate(f"{class_} answers, {name}", not silent, f"not readable: {', '.join(silent)}" if silent else "every actor")
             detail = (f"{summary['acknowledged']} acknowledged, {summary['acknowledged_missing']} missing, "
                       f"{summary['duplicates']} duplicates, {summary['acknowledged_wrong_seq']} with another number, "
@@ -263,7 +260,7 @@ def judge(run, wanted_kills):
             for problem in problems[:20]:
                 print(f"  PROBLEM {problem}")
         if class_ == "ledgerh":
-            late, _, _ = check_ids(read / "bucket1", class_, sent, acked)
+            late, _, _ = check_ids(read / "bucket1", class_, sent, acked, batches)
             metric("kill/peer-held/acked_not_yet_in_bucket_at_once", late["acknowledged_missing"])
         if class_ == "room":
             for node in "abc":

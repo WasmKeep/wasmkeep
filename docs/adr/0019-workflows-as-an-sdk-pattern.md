@@ -233,7 +233,7 @@ helper in its SDK (over `wasi:http/outgoing-handler`, as the Rust SDK's
 - **No list of instances**: an instance is an actor found by its id. A
   list needs a registry the application keeps (a KV prefix, for example).
 - **Failover**: an instance is unavailable from its node's last write
-  until 15 to about 21 s later (ADR 0020), then the restore, and its
+  until 15 to about 16 s later (ADR 0020), then the restore, and its
   alarm fires up to about 25 s late, as for any actor
   ([concepts](../concepts.md)).
 - **Results live in the instance's database**: large outputs belong in the

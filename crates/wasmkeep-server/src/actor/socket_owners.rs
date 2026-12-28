@@ -334,7 +334,7 @@ pub(super) async fn close_sockets_at_lapse(
         // Marked seen before the check: a change landing after it wakes the
         // wait below at once.
         let validity = *changes.borrow_and_update();
-        let now = now_ms();
+        let now = crate::cluster::now();
         let valid = validity.valid(now);
         if let Some(epoch) = armed
             && (!valid || validity.epoch != epoch)
@@ -347,7 +347,7 @@ pub(super) async fn close_sockets_at_lapse(
         }
         if valid {
             armed.get_or_insert(validity.epoch);
-            let left = validity.until_ms.unwrap_or(now).saturating_sub(now);
+            let left = validity.left_ms(now);
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_millis(left)) => {}
                 changed = changes.changed() => {
@@ -388,16 +388,16 @@ mod tests {
     async fn a_moved_epoch_closes_every_socket() {
         let sockets = Arc::new(Sockets::default());
         let mut one = opened(&sockets, "one");
-        let far = now_ms() + 600_000;
+        let far = crate::cluster::now().plus(600_000);
         let (validity, changes) = tokio::sync::watch::channel(Validity {
-            until_ms: Some(far),
+            until: Some(far),
             epoch: 1,
         });
         tokio::spawn(close_sockets_at_lapse(Arc::downgrade(&sockets), changes));
         tokio::task::yield_now().await;
         // Seen late: valid again already, in a later epoch.
         validity.send_replace(Validity {
-            until_ms: Some(far),
+            until: Some(far),
             epoch: 2,
         });
         assert_eq!(closed(&mut one).await, (1012, "node lost its lease".into()));
@@ -405,7 +405,7 @@ mod tests {
         // the next lapse.
         let mut two = opened(&sockets, "two");
         validity.send_replace(Validity {
-            until_ms: None,
+            until: None,
             epoch: 3,
         });
         assert_eq!(closed(&mut two).await.0, 1012);
@@ -416,7 +416,7 @@ mod tests {
         let sockets = Arc::new(Sockets::default());
         let mut one = opened(&sockets, "one");
         let (_validity, changes) = tokio::sync::watch::channel(Validity {
-            until_ms: Some(now_ms() + 200),
+            until: Some(crate::cluster::now().plus(200)),
             epoch: 1,
         });
         tokio::spawn(close_sockets_at_lapse(Arc::downgrade(&sockets), changes));

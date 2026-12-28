@@ -2,7 +2,8 @@
 //! 0007, amendment of 2026-12-24), under madsim: the real planner and the
 //! real rule for what an early object may stand in for
 //! (`wasmkeep_cluster::early_reads`), over a bucket whose requests take a
-//! while and whose uploads may land long after their owner died.
+//! while and whose uploads may land long after their owner died. The early listing
+//! is the server's: the snapshots, then the segments from the newest of them on.
 //!
 //! One actor. Its owner uploads a segment per event, snapshots now and then
 //! and collects what the snapshot covers. A survivor suspects it, lists,
@@ -39,6 +40,7 @@ use std::time::Duration;
 use madsim::runtime::Runtime;
 use madsim::time::sleep;
 use wasmkeep_cluster::early_reads::{EarlyObjects, Shown};
+use wasmkeep_cluster::listing::likely_start;
 use wasmkeep_cluster::replication::{
     EMPTY, Listing, Plan, Segment, SegmentId, plan_restore, segment_key, snapshot_key,
 };
@@ -278,8 +280,18 @@ fn simulate(seed: u64, variant: Variant) -> Outcome {
         // Now and then it is cut short.
         let most = if rng.chance(30) { rng.below(8) } else { 1_000 };
         let reading = madsim::task::spawn_local(async move {
-            let listed = reader.list().await;
-            let plan = plan_of(&listed);
+            // As the server guesses what the restore will need: the snapshots, and
+            // then what follows the newest.
+            let mut listed = reader.list().await;
+            listed.retain(|key, _| key.starts_with("snapshot/"));
+            let snapshots: Vec<&str> = listed.keys().map(String::as_str).collect();
+            let from = likely_start(&snapshots).unwrap_or_default();
+            let after = reader.list().await.into_iter();
+            listed.extend(after.filter(|(key, _)| key.starts_with("wal/") && *key > from));
+            // A snapshot that landed between the two may leave no chain: then nothing
+            // is read early.
+            let keys = Listing::from_keys(listed.keys().map(String::as_str));
+            let plan = plan_restore(&keys).unwrap_or_default();
             let mut early = EarlyObjects::new();
             let mut keys = keys_of(&plan, &listed);
             if !plan.segments.is_empty() {

@@ -332,7 +332,7 @@ of them).
 - **No transaction across databases**, nor with the caller's own SQLite:
   if the caller's event fails after a write, the write stays.
 - **Failover**: a database is one actor, unavailable while another node
-  takes it over: 15 to about 21 s after its node's last heartbeat
+  takes it over: 15 to about 16 s after its node's last heartbeat
   ([how](cluster.md#how-it-works)).
 
 ## Limits

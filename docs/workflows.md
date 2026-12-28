@@ -425,7 +425,7 @@ export default workflow.define(
 - **No list of instances**: an instance is found by its id. Keep a
   registry (a key-value prefix) if you need one.
 - **Failover**: an instance is unavailable until a peer frees its dead
-  node's actors (15 to about 21 s after that node's last write,
+  node's actors (15 to about 16 s after that node's last write,
   [how](cluster.md#how-it-works)) and its actor is restored, and its alarm
   fires late, as for any actor: 24 s at the median and 36 s at worst with
   nodes next to their bucket, over twelve hours

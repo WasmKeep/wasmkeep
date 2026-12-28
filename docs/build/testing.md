@@ -199,10 +199,11 @@ One that fails says where: `the node died after save 1 of 1 was in the bucket, o
 orders/main`. Allow some 3 s for each: an app that saves ten times in a test takes a minute.
 
 **A test has to save the same each time.** If it does not, it fails and says so, since a death
-that never came has tested nothing: no random number of requests, no alarm that may come or
-not. A class with `writes = "batched"` answers before it saves, and saves several answers at
-once: its saves are not where its answers are. Test such a class with `TestApp`, one death at a
-time. A class with `writes = "peer-held"` saves as a strict one does here: there is no second
+that never came has tested nothing: no random number of requests, no alarm that may come or not.
+Each actor has to save as often as before; in which order two actors save that work at once does
+not matter. A class with `writes = "batched"` answers before it saves, and saves several answers
+at once: its saves are not where its answers are. Test such a class with `TestApp`, one death at
+a time. A class with `writes = "peer-held"` saves as a strict one does here: there is no second
 node to hold its writes.
 
 [`examples/orders`](../../examples/orders) has both, and a third test that shows what the

@@ -36,6 +36,10 @@ impl wasmkeep_cluster::lease::Clock for Wall {
     fn now_ms(&self) -> u64 {
         now_ms()
     }
+
+    fn steady_ms(&self) -> u64 {
+        wasmkeep_cluster::lease::steady_ms()
+    }
 }
 
 /// What `wasmkeep cluster forget` may delete, once checked.
@@ -756,6 +760,30 @@ impl Report {
             .collect()
     }
 
+    /// The live nodes whose clock is further from the middle of all than the skew (the default
+    /// timings), each with how far.
+    fn clocks_off(&self) -> Vec<(&str, i64)> {
+        let skew = wasmkeep_server::LeaseConfig::default_safe().max_skew_ms();
+        // Several nodes of a process have one clock.
+        let mut said = std::collections::BTreeMap::new();
+        for n in self.live() {
+            if let Some(ms) = n.info.clock_ms {
+                let process = n.info.process.as_deref().unwrap_or(&n.info.id);
+                said.entry(process).or_insert((n.info.id.as_str(), ms));
+            }
+        }
+        let mut found = Vec::new();
+        for (process, (node, ms)) in &said {
+            let others = said.iter().filter(|(p, _)| *p != process);
+            let others: Vec<i64> = others.map(|(_, (_, ms))| *ms).collect();
+            let off = wasmkeep_cluster::clock_check::off_by(*ms, &others, skew).unwrap_or(0);
+            if off.unsigned_abs() > skew {
+                found.push((*node, off));
+            }
+        }
+        found
+    }
+
     /// What an operator should look at, one line each.
     pub(crate) fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -863,6 +891,7 @@ impl Report {
         for n in &self.nodes {
             out.extend(wasmkeep_cli::waiting::older_stores(&n.info));
         }
+        out.extend(self.nodes.iter().filter_map(certificate_ends));
         for id in &self.unfinished_forgets {
             out.push(format!(
                 "{id}: forget did not finish; run `wasmkeep cluster forget {id}` (no node \
@@ -889,6 +918,15 @@ impl Report {
                     with.join(", ")
                 ));
             }
+        }
+        for (node, off) in self.clocks_off() {
+            let how = if off < 0 { "behind" } else { "ahead of" };
+            out.push(format!(
+                "the clock of {node} is {} {how} the other nodes', more than the lease allows \
+                 for. Look at the time service of that machine (`timedatectl`, `chronyc \
+                 tracking`) and have it set the clock",
+                rough(off.unsigned_abs())
+            ));
         }
         // Beyond the skew nodes allow each other (the default timings).
         let skew = wasmkeep_server::LeaseConfig::default_safe().max_skew_ms();
@@ -1011,6 +1049,9 @@ impl Report {
                     "live": n.live,
                     "age_ms": n.age_ms,
                     "written_at_ms": n.info.written_at_ms,
+                    // How far its clock is ahead of the bucket's, as it says; null from a
+                    // version that does not, or until it was measured.
+                    "clock_ms": n.info.clock_ms,
                     "version": n.info.version,
                     "app": n.info.app,
                     "address": n.info.address,
@@ -1024,6 +1065,9 @@ impl Report {
                     // copies of its disk, by id.
                     "witness_older": n.info.witness_says.older.iter()
                         .map(|id| wasmkeep_cluster::witness::beat::hex(*id)).collect::<Vec<_>>(),
+                    // When the first certificate of its HTTPS port ends; null
+                    // without that port.
+                    "https_ends_at": n.info.https_ends,
                     // Line 9, while live; null otherwise, or from a
                     // version without it.
                     "state": n.state().map(DrainState::as_str),
@@ -1220,6 +1264,17 @@ impl Report {
                 ],
                 &rows,
             );
+        }
+        let clocks: Vec<String> = self
+            .live()
+            .map(|n| match n.info.clock_ms {
+                Some(ms) => format!("{} {:+.1} s", n.info.id, ms as f64 / 1_000.0),
+                // An older version, a bucket whose answers have no date, or just started.
+                None => format!("{} unknown", n.info.id),
+            })
+            .collect();
+        if !clocks.is_empty() {
+            let _ = writeln!(out, "clocks, against the bucket's: {}", clocks.join(", "));
         }
         // Node ids of one process (ADR 0038): grouped by the process their
         // heartbeats name.
@@ -1550,6 +1605,25 @@ pub(crate) fn table<const N: usize>(out: &mut String, header: [&str; N], rows: &
     }
 }
 
+/// What to say of a live node whose certificate for HTTPS ends within 14 days, or has: as of
+/// the node's own last heartbeat.
+fn certificate_ends(n: &Node) -> Option<String> {
+    let left = i128::from(n.info.https_ends?) - i128::from(n.info.written_at_ms / 1_000);
+    if !n.live || left >= 14 * 86_400 {
+        return None;
+    }
+    let when = if left <= 0 {
+        "has ended: clients refuse it".to_owned()
+    } else {
+        format!("ends in {} days", left / 86_400)
+    };
+    Some(format!(
+        "{}: a certificate of its HTTPS port {when}; renew it (the node takes the new files \
+         within 15 seconds, and its log says why if it does not)",
+        n.info.id
+    ))
+}
+
 /// A duration for a warning: whole hours, minutes or seconds.
 fn rough(ms: u64) -> String {
     match ms {
@@ -1579,6 +1653,10 @@ mod tests {
     impl Clock for At {
         fn now_ms(&self) -> u64 {
             self.0.load(Ordering::Relaxed)
+        }
+
+        fn steady_ms(&self) -> u64 {
+            self.now_ms()
         }
     }
 
@@ -1675,6 +1753,54 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// A certificate of a live node that ends soon, or has, is told with what to do.
+    #[test]
+    fn a_certificate_that_ends_is_shown() {
+        let day = 86_400;
+        let now = NOW / 1_000;
+        for (ends, says) in [
+            (Some(now + 14 * day), None),
+            (Some(now + 14 * day - 1), Some("ends in 13 days")),
+            (Some(now), Some("has ended")),
+            (Some(now - 1), Some("has ended")),
+            (None, None),
+        ] {
+            let m = Membership::new(
+                ObjectStoreBucket::new(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>, "demo"),
+                At(Arc::new(AtomicU64::new(NOW))),
+                "b",
+                "http://b:8080",
+                9_000,
+                1_000,
+            )
+            .unwrap()
+            .with_app("acme/shop");
+            let lease = wasmkeep_cluster::node_lease::NodeLeaseObject {
+                state: NodeState::Live,
+                instance: Some("i-b".into()),
+                written_at_ms: NOW,
+            };
+            let known = NodeInfo::decode(&lease.encode_with(&m.lease_payload()));
+            let info = NodeInfo {
+                https_ends: ends,
+                ..known.unwrap()
+            };
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            block_on(async {
+                let at = StorePath::from("demo/nodes/b");
+                let body = lease.encode_with(&info.payload());
+                store.put(&at, PutPayload::from(body)).await.unwrap();
+            });
+            let r = report(store);
+            let said = r.warnings().join("\n");
+            match says {
+                Some(says) => assert!(said.contains(says), "{said}"),
+                None => assert!(!said.contains("certificate"), "{said}"),
+            }
+            assert_eq!(r.to_json()["nodes"][0]["https_ends_at"], json!(ends));
+        }
     }
 
     /// ADR 0046: a node that set its witness store aside as an older copy says so
@@ -1891,6 +2017,58 @@ mod tests {
         assert!(text.contains("AWAY"), "{text}");
         assert!(text.contains("REBALANCE"), "{text}");
         assert!(text.contains("paused (f drains)"), "{text}");
+    }
+
+    /// A node whose clock is off from the others' is named, with how far and what to do;
+    /// that all are off from the bucket is nobody's fault.
+    #[test]
+    fn a_node_whose_clock_is_off_is_named() {
+        let warned = |clocks: &[(&str, Option<i64>)]| {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            block_on(async {
+                for (id, ms) in clocks {
+                    beat(&store, id, NOW, false, "acme/shop").await;
+                    let key = StorePath::from(format!("demo/nodes/{id}"));
+                    let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+                    let mut node = NodeInfo::decode(&body).unwrap();
+                    node.clock_ms = *ms;
+                    let body = wasmkeep_cluster::node_lease::NodeLeaseObject {
+                        state: NodeState::Live,
+                        instance: node.instance.clone(),
+                        written_at_ms: NOW,
+                    }
+                    .encode_with(&node.payload());
+                    store.put(&key, PutPayload::from(body)).await.unwrap();
+                }
+            });
+            let r = report(store);
+            let warnings = r.warnings().into_iter();
+            let of_clocks = warnings.filter(|w| w.starts_with("the clock of"));
+            (
+                of_clocks.collect::<Vec<_>>(),
+                r.to_json()["nodes"][0]["clock_ms"].clone(),
+                r.to_text(),
+            )
+        };
+        let clocks = [("a", Some(-8_000)), ("b", Some(100)), ("c", Some(-90))];
+        let (off, clock, text) = warned(&clocks);
+        assert_eq!((off.len(), clock), (1, json!(-8_000)), "{off:?}");
+        assert!(
+            off[0].contains("of a is 7 s behind") && off[0].contains("chronyc"),
+            "{off:?}"
+        );
+        assert!(
+            text.contains("clocks, against the bucket's: a -8.0 s, b +0.1 s, c -0.1 s\n"),
+            "{text}"
+        );
+        let (off, clock, text) = warned(&[("a", None), ("b", Some(9_000))]);
+        assert_eq!((off.len(), clock), (0, json!(null)), "{off:?}");
+        assert!(text.contains("a unknown, b +9.0 s"), "{text}");
+        assert!(
+            warned(&[("a", Some(9_000)), ("b", Some(9_300))])
+                .0
+                .is_empty()
+        );
     }
 
     /// A live node lease dated ahead of this clock by more than the allowed

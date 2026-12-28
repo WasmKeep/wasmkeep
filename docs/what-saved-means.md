@@ -27,14 +27,14 @@ SQLite without waiting for an fsync. `exec-durable` waits for local
 fsync. Losing the machine's storage still loses that copy; there is no
 other node to restore it from.
 
-**A node with a bucket:** this is cluster storage even if there is only
+**A strict class with a bucket:** this is cluster storage even if there is only
 one node. `exec-durable` returns success after the write reaches the
 bucket while the node still holds the actor. The bucket is the durable
 copy; the node does not also fsync the write locally. Recovery checks
 local state against the bucket and restores it when needed. Restart on
 the same bucket and prefix. See [Replication](cluster.md#replication).
 
-A cluster's plain `exec` returns after the local commit. At the end of
+In strict mode, plain `exec` returns after the local commit. At the end of
 the event, the host uploads its committed changes and waits before
 starting the actor's next event. An HTTP response or a socket message
 can leave before that upload. Neither a successful plain call nor a
@@ -43,88 +43,84 @@ writes does not remove today's wait between writing events.
 
 ## Save before answering
 
-These are helper functions called inside an actor event, after schema
-initialization. The example uses a saved document and a replaceable
-draft. Run each schema statement in its own storage call:
+Suppose each new entry in a ledger gets a number. A caller sends a list
+of entry IDs. Check the whole list before writing. Keep the IDs unique
+within the list. Store each ID with its number in the same row.
+
+Both examples use this table and this statement, called `INSERT` in the
+code. Bind the entry ID to `?`. A repeat keeps its original number.
 
 ```sql
-CREATE TABLE documents (id TEXT PRIMARY KEY, body TEXT NOT NULL);
-CREATE TABLE drafts (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE ops (seq INTEGER NOT NULL UNIQUE, id TEXT NOT NULL UNIQUE);
+
+INSERT INTO ops (seq, id)
+SELECT COALESCE(MAX(seq), 0) + 1, ? FROM ops WHERE true
+ON CONFLICT (id) DO UPDATE SET seq = seq;
 ```
 
-Rust uses `wasmkeep_sdk::storage`, `exec_durable` and a parameter slice:
+**Rust.** Use `params` and `storage` from `wasmkeep_sdk`.
 
 ```rust
-use wasmkeep_sdk::{SqlError, params, storage};
-
-// Losing this draft is acceptable to this application.
-fn keep_draft(id: &str, body: &str) -> Result<u64, SqlError> {
-    storage::exec(
-        "INSERT INTO drafts (id, body) VALUES (?1, ?2) \
-         ON CONFLICT(id) DO UPDATE SET body = excluded.body",
-        &params![id, body],
-    )
-}
-
-// Return "saved" to the client only after this returns Ok.
-fn save_document(id: &str, body: &str) -> Result<(), SqlError> {
+fn save_batch(ids: &[&str]) -> Result<(), storage::SqlError> {
     storage::exec("BEGIN", &[])?;
-    let result = (|| -> Result<(), SqlError> {
-        storage::exec(
-            "INSERT INTO documents (id, body) VALUES (?1, ?2) \
-             ON CONFLICT(id) DO UPDATE SET body = excluded.body",
-            &params![id, body],
-        )?;
-        storage::exec("DELETE FROM drafts WHERE id = ?1", &params![id])?;
-        storage::exec_durable("COMMIT", &[])?;
-        Ok(())
-    })();
-    if result.is_err() {
-        // Cleanup only: a failed durable commit may already have committed.
-        let _ = storage::exec("ROLLBACK", &[]);
+    for &id in ids {
+        if let Err(error) = storage::exec(INSERT, &params![id]) {
+            let _ = storage::exec("ROLLBACK", &[]);
+            return Err(error);
+        }
     }
-    result
+    storage::exec_durable("COMMIT", &[])?;
+    Ok(())
 }
 ```
 
-TypeScript uses `storage.execDurable` and separate parameter arguments.
-These SDK calls are synchronous; there is no `await`:
+This is the [ledger guest](../bench/ledger/src/lib.rs). Its Cargo test
+checks the input limits. The [local run](../bench/hot.py) loads the
+compiled Wasm and checks the numbers after a retry in reverse order.
+It also checks a list with both old and new IDs.
+
+**TypeScript.** Import `storage` from `@wasmkeep/sdk`. The calls are
+synchronous.
 
 ```ts
-import { storage } from "@wasmkeep/sdk";
-
-function keepDraft(id: string, body: string): number {
-  return storage.exec(
-    "INSERT INTO drafts (id, body) VALUES (?1, ?2) " +
-      "ON CONFLICT(id) DO UPDATE SET body = excluded.body",
-    id, body,
-  );
-}
-
-// Return "saved" only if this returns without throwing.
-function saveDocument(id: string, body: string): void {
+function saveBatch(ids: string[]): void {
   storage.exec("BEGIN");
   try {
-    storage.exec(
-      "INSERT INTO documents (id, body) VALUES (?1, ?2) " +
-        "ON CONFLICT(id) DO UPDATE SET body = excluded.body",
-      id, body,
-    );
-    storage.exec("DELETE FROM drafts WHERE id = ?1", id);
+    for (const id of ids) storage.exec(INSERT, id);
     storage.execDurable("COMMIT");
   } catch (error) {
-    // Cleanup cannot undo a commit whose upload or fsync failed.
-    try { storage.exec("ROLLBACK"); } catch { /* keep the original error */ }
+    try { storage.exec("ROLLBACK"); } catch { /* may have committed */ }
     throw error;
   }
 }
 ```
 
-For a single statement, use `storage::exec_durable(sql, &params![...])`
-or `storage.execDurable(sql, ...params)` directly. Inside an open
-transaction, the durable call accepts only `COMMIT` or `END`; it refuses
-other statements before running them. Keep the entire transaction in
-the same event. Validate and authorize inputs before these helpers.
+Run `npm test -- ledger-batch` in `sdks/typescript`. It compiles the
+[example](../sdks/typescript/test/ledger-batch.test.ts) and runs it
+against SQLite. The test counts durable calls. It checks a retry and a
+failure partway through a list. It does not test a bucket.
+
+Keep the transaction in one event. Use plain `exec` for the changes.
+Inside a transaction only `COMMIT` or `END` can use the durable call.
+On a statement error, roll back and fail the list. A rollback cannot undo
+a commit that already took effect.
+
+Only after success, look up each number by ID and answer the whole list.
+Wait even before sending HTTP headers or a socket message that implies
+success. The answer covers every entry through that commit. It says
+nothing about later changes or calls to other services. A plain commit
+followed by a flush can make earlier commits durable. It cannot turn
+separate commits into one transaction.
+
+The names in the [API reference](reference/api.md#exec-durable) for the
+same final call are below. Pass `COMMIT` as the SQL with no parameters.
+
+| Language | Durable call |
+| --- | --- |
+| Python | `storage.exec_durable` |
+| Go | `wasmkeep.ExecDurable` |
+| C | `wk_exec_durable` |
+| Zig | `wk.execDurable` |
 
 ## Locate the failure
 
@@ -187,18 +183,18 @@ attempt and keep it for retries:
 1. Route every attempt to the same actor. Scope the key to the caller
    and operation so unrelated requests cannot collide.
 2. In a transaction, look up that key. If it exists, verify that the
-   request payload matches and return the recorded result; reject reuse
-   for different work.
+   same input came with it. Reject reuse for different work. Keep the
+   recorded result for the reply. Wait for durability even on a retry.
 3. Otherwise apply the changes and store the key, a payload fingerprint
    and the result in that same transaction. Make its commit durable
    before answering or sending effects based on it.
 4. Keep the record for the application's retry lifetime. Deleting it
    allows an old request to run again.
 
-The save helpers above show atomic storage, not a complete retry
-protocol: an old save retried after a newer edit could overwrite it.
-Add the operation record, and an expected document version when the
-application needs to reject stale edits.
+In the ledger above, the ID is the entire input. The number is the
+result. If the reply goes missing, send the same IDs again. A new ID
+would add a new entry. For an edit, also check the content and the
+expected version. An old retry must not overwrite a newer edit.
 
 A local deduplication record does not make outbound HTTP atomic with
 SQLite. For an external effect, durably record pending work, send it

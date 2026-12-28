@@ -3947,6 +3947,7 @@ dependencies = [
  "hyper-util",
  "object_store",
  "parquet",
+ "rcgen",
  "reqwest",
  "ring",
  "rusqlite",
@@ -3979,6 +3980,7 @@ version = "0.25.0"
 dependencies = [
  "futures-util",
  "object_store",
+ "rustix",
  "thiserror",
  "tokio",
 ]
@@ -4052,6 +4054,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "object_store",

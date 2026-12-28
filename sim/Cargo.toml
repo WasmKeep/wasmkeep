@@ -12,6 +12,10 @@ publish.workspace = true
 [dependencies]
 wasmkeep-cluster = { path = "../crates/wasmkeep-cluster", default-features = false }
 
+# The library asks it which machine is running, for that machine's steady clock.
+[target.'cfg(madsim)'.dependencies]
+madsim = "=0.2.34"
+
 [dev-dependencies]
 madsim = "=0.2.34"
 

@@ -52,9 +52,15 @@ impl NodeValidity {
         *self.0.borrow()
     }
 
-    /// Until when the lease is valid (ms, this node's clock).
+    /// For how long the lease is valid yet (ms), by the clock that ends it first.
+    pub(crate) fn left_ms(&self) -> u64 {
+        self.get().left_ms(now())
+    }
+
+    /// Until when the lease is valid (ms, this node's wall clock).
+    #[cfg(test)]
     pub(crate) fn until(&self) -> Option<u64> {
-        self.get().until_ms
+        self.get().until.map(|until| until.wall_ms)
     }
 
     /// The current epoch: a hold acquired now records it.
@@ -64,20 +70,20 @@ impl NodeValidity {
 
     /// Whether the lease is valid now.
     pub(crate) fn valid(&self) -> bool {
-        self.get().valid(now_ms())
+        self.get().valid(now())
     }
 
     /// Whether a hold acquired in `epoch` may act now.
     pub(crate) fn valid_in(&self, epoch: u64) -> bool {
-        self.get().valid_in(epoch, now_ms())
+        self.get().valid_in(epoch, now())
     }
 
     /// Records a lease write's outcome ([`Validity::publish`]); `true` if
     /// the lease had run out since, and every hold must end.
-    pub(crate) fn publish(&self, until_ms: Option<u64>) -> bool {
-        let now = now_ms();
+    pub(crate) fn publish(&self, until: Option<Until>) -> bool {
+        let now = now();
         let mut lapsed = false;
-        self.0.send_modify(|v| lapsed = v.publish(until_ms, now));
+        self.0.send_modify(|v| lapsed = v.publish(until, now));
         lapsed
     }
 
@@ -100,7 +106,7 @@ impl NodeValidity {
         let mut request = std::pin::pin!(request);
         loop {
             // Marked seen before the check, as in `LeaseHold::expiry`.
-            let until = changes.borrow_and_update().until_ms.unwrap_or(0);
+            let left = changes.borrow_and_update().left_ms(now());
             if !self.valid_in(epoch) {
                 return None;
             }
@@ -115,7 +121,7 @@ impl NodeValidity {
             });
             tokio::select! {
                 done = going => return done,
-                () = tokio::time::sleep(Duration::from_millis(until.saturating_sub(now_ms()))) => {}
+                () = tokio::time::sleep(Duration::from_millis(left)) => {}
                 changed = changes.changed() => {
                     if changed.is_err() {
                         return None;
@@ -133,7 +139,12 @@ impl NodeValidity {
     /// Sets the validity directly (tests).
     #[cfg(test)]
     pub(crate) fn set_until(&self, until_ms: Option<u64>) {
-        self.0.send_modify(|v| v.until_ms = until_ms);
+        let now = now();
+        let until = until_ms.map(|wall_ms| Until {
+            wall_ms,
+            steady_ms: (now.steady_ms.saturating_add(wall_ms)).saturating_sub(now.wall_ms),
+        });
+        self.0.send_modify(|v| v.until = until);
     }
 
     /// Moves the epoch alone (tests).
@@ -957,6 +968,9 @@ impl LeaseHold {
             Ok(hold) => {
                 if let Some(previous) = &hold.previous {
                     crate::metrics::inc(&crate::metrics::METRICS.failovers);
+                    if let Some(written_at) = hold.died_at_ms {
+                        cluster.takeover_step(crate::metrics::TakeoverStep::Taken, written_at);
+                    }
                     tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), from = %previous, generation = hold.generation, "took over an actor whose node stopped");
                 }
                 let generation = hold.generation;
@@ -1137,11 +1151,10 @@ impl LeaseHold {
             loop {
                 // Marked seen before the check: a change landing after it
                 // wakes the wait below at once, never a renewal later.
-                let until = changes.borrow_and_update().until_ms.unwrap_or(0);
+                let left = changes.borrow_and_update().left_ms(now());
                 if !view.is_valid() {
                     return;
                 }
-                let left = until.saturating_sub(now_ms());
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_millis(left)) => {}
                     changed = changes.changed() => {
@@ -2585,13 +2598,14 @@ impl LeaseView {
     #[cfg(test)]
     pub(crate) fn always_valid(generation: u64) -> Self {
         let validity = NodeValidity::new();
-        let _ = validity.publish(Some(u64::MAX));
+        let _ = validity.publish(Some(now().plus(u64::MAX)));
         Self {
             cell: Arc::new(Mutex::new(Some(Hold {
                 key: "owners/test".into(),
                 generation,
                 version: wasmkeep_cluster::lease::Version(String::new()),
                 previous: None,
+                died_at_ms: None,
                 // Verified at the explicit pre-history position.
                 head: wasmkeep_cluster::hold_cell::HoldHead {
                     acknowledged: Some(wasmkeep_cluster::recorded_head::Position::Empty),
@@ -2861,7 +2875,7 @@ mod pending_tests {
             key: "owners/x".into(),
             generation: 1,
             before: None,
-            until_ms: 0,
+            until_steady_ms: 0,
         });
         let mut entries = pending.entries.lock().unwrap();
         let asked = std::thread::spawn({
@@ -2887,7 +2901,7 @@ mod pending_tests {
             key: "owners/x".into(),
             generation: 1,
             before: None,
-            until_ms: 0,
+            until_steady_ms: 0,
         });
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let passes = std::thread::spawn({

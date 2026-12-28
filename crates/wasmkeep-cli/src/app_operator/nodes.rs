@@ -419,6 +419,7 @@ mod tests {
                 can_witness: false,
                 can_wasi3: false,
                 can_run_jobs: false,
+                clock_ms: None,
                 can_load_moves: false,
                 can_sealed_state: false,
                 sealed_state: None,

@@ -1,6 +1,6 @@
 //! Bucket-gated variants use an isolated prefix through a real S3 API.
 use super::*;
-use futures_util::{FutureExt, TryStreamExt};
+use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 
 pub(super) async fn run(name: &str, test: impl AsyncFnOnce(Arc<dyn ObjectStore>)) {
@@ -30,9 +30,10 @@ pub(super) async fn run_at(
     let result = std::panic::AssertUnwindSafe(test(store.clone(), s3, prefix))
         .catch_unwind()
         .await;
-    for meta in store.list(None).try_collect::<Vec<_>>().await.unwrap() {
-        store.delete(&meta.location).await.unwrap();
-    }
+    let left = store.list(None).try_collect::<Vec<_>>().await.unwrap();
+    let deletes = left.iter().map(|meta| store.delete(&meta.location));
+    let deletes = futures_util::stream::iter(deletes).buffer_unordered(64);
+    deletes.try_collect::<()>().await.unwrap();
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }

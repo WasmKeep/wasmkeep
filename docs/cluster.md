@@ -113,8 +113,9 @@ status`, `cluster verify`, draining, moving and deleting) and
   default), and once 15 s (the ttl plus a 5 s grace period) have passed
   since its last write, writes it **fenced**: no reader counts that node
   live any more, its actors are free, and the next request for one of
-  them starts it on another node (15 to about 21 s after the node's
-  last write). If its process was only cut off from the bucket, its next
+  them starts it on another node (mostly 15 to about 16 s after the
+  node's last write; 5 to 8 s more if the bucket does not answer the
+  fence, or if the peer had itself lost the bucket just before). If its process was only cut off from the bucket, its next
   write fails and it stops (a service manager restarts it). A node whose
   own lease runs out (the bucket unreachable for 8 s) drops every actor
   at once and takes them again, at new generations, once its lease is
@@ -178,8 +179,9 @@ status`, `cluster verify`, draining, moving and deleting) and
 
 ### When a node dies: what a caller sees
 
-Between a node's death and the takeover of its actors (15 to about 21 s
-after its last lease write, with the defaults), no node can run them. A
+Between a node's death and the takeover of its actors (mostly 15 to about
+16 s after its last lease write, with the defaults, and a second more for a
+request that was kept), no node can run them. A
 surviving node that gets a request for one of them does one of two
 things.
 
@@ -192,8 +194,8 @@ same moment as without the wait: nothing about leases changes, the wait
 only saves the caller the retries. A kept request asks for the actor up
 to a second after this node learns it is free (the requests kept for
 different actors are spread over that second), which is at its own fence
-of the dead node or, when another node wrote the fence, at its
-next read of the heartbeats (up to 3 s later). A request is kept when the node
+of the dead node or, when another node wrote the fence, when it finds
+that in place of its own (within about a second). A request is kept when the node
 has a reason to think the owner is gone or going:
 
 - the owner's heartbeat left this node's view (10 s after its last write)
@@ -275,9 +277,9 @@ What the wait does not cover, with the defaults:
   first of them timed out waits those 5 s for its 503, and one written
   into a connection that was already open gets a 504 after 30 s.
 - **A request that arrives in the first seconds can still get the 503.**
-  The takeover can come up to about 21 s after the node's last write,
-  the surviving node may learn of the fence a heartbeat period later, and
-  after a bucket outage the watch before a fence starts over: a request
+  The takeover comes about 16 s after the node's last write, but later
+  when the bucket answers slowly, and after a bucket outage the watch
+  before a fence starts over: a request
   kept from the very moment of the death can reach its 25 s and be
   answered 503 after waiting that long. One that arrives once the node
   left the view waits about 15 s at most.

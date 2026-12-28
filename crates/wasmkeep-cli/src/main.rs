@@ -23,6 +23,7 @@ mod deploy;
 mod dev;
 mod dev_project;
 mod diagnose;
+mod edge;
 mod jobs_cmd;
 mod map_cmd;
 mod map_operator;

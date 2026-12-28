@@ -30,7 +30,7 @@
 //! [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
 
 use crate::hold_cell::HoldHead;
-use crate::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
+use crate::lease::{Bucket, BucketError, Clock, LeaseConfig, Now, Until, Version};
 use crate::local_heads::Requirement;
 use crate::recorded_head::{OWNER_HEADER_V2, OWNER_HEADER_V3, RecordedHead, Tail};
 
@@ -1544,6 +1544,11 @@ pub struct NodeLease<B, C> {
     /// The version and `written_at` of the last acknowledged (or adopted)
     /// `live` write.
     last: Option<(Version, u64)>,
+    /// When that write was sent, by the steady clock.
+    last_steady_ms: u64,
+    /// The writes sent since that have no answer yet, or none that said they landed: their
+    /// `written_at`, and the steady clock then. One of them may be adopted.
+    sent: Vec<Now>,
     /// See [`NodeLease::adopted`].
     adopted: bool,
     /// Written after the three lease lines (see [`tail`]).
@@ -1566,6 +1571,8 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
             instance: instance.into(),
             config,
             last: None,
+            last_steady_ms: 0,
+            sent: Vec::new(),
             adopted: false,
             payload: Vec::new(),
         }
@@ -1596,6 +1603,46 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
         })
     }
 
+    /// The same by both clocks, the steady one counted from the send of the write.
+    pub fn valid_until(&self) -> Option<Until> {
+        let ttl = self.config.ttl_ms().saturating_sub(self.config.safety_ms());
+        let sent = self.last.as_ref().map(|(_, at)| Now {
+            wall_ms: *at,
+            steady_ms: self.last_steady_ms,
+        });
+        sent.map(|sent| sent.plus(ttl))
+    }
+
+    /// Takes `version` as the object's, by the write dated `at_ms`.
+    fn hold(&mut self, version: Version, at_ms: u64) {
+        // One that is not among those sent is not known: it lasts no longer than the one
+        // before it, by the steady clock.
+        let sent = self.sent.iter().find(|sent| sent.wall_ms == at_ms);
+        if let Some(sent) = sent {
+            self.last_steady_ms = sent.steady_ms;
+        }
+        self.sent.retain(|sent| sent.wall_ms > at_ms);
+        self.last = Some((version, at_ms));
+    }
+
+    /// The clocks as a write is sent, its date the wall clock's.
+    fn sends(&mut self) -> u64 {
+        // The steady one first: standing still in between makes the lease shorter.
+        let steady_ms = self.clock.steady_ms();
+        let wall_ms = self.clock.now_ms();
+        // A clock set back can give a second write the date of an earlier one. Which of the
+        // two landed cannot be told then, so the date counts from the first.
+        if self.sent.iter().any(|sent| sent.wall_ms == wall_ms) {
+            return wall_ms;
+        }
+        // A long outage: one that is older than these is not known if it is adopted.
+        if self.sent.len() >= 64 {
+            self.sent.remove(0);
+        }
+        self.sent.push(Now { wall_ms, steady_ms });
+        wall_ms
+    }
+
     /// The `written_at` of the last acknowledged (or adopted) `live` write,
     /// which its validity counts from; `None` before the first.
     pub fn written_at_ms(&self) -> Option<u64> {
@@ -1611,8 +1658,8 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
 
     /// Whether it may act as owner now.
     pub fn is_valid(&self) -> bool {
-        self.valid_until_ms()
-            .is_some_and(|until| self.clock.now_ms() < until)
+        self.valid_until()
+            .is_some_and(|until| until.is_ahead(self.clock.now()))
     }
 
     fn live(&self, sent: u64) -> Vec<u8> {
@@ -1628,7 +1675,7 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
     /// replace the one the check read last (`expected`). A lost reply is
     /// resolved by the re-read rule of [`NodeLease::renew`].
     pub async fn start(&mut self, expected: Option<&Version>) -> Result<(), NodeLeaseError> {
-        let sent = self.clock.now_ms();
+        let sent = self.sends();
         let written = match expected {
             None => self.bucket.create(&self.key, self.live(sent)).await,
             Some(v) => self.bucket.replace(&self.key, self.live(sent), v).await,
@@ -1641,7 +1688,7 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
         let Some((version, _)) = self.last.clone() else {
             return Err(NodeLeaseError::Lost(LostCause::NotHeld));
         };
-        let sent = self.clock.now_ms();
+        let sent = self.sends();
         let written = self
             .bucket
             .replace(&self.key, self.live(sent), &version)
@@ -1661,7 +1708,7 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
         self.adopted = false;
         match written {
             Ok(version) => {
-                self.last = Some((version, sent));
+                self.hold(version, sent);
                 Ok(())
             }
             Err(BucketError::Unavailable(e)) => Err(NodeLeaseError::Unavailable(e)),
@@ -1692,7 +1739,7 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
                             return Err(NodeLeaseError::NotNewer(found));
                         }
                         self.adopted = true;
-                        self.last = Some((version, o.written_at_ms));
+                        self.hold(version, o.written_at_ms);
                         Ok(())
                     }
                     _ => {
@@ -2209,6 +2256,7 @@ pub fn operator_clock_behind_ms(
 /// make that read. Times are this node's, in ms; only differences matter.
 #[derive(Debug, Clone)]
 pub struct FenceWatch {
+    /// By the steady clock, like every time here but a lease's own date.
     window_ms: u64,
     /// A lease's ttl plus grace: `fence` refuses an object younger than
     /// that, so the watch never reports one ready before.
@@ -2216,7 +2264,7 @@ pub struct FenceWatch {
     /// Since when this node's lease has been valid without a lapse.
     valid_since_ms: Option<u64>,
     /// The lease's validity as last told.
-    valid_until_ms: Option<u64>,
+    valid_until: Option<Until>,
     /// Per watched node: (instance, `written_at`, first seen at).
     watching: std::collections::HashMap<String, (String, u64, u64)>,
 }
@@ -2228,26 +2276,25 @@ impl FenceWatch {
             window_ms: (config.ttl_ms() / 3).saturating_add(attempt_timeout_ms),
             stale_ms: config.ttl_ms().saturating_add(config.grace_ms()),
             valid_since_ms: None,
-            valid_until_ms: None,
+            valid_until: None,
             watching: std::collections::HashMap::new(),
         }
     }
 
-    /// This node's own lease at `now_ms`: its [`NodeLease::valid_until_ms`],
-    /// on the same clock; call it on every tick. A lapse restarts the wait,
+    /// This node's own lease `now`: its [`NodeLease::valid_until`],
+    /// on the same clocks; call it on every tick. A lapse restarts the wait,
     /// including one that began and ended between two calls: a validity
     /// seen only once the previous one had run out counts as regained now
     /// (the acknowledgement may have come a little earlier; counting from
     /// now only waits longer).
-    pub fn own_lease(&mut self, valid_until_ms: Option<u64>, now_ms: u64) {
-        let valid = valid_until_ms.is_some_and(|until| now_ms < until);
-        let lapsed = self.valid_until_ms.is_none_or(|before| now_ms >= before);
-        if !valid {
+    pub fn own_lease(&mut self, valid_until: Option<Until>, now: Now) {
+        let ahead = |until: Option<Until>| until.is_some_and(|until| until.is_ahead(now));
+        if !ahead(valid_until) {
             self.valid_since_ms = None;
-        } else if lapsed || self.valid_since_ms.is_none() {
-            self.valid_since_ms = Some(now_ms);
+        } else if !ahead(self.valid_until) || self.valid_since_ms.is_none() {
+            self.valid_since_ms = Some(now.steady_ms);
         }
-        self.valid_until_ms = valid_until_ms;
+        self.valid_until = valid_until;
     }
 
     /// `node`'s object was seen `live`, naming `instance`, written at
@@ -2255,17 +2302,13 @@ impl FenceWatch {
     /// window, and older than ttl plus grace on this clock): the caller then
     /// calls [`fence`] with these values, and the watch of that node starts
     /// over whatever the outcome.
-    pub fn observe(&mut self, node: &str, instance: &str, written_at_ms: u64, now_ms: u64) -> bool {
+    pub fn observe(&mut self, node: &str, instance: &str, written_at_ms: u64, now: Now) -> bool {
         let Some(valid_since) = self.valid_since_ms else {
             return false;
         };
         match self.watching.get(node) {
             Some((i, at, since)) if i == instance && *at == written_at_ms => {
-                // Also past its written_at plus ttl and grace, as `fence`
-                // checks: before that an attempt only starts the watch over.
-                let ready = now_ms >= since.saturating_add(self.window_ms)
-                    && now_ms >= valid_since.saturating_add(self.window_ms)
-                    && now_ms > written_at_ms.saturating_add(self.stale_ms);
+                let ready = self.ripe_in(valid_since, written_at_ms, *since, now) == 0;
                 if ready {
                     self.watching.remove(node);
                 }
@@ -2274,11 +2317,82 @@ impl FenceWatch {
             _ => {
                 self.watching.insert(
                     node.to_owned(),
-                    (instance.to_owned(), written_at_ms, now_ms),
+                    (instance.to_owned(), written_at_ms, now.steady_ms),
                 );
                 false
             }
         }
+    }
+
+    /// How long from `now` until a node may be fenced whose object, written at
+    /// `written_at_ms`, was first seen at `since_ms`. Also past its written_at plus ttl and
+    /// grace, as `fence` checks: before that an attempt only starts the watch over. That
+    /// date is of another node, so the wall clock's; the watch itself is a time of this
+    /// one, and no clock set forward ends it.
+    fn ripe_in(&self, valid_since_ms: u64, written_at_ms: u64, since_ms: u64, now: Now) -> u64 {
+        let watched = since_ms.max(valid_since_ms).saturating_add(self.window_ms);
+        let stale = written_at_ms
+            .saturating_add(self.stale_ms)
+            .saturating_add(1);
+        let watched = watched.saturating_sub(now.steady_ms);
+        watched.max(stale.saturating_sub(now.wall_ms))
+    }
+
+    /// Whether the time after which a node is ripe is over for `turn_ms`: how long yet.
+    fn turn_in(&self, valid_since_ms: u64, seen: (u64, u64), turn_ms: u64, now: Now) -> u64 {
+        let (written_at_ms, since_ms) = seen;
+        let earlier = Now {
+            wall_ms: now.wall_ms.saturating_sub(turn_ms),
+            steady_ms: now.steady_ms.saturating_sub(turn_ms),
+        };
+        self.ripe_in(valid_since_ms, written_at_ms, since_ms, earlier)
+    }
+
+    /// How long until the first of the watched nodes may be fenced if none of them is seen again,
+    /// each `after` its own delay: then [`Self::take_ripe`] has it. Never later than
+    /// what a node seen from now on needs at least, so that a caller who asks again then
+    /// misses none. `None` while this node's own lease is not valid.
+    pub fn next_ripe_in(&self, now: Now, after: impl Fn(&str) -> u64) -> Option<u64> {
+        let valid_since = self.valid_since_ms?;
+        let watching = self.watching.iter();
+        let ripe = watching
+            .map(|(node, (_, at, since))| {
+                self.turn_in(valid_since, (*at, *since), after(node), now)
+            })
+            .min();
+        Some(ripe.unwrap_or(self.window_ms).min(self.window_ms))
+    }
+
+    /// The nodes that may be fenced `now`, each `after` its own delay, as they
+    /// were last seen: (id, instance, `written_at`). Not one of them was read at this
+    /// moment. [`fence`] reads it, and leaves one alone that wrote since; so this asks
+    /// for no read of its own, and is no weaker than [`Self::observe`], after which the
+    /// same read follows. The watch of each starts over, whatever the outcome.
+    pub fn take_ripe(
+        &mut self,
+        now: Now,
+        after: impl Fn(&str) -> u64,
+    ) -> Vec<(String, String, u64)> {
+        let Some(valid_since) = self.valid_since_ms else {
+            return Vec::new();
+        };
+        let ripe = |node: &str, at: u64, since: u64| {
+            self.turn_in(valid_since, (at, since), after(node), now) == 0
+        };
+        let watching = self.watching.iter();
+        let due: Vec<_> = watching
+            .filter(|(node, (_, at, since))| ripe(node, *at, *since))
+            .map(|(node, (instance, at, _))| (node.clone(), instance.clone(), *at))
+            .collect();
+        for (node, ..) in &due {
+            self.watching.remove(node);
+        }
+        due
+    }
+
+    /// How many nodes are watched.
+    pub fn watched(&self) -> usize {
+        self.watching.len()
     }
 
     /// Stops watching `node` (its object is no longer live, or gone).
@@ -2290,6 +2404,21 @@ impl FenceWatch {
     pub fn retain(&mut self, listed: impl Fn(&str) -> bool) {
         self.watching.retain(|node, _| listed(node));
     }
+}
+
+/// How long `me` waits once `node` may be fenced, among `watched` nodes: another time for
+/// each of the two, up to 50 ms for each node watched and a second at most. Every
+/// survivor of a dead node asks for its lease at that moment, and a survivor of a whole
+/// rack asks for each of its nodes: so they do not all ask at once, and the one that comes
+/// first has fenced it by the time most others read it.
+pub fn fence_turn_ms(me: &str, node: &str, watched: usize) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (me, node).hash(&mut hasher);
+    let most = u64::try_from(watched)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(50);
+    hasher.finish() % most.clamp(1, 1_000)
 }
 
 /// The header of the marker that replaced an actor's per-actor lease
@@ -2486,6 +2615,9 @@ pub struct Hold {
     /// failover: that node's process was fenced, released, or replaced),
     /// if another node.
     pub previous: Option<String>,
+    /// When that node wrote its lease last, if it was fenced: it died, and its actors
+    /// were free a lease and its grace later.
+    pub died_at_ms: Option<u64>,
     /// Its acknowledged head (ADR 0035, section 2), kept in the hold cell
     /// and frozen when the hold ends: what its release, park or pending
     /// release carries. Unverified at acquisition.
@@ -2944,10 +3076,12 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         self
     }
 
-    /// Until when (this node's clock, ms) an unresolved acquire made now
+    /// Until when (this node's steady clock, ms) an unresolved acquire made now
     /// waits for a record that has not changed.
-    pub fn unresolved_until_ms(&self) -> u64 {
-        self.clock.now_ms().saturating_add(self.unresolved_wait_ms)
+    pub fn unresolved_until_steady_ms(&self) -> u64 {
+        self.clock
+            .steady_ms()
+            .saturating_add(self.unresolved_wait_ms)
     }
 
     /// This node's id.
@@ -2960,9 +3094,9 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         &self.instance
     }
 
-    /// This node's clock (ms).
-    pub fn now_ms(&self) -> u64 {
-        self.clock.now_ms()
+    /// This node's steady clock (ms).
+    pub fn steady_ms(&self) -> u64 {
+        self.clock.steady_ms()
     }
 
     /// Whether this app writes the recorded-head format, as its setting
@@ -2989,7 +3123,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// until it is read again, so an "open" never goes stale unbounded.
     pub fn set_witness_format(&self, open: bool) {
         self.witness_format_at
-            .store(self.clock.now_ms(), std::sync::atomic::Ordering::SeqCst);
+            .store(self.clock.steady_ms(), std::sync::atomic::Ordering::SeqCst);
         self.witness_format
             .store(open, std::sync::atomic::Ordering::SeqCst);
     }
@@ -3014,7 +3148,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         let at = self
             .witness_format_at
             .load(std::sync::atomic::Ordering::SeqCst);
-        let fresh = self.clock.now_ms().saturating_sub(at) < WITNESS_FORMAT_TTL_MS;
+        let fresh = self.clock.steady_ms().saturating_sub(at) < WITNESS_FORMAT_TTL_MS;
         #[cfg(madsim)]
         let fresh = fresh || self.fault == OwnersFault::FormatNeverStale;
         open && fresh
@@ -3194,6 +3328,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             generation: attempted.generation,
             version,
             previous,
+            died_at_ms: None,
             head: HoldHead {
                 acknowledged: None,
                 inherited,
@@ -3320,6 +3455,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             .await
             .map_err(|_| AcquireError::Unavailable)?;
         let mut previous = None;
+        let mut died_at_ms = None;
         let inherited;
         let attempted;
         let (generation, before, written) = match read {
@@ -3359,6 +3495,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                     }
                     if node != &self.node {
                         previous = Some(node.clone());
+                        let fenced = obj.filter(|o| o.state == NodeState::Fenced);
+                        died_at_ms = fenced.map(|o| o.written_at_ms);
                     }
                 }
                 let generation = record
@@ -3399,7 +3537,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             Err(_) => self.read_back(key, &attempted, before, own).await?,
         };
         debug_assert_eq!(attempted.generation, generation);
-        Ok(self.hold_of(key, version, previous, inherited, &attempted))
+        let hold = self.hold_of(key, version, previous, inherited, &attempted);
+        Ok(Hold { died_at_ms, ..hold })
     }
 
     /// Acquires the record at `key` for an idle expiry ([ADR 0028],
@@ -4041,6 +4180,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                         generation,
                         version,
                         previous: None,
+                        died_at_ms: None,
                         head: HoldHead {
                             acknowledged: None,
                             inherited: Requirement::of_record(&r),
@@ -4072,6 +4212,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                         generation,
                         version,
                         previous: None,
+                        died_at_ms: None,
                         head: Default::default(),
                     };
                     self.release(&hold).await
