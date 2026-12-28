@@ -401,6 +401,7 @@ mod tests {
             generation,
             version: crate::lease::Version(format!("v{generation}")),
             previous: None,
+            died_at_ms: None,
             head: Default::default(),
         }
     }

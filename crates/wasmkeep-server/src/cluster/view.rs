@@ -2086,6 +2086,7 @@ impl Cluster {
         match outcome {
             Fence::Fenced => {
                 crate::metrics::inc(&crate::metrics::METRICS.node_fences);
+                self.takeover_step(crate::metrics::TakeoverStep::Fenced, written_at);
                 tracing::warn!(
                     node = %node,
                     written_at_ms = written_at,
@@ -2101,6 +2102,17 @@ impl Cluster {
                 tracing::warn!(node = %node, "fencing a stale node failed; watching it again");
             }
         }
+    }
+
+    /// This node did `step` of a takeover from a node whose last lease write was dated
+    /// `written_at_ms`.
+    pub(super) fn takeover_step(&self, step: crate::metrics::TakeoverStep, written_at_ms: u64) {
+        let lease = &self.lease_config;
+        let free = written_at_ms
+            .saturating_add(lease.ttl_ms())
+            .saturating_add(lease.grace_ms());
+        let after = Duration::from_millis(now_ms().saturating_sub(free));
+        crate::metrics::takeover_step(step, after);
     }
 
     /// Logs, at most once a minute, other nodes' live leases dated ahead

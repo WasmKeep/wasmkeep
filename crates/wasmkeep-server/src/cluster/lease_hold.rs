@@ -957,6 +957,9 @@ impl LeaseHold {
             Ok(hold) => {
                 if let Some(previous) = &hold.previous {
                     crate::metrics::inc(&crate::metrics::METRICS.failovers);
+                    if let Some(written_at) = hold.died_at_ms {
+                        cluster.takeover_step(crate::metrics::TakeoverStep::Taken, written_at);
+                    }
                     tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), from = %previous, generation = hold.generation, "took over an actor whose node stopped");
                 }
                 let generation = hold.generation;
@@ -2592,6 +2595,7 @@ impl LeaseView {
                 generation,
                 version: wasmkeep_cluster::lease::Version(String::new()),
                 previous: None,
+                died_at_ms: None,
                 // Verified at the explicit pre-history position.
                 head: wasmkeep_cluster::hold_cell::HoldHead {
                     acknowledged: Some(wasmkeep_cluster::recorded_head::Position::Empty),

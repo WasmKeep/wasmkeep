@@ -407,6 +407,7 @@ mod tests {
             generation: 1,
             version: wasmkeep_cluster::lease::Version("v".into()),
             previous: None,
+            died_at_ms: None,
             head,
         }
     }

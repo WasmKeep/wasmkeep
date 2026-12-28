@@ -2486,6 +2486,9 @@ pub struct Hold {
     /// failover: that node's process was fenced, released, or replaced),
     /// if another node.
     pub previous: Option<String>,
+    /// When that node wrote its lease last, if it was fenced: it died, and its actors
+    /// were free a lease and its grace later.
+    pub died_at_ms: Option<u64>,
     /// Its acknowledged head (ADR 0035, section 2), kept in the hold cell
     /// and frozen when the hold ends: what its release, park or pending
     /// release carries. Unverified at acquisition.
@@ -3194,6 +3197,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             generation: attempted.generation,
             version,
             previous,
+            died_at_ms: None,
             head: HoldHead {
                 acknowledged: None,
                 inherited,
@@ -3320,6 +3324,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             .await
             .map_err(|_| AcquireError::Unavailable)?;
         let mut previous = None;
+        let mut died_at_ms = None;
         let inherited;
         let attempted;
         let (generation, before, written) = match read {
@@ -3359,6 +3364,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                     }
                     if node != &self.node {
                         previous = Some(node.clone());
+                        let fenced = obj.filter(|o| o.state == NodeState::Fenced);
+                        died_at_ms = fenced.map(|o| o.written_at_ms);
                     }
                 }
                 let generation = record
@@ -3399,7 +3406,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             Err(_) => self.read_back(key, &attempted, before, own).await?,
         };
         debug_assert_eq!(attempted.generation, generation);
-        Ok(self.hold_of(key, version, previous, inherited, &attempted))
+        let hold = self.hold_of(key, version, previous, inherited, &attempted);
+        Ok(Hold { died_at_ms, ..hold })
     }
 
     /// Acquires the record at `key` for an idle expiry ([ADR 0028],
@@ -4041,6 +4049,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                         generation,
                         version,
                         previous: None,
+                        died_at_ms: None,
                         head: HoldHead {
                             acknowledged: None,
                             inherited: Requirement::of_record(&r),
@@ -4072,6 +4081,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                         generation,
                         version,
                         previous: None,
+                        died_at_ms: None,
                         head: Default::default(),
                     };
                     self.release(&hold).await

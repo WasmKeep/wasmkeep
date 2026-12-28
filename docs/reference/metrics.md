@@ -185,6 +185,8 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_bucket_requests_total` | counter | `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`), `status` (`ok`, `not_found`, `precondition`, `error`), `family` (`nodes`, `control`, `formats`, `usage`, `apps`, `assets`, `wal`, `snapshot`, `history`, `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs`, `other`) | Requests to the bucket, by what the key holds. |
 | `wasmkeep_bucket_request_seconds` | histogram | `operation`, `status` | How long a bucket request took; a listing counts to its end or drop. |
 | `wasmkeep_restore_read_seconds` | histogram | none | One object a restore read from the bucket, resends included. |
+| `wasmkeep_restore_part_seconds` | histogram | `part` (`tail`, `list`, `read`, `whole`) | The parts of a restore: the tail its witness had, each listing of the history, its objects read and applied, and all of it. |
+| `wasmkeep_takeover_seconds` | histogram | `step` (`fenced`, `taken`) | How long after a dead node's actors were free this node had fenced it, and took each of them. |
 | `wasmkeep_early_objects_total` | counter | `outcome` (`read`, `used`, `dropped`) | Objects of an actor's history read while its node was suspected dead: each one read, then used by the restore on this node or dropped. |
 | `wasmkeep_restore_failures_total` | counter | none | Restores that failed or ran out of time; the next event restores again. |
 | `wasmkeep_snapshot_upload_failures_total` | counter | none | Snapshot uploads not acknowledged; a periodic one is tried again. |

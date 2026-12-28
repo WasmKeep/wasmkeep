@@ -845,6 +845,7 @@ async fn acquire_broken<B: Bucket, C: Clock>(
             generation,
             version,
             previous: None,
+            died_at_ms: None,
             head: Default::default(),
         })
         .map_err(|_| AcquireError::Unresolved {

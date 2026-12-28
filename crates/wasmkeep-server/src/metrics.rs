@@ -82,6 +82,11 @@ const WITNESS_BUCKETS: [f64; 16] = [
     0.25, 1.0, 5.0,
 ];
 
+/// For what a takeover is made of: from one request to a history of an hour.
+const TAKEOVER_BUCKETS: [f64; 13] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0,
+];
+
 /// The upper bounds, in seconds, of a [`Histogram`].
 pub(crate) trait Bounds {
     const SECONDS: &'static [f64];
@@ -99,6 +104,13 @@ impl Bounds for Standard {
 pub(crate) struct Wide;
 impl Bounds for Wide {
     const SECONDS: &'static [f64] = &WIDE_BUCKETS;
+}
+
+/// [`TAKEOVER_BUCKETS`].
+#[derive(Debug)]
+pub(crate) struct Takeover;
+impl Bounds for Takeover {
+    const SECONDS: &'static [f64] = &TAKEOVER_BUCKETS;
 }
 
 /// [`WITNESS_BUCKETS`].
@@ -630,6 +642,11 @@ pub(crate) struct Metrics {
     /// One object a restore read from the bucket (a segment or a
     /// snapshot), from its request to its last byte, resends included.
     pub(crate) restore_read_seconds: Histogram,
+    /// The parts of each restore ([`RESTORE_PARTS`]).
+    pub(crate) restore_part_seconds: [Histogram<Takeover>; RESTORE_PARTS.len()],
+    /// How long after a dead node's actors were free this node had fenced it, and
+    /// took each of them ([`TAKEOVER_STEPS`]).
+    pub(crate) takeover_seconds: [Histogram<Takeover>; TAKEOVER_STEPS.len()],
     /// Objects read before their actor was taken over, by `outcome`: `read`,
     /// then `used` by a restore or `dropped`.
     pub(crate) early_objects: Family<AtomicU64>,
@@ -2138,6 +2155,41 @@ pub(crate) enum WitnessAnswer {
 /// add, no lock.
 pub(crate) fn witness_answered(call: WitnessCall, answer: WitnessAnswer) {
     inc(&METRICS.witness_calls[call as usize][answer as usize]);
+}
+
+/// The parts of a restore: the tail its record carried, resolved with the witness;
+/// each listing of the history; the objects read and applied; and all of it, for one
+/// that succeeded.
+pub(crate) const RESTORE_PARTS: [&str; 4] = ["tail", "list", "read", "whole"];
+
+/// A part of a restore, indexing [`RESTORE_PARTS`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RestorePart {
+    Tail,
+    List,
+    Read,
+    Whole,
+}
+
+/// A restore spent the time since `started` on `part`.
+pub(crate) fn restore_part(part: RestorePart, started: std::time::Instant) {
+    METRICS.restore_part_seconds[part as usize].observe(started.elapsed());
+}
+
+/// The steps of a takeover from a node that died.
+pub(crate) const TAKEOVER_STEPS: [&str; 2] = ["fenced", "taken"];
+
+/// A step of a takeover, indexing [`TAKEOVER_STEPS`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TakeoverStep {
+    Fenced,
+    Taken,
+}
+
+/// `step` was done `after` the dead node's actors were free: a lease and its grace
+/// after that node's last lease write.
+pub(crate) fn takeover_step(step: TakeoverStep, after: Duration) {
+    METRICS.takeover_seconds[step as usize].observe(after);
 }
 
 /// A witness call this node made was answered after `elapsed`.

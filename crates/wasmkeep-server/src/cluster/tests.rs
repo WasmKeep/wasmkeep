@@ -10637,6 +10637,7 @@ async fn an_earlier_holds_release_leaves_a_later_holds_notes() {
         generation,
         version: Version(format!("v{generation}")),
         previous: None,
+        died_at_ms: None,
         head: HoldHead {
             acknowledged,
             ..HoldHead::default()
