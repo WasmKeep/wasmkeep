@@ -294,7 +294,9 @@ fn runtime_in(
 
 /// Its lease is valid from now on, as after a write of it.
 fn begins(cluster: &Cluster) {
-    let _ = cluster.validity.publish(Some(now_ms() + 60_000));
+    let _ = cluster
+        .validity
+        .publish(Some(crate::cluster::now().plus(60_000)));
     let since = (cluster.validity.epoch(), std::time::Instant::now());
     *cluster.lease_since.lock().unwrap() = Some(since);
 }

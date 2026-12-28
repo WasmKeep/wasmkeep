@@ -2027,13 +2027,13 @@ impl Cluster {
     /// as last read is neither seen again nor forgotten. No bucket
     /// request.
     pub(super) fn fences_due(&self, all: &[NodeInfo], read: &[String]) -> Vec<FenceDue> {
-        let now = now_ms();
+        let now = now();
         // One read: the validity the watch counts from and the epoch each
         // fence is checked against are the same.
         let validity = self.validity.get();
         {
             let mut watch = self.fence_watch.lock().unwrap_or_else(|p| p.into_inner());
-            watch.own_lease(validity.until_ms, now);
+            watch.own_lease(validity.until, now);
             watch.retain(|node| all.iter().any(|n| n.id == node));
             let mut due = Vec::new();
             for n in all
@@ -2060,12 +2060,11 @@ impl Cluster {
 
     /// How long until [`Self::fences_ripe`] is worth asking.
     fn next_ripe_in(&self) -> Duration {
-        let now = now_ms();
+        let now = now();
         let watch = self.fence_watch.lock().unwrap_or_else(|p| p.into_inner());
         let turn = |node: &str| fence_turn_ms(&self.node_id, node, watch.watched());
         // Without a valid lease there is nothing to wait for but the lease.
-        let next = watch.next_ripe_ms(now, turn);
-        let wait = next.map_or(1_000, |at| at.saturating_sub(now));
+        let wait = watch.next_ripe_in(now, turn).unwrap_or(1_000);
         // At once is after the round that found it due and took it up already.
         Duration::from_millis(wait.clamp(1, 1_000))
     }
@@ -2074,10 +2073,10 @@ impl Cluster {
     /// enough: due for a fence by this node's clock, between two listings. No bucket
     /// request: the fence's own read tells whether the node wrote meanwhile.
     fn fences_ripe(&self) -> Vec<FenceDue> {
-        let now = now_ms();
+        let now = now();
         let validity = self.validity.get();
         let mut watch = self.fence_watch.lock().unwrap_or_else(|p| p.into_inner());
-        watch.own_lease(validity.until_ms, now);
+        watch.own_lease(validity.until, now);
         let watched = watch.watched();
         let turn = |node: &str| fence_turn_ms(&self.node_id, node, watched);
         let ripe = watch.take_ripe(now, turn).into_iter();
@@ -2113,11 +2112,7 @@ impl Cluster {
                     self.failover.nudge(&due.node);
                     return;
                 }
-                let now = now_ms();
-                let room = self
-                    .validity
-                    .until()
-                    .is_some_and(|u| u.saturating_sub(now) >= attempt);
+                let room = self.validity.left_ms() >= attempt;
                 if self.identity_taken() || self.validity.epoch() != due.epoch || !room {
                     return;
                 }

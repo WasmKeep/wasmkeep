@@ -854,10 +854,17 @@ async fn an_actors_entries_at_one_time_are_listed_and_deleted_exactly() {
     let refused = cluster.delete_alarm_entry(&x, &first, epoch).await;
     assert!(refused.is_err());
     // Nor under a lease that began since the entry was chosen.
-    cluster.validity.publish(Some(now_ms() + 60_000));
+    cluster
+        .validity
+        .publish(Some(until_wall(now_ms() + 60_000)));
     let chosen = cluster.lease_epoch();
     cluster.validity.set_until(Some(now_ms() - 1));
-    assert!(cluster.validity.publish(Some(now_ms() + 60_000)), "a lapse");
+    assert!(
+        cluster
+            .validity
+            .publish(Some(until_wall(now_ms() + 60_000))),
+        "a lapse"
+    );
     let refused = cluster.delete_alarm_entry(&x, &first, chosen).await;
     assert!(refused.is_err());
     let epoch = cluster.lease_epoch();
@@ -3475,6 +3482,20 @@ async fn a_released_write_that_landed_unanswered_is_not_retried_wrongly() {
 }
 
 /// A format-3 live node lease for `id`, as its process last wrote it.
+/// The moment `wall_ms` of the wall clock, by both clocks, none of them set meanwhile.
+fn at_wall(wall_ms: u64) -> Now {
+    let now = now();
+    Now {
+        wall_ms,
+        steady_ms: (now.steady_ms + wall_ms) - now.wall_ms,
+    }
+}
+
+/// [`at_wall`], as an end.
+fn until_wall(wall_ms: u64) -> Until {
+    at_wall(wall_ms).plus(0)
+}
+
 fn live_lease_body(id: &str, instance: &str, at: u64) -> String {
     format!(
         "wasmkeep-node 3\nlive {instance}\n{at}\n{id}\nhttp://{id}\n0.0.0\nt/\n\n\nserving\n\ntake\n"
@@ -3616,8 +3637,8 @@ async fn no_fence_is_started_without_room_left_in_the_lease() {
         let now = now_ms();
         let mut w = a.fence_watch.lock().unwrap();
         let long_ago = now - 10 * attempt - 10_800_000;
-        w.own_lease(Some(now + 100 * attempt), long_ago);
-        w.observe("b", "beef", at, long_ago);
+        w.own_lease(Some(until_wall(now + 100 * attempt)), at_wall(long_ago));
+        w.observe("b", "beef", at, at_wall(long_ago));
         drop(w);
         a.validity.set_until(Some(now + valid_for));
     };
@@ -3676,8 +3697,8 @@ async fn a_hung_fence_does_not_hold_up_the_listing() {
     {
         let mut w = a.fence_watch.lock().unwrap();
         let long_ago = now - 10 * attempt - 10_800_000;
-        w.own_lease(Some(now + 100 * attempt), long_ago);
-        w.observe("b", "beef", at, long_ago);
+        w.own_lease(Some(until_wall(now + 100 * attempt)), at_wall(long_ago));
+        w.observe("b", "beef", at, at_wall(long_ago));
     }
     a.validity.set_until(Some(now + 4 * attempt));
     // b's fence write will hang.
@@ -3718,8 +3739,8 @@ async fn a_lapse_after_a_node_was_found_due_cancels_its_fence() {
     {
         let mut w = a.fence_watch.lock().unwrap();
         let long_ago = now - 10 * attempt - 10_800_000;
-        w.own_lease(Some(now + 100 * attempt), long_ago);
-        w.observe("b", "beef", at, long_ago);
+        w.own_lease(Some(until_wall(now + 100 * attempt)), at_wall(long_ago));
+        w.observe("b", "beef", at, at_wall(long_ago));
     }
     a.validity.set_until(Some(now + 4 * attempt));
     let all = a.membership.heartbeats().await.unwrap();
@@ -3850,7 +3871,7 @@ async fn the_resolver_releases_a_landed_acquire_but_never_a_live_hold() {
             generation: 4,
             recorded: None,
         }),
-        until_ms: now_ms() + 30_000,
+        until_steady_ms: now().steady_ms + 30_000,
     });
     assert!(!a.nothing_pending());
     a.retry_pending().await;
@@ -3875,7 +3896,7 @@ async fn the_resolver_releases_a_landed_acquire_but_never_a_live_hold() {
             generation: 5,
             recorded: None,
         }),
-        until_ms: now_ms() + 30_000,
+        until_steady_ms: now().steady_ms + 30_000,
     });
     let hold = LeaseHold::acquire(&a, &x).await.unwrap();
     assert_eq!(hold.generation(), Some(6));
@@ -3919,7 +3940,7 @@ async fn an_acquire_ended_unasked_does_not_reset_the_refusals() {
             key,
             generation,
             before: None,
-            until_ms: now_ms() + 30_000,
+            until_steady_ms: now().steady_ms + 30_000,
         });
     }
     a.retry_pending().await;
@@ -3967,7 +3988,7 @@ async fn the_resolver_waits_for_a_write_that_lands_late() {
         key: key.to_string(),
         generation: 5,
         before: Some(nobody(4)),
-        until_ms: now_ms() + 30_000,
+        until_steady_ms: now().steady_ms + 30_000,
     });
     a.retry_pending().await;
     assert!(!a.nothing_pending(), "ended on an unchanged record");
@@ -3998,7 +4019,7 @@ async fn the_resolver_waits_for_a_write_that_lands_late() {
         key: key.to_string(),
         generation: 6,
         before: Some(nobody(5)),
-        until_ms: now_ms(),
+        until_steady_ms: now().steady_ms,
     });
     a.retry_pending().await;
     assert!(a.nothing_pending());
@@ -4052,7 +4073,7 @@ async fn the_pending_set_is_not_empty_while_an_entry_is_being_resolved() {
             key: key.to_string(),
             generation: 1,
             before: None,
-            until_ms: now_ms(),
+            until_steady_ms: now().steady_ms,
         });
         let within = Duration::from_secs(10);
         if taken_by_the_loop {
@@ -5026,11 +5047,14 @@ async fn a_lapse_ends_a_wait_whether_or_not_a_renewal_followed() {
     let b = waiting_node(10, Duration::from_secs(30));
     let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
     // Renewed in time: the same epoch.
-    b.validity.publish(Some(now_ms() + 60_000));
+    b.validity.publish(Some(until_wall(now_ms() + 60_000)));
     assert!(!kept.over());
     // Its lapse found by the write that renews it.
     b.validity.set_until(Some(now_ms() - 1));
-    assert!(b.validity.publish(Some(now_ms() + 60_000)), "a lapse");
+    assert!(
+        b.validity.publish(Some(until_wall(now_ms() + 60_000))),
+        "a lapse"
+    );
     assert!(b.validity.valid());
     assert!(kept.over());
     let waited = tokio::time::timeout(limit, kept.wait()).await;
@@ -5333,7 +5357,7 @@ async fn a_landed_unresolved_wake_supersedes_the_parked_hold() {
         key: key.to_string(),
         generation: parked_at + 1,
         before: Some(parked_record),
-        until_ms: now_ms() + 30_000,
+        until_steady_ms: now().steady_ms + 30_000,
     });
     a.retry_pending().await;
     assert_eq!(
@@ -6564,7 +6588,8 @@ impl ObjectStore for LaggingList {
             return futures_util::stream::once(async move {
                 let snapshot: Vec<_> = listed
                     .map_ok(|mut meta| {
-                        meta.last_modified = (UNIX_EPOCH + Duration::from_millis(at)).into();
+                        meta.last_modified =
+                            (std::time::UNIX_EPOCH + Duration::from_millis(at)).into();
                         meta
                     })
                     .collect()
@@ -7976,9 +8001,9 @@ async fn fenced_between_two_readings(
         let far = Some(now_ms() + 10_000_000);
         app.validity.set_until(far);
         let mut watch = app.fence_watch.lock().unwrap();
-        watch.own_lease(far, written);
+        watch.own_lease(far.map(until_wall), at_wall(written));
         for id in peers {
-            watch.observe(id, "beef", written, written);
+            watch.observe(id, "beef", written, at_wall(written));
         }
         drop(watch);
         app
@@ -8051,8 +8076,8 @@ async fn a_death_met_by_an_old_end_is_fenced_by_the_next_look() {
         let far = Some(now_ms() + 10_000_000);
         a.validity.set_until(far);
         let mut watch = a.fence_watch.lock().unwrap();
-        watch.own_lease(far, written);
-        watch.observe("b", "beef", written, written);
+        watch.own_lease(far.map(until_wall), at_wall(written));
+        watch.observe("b", "beef", written, at_wall(written));
     };
     let started = std::time::Instant::now();
     let soon = || assert!(started.elapsed() < Duration::from_secs(10), "never");
@@ -8071,6 +8096,29 @@ async fn a_death_met_by_an_old_end_is_fenced_by_the_next_look() {
         watched();
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// The bucket answers no more, and somebody sets this node's clock back: it stops acting
+/// when its time is over all the same, and its sockets' watcher and requests that wait for
+/// that moment do not sleep through it.
+#[tokio::test]
+async fn a_clock_set_back_gives_a_node_no_more_time() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
+    config.heartbeat = Duration::from_secs(3_600);
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    a.validity.set_until(Some(now_ms() + 600));
+    let epoch = a.validity.epoch();
+    let started = std::time::Instant::now();
+    SET_BACK_MS.store(3_600_000, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.validity.valid_in(epoch) && a.validity.left_ms() <= 600);
+    let request = a.validity.while_valid(epoch, std::future::pending::<()>());
+    let ended = tokio::time::timeout(Duration::from_secs(5), request).await;
+    assert_eq!(ended, Ok(None), "it goes on");
+    assert!(!a.validity.valid_in(epoch) && !a.validity.valid());
+    let after = started.elapsed();
+    assert!(after >= Duration::from_millis(550), "{after:?}");
 }
 
 /// This process fenced a dead node, `cluster forget` removed the lease, and then a write of
@@ -8093,8 +8141,8 @@ async fn a_late_write_over_a_forgotten_fence_is_fenced_again() {
             a.validity.set_until(far);
             {
                 let mut watch = a.fence_watch.lock().unwrap();
-                watch.own_lease(far, written);
-                watch.observe("b", "beef", written, written);
+                watch.own_lease(far.map(until_wall), at_wall(written));
+                watch.observe("b", "beef", written, at_wall(written));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
             let body = store.get(&key).await.unwrap().bytes().await.unwrap();
@@ -11043,7 +11091,7 @@ async fn many_apps_wait_for_one_listing_also_when_it_fails() {
             config.process = Some(Arc::clone(&process));
             let c = Cluster::new(&config, &StateRoot::new("", "t", &id)).unwrap();
             c.transport.rounds.join(&c.node_id, 100, Arc::downgrade(&c));
-            let _ = c.validity.publish(Some(now_ms() + 600_000));
+            let _ = c.validity.publish(Some(until_wall(now_ms() + 600_000)));
             *c.lease_since.lock().unwrap() = Some((c.validity.epoch(), std::time::Instant::now()));
             c
         })

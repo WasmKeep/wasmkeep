@@ -251,64 +251,67 @@ fn a_node_is_fenced_only_after_a_full_watch_of_an_unchanged_object() {
     let mut w = FenceWatch::new(&cfg(), 2_000);
     let window = 5_333;
     // Never before this node's own lease is valid.
-    assert!(!w.observe("a", "i1", 100, B));
-    w.own_lease(Some(B + 1_000_000), B);
-    assert!(!w.observe("a", "i1", 100, B));
-    assert!(!w.observe("a", "i1", 100, B + (window - 1)));
-    assert!(w.observe("a", "i1", 100, B + (window)));
+    assert!(!w.observe("a", "i1", 100, Now::both(B)));
+    w.own_lease(Some(Now::default().plus(B + 1_000_000)), Now::both(B));
+    assert!(!w.observe("a", "i1", 100, Now::both(B)));
+    assert!(!w.observe("a", "i1", 100, Now::both(B + (window - 1))));
+    assert!(w.observe("a", "i1", 100, Now::both(B + (window))));
     // It starts over after an attempt.
-    assert!(!w.observe("a", "i1", 100, B + (window + 1)));
+    assert!(!w.observe("a", "i1", 100, Now::both(B + (window + 1))));
 
     // A new write restarts the watch, and so does another instance.
     let mut w = FenceWatch::new(&cfg(), 2_000);
-    w.own_lease(Some(B + 1_000_000), B);
-    assert!(!w.observe("a", "i1", 100, B));
-    assert!(!w.observe("a", "i1", 200, B + (window)));
-    assert!(!w.observe("a", "i2", 200, B + (2 * window)));
-    assert!(w.observe("a", "i2", 200, B + (3 * window)));
+    w.own_lease(Some(Now::default().plus(B + 1_000_000)), Now::both(B));
+    assert!(!w.observe("a", "i1", 100, Now::both(B)));
+    assert!(!w.observe("a", "i1", 200, Now::both(B + (window))));
+    assert!(!w.observe("a", "i2", 200, Now::both(B + (2 * window))));
+    assert!(w.observe("a", "i2", 200, Now::both(B + (3 * window))));
 
     // A lapse of this node's lease: the wait counts from its renewal,
     // however long the other object has been watched.
     let mut w = FenceWatch::new(&cfg(), 2_000);
-    w.own_lease(Some(B + 1_000_000), B);
-    assert!(!w.observe("a", "i1", 100, B));
-    w.own_lease(None, B + 10_000);
-    assert!(!w.observe("a", "i1", 100, B + 10_000));
-    w.own_lease(Some(B + 1_000_000), B + 20_000);
-    assert!(!w.observe("a", "i1", 100, B + (20_000 + window - 1)));
-    assert!(w.observe("a", "i1", 100, B + (20_000 + window)));
+    w.own_lease(Some(Now::default().plus(B + 1_000_000)), Now::both(B));
+    assert!(!w.observe("a", "i1", 100, Now::both(B)));
+    w.own_lease(None, Now::both(B + 10_000));
+    assert!(!w.observe("a", "i1", 100, Now::both(B + 10_000)));
+    w.own_lease(
+        Some(Now::default().plus(B + 1_000_000)),
+        Now::both(B + 20_000),
+    );
+    assert!(!w.observe("a", "i1", 100, Now::both(B + (20_000 + window - 1))));
+    assert!(w.observe("a", "i1", 100, Now::both(B + (20_000 + window))));
 
     // A lapse that starts and ends inside one renewal: the lease ran
     // out at 8 s, and the next acknowledgement is seen at 9 s. Seen
     // valid before and after, it is still a lapse: the wait restarts.
     let mut w = FenceWatch::new(&cfg(), 2_000);
-    w.own_lease(Some(B + 8_000), B);
-    assert!(!w.observe("a", "i1", 100, B));
-    w.own_lease(Some(B + 17_000), B + 9_000);
-    assert!(!w.observe("a", "i1", 100, B + 9_000));
-    assert!(!w.observe("a", "i1", 100, B + (9_000 + window - 1)));
-    assert!(w.observe("a", "i1", 100, B + (9_000 + window)));
+    w.own_lease(Some(Now::default().plus(B + 8_000)), Now::both(B));
+    assert!(!w.observe("a", "i1", 100, Now::both(B)));
+    w.own_lease(Some(Now::default().plus(B + 17_000)), Now::both(B + 9_000));
+    assert!(!w.observe("a", "i1", 100, Now::both(B + 9_000)));
+    assert!(!w.observe("a", "i1", 100, Now::both(B + (9_000 + window - 1))));
+    assert!(w.observe("a", "i1", 100, Now::both(B + (9_000 + window))));
     // A renewal acknowledged in time is not a lapse.
     let mut w = FenceWatch::new(&cfg(), 2_000);
-    w.own_lease(Some(B + 8_000), B);
-    assert!(!w.observe("a", "i1", 100, B));
-    w.own_lease(Some(B + 11_000), B + 3_000);
-    assert!(w.observe("a", "i1", 100, B + (window)));
+    w.own_lease(Some(Now::default().plus(B + 8_000)), Now::both(B));
+    assert!(!w.observe("a", "i1", 100, Now::both(B)));
+    w.own_lease(Some(Now::default().plus(B + 11_000)), Now::both(B + 3_000));
+    assert!(w.observe("a", "i1", 100, Now::both(B + (window))));
     // Past its validity with no new acknowledgement: invalid.
     let mut w = FenceWatch::new(&cfg(), 2_000);
-    w.own_lease(Some(B + 8_000), B);
-    assert!(!w.observe("a", "i1", 100, B));
-    w.own_lease(Some(B + 8_000), B + 8_000);
-    assert!(!w.observe("a", "i1", 100, B + 8_000));
+    w.own_lease(Some(Now::default().plus(B + 8_000)), Now::both(B));
+    assert!(!w.observe("a", "i1", 100, Now::both(B)));
+    w.own_lease(Some(Now::default().plus(B + 8_000)), Now::both(B + 8_000));
+    assert!(!w.observe("a", "i1", 100, Now::both(B + 8_000)));
 
     // Watches are per node.
     let mut w = FenceWatch::new(&cfg(), 2_000);
-    w.own_lease(Some(B + 1_000_000), B);
-    assert!(!w.observe("a", "i1", 100, B));
-    assert!(!w.observe("b", "i9", 100, B));
-    assert!(w.observe("a", "i1", 100, B + (window)));
+    w.own_lease(Some(Now::default().plus(B + 1_000_000)), Now::both(B));
+    assert!(!w.observe("a", "i1", 100, Now::both(B)));
+    assert!(!w.observe("b", "i9", 100, Now::both(B)));
+    assert!(w.observe("a", "i1", 100, Now::both(B + (window))));
     w.forget("b");
-    assert!(!w.observe("b", "i9", 100, B + (window)));
+    assert!(!w.observe("b", "i9", 100, Now::both(B + (window))));
 }
 
 /// The watch is never ready before the watched object's `written_at`
@@ -320,16 +323,16 @@ fn the_watch_is_never_ready_before_the_object_is_stale() {
     let window = 5_333;
     let stale = cfg().ttl_ms() + cfg().grace_ms(); // 15 s
     let mut w = FenceWatch::new(&cfg(), 2_000);
-    w.own_lease(Some(1_000_000), 0);
+    w.own_lease(Some(Now::default().plus(1_000_000)), Now::both(0));
     // Last written at 1 s, first seen at 1 s.
-    assert!(!w.observe("a", "i1", 1_000, 1_000));
+    assert!(!w.observe("a", "i1", 1_000, Now::both(1_000)));
     // The window has passed, the object is not stale yet: not ready,
     // and still watched.
-    assert!(!w.observe("a", "i1", 1_000, 1_000 + window));
-    assert!(!w.observe("a", "i1", 1_000, 1_000 + stale));
+    assert!(!w.observe("a", "i1", 1_000, Now::both(1_000 + window)));
+    assert!(!w.observe("a", "i1", 1_000, Now::both(1_000 + stale)));
     // Past its written_at plus ttl and grace: ready at once, with no
     // second window.
-    assert!(w.observe("a", "i1", 1_000, 1_000 + stale + 1));
+    assert!(w.observe("a", "i1", 1_000, Now::both(1_000 + stale + 1)));
 }
 
 /// Between two readings a node is ripe at the moment that a reading would find it due,
@@ -341,35 +344,104 @@ fn a_watched_node_is_ripe_when_its_lease_and_grace_end() {
     let window = 5_333;
     let at_once = |_: &str| 0;
     let mut w = FenceWatch::new(&cfg(), 2_000);
-    assert_eq!(w.next_ripe_ms(0, at_once), None, "no lease of its own");
-    w.own_lease(Some(1_000_000), 0);
+    assert_eq!(
+        w.next_ripe_in(Now::both(0), at_once),
+        None,
+        "no lease of its own"
+    );
+    w.own_lease(Some(Now::default().plus(1_000_000)), Now::both(0));
     // Nobody watched: one seen now needs a window at least.
-    assert_eq!(w.next_ripe_ms(500, at_once), Some(500 + window));
-    assert!(!w.observe("a", "i1", 1_000, 1_000));
+    assert_eq!(w.next_ripe_in(Now::both(500), at_once), Some(window));
+    assert!(!w.observe("a", "i1", 1_000, Now::both(1_000)));
     assert!(
-        !w.observe("a", "i1", 1_000, 12_000),
+        !w.observe("a", "i1", 1_000, Now::both(12_000)),
         "seen again, unchanged"
     );
-    assert!(!w.observe("b", "i2", 3_000, 12_000));
+    assert!(!w.observe("b", "i2", 3_000, Now::both(12_000)));
     let ripe = 1_000 + stale + 1;
-    assert_eq!(w.next_ripe_ms(12_000, at_once), Some(ripe));
-    assert_eq!(w.take_ripe(ripe - 1, at_once), []);
+    assert_eq!(
+        w.next_ripe_in(Now::both(12_000), at_once),
+        Some(ripe - 12_000)
+    );
+    assert_eq!(w.take_ripe(Now::both(ripe - 1), at_once), []);
     let turn = |node: &str| if node == "a" { 40 } else { 0 };
-    assert_eq!(w.next_ripe_ms(12_000, turn), Some(ripe + 40));
-    assert_eq!(w.take_ripe(ripe + 39, turn), []);
-    let due = w.take_ripe(ripe + 40, turn);
+    assert_eq!(
+        w.next_ripe_in(Now::both(12_000), turn),
+        Some(ripe + 40 - 12_000)
+    );
+    assert_eq!(w.take_ripe(Now::both(ripe + 39), turn), []);
+    let due = w.take_ripe(Now::both(ripe + 40), turn);
     assert_eq!(due, [("a".to_owned(), "i1".to_owned(), 1_000)]);
-    assert_eq!(w.take_ripe(ripe + 40, turn), [], "its watch starts over");
+    assert_eq!(
+        w.take_ripe(Now::both(ripe + 40), turn),
+        [],
+        "its watch starts over"
+    );
     // Seen for less than a window: b waits for that, though its lease is over.
     assert_eq!(w.watched(), 1);
-    assert_eq!(w.take_ripe(3_000 + stale, at_once), []);
+    assert_eq!(w.take_ripe(Now::both(3_000 + stale), at_once), []);
     // A lapse of this node's own: a window from its lease's return.
-    w.own_lease(None, 18_000);
-    assert_eq!(w.next_ripe_ms(18_001, at_once), None);
-    assert_eq!(w.take_ripe(30_000, at_once), []);
-    w.own_lease(Some(1_000_000), 30_000);
-    assert_eq!(w.take_ripe(30_000 + window - 1, at_once), []);
-    assert_eq!(w.take_ripe(30_000 + window, at_once).len(), 1);
+    w.own_lease(None, Now::both(18_000));
+    assert_eq!(w.next_ripe_in(Now::both(18_001), at_once), None);
+    assert_eq!(w.take_ripe(Now::both(30_000), at_once), []);
+    w.own_lease(Some(Now::default().plus(1_000_000)), Now::both(30_000));
+    assert_eq!(w.take_ripe(Now::both(30_000 + window - 1), at_once), []);
+    assert_eq!(w.take_ripe(Now::both(30_000 + window), at_once).len(), 1);
+}
+
+/// The watch is a time of this node: a wall clock that somebody sets forward ends none, and
+/// one set back holds none up for longer than the dead node's date asks.
+#[test]
+fn a_wall_clock_that_is_set_ends_no_watch() {
+    let window = 5_333;
+    let stale = cfg().ttl_ms() + cfg().grace_ms();
+    let at = |wall_ms, steady_ms| Now { wall_ms, steady_ms };
+    let long = at(0, 0).plus(u64::MAX / 2);
+    let mut w = FenceWatch::new(&cfg(), 2_000);
+    w.own_lease(Some(long), at(100_000, 0));
+    assert!(!w.observe("a", "i1", 99_000, at(100_000, 1_000)));
+    // An hour forward: long past the date, and watched for a second.
+    let forward = 100_000 + 3_600_000;
+    assert!(!w.observe("a", "i1", 99_000, at(forward, 2_000)));
+    assert_eq!(
+        w.next_ripe_in(at(forward, 2_000), |_| 0),
+        Some(window - 1_000)
+    );
+    assert!(w.observe("a", "i1", 99_000, at(forward, 1_000 + window)));
+    // Back: the date is another node's, so it is waited for.
+    assert!(!w.observe("a", "i1", 99_000, at(100_000, 10_000)));
+    assert!(!w.observe("a", "i1", 99_000, at(99_000 + stale, 90_000)));
+    assert!(w.observe("a", "i1", 99_000, at(99_000 + stale + 1, 90_000)));
+}
+
+/// A lease lasts from the send of its write by the steady clock too, also for a write
+/// that landed without its answer and was adopted later.
+#[test]
+fn a_lease_counts_from_the_send_by_the_steady_clock_too() {
+    use crate::lease::tests::{Mem, run};
+    use std::cell::Cell;
+    struct Two<'a>(&'a Cell<u64>, &'a Cell<u64>);
+    impl Clock for Two<'_> {
+        fn now_ms(&self) -> u64 {
+            self.0.get()
+        }
+        fn steady_ms(&self) -> u64 {
+            self.1.get()
+        }
+    }
+    let mem = Mem::default();
+    let (wall, steady) = (Cell::new(100_000), Cell::new(7_000));
+    let mut lease = NodeLease::new(&mem, Two(&wall, &steady), "nodes/a", "i1", cfg());
+    run(lease.start(None)).unwrap();
+    let valid_for = cfg().ttl_ms() - cfg().safety_ms();
+    let until = |wall_ms: u64, steady_ms: u64| Some(Now { wall_ms, steady_ms }.plus(valid_for));
+    assert_eq!(lease.valid_until(), until(100_000, 7_000));
+    // Somebody sets the clock back by a minute, and no write lands from then on.
+    wall.set(40_000);
+    steady.set(7_000 + valid_for - 1);
+    assert!(lease.is_valid());
+    steady.set(7_000 + valid_for);
+    assert!(!lease.is_valid(), "longer than it may by a clock set back");
 }
 
 /// The turns of a hundred deaths at once lie apart, for one survivor and for all of

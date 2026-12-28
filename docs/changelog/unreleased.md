@@ -40,3 +40,7 @@
 - A test that runs [once for each death](../build/testing.md) failed now and then with "does not save the
   same each time it runs" where two actors worked at once and saved in another order. Each actor's saves
   are now counted by themselves.
+
+- A node whose **clock was set back** while the bucket did not answer kept its actors for
+  longer than its lease allowed, and another node could take them meanwhile. Its lease now
+  also ends by a clock that nobody can set.

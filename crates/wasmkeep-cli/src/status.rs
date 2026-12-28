@@ -36,6 +36,10 @@ impl wasmkeep_cluster::lease::Clock for Wall {
     fn now_ms(&self) -> u64 {
         now_ms()
     }
+
+    fn steady_ms(&self) -> u64 {
+        wasmkeep_cluster::lease::steady_ms()
+    }
 }
 
 /// What `wasmkeep cluster forget` may delete, once checked.
@@ -1579,6 +1583,10 @@ mod tests {
     impl Clock for At {
         fn now_ms(&self) -> u64 {
             self.0.load(Ordering::Relaxed)
+        }
+
+        fn steady_ms(&self) -> u64 {
+            self.now_ms()
         }
     }
 

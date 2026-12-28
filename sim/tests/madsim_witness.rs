@@ -636,6 +636,10 @@ impl Clock for SimClock {
         let start = START.with(Cell::get).expect("started");
         EPOCH_MS + u64::try_from(start.elapsed().as_millis()).unwrap_or(0)
     }
+
+    fn steady_ms(&self) -> u64 {
+        self.now_ms()
+    }
 }
 
 /// Key -> (body, version). The version is a function of the body alone,

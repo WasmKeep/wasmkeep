@@ -81,6 +81,10 @@ impl Clock for SimClock {
     fn now_ms(&self) -> u64 {
         EPOCH_MS + u64::try_from(self.0.elapsed().as_millis()).unwrap()
     }
+
+    fn steady_ms(&self) -> u64 {
+        self.now_ms()
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -3560,6 +3560,10 @@ impl wasmkeep_cluster::lease::Clock for WallClock {
     fn now_ms(&self) -> u64 {
         now_ms()
     }
+
+    fn steady_ms(&self) -> u64 {
+        wasmkeep_cluster::lease::steady_ms()
+    }
 }
 
 #[path = "feed.rs"]

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::cluster_tls::{ClusterConnector, ClusterTls};
 use http_body_util::BodyExt;
@@ -20,7 +20,7 @@ use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use wasmkeep_cluster::alarm_index::{self, Entry};
 use wasmkeep_cluster::control::{self, Control};
-use wasmkeep_cluster::lease::{Clock, LeaseConfig, Version};
+use wasmkeep_cluster::lease::{Clock, LeaseConfig, Now, Until, Version};
 use wasmkeep_cluster::membership::{DrainState, InvalidNodeId, Membership, NODES_PREFIX, NodeInfo};
 use wasmkeep_cluster::node_lease::Owners;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
@@ -551,9 +551,11 @@ pub(crate) struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        now_ms()
+    }
+
+    fn steady_ms(&self) -> u64 {
+        wasmkeep_cluster::lease::steady_ms()
     }
 }
 
@@ -1318,7 +1320,7 @@ impl Cluster {
         let lease = Arc::clone(&validity);
         membership.set_sealed_source(Box::new(move || {
             let now = lease.get();
-            said.said_in(now.valid(now_ms()).then_some(now.epoch))
+            said.said_in(now.valid(SystemClock.now()).then_some(now.epoch))
         }));
         let skew = config.lease.max_skew_ms();
         let cluster = Arc::new(Self {
@@ -3579,10 +3581,22 @@ fn report_owners_event(event: &wasmkeep_cluster::node_lease::OwnersEvent) {
     }
 }
 
+/// Now, by both of this node's clocks: what the time of its own lease is held against.
+pub(crate) fn now() -> Now {
+    SystemClock.now()
+}
+
+/// By how much a test has somebody set the wall clock back (ms).
+#[cfg(test)]
+static SET_BACK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    #[cfg(test)]
+    let now = now - SET_BACK_MS.load(std::sync::atomic::Ordering::SeqCst);
+    now
 }
 
 /// `n` random bytes from the operating system, as hex.

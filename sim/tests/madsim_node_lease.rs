@@ -909,6 +909,8 @@ async fn run_node(
         look_without_reading: variant == Variant::LookWithoutReading,
         remembers_any_end: variant == Variant::RemembersAnyEnd,
         remembers_for_good: variant == Variant::RemembersForGood,
+        // `acts_for`, which has nodes of its own.
+        wall_clock_alone: false,
         resolve_while_held: variant == Variant::ResolveWhileHeld,
         epoch_ignored: variant == Variant::EpochIgnored,
         pending_uncounted: false,
@@ -1868,6 +1870,149 @@ fn a_node_that_died_is_fenced_whatever_its_peers_were_served() {
         .find(|&seed| dies_for_good(seed, Variant::RemembersForGood) == Some(false));
     eprintln!("remembering its own fence for good: caught by seed {caught:?}");
     assert!(caught.is_some(), "remembering for good was never caught");
+}
+
+/// A node's clocks: the wall one with its skew, set back by `back`; the steady one.
+#[derive(Clone, Copy)]
+struct SetClock {
+    env: SimEnv,
+    skew_ms: i64,
+    back_ms: &'static std::sync::atomic::AtomicU64,
+}
+
+impl Clock for SetClock {
+    fn now_ms(&self) -> u64 {
+        let back = self.back_ms.load(std::sync::atomic::Ordering::SeqCst);
+        (self.env.now() - back).saturating_add_signed(self.skew_ms)
+    }
+
+    fn steady_ms(&self) -> u64 {
+        self.env.now()
+    }
+}
+
+/// n1 holds the actor and loses the bucket; then somebody sets its clock back, or nobody
+/// does. n2 takes the actor. When n1 could act last, and when n2 could first.
+fn acts_for(seed: u64, wall_clock_alone: bool) -> (u64, u64) {
+    let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
+    rt.block_on(async move {
+        let handle = Handle::current();
+        let env = SimEnv(Instant::now());
+        let mut rng = Rng::new(seed ^ 0xC10C);
+        let store = Store::default();
+        let bucket = handle
+            .create_node()
+            .name("bucket")
+            .ip("10.0.0.1".parse().unwrap())
+            .init(move || bucket_node_with(Arc::clone(&store), bucket::Faults::default()))
+            .build();
+        let back_ms: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::default());
+        // When n1 acquired, when it acted last, and when n2 acquired.
+        let seen = Arc::new(Mutex::new((None, 0, None)));
+        let max_skew = config().max_skew_ms();
+        let mut nodes = Vec::new();
+        for i in 1..=2u64 {
+            let seen = Arc::clone(&seen);
+            let skew_ms = i64::try_from(rng.below(max_skew * 2 + 1)).unwrap()
+                - i64::try_from(max_skew).unwrap();
+            let clock = SetClock {
+                env,
+                skew_ms,
+                back_ms: if i == 1 {
+                    back_ms
+                } else {
+                    Box::leak(Box::default())
+                },
+            };
+            let run = move || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let setup = NodeSetup {
+                        id: format!("n{i}"),
+                        peers: vec![format!("n{}", 3 - i)],
+                        nodes_prefix: NODES.to_owned(),
+                        config: config(),
+                        attempt_ms: ATTEMPT_MS,
+                        breaks: Breaks {
+                            wall_clock_alone,
+                            ..Breaks::default()
+                        },
+                    };
+                    let buckets = NodeBuckets {
+                        lease: EpBucket::connect().await,
+                        task_records: EpBucket::connect().await,
+                        peers: EpBucket::connect().await,
+                        records: EpBucket::connect().await,
+                    };
+                    let instance = format!("{i:08x}");
+                    let started =
+                        LeaseNode::try_start(setup, &instance, clock, buckets, payload(i), &env);
+                    let (node, task) = started.await.unwrap();
+                    madsim::task::spawn_local(task.run(env));
+                    if i == 2 {
+                        // Once n1 has it.
+                        while seen.lock().unwrap().0.is_none() {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    let hold = loop {
+                        if let Ok(hold) = node.acquire(ACTOR, 1).await {
+                            break hold;
+                        }
+                        sleep(Duration::from_millis(5)).await;
+                    };
+                    if i == 2 {
+                        seen.lock().unwrap().2 = Some(env.now());
+                        return;
+                    }
+                    seen.lock().unwrap().0 = Some(env.now());
+                    loop {
+                        if node.may_act(&hold) {
+                            seen.lock().unwrap().1 = env.now();
+                        }
+                        sleep(Duration::from_millis(2)).await;
+                    }
+                }
+            };
+            let node = handle.create_node().name(format!("slot{i}"));
+            let node = node.ip(format!("10.0.1.{i}").parse().unwrap());
+            nodes.push(node.init(run).build());
+        }
+        while seen.lock().unwrap().0.is_none() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        sleep(Duration::from_millis(500 + rng.below(1_000))).await;
+        let net = NetSim::current();
+        net.clog_link(nodes[0].id(), bucket.id());
+        net.clog_link(bucket.id(), nodes[0].id());
+        sleep(Duration::from_millis(rng.below(800))).await;
+        if rng.chance(80) {
+            let back = 1 + rng.below(5_000);
+            back_ms.store(back, std::sync::atomic::Ordering::SeqCst);
+        }
+        sleep(Duration::from_secs(10)).await;
+        let (_, last, taken) = *seen.lock().unwrap();
+        (last, taken.expect("n2 never took it"))
+    })
+}
+
+/// A clock that somebody sets back while its node has lost the bucket gives that node no
+/// more time: the lease ends by the clock that nobody sets.
+#[test]
+fn a_clock_set_back_gives_no_second_owner() {
+    for seed in 0..seeds() {
+        let (last, taken) = acts_for(seed, false);
+        assert!(
+            last < taken,
+            "seed {seed}: acted at {last}, taken at {taken}"
+        );
+    }
+    let caught = (0..seeds()).find(|&seed| {
+        let (last, taken) = acts_for(seed, true);
+        last >= taken
+    });
+    eprintln!("the wall clock alone: two owners at seed {caught:?}");
+    assert!(caught.is_some(), "the wall clock alone was never caught");
 }
 
 /// The server's start as before ADR 0020's amendment of 2026-11-29

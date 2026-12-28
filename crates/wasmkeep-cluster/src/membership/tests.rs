@@ -84,6 +84,10 @@ impl Clock for At<'_> {
     fn now_ms(&self) -> u64 {
         self.0.get()
     }
+
+    fn steady_ms(&self) -> u64 {
+        self.now_ms()
+    }
 }
 
 fn run<F: Future>(f: F) -> F::Output {

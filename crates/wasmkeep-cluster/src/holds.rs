@@ -22,46 +22,51 @@
 
 use std::collections::HashMap;
 
-use crate::lease::{Bucket, Clock};
+use crate::lease::{Bucket, Clock, Now, Until};
 use crate::node_lease::{AcquireError, Hold, OwnerRecord, Owners, Released};
 
 /// This node's lease validity, as its holds see it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Validity {
-    /// Until when the lease is valid (this node's clock, ms); `None` before
+    /// Until when the lease is valid, by this node's clocks; `None` before
     /// its first write, once lost, and from a clean stop on.
-    pub until_ms: Option<u64>,
+    pub until: Option<Until>,
     /// Moves each time the lease ran out, was lost or made invalid: a hold
     /// acquired in an earlier epoch never acts again.
     pub epoch: u64,
 }
 
 impl Validity {
-    /// Whether a hold acquired in `epoch` may act at `now_ms`.
-    pub fn valid_in(&self, epoch: u64, now_ms: u64) -> bool {
-        self.epoch == epoch && self.valid(now_ms)
+    /// Whether a hold acquired in `epoch` may act `now`.
+    pub fn valid_in(&self, epoch: u64, now: Now) -> bool {
+        self.epoch == epoch && self.valid(now)
     }
 
-    /// Whether the lease itself is valid at `now_ms` (for acquiring, and for
+    /// Whether the lease itself is valid `now` (for acquiring, and for
     /// fencing others).
-    pub fn valid(&self, now_ms: u64) -> bool {
-        self.until_ms.is_some_and(|until| now_ms < until)
+    pub fn valid(&self, now: Now) -> bool {
+        self.left_ms(now) > 0
     }
 
-    /// Records a lease write's outcome at `now_ms`: the lease is valid until
-    /// `until_ms` (the writer's last acknowledged write, `None` if none). If
+    /// For how long the lease is valid yet.
+    pub fn left_ms(&self, now: Now) -> u64 {
+        self.until.map_or(0, |until| until.left_ms(now))
+    }
+
+    /// Records a lease write's outcome `now`: the lease is valid until
+    /// `until` (the writer's last acknowledged write, `None` if none). If
     /// it had run out since the previous record (the bucket unreachable for
     /// longer than `ttl - safety`), the epoch moves first and this returns
     /// `true`: the caller ends every hold, each into its pending releases. A
     /// validity already past is recorded as none, so a lapse is reported
     /// once, not again on every failed write until the next one lands.
     #[must_use = "a lapse ends every hold"]
-    pub fn publish(&mut self, until_ms: Option<u64>, now_ms: u64) -> bool {
-        let lapsed = self.until_ms.is_some_and(|until| now_ms >= until);
+    pub fn publish(&mut self, until: Option<Until>, now: Now) -> bool {
+        let lapsed = self.until.is_some_and(|until| !until.is_ahead(now));
         if lapsed {
             self.epoch = self.epoch.wrapping_add(1);
         }
-        self.until_ms = until_ms.filter(|&until| now_ms < until);
+        self.until = until.filter(|until| until.is_ahead(now));
         lapsed
     }
 
@@ -69,7 +74,7 @@ impl Validity {
     /// lost lease, a twin found, a clean stop.
     pub fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.until_ms = None;
+        self.until = None;
     }
 }
 
@@ -91,10 +96,10 @@ pub enum PendingEntry {
         /// The record its write was conditioned on (`None`: there was
         /// none): while the record is still that one, the write may land.
         before: Option<OwnerRecord>,
-        /// Until when (this node's clock, ms) the resolver waits for a
+        /// Until when (this node's steady clock, ms) the resolver waits for a
         /// record still at `before`; past it, a read that finds it so ends
         /// the entry ([ADR 0020], section 3).
-        until_ms: u64,
+        until_steady_ms: u64,
     },
 }
 
@@ -120,7 +125,7 @@ impl PendingEntry {
                 key: key.to_owned(),
                 generation: *generation,
                 before: before.as_deref().cloned(),
-                until_ms: owners.unresolved_until_ms(),
+                until_steady_ms: owners.unresolved_until_steady_ms(),
             }),
             _ => None,
         }
@@ -136,7 +141,7 @@ pub fn add(entries: &mut Vec<PendingEntry>, entry: PendingEntry) {
         key,
         generation,
         before,
-        until_ms,
+        until_steady_ms,
     } = &entry
     {
         for e in entries.iter_mut() {
@@ -144,13 +149,13 @@ pub fn add(entries: &mut Vec<PendingEntry>, entry: PendingEntry) {
                 key: k,
                 generation: g,
                 before: b,
-                until_ms: u,
+                until_steady_ms: u,
             } = e
                 && k == key
                 && g == generation
                 && b == before
             {
-                *u = (*u).max(*until_ms);
+                *u = (*u).max(*until_steady_ms);
                 return;
             }
         }
@@ -312,7 +317,7 @@ impl<T> Parked<T> {
 /// actor's lock across this call for an unresolved acquire.
 ///
 /// An unresolved acquire whose record is still the one its write was
-/// conditioned on stays ([`Retried::Waiting`]) until its `until_ms`: the
+/// conditioned on stays ([`Retried::Waiting`]) until its `until_steady_ms`: the
 /// write may still land, and ending the entry then would leave the record
 /// naming this node with nothing here to release it. Past that time, a
 /// read issued after it that finds the record unchanged ends the entry.
@@ -332,14 +337,14 @@ pub async fn retry<B: Bucket, C: Clock>(
             key,
             generation,
             before,
-            until_ms,
+            until_steady_ms,
         } => {
             if held_here(&key, generation) || owners.held_at(&key, generation) {
                 return Retried::Behind;
             }
             // Asked before the read is sent: a read that ends the entry
             // for its time being up was issued after that time.
-            let wait = owners.now_ms() < until_ms;
+            let wait = owners.steady_ms() < until_steady_ms;
             let resolved = owners
                 .resolve(&key, generation, before.as_ref(), wait)
                 .await;
@@ -347,7 +352,7 @@ pub async fn retry<B: Bucket, C: Clock>(
                 key,
                 generation,
                 before,
-                until_ms,
+                until_steady_ms,
             };
             match resolved {
                 Released::Pending => Retried::Pending(entry),
@@ -366,33 +371,61 @@ mod tests {
     use crate::node_lease::{NodeLease, OwnerRecord};
     use std::cell::Cell;
 
+    /// The lease is over as soon as one of the two clocks says so: whoever sets the wall
+    /// clock back gives no more time, and nor does a steady clock that stood still.
+    #[test]
+    fn a_lease_ends_by_the_earlier_of_the_two_clocks() {
+        let sent = Now {
+            wall_ms: 1_000_000,
+            steady_ms: 500,
+        };
+        let mut v = Validity::default();
+        assert!(!v.publish(Some(sent.plus(8_000)), sent));
+        let at = |wall_ms, steady_ms| Now { wall_ms, steady_ms };
+        assert!(v.valid(at(1_007_999, 8_499)));
+        assert_eq!(v.left_ms(at(1_005_000, 5_500)), 3_000);
+        // Set back by an hour: 8 s all the same.
+        let back = 1_000_000 - 3_600_000 / 4;
+        assert!(v.valid(at(back, 8_499)));
+        assert!(!v.valid(at(back + 1, 8_500)));
+        // Set forward, or the steady clock stood still while the machine slept.
+        assert!(!v.valid(at(1_008_000, 600)));
+        // The lapse is one, whichever clock says it.
+        let epoch = v.epoch;
+        assert!(v.publish(Some(sent.plus(8_000)), at(back, 9_000)));
+        assert_ne!(v.epoch, epoch);
+    }
+
     #[test]
     fn a_hold_acts_only_in_its_epoch_while_the_lease_is_valid() {
         let mut v = Validity::default();
-        assert!(!v.valid(0), "no write yet");
-        assert!(!v.publish(Some(8_000), 0));
+        assert!(!v.valid(Now::both(0)), "no write yet");
+        assert!(!v.publish(Some(Now::default().plus(8_000)), Now::both(0)));
         let epoch = v.epoch;
-        assert!(v.valid_in(epoch, 7_999));
-        assert!(!v.valid_in(epoch, 8_000), "ran out");
+        assert!(v.valid_in(epoch, Now::both(7_999)));
+        assert!(!v.valid_in(epoch, Now::both(8_000)), "ran out");
         // Renewed in time: the same epoch goes on.
-        assert!(!v.publish(Some(11_000), 3_000));
-        assert!(v.valid_in(epoch, 10_000));
+        assert!(!v.publish(Some(Now::default().plus(11_000)), Now::both(3_000)));
+        assert!(v.valid_in(epoch, Now::both(10_000)));
         // A failed write past the validity: the lapse is reported once,
         // the epoch moves, and the past validity is recorded as none.
-        assert!(v.publish(Some(11_000), 12_000));
-        assert_eq!(v.until_ms, None);
-        assert!(!v.publish(Some(11_000), 13_000), "reported once");
+        assert!(v.publish(Some(Now::default().plus(11_000)), Now::both(12_000)));
+        assert_eq!(v.until, None);
+        assert!(
+            !v.publish(Some(Now::default().plus(11_000)), Now::both(13_000)),
+            "reported once"
+        );
         // Renewed after the lapse: valid again, but not for the old hold.
-        assert!(!v.publish(Some(21_000), 13_000));
-        assert!(v.valid(14_000));
-        assert!(!v.valid_in(epoch, 14_000));
-        assert!(v.valid_in(v.epoch, 14_000));
+        assert!(!v.publish(Some(Now::default().plus(21_000)), Now::both(13_000)));
+        assert!(v.valid(Now::both(14_000)));
+        assert!(!v.valid_in(epoch, Now::both(14_000)));
+        assert!(v.valid_in(v.epoch, Now::both(14_000)));
         // Invalidated: nothing acts, whatever comes next for old holds.
         let before = v.epoch;
         v.invalidate();
-        assert!(!v.valid(14_000));
-        assert!(!v.publish(Some(30_000), 15_000));
-        assert!(!v.valid_in(before, 16_000));
+        assert!(!v.valid(Now::both(14_000)));
+        assert!(!v.publish(Some(Now::default().plus(30_000)), Now::both(15_000)));
+        assert!(!v.valid_in(before, Now::both(16_000)));
     }
 
     fn hold(key: &str, generation: u64) -> Hold {
@@ -489,7 +522,7 @@ mod tests {
             key: "owners/x".into(),
             generation: landed.generation,
             before: None,
-            until_ms: owners.unresolved_until_ms(),
+            until_steady_ms: owners.unresolved_until_steady_ms(),
         };
         assert_eq!(run(retry(&owners, entry, |_, _| false)), Retried::Ended);
         assert_eq!(read("owners/x").holder, None);
@@ -499,7 +532,7 @@ mod tests {
             key: "owners/x".into(),
             generation: live.generation,
             before: None,
-            until_ms: owners.unresolved_until_ms(),
+            until_steady_ms: owners.unresolved_until_steady_ms(),
         };
         assert_eq!(entry.key(), "owners/x");
         assert_eq!(
@@ -552,7 +585,7 @@ mod tests {
                 key: key.into(),
                 generation,
                 before,
-                until_ms: owners.unresolved_until_ms(),
+                until_steady_ms: owners.unresolved_until_steady_ms(),
             };
             // Unchanged: it waits, however often it is read.
             let Retried::Waiting(entry) = run(retry(&owners, entry, |_, _| false)) else {
@@ -574,7 +607,7 @@ mod tests {
             key: "owners/p".into(),
             generation: 5,
             before: Some(nobody(4)),
-            until_ms: owners.unresolved_until_ms(),
+            until_steady_ms: owners.unresolved_until_steady_ms(),
         };
         t.set(t.get() + 5_000);
         assert_eq!(run(retry(&owners, entry, |_, _| false)), Retried::Ended);
@@ -605,7 +638,7 @@ mod tests {
                 key: "owners/o".into(),
                 generation: 5,
                 before: Some(before),
-                until_ms: owners.unresolved_until_ms(),
+                until_steady_ms: owners.unresolved_until_steady_ms(),
             };
             assert_eq!(run(retry(&owners, entry, |_, _| false)), Retried::Ended);
             assert_eq!(read("owners/o"), current);
@@ -616,18 +649,18 @@ mod tests {
             key: "owners/o".into(),
             generation: 5,
             before: Some(nobody(4)),
-            until_ms: owners.unresolved_until_ms(),
+            until_steady_ms: owners.unresolved_until_steady_ms(),
         };
         assert_eq!(run(retry(&owners, entry, |_, _| false)), Retried::Ended);
     }
 
     #[test]
     fn one_unresolved_write_is_kept_once() {
-        let entry = |generation, until_ms| PendingEntry::Unresolved {
+        let entry = |generation, until_steady_ms| PendingEntry::Unresolved {
             key: "owners/x".into(),
             generation,
             before: None,
-            until_ms,
+            until_steady_ms,
         };
         let mut entries = Vec::new();
         add(&mut entries, entry(5, 100));

@@ -58,6 +58,13 @@ Say a node wrote its lease last at time `t`, by its own clock.
 Both clocks are within the skew, so the first moment always comes before the
 second.
 
+**The node's own 8 s run on two clocks,** and are over as soon as one of them says so: the
+wall clock, and a steady one that nobody sets and that goes on while the machine
+sleeps. If somebody sets the wall clock back while the bucket is away, the node gets no
+more time by it. The steady clock counts from just before the write was sent. On Linux it
+is `CLOCK_BOOTTIME`, on macOS `CLOCK_MONOTONIC`. On other systems it is a clock that stands
+still while the machine sleeps, and then the wall clock alone tells of the sleep.
+
 `t` is read before the write is sent, never when its answer comes. The other nodes
 count from the date in the object. A node that counted from the answer would go on
 longer than they expect, by as long as the write took.
@@ -320,8 +327,8 @@ show another writer:
 A node fences another one only if all of this holds:
 
 1. Its own lease is valid, with room for one whole attempt (2.67 s).
-2. It has seen the other's lease unchanged for 6 s: a third of the ttl plus one
-   attempt. Only bodies that were just read count, not those kept from before.
+2. It has seen the other's lease unchanged for 6 s, by its steady clock: a third of the
+   ttl plus one attempt. Only bodies that were just read count, not those kept from before.
    After a lapse of its own the 6 s begin again, so after an outage every node
    renews first and judges later.
 3. The other's `written_at` is more than ttl plus grace old.
@@ -345,8 +352,8 @@ costs: one for each death and each surviving node. Of several apps in one proces
 fences it, and the others then need no read. Only its own fence tells a process that a
 lease ended: a read that shows another end may be an old one, and it looks again. It
 relies on its own fence for 30 s, as long as a write of the dead process may be under way:
-if somebody removed the fence, such a write can land over the absence. The survivors do not all ask at once. Each waits a little for each dead node: 50 ms for every
-node watched at most, never more than a second, drawn from the two names. When a
+if somebody removed the fence, such a write can land over the absence. The survivors do
+not all ask at once. Each waits a little for each dead node: 50 ms for every node watched at most, never more than a second, drawn from the two names. When a
 hundred leases end in one second, each survivor reads each of the hundred once, spread
 over about that second. A bucket that was away for all nodes ends no lease of another
 this way, since after a lapse of its own rule 2 begins again.
@@ -708,6 +715,8 @@ another broken promise. This shows that it can see the fault.
 | The same, replaced by a twin | The start stops | `a_first_write_replaced_before_its_reply_stops_the_start` |
 | The first read hangs, and finds a lease just renewed | The wait counts from the answer | `a_first_read_that_hangs_shortens_no_wait`, `a_first_read_that_hangs_takes_no_running_nodes_lease` |
 | The old process renews and stops between two reads | Its end has a wait of its own | `an_end_that_came_after_the_first_read_has_a_wait_of_its_own` |
+| Somebody sets a node's clock back while the bucket is away | It stops acting after its 8 s all the same | `a_clock_set_back_gives_a_node_no_more_time`, sim `a_clock_set_back_gives_no_second_owner` |
+| Somebody sets a node's clock forward | It fences nobody sooner by it | `a_wall_clock_that_is_set_ends_no_watch` |
 | The process stands still between reading two clocks | It waits longer, not less | `a_pause_between_the_two_clocks_shortens_no_wait` |
 | A fence without an instance is found, or appears late in the check | The first write is dated after it by twice the skew | `a_start_over_a_created_fence_dates_its_body_after_it` |
 | The floor is above this version, or is raised during the start | The node does not start, or releases its lease | `a_floor_above_this_version_stops_the_start` |
@@ -797,6 +806,26 @@ another broken promise. This shows that it can see the fault.
 | An older node of the app is live | Nothing is removed | `a_live_older_node_blocks_the_removal` |
 | A lease stayed `live` for a day without a write | It is fenced first, then removed | `a_live_lease_not_written_for_the_period_is_fenced_then_removed` |
 
+### Which clock bounds what
+
+A time that a node measures for itself, and after which another may act or which must not
+be used for longer, runs on the steady clock, or on both:
+
+| Time | Clock |
+| --- | --- |
+| The lease of this node: every event, acknowledgement, output, DELETE and socket that asks whether it is valid | The earlier of the two |
+| The watch before a fence | Steady; the dead node's date by the wall clock |
+| Waiting for an unresolved record; how long the app's word on record formats counts | Steady |
+| The start of a call that another node sent; the create of an operator's fence | The earlier of the two |
+| Writes that may still land at a clean stop (40 s); a witness's silence and retries | One that nobody sets. It may stand still in a sleep: then the wait is longer |
+
+These stay on the wall clock, since they hold a date that another machine wrote against
+this one's: when an actor of a fenced or released lease is free, how long a peer is trusted,
+the age of a signature, the life of a request to delete or restore, the age of objects and
+marks, links and webhooks, and alarms. A steady clock cannot read such a date. Hints of
+where an actor lives, pauses between tries and moves stay there too: a wrong clock costs a
+request or a delay.
+
 ## Known limits
 
 The first group can give an actor two owners. Each case needs a bucket that
@@ -819,6 +848,10 @@ serves old bodies, a clock off by more than the skew, or a lease deleted by hand
   node may be dated after its successor's.
 - **An operator's clock far behind,** and a create that was given up and lands
   later. Nobody checks that fence. Run `cluster fence` again until it succeeds.
+
+- **A machine that its host stopped** for more than about 7 s, as a virtual machine can be.
+  Neither of its clocks went on, so the node believes in its lease until its first answers
+  from the bucket.
 
 The second group only makes an actor or a node wait:
 

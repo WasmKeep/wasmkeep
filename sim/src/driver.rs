@@ -46,6 +46,11 @@ impl<G: Fn() -> u64> Clock for SkewedClock<G> {
         // Simulations start far enough from zero that skew never underflows.
         self.global().saturating_add_signed(self.skew_ms)
     }
+
+    fn steady_ms(&self) -> u64 {
+        // Global time as it is given: nobody sets this node's clock.
+        self.global()
+    }
 }
 
 impl<G: Fn() -> u64> SkewedClock<G> {

@@ -315,6 +315,10 @@ pub async fn fence_app_nodes(
         fn now_ms(&self) -> u64 {
             now()
         }
+
+        fn steady_ms(&self) -> u64 {
+            wasmkeep_cluster::lease::steady_ms()
+        }
     }
     let prefix = if prefix.is_empty() || prefix.ends_with('/') {
         prefix.to_owned()

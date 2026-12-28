@@ -97,6 +97,10 @@ impl Clock for SimClock {
         let start = START.with(std::cell::Cell::get).expect("started");
         EPOCH_MS + u64::try_from(start.elapsed().as_millis()).unwrap_or(0)
     }
+
+    fn steady_ms(&self) -> u64 {
+        self.now_ms()
+    }
 }
 
 /// Faults aimed at the next request of a kind.

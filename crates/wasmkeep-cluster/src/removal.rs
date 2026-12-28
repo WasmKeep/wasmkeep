@@ -1187,6 +1187,10 @@ mod tests {
         fn now_ms(&self) -> u64 {
             self.0
         }
+
+        fn steady_ms(&self) -> u64 {
+            self.now_ms()
+        }
     }
 
     /// An actor's record at generation 5 naming nobody, its delete's two

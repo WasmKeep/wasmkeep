@@ -102,6 +102,7 @@ tests use for it. The full texts are in Git, in this file at the tag `v0.19.0`.
 | 2026-12-24, own release | An acquisition waits for this node's own release: 30 to 41 of 100 requests after a cut write got a `503` | [Giving up](../protocols/leases.md#giving-an-actor-up) |
 | 2026-12-24, restart | After a complete stop a restart waits for nothing | [A complete stop](../protocols/leases.md#a-complete-stop), [starting](../protocols/leases.md#starting-a-node) |
 | 2026-12-28 | A dead node is fenced when its lease and the grace end, not at the next round of reads. The rounds come every 3 s, and that wait gave nothing: the fence decides on a read of its own. | [Fencing](../protocols/leases.md#by-a-peer) |
+| 2026-12-28, the steady clock | A node's own time runs on a clock that nobody sets too, and ends by the earlier one. Somebody who set the clock back while the bucket was away gave the node more than its 8 s, and another could take its actors meanwhile. The clock must go on while the machine sleeps, which Rust's `Instant` does not on Linux or macOS. | [The rule](../protocols/leases.md#the-rule-that-everything-serves), [which clock bounds what](../protocols/leases.md#which-clock-bounds-what) |
 
 ## Alternatives
 
