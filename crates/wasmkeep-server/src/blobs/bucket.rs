@@ -18,6 +18,7 @@ use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 use super::host::Gate;
 use super::keys::{DEFAULT_CONTENT_TYPE, check_key};
 use super::late::{Claim, Claims, Ended, FileRequests, Waiting, ask};
+use super::sealed::CHANGED;
 use super::streams::{Source, Spooled};
 use super::{MAX_BUFFERED, Namespace, Write, now_ms, random_id, unavailable};
 use crate::settle::Only;
@@ -236,13 +237,16 @@ impl Bucket {
         }
     }
 
-    /// The bytes `[start, start + length)`, within the object, of its version `etag`. Nothing
+    /// The bytes `[start, start + length)`, within the object, of its version `etag`. With
+    /// `size`, what the object had then, the answer is looked at too: some stores give the
+    /// version that is there now. Nothing
     /// else is asked of the bucket. `None`: there is no file any more.
     pub(super) async fn open_part(
         &self,
         ns: &Namespace,
         key: &str,
         etag: &str,
+        size: Option<u64>,
         start: u64,
         length: u64,
     ) -> Result<Option<Source>, BlobError> {
@@ -255,11 +259,16 @@ impl Bucket {
             ..GetOptions::default()
         };
         match self.store.get_opts(&self.path(ns, key)?, options).await {
+            Ok(r)
+                if size.is_some_and(|size| {
+                    r.meta.size != size || r.meta.e_tag.as_deref().unwrap_or_default() != etag
+                }) =>
+            {
+                Err(unavailable(CHANGED))
+            }
             Ok(r) => Ok(Some(Source::Bucket(r.into_stream()))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(object_store::Error::Precondition { .. }) => {
-                Err(unavailable("the file changed while it was opened"))
-            }
+            Err(object_store::Error::Precondition { .. }) => Err(unavailable(CHANGED)),
             Err(e) => Err(bucket_error(e)),
         }
     }
@@ -703,8 +712,7 @@ impl Bucket {
         });
         // A listing has no types: each entry's comes from its own head. A
         // file deleted since it was listed is left out.
-        let looks = self.reading.get().map(super::sealed::Reading::files);
-        let looks = looks.is_some_and(|files| files >= super::sealed::Files::Sealed);
+        let looks = !self.holds_files().await?;
         let entries: Vec<Option<BlobInfo>> = futures_util::stream::iter(found)
             .map(|(key, meta)| async move {
                 if looks {

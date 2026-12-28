@@ -29,9 +29,6 @@ use crate::sealed::file::{self, FileForm, Opening, SealedFile, Span};
 use crate::sealed::{DataKey, ObjectName, SealedError};
 use crate::warn_limit::WarnLimit;
 
-/// A file larger than this is opened on a thread that may take its time.
-const ASIDE: usize = 256 * 1024;
-
 type Bytes_ = BoxStream<'static, object_store::Result<Bytes>>;
 
 /// How an app's files stand. Each step takes up what the ones before do.
@@ -41,8 +38,6 @@ type Bytes_ = BoxStream<'static, object_store::Result<Bytes>>;
 pub(crate) enum Files {
     /// In the clear, and nobody looks at what they begin with.
     Plain,
-    /// Still so, and links lead to nodes alone: the step before the first is encrypted.
-    Links,
     /// What is written is encrypted; what was there before may be in the clear.
     Sealed,
     /// None is in the clear: such a one is refused.
@@ -52,11 +47,34 @@ pub(crate) enum Files {
 /// What reading takes of the app: how its files stand, and its data keys.
 #[wasmtime_wasi::async_trait]
 pub(crate) trait FileKeys: Send + Sync {
-    /// How the files stand, and the lowest data key number that one may be under.
-    fn stand(&self) -> (Files, u64);
+    /// How the files stand, and the lowest data key number that one may be under. It may
+    /// have to be asked of the bucket first.
+    ///
+    /// # Errors
+    /// It is not known now, or the node does not serve the app: why.
+    async fn stand(&self) -> Result<(Files, u64), String>;
 
     /// The data key of this number.
-    async fn key(&self, number: u64) -> Result<Arc<DataKey>, String>;
+    async fn key(&self, number: u64) -> Result<Arc<DataKey>, NoKey>;
+}
+
+/// Why there is no data key of a number.
+// Nothing says it yet.
+#[cfg_attr(not(test), expect(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoKey {
+    /// Nobody could say: it may be there the next time.
+    Unasked(String),
+    /// There is none that this node opens.
+    None(String),
+}
+
+/// What one operation goes by, from its beginning to its end.
+#[derive(Clone, Copy)]
+struct Looks<'a> {
+    reading: &'a Reading,
+    files: Files,
+    oldest: u64,
 }
 
 /// Reads the files of one app.
@@ -76,10 +94,6 @@ impl Reading {
             warns: WarnLimit::new("a file that does not open"),
             labels,
         }
-    }
-
-    pub(super) fn files(&self) -> Files {
-        self.keys.stand().0
     }
 
     /// The answer for an object that is not the file `key`. The app gets the file's name and
@@ -118,9 +132,24 @@ enum Failed {
 
 impl From<SealedError> for Failed {
     fn from(e: SealedError) -> Self {
+        let mut why = e.to_string();
+        if matches!(e, SealedError::LaterForm(_)) {
+            why.push_str(
+                ". A later release of WasmKeep wrote it: let the app's nodes run that release again",
+            );
+        }
         Self::Not {
             again: matches!(e, SealedError::Altered | SealedError::CutShort(_)),
-            why: e.to_string(),
+            why,
+        }
+    }
+}
+
+impl From<NoKey> for Failed {
+    fn from(e: NoKey) -> Self {
+        match e {
+            NoKey::Unasked(why) => Self::Bucket(unavailable(why)),
+            NoKey::None(why) => Self::Not { why, again: false },
         }
     }
 }
@@ -128,9 +157,7 @@ impl From<SealedError> for Failed {
 fn store(e: object_store::Error) -> Failed {
     match e {
         object_store::Error::NotFound { .. } => Failed::Gone,
-        object_store::Error::Precondition { .. } => {
-            Failed::Bucket(unavailable("the file changed while it was opened"))
-        }
+        object_store::Error::Precondition { .. } => changed(),
         e => Failed::Bucket(bucket_error(e)),
     }
 }
@@ -162,6 +189,12 @@ impl Begun {
         Ok(())
     }
 
+    /// Leaves out what comes before the first chunk of `span`, which was read.
+    fn pass_over(&mut self, span: &Span) {
+        let header = usize::try_from(span.object.start).unwrap_or(usize::MAX);
+        let _ = self.first.split_to(header.min(self.first.len()));
+    }
+
     /// All of it again, as one stream.
     fn whole(self) -> Bytes_ {
         let first = futures_util::stream::iter([Ok(self.first.freeze())]);
@@ -171,28 +204,37 @@ impl Begun {
 
 impl Bucket {
     /// How this app's files are read, if somebody has to look at how they begin.
-    fn looks(&self) -> Option<&Reading> {
-        let reading = self.reading.get()?;
-        (reading.files() >= Files::Sealed).then_some(reading)
+    async fn looks(&self) -> Result<Option<Looks<'_>>, BlobError> {
+        let Some(reading) = self.reading.get() else {
+            return Ok(None);
+        };
+        let (files, oldest) = reading.keys.stand().await.map_err(unavailable)?;
+        Ok((files >= Files::Sealed).then_some(Looks {
+            reading,
+            files,
+            oldest,
+        }))
     }
 
-    /// Whether a link may lead to the bucket itself: not once the app's files are about to
-    /// be encrypted, since what lies there is no file then.
-    pub(super) fn links_to_objects(&self) -> bool {
-        let files = self.reading.get().map(Reading::files);
-        files.is_none_or(|files| files < Files::Links)
+    /// Whether what lies in the bucket are the files, so that a link may lead there.
+    pub(super) async fn holds_files(&self) -> Result<bool, BlobError> {
+        Ok(self.looks().await?.is_none())
     }
 
     /// The object that begins as `begun`, of `len` bytes, as the file `key`: `None` for one
     /// in the clear.
     async fn judge(
         &self,
-        reading: &Reading,
+        looks: Looks<'_>,
         (ns, key): (&Namespace, &str),
         begun: &mut Begun,
         len: u64,
     ) -> Result<Option<SealedFile>, Failed> {
-        let (files, oldest) = reading.keys.stand();
+        let Looks {
+            reading,
+            files,
+            oldest,
+        } = looks;
         let (header, number) = match file::form(&begun.first)? {
             FileForm::Plain if files == Files::Only => {
                 return Err(Failed::Not {
@@ -203,9 +245,12 @@ impl Bucket {
             FileForm::Plain => return Ok(None),
             FileForm::Sealed { header, number } => (header, number),
         };
+        // Before the key is asked for: whoever writes to the bucket does not choose which.
+        if number < oldest {
+            return Err(SealedError::NoLongerTaken { number, oldest }.into());
+        }
         begun.fill(header).await?;
-        let data_key = reading.keys.key(number).await;
-        let data_key = data_key.map_err(|why| Failed::Not { why, again: false })?;
+        let data_key = reading.keys.key(number).await?;
         let name = ObjectName::file(&reading.root, ns.rel(), key);
         Ok(Some(SealedFile::open(
             [&*data_key],
@@ -220,7 +265,7 @@ impl Bucket {
     /// that is longer than any written today.
     async fn look_once(
         &self,
-        reading: &Reading,
+        looks: Looks<'_>,
         at: (&Namespace, &str),
         path: &Path,
     ) -> Result<Found, Failed> {
@@ -236,10 +281,7 @@ impl Bucket {
             // An empty object has no first byte to ask for. It is in the clear: a sealed file
             // has a header.
             Err(e) => {
-                return self
-                    .empty(reading, at.1, path)
-                    .await
-                    .unwrap_or(Err(store(e)));
+                return self.empty(looks, at.1, path).await.unwrap_or(Err(store(e)));
             }
         };
         let (meta, attributes) = (got.meta.clone(), got.attributes.clone());
@@ -253,7 +295,7 @@ impl Bucket {
             let more = self.store.get_opts(path, more).await.map_err(store)?;
             begun.rest = more.into_stream();
         }
-        let sealed = self.judge(reading, at, &mut begun, meta.size).await?;
+        let sealed = self.judge(looks, at, &mut begun, meta.size).await?;
         let mut info = info(at.1, &meta, Some(&attributes));
         tell(&mut info, sealed.as_ref());
         Ok(Found { info, sealed })
@@ -262,7 +304,7 @@ impl Bucket {
     /// The object at `path` if it is empty.
     async fn empty(
         &self,
-        reading: &Reading,
+        looks: Looks<'_>,
         key: &str,
         path: &Path,
     ) -> Option<Result<Found, Failed>> {
@@ -274,7 +316,7 @@ impl Bucket {
         if got.meta.size != 0 {
             return None;
         }
-        if reading.files() == Files::Only {
+        if looks.files == Files::Only {
             return Some(Err(Failed::Not {
                 why: "it is in the clear, and the app takes encrypted files only".into(),
                 again: false,
@@ -286,12 +328,12 @@ impl Bucket {
 
     /// The file's size, type and version.
     pub(super) async fn look(&self, ns: &Namespace, key: &str) -> Result<Option<Found>, BlobError> {
-        let Some(reading) = self.looks() else {
+        let Some(looks) = self.looks().await? else {
             return Ok(self.head_object(ns, key).await?.map(Found::from));
         };
         let path = self.path(ns, key)?;
-        self.twice(reading, key, || {
-            async { self.look_once(reading, (ns, key), &path).await }.boxed()
+        self.twice(looks.reading, key, || {
+            async { self.look_once(looks, (ns, key), &path).await }.boxed()
         })
         .await
     }
@@ -325,14 +367,14 @@ impl Bucket {
         ns: &Namespace,
         key: &str,
     ) -> Result<Option<(BlobInfo, Vec<u8>)>, BlobError> {
-        let Some(reading) = self.looks() else {
+        let Some(looks) = self.looks().await? else {
             return self.get_object(ns, key).await;
         };
         let path = self.path(ns, key)?;
         let got = self
-            .twice(reading, key, || {
+            .twice(looks.reading, key, || {
                 async {
-                    let (info, sealed, mut begun) = self.begin(reading, (ns, key), &path).await?;
+                    let (info, sealed, mut begun) = self.begin(looks, (ns, key), &path).await?;
                     if info.size > MAX_BUFFERED {
                         return Err(Failed::Bucket(BlobError::TooLarge));
                     }
@@ -340,16 +382,16 @@ impl Bucket {
                         begun.fill(usize::MAX).await?;
                         return Ok((info, begun.first.to_vec()));
                     };
-                    let len = usize::try_from(sealed.object_len()).unwrap_or(usize::MAX);
-                    begun.fill(len.saturating_add(1)).await?;
-                    let object = begun.first.freeze();
-                    let open = move || whole(sealed, object);
-                    let file = if len > ASIDE {
-                        let opened = tokio::task::spawn_blocking(open).await;
-                        opened.map_err(|e| Failed::Bucket(unavailable(e)))??
-                    } else {
-                        open()?
+                    // Its size was sealed: made once, and one chunk beside it.
+                    let mut file = Vec::with_capacity(info.size as usize);
+                    let Some(span) = sealed.span(0, info.size)? else {
+                        return Ok((info, file));
                     };
+                    begun.pass_over(&span);
+                    let mut chunks = Chunks::new(sealed, span, begun.whole());
+                    while let Some(chunk) = chunks.next().await {
+                        file.extend_from_slice(&chunk?);
+                    }
                     Ok((info, file))
                 }
                 .boxed()
@@ -361,7 +403,7 @@ impl Bucket {
     /// Asks for a whole object, and reads its beginning.
     async fn begin(
         &self,
-        reading: &Reading,
+        looks: Looks<'_>,
         at: (&Namespace, &str),
         path: &Path,
     ) -> Result<(BlobInfo, Option<SealedFile>, Begun), Failed> {
@@ -373,7 +415,7 @@ impl Bucket {
         let mut info = info(at.1, &got.meta, Some(&got.attributes));
         let len = got.meta.size;
         let mut begun = Begun::of(got.into_stream()).await?;
-        let sealed = self.judge(reading, at, &mut begun, len).await?;
+        let sealed = self.judge(looks, at, &mut begun, len).await?;
         tell(&mut info, sealed.as_ref());
         Ok((info, sealed, begun))
     }
@@ -384,23 +426,20 @@ impl Bucket {
         ns: &Namespace,
         key: &str,
     ) -> Result<Option<(BlobInfo, Source)>, BlobError> {
-        let Some(reading) = self.looks() else {
+        let Some(looks) = self.looks().await? else {
             return self.stream_object(ns, key).await;
         };
         let path = self.path(ns, key)?;
-        self.twice(reading, key, || {
+        self.twice(looks.reading, key, || {
             async {
-                let (info, sealed, begun) = self.begin(reading, (ns, key), &path).await?;
+                let (info, sealed, mut begun) = self.begin(looks, (ns, key), &path).await?;
                 let Some(sealed) = sealed else {
                     return Ok((info, Source::Bucket(begun.whole())));
                 };
                 let Some(span) = sealed.span(0, info.size)? else {
                     return Ok((info, Source::Empty));
                 };
-                // What was read of the first chunk behind the header is its beginning.
-                let skip = span.object.start as usize;
-                let mut begun = begun;
-                let _ = begun.first.split_to(skip.min(begun.first.len()));
+                begun.pass_over(&span);
                 let source = checked(sealed, span, begun.whole()).await?;
                 Ok((info, source))
             }
@@ -418,14 +457,22 @@ impl Bucket {
         length: u64,
     ) -> Result<Option<Source>, BlobError> {
         let Found { info, sealed } = found;
-        let (Some(reading), Some(sealed)) = (self.reading.get(), sealed) else {
-            return self
-                .open_part(ns, &info.key, &info.etag, start, length)
-                .await;
+        let looks = self.looks().await?;
+        let (looks, sealed) = match (looks, sealed) {
+            (Some(looks), Some(sealed)) => (looks, sealed),
+            // In the clear when it was looked at: the answer has to be of that object, also on a
+            // store that does not keep to the version, or sealed bytes would pass for the file.
+            (looks, None) => {
+                let size = looks.map(|_| info.size);
+                return self
+                    .open_part(ns, &info.key, &info.etag, size, start, length)
+                    .await;
+            }
+            (None, Some(_)) => return Err(unavailable(CHANGED)),
         };
         let path = self.path(ns, &info.key)?;
         let sealed = std::sync::Mutex::new(Some(sealed));
-        self.twice(reading, &info.key, || {
+        self.twice(looks.reading, &info.key, || {
             async {
                 let known = sealed.lock().unwrap_or_else(|p| p.into_inner()).take();
                 let file = match known {
@@ -433,7 +480,7 @@ impl Bucket {
                     // Once more, from the header on: of the same version, or it is said that the
                     // file changed.
                     None => {
-                        let now = self.look_once(reading, (ns, &info.key), &path).await?;
+                        let now = self.look_once(looks, (ns, &info.key), &path).await?;
                         if now.info.etag != info.etag {
                             return Err(changed());
                         }
@@ -457,8 +504,11 @@ impl Bucket {
     }
 }
 
+/// Said of a file whose second answer is of another version than the first.
+pub(super) const CHANGED: &str = "the file changed while it was opened";
+
 fn changed() -> Failed {
-    Failed::Bucket(unavailable("the file changed while it was opened"))
+    Failed::Bucket(unavailable(CHANGED))
 }
 
 /// What the object says of itself is the object's; of the file, only what was sealed is true.
@@ -469,39 +519,16 @@ fn tell(info: &mut BlobInfo, sealed: Option<&SealedFile>) {
     }
 }
 
-/// The file in the whole object `object`.
-fn whole(sealed: SealedFile, object: Bytes) -> Result<Vec<u8>, SealedError> {
-    let mut out = Vec::with_capacity(sealed.size() as usize);
-    let Some(span) = sealed.span(0, sealed.size())? else {
-        return Ok(out);
-    };
-    let from = object.len().min(span.object.start as usize);
-    let mut opening = sealed.read(span);
-    opening.push(object.slice(from..));
-    while let Some(part) = opening.next()? {
-        out.extend_from_slice(&part);
-    }
-    opening.end()?;
-    Ok(out)
-}
-
 /// The part of the file that is in `span`, of which `object` gives the bytes. Its first
 /// chunk was good once this returns.
 async fn checked(sealed: SealedFile, span: Span, object: Bytes_) -> Result<Source, Failed> {
-    let mut chunks = Chunks {
-        opening: sealed.read(span),
-        object,
-        over: false,
-    };
+    let mut chunks = Chunks::new(sealed, span, object);
     // There is one: a span is never of nothing.
     let first = match chunks.next().await {
         Some(first) => first,
         None => return Err(SealedError::CutShort(0).into()),
     };
-    let first = first.map_err(|e| match e {
-        Bad::Sealed(e) => e.into(),
-        Bad::Store(e) => store(e),
-    })?;
+    let first = first?;
     let rest = futures_util::stream::unfold(chunks, |mut chunks| async move {
         let next = chunks.next().await?;
         Some((next.map_err(object_store::Error::from), chunks))
@@ -513,6 +540,15 @@ async fn checked(sealed: SealedFile, span: Span, object: Bytes_) -> Result<Sourc
 enum Bad {
     Sealed(SealedError),
     Store(object_store::Error),
+}
+
+impl From<Bad> for Failed {
+    fn from(bad: Bad) -> Self {
+        match bad {
+            Bad::Sealed(e) => e.into(),
+            Bad::Store(e) => store(e),
+        }
+    }
 }
 
 impl From<Bad> for object_store::Error {
@@ -536,6 +572,14 @@ struct Chunks {
 }
 
 impl Chunks {
+    fn new(sealed: SealedFile, span: Span, object: Bytes_) -> Self {
+        Self {
+            opening: sealed.read(span),
+            object,
+            over: false,
+        }
+    }
+
     /// The next one. `None` only after the last, once the object had nothing more: an object
     /// that ends before, or goes on after, is an error.
     async fn next(&mut self) -> Option<Result<Bytes, Bad>> {

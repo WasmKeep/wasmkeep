@@ -67,14 +67,15 @@ struct Stands(Mutex<(Files, u64)>);
 
 #[wasmtime_wasi::async_trait]
 impl FileKeys for Stands {
-    fn stand(&self) -> (Files, u64) {
-        *self.0.lock().unwrap()
+    async fn stand(&self) -> Result<(Files, u64), String> {
+        Ok(*self.0.lock().unwrap())
     }
 
-    async fn key(&self, number: u64) -> Result<Arc<DataKey>, String> {
+    async fn key(&self, number: u64) -> Result<Arc<DataKey>, NoKey> {
         match number {
             3..=7 => Ok(Arc::new(data_key(number))),
-            _ => Err(format!("there is no data key {number}")),
+            8 => Err(NoKey::Unasked("no answer".into())),
+            _ => Err(NoKey::None(format!("there is no data key {number}"))),
         }
     }
 }
@@ -578,7 +579,7 @@ async fn what_is_asked_of_the_bucket() {
 #[tokio::test]
 async fn an_app_that_made_no_choice_reads_as_before() {
     let mut seen = Vec::new();
-    for files in [None, Some(Files::Plain), Some(Files::Links)] {
+    for files in [None, Some(Files::Plain)] {
         let (mut app, store) = app(files.unwrap_or(Files::Plain));
         if files.is_none() {
             let super::super::Backend::Bucket(bucket) = &mut app.blobs.backend else {
@@ -608,7 +609,6 @@ async fn an_app_that_made_no_choice_reads_as_before() {
         seen.push(asked);
     }
     assert_eq!(seen[0], seen[1]);
-    assert_eq!(seen[0], seen[2]);
     assert!(!seen[0].iter().any(|one| one.range == Some(0..1024)));
 }
 
@@ -847,6 +847,42 @@ async fn a_file_written_again_between_the_two_requests() {
     }
 }
 
+/// The same with a file in the clear, which a sealed one replaces: on a bucket that gives
+/// whatever version is there its bytes would pass for the file.
+#[tokio::test]
+async fn a_sealed_file_never_comes_for_a_part_of_a_plain_one() {
+    let old = content(3 * C);
+    // Of the same length, and of another.
+    for new in [content(3 * C - 122 - 3 * 16), content(9)] {
+        let new = sealed(&new);
+        for any_version in [false, true] {
+            let (app, store) = app(Files::Sealed);
+            store.any_version.store(any_version, Ordering::SeqCst);
+            app.put(KEY, old.clone()).await;
+            *store.before.lock().unwrap() = Some((2, new.clone()));
+            match app.stream(KEY, Some((9, 9))).await {
+                Err(BlobError::Unavailable(why)) => assert_eq!(why, CHANGED),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+/// What the app takes no more is refused before its key is asked for, and a key that nobody
+/// could ask for says nothing of the file.
+#[tokio::test]
+async fn a_key_that_cannot_be_asked_for_is_no_fault_of_the_file() {
+    let (app, _) = app(Files::Only);
+    app.put(KEY, sealed_as(8, KEY, KIND, b"file")).await;
+    match app.blobs.head(&ns(), KEY).await {
+        Err(BlobError::Unavailable(why)) => assert_eq!(why, "no answer"),
+        other => panic!("{other:?}"),
+    }
+    app.at(Files::Only, 9);
+    let said = app.refusals(KEY).await;
+    assert!(said[0].contains("data key 8"), "{said:?}");
+}
+
 /// One wrong answer is read again before a file is called altered; two of them are enough.
 #[tokio::test]
 async fn an_object_is_read_again_before_it_is_called_altered() {
@@ -959,12 +995,11 @@ async fn a_file_is_never_held_whole() {
     assert!(app.blobs.get(&ns(), KEY).await.unwrap().unwrap().1 == largest);
 }
 
-/// Links lead to nodes from the step before the first file is encrypted.
+/// Links lead to nodes once the app encrypts its files.
 #[tokio::test]
 async fn links_lead_to_the_bucket_only_before_files_are_encrypted() {
     for (files, node) in [
         (Files::Plain, false),
-        (Files::Links, true),
         (Files::Sealed, true),
         (Files::Only, true),
     ] {

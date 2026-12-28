@@ -334,7 +334,7 @@ impl Blobs {
         };
         let name = links::filename(filename, key);
         if let (Some(presigner), Backend::Bucket(b)) = (&links.settings.presigner, &self.backend)
-            && b.links_to_objects()
+            && b.holds_files().await?
             && let Some(signer) = presigner.signer().await
         {
             let disposition = links::disposition(inline, &name);
