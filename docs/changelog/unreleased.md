@@ -53,6 +53,11 @@
 
 ### Fixed
 
+- `state give-up-sealing` bounds each attempt to restore the encryption marker
+  when sealing finishes concurrently. A silent bucket now leads to an explicit
+  warning that the marker may be off, even with the bucket client's timeout
+  disabled, rather than leaving the command stuck (#1142).
+
 - `app usage` no longer warns just because the latest run has not ended.
   In the current reporting period it warns once samples are more than two
   sampling intervals overdue. Unfinished earlier runs and past periods remain
