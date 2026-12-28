@@ -546,6 +546,64 @@ async fn an_unready_node_leaves_command_claims_for_ready_nodes() {
     );
 }
 
+/// A transient marker read must not consume a retry requested after a command
+/// could not be answered. The next unchanged marker still relists that request.
+#[tokio::test]
+async fn a_failed_marker_read_preserves_the_command_retry() {
+    let store = Arc::new(SlowNodeReads::default());
+    // Its startup check stays pending, so only these explicit passes list asks.
+    let node = quiet_node(&store);
+    let root = StateRoot::new("", "t", "default");
+    let key = crate::asks::key(&root, &control::new_ordered_request_id());
+    let ask = crate::asks::Ask {
+        run: "retry-after-marker-error".into(),
+        deploy: 1,
+        within_ms: 10_000,
+        held: Vec::new(),
+        call: None,
+    };
+    store
+        .put(&StorePath::from(key.clone()), ask.encode().into())
+        .await
+        .unwrap();
+    store
+        .put(
+            &StorePath::from(control::CHANGED),
+            bytes::Bytes::from_static(b"unchanged").into(),
+        )
+        .await
+        .unwrap();
+    let mut watch = control::ControlWatch::new();
+    let mut asked_with = None;
+    let marker = node.refresh_control_if_changed(&mut watch).await;
+    let unchanged = marker.clone();
+    node.list_asks_if_changed(marker, &mut asked_with).await;
+    assert_eq!(node.take_asks(), vec![key.clone()]);
+
+    node.look_for_asks_again();
+    *store.fail.lock().unwrap() = Some(control::CHANGED.into());
+    let marker = node.refresh_control_if_changed(&mut watch).await;
+    assert_eq!(marker, None, "the injected marker read failed");
+    node.list_asks_if_changed(marker, &mut asked_with).await;
+    assert!(node.take_asks().is_empty());
+
+    *store.fail.lock().unwrap() = None;
+    let marker = node.refresh_control_if_changed(&mut watch).await;
+    assert_eq!(marker, unchanged, "no new command announcement");
+    node.list_asks_if_changed(marker.clone(), &mut asked_with)
+        .await;
+    assert_eq!(
+        node.take_asks(),
+        vec![key],
+        "the unanswered command is retried"
+    );
+    node.list_asks_if_changed(marker, &mut asked_with).await;
+    assert!(
+        node.take_asks().is_empty(),
+        "a successful listing consumed the retry"
+    );
+}
+
 /// A [`fast_node`] whose lease outlasts a stalled runtime, for every test that
 /// holds an actor and is not about lease timing: across several uploads, a
 /// restore's listings, or two writes of its record. With `fast_node`'s 1 s lease

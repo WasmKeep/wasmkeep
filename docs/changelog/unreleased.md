@@ -53,6 +53,13 @@
 
 ### Fixed
 
+- Lease reads that cross a fence write are distinguished from older bucket
+  copies in logs and monitoring guidance, without changing lease decisions
+  or aggregate read counters (#1136).
+
+- A failed command-marker read preserves pending operator-command retries,
+  so the next successful read can retry even when the marker is unchanged.
+
 - A node still checking its app during startup leaves `map check` requests
   available for a ready node, or for retry within the command's time limit,
   instead of claiming them and immediately reporting "not checked" (#1134).

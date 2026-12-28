@@ -1,5 +1,47 @@
 use super::*;
 
+/// Equal dates describe a normal crossing only for the same instance's
+/// live/fenced bodies. A superseded instance can have that date too.
+#[test]
+fn lease_read_reports_distinguish_a_fence_crossing_from_stale_bodies() {
+    let c = cfg();
+    let live = |instance: &str, written_at_ms| NodeLeaseObject {
+        state: NodeState::Live,
+        instance: Some(instance.into()),
+        written_at_ms,
+    };
+    let held = NodeLeaseObject {
+        state: NodeState::Fenced,
+        ..live("i2", 21_000)
+    };
+    for (read, reason) in [
+        (live("i2", 21_000), BehindReason::FenceCrossing),
+        (live("i2", 20_000), BehindReason::OlderOrSuperseded),
+        (live("i1", 21_000), BehindReason::OlderOrSuperseded),
+    ] {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&events);
+        let reads = NewestReads::new().with_report(move |e| seen.lock().unwrap().push(e.clone()));
+        // i2 writing again confirms that i1 was superseded, before the fence.
+        reads.observe("b", &live("i1", 1_000), &c);
+        reads.observe("b", &live("i2", 20_000), &c);
+        reads.observe("b", &live("i2", 21_000), &c);
+        reads.observe("b", &held, &c);
+        assert!(reads.behind("b", &read, 30_000, &c));
+        assert_eq!(reads.newest("b"), Some(held.clone()));
+        assert_eq!(reads.behind_count(), 1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [ReadEvent::Behind {
+                node: "b".into(),
+                held_ms: 21_000,
+                read_ms: read.written_at_ms,
+                reason,
+            }]
+        );
+    }
+}
+
 /// The word of a complete stop counts in a `released` body of the instance it names,
 /// and nowhere else; a reader finds everything else where it was.
 #[test]
