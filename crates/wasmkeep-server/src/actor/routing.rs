@@ -83,23 +83,39 @@ pub(crate) const TOO_MANY: &str = "too many calls: at most 16 in one call-many";
 /// ([`BodyBudget::one`]), or shared by the entries of a batch, so that a
 /// batch buffers no more than one call (ADR 0025).
 #[derive(Debug)]
-pub(crate) struct BodyBudget(std::sync::atomic::AtomicUsize);
+pub(crate) struct BodyBudget {
+    remaining: std::sync::atomic::AtomicUsize,
+    status_only: bool,
+}
 
 impl BodyBudget {
     /// [`MAX_CALL_BODY`], for one call or one batch.
     pub(crate) fn one() -> Self {
-        Self(std::sync::atomic::AtomicUsize::new(MAX_CALL_BODY))
+        Self {
+            remaining: std::sync::atomic::AtomicUsize::new(MAX_CALL_BODY),
+            status_only: false,
+        }
+    }
+
+    fn job() -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicUsize::new(4096),
+            status_only: true,
+        }
     }
 
     /// Takes `n` bytes, or nothing and `false` if fewer are left.
     fn take(&self, n: usize) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        let mut left = self.0.load(Acquire);
+        let mut left = self.remaining.load(Acquire);
         loop {
             let Some(rest) = left.checked_sub(n) else {
                 return false;
             };
-            match self.0.compare_exchange_weak(left, rest, AcqRel, Acquire) {
+            match self
+                .remaining
+                .compare_exchange_weak(left, rest, AcqRel, Acquire)
+            {
                 Ok(_) => return true,
                 Err(now) => left = now,
             }
@@ -108,12 +124,13 @@ impl BodyBudget {
 
     /// The bytes left.
     fn left(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.remaining.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Gives back `n` bytes taken by a response that was dropped.
     fn give(&self, n: usize) {
-        self.0.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+        self.remaining
+            .fetch_add(n, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -530,6 +547,33 @@ impl ServiceInner {
             Caller::Actor(me, ..) => Some(me),
             Caller::Front | Caller::Command => None,
         };
+        use wasmkeep_sdk::jobs::{
+            MAX_TIMEOUT_SECONDS, SCHEDULER_CLASS, SCHEDULER_NAME, TIMEOUT_HEADER,
+        };
+        if self.scheduler
+            && target.class() == SCHEDULER_CLASS
+            && (target.name() != SCHEDULER_NAME || !matches!(caller, Caller::Command))
+        {
+            return Err(CallError::Failed("scheduler is private".into()));
+        }
+        // Only the installed component supplies this header. build_request
+        // removes it before routing. Leave all app budgets alone.
+        let job_budget;
+        let (limit, budget) = if self.scheduler
+            && me.is_some_and(|a| a.class() == SCHEDULER_CLASS && a.name() == SCHEDULER_NAME)
+        {
+            let seconds = request
+                .headers
+                .iter()
+                .find(|(k, _)| k == TIMEOUT_HEADER)
+                .and_then(|(_, s)| s.parse::<u8>().ok())
+                .filter(|n| (1..=MAX_TIMEOUT_SECONDS).contains(n))
+                .ok_or_else(|| CallError::Failed("missing job deadline".into()))?;
+            job_budget = BodyBudget::job();
+            (limit.min(Duration::from_secs(seconds.into())), &job_budget)
+        } else {
+            (limit, budget)
+        };
         if me == Some(&target) || chain.contains(&target) {
             return Err(CallError::Reentrant);
         }
@@ -759,8 +803,13 @@ impl ServiceInner {
                             Err(CallError::Failed(refused.why))
                         }
                         ended => {
+                            let trap = budget.status_only
+                                && matches!(ended, Ok(Ok(Some(Ended::Trapped(_)))));
                             let refused = unanswered(ended, self.mailboxes.is_closed());
                             self.not_now(&target, &refused, "call");
+                            if trap {
+                                return Err(CallError::Failed("target trapped".into()));
+                            }
                             Err(CallError::Failed(format!(
                                 "callee unavailable: {}",
                                 refused.why
@@ -1059,6 +1108,25 @@ pub(super) async fn collect_response(
 ) -> Result<CallResponse, CallError> {
     use http_body_util::BodyExt;
     let (parts, mut body) = response.into_parts();
+    if budget.status_only {
+        // Poll only up to the first 4 KiB. Drop the rest of the final
+        // frame and the stream. No body bytes or headers enter the guest.
+        let mut left = budget.left();
+        while left > 0 {
+            let Some(frame) = body.frame().await else {
+                break;
+            };
+            let frame = frame.map_err(|_| CallError::Failed("answer cut off".into()))?;
+            if let Ok(data) = frame.into_data() {
+                left = left.saturating_sub(data.len());
+            }
+        }
+        return Ok(CallResponse {
+            status: parts.status.as_u16(),
+            headers: vec![],
+            body: vec![],
+        });
+    }
     // An answer that says it is larger than what is left fails before
     // taking anything, so it cannot push a sibling's answer out. An answer
     // known to have no body (a HEAD's, a 1xx, 204 or 304) may still give
@@ -1134,6 +1202,29 @@ mod budget_tests {
                 .insert(hyper::header::CONTENT_LENGTH, n.into());
         }
         response
+    }
+
+    #[tokio::test]
+    async fn a_job_stops_after_four_kib_and_keeps_only_status() {
+        use http_body_util::{BodyExt, StreamBody};
+        let mut frames = 0;
+        let data = futures_util::stream::poll_fn(move |_| {
+            frames += 1;
+            assert!(frames <= 2, "read past the bound");
+            let bytes = bytes::Bytes::from(vec![b'x'; 2048]);
+            std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))))
+        });
+        let body: HyperOutgoingBody = StreamBody::new(data).boxed_unsync();
+        let response = Response::builder()
+            .status(201)
+            .header("content-length", MAX_CALL_BODY + 1)
+            .body(body)
+            .unwrap();
+        let reply = collect_response(response, &BodyBudget::job(), false)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 201);
+        assert!(reply.body.is_empty() && reply.headers.is_empty());
     }
 
     #[tokio::test]

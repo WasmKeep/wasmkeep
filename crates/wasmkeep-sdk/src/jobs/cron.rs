@@ -119,6 +119,52 @@ impl Cron {
             }
     }
 
+    // Count skipped dates in [from, end). A full day at a fixed offset
+    // needs only the two bit counts. At transitions use the same iterator
+    // as search, including the bare hour rule.
+    pub(super) fn count(&self, zone: &Zone, from: i64, end: i64) -> i64 {
+        if from >= end {
+            return 0;
+        }
+        let (low, high) = zone.bounds_ms();
+        let Some(start) = DateTime::from_timestamp_millis(from.saturating_add(low)) else {
+            return 0;
+        };
+        let mut date = start.date_naive();
+        let mut n = 0;
+        while let Some(midnight) = date.and_hms_opt(0, 0, 0) {
+            let first = midnight.and_utc().timestamp_millis();
+            if first - high >= end {
+                break;
+            }
+            if self.matches(date) {
+                if low == high && first - low >= from && first - low + 86_400_000 <= end {
+                    n += i64::from(self.hours.count_ones() * self.minutes.count_ones());
+                } else {
+                    for hour in values(self.hours, false) {
+                        for minute in values(self.minutes, false) {
+                            let local = first + i64::from(60 * hour + minute) * 60_000;
+                            if local - low < from || local - high >= end {
+                                continue;
+                            }
+                            for utc in self.instants(zone, local) {
+                                n += i64::from((from..end).contains(&utc));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(next) = date.succ_opt() else { break };
+            date = next;
+        }
+        n
+    }
+
+    fn instants(&self, zone: &Zone, local: i64) -> impl Iterator<Item = i64> {
+        zone.occurrences(local)
+            .take(if self.bare_hour { usize::MAX } else { 1 })
+    }
+
     /// First occurrence strictly after the given instant.
     pub fn next(&self, zone: &Zone, after: i64) -> Option<i64> {
         self.search(zone, after, i64::MAX, false)
@@ -168,17 +214,12 @@ impl Cron {
                         if (backwards && local > start) || (!backwards && local <= start) {
                             continue;
                         }
-                        for utc in zone.occurrences(local) {
+                        for utc in self.instants(zone, local) {
                             if utc > after
                                 && utc <= through
                                 && best.is_none_or(|b| if backwards { utc > b } else { utc < b })
                             {
                                 best = Some(utc);
-                            }
-                            // Other hour fields use only the first copy,
-                            // even if it fell outside the search interval.
-                            if !self.bare_hour {
-                                break;
                             }
                         }
                     }

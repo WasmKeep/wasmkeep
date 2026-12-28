@@ -1,125 +1,83 @@
 //! The zone and job lines of manifest 11 (ADR 0062).
 
+use super::Manifest;
+use crate::assets::digest;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-pub use wasmkeep_sdk::jobs::{Cron, Zone};
+pub use wasmkeep_sdk::jobs::{
+    Cron, DEFAULT_ATTEMPTS, Job, MAX_ATTEMPTS, MAX_CRON_BYTES, MAX_JOBS, MAX_PATH_BYTES,
+    MAX_TIMEOUT_SECONDS, MAX_ZONE_BYTES, RESERVED_CLASS, SCHEDULER_CLASS, Zone, valid_cron_text,
+    valid_path, valid_zone,
+};
 
-use super::Manifest;
-use crate::assets::digest;
+const STORED_TIMEOUT_SECONDS: u16 = 3600;
 
-pub const MAX_JOBS: usize = 256;
-pub const MAX_CRON_BYTES: usize = 256;
-pub const MAX_PATH_BYTES: usize = 1024;
-pub const MAX_ZONE_BYTES: usize = 128 * 1024;
-pub const MAX_ATTEMPTS: u8 = 100;
-pub const DEFAULT_ATTEMPTS: u8 = 12;
-/// The default actor call deadline. Manifest 11 fixes it at 30 s less 5 s.
-pub const MAX_TIMEOUT_SECONDS: u8 = 25;
-
-/// One job, keyed by its name. Each named zone belongs to the version.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Job {
-    pub cron: String,
-    pub timezone: String,
-    pub class: String,
-    pub actor: String,
-    pub path: String,
-    pub attempts: u8,
-    pub timeout_seconds: u8,
+pub(super) fn line(job: &Job, name: &str) -> String {
+    format!(
+        "job {name} {} {} {} {} {} {} {}\n",
+        STANDARD.encode(&job.cron),
+        job.timezone,
+        job.class,
+        STANDARD.encode(&job.actor),
+        job.path,
+        job.attempts,
+        job.timeout_seconds,
+    )
 }
 
-/// Zone names in a project and a manifest have the same grammar.
-pub fn valid_zone(name: &str) -> bool {
-    name == "UTC"
-        || (name.len() <= 255
-            && name.contains('/')
-            && !name.starts_with("right/")
-            && !name.starts_with("posix/")
-            && name.split('/').all(|part| {
-                !part.is_empty()
-                    && !part.starts_with('.')
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-+.".contains(&b))
-            }))
-}
-
-pub fn valid_path(path: &str) -> bool {
-    path.len() <= MAX_PATH_BYTES
-        && path.starts_with('/')
-        && !path.starts_with("//")
-        && path.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
-}
-
-pub fn valid_cron_text(text: &str) -> bool {
-    text.len() <= MAX_CRON_BYTES
-        && text
-            .split(' ')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_graphic()))
-}
-
-impl Job {
-    pub(super) fn line(&self, name: &str) -> String {
-        format!(
-            "job {name} {} {} {} {} {} {} {}\n",
-            STANDARD.encode(&self.cron),
-            self.timezone,
-            self.class,
-            STANDARD.encode(&self.actor),
-            self.path,
-            self.attempts,
-            self.timeout_seconds,
-        )
+fn read(fields: &str, manifest: &Manifest) -> Result<Job, &'static str> {
+    let mut fields = fields.split(' ');
+    let mut field = || fields.next().ok_or("missing job field");
+    let text = |s: &str| String::from_utf8(STANDARD.decode(s).ok()?).ok();
+    let cron = text(field()?).ok_or("invalid cron encoding")?;
+    if !valid_cron_text(&cron) {
+        return Err("invalid cron text");
     }
-
-    fn read(fields: &str, manifest: &Manifest) -> Result<Self, &'static str> {
-        let mut fields = fields.split(' ');
-        let mut field = || fields.next().ok_or("missing job field");
-        let text = |s: &str| String::from_utf8(STANDARD.decode(s).ok()?).ok();
-        let cron = text(field()?).ok_or("invalid cron encoding")?;
-        if !valid_cron_text(&cron) {
-            return Err("invalid cron text");
-        }
-        let timezone = field()?;
-        if timezone != "UTC" && !manifest.zones.contains_key(timezone) {
-            return Err("missing zone");
-        }
-        let class = field()?;
-        if class == super::FRONT {
-            return Err("a front cannot receive jobs");
-        }
-        if !manifest.classes.contains_key(class) {
-            return Err("actor class missing from this version");
-        }
-        if !manifest.access.get(class).is_some_and(|s| s == "internal") {
-            return Err("actor class must be internal");
-        }
-        let actor = text(field()?).ok_or("invalid actor name encoding")?;
-        wasmkeep_runtime::ActorAddress::new("app", class, &actor)
-            .map_err(|_| "invalid actor address")?;
-        let path = field()?;
-        if !valid_path(path) {
-            return Err("invalid request path");
-        }
-        let number = |s: &str, max| s.parse::<u8>().ok().filter(|n| (1..=max).contains(n));
-        let attempts = number(field()?, MAX_ATTEMPTS).ok_or("invalid attempts")?;
-        let timeout_seconds =
-            number(field()?, MAX_TIMEOUT_SECONDS).ok_or("invalid timeout_seconds")?;
-        if fields.next().is_some() {
-            return Err("unexpected job field");
-        }
-        Ok(Self {
-            cron,
-            timezone: timezone.into(),
-            class: class.into(),
-            actor,
-            path: path.into(),
-            attempts,
-            timeout_seconds,
-        })
+    let timezone = field()?;
+    if timezone != "UTC" && !manifest.zones.contains_key(timezone) {
+        return Err("missing zone");
     }
+    let class = field()?;
+    if class == super::FRONT {
+        return Err("a front cannot receive jobs");
+    }
+    if !manifest.classes.contains_key(class) {
+        return Err("actor class missing from this version");
+    }
+    if !manifest.access.get(class).is_some_and(|s| s == "internal") {
+        return Err("actor class must be internal");
+    }
+    let actor = text(field()?).ok_or("invalid actor name encoding")?;
+    wasmkeep_runtime::ActorAddress::new("app", class, &actor)
+        .map_err(|_| "invalid actor address")?;
+    let path = field()?;
+    if !valid_path(path) {
+        return Err("invalid request path");
+    }
+    let attempts = field()?
+        .parse::<u8>()
+        .ok()
+        .filter(|n| (1..=MAX_ATTEMPTS).contains(n))
+        .ok_or("invalid attempts")?;
+    let timeout_seconds = field()?
+        .parse::<u16>()
+        .ok()
+        .filter(|n| (1..=STORED_TIMEOUT_SECONDS).contains(n))
+        .ok_or("invalid timeout_seconds")?;
+    if fields.next().is_some() {
+        return Err("unexpected job field");
+    }
+    Ok(Job {
+        cron,
+        timezone: timezone.into(),
+        class: class.into(),
+        actor,
+        path: path.into(),
+        attempts,
+        timeout_seconds,
+    })
 }
 
 pub(super) fn zone_line(name: &str, rules: &[u8]) -> String {
@@ -208,8 +166,7 @@ pub(super) fn parse(text: &str) -> Result<Manifest, String> {
                 {
                     return Err(format!("job {name}: repeated or out of order after {last}"));
                 }
-                let job =
-                    Job::read(fields, &manifest).map_err(|why| format!("job {name}: {why}"))?;
+                let job = read(fields, &manifest).map_err(|why| format!("job {name}: {why}"))?;
                 manifest.jobs.insert(name.to_owned(), job);
             }
             _ => return Err(format!("unknown manifest line for {}", label(line))),
@@ -234,10 +191,18 @@ pub(super) fn parse(text: &str) -> Result<Manifest, String> {
 impl Manifest {
     /// Inspection and backup can read more than this build can run.
     pub(super) fn require_support(&self) -> Result<(), String> {
+        if !self.jobs.is_empty() && self.classes.contains_key(SCHEDULER_CLASS) {
+            return Err(RESERVED_CLASS.into());
+        }
         for (name, rules) in &self.zones {
             Zone::from_tzif(rules).map_err(|why| format!("zone {name}: {why}"))?;
         }
         for (name, job) in &self.jobs {
+            if !job.supported_timeout() {
+                return Err(format!(
+                    "job {name}: this build supports timeout_seconds from 1 to {MAX_TIMEOUT_SECONDS}"
+                ));
+            }
             Cron::parse(&job.cron).map_err(|why| format!("job {name}: cron: {why}"))?;
         }
         if !wasmkeep_cluster::membership::RUNS_JOBS

@@ -178,11 +178,23 @@ class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 access worker internal
 job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 101 25
 
-refuse
+accept
 wasmkeep-manifest 11
 class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 access worker internal
 job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 26
+
+accept
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 3600
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 3601
 
 refuse
 wasmkeep-manifest 11

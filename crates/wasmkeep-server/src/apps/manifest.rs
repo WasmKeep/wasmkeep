@@ -1037,7 +1037,7 @@ impl Manifest {
             out.push_str(&super::jobs::zone_line(name, rules));
         }
         for (name, job) in &self.jobs {
-            out.push_str(&job.line(name));
+            out.push_str(&super::jobs::line(job, name));
         }
         out
     }

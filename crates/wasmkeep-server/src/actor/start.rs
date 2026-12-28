@@ -18,6 +18,31 @@ impl ActorService {
         config: ActorConfig,
         classes: Vec<(String, Component, Vec<u8>)>,
     ) -> Result<Self, Error> {
+        Self::with_scheduler(runtime, config, classes, None)
+    }
+
+    // Only the isolation tests supply a scheduler. No deployed class
+    // opts into these rules by choosing its name.
+    pub(super) fn with_scheduler(
+        runtime: Runtime,
+        mut config: ActorConfig,
+        mut classes: Vec<(String, Component, Vec<u8>)>,
+        scheduler: Option<(Component, Vec<u8>)>,
+    ) -> Result<Self, Error> {
+        use wasmkeep_sdk::jobs::{RESERVED_CLASS, SCHEDULER_CLASS as CLASS};
+        let installed = scheduler.is_some();
+        if let Some((component, bytes)) = scheduler {
+            if classes.iter().any(|(name, ..)| name == CLASS) {
+                return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
+                    RESERVED_CLASS,
+                )));
+            }
+            config.access.set(CLASS, crate::Access::Internal);
+            config.expire_after_idle.remove(CLASS);
+            config.batched.remove(CLASS);
+            config.peer_held.remove(CLASS);
+            classes.push((CLASS.into(), component, bytes));
+        }
         // A call the host takes must be lifted whole before the host's own
         // check can answer it: the runtime's host-call limit stays above a
         // storage call at its bound (with room for the call's framing) and
@@ -413,6 +438,7 @@ impl ActorService {
         );
         let service = Self {
             inner: Arc::new(ServiceInner {
+                scheduler: installed,
                 codeless,
                 blobs,
                 assets: std::sync::RwLock::new(assets),

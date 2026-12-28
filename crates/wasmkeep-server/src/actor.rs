@@ -501,6 +501,8 @@ impl Drop for Starting {
 }
 
 struct ServiceInner {
+    /// Only the isolated platform component has a special call budget.
+    scheduler: bool,
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     app_labels: Arc<str>,
     usage: Arc<crate::metrics::usage::Usage>,
@@ -2078,3 +2080,6 @@ mod batched_state_tests;
 mod idle_state_tests;
 #[cfg(test)]
 mod peer_state_tests;
+
+#[cfg(test)]
+mod scheduler_tests;

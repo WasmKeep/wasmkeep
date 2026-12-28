@@ -67,7 +67,7 @@ fn day_fields_use_either_and_sunday_has_two_numbers() {
 }
 
 // A minimal v2+ file. Only the second table has transitions.
-fn tzif(version: u8, changes: &[(i64, u8)], rule: &str) -> Vec<u8> {
+pub(super) fn tzif(version: u8, changes: &[(i64, u8)], rule: &str) -> Vec<u8> {
     let mut file = Vec::new();
     for entries in [&[][..], changes] {
         file.extend_from_slice(b"TZif");
@@ -160,6 +160,13 @@ fn only_a_bare_hour_counts_both_occurrences() {
         assert_eq!(hourly.next(&zone, change), Some(change + hour));
     }
     let sunday = Cron::parse("*/5 * * * SUN").unwrap();
+    assert_eq!(sunday.count(&zone, fall - hour, fall + hour), 24);
+    assert_eq!(
+        Cron::parse("0 2 * * *")
+            .unwrap()
+            .count(&zone, spring - hour, spring + hour),
+        0
+    );
     for t in (fall - hour..=fall + hour).step_by(300_000) {
         assert_eq!(sunday.next(&zone, t - 300_000), Some(t));
         assert_eq!(sunday.latest(&zone, t - 300_000, t), Some(t));
@@ -175,6 +182,7 @@ fn only_a_bare_hour_counts_both_occurrences() {
             Some(fall - hour),
             "{h}"
         );
+        assert_eq!(cron.count(&zone, fall - hour, fall + hour), 1, "{h}");
         assert!(cron.next(&zone, fall - hour).unwrap() > fall, "{h}");
     }
 }

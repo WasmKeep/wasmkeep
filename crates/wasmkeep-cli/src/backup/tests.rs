@@ -6747,6 +6747,31 @@ async fn backup_includes_the_exact_job_rules_and_restore_refuses_before_writing(
 }
 
 #[tokio::test]
+async fn backup_keeps_a_timeout_beyond_this_build() {
+    let f = Fixture::new().await;
+    with_scheduled_job(&f).await;
+    let text = std::str::from_utf8(JOB_MANIFEST)
+        .unwrap()
+        .replace("12 25", "12 3600");
+    put(
+        &f.source,
+        "apps/acme/shop/v1/manifest",
+        text.as_bytes().to_vec(),
+        true,
+    )
+    .await
+    .unwrap();
+    let id = f.create().await;
+    verify_now(&f.dest, "", &id, None).await.unwrap();
+    assert_eq!(
+        read(&f.dest, &format!("data/{}", digest(text.as_bytes())), MAX)
+            .await
+            .unwrap(),
+        text.as_bytes()
+    );
+}
+
+#[tokio::test]
 async fn prune_keeps_job_rules_of_a_retained_previous_deploy() {
     let f = Fixture::new().await;
     with_scheduled_job(&f).await;

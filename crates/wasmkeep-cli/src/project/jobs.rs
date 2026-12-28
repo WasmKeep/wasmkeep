@@ -10,7 +10,8 @@ use std::path::Path;
 use std::sync::Arc;
 use wasmkeep_server::apps::jobs::{
     Cron, DEFAULT_ATTEMPTS, Job as Stored, MAX_ATTEMPTS, MAX_CRON_BYTES, MAX_JOBS, MAX_PATH_BYTES,
-    MAX_TIMEOUT_SECONDS, MAX_ZONE_BYTES, Zone, valid_cron_text, valid_path, valid_zone,
+    MAX_TIMEOUT_SECONDS, MAX_ZONE_BYTES, RESERVED_CLASS, SCHEDULER_CLASS, Zone, valid_cron_text,
+    valid_path, valid_zone,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,9 @@ pub(super) fn parse(
         return Ok(jobs);
     };
     for key in entries.keys() {
+        if classes.contains_key(SCHEDULER_CLASS) {
+            return src.err(key.span(), RESERVED_CLASS);
+        }
         if jobs.len() == MAX_JOBS {
             return src.err(key.span(), format!("use at most {MAX_JOBS} jobs"));
         }
@@ -141,7 +145,7 @@ pub(super) fn parse(
                     actor: instance.into(),
                     path,
                     attempts,
-                    timeout_seconds,
+                    timeout_seconds: timeout_seconds.into(),
                 },
                 zone_at,
                 cron_at: at("cron"),

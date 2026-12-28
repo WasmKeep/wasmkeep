@@ -1175,3 +1175,11 @@ fn job_project_bounds() {
     assert!(parse_err(&JOB.replace("'30 2 * * *'", "\"30\\r2 * * *\"")).contains("cron"));
     assert!(parse_err(&JOB.replace("/digest", &format!("/{}", "a".repeat(1024)))).contains("1024"));
 }
+
+#[test]
+fn scheduler_name_is_reserved_only_with_jobs() {
+    let text = JOB.replace("worker", "wk-jobs");
+    parse_ok(text.split_once("[jobs.").unwrap().0);
+    let err = parse_err(&text);
+    assert!(err.contains("wk-jobs") && err.contains("reserved"), "{err}");
+}

@@ -1781,3 +1781,28 @@ fn one_zone_per_name_no_matter_how_many_jobs() {
         assert!(Manifest::parse(&bad).is_none());
     }
 }
+
+#[test]
+fn job_timeout_is_checked_for_execution() {
+    for seconds in [26, 3600] {
+        let text = ELEVEN.replace("12 25", &format!("12 {seconds}"));
+        let manifest = Manifest::decode(text.as_bytes()).unwrap();
+        assert_eq!(manifest.format(), text);
+        let err = manifest.require_support().unwrap_err();
+        assert!(
+            err.contains("nightly") && err.contains("timeout_seconds"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn scheduler_name_is_reserved_only_with_jobs() {
+    let manifest = Manifest::decode(ELEVEN.replace("counter", "wk-jobs").as_bytes()).unwrap();
+    let err = manifest.require_support().unwrap_err();
+    assert!(err.contains("wk-jobs") && err.contains("reserved"), "{err}");
+    let mut empty = manifest;
+    empty.jobs.clear();
+    empty.zones.clear();
+    empty.require_support().unwrap();
+}

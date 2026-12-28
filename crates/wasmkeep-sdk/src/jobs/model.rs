@@ -162,69 +162,30 @@ fn changes_drain_calls_drop_retries_and_fence_late_replies() {
     assert_eq!(s.clone().step(8_000_002, change(2)).0, s);
 }
 
-// A crash discards everything except the scheduler checkpoint and the
-// target transaction. The target records the id and the effect together.
-// Repeat with every pair of cuts, including after a lost answer.
+// The rules predict the selected run and final state. Put the cuts in
+// the component's real alarm transactions and at the target's answer.
+#[cfg(feature = "actor")]
 #[test]
 fn crash_between_each_step() {
-    for first in 0..=6 {
-        for second in 0..=6 {
-            let mut saved = initial();
-            let mut seen = BTreeSet::new();
-            let mut effects = Vec::new();
-            let mut selected = None;
-            let mut done = false;
-            for cut in [first, second, 7] {
-                let now = 60_000 * 10_000_000 + 59_999;
-                if cut == 0 {
-                    continue;
-                }
-                let (decision, action) = saved.clone().step(now, Event::Recover);
-                if done {
-                    assert_eq!(action, Action::Idle);
-                    continue;
-                }
-                let Action::Dispatch(run) = action else {
-                    panic!("{action:?}")
-                };
-                assert_eq!(run.scheduled_ms, 60_000 * 10_000_000);
-                assert_eq!(run.attempt, 1);
-                assert_eq!(*selected.get_or_insert(run), run);
-                if cut == 1 {
-                    continue;
-                } // before the dispatch is saved
-                saved = decision;
-                if cut == 2 {
-                    continue;
-                } // before the target is called
-                assert_eq!(saved.clone().step(now, Event::Wake).1, Action::Idle);
-                let apply = !seen.contains(&run.id);
-                if cut == 3 {
-                    continue;
-                } // before the target commits
-                if apply {
-                    effects.push(run.scheduled_ms);
-                    seen.insert(run.id);
-                }
-                if cut == 4 {
-                    continue;
-                } // before the answer arrives
-                let (next, result) = saved.clone().step(
-                    now,
-                    Event::Reply {
-                        run,
-                        status: Some(204),
-                    },
-                );
-                assert_eq!(result, Action::Done(run));
-                if cut == 5 {
-                    continue;
-                } // before the result is saved
-                saved = next;
-                done = true;
-            }
-            assert!(done && saved.active().is_none());
-            assert_eq!(effects, [60_000 * 10_000_000]);
+    let planned = 60_000 * 10_000_000;
+    let now = planned + 1000 * i64::from(spread("acme", "news", "digest", planned));
+    let (decision, run) = dispatch(initial(), now, Event::Recover);
+    assert_eq!(run.scheduled_ms, planned);
+    assert_eq!(run.attempt, 1);
+    for first in 0..=7 {
+        for second in 0..=7 {
+            let (saved, finished, effects) = scheduler::model::crash_pair(now, run, first, second);
+            let (expected, result) = decision.clone().step(
+                finished,
+                Event::Reply {
+                    run,
+                    status: Some(204),
+                },
+            );
+            assert_eq!(result, Action::Done(run));
+            assert_eq!(saved, expected, "cuts {first}, {second}");
+            assert!(saved.active().is_none());
+            assert_eq!(effects, BTreeSet::from([run.id]));
             assert_eq!(saved.next_ms(), Some(60_000 * 10_000_001));
         }
     }
@@ -370,4 +331,28 @@ fn each_job_sets_its_own_attempt_limit() {
             state = next;
         }
     }
+}
+
+#[test]
+fn accepted_requests_expire_and_a_full_window_refuses_new_keys() {
+    let mut state = initial();
+    for key in 0..64 {
+        let (s, run) = dispatch(state, 0, manual(&key.to_string()));
+        state = s
+            .step(
+                0,
+                Event::Reply {
+                    run,
+                    status: Some(200),
+                },
+            )
+            .0;
+    }
+    assert_eq!(state.clone().step(1, manual("64")).1, Action::Refused);
+    assert_eq!(state.clone().step(1, manual("0")).1, Action::Duplicate);
+    assert_eq!(
+        state.clone().step(86_400_000, manual(&"x".repeat(129))).1,
+        Action::Refused
+    );
+    dispatch(state, 86_400_000, manual("64"));
 }

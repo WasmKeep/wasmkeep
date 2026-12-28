@@ -4,7 +4,11 @@
 
 use super::{Cron, Zone};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+
+pub(super) const MAX_REQUESTS: usize = 64;
+pub(super) const MAX_REQUEST_BYTES: usize = 128;
+const RETAIN_MS: i64 = 86_400_000;
 
 fn identity(tenant: &str, app: &str, job: &str) -> Sha256 {
     let mut hash = Sha256::new();
@@ -78,19 +82,19 @@ pub enum Action {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct State {
-    tenant: String,
-    app: String,
-    job: String,
-    revision: u64,
-    schedule: Option<Schedule>,
-    paused: bool,
-    next: Option<i64>,
-    active: Option<Run>,
-    retry: Option<i64>,
-    // The model remembers every manual request it accepts. In storage,
-    // keep completed keys for the retry window and cap bytes per job.
-    // Refuse new requests at the cap until keys expire.
-    accepted: BTreeSet<String>,
+    pub(super) tenant: String,
+    pub(super) app: String,
+    pub(super) job: String,
+    pub(super) revision: u64,
+    pub(super) schedule: Option<Schedule>,
+    pub(super) paused: bool,
+    pub(super) next: Option<i64>,
+    // A manual run or resume during a clock step must not reopen a date.
+    pub(super) through: i64,
+    pub(super) active: Option<Run>,
+    pub(super) retry: Option<i64>,
+    pub(super) missed: i64,
+    pub(super) accepted: BTreeMap<String, i64>,
 }
 
 impl State {
@@ -107,12 +111,14 @@ impl State {
             app: app.to_owned(),
             job: job.to_owned(),
             revision,
+            through: now,
             next: schedule.cron.next(&schedule.zone, now),
             schedule: Some(schedule),
             paused: false,
             active: None,
             retry: None,
-            accepted: BTreeSet::new(),
+            missed: 0,
+            accepted: BTreeMap::new(),
         }
     }
 
@@ -141,17 +147,23 @@ impl State {
     }
 
     fn advance(&mut self, now: i64) {
+        self.through = self.through.max(now);
         self.next = self
             .schedule
             .as_ref()
             .filter(|_| !self.paused)
-            .and_then(|s| s.cron.next(&s.zone, now));
+            .and_then(|s| s.cron.next(&s.zone, self.through));
     }
 
     fn start(&mut self, scheduled_ms: i64, request: Option<&str>) -> Action {
         let hash = identity(&self.tenant, &self.app, &self.job);
         let hash = match request {
-            Some(key) => hash.chain_update(b"manual").chain_update(key.as_bytes()),
+            // Reuse after the retention window is new work. A duplicate
+            // within it never reaches start.
+            Some(key) => hash
+                .chain_update(b"manual")
+                .chain_update(scheduled_ms.to_be_bytes())
+                .chain_update(key.as_bytes()),
             None => hash
                 .chain_update(b"scheduled")
                 .chain_update(scheduled_ms.to_be_bytes()),
@@ -190,6 +202,12 @@ impl State {
             .cron
             .latest(&schedule.zone, next, now)
             .unwrap_or(next);
+        if planned > next {
+            self.through = self.through.max(planned - 1);
+            self.missed =
+                self.missed
+                    .saturating_add(schedule.cron.count(&schedule.zone, next, planned));
+        }
         self.next = Some(planned);
         if now < self.wake_time(planned) {
             return Action::Idle;
@@ -222,6 +240,19 @@ impl State {
             return Action::Idle;
         }
         self.active = None;
+        if let (Some(next), Some(schedule)) = (self.next, &self.schedule) {
+            // A scheduled run consumed its own date. A manual one did not.
+            let from = if run.manual {
+                next
+            } else {
+                next.max(run.scheduled_ms.saturating_add(1))
+            };
+            self.missed = self.missed.saturating_add(schedule.cron.count(
+                &schedule.zone,
+                from,
+                now.saturating_add(1),
+            ));
+        }
         self.advance(now.max(run.scheduled_ms));
         if success {
             Action::Done(run)
@@ -238,16 +269,22 @@ impl State {
             Event::Recover => self.wake(now, true),
             Event::Reply { run, status } => self.reply(now, run, status),
             Event::Manual { request } => {
-                if self.accepted.contains(&request) {
+                if self.active.is_none() {
+                    self.accepted.retain(|_, until| *until > now);
+                }
+                if self.accepted.contains_key(&request) {
                     Action::Duplicate
                 } else if self.paused
                     || self.active.is_some()
                     || self.schedule.is_none()
                     || request.is_empty()
+                    || request.len() > MAX_REQUEST_BYTES
+                    || self.accepted.len() >= MAX_REQUESTS
                 {
                     Action::Refused
                 } else {
-                    self.accepted.insert(request.clone());
+                    self.accepted
+                        .insert(request.clone(), now.saturating_add(RETAIN_MS));
                     self.start(now, Some(&request))
                 }
             }
