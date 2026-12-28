@@ -118,9 +118,11 @@ of reads differ even at equal logical read fractions.
 ## Local recovery check
 
 After the same offline builds, run these separately from the measurements.
+The recovery integration test also needs Moto (or its cached `uvx` package).
+It runs explicitly, outside the toolchain-free `bench/test_*.py` checker suite.
 
 ```sh
-python3 -I bench/test_hot.py
+python3 -I bench/hot_recovery_test.py
 python3 -I bench/test_ledger_check.py
 python3 -I bench/test_tenures_check.py
 python3 bench/hot.py --smoke --output target/hot-smoke.csv
