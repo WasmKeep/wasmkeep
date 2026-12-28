@@ -273,6 +273,28 @@ start proof passed and uses node links otherwise; `node` uses node
 links only; `presigned` refuses to start when the proof fails.
 `wasmkeep_blob_links_mode` says which a process uses.
 
+<a id="parts-of-a-file"></a>
+**Parts of a file.** A download link takes `Range`, so a player can seek
+and a client can resume. A node link answers as S3 does on a presigned one:
+
+| Request | Answer |
+|---|---|
+| One range (`bytes=0-99`, `bytes=100-`, `bytes=-100`) | `206` with `Content-Range`; only those bytes are read from the bucket |
+| A range that starts past the end | `416` with the file's size in `Content-Range` |
+| Several ranges, or one that is not valid | `200` with the whole file |
+| `If-Range` with the file's `ETag` | The range if the file is still that one, else the whole file |
+| `If-Range` with a date | The whole file |
+
+A node link also takes `HEAD`, and says of the whole file what `GET`
+would. A presigned link takes `GET` alone: that is what it was signed for.
+
+**Open downloads.** A node has at most 512 downloads through its links open
+at once, all apps together (`--max-open-downloads`). The next one is
+answered `503` with `Retry-After: 1`. A client that reads slowly keeps its
+download open, and some of the node's memory with it; one that stops reading
+is cut after one to two minutes. Presigned downloads do not count: the bucket
+serves them.
+
 **Links in the wild.** A URL leaks through history, logs, `Referer`
 headers and screenshots: serve pages that show download links with
 `Referrer-Policy: no-referrer`. A presigned link shows the bucket's

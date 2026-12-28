@@ -14,6 +14,7 @@
 
 mod bucket;
 mod disk;
+pub(crate) mod downloads;
 pub(crate) mod host;
 pub(crate) mod keys;
 mod late;
@@ -30,6 +31,7 @@ use std::sync::Arc;
 use object_store::ObjectStore;
 use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 
+pub use downloads::{DEFAULT_OPEN_DOWNLOADS, limit_open_downloads};
 pub(crate) use keys::Namespace;
 pub use keys::epoch;
 pub use late::{FileRequests, Proven};
@@ -476,6 +478,32 @@ impl Blobs {
                 length.min(info.size.saturating_sub(start))
             });
             crate::metrics::blob_bytes(&self.labels, "out", out);
+        }
+        r
+    }
+
+    /// The bytes `[start, start + length)`, within the file, of the version `info` is of.
+    /// `None`: there is no file any more.
+    pub(crate) async fn open_part(
+        &self,
+        ns: &Namespace,
+        info: &BlobInfo,
+        start: u64,
+        length: u64,
+    ) -> Result<Option<streams::Source>, BlobError> {
+        let r = match &self.backend {
+            Backend::Bucket(b) => b.open_part(ns, &info.key, &info.etag, start, length).await,
+            Backend::Disk(d) => match d.open_read(ns, &info.key, Some((start, length))).await {
+                Ok(Some((now, _))) if now.etag != info.etag => {
+                    Err(unavailable("the file changed while it was opened"))
+                }
+                r => r.map(|found| found.map(|(_, source)| source)),
+            },
+            Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
+        };
+        self.count_op("read", found(&r));
+        if let Ok(Some(_)) = &r {
+            crate::metrics::blob_bytes(&self.labels, "out", length);
         }
         r
     }

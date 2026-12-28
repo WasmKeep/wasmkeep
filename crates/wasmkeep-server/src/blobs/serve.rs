@@ -1,4 +1,4 @@
-//! Serving node links (ADR 0030, sections 4 and 8): `GET` and `PUT` of
+//! Serving node links (ADR 0030, sections 4 and 8): `GET`, `HEAD` and `PUT` of
 //! `/_wasmkeep/blobs/v1/<token>` on the public port, checked by the app
 //! runtime its hostname picked, under that runtime's key. Nothing of the
 //! token is used before its MAC is checked, and a token is refused before
@@ -12,10 +12,11 @@ use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use hyper::{Request, Response, StatusCode};
 use tokio::time::Instant;
-use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, Condition};
+use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 use wasmtime_wasi_http::p2::bindings::http::types::ErrorCode;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
+use super::downloads::Download;
 use super::links::{NODE_LINK_PATH, disposition};
 use super::streams::Source;
 use super::token::{Grant, Token};
@@ -121,13 +122,33 @@ where
     }
     match &token.grant {
         Grant::Download { inline, filename } => {
-            if req.method() != hyper::Method::GET {
+            if !matches!(*req.method(), hyper::Method::GET | hyper::Method::HEAD) {
                 return refuse(
                     StatusCode::METHOD_NOT_ALLOWED,
-                    "a download link takes GET only\n",
+                    "a download link takes GET and HEAD only\n",
                 );
             }
-            download(blobs, &ns, &token, *inline, filename.as_deref(), now).await
+            let link = Link {
+                inline: *inline,
+                filename: filename.as_deref(),
+                left: token.expires_at_ms.saturating_sub(now) / 1_000,
+            };
+            if req.method() == hyper::Method::HEAD {
+                let mut r = describe(blobs, &ns, &token.key, &link).await;
+                *r.body_mut() = nothing();
+                return r;
+            }
+            let Some(open) = super::downloads::process().begin() else {
+                crate::metrics::blob_node_link(blobs.labels(), "full");
+                let mut r = refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "this node has as many downloads open as it takes; retry\n",
+                );
+                let wait = hyper::header::HeaderValue::from_static("1");
+                r.headers_mut().insert(hyper::header::RETRY_AFTER, wait);
+                return r;
+            };
+            download(blobs, &ns, &token.key, &link, req.headers(), open).await
         }
         Grant::Upload { size, content_type } => {
             if req.method() != hyper::Method::PUT {
@@ -141,28 +162,38 @@ where
     }
 }
 
-async fn download(
-    blobs: &Blobs,
-    ns: &Namespace,
-    token: &Token,
+/// What a download link says of its answer.
+struct Link<'a> {
     inline: bool,
-    filename: Option<&str>,
-    now: u64,
-) -> Response<HyperOutgoingBody> {
-    let (info, source) = match blobs.open_read(ns, &token.key, None).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return refuse(StatusCode::NOT_FOUND, "no such file\n"),
-        Err(_) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the file cannot be read now; retry\n",
-            );
-        }
-    };
+    filename: Option<&'a str>,
+    /// Seconds it is still good for.
+    left: u64,
+}
+
+/// How often a file that is written again while it is opened is looked at again.
+const LOOKS: u32 = 3;
+
+fn no_file() -> Response<HyperOutgoingBody> {
+    refuse(StatusCode::NOT_FOUND, "no such file\n")
+}
+
+fn unread() -> Response<HyperOutgoingBody> {
+    refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the file cannot be read now; retry\n",
+    )
+}
+
+fn nothing() -> HyperOutgoingBody {
+    BodyExt::map_err(http_body_util::Empty::new(), |never| match never {}).boxed_unsync()
+}
+
+/// The answer to a download of the whole file `info`, without its body.
+fn head_of(link: &Link<'_>, key: &str, info: &BlobInfo) -> Response<HyperOutgoingBody> {
     // An attachment is always bytes, which `nosniff` keeps from running as
     // script or style; inline only a type no browser runs, checked again
     // on the file as it is now.
-    let content_type = if inline {
+    let content_type = if link.inline {
         if !super::links::inline_safe(&info.content_type) {
             return refuse(StatusCode::FORBIDDEN, "this file is not shown inline\n");
         }
@@ -170,31 +201,185 @@ async fn download(
     } else {
         keys::DEFAULT_CONTENT_TYPE.to_owned()
     };
-    let name = super::links::filename(filename, &token.key);
-    let left = token.expires_at_ms.saturating_sub(now) / 1_000;
-    let stream = body_of(source);
-    let mut r = Response::new(
-        BodyExt::map_err(StreamBody::new(stream), wasmtime_wasi_http::Error::from).boxed_unsync(),
-    );
-    let h = r.headers_mut();
-    let mut set = |name: hyper::header::HeaderName, value: String| {
-        if let Ok(v) = hyper::header::HeaderValue::from_str(&value) {
-            h.insert(name, v);
-        }
-    };
-    set(hyper::header::CONTENT_TYPE, content_type);
-    set(hyper::header::CONTENT_LENGTH, info.size.to_string());
-    set(
-        hyper::header::CONTENT_DISPOSITION,
-        disposition(inline, &name),
-    );
-    set(
-        hyper::header::CACHE_CONTROL,
-        format!("private, max-age={left}"),
-    );
+    let name = super::links::filename(link.filename, key);
+    let mut r = Response::new(nothing());
+    for (name, value) in [
+        (hyper::header::CONTENT_TYPE, content_type),
+        (hyper::header::CONTENT_LENGTH, info.size.to_string()),
+        (
+            hyper::header::CONTENT_DISPOSITION,
+            disposition(link.inline, &name),
+        ),
+        (
+            hyper::header::CACHE_CONTROL,
+            format!("private, max-age={}", link.left),
+        ),
+        (hyper::header::ACCEPT_RANGES, "bytes".to_owned()),
+        (hyper::header::ETAG, etag(info)),
+    ] {
+        set(&mut r, name, &value);
+    }
     secure(&mut r);
-    crate::metrics::blob_node_link(blobs.labels(), "ok");
     r
+}
+
+/// Not one that a header cannot hold, nor an empty one.
+fn set(r: &mut Response<HyperOutgoingBody>, name: hyper::header::HeaderName, value: &str) {
+    if let Ok(v) = hyper::header::HeaderValue::from_str(value)
+        && !value.is_empty()
+    {
+        r.headers_mut().insert(name, v);
+    }
+}
+
+/// The file's ETag as a header has it: a bucket's is quoted already, one on disk is not.
+fn etag(info: &BlobInfo) -> String {
+    match info.etag.as_str() {
+        "" => String::new(),
+        quoted if quoted.ends_with('"') => quoted.to_owned(),
+        bare => format!("\"{bare}\""),
+    }
+}
+
+/// The answer to `HEAD`: that of a `GET` of the whole file. A range counts for `GET` alone
+/// (RFC 9110, section 14.2).
+async fn describe(
+    blobs: &Blobs,
+    ns: &Namespace,
+    key: &str,
+    link: &Link<'_>,
+) -> Response<HyperOutgoingBody> {
+    match blobs.head(ns, key).await {
+        Ok(Some(info)) => {
+            let r = head_of(link, key, &info);
+            if r.status() == StatusCode::OK {
+                crate::metrics::blob_node_link(blobs.labels(), "ok");
+            }
+            r
+        }
+        Ok(None) => no_file(),
+        Err(_) => unread(),
+    }
+}
+
+/// The one range that `range` asks of a file of `size` bytes, as start and length. `None`:
+/// the whole file, for a header that is none, or that asks for several, as S3 does.
+/// `Err`: nothing of it is in the file.
+fn one_range(range: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
+    let (first, last) = range.trim().strip_prefix("bytes=")?.split_once('-')?;
+    // Digits alone; one that no number holds is past every end.
+    let number = |s: &str| {
+        let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| s.parse::<u64>().unwrap_or(u64::MAX))
+    };
+    let (start, end) = match (number(first), number(last)) {
+        (None, Some(suffix)) if first.is_empty() => {
+            if suffix == 0 {
+                return Some(Err(()));
+            }
+            // The last bytes of an empty file are the file.
+            if size == 0 {
+                return None;
+            }
+            (size.saturating_sub(suffix), u64::MAX)
+        }
+        (Some(start), None) if last.is_empty() => (start, u64::MAX),
+        // Ends before it starts: no range at all.
+        (Some(start), Some(end)) if end >= start => (start, end),
+        _ => return None,
+    };
+    if start >= size {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end.min(size - 1) - start + 1)))
+}
+
+/// The `Range` that counts, if there is one: with an `If-Range`, only if that is the ETag
+/// of the file as it is. A date never is: the file is sent whole then.
+fn wanted<'a>(headers: &'a hyper::HeaderMap, info: &BlobInfo) -> Option<&'a str> {
+    let text = |name| {
+        let mut all = headers.get_all(name).iter();
+        let one = all.next()?.to_str().ok()?;
+        all.next().is_none().then_some(one)
+    };
+    let range = text(hyper::header::RANGE)?;
+    if !headers.contains_key(hyper::header::IF_RANGE) {
+        return Some(range);
+    }
+    let tag = etag(info);
+    let same = !tag.is_empty() && text(hyper::header::IF_RANGE) == Some(tag.as_str());
+    same.then_some(range)
+}
+
+async fn download(
+    blobs: &Blobs,
+    ns: &Namespace,
+    key: &str,
+    link: &Link<'_>,
+    headers: &hyper::HeaderMap,
+    open: Download,
+) -> Response<HyperOutgoingBody> {
+    let ranged = headers.contains_key(hyper::header::RANGE);
+    for _ in 0..LOOKS {
+        let mut part = None;
+        // Without a range one request does. With one its answer depends on the file's size
+        // and version, which are asked for first; then that part of that version.
+        let (info, source) = if ranged {
+            let info = match blobs.head(ns, key).await {
+                Ok(Some(info)) => info,
+                Ok(None) => return no_file(),
+                Err(_) => return unread(),
+            };
+            let (start, length) = match wanted(headers, &info).and_then(|r| one_range(r, info.size))
+            {
+                Some(Err(())) => {
+                    crate::metrics::blob_node_link(blobs.labels(), "ok");
+                    let mut r = refuse(
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "the range starts past the end of the file\n",
+                    );
+                    let size = format!("bytes */{}", info.size);
+                    set(&mut r, hyper::header::CONTENT_RANGE, &size);
+                    set(&mut r, hyper::header::ACCEPT_RANGES, "bytes");
+                    return r;
+                }
+                Some(Ok(range)) => *part.insert(range),
+                None => (0, info.size),
+            };
+            match blobs.open_part(ns, &info, start, length).await {
+                Ok(Some(source)) => (info, source),
+                Ok(None) => return no_file(),
+                // Written again in between, or not to be read: the next look says which.
+                Err(_) => continue,
+            }
+        } else {
+            match blobs.open_read(ns, key, None).await {
+                Ok(Some(found)) => found,
+                Ok(None) => return no_file(),
+                Err(_) => return unread(),
+            }
+        };
+        let mut r = head_of(link, key, &info);
+        if r.status() != StatusCode::OK {
+            return r;
+        }
+        if let Some((start, length)) = part {
+            *r.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let range = format!("bytes {start}-{}/{}", start + length - 1, info.size);
+            set(&mut r, hyper::header::CONTENT_RANGE, &range);
+            set(&mut r, hyper::header::CONTENT_LENGTH, &length.to_string());
+        }
+        // The download is open for as long as its body is there.
+        let stream = body_of(source).map(move |frame| {
+            let _ = &open;
+            frame
+        });
+        *r.body_mut() = BodyExt::map_err(StreamBody::new(stream), wasmtime_wasi_http::Error::from)
+            .boxed_unsync();
+        crate::metrics::blob_node_link(blobs.labels(), "ok");
+        return r;
+    }
+    unread()
 }
 
 /// A file's bytes as response frames.

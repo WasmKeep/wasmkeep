@@ -1706,7 +1706,7 @@ pub(crate) const BLOB_SWEEP_OUTCOMES: [&str; 6] = [
     "old_epoch",
 ];
 /// `outcome` of `wasmkeep_blob_node_link_requests_total`.
-pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 8] = [
+pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 9] = [
     "ok",
     "expired",
     "bad_token",
@@ -1715,6 +1715,7 @@ pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 8] = [
     "wrong_size",
     "busy",
     "slow",
+    "full",
 ];
 
 /// Counts a sweep record of the app `app` names acted on.

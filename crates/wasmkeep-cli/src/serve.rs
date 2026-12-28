@@ -352,6 +352,13 @@ pub(super) struct ServeArgs {
           value_parser = clap::value_parser!(u64).range(1..=wasmkeep_server::blobs::MAX_FILE_CEILING))]
     pub(super) max_blob_bytes: u64,
 
+    /// Downloads through node links open at once on this process, all apps
+    /// together; past it, 503 with `Retry-After: 1`. A slow client keeps
+    /// one open, and some of the memory. Presigned downloads do
+    /// not count: the bucket serves them.
+    #[arg(long, value_name = "N", default_value_t = wasmkeep_server::blobs::DEFAULT_OPEN_DOWNLOADS)]
+    pub(super) max_open_downloads: std::num::NonZeroUsize,
+
     /// The app's stored-bytes limit (ADR 0030, section 7): once the
     /// hourly count of its files is over it, writes and upload links are
     /// refused with `quota-exceeded` until a count is under it again. It
@@ -562,6 +569,7 @@ fn serve_on(
     kit: Option<&wasmkeep_cli::test_kit::KitBucket>,
 ) -> anyhow::Result<()> {
     huge_pages(args.transparent_huge_pages);
+    wasmkeep_server::blobs::limit_open_downloads(args.max_open_downloads);
     // The test-only version override (wasmkeep-cluster's `test-version`
     // feature): no release is built with it.
     if wasmkeep_cluster::VERSION.contains("+test") {
