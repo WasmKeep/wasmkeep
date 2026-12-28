@@ -191,6 +191,17 @@ pub(super) fn parse(text: &str) -> Result<Manifest, String> {
 impl Manifest {
     /// Inspection and backup can read more than this build can run.
     pub(super) fn require_support(&self) -> Result<(), String> {
+        if !wasmkeep_cluster::membership::RUNS_JOBS
+            && let Some((name, _)) = self.jobs.first_key_value()
+        {
+            return Err(format!(
+                "job {name}: this version does not run scheduled jobs"
+            ));
+        }
+        self.check_schedules()
+    }
+
+    pub(super) fn check_schedules(&self) -> Result<(), String> {
         if !self.jobs.is_empty() && self.classes.contains_key(SCHEDULER_CLASS) {
             return Err(RESERVED_CLASS.into());
         }
@@ -204,13 +215,6 @@ impl Manifest {
                 ));
             }
             Cron::parse(&job.cron).map_err(|why| format!("job {name}: cron: {why}"))?;
-        }
-        if !wasmkeep_cluster::membership::RUNS_JOBS
-            && let Some((name, _)) = self.jobs.first_key_value()
-        {
-            return Err(format!(
-                "job {name}: this version does not run scheduled jobs"
-            ));
         }
         Ok(())
     }

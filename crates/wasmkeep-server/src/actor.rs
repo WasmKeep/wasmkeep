@@ -73,6 +73,7 @@ pub(crate) mod resealing;
 mod restore_wait;
 mod restores;
 mod routing;
+mod scheduler;
 mod slow_routes;
 mod socket_owners;
 mod sockets;
@@ -501,8 +502,8 @@ impl Drop for Starting {
 }
 
 struct ServiceInner {
-    /// Only the isolated platform component has a special call budget.
-    scheduler: bool,
+    /// The isolated scheduler reads a single deploy snapshot.
+    scheduler: Option<std::sync::RwLock<Arc<scheduler::Version>>>,
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     app_labels: Arc<str>,
     usage: Arc<crate::metrics::usage::Usage>,

@@ -1475,7 +1475,7 @@ fn zone_lines_check_the_encoding_size_and_digest_before_execution() {
         let text = with_rules(bytes);
         let m = Manifest::decode(text.as_bytes()).unwrap();
         assert_eq!(m.format(), text);
-        assert!(m.require_support().unwrap_err().contains("Etc/GMT+5"));
+        assert!(m.check_schedules().unwrap_err().contains("Etc/GMT+5"));
     }
 }
 
@@ -1553,7 +1553,7 @@ fn manifest_decoding_is_total_and_an_accepted_11_has_one_spelling() {
         {
             assert_eq!(m.format_number(), 11);
             assert_eq!(m.format().as_bytes(), bytes);
-            let _ = m.require_support();
+            let _ = m.check_schedules();
         }
     };
     // Cut every field short and replace bytes throughout a valid manifest.
@@ -1674,6 +1674,11 @@ async fn tzif1_is_readable_but_cannot_start_or_deploy() {
         .unwrap();
     let m = app.manifest("v").await.unwrap();
     assert_eq!(m.format(), text);
+    let why = m.check_schedules().unwrap_err();
+    assert!(
+        why.contains("Etc/GMT+5") && why.contains("TZif version"),
+        "{why}"
+    );
     for error in [
         app.version("v").await.unwrap_err().to_string(),
         app.deploy(&crate::test_runtime(), vec![])
@@ -1682,7 +1687,7 @@ async fn tzif1_is_readable_but_cannot_start_or_deploy() {
             .to_string(),
     ] {
         assert!(
-            error.contains("TZif version") && error.contains("Etc/GMT+5"),
+            error.contains("job nightly") && error.contains("does not run scheduled jobs"),
             "{error}"
         );
     }
@@ -1695,7 +1700,7 @@ fn cron_meaning_is_checked_only_for_execution() {
         let text = ELEVEN.replace("MCAzICogKiAq", &STANDARD.encode(cron));
         let err = Manifest::decode(text.as_bytes())
             .unwrap()
-            .require_support()
+            .check_schedules()
             .unwrap_err();
         assert!(err.contains("nightly") && err.contains("cron"), "{err}");
     }
@@ -1788,7 +1793,7 @@ fn job_timeout_is_checked_for_execution() {
         let text = ELEVEN.replace("12 25", &format!("12 {seconds}"));
         let manifest = Manifest::decode(text.as_bytes()).unwrap();
         assert_eq!(manifest.format(), text);
-        let err = manifest.require_support().unwrap_err();
+        let err = manifest.check_schedules().unwrap_err();
         assert!(
             err.contains("nightly") && err.contains("timeout_seconds"),
             "{err}"
@@ -1799,7 +1804,7 @@ fn job_timeout_is_checked_for_execution() {
 #[test]
 fn scheduler_name_is_reserved_only_with_jobs() {
     let manifest = Manifest::decode(ELEVEN.replace("counter", "wk-jobs").as_bytes()).unwrap();
-    let err = manifest.require_support().unwrap_err();
+    let err = manifest.check_schedules().unwrap_err();
     assert!(err.contains("wk-jobs") && err.contains("reserved"), "{err}");
     let mut empty = manifest;
     empty.jobs.clear();

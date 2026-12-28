@@ -16,7 +16,6 @@ mod calendar_tests;
 mod model;
 
 pub const SCHEDULER_CLASS: &str = "wk-jobs";
-pub const SCHEDULER_NAME: &str = "main";
 pub const RESERVED_CLASS: &str = "Class wk-jobs is reserved for scheduled jobs. Rename the class.";
 pub const MAX_JOBS: usize = 256;
 pub const MAX_CRON_BYTES: usize = 256;
@@ -76,27 +75,20 @@ impl Job {
 }
 
 pub const CONTROL: &str = "/wasmkeep-jobs/v1/";
-pub const TIMEOUT_HEADER: &str = "x-wasmkeep-job-timeout";
 
-/// One platform request. The job definitions use the same framing in SQLite.
-/// The host supplies the app name. The component gets its tenant from the host.
-pub fn apply_body(
-    app: &str,
-    sequence: u64,
-    jobs: &std::collections::BTreeMap<String, Job>,
-    zones: &std::collections::BTreeMap<String, std::sync::Arc<[u8]>>,
-) -> Vec<u8> {
+pub const HOST_JOB: &str = "WASMKEEP_HOST_JOB";
+pub const JOB_NOT_SENT: &str = "job version changed before dispatch";
+pub const SEQUENCE_HEADER: &str = "x-wasmkeep-job-sequence";
+
+/// The host selects the job by the actor's own name. Only an explicit
+/// absence means removal. A missing host value stops the event.
+pub fn current_job(app: &str, sequence: u64, definition: Option<(&Job, &[u8])>) -> String {
     let mut w = crate::wire::Writer::default();
-    w.bytes(app.as_bytes())
-        .u64(sequence)
-        .u64(zones.len() as u64);
-    for (name, data) in zones {
-        w.bytes(name.as_bytes()).bytes(data);
+    w.bytes(app.as_bytes()).u64(sequence);
+    if let Some((job, zone)) = definition {
+        w.bytes(&job.encode()).bytes(zone);
     }
-    for (name, job) in jobs {
-        w.bytes(name.as_bytes()).bytes(&job.encode());
-    }
-    w.finish()
+    crate::wire::hex(&w.finish())
 }
 
 impl Job {

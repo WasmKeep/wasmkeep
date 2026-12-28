@@ -27,11 +27,10 @@ impl ActorService {
         runtime: Runtime,
         mut config: ActorConfig,
         mut classes: Vec<(String, Component, Vec<u8>)>,
-        scheduler: Option<(Component, Vec<u8>)>,
+        scheduler: Option<(Component, Vec<u8>, scheduler::Version)>,
     ) -> Result<Self, Error> {
         use wasmkeep_sdk::jobs::{RESERVED_CLASS, SCHEDULER_CLASS as CLASS};
-        let installed = scheduler.is_some();
-        if let Some((component, bytes)) = scheduler {
+        let scheduler = if let Some((component, bytes, version)) = scheduler {
             if classes.iter().any(|(name, ..)| name == CLASS) {
                 return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
                     RESERVED_CLASS,
@@ -42,7 +41,11 @@ impl ActorService {
             config.batched.remove(CLASS);
             config.peer_held.remove(CLASS);
             classes.push((CLASS.into(), component, bytes));
-        }
+            config.deploy_seq = version.seq;
+            Some(std::sync::RwLock::new(Arc::new(version)))
+        } else {
+            None
+        };
         // A call the host takes must be lifted whole before the host's own
         // check can answer it: the runtime's host-call limit stays above a
         // storage call at its bound (with room for the call's framing) and
@@ -438,7 +441,7 @@ impl ActorService {
         );
         let service = Self {
             inner: Arc::new(ServiceInner {
-                scheduler: installed,
+                scheduler,
                 codeless,
                 blobs,
                 assets: std::sync::RwLock::new(assets),

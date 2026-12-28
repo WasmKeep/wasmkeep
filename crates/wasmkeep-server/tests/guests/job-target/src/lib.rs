@@ -24,14 +24,23 @@ impl http::Guest for Target {
                 format!("[{}]", values.join(",")).as_bytes(),
             );
         }
-        assert_eq!(
-            request.headers().get("x-wasmkeep-caller"),
-            [b"default/wk-jobs/main"]
-        );
+        assert!(wasmkeep_sdk::env::get("WASMKEEP_HOST_JOB").is_none());
+        assert!(request.headers().get("x-wasmkeep-job-sequence").is_empty());
         assert!(matches!(request.method(), Method::Post));
         let text = String::from_utf8(http::read_body(&request, 1024).unwrap()).unwrap();
+        let name = text
+            .strip_prefix(r#"{"job":""#)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert_eq!(
+            request.headers().get("x-wasmkeep-caller"),
+            [format!("default/wk-jobs/{name}").into_bytes()]
+        );
         storage::exec_durable("INSERT INTO calls VALUES (?)", &[text.into()]).unwrap();
         match path.as_str() {
+            "/wait" => std::thread::sleep(std::time::Duration::from_millis(700)),
             "/cut" => return,
             "/trap" => panic!("target trapped"),
             "/never" => loop {

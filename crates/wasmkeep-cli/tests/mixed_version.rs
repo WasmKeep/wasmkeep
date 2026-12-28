@@ -77,7 +77,7 @@ async fn serve_stops_at_manifest_11_before_asking_for_code() {
         (eleven, "job nightly"),
         (
             include_str!("../../../scripts/mixed-version/manifest-11-tzif1"),
-            "TZif version",
+            "does not run scheduled jobs",
         ),
         ("wasmkeep-manifest 99\n", "unreadable v1/manifest"),
     ] {

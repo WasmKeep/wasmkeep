@@ -1,5 +1,5 @@
-//! Form 1. One job per row. Only the earliest row needs a calendar
-//! on an alarm. Named zones are shared even on disk.
+//! Form 1. The actor address identifies the row. The host owns the
+//! calendar. Keep its digest to tell a change from a repeated apply.
 use super::*;
 use crate::wire::{Reader, Writer};
 use std::collections::BTreeMap;
@@ -7,89 +7,27 @@ use std::collections::BTreeMap;
 const INVALID: &str = "invalid scheduler row";
 
 pub(super) fn init(db: &mut impl Db) -> Result<(), String> {
-    // Refuse a future schema before creating any tables beside it.
-    if !db
-        .query("SELECT 1 FROM sqlite_schema WHERE name='scheduler'", &[])?
-        .is_empty()
-    {
-        meta(db)?;
-    }
-    // A cut between the table and its version must leave neither.
-    db.exec("BEGIN", &[])?;
-    let result = create(db).and_then(|()| db.exec("COMMIT", &[]).map(drop));
-    if result.is_err() {
-        let _ = db.exec("ROLLBACK", &[]);
-    }
-    result
-}
-
-fn create(db: &mut impl Db) -> Result<(), String> {
-    for sql in [
+    db.exec(
         "CREATE TABLE IF NOT EXISTS scheduler (
             id INTEGER PRIMARY KEY CHECK(id=1), form INTEGER NOT NULL,
-            app TEXT NOT NULL, seq TEXT NOT NULL, digest BLOB NOT NULL)",
-        "INSERT OR IGNORE INTO scheduler VALUES(1,1,'','0',X'')",
-        "CREATE TABLE IF NOT EXISTS zones(name TEXT PRIMARY KEY, rules BLOB NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS jobs (
-            name TEXT PRIMARY KEY, definition BLOB NOT NULL, revision TEXT NOT NULL,
-            paused INTEGER NOT NULL, next_ms INTEGER, active BLOB, retry_ms INTEGER,
-            missed INTEGER NOT NULL, last TEXT, accepted BLOB NOT NULL, wake_ms INTEGER,
-            started_ms INTEGER, through_ms INTEGER NOT NULL)",
-        "CREATE INDEX IF NOT EXISTS due ON jobs(wake_ms, name)",
-    ] {
-        db.exec(sql, &[])?;
+            app TEXT NOT NULL, seq TEXT NOT NULL, digest BLOB NOT NULL,
+            revision TEXT NOT NULL, paused INTEGER NOT NULL, next_ms INTEGER,
+            active BLOB, retry_ms INTEGER, missed INTEGER NOT NULL, last TEXT,
+            accepted BLOB NOT NULL, wake_ms INTEGER, started_ms INTEGER,
+            through_ms INTEGER NOT NULL)",
+        &[],
+    )?;
+    if let Some(row) = db.query("SELECT form FROM scheduler", &[])?.first() {
+        check_form(&row[0])?;
     }
-    meta(db).map(drop)
+    Ok(())
 }
 
-pub(super) struct Meta {
-    pub app: String,
-    pub seq: u64,
-    pub digest: Vec<u8>,
-}
-
-pub(super) fn meta(db: &mut impl Db) -> Result<Meta, String> {
-    let rows = db.query("SELECT form,app,seq,digest FROM scheduler WHERE id=1", &[])?;
-    let Some(
-        [
-            Value::Integer(form),
-            Value::Text(app),
-            Value::Text(seq),
-            Value::Blob(digest),
-        ],
-    ) = rows.first().map(Vec::as_slice)
-    else {
-        return Err(INVALID.into());
-    };
-    if *form != 1 {
-        return Err(format!("unknown scheduler form {form}"));
+fn check_form(form: &Value) -> Result<(), String> {
+    if form.as_i64() != Some(1) {
+        return Err("unknown scheduler form".into());
     }
-    Ok(Meta {
-        app: app.clone(),
-        seq: seq.parse().map_err(|_| INVALID)?,
-        digest: digest.clone(),
-    })
-}
-
-// Open one transaction even for a clear. A failed durable commit may
-// have landed. Never call the target after such an error.
-pub(super) fn commit<E: Env>(
-    db: &mut E,
-    write: impl FnOnce(&mut E) -> Result<(), String>,
-) -> Result<(), String> {
-    db.exec("BEGIN", &[])?;
-    let result = (|| {
-        write(db)?;
-        let rows = db.query("SELECT min(wake_ms) FROM jobs", &[])?;
-        let at = optional(&rows[0][0])?;
-        db.arm(at)?;
-        db.exec_durable("COMMIT", &[])?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = db.exec("ROLLBACK", &[]);
-    }
-    result
+    Ok(())
 }
 
 pub(super) fn text<'a>(r: &mut Reader<'a>) -> Option<&'a str> {
@@ -107,8 +45,6 @@ pub(super) fn definition(bytes: &[u8]) -> Option<Job> {
         attempts: r.u64()?.try_into().ok()?,
         timeout_seconds: r.u64()?.try_into().ok()?,
     };
-    // Check both paths. A future writer might leave a longer timeout
-    // in a form 1 row. Never spend an attempt on an unsupported call.
     (r.is_empty()
         && identifier(&job.class)
         && job.class != SCHEDULER_CLASS
@@ -166,7 +102,8 @@ fn requests(bytes: &[u8]) -> Option<BTreeMap<String, i64>> {
 }
 
 pub(super) struct Row {
-    pub job: Job,
+    pub seq: u64,
+    pub digest: Vec<u8>,
     pub state: State,
     pub last: Option<String>,
     pub wake: Option<i64>,
@@ -174,17 +111,31 @@ pub(super) struct Row {
 }
 
 impl Row {
-    pub(super) fn save(&self, db: &mut impl Db) -> Result<(), String> {
+    // Never call the target if the durable commit failed. It may have landed.
+    pub(super) fn commit(&self, db: &mut impl Env) -> Result<(), String> {
+        db.exec("BEGIN", &[])?;
+        let result = self
+            .save(db)
+            .and_then(|()| db.arm(self.wake))
+            .and_then(|()| db.exec_durable("COMMIT", &[]).map(drop));
+        if result.is_err() {
+            let _ = db.exec("ROLLBACK", &[]);
+        }
+        result
+    }
+
+    fn save(&self, db: &mut impl Db) -> Result<(), String> {
         let s = &self.state;
         let mut accepted = Writer::default();
         for (key, until) in &s.accepted {
             accepted.bytes(key.as_bytes()).u64(*until as u64);
         }
         db.exec(
-            "INSERT OR REPLACE INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO scheduler VALUES(1,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             &[
-                s.job.as_str().into(),
-                self.job.encode().into(),
+                s.app.as_str().into(),
+                self.seq.to_string().into(),
+                self.digest.as_slice().into(),
                 s.revision.to_string().into(),
                 s.paused.into(),
                 s.next.into(),
@@ -210,67 +161,56 @@ fn optional(v: &Value) -> Result<Option<i64>, String> {
     }
 }
 
-pub(super) fn zone(db: &mut impl Db, name: &str) -> Result<Vec<u8>, String> {
-    if name == "UTC" {
-        return Ok(Vec::new());
-    }
-    let mut rows = db.query("SELECT rules FROM zones WHERE name=?", &[name.into()])?;
-    match rows.pop().and_then(|mut r| r.pop()) {
-        Some(Value::Blob(bytes)) => Ok(bytes),
-        _ => Err("missing time zone".into()),
-    }
-}
-
-pub(super) fn load(
-    db: &mut impl Db,
-    tenant: &str,
-    app: &str,
-    name: &str,
-) -> Result<Option<Row>, String> {
-    let rows = db.query("SELECT definition,revision,paused,next_ms,active,retry_ms,missed,last,accepted,wake_ms,started_ms,through_ms
-        FROM jobs WHERE name=?", &[name.into()])?;
+pub(super) fn load(db: &mut impl Db, tenant: &str, app: &str, name: &str) -> Result<Row, String> {
+    let rows = db.query(
+        "SELECT form,app,seq,digest,revision,paused,next_ms,active,retry_ms,
+        missed,last,accepted,wake_ms,started_ms,through_ms FROM scheduler WHERE id=1",
+        &[],
+    )?;
+    let mut state = State::empty(tenant, app, name);
     let Some(r) = rows.first() else {
-        return Ok(None);
+        return Ok(Row {
+            seq: 0,
+            digest: Vec::new(),
+            state,
+            last: None,
+            wake: None,
+            started: None,
+        });
     };
-    let job = definition(r[0].as_bytes().ok_or(INVALID)?).ok_or(INVALID)?;
-    let zone = if job.timezone == "UTC" {
-        Zone::utc()
-    } else {
-        Zone::from_tzif(&zone(db, &job.timezone)?)?
+    check_form(&r[0])?;
+    if r[1].as_str() != Some(app) {
+        return Err(INVALID.into());
+    }
+    let number = |v: &Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(INVALID)
     };
-    let state = State {
-        tenant: tenant.into(),
-        app: app.into(),
-        job: name.into(),
-        revision: r[1].as_str().ok_or(INVALID)?.parse().map_err(|_| INVALID)?,
-        schedule: Some(Schedule {
-            cron: Cron::parse(&job.cron)?,
-            zone,
-            attempts: job.attempts,
-        }),
-        paused: r[2].as_i64().ok_or(INVALID)? != 0,
-        next: optional(&r[3])?,
-        through: r[11].as_i64().ok_or(INVALID)?,
-        active: if r[4].is_null() {
-            None
-        } else {
-            Some(decode_run(r[4].as_bytes().ok_or(INVALID)?).ok_or(INVALID)?)
-        },
-        retry: optional(&r[5])?,
-        missed: r[6].as_i64().ok_or(INVALID)?,
-        accepted: requests(r[8].as_bytes().ok_or(INVALID)?).ok_or(INVALID)?,
-    };
-    if state
-        .active
-        .is_some_and(|run| run.attempt > job.attempts || run.revision != state.revision)
+    let seq = number(&r[2])?;
+    state.revision = number(&r[4])?;
+    state.paused = r[5].as_i64().ok_or(INVALID)? != 0;
+    state.next = optional(&r[6])?;
+    if !r[7].is_null() {
+        state.active = Some(decode_run(r[7].as_bytes().ok_or(INVALID)?).ok_or(INVALID)?);
+    }
+    state.retry = optional(&r[8])?;
+    state.missed = r[9].as_i64().ok_or(INVALID)?;
+    state.accepted = requests(r[11].as_bytes().ok_or(INVALID)?).ok_or(INVALID)?;
+    state.through = r[14].as_i64().ok_or(INVALID)?;
+    if state.revision > seq
+        || state
+            .active
+            .is_some_and(|run| run.revision > state.revision)
     {
         return Err(INVALID.into());
     }
-    Ok(Some(Row {
-        job,
+    Ok(Row {
+        seq,
+        digest: r[3].as_bytes().ok_or(INVALID)?.to_vec(),
         state,
-        last: r[7].as_str().map(str::to_owned),
-        wake: optional(&r[9])?,
-        started: optional(&r[10])?,
-    }))
+        last: r[10].as_str().map(str::to_owned),
+        wake: optional(&r[12])?,
+        started: optional(&r[13])?,
+    })
 }

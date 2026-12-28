@@ -1,13 +1,12 @@
-//! One alarm drives all jobs of one app. Every entry point reads SQLite
-//! anew. Nothing that survives a cut depends on the instance.
+//! One strict actor per job. Each entry reads its own row and asks the
+//! host for the definition at this address.
 use super::*;
 use crate::shard::node::{Db, Host};
 use crate::{Value, actors, http, json, wire};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 
 mod store;
-use store::{Row, commit, init, load, meta};
+use store::{Row, init, load};
 #[cfg(test)]
 pub(super) mod model;
 
@@ -22,7 +21,10 @@ enum Answer {
 trait Env: Db {
     fn now(&self) -> i64;
     fn arm(&mut self, at: Option<i64>) -> Result<(), String>;
-    fn post(&mut self, name: &str, run: Run, job: &Job) -> Result<Answer, String>;
+    fn current(&self) -> Option<String>;
+    /// None means the host refused the dispatch before routing.
+    fn post(&mut self, seq: u64, name: &str, run: Run, job: &Job)
+    -> Result<Option<Answer>, String>;
 }
 
 fn identifier(s: &str) -> bool {
@@ -32,180 +34,166 @@ fn identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn apply(
+struct Current {
+    app: String,
+    seq: u64,
+    job: Option<Job>,
+    digest: Vec<u8>,
+    schedule: Option<Schedule>,
+}
+
+impl Current {
+    fn read(db: &impl Env) -> Result<Self, String> {
+        let bad = "invalid host job";
+        let value = db.current().ok_or("job version unavailable")?;
+        let bytes = wire::unhex(&value).ok_or(bad)?;
+        let mut r = wire::Reader::new(&bytes);
+        let app = store::text(&mut r).ok_or(bad)?.to_owned();
+        let seq = r.u64().ok_or(bad)?;
+        if seq == 0 || !identifier(&app) {
+            return Err(bad.into());
+        }
+        if r.is_empty() {
+            return Ok(Self {
+                app,
+                seq,
+                job: None,
+                digest: Vec::new(),
+                schedule: None,
+            });
+        }
+        let digest = Sha256::digest(r.rest()).to_vec();
+        let job = store::definition(r.bytes().ok_or(bad)?).ok_or(bad)?;
+        let rules = r.bytes().ok_or(bad)?;
+        if !r.is_empty() || (job.timezone == "UTC") != rules.is_empty() {
+            return Err(bad.into());
+        }
+        let schedule = Schedule {
+            cron: Cron::parse(&job.cron)?,
+            zone: if rules.is_empty() {
+                Zone::utc()
+            } else {
+                Zone::from_tzif(rules)?
+            },
+            attempts: job.attempts,
+        };
+        Ok(Self {
+            app,
+            seq,
+            job: Some(job),
+            digest,
+            schedule: Some(schedule),
+        })
+    }
+}
+
+impl Row {
+    fn follow(mut self, current: Current, now: i64, drained: bool) -> Result<Self, String> {
+        if self.state.app != current.app || current.seq < self.seq {
+            return Err("older or foreign deploy".into());
+        }
+        if self.digest != current.digest {
+            if self.seq == current.seq {
+                return Err("different definition at the same sequence".into());
+            }
+            self.digest = current.digest;
+            let change = Event::Change {
+                revision: current.seq,
+                schedule: current.schedule,
+            };
+            self.state = self.state.step(now, change).0;
+            self.wake = self.state.wake_ms();
+            if self.state.active().is_none() {
+                self.started = None;
+            }
+        } else {
+            self.state.schedule = current.schedule;
+        }
+        self.seq = current.seq;
+        if let Some(run) = self.state.active() {
+            if self.state.needs_drain() {
+                // An accepted manual run with no start never left this actor.
+                if drained || self.started.is_none() {
+                    self.state = self.state.step(now, Event::Drained(run)).0;
+                    self.started = None;
+                    self.wake = self.state.wake_ms();
+                }
+            } else if current.job.is_none_or(|job| run.attempt > job.attempts) {
+                return Err("invalid active run".into());
+            }
+        }
+        Ok(self)
+    }
+}
+
+fn control(
     db: &mut impl Env,
     tenant: &str,
-    info: store::Meta,
+    name: &str,
+    op: &str,
     body: &[u8],
-    drained: bool,
-) -> Result<(), String> {
-    let mut r = wire::Reader::new(body);
-    let bad = "invalid deploy";
-    let app = store::text(&mut r).ok_or(bad)?;
-    let seq = r.u64().ok_or(bad)?;
-    let digest = Sha256::digest(body).to_vec();
-    if !identifier(app) || (!info.app.is_empty() && info.app != app) || seq == 0 {
-        return Err(bad.into());
+) -> Result<String, String> {
+    let (expected, verb) = op.split_once('/').ok_or("missing deploy sequence")?;
+    if verb != "run" && !body.is_empty() {
+        return Err("only run takes a request id".into());
     }
-    if seq < info.seq {
-        return Err("older deploy".into());
-    }
-    if seq == info.seq {
-        if info.digest != digest {
-            return Err("different definitions for the same deploy".into());
-        }
-        // Repair a missing timer without resetting a run or its spread.
-        return commit(db, |_| Ok(()));
-    }
-    let mut zones = BTreeMap::new();
-    for _ in 0..r.u64().ok_or(bad)? {
-        let name = store::text(&mut r).ok_or(bad)?;
-        let bytes = r.bytes().ok_or(bad)?;
-        if zones.len() >= MAX_JOBS
-            || name == "UTC"
-            || !valid_zone(name)
-            || zones
-                .insert(name, (bytes, Zone::from_tzif(bytes)?))
-                .is_some()
-        {
-            return Err(bad.into());
-        }
-    }
-    let mut jobs = BTreeMap::new();
-    while !r.is_empty() {
-        let name = store::text(&mut r).ok_or(bad)?;
-        let job = store::definition(r.bytes().ok_or(bad)?).ok_or(bad)?;
-        if jobs.len() >= MAX_JOBS || !identifier(name) || jobs.insert(name, job).is_some() {
-            return Err(bad.into());
-        }
-    }
-    let now = db.now();
-    commit(db, |db| {
-        let rows = db.query("SELECT name FROM jobs", &[])?;
-        for row in rows {
-            let name = row[0].as_str().ok_or(bad)?;
-            if !jobs.contains_key(name) {
-                let old = load(db, tenant, app, name)?.ok_or(bad)?;
-                change(old.state, seq, None, now, drained)?;
-                db.exec("DELETE FROM jobs WHERE name=?", &[name.into()])?;
-            }
-        }
-        for (name, job) in jobs {
-            let (bytes, zone) = if job.timezone == "UTC" {
-                (&[][..], Zone::utc())
-            } else {
-                zones
-                    .get(job.timezone.as_str())
-                    .cloned()
-                    .ok_or("missing zone")?
-            };
-            let schedule = Schedule {
-                cron: Cron::parse(&job.cron)?,
-                zone,
-                attempts: job.attempts,
-            };
-            let (state, last) = if let Some(old) = load(db, tenant, app, name)? {
-                if old.job == job && store::zone(db, &job.timezone)? == bytes {
-                    continue;
-                }
-                (
-                    change(old.state, seq, Some(schedule), now, drained)?,
-                    old.last,
-                )
-            } else {
-                (State::new(tenant, app, name, seq, schedule, now), None)
-            };
-            Row {
-                job,
-                last,
-                wake: state.wake_ms(),
-                state,
-                started: None,
-            }
-            .save(db)?;
-        }
-        db.exec("DELETE FROM zones", &[])?;
-        for (name, (data, _)) in zones {
-            db.exec("INSERT INTO zones VALUES(?,?)", &[name.into(), data.into()])?;
-        }
-        db.exec(
-            "UPDATE scheduler SET app=?,seq=?,digest=?",
-            &[app.into(), seq.to_string().into(), digest.into()],
-        )?;
-        Ok(())
-    })
-}
-
-fn change(
-    state: State,
-    revision: u64,
-    schedule: Option<Schedule>,
-    now: i64,
-    drained: bool,
-) -> Result<State, String> {
-    let (state, action) = state.step(now, Event::Change { revision, schedule });
-    if let Action::Drain(run) = action {
-        if !drained {
-            return Err("drain the previous target before changing this job".into());
-        }
-        return Ok(state.step(now, Event::Drained(run)).0);
-    }
-    Ok(state)
-}
-
-fn control(db: &mut impl Env, tenant: &str, op: &str, body: &[u8]) -> Result<String, String> {
-    let info = meta(db)?;
-    if op == "apply" || op == "apply-drained" {
-        apply(db, tenant, info, body, op == "apply-drained")?;
-        return Ok("{}".into());
-    }
-    if op == "list" {
-        let mut list = Vec::new();
-        for r in db.query("SELECT name FROM jobs ORDER BY name", &[])? {
-            let name = r[0].as_str().ok_or("invalid job name")?;
-            let row = load(db, tenant, &info.app, name)?.ok_or("missing job")?;
-            list.push(row.show());
-        }
-        return Ok(format!(
-            r#"{{"sequence":{},"jobs":[{}]}}"#,
-            info.seq,
-            list.join(",")
-        ));
-    }
-    let (verb, name) = op.split_once('/').ok_or("unknown operation")?;
-    let mut row = load(db, tenant, &info.app, name)?.ok_or("missing job")?;
     let event = match verb {
-        "show" => {
-            return Ok(format!(
-                r#"{{"sequence":{},"job":{}}}"#,
-                info.seq,
-                row.show()
-            ));
-        }
-        "pause" => Event::Pause,
-        "resume" => Event::Resume,
-        "run" => Event::Manual {
+        "apply" | "apply-drained" | "show" => None,
+        "pause" => Some(Event::Pause),
+        "resume" => Some(Event::Resume),
+        "run" => Some(Event::Manual {
             request: std::str::from_utf8(body)
                 .map_err(|_| "invalid request id")?
                 .into(),
-        },
+        }),
         _ => return Err("unknown operation".into()),
     };
-    let now = db.now();
-    let (state, action) = row.state.step(now, event);
-    row.state = state;
-    match action {
-        Action::Refused => {
-            return Err("job paused or busy, invalid request id, or request window full".into());
-        }
-        Action::Duplicate => return Ok(r#"{"duplicate":true}"#.into()),
-        // Acceptance runs no user code. The alarm picks up the saved run.
-        Action::Dispatch(_) => row.wake = Some(now),
-        _ if row.state.active().is_none() => row.wake = row.state.wake_ms(),
-        _ => {}
+    let current = Current::read(db)?;
+    if expected != current.seq.to_string() {
+        return Err("deploy changed".into());
     }
-    commit(db, |db| row.save(db))?;
-    Ok(row.show())
+    let old = load(db, tenant, &current.app, name)?;
+    let apply = matches!(verb, "apply" | "apply-drained");
+    let mut save = apply || old.seq != current.seq;
+    let job = current.job.clone();
+    let now = db.now();
+    let mut row = old.follow(current, now, verb == "apply-drained")?;
+    let answer = match (job, event) {
+        (Some(_), _) if row.state.needs_drain() => {
+            Err("drain the previous target before starting this job".into())
+        }
+        _ if apply => Ok("{}".into()),
+        (None, _) => Err("missing job".into()),
+        (Some(job), None) => Ok(format!(
+            r#"{{"sequence":{},"job":{}}}"#,
+            row.seq,
+            row.show(&job)
+        )),
+        (Some(job), Some(event)) => {
+            let (state, action) = row.state.step(now, event);
+            row.state = state;
+            match action {
+                Action::Refused => {
+                    Err("job paused or busy, invalid request id, or request window full".into())
+                }
+                Action::Duplicate => Ok(r#"{"duplicate":true}"#.into()),
+                _ => {
+                    save = true;
+                    // Accept now. Only the alarm calls the target.
+                    if matches!(action, Action::Dispatch(_)) {
+                        row.wake = Some(now);
+                    } else if row.state.active().is_none() {
+                        row.wake = row.state.wake_ms();
+                    }
+                    Ok(row.show(&job))
+                }
+            }
+        }
+    };
+    if save {
+        row.commit(db)?;
+    }
+    answer
 }
 
 fn quote(s: &str) -> String {
@@ -230,8 +218,7 @@ fn payload(name: &str, run: Run) -> String {
 }
 
 impl Row {
-    fn show(&self) -> String {
-        let job = &self.job;
+    fn show(&self, job: &Job) -> String {
         let s = &self.state;
         let active = s
             .active
@@ -263,28 +250,31 @@ impl Row {
     }
 }
 
-fn fire(db: &mut impl Env, tenant: &str) -> Result<(), String> {
-    let info = meta(db)?;
+fn fire(db: &mut impl Env, tenant: &str, name: &str) -> Result<(), String> {
+    let current = Current::read(db)?;
     let now = db.now();
-    let due = db.query(
-        "SELECT name FROM jobs WHERE wake_ms<=? ORDER BY wake_ms,name LIMIT 1",
-        &[now.into()],
-    )?;
-    let Some(first) = due.first() else {
-        return commit(db, |_| Ok(()));
+    let job = current.job.clone();
+    let mut row = load(db, tenant, &current.app, name)?.follow(current, now, false)?;
+    let Some(job) = job.filter(|_| row.wake.is_some_and(|at| at <= now)) else {
+        return row.commit(db);
     };
-    let name = first[0].as_str().ok_or("invalid job name")?;
-    let mut row = load(db, tenant, &info.app, name)?.ok_or("missing job")?;
+    let unanswered = row.started.is_some() && row.state.retry.is_none();
     let (state, action) = row.state.step(now, Event::Recover);
     row.state = state;
     let Action::Dispatch(run) = action else {
         row.wake = row.state.wake_ms();
-        return commit(db, |db| row.save(db));
+        return row.commit(db);
     };
     let started = *row.started.get_or_insert(now);
-    row.wake = Some(now.saturating_add(i64::from(row.job.timeout_seconds) * 1000));
-    commit(db, |db| row.save(db))?;
-    let answer = db.post(name, run, &row.job)?;
+    row.wake = Some(now.saturating_add(i64::from(job.timeout_seconds) * 1000));
+    row.commit(db)?;
+    let Some(answer) = db.post(row.seq, name, run, &job)? else {
+        // A deploy won the race with this call. It spent no attempt.
+        // A previous delivery of this attempt may still need a drain.
+        return row
+            .follow(Current::read(db)?, db.now(), !unanswered)?
+            .commit(db);
+    };
     let end = db.now();
     let status = if let Answer::Status(n) = answer {
         Some(n)
@@ -313,7 +303,14 @@ fn fire(db: &mut impl Env, tenant: &str) -> Result<(), String> {
         row.started = None;
     }
     row.wake = row.state.wake_ms();
-    commit(db, |db| row.save(db))
+    // A deploy can land while the target runs. Save its answer but
+    // never arm a retry for a definition the host has withdrawn.
+    if let Ok(current) = Current::read(db)
+        && current.seq > row.seq
+    {
+        row = row.follow(current, end, false)?;
+    }
+    row.commit(db)
 }
 
 // The host strips a guest's caller header. No class name may begin
@@ -327,20 +324,21 @@ pub struct Scheduler;
 impl crate::Actor for Scheduler {
     fn on_init() -> Result<(), String> {
         let me = actors::self_address();
-        if me.class != SCHEDULER_CLASS || me.name != SCHEDULER_NAME {
-            return Err("expected wk-jobs/main".into());
+        if me.class != SCHEDULER_CLASS || !identifier(&me.name) {
+            return Err("expected wk-jobs/<job name>".into());
         }
         init(&mut Host)
     }
     fn on_alarm() -> Result<(), String> {
-        fire(&mut Host, &actors::self_address().tenant)
+        let me = actors::self_address();
+        fire(&mut Host, &me.tenant, &me.name)
     }
 }
 
 impl http::Guest for Scheduler {
     fn handle(request: http::IncomingRequest, out: http::ResponseOutparam) {
-        let tenant = actors::self_address().tenant;
-        if !allowed(&tenant, &wire::caller(&request).unwrap_or_default()) {
+        let me = actors::self_address();
+        if !allowed(&me.tenant, &wire::caller(&request).unwrap_or_default()) {
             return http::respond(out, 403, "text/plain", b"platform only");
         }
         if !matches!(request.method(), http::Method::Post) {
@@ -350,10 +348,10 @@ impl http::Guest for Scheduler {
         let Some(op) = path.strip_prefix(CONTROL) else {
             return http::respond(out, 404, "text/plain", b"unknown operation");
         };
-        let Some(body) = http::read_body(&request, 2 << 20) else {
+        let Some(body) = http::read_body(&request, rules::MAX_REQUEST_BYTES) else {
             return http::respond(out, 413, "text/plain", b"invalid request body");
         };
-        match control(&mut Host, &tenant, op, &body) {
+        match control(&mut Host, &me.tenant, &me.name, op, &body) {
             Ok(answer) => http::respond(out, 200, "application/json", answer.as_bytes()),
             Err(e) => http::respond(out, 409, "text/plain", e.as_bytes()),
         }
@@ -371,23 +369,33 @@ impl Env for Host {
         }
         Ok(())
     }
-    fn post(&mut self, name: &str, run: Run, job: &Job) -> Result<Answer, String> {
+    fn current(&self) -> Option<String> {
+        crate::env::get(HOST_JOB)
+    }
+    fn post(
+        &mut self,
+        seq: u64,
+        name: &str,
+        run: Run,
+        job: &Job,
+    ) -> Result<Option<Answer>, String> {
         let request = actors::Request {
             method: "POST".into(),
             path: job.path.clone(),
             headers: vec![
                 ("content-type".into(), "application/json".into()),
-                (TIMEOUT_HEADER.into(), job.timeout_seconds.to_string()),
+                (SEQUENCE_HEADER.into(), seq.to_string()),
             ],
             body: payload(name, run).into_bytes(),
         };
-        Ok(
+        Ok(Some(
             match actors::call(&format!("{}/{}", job.class, job.actor), &request) {
                 Ok(r) if !wire::outcome_unknown(&r.headers) => Answer::Status(r.status),
                 Err(actors::CallError::Timeout) => Answer::Timeout,
                 Err(actors::CallError::Failed(e)) if e == "target trapped" => Answer::Trap,
+                Err(actors::CallError::Failed(e)) if e == JOB_NOT_SENT => return Ok(None),
                 _ => Answer::CutOff,
             },
-        )
+        ))
     }
 }

@@ -547,30 +547,45 @@ impl ServiceInner {
             Caller::Actor(me, ..) => Some(me),
             Caller::Front | Caller::Command => None,
         };
-        use wasmkeep_sdk::jobs::{
-            MAX_TIMEOUT_SECONDS, SCHEDULER_CLASS, SCHEDULER_NAME, TIMEOUT_HEADER,
-        };
-        if self.scheduler
+        use wasmkeep_sdk::jobs::{JOB_NOT_SENT, SCHEDULER_CLASS, SEQUENCE_HEADER};
+        if self.scheduler.is_some()
             && target.class() == SCHEDULER_CLASS
-            && (target.name() != SCHEDULER_NAME || !matches!(caller, Caller::Command))
+            && (!wasmkeep_runtime::is_identifier(target.name())
+                || !matches!(caller, Caller::Command))
         {
             return Err(CallError::Failed("scheduler is private".into()));
         }
-        // Only the installed component supplies this header. build_request
-        // removes it before routing. Leave all app budgets alone.
+        // Check again after the actor's durable write. A deploy could
+        // have landed meanwhile. build_request drops the private header.
         let job_budget;
-        let (limit, budget) = if self.scheduler
-            && me.is_some_and(|a| a.class() == SCHEDULER_CLASS && a.name() == SCHEDULER_NAME)
+        let (limit, budget) = if self.scheduler.is_some()
+            && let Some(me) = me.filter(|a| a.class() == SCHEDULER_CLASS)
         {
-            let seconds = request
+            let version = self
+                .job_version()
+                .ok_or_else(|| CallError::Failed(JOB_NOT_SENT.into()))?;
+            let seq = request
                 .headers
                 .iter()
-                .find(|(k, _)| k == TIMEOUT_HEADER)
-                .and_then(|(_, s)| s.parse::<u8>().ok())
-                .filter(|n| (1..=MAX_TIMEOUT_SECONDS).contains(n))
-                .ok_or_else(|| CallError::Failed("missing job deadline".into()))?;
+                .find(|(key, _)| key == SEQUENCE_HEADER)
+                .and_then(|(_, s)| s.parse::<u64>().ok());
+            let job = version
+                .manifest
+                .jobs
+                .get(me.name())
+                .filter(|job| {
+                    seq == Some(version.seq)
+                        && job.class == target.class()
+                        && job.actor == target.name()
+                        && job.path == request.path
+                        && job.supported_timeout()
+                })
+                .ok_or_else(|| CallError::Failed(JOB_NOT_SENT.into()))?;
             job_budget = BodyBudget::job();
-            (limit.min(Duration::from_secs(seconds.into())), &job_budget)
+            (
+                limit.min(Duration::from_secs(job.timeout_seconds.into())),
+                &job_budget,
+            )
         } else {
             (limit, budget)
         };

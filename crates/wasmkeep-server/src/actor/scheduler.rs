@@ -1,0 +1,140 @@
+//! The deploy follower owns the snapshot. Only isolation tests supply one.
+use super::*;
+use wasmkeep_sdk::jobs::{self, SCHEDULER_CLASS};
+
+pub(super) struct Version {
+    pub seq: u64,
+    pub manifest: crate::apps::Manifest,
+}
+
+impl ServiceInner {
+    pub(super) fn job_version(&self) -> Option<Arc<Version>> {
+        let version = read_lock(self.scheduler.as_ref()?);
+        if self
+            .deploy_behind
+            .load(std::sync::atomic::Ordering::Acquire)
+            || version.seq != self.deploy_seq.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.deploy_wakeup.notify_one();
+            return None;
+        }
+        Some(Arc::clone(&version))
+    }
+
+    pub(super) fn current_job(&self, me: &ActorAddress) -> Option<String> {
+        if me.class() != SCHEDULER_CLASS || me.tenant() != self.tenant {
+            return None;
+        }
+        let version = self.job_version()?;
+        let manifest = &version.manifest;
+        let definition = match manifest.jobs.get(me.name()) {
+            Some(job) => {
+                let zone = if job.timezone == "UTC" {
+                    &[][..]
+                } else {
+                    manifest.zones.get(&job.timezone)?.as_ref()
+                };
+                Some((job, zone))
+            }
+            None => None,
+        };
+        Some(jobs::current_job(
+            &self.metrics_identity.app,
+            version.seq,
+            definition,
+        ))
+    }
+}
+
+// No command or follower starts this pass in a running node yet.
+#[cfg(test)]
+mod commands {
+    use super::*;
+    use futures_util::{StreamExt, stream};
+    use serde_json::{Value as Json, json};
+    use std::collections::BTreeMap;
+
+    const PARALLEL: usize = 16;
+
+    impl ActorService {
+        pub(in crate::actor) async fn job_command(
+            &self,
+            seq: u64,
+            name: &str,
+            op: &str,
+            body: &[u8],
+        ) -> Result<Json, String> {
+            let target = self
+                .inner
+                .call_target(&self.inner.tenant, &format!("{SCHEDULER_CLASS}/{name}"))
+                .map_err(|e| e.to_string())?;
+            let request = CallRequest {
+                method: "POST".into(),
+                path: format!("{}{seq}/{op}", jobs::CONTROL),
+                headers: vec![],
+                body: body.to_vec(),
+            };
+            let reply = Arc::clone(&self.inner)
+                .call(
+                    &Caller::Command,
+                    &Arc::from([]),
+                    target,
+                    request,
+                    Duration::from_secs(8),
+                    &BodyBudget::one(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if reply.status != 200 {
+                return Err(String::from_utf8_lossy(&reply.body).into_owned());
+            }
+            serde_json::from_slice(&reply.body).map_err(|e| e.to_string())
+        }
+
+        async fn each_job(
+            &self,
+            version: &Version,
+            op: &str,
+        ) -> BTreeMap<String, Result<Json, String>> {
+            stream::iter(version.manifest.jobs.keys())
+                .map(|name| async move {
+                    (
+                        name.clone(),
+                        self.job_command(version.seq, name, op, &[]).await,
+                    )
+                })
+                .buffer_unordered(PARALLEL)
+                .collect()
+                .await
+        }
+
+        /// A complete pass returns no failures. It is safe to repeat all of it.
+        pub(in crate::actor) async fn apply_jobs(
+            &self,
+            version: &Version,
+        ) -> BTreeMap<String, String> {
+            self.each_job(version, "apply")
+                .await
+                .into_iter()
+                .filter_map(|(name, result)| Some((name, result.err()?)))
+                .collect()
+        }
+
+        pub(in crate::actor) async fn list_jobs(&self, version: &Version) -> Json {
+            let rows: Vec<_> = self
+                .each_job(version, "show")
+                .await
+                .into_iter()
+                .map(|(name, result)| match result {
+                    Ok(mut answer)
+                        if answer["sequence"] == version.seq && answer["job"]["name"] == name =>
+                    {
+                        answer["job"].take()
+                    }
+                    _ => json!({"name":name, "unavailable":true}),
+                })
+                .collect();
+            json!({"sequence":version.seq, "jobs":rows})
+        }
+    }
+}

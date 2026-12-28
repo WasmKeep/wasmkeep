@@ -105,7 +105,9 @@ timeout_seconds = 25
 Declare up to 256 jobs. Use the same naming rules as for a class.
 Set `actor` to `CLASS/NAME`.
 The class must have `internal` access. A front cannot be a target.
-The job sends a POST with no body. The path can include a query.
+The plan takes no user body. The scheduler sends a POST with the
+job name, planned time, attempt, run id and manual flag as JSON.
+The path can include a query.
 Start it with exactly one `/`. Use up to 1,024 bytes of printable
 ASCII without spaces or `#`.
 

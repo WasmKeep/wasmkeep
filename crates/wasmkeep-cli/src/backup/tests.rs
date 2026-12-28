@@ -6823,6 +6823,44 @@ async fn restore_cannot_keep_a_deploy_with_jobs() {
 }
 
 #[tokio::test]
+async fn resume_in_clear_names_the_pinned_undo_if_keep_cannot_run() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    with_scheduled_job(&f).await;
+    let nonce = wasmkeep_cluster::control::new_request_id();
+    let fence = "apps/acme/shop/restoring";
+    let journal = json!({
+        "phase":"clear", "nonce":nonce, "run":id, "before_restore":"saved-run",
+        "binding":{"in_place":true, "deploy":"Keep"}
+    });
+    json_put(&f.source, fence, &journal, false).await.unwrap();
+    let mut args = restore_args(&id, true);
+    args.resume = Some(nonce);
+    args.writer = Some(Minor {
+        major: 0,
+        minor: 26,
+    });
+    let err = restore::execute(&args, &f.dest, "", &f.source, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    let message = format!("{err:#}");
+    for part in [
+        "nightly",
+        "clear",
+        "before_restore",
+        "--run saved-run",
+        "--in-place --deploy backup",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!message.contains("--abort"), "{message}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&read(&f.source, fence, META_MAX).await.unwrap()).unwrap(),
+        journal
+    );
+}
+
+#[tokio::test]
 async fn backup_and_prune_preserve_tzif1() {
     let f = Fixture::new().await;
     with_scheduled_job(&f).await;

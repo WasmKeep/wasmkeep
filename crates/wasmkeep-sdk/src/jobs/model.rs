@@ -356,3 +356,24 @@ fn accepted_requests_expire_and_a_full_window_refuses_new_keys() {
     );
     dispatch(state, 86_400_000, manual("64"));
 }
+
+#[test]
+fn rollback_does_not_unpause_a_removed_job() {
+    let (s, _) = initial().step(1, Event::Pause);
+    let (s, _) = s.step(
+        2,
+        Event::Change {
+            revision: 2,
+            schedule: None,
+        },
+    );
+    let (s, _) = s.step(
+        3,
+        Event::Change {
+            revision: 3,
+            schedule: Some(schedule("* * * * *")),
+        },
+    );
+    assert!(s.paused);
+    assert_eq!(s.wake_ms(), None);
+}

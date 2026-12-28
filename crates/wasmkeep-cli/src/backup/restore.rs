@@ -1403,17 +1403,26 @@ async fn execute_in(
     } else {
         checked?
     };
-    let check_kept = async || -> anyhow::Result<()> {
+    let check_kept = async |journal: &Value| -> anyhow::Result<()> {
         if choice == DeployChoice::Keep {
             let current = gated
                 .current()
                 .await?
                 .context("--deploy keep needs an existing deploy")?;
-            gated.runnable_manifest(&current.version).await?;
+            let kept = gated.runnable_manifest(&current.version).await;
+            if begun(journal) && journal["binding"]["in_place"] == true {
+                kept.with_context(|| format!(
+                    "The kept deploy cannot run during {}. Keep nodes stopped. Resume with a build that can run it. To undo, restore the pinned before_restore run with --run {} --in-place --deploy backup using a build that supports that backup",
+                    journal["phase"].as_str().unwrap_or_default(),
+                    journal["before_restore"].as_str().unwrap_or("BEFORE_RESTORE_RUN_ID")
+                ))?;
+            } else {
+                kept?;
+            }
         }
         Ok(())
     };
-    check_kept().await?;
+    check_kept(&journal).await?;
     // Older backups need an import check. With keep it reads the target
     // deploy, so report a missing deploy first.
     if app.get("files").is_none() {
@@ -1680,7 +1689,7 @@ async fn execute_in(
         }
         // A deploy could have landed before the fence. Check again while
         // an in-place restore can still be aborted. Check on resume too.
-        check_kept().await?;
+        check_kept(&journal).await?;
         if journal["phase"] == "prepare" {
             journal["phase"] = json!(if args.in_place { "clear" } else { "copy" });
             save_journal(target, &fence, &journal).await?;

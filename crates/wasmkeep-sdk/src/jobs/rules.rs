@@ -106,14 +106,23 @@ impl State {
         schedule: Schedule,
         now: i64,
     ) -> Self {
+        let mut state = Self::empty(tenant, app, job);
+        state.revision = revision;
+        state.schedule = Some(schedule);
+        state.through = now;
+        state.advance(now);
+        state
+    }
+
+    pub(super) fn empty(tenant: &str, app: &str, job: &str) -> Self {
         Self {
             tenant: tenant.to_owned(),
             app: app.to_owned(),
             job: job.to_owned(),
-            revision,
-            through: now,
-            next: schedule.cron.next(&schedule.zone, now),
-            schedule: Some(schedule),
+            revision: 0,
+            through: 0,
+            next: None,
+            schedule: None,
             paused: false,
             active: None,
             retry: None,
@@ -179,9 +188,13 @@ impl State {
         Action::Dispatch(run)
     }
 
+    pub(super) fn needs_drain(&self) -> bool {
+        self.active.is_some_and(|run| run.revision != self.revision)
+    }
+
     fn wake(&mut self, now: i64, recovering: bool) -> Action {
         if let Some(run) = self.active {
-            if run.revision != self.revision {
+            if self.needs_drain() {
                 return Action::Drain(run);
             }
             if self.retry.is_some_and(|at| now >= at) || (recovering && self.retry.is_none()) {
@@ -300,9 +313,6 @@ impl State {
             }
             Event::Change { revision, schedule } if revision > self.revision => {
                 self.revision = revision;
-                if self.schedule.is_none() {
-                    self.paused = false;
-                }
                 self.schedule = schedule;
                 self.advance(now);
                 if self.retry.take().is_some() {
