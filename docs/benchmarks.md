@@ -941,6 +941,16 @@ handed out a value twice. Two things they show were not measured again since:
 - **A `batched` class loses more plain writes with a node:** 20 a kill on 0.5.0 and
   14 on 0.6.0, against 2 and 1 in the whole run for `strict` ones.
 
+### Five cells on 0.25.0: four pass, startup coverage incomplete
+
+On 2026-12-28, the two-hour cell passed with 39 kills and an upgrade from 0.24.0.
+The short-history, node-and-witness and hanging-upload cells passed too. The startup
+cell was **inconclusive**: none of its three requested stops met the complete-stop
+coverage criterion, where two were required. The node-and-witness cell deliberately
+loses both peer-held copies; its expected losses are reported separately from the
+single-node durability checks. [The results and numeric records](../bench/results/2026-12-28-v0.25.0-kill-test/README.md)
+state each cell's coverage and limitations. This is not a performance comparison.
+
 ### Two hours on 0.23.1, one cell of the test, with an upgrade in it
 
 A node killed every three minutes, 39 in all, on 2026-12-27 on the same three servers, which went from 0.22.0 to 0.23.1
@@ -1395,7 +1405,7 @@ Native is `cargo build --release` on the workstation (it needs glibc
 A real bucket adds its PUT round trip to durable writes: 54 ms next to
 OVHcloud Object Storage, 587 ms from a desktop to R2
 ([measured](#three-nodes-against-a-real-bucket)).
-Failover is set by the node lease timings (15 to about 21 s after the
+Failover is set by the node lease timings (15 to about 16 s, and up to about 21 s before 0.26, after the
 node's last heartbeat) plus a restore; see
 [Running a cluster](cluster.md#how-it-works).
 

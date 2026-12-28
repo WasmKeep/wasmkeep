@@ -26,10 +26,14 @@ use wasmkeep_server::{
     Access, ActorConfig, ActorService, App, EgressPolicy, HttpComponent, ServeLimits,
 };
 
+#[path = "support/certificates.rs"]
+mod certificates;
 #[path = "support/guests.rs"]
 mod guests;
 #[path = "support/skips.rs"]
 mod skips;
+#[path = "support/tls_client.rs"]
+mod tls_client;
 
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
@@ -224,8 +228,12 @@ async fn script(lang: &str, front: &[u8]) {
     let stopped = async {
         let _ = stopped.await;
     };
-    let serving = tokio::spawn(wasmkeep_server::serve_with(
+    let https = Https::new();
+    let (at, edge) = https.edge();
+    let serving = tokio::spawn(wasmkeep_server::serve_with_edge(
         listener,
+        None,
+        edge,
         app,
         stopped,
         ServeLimits::default(),
@@ -235,6 +243,7 @@ async fn script(lang: &str, front: &[u8]) {
         faults: Vec::new(),
     };
     requests(&mut asked, &log).await;
+    over_https(&mut asked, &https, at).await;
     sockets(&mut asked).await;
     channels(&mut asked).await;
     big_room(&mut asked).await;
@@ -246,6 +255,71 @@ async fn script(lang: &str, front: &[u8]) {
         "{lang}:\n{}",
         asked.faults.join("\n")
     );
+}
+
+/// The files of the HTTPS port's certificate.
+struct Https {
+    _dir: tempfile::TempDir,
+    files: wasmkeep_server::https::CertificateFiles,
+    cert: String,
+}
+
+impl Https {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = certificates::made(&["shop.example"], (-1, 90));
+        let files = wasmkeep_server::https::CertificateFiles {
+            cert: dir.path().join("cert.pem"),
+            key: dir.path().join("key.pem"),
+        };
+        std::fs::write(&files.cert, &cert).unwrap();
+        std::fs::write(&files.key, &key).unwrap();
+        let private = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&files.key, private).unwrap();
+        Self {
+            _dir: dir,
+            files,
+            cert,
+        }
+    }
+
+    fn edge(&self) -> (SocketAddr, wasmkeep_server::Edge) {
+        let socket = wasmkeep_server::bind_port("127.0.0.1:0".parse().unwrap()).unwrap();
+        let at = socket.local_addr().unwrap();
+        let files = vec![self.files.clone()];
+        let certificates = wasmkeep_server::https::Certificates::load(files, vec![]).unwrap();
+        let edge = wasmkeep_server::Edge {
+            https: Some((socket, Arc::new(certificates))),
+            http: None,
+        };
+        (at, edge)
+    }
+}
+
+/// Over HTTPS `scheme()` is what it is, whatever a client says.
+async fn over_https(asked: &mut Asked, https: &Https, at: SocketAddr) {
+    let name = rustls::pki_types::ServerName::try_from("shop.example").unwrap();
+    let client = tls_client::trusting(&[&https.cert]);
+    for headers in [
+        "",
+        "X-Forwarded-Proto: http\r\n",
+        "Forwarded: proto=http\r\nX-Forwarded-Proto: ftp\r\nX-Forwarded-Proto: http\r\n",
+        "x-wasmkeep-caller: default/_front/main\r\n",
+    ] {
+        let tcp = TcpStream::connect(at).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::clone(&client));
+        let mut tls = tls.connect(name.clone(), tcp).await.unwrap();
+        let head = format!(
+            "GET /who HTTP/1.1\r\nHost: shop.example\r\n{headers}Connection: close\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        tls.read_to_string(&mut raw).await.unwrap();
+        let what = format!("/who over HTTPS, {headers:?}");
+        let right = raw.contains("outside shop.example https");
+        asked.check(&what, (right, raw.as_str()), (true, raw.as_str()));
+    }
 }
 
 async fn requests(asked: &mut Asked, log: &Log) {

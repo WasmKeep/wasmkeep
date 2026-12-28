@@ -52,7 +52,7 @@ What the nodes have to agree with:
   different views for that long. No node is a coordinator.
 - **A node knows when it must stop.** Its lease is valid for 8 s after
   its last write (the 10 s ttl less a 2 s margin). A peer writes a silent
-  node `fenced` 15 to about 21 s after its last write, and a node that
+  node `fenced` 15 to about 16 s after its last write, and a node that
   stops cleanly writes itself `released`. The lease timings tolerate 1 s
   of clock skew. Actor ownership already rests on this, and nothing else
   in a cluster orders two nodes.
@@ -254,7 +254,7 @@ At the default periods (3 s heartbeat, 10 s ttl):
 | A node stops cleanly | It closes its pools, then writes `released`. The others ask after ten periods | Nobody has less. The total is under-used by that node's claim for about 36 s |
 | A node restarts within 30 s | It claims its part from 0; the others never raised | One period and a listing after its start |
 | A node is drained | It keeps its part while `draining` or `stuck`. Once `drained` it lowers to 0 (unless the binding lists `_front`), and the others ask after ten periods | Nobody has less |
-| A node is killed, or its machine is lost | Its claim counts until a peer fences it (15 to 21 s after its last write); the others then ask after ten periods, and a node at 0 at once | Nobody has less. Under-used for 45 to 57 s |
+| A node is killed, or its machine is lost | Its claim counts until a peer fences it (15 to 16 s after its last write); the others then ask after ten periods, and a node at 0 at once | Nobody has less. Under-used for 45 to 57 s |
 | A node cannot reach the bucket | Its lease lapses 8 s after its last write: it closes its pools and answers `unavailable`. It is fenced like a dead one, or renews first and claims again from 0 | That node, until it renews and its ask passes |
 | A process is frozen, then resumes | See [section 7](#7-the-bound-stated) | |
 | A deploy raises the total | Each node that loaded it asks after ten periods; the checks use the new total | Nobody has less |
@@ -503,7 +503,7 @@ below the total for longer than a raise takes (a ceiling caps a part).
 |---|---|
 | Two nodes raise at the same time | Each wrote before it listed, so at least one sees the other's raised claim. If the two do not fit, one or both are refused and ask again at different times |
 | A raise's lease write has no answer | Not acknowledged: the node does not list. The lease's own rule decides whether the write landed; the claim it shows is at or above what the node holds either way |
-| A node dies between writing a raised claim and using it | Its lease shows the raised claim until it is fenced: the others count more than it held. Under-use, 15 to 21 s |
+| A node dies between writing a raised claim and using it | Its lease shows the raised claim until it is fenced: the others count more than it held. Under-use, 15 to 16 s |
 | A node's lease is deleted by hand while it runs | Its claim leaves the count while its process still holds its connections, until its next lease write is refused and it stops: one period. A node that asks from 0 in that period may be confirmed, so the total can be passed by the deleted node's claim for one period. `cluster fence` does not have this hole and is the command to use |
 | A lowering waits on a long call | The lower claim is written when the call ends, at the node's largest call timeout at most; a joiner waits that long |
 | A node cannot load the version that adds the total | Its lease shows no claim: no raise passes on any node, each keeps the least of what it held and its part, and the status names the node. The same while such a node is silent, until it is fenced and its actors are free |

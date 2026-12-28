@@ -25,6 +25,10 @@ object_store = { workspace = true, optional = true }
 # Not optional: the upgrade status reads overlap with it in every build.
 futures-util.workspace = true
 
+# The clock that goes on while the machine sleeps (`lease::steady_ms`): `std` has none.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 object_store = { workspace = true, features = ["aws"] }

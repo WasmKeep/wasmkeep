@@ -246,6 +246,29 @@ groups:
             service and writes may run out of space. Check the volume holding
             --data-dir and expand it without deleting actor or witness files.
 
+      - alert: WasmKeepCertificateEnding
+        expr: wasmkeep_https_certificate_end_seconds - time() < 14 * 86400
+        labels:
+          severity: warning
+        annotations:
+          summary: "The certificate of {{ $labels.name }} on {{ $labels.instance }} ends within 14 days"
+          description: >-
+            It should have been renewed by now. Clients refuse it once it has
+            ended. Look at the tool that renews it (certbot renew), and at the
+            node's log if its files are new.
+
+      - alert: WasmKeepCertificateRefused
+        expr: wasmkeep_https_certificate_refused == 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} does not take the new certificate of {{ $labels.name }}"
+          description: >-
+            The files hold another certificate or key than the one that is
+            served, and the node does not take it. The one before is served to
+            its end. The node's log says why.
+
       - alert: WasmKeepLeaseLost
         expr: >-
           wasmkeep_not_ready{reason=~"bucket unreachable [(]node lease not renewed[)]|this node holds no lease"} == 1

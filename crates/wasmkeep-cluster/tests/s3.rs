@@ -36,6 +36,10 @@ impl Clock for Wall {
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         u64::try_from(since.as_millis()).unwrap()
     }
+
+    fn steady_ms(&self) -> u64 {
+        self.now_ms()
+    }
 }
 
 /// The store and a key prefix unique to this run and test, or `None` to
@@ -591,6 +595,10 @@ async fn released_leases_are_removed_on_s3() {
     impl Clock for Ahead {
         fn now_ms(&self) -> u64 {
             Wall.now_ms() + 60_000
+        }
+
+        fn steady_ms(&self) -> u64 {
+            self.now_ms()
         }
     }
     let round = Remover::new()

@@ -21,10 +21,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use wasmkeep_cluster::holds::{self, Parked, PendingEntry, Validity};
-use wasmkeep_cluster::lease::{Bucket, Clock, LeaseConfig, Version};
+use wasmkeep_cluster::lease::{Bucket, Clock, LeaseConfig, Now, Until, Version};
 use wasmkeep_cluster::node_lease::{
     AcquireError, Fence, FenceWatch, Hold, NewestReads, NodeLease, NodeLeaseError, NodeLeaseObject,
-    NodeState, Owners, ReadEvent, ReadFault, Released, Renewals, fence, stopped_complete,
+    NodeState, Owners, ReadEvent, ReadFault, Released, Renewals, fence, fence_turn_ms,
+    stopped_complete,
 };
 
 use wasmkeep_cluster::membership::{Next, ReaderFault, SharedReads};
@@ -58,6 +59,17 @@ pub struct Breaks {
     /// writes (it reads again right before, after a pause, and replaces
     /// that version): a renewal landing in between is overwritten.
     pub unconditional_fence: bool,
+    /// The look at the moment a peer's lease and grace end fences it as it was last
+    /// read, without a new read: one that wrote since is fenced all the same.
+    pub look_without_reading: bool,
+    /// A node remembers a lease as ended also when a fence's read showed some other end,
+    /// which may be an old one of an instance before, and never looks at it again.
+    pub remembers_any_end: bool,
+    /// Its lease ends by the wall clock alone, which somebody may set.
+    pub wall_clock_alone: bool,
+    /// A node remembers its own fence for good, and not only for as long as a write of the
+    /// dead process may be under way.
+    pub remembers_for_good: bool,
     /// The resolver releases what an unresolved acquire wrote even while a
     /// hold of the actor lives here.
     pub resolve_while_held: bool,
@@ -193,7 +205,7 @@ struct Shared {
     /// Peers' lease objects the process's reader read for this node since
     /// its lease task last looked ([`ProcessReads`]): each peer, what its
     /// read found (`None`: absent), and when it landed.
-    inbox: Vec<(String, Option<NodeLeaseObject>, u64)>,
+    inbox: Vec<(String, Option<NodeLeaseObject>, Now)>,
     /// When a round of peer reads last landed for this node.
     round_at: Option<u64>,
 }
@@ -313,7 +325,9 @@ impl<B: Bucket, C: Clock + Copy> ProcessReads<B, C> {
                     if let Some(s) = shared.upgrade()
                         && peers.contains(id)
                     {
-                        lock(&s).inbox.push((id.clone(), seen.clone(), now));
+                        lock(&s)
+                            .inbox
+                            .push((id.clone(), seen.clone(), self.clock.now()));
                     }
                 }
             }
@@ -344,6 +358,17 @@ thread_local! {
     /// Fences written by any node in this simulation (a simulation runs on
     /// one thread): what [`take_fences`] returns.
     static FENCES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Of those, the ones written at the moment a lease and its grace ended, between
+    /// two rounds: what [`take_looks`] returns.
+    static LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The fences written between two rounds so far, and a reset.
+pub fn take_looks() -> u64 {
+    LOOKS.with(|f| f.replace(0))
 }
 
 /// The fences nodes wrote in this simulation so far, and a reset: for
@@ -402,6 +427,9 @@ pub struct LeaseTask<B, C> {
     owners: Owners<B, C>,
     peers_bucket: B,
     watch: FenceWatch,
+    /// By peer, the lease this process fenced last (the server's `fence_turns`),
+    /// and when.
+    fenced: HashMap<String, (String, u64, u64)>,
     shared: Arc<Mutex<Shared>>,
     /// Its place in its process's reads, if it joined them
     /// ([`LeaseNode::try_start_in`]): its peers are read there.
@@ -605,9 +633,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
                 .with_reads(Arc::clone(&reads))
         };
         let mut shared = Shared::default();
-        let _ = shared
-            .validity
-            .publish(lease.valid_until_ms(), clock.now_ms());
+        let _ = shared.validity.publish(lease.valid_until(), clock.now());
         let shared = Arc::new(Mutex::new(shared));
         // Past its first write, as the server's runtime joins once its
         // start check passed.
@@ -624,6 +650,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             setup: setup.clone(),
             clock,
             watch: FenceWatch::new(&cfg, setup.attempt_ms),
+            fenced: HashMap::new(),
             owners: owners(buckets.task_records),
             peers_bucket: buckets.peers,
             lease,
@@ -656,7 +683,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
 
     /// Until when (this node's clock) its lease is valid, if it is.
     pub fn valid_until_ms(&self) -> Option<u64> {
-        lock(&self.shared).validity.until_ms
+        lock(&self.shared).validity.until.map(|until| until.wall_ms)
     }
 
     /// Whether the lease was lost: the process exits.
@@ -680,7 +707,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
     /// `LeaseView::is_valid` asks).
     pub fn may_act(&self, held: &Held) -> bool {
         let s = lock(&self.shared);
-        let now = self.clock.now_ms();
+        let now = self.clock.now();
         s.holds
             .get(&held.key)
             .is_some_and(|h| h.generation == held.generation)
@@ -711,7 +738,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
     /// holds (for broken variants that ignore a hold's end: never what the
     /// server asks before acting).
     pub fn lease_valid(&self) -> bool {
-        lock(&self.shared).validity.valid(self.clock.now_ms())
+        lock(&self.shared).validity.valid(self.clock.now())
     }
 
     /// Acquires the record at `key` (generation + 1, or `first_generation`
@@ -765,9 +792,9 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         let valid = || {
             let s = lock(shared);
             if ignored {
-                s.validity.valid(clock.now_ms())
+                s.validity.valid(clock.now())
             } else {
-                s.validity.valid_in(epoch, clock.now_ms())
+                s.validity.valid_in(epoch, clock.now())
             }
         };
         let got = write(&valid).await;
@@ -800,7 +827,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             Err(e) => {
                 if let Some(entry) = PendingEntry::unresolved(&self.owners, key, &e) {
                     if let PendingEntry::Unresolved { generation, .. } = &entry {
-                        let now = self.clock.now_ms();
+                        let now = self.clock.steady_ms();
                         s.unresolved_since
                             .insert((key.to_owned(), *generation), now);
                     }
@@ -841,7 +868,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             let Some(hold) = s.holds.remove(&held.key) else {
                 return false;
             };
-            if s.validity.valid_in(held.epoch, self.clock.now_ms()) {
+            if s.validity.valid_in(held.epoch, self.clock.now()) {
                 if let Some(earlier) = s.parked.park(hold, ()) {
                     s.pending.push(PendingEntry::Release(earlier));
                 }
@@ -858,9 +885,10 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
     /// node's clock) while the lease is valid: the resolver should have
     /// ended it on its first pass after its deadline.
     pub fn overdue_unresolved(&self, slack_ms: u64) -> bool {
-        let now = self.clock.now_ms();
+        let clocks = self.clock.now();
+        let now = clocks.steady_ms;
         let s = lock(&self.shared);
-        s.validity.valid(now)
+        s.validity.valid(clocks)
             && s.pending.iter().any(|e| match e {
                 PendingEntry::Unresolved {
                     key, generation, ..
@@ -900,7 +928,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             let s = lock(&shared);
             (
                 s.parked.contains(&key),
-                s.validity.valid(clock.now_ms()),
+                s.validity.valid(clock.now()),
                 s.validity.epoch,
             )
         }
@@ -1086,10 +1114,8 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
             }
             {
                 let mut s = lock(&self.shared);
-                let until = self.lease.valid_until_ms();
-                if s.validity.publish(until, self.clock.now_ms())
-                    && !self.setup.breaks.epoch_ignored
-                {
+                let until = self.until();
+                if s.validity.publish(until, self.clock.now()) && !self.setup.breaks.epoch_ignored {
                     let ended: Vec<Hold> = s.holds.drain().map(|(_, h)| h).collect();
                     s.pending
                         .extend(ended.into_iter().map(PendingEntry::Release));
@@ -1108,7 +1134,106 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                 self.clock.now_ms(),
                 renewed.is_err(),
             );
-            env.sleep_ms(next.saturating_sub(self.clock.now_ms())).await;
+            // Between two renewals: a peer whose lease and grace end is looked at then.
+            loop {
+                let now = self.clock.now_ms();
+                let turn = |peer: &str| self.turn_ms(peer);
+                let ripe = self.watch.next_ripe_in(self.clock.now(), turn);
+                let ripe = ripe.map(|left| now.saturating_add(left));
+                let wake = ripe.map_or(next, |at| at.max(now + 1).min(next));
+                env.sleep_ms(wake.saturating_sub(now)).await;
+                if self.clock.now_ms() >= next {
+                    break;
+                }
+                self.fence_ripe_peers().await;
+            }
+        }
+    }
+
+    /// Until when the lease is valid, as the last write says.
+    fn until(&self) -> Option<Until> {
+        let mut until = self.lease.valid_until()?;
+        if self.setup.breaks.wall_clock_alone {
+            until.steady_ms = u64::MAX;
+        }
+        Some(until)
+    }
+
+    fn turn_ms(&self, peer: &str) -> u64 {
+        fence_turn_ms(&self.setup.id, peer, self.watch.watched())
+    }
+
+    /// Fences the lease of `peer` that `instance` wrote at `written_at_ms`, on the fence's
+    /// own read, unless this process did: whether it did now.
+    async fn fence_unless_done(&mut self, peer: &str, instance: &str, written_at_ms: u64) -> bool {
+        let now = self.clock.now_ms();
+        let for_good = self.setup.breaks.remembers_for_good;
+        if let Some((of, written, at)) = self.fenced.get(peer)
+            && of == instance
+            && *written == written_at_ms
+            && (for_good || now.saturating_sub(*at) < UNRESOLVED_WAIT_MS)
+        {
+            return false;
+        }
+        let key = format!("{}{peer}", self.setup.nodes_prefix);
+        let (bucket, config) = (&self.peers_bucket, &self.setup.config);
+        let found = fence(bucket, &self.clock, config, &key, instance, written_at_ms).await;
+        let any_end = self.setup.breaks.remembers_any_end && found == Fence::NotLive;
+        if found == Fence::Fenced || any_end {
+            // The broken rule kept what it had not fenced itself for good.
+            let at = if any_end {
+                u64::MAX
+            } else {
+                self.clock.now_ms()
+            };
+            let this = (instance.to_owned(), written_at_ms, at);
+            self.fenced.insert(peer.to_owned(), this);
+        }
+        found == Fence::Fenced
+    }
+
+    /// The peers whose lease and grace ended since they were last read (the server's
+    /// `fences_ripe`), each fenced on the fence's own read. The server fences on a task of
+    /// its own. Here a slow fence holds the next renewal back, so leases run out more often
+    /// than they would there.
+    async fn fence_ripe_peers(&mut self) {
+        let until = lock(&self.shared).validity.until;
+        self.watch.own_lease(until, self.clock.now());
+        let turns: HashMap<String, u64> = {
+            let peers = self.setup.peers.iter();
+            peers.map(|p| (p.clone(), self.turn_ms(p))).collect()
+        };
+        let turn = |peer: &str| turns.get(peer).copied().unwrap_or(0);
+        for (peer, instance, written_at_ms) in self.watch.take_ripe(self.clock.now(), turn) {
+            let key = format!("{}{peer}", self.setup.nodes_prefix);
+            let left = lock(&self.shared).validity.left_ms(self.clock.now());
+            if left < self.setup.attempt_ms {
+                continue;
+            }
+            let fenced = if self.setup.breaks.look_without_reading {
+                let seen = NodeLeaseObject {
+                    state: NodeState::Fenced,
+                    instance: Some(instance),
+                    written_at_ms,
+                };
+                let there = self.peers_bucket.get(&key).await.ok().flatten();
+                match there {
+                    Some((_, version)) => {
+                        let body = seen.encode();
+                        let written = self.peers_bucket.replace(&key, body, &version).await;
+                        written.is_ok()
+                    }
+                    None => false,
+                }
+            } else {
+                self.fence_unless_done(&peer, &instance, written_at_ms)
+                    .await
+            };
+            if fenced {
+                lock(&self.shared).fences += 1;
+                FENCES.with(|f| f.set(f.get() + 1));
+                LOOKS.with(|f| f.set(f.get() + 1));
+            }
         }
     }
 
@@ -1141,8 +1266,8 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
 
     async fn fence_stale_peers(&mut self, env: &impl Env) {
         let cfg = self.setup.config;
-        let until = lock(&self.shared).validity.until_ms;
-        self.watch.own_lease(until, self.clock.now_ms());
+        let until = lock(&self.shared).validity.until;
+        self.watch.own_lease(until, self.clock.now());
         // Joined to its process's reads: what the process's reader read for
         // it since (which raised the process's newest reads already), each
         // judged by this node's own watch.
@@ -1181,7 +1306,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
             if let Some(o) = &seen {
                 self.owners.reads().observe_at(&peer, o, Some(now), &cfg);
             }
-            self.judge(env, &peer, seen, now).await;
+            self.judge(env, &peer, seen, self.clock.now()).await;
         }
         lock(&self.shared).round_at = Some(self.clock.now_ms());
     }
@@ -1193,9 +1318,8 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         env: &impl Env,
         peer: &str,
         seen: Option<NodeLeaseObject>,
-        seen_at: u64,
+        seen_at: Now,
     ) {
-        let cfg = self.setup.config;
         let key = format!("{}{peer}", self.setup.nodes_prefix);
         match seen.filter(|o| o.state == NodeState::Live) {
             Some(o) => {
@@ -1207,26 +1331,15 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                     .observe(peer, &instance, o.written_at_ms, seen_at);
                 // Only with room left in this node's own lease for the
                 // fence's read and write (the server's rule).
-                let now = self.clock.now_ms();
-                let room = lock(&self.shared)
-                    .validity
-                    .until_ms
-                    .is_some_and(|u| u.saturating_sub(now) >= self.setup.attempt_ms);
+                let left = lock(&self.shared).validity.left_ms(self.clock.now());
+                let room = left >= self.setup.attempt_ms;
                 let fenced = due
                     && room
                     && if self.setup.breaks.unconditional_fence {
                         self.overwrite_fenced(env, &key, &o).await
                     } else {
-                        fence(
-                            &self.peers_bucket,
-                            &self.clock,
-                            &cfg,
-                            &key,
-                            &instance,
-                            o.written_at_ms,
-                        )
-                        .await
-                            == Fence::Fenced
+                        self.fence_unless_done(peer, &instance, o.written_at_ms)
+                            .await
                     };
                 if fenced {
                     lock(&self.shared).fences += 1;
@@ -1255,7 +1368,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
     async fn retry_pending(&mut self) {
         let entries = {
             let mut s = lock(&self.shared);
-            if !s.validity.valid(self.clock.now_ms()) || s.pending.is_empty() {
+            if !s.validity.valid(self.clock.now()) || s.pending.is_empty() {
                 return;
             }
             // For the whole pass: the entries are out of the set while
@@ -1266,7 +1379,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
             std::mem::take(&mut s.pending)
         };
         for entry in entries {
-            if !lock(&self.shared).validity.valid(self.clock.now_ms()) {
+            if !lock(&self.shared).validity.valid(self.clock.now()) {
                 lock(&self.shared).pending.push(entry);
                 continue;
             }

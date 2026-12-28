@@ -709,10 +709,10 @@ jobs:
   # scarcest, and this is the slowest job. It runs nightly and in a run
   # started by hand, with the `macos` nextest profile: a test that fails
   # there is retried up to twice and reported as FLAKY, a test failing every
-  # time still fails the job. Two shards, each a build of its own (13 of
-  # its minutes): in one job, the tests outgrew the 90 minutes.
+  # time still fails the job. Four shards: two outgrew the 90-minute
+  # limit, with about 25 minutes spent building and tests still running.
   test-macos:
-    name: test shard (macos-latest, ${{ matrix.shard }}/2)
+    name: test shard (macos-latest, ${{ matrix.shard }}/4)
     timeout-minutes: 90
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
@@ -720,7 +720,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -744,7 +744,7 @@ jobs:
       # 2 s on this throwaway runner (Linux has 28,232 ports and 60 s).
       - name: More ephemeral ports, shorter TIME_WAIT
         run: sudo sysctl -w net.inet.ip.portrange.first=16384 net.inet.ip.portrange.hifirst=16384 net.inet.tcp.msl=1000
-      - run: cargo nextest run --workspace --locked --no-tests=pass --profile macos --partition hash:${{ matrix.shard }}/2
+      - run: cargo nextest run --workspace --locked --no-tests=pass --profile macos --partition hash:${{ matrix.shard }}/4
 
   # The required check, as for Linux. A shard stopped by its time limit is
   # `cancelled`, which would leave the whole run grey: it fails here.
@@ -876,7 +876,7 @@ jobs:
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
             crates/wasmkeep-server/tests/cluster crates/wasmkeep-cluster/tests/s3.rs \
             crates/wasmkeep-cli/tests/{failover,cluster_tls,cluster_status,deploy_config,cluster_diagnose}.rs \
-            crates/wasmkeep-cli/tests/{actor_list,state_keys,sealed_readers,sealed_backup,serve_project}.rs
+            crates/wasmkeep-cli/tests/{actor_list,state_keys,sealed_readers,sealed_backup,serve_project,https}.rs
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: S3 suites and the backup-restore drill
         run: ./scripts/s3-suites.sh
@@ -1153,7 +1153,7 @@ jobs:
             crates/wasmkeep-server/tests/{languages,chat,sharded_kv}.rs \
             crates/wasmkeep-server/tests/{patterns,jobs,workflows,fetch,db,room,front,connect}_langs.rs \
             crates/wasmkeep-server/tests/{workflows_ts,workflow_steps,connect_examples,connect_redis}.rs \
-            crates/wasmkeep-server/tests/cluster/{main,saved_langs,blobs}.rs \
+            crates/wasmkeep-server/tests/cluster/{main,saved_langs,blobs,https}.rs \
             crates/wasmkeep-cli/tests/{sharded_examples,todo_front}.rs
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: build every example
@@ -1235,7 +1235,7 @@ jobs:
       # `flush` and the durable delete of each language: written on one node,
       # the node killed, read on the other.
       - name: what each language was told is saved, on two nodes, and its files
-        run: cargo nextest run -p wasmkeep-server --test cluster --locked -E 'test(/^saved_langs/) | test(/sdk_keeps_files/)'
+        run: cargo nextest run -p wasmkeep-server --test cluster --locked -E 'test(/^saved_langs/) | test(/^https::scheme_/) | test(/sdk_keeps_files/)'
       # A NATS server with JetStream is a service with arguments, which `services`
       # cannot give.
       - name: nats-server

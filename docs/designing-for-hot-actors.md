@@ -42,34 +42,73 @@ latency and unacknowledged messages instead of HTTP `429`.
 
 ## Budget for the bucket round trip
 
-In a class with `strict` writes, the default, committed changes from a
-writing event are uploaded before that
-actor starts its next event. For the ordinary path with a single
-replication point, that is **one segment PUT per writing event**, not
-per SQL statement. Plain `exec` can answer before upload but does not
-remove this wait; a class with
-[batched writes](what-saved-means.md#opt-in-to-batched-plain-writes) does. Multiple durable calls in an event can introduce more
-uploads; snapshots, ownership and alarms add bucket work too.
+One actor takes one turn at a time. In the default `strict` mode with a
+bucket, a durable write waits for the bucket. A read of a warm actor can
+use local data. It still waits for earlier events, including their uploads.
+A read that runs first sees the old state. A read behind a list sees no
+halfway state.
 
-The historical node-lease soak on three OVH VPS next to their bucket
-measured a durable-write p50 of **57 ms**, p99 of **674 ms**, and
-**1.03 PUTs per durable write**. It ran for twelve hours at build
-`82dab617`, before the later bounded-upload and restore changes; it is
-evidence of bucket cost, not a measurement of this checkout. Sources:
-[real-bucket benchmarks](benchmarks.md#three-nodes-against-a-real-bucket)
-and the [recorded run](../bench/results/2026-11-08-82dab617-soak-ovh-bhs-3vps-12h-nodelease.csv).
+### Send a list in one request
 
-**Derived sizing estimate:** a serial actor spending roughly 57 ms on
-each writing event would do about `1 / 0.057`, or **17 writing events
-per second**, before its own work and other waits. The reciprocal of a
-median is not measured sustained throughput: tail latency, retries,
-snapshots and message size change the answer. Do not use loopback or
-no-bucket results as a real-bucket capacity promise. Measure with the
-deployment's bucket and workload.
+If several changes are ready, send them to the same actor together.
+Start a transaction. Apply them in order. Save each request ID with its
+result. Finish with one durable commit. Only then send the results back
+by ID. See the [Rust and TypeScript examples](what-saved-means.md#save-before-answering).
 
-Choose durability based on what the application promises, not as a
-throughput switch. [What saved means](what-saved-means.md) explains
-when an answer may safely say "saved".
+For new entries this normally takes one upload of the changes, called a
+segment PUT. Separate durable writes each wait in turn. Snapshots and
+other bucket work can add requests. Plain writes can answer early.
+In strict mode the next event still waits for upload.
+[The batched setting](what-saved-means.md#opt-in-to-batched-plain-writes)
+lets later events run during a plain upload. A read can then see data
+that a crash can lose. Durable calls still wait.
+
+### When entries arrive one at a time
+
+A shared client can send the first change right away. While it waits,
+queue later changes for that actor. When the answer arrives, send the
+adjacent changes together. Stop at the next read. Send that read before
+any changes behind it. Bound the number of callers, the bytes and the
+time they may wait. Reject excess work before the queue fills.
+
+A queued reply means only that the client accepted the work. If the
+client stops, unsent work can disappear. If a reply times out, the whole
+transaction may already have landed. [Retry with the same IDs](what-saved-means.md#give-retries-an-identity).
+Separate clients cannot share this queue. A caller that waits for each
+answer before making its next change cannot fill a list alone.
+
+### What the local ledger measured
+
+On 0.25.0, ten writers shared a warm actor. Each write had one ID
+or a ready list of ten. The shared queue took up to ten waiting IDs.
+The local bucket added 200 ms per request. Half the work was reads.
+Each writer read once per ID after its write.
+
+| What the client sent | Confirmed IDs/s | PUTs per ID | Write p50 / p99 (ms) | Read p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Single entries | 4.84 | 1.117 | 1,216 / 2,056 | 1,013 / 2,032 |
+| Ready lists | 48.08 | 0.112 | 1,218 / 2,053 | 1 / 1,630 |
+| Waiting entries | 24.04 | 0.224 | 205 / 412 | 204 / 409 |
+
+These are [medians of three runs](../bench/results/2026-12-28-a2bf5d02-dirty-hot-ledger/summary.csv).
+PUTs include background work. The middle read with ready lists was
+fast. The slowest reads still waited behind writes. The queue averaged
+five IDs per request here. With one writer it averaged one.
+
+No median rate reached ten times the single rate. Ready lists came
+close with 200 ms added. With no added delay and half reads, they
+reached 8.41 to 8.61 times the single rate. The queue never reached
+five times the single rate in this test. See the
+[full ranges and method](../bench/results/2026-12-28-a2bf5d02-dirty-hot-ledger/README.md).
+Measure on your own bucket before sizing a service.
+
+### When to split the actor
+
+If reads still wait too long, or work keeps piling up with full lists,
+split independent keys across actors. For example, use one ledger per
+account if each account needs its own order. Keep changes together if
+they need one order or one atomic commit. A transaction on one actor
+cannot cover a second actor.
 
 ## Place a large room's pusher on another node
 

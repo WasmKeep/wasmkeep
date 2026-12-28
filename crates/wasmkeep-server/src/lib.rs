@@ -33,6 +33,7 @@ mod guest_tables;
 #[path = "../tests/support/guests.rs"]
 mod guests;
 mod http;
+pub mod https;
 mod local_layout;
 mod logging;
 pub mod map_state;
@@ -88,8 +89,9 @@ pub use front::DEFAULT_CPU_BUDGET as DEFAULT_FRONT_CPU_BUDGET;
 pub use front::DeployedFront;
 pub use guest_log::GuestLog;
 pub use http::{
-    App, HEALTH_PATH, HttpComponent, MAX_BODY_BYTES, READY_PATH, ServeLimits, note_panics,
-    percent_decode, serve, serve_metrics, serve_with, serve_with_cluster_listener,
+    App, Edge, HEALTH_PATH, HttpComponent, HttpPort, MAX_BODY_BYTES, READY_PATH, ServeLimits,
+    note_panics, percent_decode, serve, serve_metrics, serve_with, serve_with_cluster_listener,
+    serve_with_edge,
 };
 /// The version this build reports ([`wasmkeep_cluster::VERSION`]).
 pub use wasmkeep_cluster::VERSION;

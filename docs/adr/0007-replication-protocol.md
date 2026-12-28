@@ -277,8 +277,9 @@ time. In the two-hour kill test of 0.18.2 the median restore took about 6 s.
 - **Bounds.** 64 MiB on a node and 8 MiB for an actor. 16 actors and 16 requests
   at once on a node, listings included, which wait while restores use more than
   half of their reads. Without room left on the node nothing is begun, and nothing
-  is read of an actor whose listing shows more than 4,096 objects, nor of an object
-  without an `ETag`. An object keeps its room until the restore applied it. The
+  is read of an actor whose listing shows more than 4,096 objects (since 2026-12-28:
+  more than that many snapshots, or segments since the newest; see the next
+  amendment), nor of an object without an `ETag`. An object keeps its room until the restore applied it. The
   objects go after 45 s, and an actor is read early once in ten minutes, unless
   the node restored it since. Each surviving node may read the same actor, and
   one of them does so for nothing.
@@ -299,3 +300,58 @@ comparison is caught, and so is restoring the early plan. On real nodes:
 `an_object_that_changed_since_it_was_read_early_is_read_again`, and
 `a_sealed_history_read_early_is_opened_by_the_restore`, also with a new data key
 drawn in between.
+
+## Amendment of 2026-12-28: a long history is listed in parts side by side
+
+A bucket lists 1,000 keys a page, each page asked for after the one before. An actor
+with 10,000 writes an hour has ten pages, some 0.3 s each in a bucket far away, and a
+restore waited for all of them, a takeover with a tail (ADR 0046) twice. What was read
+early did not help: a listing of more than 4,096 objects had nothing read.
+
+- **A restore lists in ranges at once** (`wasmkeep_cluster::listing`,
+  `replica/bucket.rs`). Snapshots come first in the order of the keys, so the first
+  page that shows a segment has them all; the newest of them tells about how far the
+  segments go. What lies between is cut into ranges of 900 transactions, which fit a
+  page each. The ranges meet, the first begins after the last key already listed and
+  the last has no end, so **every key is still asked for** and the plan is the one of
+  the serial listing. Ten pages take the time of two.
+- **Only where a page takes 100 ms or more.** From a server to an S3 provider in another
+  town a page took 0.4 s, and 10,000 keys 0.8 s in ranges and 4.2 s page after page (the
+  medians of 12 rounds in turn, 2026-12-28). A small store beside the node works on ten pages
+  hardly faster than on one after the other: with 80 ms a page the ranges took longer, with
+  200 ms half the time. The first page tells which it is.
+- **Why not only what follows the newest snapshot**, which is one page: the newest
+  snapshot may be a dead owner's. It landed late, above everything that the owner after
+  it wrote, and a listing from there on misses that owner's acknowledged writes. The
+  simulation finds it.
+- **The pages are read at different moments, as they always were.** An object that is
+  there from the first request to the last answer is listed. One that lands or goes
+  meanwhile may be missing, and a plan with a hole is made again from a new listing,
+  or refused, by the same rules as before.
+- **The parts rest on the order of the keys,** which S3 promises: a range ends at the first
+  key past it. A bucket that lists in no order (S3 directory buckets) is found out by the
+  keys it gave, and listed page after page. One that gave every key in order but one, past
+  the end of a range, would not be: what followed in that range would be missing.
+- **The parts are an attempt,** one try each. If the bucket does not answer one of them for
+  5 s, or refuses it, all is listed page after page. A bucket that works on one request
+  after the other would let the last of ten wait too long each time. If all parts are asked
+  for at once, a restore so waits for the first page and one silence of 5 s more than
+  without parts. If the node's shared places are taken, its parts run one after the other,
+  and those that were answered before the silence are listed again: at most twice the time of
+  page after page, and the 5 s. The process then asks this bucket for no parts for five
+  minutes, so the actors of a dead node do not each pay for it.
+- **Bounds.** A listing asks for at most 64 ranges, wider ones for a longer history.
+  All listings of a node share 64 places, and each has one of its own besides: a
+  hundred at once are not slower than before. Requests: one page more for each
+  listing in ranges.
+- **What is read early is found in two requests**, however long the history: the
+  snapshots, then the segments from the newest owner's newest snapshot on. That is a
+  guess at what the restore will need, and may be one: what is read early decides
+  nothing. A wrong guess reads for nothing, or finds no chain and reads nothing. The
+  node that does not get the actor so wastes two listings and not ten.
+
+Checked by `sim/tests/madsim_listing.rs`: owners after each other, late uploads
+of the dead ones, collection beside the listing, each page at a moment of its own.
+Listing from the newest snapshot on is caught, and so are ranges that do not meet and
+a last range with an end. On real nodes:
+`a_long_history_is_restored_whole`.

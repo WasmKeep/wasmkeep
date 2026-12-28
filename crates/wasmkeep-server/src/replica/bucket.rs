@@ -1,6 +1,7 @@
 //! The one reader and the one lister of the replica: every GET of a whole
 //! object and every listing of a prefix that `replica/` makes goes
-//! through [`read`] and [`list`].
+//! through [`read`] and [`list`] or its two kin, [`list_history`] and
+//! [`list_after`].
 //!
 //! Their callers do not agree on what a failure means, so the loops are
 //! here and the rules are the caller's:
@@ -243,9 +244,11 @@ pub(super) struct ListLimits {
     pub(super) log: bool,
 }
 
-/// The objects under `prefix`, each with its key relative to the prefix
-/// and the metadata the listing gave (its exact location, size, ETag and
-/// last-modified time), in the order the bucket listed them. An empty
+/// An object listed: its key relative to the prefix listed, and the metadata the
+/// listing gave (its exact location, size, ETag and last-modified time).
+pub(super) type Listed = (String, ObjectMeta);
+
+/// The objects under `prefix`, in the order the bucket listed them. An empty
 /// prefix lists the whole bucket.
 ///
 /// A long listing is slow but is never cut while keys keep coming; one
@@ -254,23 +257,201 @@ pub(super) async fn list(
     store: &dyn ObjectStore,
     prefix: &str,
     limits: ListLimits,
-) -> Result<Vec<(String, ObjectMeta)>, ListError> {
-    let base = StorePath::from(prefix.trim_end_matches('/'));
-    // Listed locations come back in the store's encoding, where a `%` in a
-    // segment (as in an escaped actor name) is escaped again: compare with
-    // the prefix in that same encoding, not with the raw string.
-    let encoded = if base.as_ref().is_empty() {
-        String::new()
-    } else {
-        format!("{}/", base.as_ref())
+) -> Result<Vec<Listed>, ListError> {
+    let under = Under::new(prefix);
+    part(store, &under, None, limits, |_| false).await
+}
+
+/// [`list`], of the keys after `after` only, which is relative to `prefix`.
+pub(super) async fn list_after(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    after: &str,
+    limits: ListLimits,
+) -> Result<Vec<Listed>, ListError> {
+    let under = Under::new(prefix);
+    let after = under.location(after).map_err(ListError::Refused)?;
+    part(store, &under, Some(&after), limits, |_| false).await
+}
+
+/// How long a bucket that did not answer ranges is asked for none: a process has one, and a
+/// dead node leaves many actors to restore.
+const ONE_BY_ONE_FOR: Duration = Duration::from_secs(300);
+/// Since when it is so.
+static ONE_BY_ONE: std::sync::Mutex<Option<tokio::time::Instant>> = std::sync::Mutex::new(None);
+
+fn one_by_one() -> bool {
+    let since = ONE_BY_ONE.lock().unwrap_or_else(|p| p.into_inner());
+    since.is_some_and(|since| since.elapsed() < ONE_BY_ONE_FOR)
+}
+
+/// Ranges that all listings of this process ask for at once, beside the one that each
+/// may always ask for: so one alone is as quick as it can be, and a hundred together
+/// are never slower than page after page.
+const BESIDE: usize = 64;
+static LANES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BESIDE);
+
+/// How long a page takes at least where ranges side by side are worth it. Such a bucket
+/// answers many requests at once, and the way to it, or its own latency, is what takes the
+/// time: 0.4 s a page from a server to an S3 provider in another town, where 10,000 keys
+/// took 0.8 s in ranges and 4.2 s page after page. A small store beside the node works on
+/// ten pages hardly faster than on one after the other: at 80 ms a page the ranges took
+/// longer, at 200 ms half the time.
+const FAR: Duration = Duration::from_millis(100);
+
+/// [`list`], of an actor's history, a long one in ranges side by side
+/// ([`wasmkeep_cluster::listing`]) if a page takes [`FAR`]: every key under `prefix`, as the
+/// serial listing gives them, and in the same order. The ranges are an attempt, one try
+/// each: if the bucket does not answer one of them within the idle limit, or refuses it, all
+/// is listed page after page. A bucket that works on one request after the other would let
+/// the last of ten wait too long, again and again, though it answers each in good time. It is
+/// then asked for no ranges for [`ONE_BY_ONE_FOR`]. A bucket that lists in no order is listed
+/// serially.
+pub(super) async fn list_history(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    limits: ListLimits,
+) -> Result<Vec<Listed>, ListError> {
+    use wasmkeep_cluster::listing::{MOST, PAGE, STEP, rest};
+    if one_by_one() {
+        return list(store, prefix, limits).await;
+    }
+    let under = Under::new(prefix);
+    let mut ranges = None;
+    let mut since = tokio::time::Instant::now();
+    let mut objects = part(store, &under, None, limits, |listed| {
+        if listed.len() % PAGE != 0 {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        let page = now - std::mem::replace(&mut since, now);
+        if page < FAR {
+            return false;
+        }
+        let keys: Vec<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
+        ranges = rest(&keys, STEP, MOST);
+        ranges.is_some()
+    })
+    .await?;
+    // `None` too when another attempt of that listing ended without them.
+    let Some(ranges) = ranges else {
+        return Ok(objects);
     };
+    match in_ranges(store, &under, &ranges, limits).await {
+        Ok(rest) => objects.extend(rest),
+        Err(e) => {
+            *ONE_BY_ONE.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(tokio::time::Instant::now());
+            tracing::info!(prefix, error = ?e, "the parts of a listing were not answered side by side; listing page after page");
+            return list(store, prefix, limits).await;
+        }
+    }
+    // A range ends at the first key past it, which is right in this order alone.
+    if objects.is_sorted_by(|(a, _), (b, _)| a < b) {
+        return Ok(objects);
+    }
+    list(store, prefix, limits).await
+}
+
+/// The objects of `ranges`, asked for side by side, each once.
+async fn in_ranges(
+    store: &dyn ObjectStore,
+    under: &Under,
+    ranges: &[wasmkeep_cluster::listing::Range],
+    limits: ListLimits,
+) -> Result<Vec<Listed>, ListError> {
+    let mut objects = Vec::new();
+    let mut left = ranges.iter();
+    let mut asked = futures_util::stream::FuturesOrdered::new();
+    let mut done = 0;
+    let mut lanes = Vec::new();
+    loop {
+        while done + asked.len() < ranges.len() {
+            if !asked.is_empty() && lanes.len() < asked.len() {
+                match LANES.try_acquire() {
+                    Ok(lane) => lanes.push(lane),
+                    Err(_) => break,
+                }
+            }
+            let Some(range) = left.next() else { break };
+            asked.push_back(async move {
+                let after = under.location(&range.after).map_err(ListError::Refused)?;
+                let past = |listed: &[Listed]| listed.last().is_some_and(|(k, _)| range.is_past(k));
+                let mut listed = part_within(store, under, Some(&after), limits, 1, past).await?;
+                if past(&listed) {
+                    listed.pop();
+                }
+                Ok(listed)
+            });
+        }
+        let Some(listed) = asked.next().await else {
+            break;
+        };
+        objects.extend(listed?);
+        done += 1;
+        lanes.truncate(asked.len());
+    }
+    Ok(objects)
+}
+
+/// A prefix, as a store takes it and as it gives it back.
+struct Under {
+    base: StorePath,
+    encoded: String,
+}
+
+impl Under {
+    fn new(prefix: &str) -> Self {
+        let base = StorePath::from(prefix.trim_end_matches('/'));
+        // Listed locations come back in the store's encoding, where a `%` in a
+        // segment (as in an escaped actor name) is escaped again: compare with
+        // the prefix in that same encoding, not with the raw string.
+        let encoded = if base.as_ref().is_empty() {
+            String::new()
+        } else {
+            format!("{}/", base.as_ref())
+        };
+        Self { base, encoded }
+    }
+
+    /// Where `key`, relative to the prefix and in the store's encoding, lies.
+    fn location(&self, key: &str) -> object_store::Result<StorePath> {
+        Ok(StorePath::parse(format!("{}{key}", self.encoded))?)
+    }
+}
+
+/// [`part_within`] the attempts of a listing.
+async fn part(
+    store: &dyn ObjectStore,
+    under: &Under,
+    after: Option<&StorePath>,
+    limits: ListLimits,
+    enough: impl FnMut(&[Listed]) -> bool,
+) -> Result<Vec<Listed>, ListError> {
     let attempts = if limits.idle.is_some() {
         READ_ATTEMPTS
     } else {
         1
     };
+    part_within(store, under, after, limits, attempts, enough).await
+}
+
+/// The objects under a prefix, after `after` if there is one, up to and with the one
+/// after which `enough` says so, given all listed until then, in at most `attempts`.
+async fn part_within(
+    store: &dyn ObjectStore,
+    under: &Under,
+    after: Option<&StorePath>,
+    limits: ListLimits,
+    attempts: u32,
+    mut enough: impl FnMut(&[Listed]) -> bool,
+) -> Result<Vec<Listed>, ListError> {
+    let prefix = under.base.as_ref();
     'attempts: for _ in 0..attempts {
-        let mut listing = store.list(Some(&base));
+        let mut listing = match after {
+            None => store.list(Some(&under.base)),
+            Some(after) => store.list_with_offset(Some(&under.base), after),
+        };
         let mut objects = Vec::new();
         let mut count = 0usize;
         loop {
@@ -294,8 +475,11 @@ pub(super) async fn list(
                     {
                         return Err(ListError::Over(max));
                     }
-                    if let Some(key) = meta.location.as_ref().strip_prefix(encoded.as_str()) {
+                    if let Some(key) = meta.location.as_ref().strip_prefix(under.encoded.as_str()) {
                         objects.push((key.to_owned(), meta));
+                        if enough(&objects) {
+                            return Ok(objects);
+                        }
                     }
                 }
                 Some(Err(e)) => return Err(ListError::Refused(e)),

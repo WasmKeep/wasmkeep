@@ -11,10 +11,55 @@
   Set `WASMKEEP_BUCKET_PREFER_FAST=0`
   to turn this off (#1153).
 
+- Two metrics say what the pause after a node's death is made of:
+  [`wasmkeep_takeover_seconds`](../monitoring.md) (how long after the actors were
+  free they were fenced and taken) and `wasmkeep_restore_part_seconds` (the listing,
+  the reads, what the witness held).
+
+- **A node can serve HTTPS itself**, for a server without a proxy in front:
+  `serve --https-listen` with a certificate that you bring (`--tls-cert`,
+  `--tls-key`). A renewed one is taken without a restart, and no connection
+  closes for it. `--http-listen` sends clients on from plain HTTP and answers
+  certbot's challenges. On this port the node tells the app the client's address,
+  the host and the scheme itself, whatever the client says of them, and one
+  client address may hold 256 connections. The end of a certificate is a metric,
+  a line of `wasmkeep cluster status` and an alert. [The guide](../deploy/https.md),
+  and [when a proxy is less work](../deploy/https.md#https-without-a-proxy).
+
+- A node says how far its **clock is off** from the other nodes', and warns from 1 s on. `cluster
+  status` and `wasmkeep_clock_offset_milliseconds` show it. Nothing else changes: it is for
+  you to set the clock ([details](../protocols/leases.md#a-clock-that-is-off)).
+
 ### Changed
 
+- A dead node's actors are free **when its lease and the grace end**, about 15 s after
+  its last heartbeat, and not at the next round of heartbeat reads, up to 3 s
+  later. The other nodes look at that moment, with one read for each dead node, and
+  not all at once.
+
+- An actor with a **long history** is taken over sooner after its node died. The
+  bucket lists 1,000 objects at a time, and a restore now asks for all parts of that
+  listing at once if one takes 100 ms or longer. With a bucket at a provider in another
+  town, 10,000 objects were listed in 0.8 s and not in 4.2 s. Such
+  an actor's history is now also read while its node is only suspected dead, which
+  was left out for more than 4,096 objects. Such a restore makes one
+  listing request more, and `wasmkeep_bucket_requests_total` counts each part.
+
 ### Fixed
+
+- A sharded-map repair waits for a restored target to resolve its closed range
+  before finishing. If the target cannot answer in time, the repair asks to be
+  continued with the map held; its final report includes any older rows that
+  block the incoming copy.
 
 - The guide for [three nodes behind one DNS name with Caddy](../deploy/front-door.md#dns-round-robin-with-caddy)
   said that each node gets a certificate of its own. That can fail, at the first one or weeks later at the
   renewal. It says now what the three need: one shared place, the DNS challenge, or a certificate you bring.
+
+- A test that runs [once for each death](../build/testing.md) failed now and then with "does not save the
+  same each time it runs" where two actors worked at once and saved in another order. Each actor's saves
+  are now counted by themselves.
+
+- A node whose **clock was set back** while the bucket did not answer kept its actors for
+  longer than its lease allowed, and another node could take them meanwhile. Its lease now
+  also ends by a clock that nobody can set.

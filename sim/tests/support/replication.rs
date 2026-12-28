@@ -537,6 +537,8 @@ thread_local! {
     /// Uploads in this run that succeeded after their hold ended. The
     /// simulation runs on one thread, so a thread-local counts one run.
     static LATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Deletes whose upload ended with the node's lease valid and the hold over.
+    static LAPSED_DELETES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Objects collected in this run.
     static COLLECTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Releases sent after a lapse the lease task had not seen, that
@@ -599,6 +601,10 @@ struct NodeClock {
 impl wasmkeep_cluster::lease::Clock for NodeClock {
     fn now_ms(&self) -> u64 {
         self.time.now().saturating_add_signed(self.skew_ms)
+    }
+
+    fn steady_ms(&self) -> u64 {
+        self.now_ms() + wasmkeep_sim::driver::machine_start_ms()
     }
 }
 
@@ -802,6 +808,9 @@ async fn delete_actor(
             segment.id
         ));
         return false;
+    }
+    if node.lease_valid() && !node.may_act(&o.held) {
+        LAPSED_DELETES.with(|l| l.set(l.get() + 1));
     }
     let may_ack = if rules.ack_on_lease_only {
         node.lease_valid()
@@ -1737,6 +1746,9 @@ struct Outcome {
     read_acks: u64,
     /// Uploads that succeeded after the uploader's hold ended.
     late: u64,
+    /// Deletes that met what [`Rules::ack_on_lease_only`] gets wrong: the hold was over, and
+    /// the node's lease valid.
+    lapsed_deletes: u64,
     /// Objects garbage collection deleted (or sent deletes for).
     collected: u64,
     /// Fences nodes wrote over peers cut off from the bucket.
@@ -1843,6 +1855,7 @@ fn simulate_observed(
     crate::bucket::clear_delays();
     EARLY.with(|e| e.set(0));
     LATE.with(|l| l.set(0));
+    LAPSED_DELETES.with(|l| l.set(0));
     COLLECTED.with(|c| c.set(0));
     WAKES.with(|w| w.set(0));
     READ_ACKS.with(|r| r.set(0));
@@ -2155,6 +2168,7 @@ fn simulate_observed(
         wakes: WAKES.with(std::cell::Cell::get),
         read_acks: READ_ACKS.with(std::cell::Cell::get),
         late: LATE.with(std::cell::Cell::get),
+        lapsed_deletes: LAPSED_DELETES.with(std::cell::Cell::get),
         collected: COLLECTED.with(std::cell::Cell::get),
         fences: take_fences(),
         problems: problems_out.lock().unwrap().clone(),

@@ -38,7 +38,7 @@ async fn a_request_whose_answer_panics_is_told_that_it_may_have_run() {
     let served = tokio::spawn(serve_connection(
         stall::WriteIdle::new(server, Duration::from_secs(30)),
         Served::One(App::default()),
-        None,
+        Arrival::Plain,
         Duration::from_secs(30),
         stop,
         "127.0.0.1:1".parse().unwrap(),

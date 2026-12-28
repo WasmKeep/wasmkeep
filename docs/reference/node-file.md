@@ -97,14 +97,20 @@ With `serve --node-file`, set tracing under `[process]`:
 `--trace-trust-incoming` alongside `--node-file`, even if the file omits
 the corresponding key.
 
-`[listen]`: `public`, `public-advertise`, `cluster`, `cluster-advertise`,
-`metrics` and `metrics-hosts`, as `--listen`, `--advertise`,
+`[listen]`: `public`, `https`, `http`, `acme-webroot`, `https-public-port`, `public-advertise`,
+`cluster`, `cluster-advertise`,
+`metrics` and `metrics-hosts`, as `--listen`, `--https-listen`, `--http-listen`,
+`--acme-webroot`, `--https-public-port`, `--advertise`,
 `--cluster-listen`, `--cluster-advertise`, `--metrics-listen` and
 `--metrics-host` (a list: the names the metrics page answers to besides
 IP addresses and `localhost`, see [monitoring](../monitoring.md#metrics)).
 `cluster` and `cluster-advertise` go together.
 
-`[limits]`: `max-sockets-per-node`, as `--max-sockets-per-node`,
+`[[certificate]]`, one or more with `https`: `cert` and `key`, two PEM files, as
+`--tls-cert` and `--tls-key` ([HTTPS without a proxy](../deploy/https.md)).
+
+`[limits]`: `max-connections-per-address`, as `--max-connections-per-address`,
+`max-sockets-per-node`, as `--max-sockets-per-node`,
 `max-queued-bytes-per-node`, as `--max-queued-bytes-per-node` (bytes all
 sockets may hold queued toward their clients, default 1 GiB, see
 [socket limits](socket-limits.md#queued-bytes)), `max-queued-bytes-per-client`,

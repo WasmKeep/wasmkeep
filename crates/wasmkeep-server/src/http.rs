@@ -255,6 +255,8 @@ impl App {
 
 pub(crate) mod apps;
 mod begun;
+mod edge;
+pub use edge::{Edge, HttpPort};
 #[cfg(test)]
 mod front_limits_tests;
 mod panicked;
@@ -369,6 +371,18 @@ pub(crate) fn client_head<B>(req: &Request<B>) -> (usize, usize) {
         .fold((line, 0), |(bytes, count), (n, v)| {
             (bytes + n.as_str().len() + v.len() + 4, count + 1)
         })
+}
+
+/// Whether that is over what a client may send; `said`: a node may have added to it where the
+/// client came from ([`edge::say_where_from`]).
+fn client_head_over<B>(req: &Request<B>, said: bool) -> bool {
+    let (bytes, count) = client_head(req);
+    let (more_bytes, more) = if said {
+        (edge::SAID_BYTES, edge::SAID_HEADERS)
+    } else {
+        (0, 0)
+    };
+    bytes > MAX_REQUEST_HEAD_BYTES + more_bytes || count > MAX_REQUEST_HEADERS + more
 }
 
 /// 431, and the connection closed: the client's part of a head was over
@@ -567,6 +581,10 @@ pub struct ServeLimits {
     /// The process's front reservations, shared between the apps it serves
     /// (ADR 0038, section 8); by default the first front's.
     pub front_reservations: Option<usize>,
+    /// Connections one client address may hold on the HTTPS port ([`Edge`]), an IPv6
+    /// network of 64 bits as one; more are closed at once. A WebSocket counts until it is
+    /// open. 0: no limit. The plain port has none, since a proxy may be in front of it.
+    pub connections_per_address: usize,
     /// How long a [`crate::Supervisor`] keeps the public port closed at
     /// most: for a node that follows its app, until it has looked whether
     /// the app was deleted; with several apps, for the others once one of
@@ -583,6 +601,7 @@ impl Default for ServeLimits {
             front_wall: Duration::from_secs(30),
             cluster_connections: crate::fds::CLUSTER_CONNECTIONS,
             front_reservations: None,
+            connections_per_address: 256,
             start_together: Duration::from_secs(10),
         }
     }
@@ -613,7 +632,40 @@ pub async fn serve_with(
     limits: ServeLimits,
 ) -> Result<(), Error> {
     let listener = std::future::ready(Ok(listener));
-    serve_one(listener, None, app.into(), shutdown, limits).await
+    serve_one(
+        listener,
+        None,
+        Edge::default(),
+        app.into(),
+        shutdown,
+        limits,
+    )
+    .await
+}
+
+/// [`serve_with`], with the ports of `edge`, and the cluster listener if the app has one
+/// ([`serve_with_cluster_listener`]).
+///
+/// # Errors
+/// As those two; or a port of `edge` cannot be listened on.
+pub async fn serve_with_edge(
+    listener: TcpListener,
+    cluster_listener: Option<TcpListener>,
+    edge: Edge,
+    app: impl Into<App>,
+    shutdown: impl Future<Output = ()>,
+    limits: ServeLimits,
+) -> Result<(), Error> {
+    let listener = std::future::ready(Ok(listener));
+    serve_one(
+        listener,
+        cluster_listener,
+        edge,
+        app.into(),
+        shutdown,
+        limits,
+    )
+    .await
 }
 
 /// [`serve_with`], or [`serve_with_cluster_listener`] if `cluster_listener` is given, the
@@ -621,6 +673,7 @@ pub async fn serve_with(
 pub(crate) async fn serve_one(
     listener: impl Future<Output = Result<TcpListener, Error>>,
     cluster_listener: Option<TcpListener>,
+    edge: Edge,
     app: App,
     shutdown: impl Future<Output = ()>,
     limits: ServeLimits,
@@ -645,7 +698,7 @@ pub(crate) async fn serve_one(
             handshake_timeout: CLUSTER_HANDSHAKE_TIMEOUT,
         }),
     };
-    serve_with_cluster(listener, port, app, shutdown, limits).await
+    serve_with_cluster(listener, port, edge, app, shutdown, limits).await
 }
 
 /// [`serve_with`], and the cluster listener on `cluster_listener`: mutual
@@ -667,6 +720,7 @@ pub async fn serve_with_cluster_listener(
     serve_one(
         listener,
         Some(cluster_listener),
+        Edge::default(),
         app.into(),
         shutdown,
         limits,
@@ -779,6 +833,7 @@ fn cluster_serves(path: &str) -> bool {
 pub(crate) async fn serve_with_cluster(
     listener: impl Future<Output = Result<TcpListener, Error>>,
     cluster: Option<ClusterPort>,
+    edge: Edge,
     mut app: App,
     shutdown: impl Future<Output = ()>,
     limits: ServeLimits,
@@ -786,7 +841,7 @@ pub(crate) async fn serve_with_cluster(
     if let Some(front) = app.front.as_mut() {
         front.wall = limits.front_wall;
     }
-    serve_served(listener, cluster, Served::One(app), shutdown, limits).await
+    serve_served(listener, cluster, edge, Served::One(app), shutdown, limits).await
 }
 
 /// What a process's ports serve: one app, as before, or several by
@@ -820,19 +875,30 @@ impl Served {
 }
 
 /// [`serve_with_cluster`] for what `served` names, the public port from when
-/// `listener` gives it: the cluster port is served meanwhile. If it gives an
+/// `listener` gives it, and those of `edge` with it: the cluster port is served meanwhile. If it gives an
 /// error, everything is stopped as at a shutdown, and the error returned.
 pub(crate) async fn serve_served(
     listener: impl Future<Output = Result<TcpListener, Error>>,
     cluster: Option<ClusterPort>,
+    edge: Edge,
     app: Served,
     shutdown: impl Future<Output = ()>,
     limits: ServeLimits,
 ) -> Result<(), Error> {
-    let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
-    let mut accept_errors = 0u32;
+    let most = limits.max_connections.max(1);
+    let all = Arc::new(tokio::sync::Semaphore::new(most));
+    let slots = edge::Slots {
+        all: Arc::clone(&all),
+        edge: None,
+    };
+    let edge_slots = edge::Slots {
+        all,
+        edge: Some(Arc::new(tokio::sync::Semaphore::new(edge::places(most)))),
+    };
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();
+    let mut tls_connections = tokio::task::JoinSet::new();
+    let mut http_connections = tokio::task::JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
     let cluster_loop = cluster.map(|port| {
         tokio::spawn(serve_cluster_port(
@@ -845,58 +911,70 @@ pub(crate) async fn serve_served(
         ))
     });
 
-    let (listener, listening) = tokio::select! {
-        listener = listener => match listener {
-            Ok(listener) => (Some(listener), Ok(())),
+    // Ended with this function.
+    let mut followers = tokio::task::JoinSet::new();
+    let ports = async {
+        let listener = listener.await?;
+        let Some((socket, certificates)) = edge.https else {
+            return Ok((listener, None, None));
+        };
+        let addresses = Arc::new(edge::Addresses::new(limits.connections_per_address));
+        let https = crate::supervisor::listen(socket, crate::supervisor::Port::Https)?;
+        let https = edge::Https::new(https, &certificates, addresses).map_err(Error::Https)?;
+        let http = match edge.http {
+            None => None,
+            Some(HttpPort {
+                socket,
+                acme_webroot,
+                https_port,
+            }) => {
+                let port = crate::supervisor::Port::Http;
+                let http = crate::supervisor::listen(socket, port)?;
+                Some(edge::Http::new(http, (acme_webroot, https_port), &https)?)
+            }
+        };
+        followers.spawn(certificates.follow());
+        Ok((listener, Some(https), http))
+    };
+    let (ports, listening) = tokio::select! {
+        ports = ports => match ports {
+            Ok(ports) => (Some(ports), Ok(())),
             Err(e) => (None, Err(e)),
         },
         () = &mut shutdown => (None, Ok(())),
     };
-    while let Some(listener) = &listener {
-        // Reap finished connection tasks so the set does not grow.
-        while connections.try_join_next().is_some() {}
-
-        // A slot first: at the cap, new clients wait in the backlog
-        // instead of each taking a file descriptor.
-        let slot = tokio::select! {
-            slot = Arc::clone(&slots).acquire_owned() => match slot {
-                Ok(slot) => slot,
-                Err(_) => break,
+    if let Some((listener, https, http)) = &ports {
+        let plain = edge::accept_on(
+            listener,
+            &slots,
+            &mut connections,
+            |tasks, stream, peer, slot| {
+                let (app, stop, timeout) =
+                    (app.clone(), stop_rx.clone(), limits.header_read_timeout);
+                let stream = stall::WriteIdle::new(stream, limits.write_idle_timeout);
+                tasks.spawn(async move {
+                    let _slot = slot;
+                    serve_connection(stream, app, Arrival::Plain, timeout, stop, peer).await;
+                });
             },
-            () = &mut shutdown => break,
+        );
+        let https = async {
+            if let Some(https) = https {
+                https
+                    .serve(&edge_slots, &mut tls_connections, &app, &limits, &stop_rx)
+                    .await;
+            }
         };
-        let (stream, peer) = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok(conn) => {
-                    accept_errors = 0;
-                    conn
-                }
-                Err(e) => {
-                    // Per-connection accept errors (e.g. EMFILE) must not
-                    // kill the server, nor spin it: back off, and log the
-                    // first of a run and then every hundredth.
-                    if accept_errors.is_multiple_of(100) {
-                        crate::traces::warn!(error = %e, "accept failed");
-                    }
-                    accept_errors = accept_errors.saturating_add(1);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            },
-            () = &mut shutdown => break,
+        let http = async {
+            if let Some(http) = http {
+                http.serve(&edge_slots, &mut http_connections, &app, &limits, &stop_rx)
+                    .await;
+            }
         };
-
-        // Responses are streamed in several writes (headers, chunks, the
-        // final chunk); Nagle would hold the last one back for an ACK.
-        if let Err(e) = stream.set_nodelay(true) {
-            tracing::debug!(%peer, error = %e, "set_nodelay failed");
+        tokio::select! {
+            _ = async { tokio::join!(plain, https, http) } => {}
+            () = &mut shutdown => {}
         }
-        let (app, stop, timeout) = (app.clone(), stop_rx.clone(), limits.header_read_timeout);
-        let stream = stall::WriteIdle::new(stream, limits.write_idle_timeout);
-        connections.spawn(async move {
-            let _slot = slot;
-            serve_connection(stream, app, None, timeout, stop, peer).await;
-        });
     }
 
     // Not ready from now on, for load balancers still checking.
@@ -921,13 +999,15 @@ pub(crate) async fn serve_served(
             "shutdown: witness drain timed out with tenures still landing; their held bytes remain on disk"
         );
     }
-    drop(listener);
+    drop(ports);
     let _ = stop_tx.send(true);
     // The cluster task's handle stays here, outside the timeout: dropped
     // with it, the task would be detached and outlive `serve`.
     let mut cluster_loop = cluster_loop;
     let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
         while connections.join_next().await.is_some() {}
+        while tls_connections.join_next().await.is_some() {}
+        while http_connections.join_next().await.is_some() {}
         if let Some(cluster_loop) = cluster_loop.as_mut() {
             let _ = cluster_loop.await;
         }
@@ -936,7 +1016,11 @@ pub(crate) async fn serve_served(
     if drained.is_err() {
         crate::traces::warn!("shutdown grace period elapsed with connections still open");
         connections.abort_all();
+        tls_connections.abort_all();
+        http_connections.abort_all();
         while connections.join_next().await.is_some() {}
+        while tls_connections.join_next().await.is_some() {}
+        while http_connections.join_next().await.is_some() {}
         // Aborting the cluster task drops its connection set, which aborts
         // (and so closes) every connection still open on the cluster port.
         if let Some(cluster_loop) = cluster_loop {
@@ -1037,7 +1121,8 @@ async fn serve_cluster_port(
                 pins,
                 sender: None,
             };
-            serve_connection(tls, app, Some(cluster), header_read_timeout, stop, peer).await;
+            let arrival = Arrival::Cluster(cluster);
+            serve_connection(tls, app, arrival, header_read_timeout, stop, peer).await;
         });
     }
     drop(port.listener);
@@ -1045,14 +1130,27 @@ async fn serve_cluster_port(
     while connections.join_next().await.is_some() {}
 }
 
+/// The port a connection came by.
+pub(crate) enum Arrival {
+    /// `--listen`: clients, often through a proxy, and other nodes where they may talk in
+    /// plain HTTP.
+    Plain,
+    /// The HTTPS port ([`Edge`]): clients alone, for the hosts of these certificates.
+    Https(Arc<crate::https::Certificates>),
+    /// Plain HTTP beside it: clients alone, sent on.
+    Http(Arc<edge::ToHttps>),
+    /// The cluster port: this node.
+    Cluster(ClusterPeer),
+}
+
 /// Serves one connection with HTTP/1.1 (upgrades included) until it closes,
 /// or, once `stop` turns true, until its in-flight requests finish.
-/// `cluster`: it arrived on the cluster port (paths limited, requests
-/// marked, the peer's pin checked again on each request).
+/// On the cluster port, paths are limited, requests marked, and the peer's
+/// pin checked again on each request.
 async fn serve_connection<I>(
     io: I,
     app: Served,
-    cluster: Option<ClusterPeer>,
+    arrival: Arrival,
     header_read_timeout: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
     peer: std::net::SocketAddr,
@@ -1062,9 +1160,41 @@ async fn serve_connection<I>(
     // The app of the connection's first request, on the public port of a
     // process serving several (ADR 0038, section 6).
     let first: Arc<apps::ConnectionApp> = Arc::default();
+    let (mut cluster, mut to_https, mut https) = (None, None, None);
+    match arrival {
+        Arrival::Plain => {}
+        Arrival::Https(certificates) => https = Some(certificates),
+        Arrival::Http(to) => to_https = Some(to),
+        Arrival::Cluster(peer) => cluster = Some(peer),
+    }
+    let edge = https.is_some() || to_https.is_some();
     let service = service_fn(move |mut req: Request<Incoming>| {
         let (app, cluster, first) = (app.clone(), cluster.clone(), Arc::clone(&first));
+        let (to_https, https) = (to_https.clone(), https.clone());
         async move {
+            if let Some(to) = &to_https {
+                apps::strip_node_headers(req.headers_mut());
+                if let Some(answer) = to.answer(&req).await {
+                    return Ok(answer.map(|b| CountBody::new(b, None)));
+                }
+            }
+            if let Some(certificates) = &https {
+                // Nobody but a client is on this port: no header here is a node's.
+                apps::strip_node_headers(req.headers_mut());
+                let refused = if client_head_over(&req, false) {
+                    Some(head_too_large())
+                } else {
+                    edge::wrong_host(certificates, &req)
+                };
+                if let Some(refused) = refused {
+                    return Ok(refused.map(|b| CountBody::new(b, None)));
+                }
+                edge::say_where_from(req.headers_mut(), peer.ip());
+            }
+            // On this node, or on the one that a hop came from.
+            let said = https.is_some()
+                || cluster.is_some()
+                || req.headers().contains_key(crate::cluster::FORWARDED);
             // Whose sampled flag is followed: a hop's from a node with
             // tracing on (ADR 0044, section 4), on this port a live peer's.
             let mut trace = crate::traces::request(&mut req, |req| match &cluster {
@@ -1078,15 +1208,14 @@ async fn serve_connection<I>(
                     .run(async move {
                         #[cfg(test)]
                         panicked::planted(&req);
-                        let (bytes, count) = client_head(&req);
-                        if bytes > MAX_REQUEST_HEAD_BYTES || count > MAX_REQUEST_HEADERS {
+                        if client_head_over(&req, said) {
                             return Ok(head_too_large());
                         }
                         req.extensions_mut().insert(PeerAddress(peer));
                         let Some(cluster) = cluster else {
                             let response = match &app {
                                 Served::One(app) => app.route(req, sent).await,
-                                Served::Table(t) => t.route_public(req, &first, sent).await,
+                                Served::Table(t) => t.route_public(req, &first, edge, sent).await,
                             };
                             return Ok::<_, std::convert::Infallible>(response);
                         };

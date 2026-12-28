@@ -91,7 +91,7 @@ Other ways to install, and an SDK for each language: [below](#install).
 > sleeps, hot reload, and **clusters**: several nodes on one S3-compatible
 > bucket, each actor on one node at a time, its database replicated to the
 > bucket and restored elsewhere when a node dies (free on another node 15
-> to about 21 s after its last write, then the restore;
+> to about 16 s after its last write, then the restore;
 > [how it works](docs/cluster.md#how-it-works)), and `wasmkeep deploy` for new versions of
 > an app. **39 nodes killed under load in two hours on 0.18.2:
 > 868,801 acknowledged durable writes, none lost, none doubled**
@@ -148,7 +148,7 @@ Other ways to install, and an SDK for each language: [below](#install).
   ([security model](docs/security.md)).
 - **Survives a dead server.** Run several nodes on one S3-compatible bucket
   and each actor's database is replicated to it; when a node dies, another
-  takes its actors over (15 to about 21 s after the node's last write,
+  takes its actors over (15 to about 16 s after the node's last write,
   then the restore). Writes made with `exec-durable` are
   acknowledged only once they are in the bucket, so they survive the node
   (a class may opt in to an acknowledgement once a second node
@@ -194,7 +194,7 @@ two and walks through each pattern.
 
 | | Language of your code | Stateful actors | Self-hosted, with failover | Wake / cold start |
 | --- | --- | --- | --- | --- |
-| **WasmKeep** | Any WASI 0.2 component (Rust, TypeScript, Python, C, Zig, Go today) | Yes, SQLite per actor | Yes: nodes on one S3 bucket, actors free on another node 15 to about 21 s after a node dies, then the restore | ~1 ms wake on one node, 116 ms in a three-server cluster (median); ~20 µs instantiate |
+| **WasmKeep** | Any WASI 0.2 component (Rust, TypeScript, Python, C, Zig, Go today) | Yes, SQLite per actor | Yes: nodes on one S3 bucket, actors free on another node 15 to about 16 s after a node dies, then the restore | ~1 ms wake on one node, 116 ms in a three-server cluster (median); ~20 µs instantiate |
 | Cloudflare Workers + Durable Objects | JS/TS; Rust, Python and others via Wasm inside a JavaScript isolate | Yes | The managed platform: no. `workerd`: yes since December 2026, on one bucket ([experimental](https://workerd.dev/docs/cluster/)) | ms |
 | [celld](https://daily.dev/posts/celld-self-hosted-distributed-durable-objects-sxggesxkd.md) | JavaScript | Yes, SQLite per cell | Yes (alpha), S3 as coordinator | ~4 ms wake |
 | [Rivet](https://rivet.dev) | Mostly JS/TS | Yes | Yes | ms |
@@ -282,7 +282,7 @@ docker compose kill "$node"      # the node that just answered 2: a, b or c
 curl -fsS --retry 40 --retry-delay 1 http://127.0.0.1:$port/$alice             # 2, after the wait
 ```
 
-The actor is free 15 to about 21 s after the killed node's last heartbeat;
+The actor is free 15 to about 16 s after the killed node's last heartbeat;
 then another node restores it from the bucket and answers. Meanwhile a
 request waits, or gets a `503` that `--retry` asks again. The `2` is there
 because this counter answers a `POST` only once its write is in the bucket

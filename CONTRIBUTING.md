@@ -62,6 +62,12 @@ filesystem paths. Set `WASMKEEP_TEST_THREADS=N` to cap the threads of every
 nextest run the script starts (`--test-threads N`) on a loaded or small
 machine.
 
+The cluster tests can hold hundreds of WebSockets, including both ends of
+forwarded connections, in one process. A soft open-file limit of 2,048 is
+too small for those fixtures. Check `ulimit -Sn` and `ulimit -Hn`; when the
+hard limit permits it, run `ulimit -Sn 8192` in the shell that starts the
+tests. This changes that shell and its children, not the system settings.
+
 An opt-in TypeScript interoperability smoke is available separately:
 
 ```sh

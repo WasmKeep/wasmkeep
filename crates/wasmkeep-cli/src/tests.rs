@@ -635,6 +635,7 @@ fn a_tenant_kept_in_front_with_app_gets_a_warning() {
 fn a_move_target_that_cannot_take_it_gets_a_warning() {
     use wasmkeep_cluster::membership::{DrainState, NodeInfo};
     let node = |drain| NodeInfo {
+        clock_ms: None,
         id: "c".into(),
         address: "http://c:8080".into(),
         version: "0.0.0".into(),
@@ -656,6 +657,7 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         pool_claims: Default::default(),
         witness_store: None,
         witness_says: Default::default(),
+        https_ends: None,
         can_trace: false,
         process: None,
     };

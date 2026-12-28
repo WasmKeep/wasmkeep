@@ -49,6 +49,9 @@ pub(super) struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:8080")]
     pub(super) listen: SocketAddr,
 
+    #[command(flatten)]
+    pub(super) edge: crate::edge::EdgeArgs,
+
     /// Join a cluster as this node (`[a-z0-9-]`, unique per node). Each
     /// actor then runs on one node at a time, chosen by leases in --bucket;
     /// requests reaching another node are forwarded.
@@ -74,6 +77,7 @@ pub(super) struct ServeArgs {
         "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "connection", "access",
         "allow_connection", "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
         "front_cpu_budget_ms", "no_alarms", "blob_link_base", "max_app_blob_bytes",
+        "https_listen", "tls_cert", "tls_key", "http_listen", "acme_webroot", "https_public_port", "max_connections_per_address",
     ])]
     pub(super) node_file: Option<PathBuf>,
 
@@ -1215,6 +1219,7 @@ fn serve_on(
     rt.block_on(async move {
         let listener = wasmkeep_server::bind_port(args.listen)
             .map_err(|e| bind_error(e, args.listen, "--listen"))?;
+        let edge = crate::edge::bind(&args.edge, Vec::new())?;
         if let Some(http) = &app.front {
             // Not while its required values are not set (it answers 503
             // without running then): it would run without them.
@@ -1262,6 +1267,7 @@ fn serve_on(
         let limits = wasmkeep_server::ServeLimits {
             max_connections,
             cluster_connections,
+            connections_per_address: args.edge.max_connections_per_address,
             ..wasmkeep_server::ServeLimits::default()
         };
         let cluster = match args.cluster_listen {
@@ -1277,6 +1283,7 @@ fn serve_on(
             cluster,
             metrics,
             metrics_hosts: args.metrics_hosts.clone(),
+            edge,
         };
         let (tenant, name) = match (args.app, project) {
             (Some(names), _) => names,

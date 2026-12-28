@@ -222,10 +222,7 @@ impl Cluster {
     /// 2026-12-24).
     pub(crate) fn read_history_early(&self, owner: &str, address: &ActorAddress) {
         let now = now_ms();
-        if !self.failover.enabled()
-            || *self.failover.closed.borrow()
-            || !self.validity.get().valid(now)
-        {
+        if !self.failover.enabled() || *self.failover.closed.borrow() || !self.validity.valid() {
             return;
         }
         let verdict = self.failover.watch().verdict(owner, now, None);
@@ -254,7 +251,7 @@ impl Cluster {
         let failover = &self.failover;
         let now = now_ms();
         let validity = self.validity.get();
-        if !failover.enabled() || *failover.closed.borrow() || !validity.valid(now) {
+        if !failover.enabled() || *failover.closed.borrow() || !validity.valid(super::now()) {
             return None;
         }
         let verdict = failover.watch().verdict(owner, now, None);
@@ -388,9 +385,8 @@ impl Ticket<'_> {
             if self.over() {
                 return None;
             }
-            let until_ms = self.waiter.deadline_ms();
-            let until_ms = valid.until_ms.map_or(until_ms, |v| v.min(until_ms));
-            let left = Duration::from_millis(until_ms.saturating_sub(now_ms()).max(1));
+            let left = self.waiter.deadline_ms().saturating_sub(now_ms());
+            let left = Duration::from_millis(left.min(valid.left_ms(now())).max(1));
             tokio::select! {
                 found = &mut route => return (!self.over()).then_some(found),
                 () = tokio::time::sleep(left) => {}
@@ -417,7 +413,7 @@ impl Ticket<'_> {
                 return Waited::GiveUp;
             }
             let valid = *validity.borrow_and_update();
-            if !valid.valid_in(self.epoch, now) {
+            if !valid.valid_in(self.epoch, super::now()) {
                 self.outcome = "lease_lost";
                 return Waited::GiveUp;
             }
@@ -448,8 +444,8 @@ impl Ticket<'_> {
                 Step::Wait { until_ms } => until_ms,
             };
             // This node's lease running out ends the wait too.
-            let until_ms = valid.until_ms.map_or(until_ms, |v| v.min(until_ms));
-            let sleep = Duration::from_millis(until_ms.saturating_sub(now).max(1));
+            let left = until_ms.saturating_sub(now);
+            let sleep = Duration::from_millis(left.min(valid.left_ms(super::now())).max(1));
             tokio::select! {
                 () = tokio::time::sleep(sleep) => {}
                 _ = tick.changed() => {}

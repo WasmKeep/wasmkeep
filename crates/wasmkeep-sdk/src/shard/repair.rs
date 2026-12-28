@@ -1574,6 +1574,28 @@ pub(crate) enum End {
         waits: String,
     },
 }
+/// A restored target has not resolved the map's word yet. Its old rows may
+/// go aside and block the source, which the final report must show.
+fn waiting_target(names: &Names, report: &Report) -> bool {
+    report.lines.iter().any(|line| {
+        let Line::Waits { shard, lo, hi } = line else {
+            return false;
+        };
+        let target = names.shard(*shard);
+        report.shards.iter().flatten().any(|view| {
+            view.change.as_ref().is_some_and(|change| {
+                change.source
+                    && change.peer == target
+                    && matches!(change.step.as_str(), "closed" | "sealed" | "committed")
+                    && overlaps((*lo, *hi), (change.lo, change.hi))
+            })
+        })
+    })
+}
+
+const WAITING_TARGET: &str =
+    "a restored target is waiting for the map: keep the map held, and run repair again";
+
 /// Names a plan that was applied: the same again changes nothing more.
 fn mark(steps: &[RepairStep]) -> [u8; MARK] {
     mark_of(&format!("{steps:?}"))
@@ -1839,6 +1861,12 @@ fn rounds(
         if stuck {
             match io.plan(names, &report) {
                 Ok(steps) if acts(&report, &steps) => {}
+                Ok(_) if waiting_target(names, &report) => {
+                    if io.wait() {
+                        continue;
+                    }
+                    return again(last, done, WAITING_TARGET);
+                }
                 Ok(_) | Err(Error::Refused(_)) => return Ok(End::Done(report.into())),
                 Err(e) => return Err(e),
             }
@@ -1878,6 +1906,12 @@ fn rounds(
                 // the answer, with its list, is from after the last step.
                 // One raised by the call before is over only if it was this very plan.
                 Ok(s) if last.is_some() && (applied || last == Some(mark(&s))) => {
+                    if waiting_target(names, &report) {
+                        if io.wait() {
+                            continue;
+                        }
+                        return again(last, done, WAITING_TARGET);
+                    }
                     return Ok(End::Done(report.into()));
                 }
                 Ok(s) => {
@@ -1917,6 +1951,16 @@ fn rounds(
             kept = true;
         }
         if last == Some(mark(&steps)) {
+            // A restored target can still be waiting for the keeper's word. Once
+            // it gets that word its old range may go aside and block this copy.
+            // Do not finish with a report that says only that the source runs:
+            // wait for the target to resolve its range, or return a continuation.
+            if waiting_target(names, &report) {
+                if io.wait() {
+                    continue;
+                }
+                return again(last, done, WAITING_TARGET);
+            }
             // Another change can still run, whose end the keeper waits for.
             if foreign && io.wait() {
                 continue;

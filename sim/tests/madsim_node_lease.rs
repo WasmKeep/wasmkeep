@@ -93,7 +93,7 @@ use wasmkeep_cluster::node_lease::{
     AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, ReadEvent, ReadFault,
     created_fence, fence_window_ms, frees, older_than, operator_fence, tail,
 };
-use wasmkeep_sim::check::{double_ownership, stop_process};
+use wasmkeep_sim::check::{DoubleOwnership, double_ownership, stop_process};
 use wasmkeep_sim::driver::{Claim, Env, SkewedClock};
 use wasmkeep_sim::node::{
     Breaks, Held, LeaseNode, NodeBuckets, NodeSetup, UNRESOLVED_WAIT_MS, take_fences,
@@ -123,7 +123,11 @@ struct SimEnv(Instant);
 
 impl SimEnv {
     fn now(&self) -> u64 {
-        EPOCH_MS + u64::try_from(self.0.elapsed().as_millis()).unwrap()
+        self.at(Instant::now())
+    }
+
+    fn at(&self, at: Instant) -> u64 {
+        EPOCH_MS + u64::try_from(at.duration_since(self.0).as_millis()).unwrap()
     }
 }
 
@@ -150,6 +154,16 @@ enum Variant {
     Correct,
     /// The fence overwrites the node lease without its condition.
     UnconditionalFence,
+    /// The look at the moment a lease and its grace end does not read the lease again.
+    LookWithoutReading,
+    /// The correct rules, the peers' reads stale now and then, for a node that dies for good
+    /// ([`dies_for_good`]).
+    StalePeersDeath,
+    /// The same, and a node takes any end that a fence's read shows for the end of the
+    /// lease it looked at.
+    RemembersAnyEnd,
+    /// The same, and a node never forgets a fence of its own.
+    RemembersForGood,
     /// An acquisition writes the record's generation again.
     ReuseGeneration,
     /// A fenced node's records are free at once, without the time bound.
@@ -301,6 +315,8 @@ impl Variant {
                 | Self::StaleUnpinOntoRead
                 | Self::StaleRunAcrossGap
                 | Self::StalePeersHotOperator
+                | Self::StalePeersDeath
+                | Self::RemembersAnyEnd
                 | Self::StaleFenceDatedNow
                 | Self::StaleGoneDropped
                 | Self::StaleUnpinAcrossGap
@@ -319,6 +335,17 @@ impl Variant {
                 | Self::StaleStickyUnpinsSuperseded
                 | Self::StaleStickyHotOperator
                 | Self::StaleStickyFencesNotSuperseded
+        )
+    }
+
+    /// Whether the peers' reads are stale now and then too.
+    fn stale_peers(self) -> bool {
+        matches!(
+            self,
+            Self::StalePeersHotOperator
+                | Self::StalePeersDeath
+                | Self::RemembersAnyEnd
+                | Self::RemembersForGood
         )
     }
 
@@ -644,6 +671,8 @@ impl Env for SimEnv {
 #[derive(Default)]
 struct Shared {
     claims: Vec<Claim>,
+    /// See [`Outcome::live_deleted`].
+    live_deleted: Vec<(u64, u64)>,
     /// Starts that stopped over a fence or release of their own instance.
     own_ended: u64,
     holds: Vec<HoldSeen>,
@@ -845,6 +874,7 @@ async fn acquire_broken<B: Bucket, C: Clock>(
             generation,
             version,
             previous: None,
+            died_at_ms: None,
             head: Default::default(),
         })
         .map_err(|_| AcquireError::Unresolved {
@@ -876,6 +906,11 @@ async fn run_node(
     let mut serial = 0u64;
     let breaks = Breaks {
         unconditional_fence: variant == Variant::UnconditionalFence,
+        look_without_reading: variant == Variant::LookWithoutReading,
+        remembers_any_end: variant == Variant::RemembersAnyEnd,
+        remembers_for_good: variant == Variant::RemembersForGood,
+        // `acts_for`, which has nodes of its own.
+        wall_clock_alone: false,
         resolve_while_held: variant == Variant::ResolveWhileHeld,
         epoch_ignored: variant == Variant::EpochIgnored,
         pending_uncounted: false,
@@ -929,19 +964,14 @@ async fn run_node(
                 .await
                 .with_sticky(sticky.clone())
                 .judging(env, skew_ms),
-            // With `StalePeersHotOperator`, the peers' reads too (heartbeat
+            // With `stale_peers`, the peers' reads too (heartbeat
             // rounds, the fence watch, the start check). With the sticky
             // variants, only the bodies that stick: a replica that keeps
             // serving one body serves it to every read of the process, so
             // no current read confirms the newest held meanwhile.
-            peers: StaleNodes::connect(
-                served
-                    .clone()
-                    .filter(|_| variant == Variant::StalePeersHotOperator),
-                false,
-            )
-            .await
-            .with_sticky(sticky.clone()),
+            peers: StaleNodes::connect(served.clone().filter(|_| variant.stale_peers()), false)
+                .await
+                .with_sticky(sticky.clone()),
             records: StaleNodes::connect(served, unseen)
                 .await
                 .with_sticky(sticky)
@@ -1310,6 +1340,8 @@ async fn run_node(
 }
 
 struct Outcome {
+    /// The instances (as claims name them) whose live lease the operator deleted, and when.
+    live_deleted: Vec<(u64, u64)>,
     /// Writes of `live X` the bucket applied after a `fenced X` or
     /// `released X` under the same key ([`bucket::take_revived`]).
     revived: bucket::Revived,
@@ -1343,6 +1375,17 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
 /// no hold given up; halfway, the node holding the actor is killed for
 /// good, and each survivor asks for the actor once.
 fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool) -> Outcome {
+    simulate_sparing(seed, variant, duration, scenario, false)
+}
+
+/// `spared`: the same run, but a DELETE of the operator that meets a live lease leaves it.
+fn simulate_sparing(
+    seed: u64,
+    variant: Variant,
+    duration: Duration,
+    scenario: bool,
+    spared: bool,
+) -> Outcome {
     let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
     let shared = Arc::new(Mutex::new(Shared::default()));
     let out = Arc::clone(&shared);
@@ -1373,6 +1416,7 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
         take_fences();
         take_unpins();
         bucket::take_revived();
+        bucket::spare_live_leases(spared);
         // Slots 0 to 2 run n1 to n3; slot 3 runs n1's twin.
         for slot in 0..=TWIN {
             // No twin with the hot operator: it deletes a lease so often
@@ -1570,6 +1614,11 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
                 }
             });
         }
+        let deleted = bucket::live_leases_deleted().into_iter();
+        let deleted = deleted.filter_map(|(instance, at)| {
+            Some((u64::from_str_radix(&instance, 16).ok()?, env.at(at)))
+        });
+        shared.lock().unwrap().live_deleted = deleted.collect();
     });
     let fences = take_fences();
     let unpins = take_unpins();
@@ -1586,6 +1635,7 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
     );
     let s = out.lock().unwrap();
     Outcome {
+        live_deleted: s.live_deleted.clone(),
         own_ended: s.own_ended,
         revived,
         claims: s.claims.clone(),
@@ -1632,7 +1682,7 @@ fn only_seed() -> Option<u64> {
 #[test]
 fn one_owner_and_one_generation_per_hold() {
     let (mut acquired, mut fences, mut clean_stops, mut deletions) = (0, 0, 0, 0);
-    let (mut twin, mut own_ended) = (0, 0);
+    let (mut twin, mut own_ended, mut looks) = (0, 0, 0);
     let mut reasons: HashMap<&'static str, u64> = HashMap::new();
     for seed in 0..seeds() {
         let o = simulate(seed, Variant::Correct, Duration::from_secs(30));
@@ -1650,6 +1700,7 @@ fn one_owner_and_one_generation_per_hold() {
         twin += o.twin_acquired;
         own_ended += o.own_ended;
         fences += o.fences;
+        looks += wasmkeep_sim::node::take_looks();
         clean_stops += o.clean_stops;
         deletions += o.deletions;
         for (r, n) in o.reasons {
@@ -1660,7 +1711,7 @@ fn one_owner_and_one_generation_per_hold() {
     // free rule allows, nodes fence, and nodes stop cleanly.
     eprintln!(
         "{} seeds: {acquired} acquisitions {reasons:?} ({twin} by n1's twin), \
-         {fences} fences by nodes, {clean_stops} clean stops, \
+         {fences} fences by nodes, {looks} of them between two rounds, {clean_stops} clean stops, \
          {deletions} objects deleted then fenced, \
          {own_ended} starts stopped over their own fence or release",
         seeds()
@@ -1672,6 +1723,7 @@ fn one_owner_and_one_generation_per_hold() {
         assert!(n >= floor, "{n} acquisitions after {r:?}, want {floor}");
     }
     assert!(fences >= floor, "{fences} fences, want {floor}");
+    assert!(looks >= floor, "{looks} between two rounds, want {floor}");
     assert!(
         clean_stops >= floor,
         "{clean_stops} clean stops, want {floor}"
@@ -1688,6 +1740,7 @@ fn one_owner_and_one_generation_per_hold() {
 fn each_broken_variant_is_caught() {
     for variant in [
         Variant::UnconditionalFence,
+        Variant::LookWithoutReading,
         Variant::ReuseGeneration,
         Variant::FreeOnFenceAtOnce,
         Variant::ResolveWhileHeld,
@@ -1714,6 +1767,252 @@ fn each_broken_variant_is_caught() {
             seeds()
         );
     }
+}
+
+/// n1 dies, is fenced, comes back and dies for good soon after, so that its peers may still
+/// be served its first end; and its last write lands again after its lease was fenced and
+/// removed. Whether that lease is ended each time within two minutes. `None`: it was not
+/// live when it died.
+fn dies_for_good(seed: u64, variant: Variant) -> Option<bool> {
+    let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
+    rt.block_on(async move {
+        let handle = Handle::current();
+        let env = SimEnv(Instant::now());
+        let mut rng = Rng::new(seed ^ 0xDEAD);
+        let (store, shared) = (Store::default(), Arc::new(Mutex::new(Shared::default())));
+        let kept = Arc::clone(&store);
+        let _bucket = handle
+            .create_node()
+            .name("bucket")
+            .ip("10.0.0.1".parse().unwrap())
+            .init(move || bucket_node_with(Arc::clone(&store), bucket::Faults::default()))
+            .build();
+        let nodes: Vec<_> = (0..3usize)
+            .map(|slot| {
+                let i = u32::try_from(slot).unwrap() + 1;
+                let shared = Arc::clone(&shared);
+                let seed = seed ^ u64::from(i) << 40;
+                let node =
+                    handle
+                        .create_node()
+                        .name(format!("slot{slot}"))
+                        .ip(format!("10.0.1.{i}").parse().unwrap());
+                let run =
+                    move || run_node(slot, i, env, 0, seed, variant, true, Arc::clone(&shared));
+                node.init(run).build().id()
+            })
+            .collect();
+        let lease = || {
+            let kept = kept.lock().unwrap();
+            let body = kept.get(&format!("{NODES}n1"))?;
+            NodeLeaseObject::decode(&body.0)
+        };
+        // Every old body read begins the watch again, and one read in three is old: a
+        // quarter of the windows ends in a fence at best. Not one in two minutes is no bad
+        // luck.
+        let until = async |done: &dyn Fn(&NodeLeaseObject) -> bool| {
+            for _ in 0..12_000 {
+                if lease().is_some_and(|l| done(&l)) {
+                    return true;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        sleep(Duration::from_millis(3_000 + rng.below(500))).await;
+        handle.kill(nodes[0]);
+        if !until(&|l| l.state == NodeState::Fenced).await {
+            return Some(false);
+        }
+        let first = lease().unwrap().instance;
+        sleep(Duration::from_millis(rng.below(400))).await;
+        handle.restart(nodes[0]);
+        if !until(&|l| l.state == NodeState::Live && l.instance != first).await {
+            return None;
+        }
+        sleep(Duration::from_millis(rng.below(500))).await;
+        handle.kill(nodes[0]);
+        let last = lease().filter(|l| l.state == NodeState::Live)?;
+        let key = format!("{NODES}n1");
+        let (body, version) = kept.lock().unwrap().get(&key).cloned()?;
+        let ended = |l: &NodeLeaseObject| l.instance != last.instance || l.state != NodeState::Live;
+        // Then an operator has the ended lease removed, and that write lands once more, over
+        // the absence: often enough that both peers fenced it themselves.
+        for again in 1..=4 {
+            if !until(&ended).await {
+                return Some(false);
+            }
+            kept.lock().unwrap().remove(&key);
+            sleep(Duration::from_millis(rng.below(300))).await;
+            let late = (body.clone(), version + again * 1_000_000);
+            kept.lock().unwrap().insert(key.clone(), late);
+        }
+        Some(until(&ended).await)
+    })
+}
+
+/// Whatever old bodies its peers are served, a node that died is fenced in the end, and its
+/// actors are free. No check of safety sees one that never is.
+#[test]
+fn a_node_that_died_is_fenced_whatever_its_peers_were_served() {
+    let mut deaths = 0;
+    for seed in 0..seeds() {
+        let ended = dies_for_good(seed, Variant::StalePeersDeath);
+        assert_ne!(ended, Some(false), "seed {seed}: never fenced");
+        deaths += u64::from(ended.is_some());
+    }
+    assert!(deaths > seeds() / 2, "{deaths} deaths");
+    let caught = (0..seeds().max(400))
+        .find(|&seed| dies_for_good(seed, Variant::RemembersAnyEnd) == Some(false));
+    eprintln!("{deaths} deaths, all fenced; remembering any end: caught by seed {caught:?}");
+    assert!(caught.is_some(), "remembering any end was never caught");
+    let caught = (0..seeds().max(100))
+        .find(|&seed| dies_for_good(seed, Variant::RemembersForGood) == Some(false));
+    eprintln!("remembering its own fence for good: caught by seed {caught:?}");
+    assert!(caught.is_some(), "remembering for good was never caught");
+}
+
+/// A node's clocks: the wall one with its skew, set back by `back`; the steady one.
+#[derive(Clone, Copy)]
+struct SetClock {
+    env: SimEnv,
+    skew_ms: i64,
+    back_ms: &'static std::sync::atomic::AtomicU64,
+}
+
+impl Clock for SetClock {
+    fn now_ms(&self) -> u64 {
+        let back = self.back_ms.load(std::sync::atomic::Ordering::SeqCst);
+        (self.env.now() - back).saturating_add_signed(self.skew_ms)
+    }
+
+    fn steady_ms(&self) -> u64 {
+        self.env.now() + wasmkeep_sim::driver::machine_start_ms()
+    }
+}
+
+/// n1 holds the actor and loses the bucket; then somebody sets its clock back, or nobody
+/// does. n2 takes the actor. When n1 could act last, and when n2 could first.
+fn acts_for(seed: u64, wall_clock_alone: bool) -> (u64, u64) {
+    let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
+    rt.block_on(async move {
+        let handle = Handle::current();
+        let env = SimEnv(Instant::now());
+        let mut rng = Rng::new(seed ^ 0xC10C);
+        let store = Store::default();
+        let bucket = handle
+            .create_node()
+            .name("bucket")
+            .ip("10.0.0.1".parse().unwrap())
+            .init(move || bucket_node_with(Arc::clone(&store), bucket::Faults::default()))
+            .build();
+        let back_ms: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::default());
+        // When n1 acquired, when it acted last, and when n2 acquired.
+        let seen = Arc::new(Mutex::new((None, 0, None)));
+        let max_skew = config().max_skew_ms();
+        let mut nodes = Vec::new();
+        for i in 1..=2u64 {
+            let seen = Arc::clone(&seen);
+            let skew_ms = i64::try_from(rng.below(max_skew * 2 + 1)).unwrap()
+                - i64::try_from(max_skew).unwrap();
+            let clock = SetClock {
+                env,
+                skew_ms,
+                back_ms: if i == 1 {
+                    back_ms
+                } else {
+                    Box::leak(Box::default())
+                },
+            };
+            let run = move || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let setup = NodeSetup {
+                        id: format!("n{i}"),
+                        peers: vec![format!("n{}", 3 - i)],
+                        nodes_prefix: NODES.to_owned(),
+                        config: config(),
+                        attempt_ms: ATTEMPT_MS,
+                        breaks: Breaks {
+                            wall_clock_alone,
+                            ..Breaks::default()
+                        },
+                    };
+                    let buckets = NodeBuckets {
+                        lease: EpBucket::connect().await,
+                        task_records: EpBucket::connect().await,
+                        peers: EpBucket::connect().await,
+                        records: EpBucket::connect().await,
+                    };
+                    let instance = format!("{i:08x}");
+                    let started =
+                        LeaseNode::try_start(setup, &instance, clock, buckets, payload(i), &env);
+                    let (node, task) = started.await.unwrap();
+                    madsim::task::spawn_local(task.run(env));
+                    if i == 2 {
+                        // Once n1 has it.
+                        while seen.lock().unwrap().0.is_none() {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    let hold = loop {
+                        if let Ok(hold) = node.acquire(ACTOR, 1).await {
+                            break hold;
+                        }
+                        sleep(Duration::from_millis(5)).await;
+                    };
+                    if i == 2 {
+                        seen.lock().unwrap().2 = Some(env.now());
+                        return;
+                    }
+                    seen.lock().unwrap().0 = Some(env.now());
+                    loop {
+                        if node.may_act(&hold) {
+                            seen.lock().unwrap().1 = env.now();
+                        }
+                        sleep(Duration::from_millis(2)).await;
+                    }
+                }
+            };
+            let node = handle.create_node().name(format!("slot{i}"));
+            let node = node.ip(format!("10.0.1.{i}").parse().unwrap());
+            nodes.push(node.init(run).build());
+        }
+        while seen.lock().unwrap().0.is_none() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        sleep(Duration::from_millis(500 + rng.below(1_000))).await;
+        let net = NetSim::current();
+        net.clog_link(nodes[0].id(), bucket.id());
+        net.clog_link(bucket.id(), nodes[0].id());
+        sleep(Duration::from_millis(rng.below(800))).await;
+        if rng.chance(80) {
+            let back = 1 + rng.below(5_000);
+            back_ms.store(back, std::sync::atomic::Ordering::SeqCst);
+        }
+        sleep(Duration::from_secs(10)).await;
+        let (_, last, taken) = *seen.lock().unwrap();
+        (last, taken.expect("n2 never took it"))
+    })
+}
+
+/// A clock that somebody sets back while its node has lost the bucket gives that node no
+/// more time: the lease ends by the clock that nobody sets.
+#[test]
+fn a_clock_set_back_gives_no_second_owner() {
+    for seed in 0..seeds() {
+        let (last, taken) = acts_for(seed, false);
+        assert!(
+            last < taken,
+            "seed {seed}: acted at {last}, taken at {taken}"
+        );
+    }
+    let caught = (0..seeds()).find(|&seed| {
+        let (last, taken) = acts_for(seed, true);
+        last >= taken
+    });
+    eprintln!("the wall clock alone: two owners at seed {caught:?}");
+    assert!(caught.is_some(), "the wall clock alone was never caught");
 }
 
 /// The server's start as before ADR 0020's amendment of 2026-11-29
@@ -1818,7 +2117,7 @@ fn a_broken_move_or_take_is_caught() {
 /// shows the same reads judged as read give two owners.
 #[test]
 fn stale_lease_reads_never_free_a_held_record() {
-    let (mut acquired, mut behind) = (0, 0);
+    let (mut acquired, mut behind, mut out_of_band) = (0, 0, 0);
     let mut reasons: HashMap<&'static str, u64> = HashMap::new();
     // `WASMKEEP_SIM_SEED` runs that one seed's checks alone (no floors).
     let only = only_seed();
@@ -1829,7 +2128,11 @@ fn stale_lease_reads_never_free_a_held_record() {
     for seed in run {
         let o = simulate(seed, Variant::StaleReads, Duration::from_secs(30));
         if let Some(d) = double_ownership(&o.claims) {
-            panic!("seed {seed}: two owners under stale reads: {d:?}");
+            assert!(
+                by_a_live_lease_deleted(&o, &d),
+                "seed {seed}: two owners under stale reads: {d:?}"
+            );
+            out_of_band += 1;
         }
         if let Some(pair) = shared_generation(&o.holds) {
             panic!("seed {seed}: one generation, two holds under stale reads: {pair:?}");
@@ -1845,16 +2148,66 @@ fn stale_lease_reads_never_free_a_held_record() {
     }
     eprintln!(
         "{} seeds with stale lease reads: {acquired} acquisitions {reasons:?}, \
-         {behind} reads behind the newest read again",
+         {behind} reads behind the newest read again, {out_of_band} seeds with two owners \
+         after a live lease was deleted",
         seeds()
     );
     let floor = (seeds() / 20).max(1);
     assert!(acquired > seeds() * 5, "{acquired} acquisitions");
     assert!(behind >= floor, "{behind} reads behind, want {floor}");
+    // Once in some 100,000: more would hide something else.
+    assert!(out_of_band <= 1 + seeds() / 20_000, "{out_of_band} seeds");
     for r in ["fenced", "another instance"] {
         let n = reasons.get(r).copied().unwrap_or(0);
         assert!(n >= floor, "{n} acquisitions after {r:?}, want {floor}");
     }
+}
+
+/// Whether the two owners of `d` are the limit of leases deleted out of band (ADR 0020): the
+/// first one's live lease was deleted while it ran and before the second acquired; another
+/// process of its id, or its own late create, wrote over the absence; and its record was
+/// free.
+fn by_a_live_lease_deleted(o: &Outcome, d: &DoubleOwnership) -> bool {
+    let (first, second) = if d.a.generation < d.b.generation {
+        (&d.a, &d.b)
+    } else {
+        (&d.b, &d.a)
+    };
+    let of_first =
+        |(instance, at): &(u64, u64)| *instance == first.instance && *at <= second.from_ms;
+    o.live_deleted.iter().any(of_first)
+}
+
+/// Seeds that gave two owners under stale reads with the correct rules, by that limit; the
+/// first only since nodes look between two rounds. A change of the schedule moves them:
+/// they stay a check that no such seed gives two owners without the mark.
+const LIVE_LEASE_DELETED: [u64; 4] = [62_766, 227_668, 277_031, 278_069];
+
+/// They are that limit and nothing else: with the mark, or not at all, and not at all in
+/// the same run whose operator's DELETEs leave a live lease alone.
+#[test]
+fn two_owners_under_stale_reads_need_a_live_lease_deleted() {
+    let run = Duration::from_secs(30);
+    let mut shown = 0;
+    let more = only_seed().map_or(0..seeds(), |s| s..s + 1);
+    for seed in LIVE_LEASE_DELETED.into_iter().chain(more) {
+        let o = simulate(seed, Variant::StaleReads, run);
+        if let Some(d) = double_ownership(&o.claims) {
+            shown += 1;
+            assert!(by_a_live_lease_deleted(&o, &d), "seed {seed}: {d:?}");
+        }
+        let o = simulate_sparing(seed, Variant::StaleReads, run, false, true);
+        assert!(o.live_deleted.is_empty());
+        if let Some(d) = double_ownership(&o.claims) {
+            panic!("seed {seed}: two owners and no live lease deleted: {d:?}");
+        }
+        assert!(shared_generation(&o.holds).is_none(), "seed {seed}");
+    }
+    eprintln!("two owners by a live lease deleted: {shown} seeds, none without");
+    assert!(
+        only_seed().is_some() || shown > 0,
+        "no known seed shows the limit any more: search again"
+    );
 }
 
 /// The node's epoch rule (a lapse ends every hold, even when the lease is
@@ -2088,8 +2441,9 @@ const KNOWN_STALE_READS: [u64; 1] = [37_507];
 /// and a fence it created earlier, whose create had timed out, lands after
 /// that delete (ADR 0020, amendment of 2026-11-28). Dated by the
 /// operator's clock when sent, it freed the record that process holds
-/// (two owners, #303); dated ahead, it frees nothing early.
-const KNOWN_LATE_FENCE: [u64; 2] = [87_854, 127_417];
+/// (two owners, #303); dated ahead, it frees nothing early. First shown by 87854 and 127417,
+/// which show nothing since nodes look between two rounds.
+const KNOWN_LATE_FENCE: [u64; 1] = [201_015];
 
 /// A seed where the hot operator reaches a created fence deleted out of
 /// band before its date (ADR 0020, amendment of 2026-11-28): a delete the
@@ -2291,7 +2645,8 @@ const KNOWN_ABSENT: u64 = 73_281;
 
 /// A lease gone for the unpin window dropped from the newest reads (the
 /// rule of ADR 0020's amendment of 2026-11-27, never released) is caught,
-/// under the plain stale reads: on seed 10077
+/// under the plain stale reads. The case as first found (seed 10077, which shows nothing
+/// since nodes look between two rounds; the events of the seed below were not traced):
 /// n1 fenced n2's process, the operator's delete (its answer lost) landed,
 /// the key stayed absent past ttl plus grace and n1 dropped its entry; n2
 /// started again, created its lease and acquired; n1's next judging read
@@ -2309,11 +2664,12 @@ fn a_gone_lease_dropped_from_the_newest_reads_is_caught() {
 }
 
 /// A seed where [`Variant::StaleGoneDropped`] gives two owners.
-const KNOWN_GONE_DROPPED: u64 = 10_077;
+const KNOWN_GONE_DROPPED: u64 = 47_656;
 
 /// The unpin window counted across a gap with no reads is caught, under
-/// the plain stale reads, with no superseded instances kept: on seed 10239
-/// n3 holds n1's `live` body of one instance and is served the `fenced`
+/// the plain stale reads, with no superseded instances kept. The case as first found (seed
+/// 10239, which shows nothing since nodes look between two rounds; the events of the seed
+/// below were not traced): n3 holds n1's `live` body of one instance and is served the `fenced`
 /// body of n1's earlier instance three times; it reads n1 no more for
 /// longer than ttl plus grace (its own renewals timing out); n1 restarts
 /// and acquires; the next judging read is served that `fenced` body
@@ -2335,7 +2691,7 @@ fn an_unpin_across_a_gap_is_caught() {
 }
 
 /// A seed where [`Variant::StaleUnpinAcrossGap`] gives two owners.
-const KNOWN_UNPIN_ACROSS_GAP: u64 = 10_239;
+const KNOWN_UNPIN_ACROSS_GAP: u64 = 125_229;
 
 /// Sticky stale reads ([`StickyPins`]), plain and with the hot operator:
 /// with the correct rules, a replica that keeps serving a body of what

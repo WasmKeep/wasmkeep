@@ -5,6 +5,8 @@
 //! ([`bucket`]) under a restore's rules: [`bounded_get`] and
 //! [`list_listed`].
 
+use crate::metrics::{RestorePart, restore_part};
+
 use super::*;
 use crate::cluster::sealing::NotOpened;
 use wasmkeep_storage::files::MadeWay;
@@ -1090,35 +1092,69 @@ pub(crate) async fn list_listed(
     prefix: &str,
     idle: Option<std::time::Duration>,
 ) -> Result<Vec<(String, object_store::ObjectMeta)>, ReplicaError> {
-    list_at_most(store, prefix, idle, None).await
-}
-
-/// [`list_listed`], refused past `max` objects.
-pub(super) async fn list_at_most(
-    store: &Arc<dyn ObjectStore>,
-    prefix: &str,
-    idle: Option<std::time::Duration>,
-    max: Option<usize>,
-) -> Result<Vec<(String, object_store::ObjectMeta)>, ReplicaError> {
     if prefix.trim_end_matches('/').is_empty() {
         return Ok(Vec::new());
     }
-    let limits = bucket::ListLimits {
+    let limits = restore_limits(idle, None);
+    let listed = bucket::list(store.as_ref(), prefix, limits).await;
+    listed.map_err(|e| not_listed(prefix, e))
+}
+
+/// [`list_listed`] for a takeover and its restore, whose caller waits: the same
+/// objects, a long history in parts side by side ([`bucket::list_history`]).
+pub(super) async fn list_to_restore(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+) -> Result<Vec<bucket::Listed>, ReplicaError> {
+    if prefix.trim_end_matches('/').is_empty() {
+        return Ok(Vec::new());
+    }
+    let limits = restore_limits(Some(READ_IDLE), None);
+    let listed = bucket::list_history(store.as_ref(), prefix, limits).await;
+    listed.map_err(|e| not_listed(prefix, e))
+}
+
+/// What a restore will most likely start from and replay, for reads that decide
+/// nothing: every snapshot, and the segments from the newest owner's newest snapshot
+/// on. Two requests, however long the history kept is. Each part refused past `max`
+/// objects.
+pub(super) async fn list_likely(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    max: usize,
+) -> Result<Vec<bucket::Listed>, ReplicaError> {
+    let limits = restore_limits(Some(READ_IDLE), Some(max));
+    let snapshots = bucket::list(store.as_ref(), &format!("{prefix}snapshot/"), limits).await;
+    let mut listed = snapshots.map_err(|e| not_listed(prefix, e))?;
+    for (key, _) in &mut listed {
+        key.insert_str(0, "snapshot/");
+    }
+    let keys: Vec<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
+    let from = wasmkeep_cluster::listing::likely_start(&keys);
+    let from = from.as_deref().unwrap_or("wal/");
+    let segments = bucket::list_after(store.as_ref(), prefix, from, limits).await;
+    listed.extend(segments.map_err(|e| not_listed(prefix, e))?);
+    Ok(listed)
+}
+
+fn restore_limits(idle: Option<std::time::Duration>, max: Option<usize>) -> bucket::ListLimits {
+    bucket::ListLimits {
         idle,
         max,
         log: true,
-    };
-    bucket::list(store.as_ref(), prefix, limits)
-        .await
-        .map_err(|e| match e {
-            bucket::ListError::Refused(e) => ReplicaError::Bucket(e.to_string()),
-            bucket::ListError::Over(max) => {
-                ReplicaError::Bucket(format!("{prefix}: more than {max} objects listed"))
-            }
-            bucket::ListError::Stalled { idle, attempts } => ReplicaError::Bucket(format!(
-                "{prefix}: the listing stalled ({idle:?} without a key), {attempts} times"
-            )),
-        })
+    }
+}
+
+fn not_listed(prefix: &str, e: bucket::ListError) -> ReplicaError {
+    match e {
+        bucket::ListError::Refused(e) => ReplicaError::Bucket(e.to_string()),
+        bucket::ListError::Over(max) => {
+            ReplicaError::Bucket(format!("{prefix}: more than {max} objects listed"))
+        }
+        bucket::ListError::Stalled { idle, attempts } => ReplicaError::Bucket(format!(
+            "{prefix}: the listing stalled ({idle:?} without a key), {attempts} times"
+        )),
+    }
 }
 
 impl Replica {
@@ -1182,6 +1218,9 @@ impl Replica {
             &restored,
             started.elapsed(),
         );
+        if restored.is_ok() {
+            restore_part(RestorePart::Whole, started);
+        }
         restored
     }
 
@@ -1201,7 +1240,15 @@ impl Replica {
         let (floor, key) = lease.floor();
         // ADR 0046, rule 2: a tail the record carries is resolved first;
         // the restore must then list what the resolution saw.
-        let reach = match Self::resolve_tail(cluster, address, &lease).await {
+        let resolving = std::time::Instant::now();
+        let tail = lease
+            .peers()
+            .is_some_and(|p| p.tail.is_some() && !p.tail_resolved);
+        let resolved = Self::resolve_tail(cluster, address, &lease).await;
+        if tail {
+            restore_part(RestorePart::Tail, resolving);
+        }
+        let reach = match resolved {
             Ok(reach) => reach,
             Err(e) => {
                 if let (ReplicaError::Witness(_), Some(key)) = (&e, &key) {
@@ -1318,7 +1365,9 @@ impl Replica {
     ) -> Result<Self, ReplicaError> {
         let store = Arc::clone(&cluster.store);
         let prefix = format!("{}/", cluster.history_key(address));
-        let mut listed = list_listed(&store, &prefix, Some(READ_IDLE)).await?;
+        let listing = std::time::Instant::now();
+        let mut listed = list_to_restore(&store, &prefix).await?;
+        restore_part(RestorePart::List, listing);
         if let Some(without) = without.as_deref_mut() {
             without.take_out(cluster, &mut listed).await?;
         }
@@ -1466,9 +1515,11 @@ impl Replica {
             }
         }
         let below = replica.claimed_below(&plan, &listing, &sizes).await;
+        let reading = std::time::Instant::now();
         replica.checksum = replica
             .download(&plan, &keys, &sizes, &listed, cluster, floor, below)
             .await?;
+        restore_part(RestorePart::Read, reading);
         Ok(replica)
     }
 

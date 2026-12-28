@@ -52,6 +52,19 @@ pub(super) async fn class_node_with(
     wasm: &[u8],
     configure: impl FnOnce(&mut ActorConfig),
 ) -> Node {
+    let ports = Default::default();
+    class_node_on(cluster, data, class, wasm, ports, configure).await
+}
+
+/// [`class_node_with`], with the ports of `edge` too, and these limits.
+pub(super) async fn class_node_on(
+    cluster: Option<(&str, &Arc<dyn ObjectStore>)>,
+    data: &Path,
+    class: &str,
+    wasm: &[u8],
+    (edge, limits): (wasmkeep_server::Edge, wasmkeep_server::ServeLimits),
+    configure: impl FnOnce(&mut ActorConfig),
+) -> Node {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let runtime = Runtime::new(&RuntimeConfig {
@@ -95,16 +108,14 @@ pub(super) async fn class_node_with(
     let stopped = async {
         let _ = stopped.await;
     };
-    let served = match cluster_port {
-        Some(cluster) => tokio::spawn(wasmkeep_server::serve_with_cluster_listener(
-            listener,
-            cluster,
-            app,
-            stopped,
-            wasmkeep_server::ServeLimits::default(),
-        )),
-        None => tokio::spawn(wasmkeep_server::serve(listener, app, stopped)),
-    };
+    let served = tokio::spawn(wasmkeep_server::serve_with_edge(
+        listener,
+        cluster_port,
+        edge,
+        app,
+        stopped,
+        limits,
+    ));
     let serving = match cluster {
         Some((id, _)) => Serving::new(stop, Some(served), id, data, &service),
         None => Serving::alone(stop, served, data),

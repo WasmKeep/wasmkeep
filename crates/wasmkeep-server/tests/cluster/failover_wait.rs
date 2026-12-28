@@ -48,7 +48,27 @@ async fn duo_leased(
     proxied: bool,
     lease: LeaseConfig,
 ) -> Duo {
-    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    duo_on(
+        Arc::new(InMemory::new()),
+        wait,
+        max,
+        class,
+        wasm,
+        proxied,
+        lease,
+    )
+    .await
+}
+
+async fn duo_on(
+    shared: Arc<dyn ObjectStore>,
+    wait: Duration,
+    max: usize,
+    class: &str,
+    wasm: &[u8],
+    proxied: bool,
+    lease: LeaseConfig,
+) -> Duo {
     let flaky = || {
         Arc::new(Flaky::new(
             Arc::clone(&shared),
@@ -868,6 +888,150 @@ async fn a_restore_uses_the_history_read_while_its_owner_was_suspected() {
         .lines()
         .find_map(|l| l.strip_prefix("wasmkeep_restore_read_seconds_count "));
     assert_eq!(read.unwrap().trim(), "1");
+}
+
+/// An actor whose history has 10,000 objects more, of a dead owner's branch, with
+/// snapshots above everything the last owner wrote: the restore, which lists them all
+/// in parts, finds the acknowledged writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_history_is_restored_whole() {
+    taken_over_with_a_long_history(Arc::new(InMemory::new()), 10_000).await;
+}
+
+/// The same through a real S3 API, whose pages the parts of the listing begin and end
+/// in. `cargo nextest` with `--no-capture` prints what the listing took.
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_a_long_history_is_restored_whole() {
+    s3::run("long-history", async |store| {
+        // Fewer than below: the S3 server of the tests is one process, and lists slowly.
+        taken_over_with_a_long_history(store, 6_000).await;
+    })
+    .await;
+}
+
+/// The takeover from `store`, whose listings take long enough for their parts to be asked
+/// for side by side.
+async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) {
+    // Keep the restore error when a slow S3 fixture misses the takeover
+    // deadline; aggregate metrics also include the deliberately stopped owner.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            "wasmkeep_server::replica::restore=info,wasmkeep_server::actor::state=warn",
+        )
+        .with_test_writer()
+        .try_init();
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    let far = ThrottleConfig {
+        wait_list_per_call: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let shared: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(store, far));
+    let (shared, log) = listings::Counted::over(&shared);
+    use object_store::ObjectStoreExt as _;
+    let lease = LeaseConfig::new(3_000, 500, 500, 100).unwrap();
+    let mut duo = duo_on(shared, KEPT, 100, "t", test_actor_wasm(), false, lease).await;
+    let path = "/actor/t/early/durable";
+    for _ in 0..5 {
+        let r = send(duo.a(), "POST", path, "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let history = test_key(Family::History, "t/early");
+    let mut keys = Vec::new();
+    for txid in 1_000..1_000 + more {
+        // A position of its own for each, below every real generation.
+        keys.push(format!("wal/{txid:016x}-{:016x}-{:016x}.ltx", 0, 0));
+        if txid.is_multiple_of(100) {
+            keys.push(format!("snapshot/{txid:016x}-{:016x}.ltx", 0));
+        }
+    }
+    let put = async |key: String| {
+        let key = object_store::path::Path::from(format!("{history}/{key}"));
+        duo.shared.put(&key, "x".into()).await.unwrap();
+    };
+    // Populate history without flooding the same S3 server that renews
+    // these live nodes' three-second leases. This tests restore, not load.
+    futures_util::StreamExt::for_each_concurrent(futures_util::stream::iter(keys), 8, put).await;
+    let ready = tokio::time::timeout(
+        Duration::from_secs(3),
+        get_raw(duo.b.addr, "/_wasmkeep/ready"),
+    )
+    .await
+    .expect("survivor readiness did not answer after history setup");
+    assert_eq!(
+        ready.0,
+        200,
+        "history setup left the survivor unready: {}; {}",
+        ready.1,
+        history_takeover_state(&duo).await
+    );
+    let before = log.len();
+    duo.kill_a().await;
+    let started = std::time::Instant::now();
+    loop {
+        let r = send(duo.b.addr, "POST", path, "").await;
+        if r.status == 200 {
+            assert_eq!(r.body.trim(), "6", "a write was lost or made twice");
+            break;
+        }
+        assert_eq!(r.status, 503, "{}", r.body);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "never taken; last response: {}; {}",
+            r.body,
+            history_takeover_state(&duo).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Of this history alone: a node lists the heartbeats and more meanwhile.
+    let requests = log.since(before);
+    let of_history = |r: &&listings::Logged| {
+        r.op == listings::Op::List && r.key.starts_with(&history.to_string())
+    };
+    let listings = requests.iter().filter(of_history).count();
+    // What the metric says beside the same listing page after page.
+    let started = std::time::Instant::now();
+    let keys = actor_keys(&duo.shared, "early").await.len();
+    let serial = started.elapsed();
+    let page = get_raw(duo.metrics, "/metrics").await.1;
+    let of_list = |l: &&str| l.contains("part=\"list\"") && !l.contains("_bucket");
+    let listing: Vec<_> = page.lines().filter(of_list).collect();
+    eprintln!("{keys} keys: {serial:?} page after page; {listing:?}");
+    let bounds = page.lines().filter(|l| l.contains("part=\"list\",le="));
+    eprintln!("{}", bounds.collect::<Vec<_>>().join("\n"));
+    eprintln!("{listings} listings of the history");
+    assert!(
+        listings > 5,
+        "{listings} listings of the history: not in parts"
+    );
+}
+
+/// Bounded evidence for a failed fixture or takeover, before cleanup
+/// removes the bucket state. Successful runs need no extra polling.
+async fn history_takeover_state(duo: &Duo) -> String {
+    let evidence = async {
+        let (ready, owner, metrics) = tokio::join!(
+            get_raw(duo.b.addr, "/_wasmkeep/ready"),
+            lease_holder_of(&duo.shared, "t", "early"),
+            get_raw(duo.metrics, "/metrics"),
+        );
+        let metrics: Vec<_> = metrics
+            .1
+            .lines()
+            .filter(|line| {
+                line.starts_with("wasmkeep_node_lease_failures_total")
+                    || line.starts_with("wasmkeep_restore_failures_total")
+                    || line.starts_with("wasmkeep_restore_part_seconds_sum")
+                    || line.starts_with("wasmkeep_takeover_seconds_count")
+            })
+            .collect();
+        format!(
+            "readiness {ready:?}; owner {owner:?}; {}",
+            metrics.join("; ")
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(3), evidence)
+        .await
+        .unwrap_or_else(|_| "takeover diagnostics timed out".into())
 }
 
 /// Objects written again under their keys since they were read early: the

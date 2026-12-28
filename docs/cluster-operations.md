@@ -557,7 +557,7 @@ finish:
 That is the actors' part of a stop: requests under way get up to 10 s
 before it, so allow [about 31 s](failover-and-scaling.md#a-node-that-stops-cleanly),
 and some callers may see their connection close instead of these answers.
-Do not kill the node: its actors then wait 15 to about 21 s for another
+Do not kill the node: its actors then wait 15 to about 16 s for another
 node, and [plain writes still uploading can be lost](failover-and-scaling.md#a-node-that-dies).
 
 A node with no other node to hand to (alone, or every other node draining) keeps serving its actors and reports `stuck`.

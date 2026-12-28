@@ -220,6 +220,7 @@ impl NodeProcess {
                         wasmkeep_cluster::node_lease::NewestReads::new()
                             .with_report(report_lease_read),
                     ),
+                    fence_turns: Mutex::default(),
                     instances: Mutex::default(),
                     rounds: wasmkeep_cluster::membership::SharedReads::new(),
                     round_joined: Arc::new(tokio::sync::Notify::new()),
@@ -350,6 +351,9 @@ pub(crate) struct Transport {
     /// lease reads). Every app's ownership records are judged against it,
     /// so a stale read is read again instead of freeing a record.
     pub(super) lease_reads: Arc<wasmkeep_cluster::node_lease::NewestReads>,
+    /// For each node that an app of this process looked to fence: the turn to do so,
+    /// and the lease (its instance and date) that one of them fenced last.
+    fence_turns: Mutex<std::collections::HashMap<String, FenceTurn>>,
     /// The instances each node id ran under in this process, one runtime
     /// after another ([`Transport::note_instance`]): a heartbeat of an
     /// earlier one is a stopped predecessor's, never a twin's.
@@ -475,7 +479,68 @@ pub(super) enum Heartbeats {
     Read(Vec<(String, HeartbeatRead)>),
 }
 
+/// See [`Transport::fence_turn`].
+type FenceTurn = Arc<tokio::sync::Mutex<Option<OwnFence>>>;
+
+/// A fence of this process that landed.
+#[derive(Debug, Clone)]
+pub(super) struct OwnFence {
+    instance: String,
+    written_at_ms: u64,
+    at: std::time::Instant,
+}
+
+impl OwnFence {
+    /// Now, of the lease that `instance` wrote at `written_at_ms`.
+    pub(super) fn landed(instance: String, written_at_ms: u64) -> Self {
+        Self {
+            instance,
+            written_at_ms,
+            at: std::time::Instant::now(),
+        }
+    }
+
+    /// Whether that lease needs no look now. Not for good: once an operator removed the
+    /// fence, a write of the dead process may land over the absence, late and a second time.
+    /// None is under way any more after [`UNRESOLVED_WAIT_MS`], so what lies there then is
+    /// to be fenced.
+    ///
+    /// [`UNRESOLVED_WAIT_MS`]: wasmkeep_cluster::node_lease::UNRESOLVED_WAIT_MS
+    pub(super) fn still_ends(&self, instance: &str, written_at_ms: u64) -> bool {
+        let known_for =
+            std::time::Duration::from_millis(wasmkeep_cluster::node_lease::UNRESOLVED_WAIT_MS);
+        self.instance == instance
+            && self.written_at_ms == written_at_ms
+            && self.at.elapsed() < known_for
+    }
+}
+
 impl Transport {
+    /// The turn to fence `node`, one for the apps of this process, with the lease that
+    /// one of them fenced last.
+    pub(super) fn fence_turn(&self, node: &str) -> FenceTurn {
+        let mut turns = self.fence_turns.lock().unwrap_or_else(|p| p.into_inner());
+        // Names that come once: those nobody uses go, when they are many.
+        if turns.len() >= 1_024 {
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        }
+        Arc::clone(turns.entry(node.to_owned()).or_default())
+    }
+
+    /// As if every fence of this process had landed `by` earlier.
+    #[cfg(test)]
+    pub(super) async fn age_fences(&self, by: std::time::Duration) {
+        let turns: Vec<FenceTurn> = {
+            let turns = self.fence_turns.lock().unwrap_or_else(|p| p.into_inner());
+            turns.values().cloned().collect()
+        };
+        for turn in turns {
+            if let Some(fence) = turn.lock().await.as_mut() {
+                fence.at -= by;
+            }
+        }
+    }
+
     /// When the process's next round of heartbeat reads is issued, if it
     /// is still to come.
     pub(super) fn next_round(&self) -> Option<tokio::time::Instant> {
@@ -864,6 +929,9 @@ impl Transport {
                 (cfg!(test) && *until == u64::MAX)
                     || (*until >= now && all.iter().any(|n| n.id == *id))
             });
+        }
+        if let Some(tls) = &self.tls {
+            tls.forget_gone(all);
         }
         if let Some(tls) = &self.tls
             && tls.refresh(nodes, horizon_ms)

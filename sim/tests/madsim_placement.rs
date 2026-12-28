@@ -485,6 +485,10 @@ impl Clock for SimClock {
     fn now_ms(&self) -> u64 {
         1_000_000 + u64::try_from(self.0.elapsed().as_millis()).unwrap()
     }
+
+    fn steady_ms(&self) -> u64 {
+        self.now_ms()
+    }
 }
 
 /// P2/P3 does not test real HTTP. This admission model covers the four rows

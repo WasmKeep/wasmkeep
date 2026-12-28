@@ -173,10 +173,7 @@ impl Cluster {
         move || {
             let margin = u64::try_from(cluster.lease_attempt.as_millis()).unwrap_or(u64::MAX);
             cluster.validity.valid_in(epoch)
-                && cluster
-                    .validity
-                    .until()
-                    .is_some_and(|until| now_ms().saturating_add(margin) < until)
+                && cluster.validity.left_ms() > margin
                 && cluster.app_refusal().is_none()
         }
     }

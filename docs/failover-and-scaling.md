@@ -70,8 +70,12 @@ nothing up. The actors it held in memory stay recorded as its own until
 another node fences it: a peer that has seen its heartbeat unchanged for
 6 s writes the fence once 15 s have passed since the dead node's last
 heartbeat (the 10 s lease plus a 5 s grace period). The actors are then
-free, **15 to about 21 s after the dead node's last heartbeat** with the
-default timings. The wait is what keeps one writer per actor: a node that
+free, **15 to about 16 s after the dead node's last heartbeat** with the
+default timings. The second is there so that not all nodes ask the bucket
+at once: up to 50 ms for each node of the cluster, a second at most. It takes
+5 to 8 s longer if the bucket does not answer the peer that fences, or if that
+peer had itself lost the bucket just before, and longer by as much as its clock
+is behind. The wait is what keeps one writer per actor: a node that
 is only slow, or cut off for a moment, must have stopped acting on its own
 before anyone else starts
 ([ADR 0020](adr/0020-one-lease-per-node.md)).

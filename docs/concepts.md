@@ -137,7 +137,8 @@ node's actors with `actors.call`:
   (`wasmkeep.ServeFront`), C (`wasmkeep_front.h`) and Zig (`wk.front`) build fronts,
   with helpers: `caller()` (the front, an actor, or outside; actors use it
   to answer their front only), `host()`, `scheme()` (from the first
-  `X-Forwarded-Proto`, only as good as the proxy that sets it) and
+  `X-Forwarded-Proto`, only as good as the proxy that sets it; on the node's own
+  [HTTPS port](deploy/https.md) the node sets it) and
   `unavailable(err)` (503 with `Retry-After: 1` for `failed` and
   `timeout`). [Which one to
   take](languages.md#which-language-for-a-front).
@@ -556,7 +557,7 @@ exactly one node at a time, recorded in the bucket and kept by that node's
 own lease; requests that reach another node are forwarded, and each actor's
 writes are replicated to the bucket after every event. A node that stops
 cleanly hands its actors over at once; if a node dies, they are free 15 to
-about 21 s after its last heartbeat and are then restored on another node, with
+about 16 s after its last heartbeat and are then restored on another node, with
 no acknowledged durable write lost. See
 [Running a cluster](cluster.md) for how it works,
 [When a node dies, and how it scales](failover-and-scaling.md) for what

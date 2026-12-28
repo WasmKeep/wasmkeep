@@ -1812,6 +1812,7 @@ mod tests {
             generation,
             version: Version(format!("held-{generation}")),
             previous: None,
+            died_at_ms: None,
             head: Default::default(),
         }
     }

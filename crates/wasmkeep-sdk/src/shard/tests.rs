@@ -2055,6 +2055,88 @@ fn repair_loop_on_a_clean_report() {
     ));
 }
 
+/// A target that has not heard the map can later set its old rows aside and
+/// block the source. The repair must not finish before that is in its report,
+/// even when no unrelated range makes the current report unclean.
+#[test]
+fn a_repair_continues_when_a_restored_target_cannot_resolve_its_range() {
+    let names = Names::new("kv", "m");
+    for (start, target, mixed) in [
+        ("8000000000000000", "8000000000000000-max:closed", false),
+        ("a000000000000000", "8000000000000000-max:closed", false),
+        (
+            "8000000000000000",
+            "8000000000000000-a000000000000000:aside,a000000000000000-max:closed",
+            true,
+        ),
+    ] {
+        let line = format!(
+            "1|0-8000000000000000:serving,{start}-max:closed/src:3:sealed:{start}-max:1;{target}|0-8000000000000000:0,8000000000000000-max:1|3:0:1/2"
+        );
+        let mut report = repair_report(&names, &line.split('|').collect::<Vec<_>>());
+        if mixed {
+            report.shards[0]
+                .as_mut()
+                .unwrap()
+                .change
+                .as_mut()
+                .unwrap()
+                .kind = "move".into();
+            report.lines = analyze(
+                &names,
+                report.highest,
+                &report.shards,
+                report.keeper.as_ref(),
+                report.map.as_ref(),
+            );
+            assert!(report.lines.contains(&Line::Blocked { shard: 1, op: 3 }));
+        }
+        assert_eq!(report.clean(), !mixed && start == "8000000000000000");
+        let mut io = FakeRepair {
+            reports: [report.clone(), report.clone()].into(),
+            applied: Vec::new(),
+            plan_error: None,
+        };
+        let repair::End::Again { after, waits } =
+            repair::run_on(&names, &mut io, &[], &[]).unwrap()
+        else {
+            panic!("repair finished before its target resolved the range");
+        };
+        assert!(!after.is_empty());
+        assert!(waits.contains("restored target"));
+        if mixed {
+            assert!(io.applied.is_empty());
+        } else {
+            assert_eq!(io.applied, ["raise op=3 shard=2"]);
+        }
+
+        // The next call can resume the same plan. Once inspection resolves
+        // the target's range, its blocking rows appear in the final report.
+        let mut resolved = report;
+        for range in &mut resolved.shards[1].as_mut().unwrap().ranges {
+            range.state = State::Aside;
+        }
+        resolved.lines = analyze(
+            &names,
+            resolved.highest,
+            &resolved.shards,
+            resolved.keeper.as_ref(),
+            resolved.map.as_ref(),
+        );
+        let mut io = FakeRepair {
+            reports: [resolved].into(),
+            applied: Vec::new(),
+            plan_error: None,
+        };
+        let repair::End::Done(report) = repair::run_on(&names, &mut io, &[], &after).unwrap()
+        else {
+            panic!("repair still waits after the target resolved its range");
+        };
+        assert!(report.lines.contains(&Line::Blocked { shard: 1, op: 3 }));
+        assert!(io.applied.is_empty());
+    }
+}
+
 #[test]
 fn a_repair_step_round_trips_through_its_call() {
     let steps = [

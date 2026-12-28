@@ -281,6 +281,10 @@ impl wasmkeep_cluster::lease::Clock for NodeClock {
     fn now_ms(&self) -> u64 {
         self.time.now().saturating_add_signed(self.skew_ms)
     }
+
+    fn steady_ms(&self) -> u64 {
+        self.now_ms() + wasmkeep_sim::driver::machine_start_ms()
+    }
 }
 
 /// The simulation's services for a node.

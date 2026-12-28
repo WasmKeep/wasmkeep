@@ -93,6 +93,10 @@ struct Scripted {
     /// The conditions of each GET received: `If-Match` and the version.
     asked: Mutex<Vec<(Option<String>, Option<String>)>>,
     listed: AtomicU32,
+    /// Each page of 1,000 keys of a listing takes this long.
+    page: Mutex<Option<Duration>>,
+    /// Listings after a key give the first two keys of each page in the wrong order.
+    unordered: std::sync::atomic::AtomicBool,
     /// With a node on the bucket: only requests whose key holds this are
     /// scripted and counted (an actor's history, not the node's own
     /// heartbeats and sweeps).
@@ -278,21 +282,46 @@ impl ObjectStore for Scripted {
             return self.inner.list(prefix);
         }
         self.listed.fetch_add(1, SeqCst);
+        let page = *self.page.lock().unwrap();
         let next = self.lists.lock().unwrap().pop_front();
         match next {
-            None => self.inner.list(prefix),
+            None => match page {
+                Some(page) => paged(self.inner.list(prefix), page, false),
+                None => self.inner.list(prefix),
+            },
             Some(List::Hang) => stream::pending().boxed(),
             Some(List::Fail) => stream::once(async { Err(reset()) }).boxed(),
-            Some(List::HangAfter(n)) => self
-                .inner
-                .list(prefix)
-                .take(n)
-                .chain(stream::pending())
-                .boxed(),
+            Some(List::HangAfter(n)) => {
+                let listing = self.inner.list(prefix).take(n);
+                let listing = match page {
+                    Some(page) => paged(listing.boxed(), page, false),
+                    None => listing.boxed(),
+                };
+                listing.chain(stream::pending()).boxed()
+            }
             Some(List::Foreign(meta)) => stream::once(async move { Ok(*meta) })
                 .chain(self.inner.list(prefix))
                 .boxed(),
         }
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&StorePath>,
+        offset: &StorePath,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let page = *self.page.lock().unwrap();
+        let unscripted = self.lists.lock().unwrap().is_empty();
+        if let (true, true, Some(page)) = (unscripted, self.scripted(prefix), page) {
+            self.listed.fetch_add(1, SeqCst);
+            let listing = self.inner.list_with_offset(prefix, offset);
+            return paged(listing, page, self.unordered.load(SeqCst));
+        }
+        let offset = offset.clone();
+        let after = move |meta: &object_store::Result<ObjectMeta>| {
+            std::future::ready(meta.as_ref().map_or(true, |m| m.location > offset))
+        };
+        self.list(prefix).filter(after).boxed()
     }
 
     async fn list_with_delimiter(
@@ -310,6 +339,23 @@ impl ObjectStore for Scripted {
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
+}
+
+/// `listing`, page after page, each asked for once the one before was read.
+fn paged(
+    listing: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    page: Duration,
+    unordered: bool,
+) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    let pages = listing.chunks(wasmkeep_cluster::listing::PAGE);
+    let answered = pages.then(move |mut keys| async move {
+        tokio::time::sleep(page).await;
+        if unordered && keys.len() > 1 {
+            keys.swap(0, 1);
+        }
+        stream::iter(keys)
+    });
+    answered.flatten().boxed()
 }
 
 /// A bucket with one object of `len` bytes at the returned location.
@@ -955,6 +1001,171 @@ async fn a_silent_listing_is_made_again_from_its_start() {
     assert_eq!((scripted.lists(), start.elapsed()), (3, READ_IDLE * 3));
 }
 
+/// An hour of an actor that writes much: 10,000 objects, its snapshots first.
+async fn long_history() -> (Arc<Scripted>, Arc<dyn ObjectStore>, &'static str) {
+    use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
+    let scripted = Scripted::new();
+    let prefix = "actors/t/c/a%2Fb/";
+    let id = |txid| SegmentId {
+        generation: 1,
+        txid,
+    };
+    let segments = (101..=9_946).map(|txid| {
+        segment_key(&Segment {
+            id: id(txid),
+            parent_generation: 1,
+        })
+    });
+    let snapshots = (1..=154).map(|n| snapshot_key(id(100 + n * 64 - 64)));
+    for key in segments.chain(snapshots) {
+        let at = StorePath::from(format!("{prefix}{key}"));
+        scripted.inner.put(&at, "x".into()).await.unwrap();
+    }
+    let store = scripted.store();
+    (scripted, store, prefix)
+}
+
+/// The listing of a long history for a restore is the serial one, key by key, in the
+/// time of two pages, not of ten; and many at once take no longer than one after the
+/// other's pages.
+#[tokio::test(start_paused = true)]
+async fn a_long_history_is_listed_side_by_side() {
+    use crate::replica::restore::{list_listed, list_to_restore};
+    const PAGE: Duration = Duration::from_millis(300);
+    let (scripted, store, prefix) = long_history().await;
+    *scripted.page.lock().unwrap() = Some(PAGE);
+    let start = tokio::time::Instant::now();
+    let serial = list_listed(&store, prefix, Some(READ_IDLE)).await.unwrap();
+    assert_eq!((serial.len(), start.elapsed()), (10_000, PAGE * 10));
+
+    let start = tokio::time::Instant::now();
+    scripted.next_lists([]);
+    let listed = list_to_restore(&store, prefix).await.unwrap();
+    assert!(listed == serial, "another listing");
+    assert_eq!(start.elapsed(), PAGE * 2);
+    assert_eq!(scripted.lists(), 11, "one more page than serially");
+
+    let start = tokio::time::Instant::now();
+    let many = (0..100).map(|_| list_to_restore(&store, prefix));
+    for listed in futures_util::future::join_all(many).await {
+        assert!(listed.unwrap() == serial);
+    }
+    let took = start.elapsed();
+    assert!(took <= PAGE * 11, "{took:?}");
+
+    // A range ends at the first key past its end: in a bucket that does not list in
+    // order that would lose some, so all is listed again, page after page.
+    scripted.unordered.store(true, SeqCst);
+    let listed = list_to_restore(&store, prefix).await.unwrap();
+    assert!(listed == serial, "{} of {}", listed.len(), serial.len());
+}
+
+/// Near the bucket, where a page takes no time worth saving, the listing goes on page
+/// after page: ranges would only ask a small store for more at once.
+#[tokio::test(start_paused = true)]
+async fn a_long_history_near_by_is_listed_page_after_page() {
+    use crate::replica::restore::list_to_restore;
+    let (scripted, store, prefix) = long_history().await;
+    for (page, lists, pages) in [(99, 1, 10), (100, 11, 2)] {
+        let page = Duration::from_millis(page);
+        *scripted.page.lock().unwrap() = Some(page);
+        scripted.next_lists([]);
+        let start = tokio::time::Instant::now();
+        let listed = list_to_restore(&store, prefix).await.unwrap();
+        assert_eq!(listed.len(), 10_000);
+        assert_eq!((scripted.lists(), start.elapsed()), (lists, page * pages));
+    }
+}
+
+/// The parts are an attempt. If one of them goes silent or is refused, as by a bucket that
+/// cannot answer so many requests at once, all is listed page after page, once: a restore
+/// waits for one silence more than it would have without them, and never fails by them.
+#[tokio::test(start_paused = true)]
+async fn parts_that_a_bucket_does_not_answer_cost_one_silence() {
+    use crate::replica::restore::{list_listed, list_to_restore};
+    const PAGE: Duration = Duration::from_millis(300);
+    let (scripted, store, prefix) = long_history().await;
+    let serial = list_listed(&store, prefix, None).await.unwrap();
+    *scripted.page.lock().unwrap() = Some(PAGE);
+    let all_silent = || (0..10).map(|_| List::Hang).collect::<Vec<_>>();
+    for (parts, waited) in [
+        (all_silent(), READ_IDLE),
+        (vec![List::Hang], READ_IDLE),
+        (vec![List::Fail], Duration::ZERO),
+    ] {
+        // Long after the one before: what is remembered of it is over.
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+        let start = tokio::time::Instant::now();
+        // The first page, then what becomes of the parts.
+        scripted.next_lists(std::iter::once(List::HangAfter(1_000)).chain(parts));
+        let listed = list_to_restore(&store, prefix).await.unwrap();
+        assert!(listed == serial);
+        assert_eq!(start.elapsed(), PAGE + waited + PAGE * 10);
+        // The first page, the parts, one listing. A refusal ends the attempt at once.
+        let parts = if waited.is_zero() { 1 } else { 10 };
+        assert_eq!(scripted.lists(), 1 + parts + 1);
+    }
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    // The listing page after page then has its own tries, and says how it ends.
+    scripted.next_lists(
+        [List::HangAfter(1_000)]
+            .into_iter()
+            .chain(all_silent())
+            .chain([List::Fail]),
+    );
+    let why = bucket_error(list_to_restore(&store, prefix).await);
+    assert!(why.contains("connection reset"), "{why}");
+}
+
+/// A bucket that did not answer parts is asked for none for a while: a hundred actors of a
+/// dead node do not each wait for it. Then it is tried again.
+#[tokio::test(start_paused = true)]
+async fn a_bucket_that_did_not_answer_parts_is_remembered() {
+    use crate::replica::restore::list_to_restore;
+    const PAGE: Duration = Duration::from_millis(300);
+    let (scripted, store, prefix) = long_history().await;
+    *scripted.page.lock().unwrap() = Some(PAGE);
+    scripted.next_lists(
+        [List::HangAfter(1_000)]
+            .into_iter()
+            .chain((0..10).map(|_| List::Hang)),
+    );
+    assert_eq!(list_to_restore(&store, prefix).await.unwrap().len(), 10_000);
+    for (later, lists, pages) in [(0, 1, 10), (240, 1, 10), (120, 11, 2)] {
+        tokio::time::sleep(Duration::from_secs(later)).await;
+        let start = tokio::time::Instant::now();
+        scripted.next_lists([]);
+        assert_eq!(list_to_restore(&store, prefix).await.unwrap().len(), 10_000);
+        assert_eq!(
+            (scripted.lists(), start.elapsed()),
+            (lists, PAGE * pages),
+            "{later}"
+        );
+    }
+}
+
+/// What is read before it is known who takes the actor is found in two requests,
+/// however long the history.
+#[tokio::test(start_paused = true)]
+async fn the_likely_part_of_a_long_history_is_listed_in_two_requests() {
+    use crate::replica::restore::{list_likely, list_listed};
+    use wasmkeep_cluster::replication::{Listing, plan_restore};
+    let (scripted, store, prefix) = long_history().await;
+    let plan = |listed: &[(String, ObjectMeta)]| {
+        plan_restore(&Listing::from_keys(listed.iter().map(|(k, _)| k.as_str()))).unwrap()
+    };
+    let whole = plan(&list_listed(&store, prefix, None).await.unwrap());
+    const PAGE: Duration = Duration::from_millis(300);
+    *scripted.page.lock().unwrap() = Some(PAGE);
+    scripted.next_lists([]);
+    let start = tokio::time::Instant::now();
+    let likely = list_likely(&store, prefix, 4_096).await.unwrap();
+    assert_eq!(plan(&likely), whole);
+    assert_eq!((scripted.lists(), start.elapsed()), (2, PAGE * 2));
+    assert!(likely.len() < 300, "{}", likely.len());
+    assert!(list_likely(&store, prefix, 100).await.is_err());
+}
+
 /// A listing without an idle limit (a collection pass's) waits as long as
 /// the bucket takes.
 #[tokio::test(start_paused = true)]
@@ -1352,21 +1563,23 @@ async fn an_actor_is_read_early_again_after_ten_minutes() {
     let bucket = Scripted::new();
     let early = crate::replica::EarlyReads::default();
     let address = wasmkeep_runtime::ActorAddress::new("default", "t", "x").unwrap();
+    // Two listings each time: the snapshots, and what follows the newest.
     let ask = async || {
         early.read(&address, &bucket.store(), "actors/t/x/".into());
         tokio::time::sleep(Duration::from_secs(1)).await;
         bucket.lists()
     };
-    assert_eq!(ask().await, 1);
-    tokio::time::sleep(Duration::from_secs(590)).await;
-    assert_eq!(ask().await, 1);
-    tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(ask().await, 2);
+    tokio::time::sleep(Duration::from_secs(590)).await;
+    assert_eq!(ask().await, 2);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(ask().await, 4);
 }
 
 /// What was read early keeps its room until it is applied, and the last segment,
 /// asked for first, is one of the reads ahead. And nothing is read early of an actor
-/// whose listing is too long.
+/// whose snapshots and last segments are too many to list; the rest of its history
+/// does not count.
 #[tokio::test]
 async fn a_restore_keeps_the_bounds_of_what_was_read_early() {
     use crate::cluster::LeaseHold;
@@ -1425,11 +1638,11 @@ async fn a_restore_keeps_the_bounds_of_what_was_read_early() {
         scripted.gets()
     };
 
-    // One object too many: nothing of it is read.
+    // One object too many of those listed: nothing of it is read.
     let real = listed().await;
     assert_eq!(real.len(), SEGMENTS + 1, "{real:?}");
-    let extra = |n: usize| StorePath::from(format!("{prefix}extra/{n}"));
-    let extras = ACTOR_OBJECTS + 1 - real.len();
+    let extra = |n: usize| StorePath::from(format!("{prefix}snapshot/extra-{n}"));
+    let extras = ACTOR_OBJECTS;
     for n in 0..extras {
         scripted.inner.put(&extra(n), "".into()).await.unwrap();
     }

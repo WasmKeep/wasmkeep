@@ -344,7 +344,7 @@ async fn a_connection_must_present_its_senders_own_pin() {
         TlsIdentity::generate("a", "a.test").unwrap(),
         TlsIdentity::generate("c", "c.test").unwrap(),
     );
-    let until = now_ms() + 60_000;
+    let until = now().plus(60_000);
     pins.replace([("a", &[ka.pin()][..], until), ("c", &[kc.pin()][..], until)]);
     let on_a = crate::http::ClusterPeer::for_test(ka.pin(), Arc::clone(&pins));
     assert!(sender_presented(&call("b", PATH, Some("a")), Some(&on_a)));
@@ -363,17 +363,17 @@ async fn a_connection_must_present_its_senders_own_pin() {
 fn a_lapsed_senders_answers_and_relays_stop_while_the_siblings_go_on() {
     let pins = Arc::new(PinSet::default());
     let k = TlsIdentity::generate("p", "p.test").unwrap();
-    let now = now_ms();
+    let now = now();
     pins.replace([
-        ("shop-1", &[k.pin()][..], now + 60_000),
-        ("blog-1", &[k.pin()][..], now + 60_000),
+        ("shop-1", &[k.pin()][..], now.plus(60_000)),
+        ("blog-1", &[k.pin()][..], now.plus(60_000)),
     ]);
     let conn = crate::http::ClusterPeer::for_test(k.pin(), Arc::clone(&pins));
     let (shop, blog) = (conn.sent_by(Some("shop-1")), conn.sent_by(Some("blog-1")));
     assert!(shop.is_live() && blog.is_live());
     pins.replace([
-        ("shop-1", &[k.pin()][..], now + 60_000),
-        ("blog-1", &[k.pin()][..], now.saturating_sub(1)),
+        ("shop-1", &[k.pin()][..], now.plus(60_000)),
+        ("blog-1", &[k.pin()][..], now.plus(0)),
     ]);
     assert!(shop.is_live(), "the healthy app's relay stays up");
     assert!(!blog.is_live(), "the lapsed app's relay is closed");

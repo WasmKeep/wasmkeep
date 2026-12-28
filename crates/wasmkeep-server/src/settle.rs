@@ -39,6 +39,8 @@ use object_store::{
 #[derive(Debug)]
 pub struct Settle {
     origin: tokio::time::Instant,
+    /// The dates of the bucket's answers, against this machine's steady clock.
+    dates: Mutex<wasmkeep_cluster::clock_check::Measured>,
     state: Mutex<State>,
 }
 
@@ -60,6 +62,7 @@ impl Settle {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             origin: tokio::time::Instant::now(),
+            dates: Mutex::default(),
             state: Mutex::new(State::default()),
         })
     }
@@ -111,6 +114,56 @@ impl Settle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .timed_out
+    }
+
+    /// How far this machine's clock is ahead of the bucket's (behind: negative), by the
+    /// dates of the last answers; `None` until there were enough.
+    #[must_use]
+    pub fn clock_offset_ms(&self, now: wasmkeep_cluster::lease::Now) -> Option<i64> {
+        let dates = self.dates.lock().unwrap_or_else(|p| p.into_inner());
+        dates.offset_ms(now)
+    }
+
+    /// Sends `request` through `client`, and notes what its answer says besides.
+    async fn send(
+        &self,
+        client: &HttpClient,
+        request: HttpRequest,
+    ) -> std::result::Result<HttpResponse, HttpError> {
+        let sent_ms = wasmkeep_cluster::lease::steady_ms();
+        let result = client.execute(request).await;
+        let date = result.as_ref().ok().and_then(|r| {
+            // One with an age was dated before, for somebody else.
+            if r.headers().contains_key(http::header::AGE) {
+                return None;
+            }
+            let date = r.headers().get(http::header::DATE)?.to_str().ok()?;
+            let since = httpdate::parse_http_date(date)
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH);
+            u64::try_from(since.ok()?.as_millis()).ok()
+        });
+        if let Some(date_ms) = date {
+            let got_ms = wasmkeep_cluster::lease::steady_ms();
+            let mut dates = self.dates.lock().unwrap_or_else(|p| p.into_inner());
+            dates.answered(sent_ms, got_ms, date_ms, 1_000);
+        }
+        self.saw(&result);
+        result
+    }
+
+    /// Enough answers of a bucket whose clock is `ahead_ms` ahead of the clock that this
+    /// machine really has.
+    #[cfg(test)]
+    pub(crate) fn dated(&self, ahead_ms: i64) {
+        let now = wasmkeep_cluster::lease::steady_ms();
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let wall = u64::try_from(since.unwrap_or_default().as_millis()).unwrap_or(0);
+        let date = wall.saturating_add_signed(ahead_ms);
+        let mut dates = self.dates.lock().unwrap_or_else(|p| p.into_inner());
+        for _ in 0..15 {
+            dates.answered(now, now, date, 0);
+        }
     }
 
     /// One request ends now without an answer.
@@ -506,17 +559,13 @@ impl HttpService for Observed {
     async fn call(&self, mut req: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
         use http::{Method, StatusCode};
         if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
-            let result = self.inner.execute(req).await;
-            self.settle.saw(&result);
-            return result;
+            return self.settle.send(&self.inner, req).await;
         }
         // Never a write, whoever says so.
         let deletes = *req.method() == Method::DELETE
             || (*req.method() == Method::POST && req.uri().query() == Some("delete"));
         if deletes && is_harmless_if_late() {
-            let result = self.inner.execute(req).await;
-            self.settle.saw(&result);
-            return result;
+            return self.settle.send(&self.inner, req).await;
         }
         // The completion of an upload, a copy and a DeleteObjects are answered with 200
         // before the bucket knows how they end: the body says so, and the store sends them
@@ -530,8 +579,7 @@ impl HttpService for Observed {
         let attempt = self.settle.begin();
         let doubt = req.extensions().get::<Doubt>().cloned();
         let doubt = doubt.or_else(|| asked.as_ref().map(|asked| asked.doubt.clone()));
-        let result = self.inner.execute(req).await;
-        self.settle.saw(&result);
+        let result = self.settle.send(&self.inner, req).await;
         if let Some(asked) = &asked {
             let status = result.as_ref().map_or(0, |r| r.status().as_u16());
             asked
@@ -753,6 +801,45 @@ mod tests {
             );
             assert_eq!(doubt.raised(), doubted);
         }
+    }
+
+    /// Every answer says what time the bucket has, a refusal too; not one without a date, nor
+    /// one that a cache kept.
+    #[tokio::test]
+    async fn the_buckets_dates_measure_this_machines_clock() {
+        #[derive(Debug)]
+        struct Dated(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl HttpService for Dated {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut answer = http::Response::builder().status(412);
+                let ahead = std::time::Duration::from_secs(if n % 3 == 1 { 3_600 } else { 20 });
+                if n % 3 != 2 {
+                    let date = httpdate::fmt_http_date(std::time::SystemTime::now() + ahead);
+                    answer = answer.header("date", date);
+                }
+                if n % 3 == 1 {
+                    answer = answer.header("age", "7");
+                }
+                let body = object_store::client::HttpResponseBody::from(Vec::new());
+                Ok(answer.body(body).unwrap())
+            }
+        }
+        let settle = Settle::new();
+        let service = Dated(std::sync::atomic::AtomicUsize::new(0));
+        let client = observe(HttpClient::new(service), Arc::clone(&settle));
+        for n in 0..43 {
+            assert_eq!(settle.clock_offset_ms(crate::cluster::now()), None, "{n}");
+            let method = ["GET", "PUT", "DELETE"][n % 3];
+            let request = http::Request::builder()
+                .method(method)
+                .uri("http://bucket/key");
+            let body = object_store::client::HttpRequestBody::from(Vec::new());
+            client.execute(request.body(body).unwrap()).await.unwrap();
+        }
+        let offset = settle.clock_offset_ms(crate::cluster::now()).unwrap();
+        assert!((offset + 20_000).abs() < 1_500, "{offset}");
     }
 
     #[tokio::test]
