@@ -550,11 +550,6 @@ impl SealedFile {
         &self.kind
     }
 
-    /// How long its object is.
-    pub(crate) fn object_len(&self) -> u64 {
-        object_len(self.size, self.header)
-    }
-
     /// The data key it is sealed under.
     pub(crate) fn number(&self) -> u64 {
         self.number

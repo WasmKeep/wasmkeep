@@ -189,7 +189,7 @@ where nobody asked:
 
 | The app | A file in the clear | A sealed one |
 | --- | --- | --- |
-| made no choice, or has its links lead to nodes only | is given, and nobody looks at how it begins | is given as the bytes that lie there |
+| made no choice | is given, and nobody looks at how it begins | is given as the bytes that lie there |
 | encrypts what it writes | is given | is opened |
 | takes sealed files only | **is refused** | is opened |
 
@@ -210,6 +210,8 @@ entries as it read their heads, at most as many at once.
 
 **A large file is never held.** An open answer has one chunk of it, and what the bucket sent
 beyond. Only `get`, which gives a guest all of a file of 16 MiB at most, has it whole.
+**What it costs:** one byte of a file reads its whole chunk, 64 KiB, and `HEAD` reads 1,024
+bytes. Every download goes through a node.
 
 **An answer begins once its first chunk was good,** so what is wrong there, in the header, or
 with the object's length is an error, or a 503 from a link. A later chunk that is bad breaks
@@ -224,9 +226,22 @@ both requests are made again before anybody says that a file was altered.
 
 **A file that does not open is an error with its name and why,** to the app and in the log.
 A listing that meets one fails and names it: left out, nobody would know that it is there.
+The text begins with ``the file `KEY` does not open``, and no key has a backtick in it. The
+app goes on with `after` that key, and `delete` removes the file without opening it. Not such an
+error is a data key that could not be asked for: that is the bucket's, to be tried again.
 
-**Links lead to nodes** from the step before the first sealed file on. A link to the bucket
-itself would give out the sealed bytes.
+**On a store that ignores the version asked for,** a part of a file in the clear is compared
+with what was looked at, by `ETag` and size. Else a sealed file that took its place would be
+given out as it lies there.
+
+**In the middle of a stream** a guest gets a failed operation from the stream itself. No SDK
+tries that again, nor `unavailable`: the app does, if it wants to.
+
+**Links lead to nodes.** A link to the bucket itself would give out the sealed bytes.
+
+**A deploy's static assets are not sealed.** They are public by their nature, lie under the
+deployed version and are nobody's upload. What a front keeps with `blobs` is a file like an
+actor's, and is.
 
 ## 6. What is still to be written here
 
