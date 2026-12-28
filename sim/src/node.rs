@@ -24,7 +24,8 @@ use wasmkeep_cluster::holds::{self, Parked, PendingEntry, Validity};
 use wasmkeep_cluster::lease::{Bucket, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::node_lease::{
     AcquireError, Fence, FenceWatch, Hold, NewestReads, NodeLease, NodeLeaseError, NodeLeaseObject,
-    NodeState, Owners, ReadEvent, ReadFault, Released, Renewals, fence, stopped_complete,
+    NodeState, Owners, ReadEvent, ReadFault, Released, Renewals, fence, fence_turn_ms,
+    stopped_complete,
 };
 
 use wasmkeep_cluster::membership::{Next, ReaderFault, SharedReads};
@@ -58,6 +59,9 @@ pub struct Breaks {
     /// writes (it reads again right before, after a pause, and replaces
     /// that version): a renewal landing in between is overwritten.
     pub unconditional_fence: bool,
+    /// The look at the moment a peer's lease and grace end fences it as it was last
+    /// read, without a new read: one that wrote since is fenced all the same.
+    pub look_without_reading: bool,
     /// The resolver releases what an unresolved acquire wrote even while a
     /// hold of the actor lives here.
     pub resolve_while_held: bool,
@@ -344,6 +348,17 @@ thread_local! {
     /// Fences written by any node in this simulation (a simulation runs on
     /// one thread): what [`take_fences`] returns.
     static FENCES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Of those, the ones written at the moment a lease and its grace ended, between
+    /// two rounds: what [`take_looks`] returns.
+    static LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The fences written between two rounds so far, and a reset.
+pub fn take_looks() -> u64 {
+    LOOKS.with(|f| f.replace(0))
 }
 
 /// The fences nodes wrote in this simulation so far, and a reset: for
@@ -1108,7 +1123,67 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                 self.clock.now_ms(),
                 renewed.is_err(),
             );
-            env.sleep_ms(next.saturating_sub(self.clock.now_ms())).await;
+            // Between two renewals: a peer whose lease and grace end is looked at then.
+            loop {
+                let now = self.clock.now_ms();
+                let ripe = self.watch.next_ripe_ms(now, |peer| self.turn_ms(peer));
+                let wake = ripe.map_or(next, |at| at.max(now + 1).min(next));
+                env.sleep_ms(wake.saturating_sub(now)).await;
+                if self.clock.now_ms() >= next {
+                    break;
+                }
+                self.fence_ripe_peers().await;
+            }
+        }
+    }
+
+    fn turn_ms(&self, peer: &str) -> u64 {
+        fence_turn_ms(&self.setup.id, peer, self.watch.watched())
+    }
+
+    /// The peers whose lease and grace ended since they were last read (the server's
+    /// `fences_ripe`), each fenced on the fence's own read.
+    async fn fence_ripe_peers(&mut self) {
+        let until = lock(&self.shared).validity.until_ms;
+        self.watch.own_lease(until, self.clock.now_ms());
+        let turns: HashMap<String, u64> = {
+            let peers = self.setup.peers.iter();
+            peers.map(|p| (p.clone(), self.turn_ms(p))).collect()
+        };
+        let turn = |peer: &str| turns.get(peer).copied().unwrap_or(0);
+        for (peer, instance, written_at_ms) in self.watch.take_ripe(self.clock.now_ms(), turn) {
+            let key = format!("{}{peer}", self.setup.nodes_prefix);
+            let now = self.clock.now_ms();
+            let room = lock(&self.shared).validity.until_ms;
+            if room.is_none_or(|u| u.saturating_sub(now) < self.setup.attempt_ms) {
+                continue;
+            }
+            let fenced = if self.setup.breaks.look_without_reading {
+                let seen = NodeLeaseObject {
+                    state: NodeState::Fenced,
+                    instance: Some(instance),
+                    written_at_ms,
+                };
+                let there = self.peers_bucket.get(&key).await.ok().flatten();
+                match there {
+                    Some((_, version)) => {
+                        let body = seen.encode();
+                        let written = self.peers_bucket.replace(&key, body, &version).await;
+                        written.is_ok()
+                    }
+                    None => false,
+                }
+            } else {
+                let config = &self.setup.config;
+                let bucket = &self.peers_bucket;
+                fence(bucket, &self.clock, config, &key, &instance, written_at_ms).await
+                    == Fence::Fenced
+            };
+            if fenced {
+                lock(&self.shared).fences += 1;
+                FENCES.with(|f| f.set(f.get() + 1));
+                LOOKS.with(|f| f.set(f.get() + 1));
+            }
         }
     }
 

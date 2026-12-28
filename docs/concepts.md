@@ -556,7 +556,7 @@ exactly one node at a time, recorded in the bucket and kept by that node's
 own lease; requests that reach another node are forwarded, and each actor's
 writes are replicated to the bucket after every event. A node that stops
 cleanly hands its actors over at once; if a node dies, they are free 15 to
-about 21 s after its last heartbeat and are then restored on another node, with
+about 16 s after its last heartbeat and are then restored on another node, with
 no acknowledged durable write lost. See
 [Running a cluster](cluster.md) for how it works,
 [When a node dies, and how it scales](failover-and-scaling.md) for what

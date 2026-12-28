@@ -7948,6 +7948,104 @@ async fn publish_tls(store: &SlowNodeReads, id: &str, at: u64, pin: u8) {
         .unwrap();
 }
 
+/// Two apps of one process that reads no heartbeats now (a 3 h ttl, as in the room test);
+/// `peers` wrote their leases last so long ago that these and the grace end a second from
+/// now. When each was fenced, after that end.
+async fn fenced_between_two_readings(
+    store: &Arc<SlowNodeReads>,
+    peers: &[String],
+) -> Vec<Duration> {
+    let lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    let ends = now_ms() + 1_000;
+    let written = ends - 10_805_000;
+    for id in peers {
+        let body = live_lease_body(id, "beef", written).into_bytes();
+        let key = StorePath::from(format!("nodes/{id}"));
+        store.inner.put(&key, body.into()).await.unwrap();
+    }
+    let process = super::process::NodeProcess::new();
+    let runtime = |id: &str, app| {
+        let store = Arc::clone(store) as Arc<dyn ObjectStore>;
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), store);
+        config.app = format!("t/{app}");
+        config.process = Some(Arc::clone(&process));
+        config.heartbeat = Duration::from_secs(3_600);
+        config.lease = lease;
+        let app = Cluster::new(&config, &StateRoot::new("", "t", app)).unwrap();
+        let far = Some(now_ms() + 10_000_000);
+        app.validity.set_until(far);
+        let mut watch = app.fence_watch.lock().unwrap();
+        watch.own_lease(far, written);
+        for id in peers {
+            watch.observe(id, "beef", written, written);
+        }
+        drop(watch);
+        app
+    };
+    let _apps = [runtime("a", "one"), runtime("s", "two")];
+    // What they read as they start is over: counted from just before the end on.
+    let start = Duration::from_millis((ends - 100).saturating_sub(now_ms()));
+    tokio::time::sleep(start).await;
+    store.gets_by_key.lock().unwrap().clear();
+    let peak = &store.node_gets_peak;
+    peak.store(0, std::sync::atomic::Ordering::SeqCst);
+    let mut fenced = vec![None; peers.len()];
+    while fenced.iter().any(Option::is_none) {
+        let after = Duration::from_millis(now_ms().saturating_sub(ends));
+        assert!(after < Duration::from_secs(20), "{fenced:?}");
+        for (id, fenced) in peers.iter().zip(&mut fenced) {
+            let key = StorePath::from(format!("nodes/{id}"));
+            let body = store.inner.get(&key).await.unwrap().bytes().await.unwrap();
+            if fenced.is_none() && String::from_utf8_lossy(&body).contains("\nfenced ") {
+                *fenced = Some(after);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The other app's turn too.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fenced.into_iter().flatten().collect()
+}
+
+/// A node that died is fenced when its lease and the grace are over, not at the next
+/// reading of the heartbeats, with one read of its lease for all apps of this node.
+#[tokio::test]
+async fn a_dead_node_is_fenced_when_its_time_is_over() {
+    let store = Arc::new(SlowNodeReads::default());
+    let after = fenced_between_two_readings(&store, &["b".to_owned()]).await[0];
+    eprintln!("fenced {after:?} after the end of its lease and the grace");
+    assert!(after > Duration::ZERO, "too early");
+    assert!(after < Duration::from_secs(3), "{after:?}");
+    let gets = store.gets_by_key.lock().unwrap().get("nodes/b").copied();
+    assert_eq!(gets, Some(1));
+}
+
+/// A hundred leases that end in one moment (a rack, or a bucket that was away): one
+/// read for each, over a second, and few at once.
+#[tokio::test]
+async fn a_hundred_deaths_at_once_cost_one_read_each_and_not_all_at_once() {
+    let store = Arc::new(SlowNodeReads::default());
+    store
+        .delay_ms
+        .store(20, std::sync::atomic::Ordering::SeqCst);
+    let rack: Vec<String> = (0..100).map(|n| format!("rack-{n}")).collect();
+    let mut after = fenced_between_two_readings(&store, &rack).await;
+    let gets = store.gets_by_key.lock().unwrap().clone();
+    let of_rack: Vec<u64> = rack
+        .iter()
+        .map(|id| gets.get(&format!("nodes/{id}")).copied().unwrap_or(0))
+        .collect();
+    assert_eq!(of_rack, vec![1; 100]);
+    after.sort();
+    assert!(after[0] > Duration::ZERO, "too early");
+    let spread = after[99] - after[0];
+    assert!(spread > Duration::from_millis(500), "{spread:?}");
+    let peak = store
+        .node_gets_peak
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(peak <= 16, "{peak} at once");
+}
+
 /// One peer's heartbeat read hangs: the round still ends within one read
 /// attempt, the other peer's newer heartbeat is applied, the hung one is
 /// kept as last read (trusted until its own horizon, no longer), and no

@@ -150,6 +150,8 @@ enum Variant {
     Correct,
     /// The fence overwrites the node lease without its condition.
     UnconditionalFence,
+    /// The look at the moment a lease and its grace end does not read the lease again.
+    LookWithoutReading,
     /// An acquisition writes the record's generation again.
     ReuseGeneration,
     /// A fenced node's records are free at once, without the time bound.
@@ -877,6 +879,7 @@ async fn run_node(
     let mut serial = 0u64;
     let breaks = Breaks {
         unconditional_fence: variant == Variant::UnconditionalFence,
+        look_without_reading: variant == Variant::LookWithoutReading,
         resolve_while_held: variant == Variant::ResolveWhileHeld,
         epoch_ignored: variant == Variant::EpochIgnored,
         pending_uncounted: false,
@@ -1633,7 +1636,7 @@ fn only_seed() -> Option<u64> {
 #[test]
 fn one_owner_and_one_generation_per_hold() {
     let (mut acquired, mut fences, mut clean_stops, mut deletions) = (0, 0, 0, 0);
-    let (mut twin, mut own_ended) = (0, 0);
+    let (mut twin, mut own_ended, mut looks) = (0, 0, 0);
     let mut reasons: HashMap<&'static str, u64> = HashMap::new();
     for seed in 0..seeds() {
         let o = simulate(seed, Variant::Correct, Duration::from_secs(30));
@@ -1651,6 +1654,7 @@ fn one_owner_and_one_generation_per_hold() {
         twin += o.twin_acquired;
         own_ended += o.own_ended;
         fences += o.fences;
+        looks += wasmkeep_sim::node::take_looks();
         clean_stops += o.clean_stops;
         deletions += o.deletions;
         for (r, n) in o.reasons {
@@ -1661,7 +1665,7 @@ fn one_owner_and_one_generation_per_hold() {
     // free rule allows, nodes fence, and nodes stop cleanly.
     eprintln!(
         "{} seeds: {acquired} acquisitions {reasons:?} ({twin} by n1's twin), \
-         {fences} fences by nodes, {clean_stops} clean stops, \
+         {fences} fences by nodes, {looks} of them between two rounds, {clean_stops} clean stops, \
          {deletions} objects deleted then fenced, \
          {own_ended} starts stopped over their own fence or release",
         seeds()
@@ -1673,6 +1677,7 @@ fn one_owner_and_one_generation_per_hold() {
         assert!(n >= floor, "{n} acquisitions after {r:?}, want {floor}");
     }
     assert!(fences >= floor, "{fences} fences, want {floor}");
+    assert!(looks >= floor, "{looks} between two rounds, want {floor}");
     assert!(
         clean_stops >= floor,
         "{clean_stops} clean stops, want {floor}"
@@ -1689,6 +1694,7 @@ fn one_owner_and_one_generation_per_hold() {
 fn each_broken_variant_is_caught() {
     for variant in [
         Variant::UnconditionalFence,
+        Variant::LookWithoutReading,
         Variant::ReuseGeneration,
         Variant::FreeOnFenceAtOnce,
         Variant::ResolveWhileHeld,
@@ -2083,6 +2089,11 @@ fn stale_peer_reads_with_a_hot_operator_never_free_a_held_record() {
 const KNOWN_STALE_PEERS: [u64; 1] = [34_915];
 
 /// The same, on the stale-reads variant (`StaleReads`): 37507.
+///
+/// Four of the first 300,000 seeds of `StaleReads` give two owners with the correct
+/// rules (62766, 227668, 277031 and 278069; the last three also before nodes looked
+/// between two rounds). In each the operator deletes a running process's live lease and
+/// n1's twin starts over the absence: the limit of leases deleted out of band.
 const KNOWN_STALE_READS: [u64; 1] = [37_507];
 
 /// Seeds where the hot operator deletes a running process's live lease,
@@ -2090,7 +2101,7 @@ const KNOWN_STALE_READS: [u64; 1] = [37_507];
 /// that delete (ADR 0020, amendment of 2026-11-28). Dated by the
 /// operator's clock when sent, it freed the record that process holds
 /// (two owners, #303); dated ahead, it frees nothing early.
-const KNOWN_LATE_FENCE: [u64; 2] = [87_854, 127_417];
+const KNOWN_LATE_FENCE: [u64; 3] = [201_015, 87_854, 127_417];
 
 /// A seed where the hot operator reaches a created fence deleted out of
 /// band before its date (ADR 0020, amendment of 2026-11-28): a delete the
@@ -2292,7 +2303,7 @@ const KNOWN_ABSENT: u64 = 73_281;
 
 /// A lease gone for the unpin window dropped from the newest reads (the
 /// rule of ADR 0020's amendment of 2026-11-27, never released) is caught,
-/// under the plain stale reads: on seed 10077
+/// under the plain stale reads: on seed 10077, before nodes looked between two rounds,
 /// n1 fenced n2's process, the operator's delete (its answer lost) landed,
 /// the key stayed absent past ttl plus grace and n1 dropped its entry; n2
 /// started again, created its lease and acquired; n1's next judging read
@@ -2310,10 +2321,11 @@ fn a_gone_lease_dropped_from_the_newest_reads_is_caught() {
 }
 
 /// A seed where [`Variant::StaleGoneDropped`] gives two owners.
-const KNOWN_GONE_DROPPED: u64 = 10_077;
+const KNOWN_GONE_DROPPED: u64 = 47_656;
 
 /// The unpin window counted across a gap with no reads is caught, under
-/// the plain stale reads, with no superseded instances kept: on seed 10239
+/// the plain stale reads, with no superseded instances kept: on seed 10239, before
+/// nodes looked between two rounds,
 /// n3 holds n1's `live` body of one instance and is served the `fenced`
 /// body of n1's earlier instance three times; it reads n1 no more for
 /// longer than ttl plus grace (its own renewals timing out); n1 restarts
@@ -2336,7 +2348,7 @@ fn an_unpin_across_a_gap_is_caught() {
 }
 
 /// A seed where [`Variant::StaleUnpinAcrossGap`] gives two owners.
-const KNOWN_UNPIN_ACROSS_GAP: u64 = 10_239;
+const KNOWN_UNPIN_ACROSS_GAP: u64 = 125_229;
 
 /// Sticky stale reads ([`StickyPins`]), plain and with the hot operator:
 /// with the correct rules, a replica that keeps serving a body of what
