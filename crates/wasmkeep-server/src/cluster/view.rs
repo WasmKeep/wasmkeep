@@ -1832,6 +1832,18 @@ impl Cluster {
             .iter()
             .filter_map(|n| Some((n.id.clone(), Peer::of(n, self.heartbeat_horizon_ms)?)))
             .collect();
+        #[cfg(test)]
+        {
+            let jobs = self
+                .scheduler_fixture_peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (id, peer) in &mut peers {
+                if jobs.contains(id) {
+                    peer.can_run_jobs = true;
+                }
+            }
+        }
         // A suspicion concerns the instance that failed: a node whose
         // heartbeat shows another one (it restarted) is chosen again at once
         // (ADR 0040, section 14, amendment of 2026-12-05).

@@ -647,6 +647,8 @@ pub(crate) struct Cluster {
     /// Live nodes by id, with their addresses; refreshed with every
     /// listing of the heartbeats.
     peers: RwLock<HashMap<String, Peer>>,
+    #[cfg(test)]
+    scheduler_fixture_peers: Mutex<std::collections::HashSet<String>>,
     /// The process's TLS identity, trust table, clients to other nodes
     /// and listing of `nodes/` (ADR 0038, section 2).
     transport: Arc<process::Transport>,
@@ -1369,6 +1371,8 @@ impl Cluster {
             judged: std::sync::Mutex::default(),
             membership,
             peers: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            scheduler_fixture_peers: Mutex::default(),
             heartbeat_horizon_ms: heartbeat_horizon_ms(config.heartbeat, &config.lease),
             place: config.placement,
             rebalance: config.placement && config.rebalance,
@@ -2813,6 +2817,30 @@ impl Cluster {
     /// ([`Self::reaches`]): the view keeps a silent node while no read lands.
     pub(crate) fn can_take(&self, id: &str) -> bool {
         id != self.node_id && self.eligible_peers().iter().any(|p| p == id) && self.reaches(id)
+    }
+
+    /// Add scheduler-capable node ids for isolated lifecycle fixtures.
+    /// The override is additive and simulates their scheduler advertisement.
+    /// This changes neither their live membership nor leases, and proves routing
+    /// under that simulated capability, not production scheduler readiness.
+    #[cfg(test)]
+    pub(crate) fn scheduler_peers_for_test(&self, ids: &[&str]) {
+        let ids: std::collections::HashSet<String> =
+            ids.iter().map(|id| (*id).to_owned()).collect();
+        self.scheduler_fixture_peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(ids.iter().cloned());
+        for (id, peer) in self
+            .peers
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
+            if ids.contains(id) {
+                peer.can_run_jobs = true;
+            }
+        }
     }
 
     /// Tests: `id` in the view, a live peer of this app, `serving`, that

@@ -812,3 +812,6 @@ mod admission;
 
 #[path = "scheduler_examples_tests.rs"]
 mod scheduler_examples;
+
+#[path = "scheduler_cluster_tests.rs"]
+mod clustered;
