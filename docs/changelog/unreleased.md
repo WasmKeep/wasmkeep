@@ -14,3 +14,7 @@
 ### Changed
 
 ### Fixed
+
+- The guide for [three nodes behind one DNS name with Caddy](../deploy/front-door.md#dns-round-robin-with-caddy)
+  said that each node gets a certificate of its own. That can fail, at the first one or weeks later at the
+  renewal. It says now what the three need: one shared place, the DNS challenge, or a certificate you bring.
