@@ -415,6 +415,9 @@ its first request.
 | `wasmkeep_records_removed_total{by}` | counter | Ownership records of ended actors removed with their last history ([ADR 0054](adr/0054-ownership-records-that-are-removed.md)), by who removed them: the removal `pass` of the collecting node, idle `expiry` when it visits a deleted actor, or a `finisher` of a removal another node left (its mark found stale). Rises by the actors that ended a day (`--ended-record-age-secs`) before. `wasmkeep cluster verify` notes a mark older than a removal takes. |
 | `wasmkeep_local_reclaimed_total`, `wasmkeep_local_reclaimed_bytes_total` | counter | Removed actors whose local files this node reclaimed, and the bytes they held ([ADR 0054](adr/0054-ownership-records-that-are-removed.md), amendment 25): every node sweeps its own databases of the app, 1,000 a pass every 10 minutes, and removes those of an actor it holds no longer whose record and history are gone from the bucket. Rises on the nodes that held actors before another node removed them, a day or so after they ended. Only copies this node wrote to this bucket root are reclaimed (a marker `.reclaim` in the app's folder of databases, and the object `apps/<tenant>/<app>/reclaim-root`). A file with no sidecar, one changed since its sidecar (writes never uploaded), a copy a restore set aside, a copy written before the node first ran 0.16.1 or to another bucket root, and a long name shortened with a hash are kept. |
 | `wasmkeep_local_copies{tenant,app}`, `wasmkeep_local_copies_bytes{tenant,app}` | gauge | Older databases that restores set aside on this node's disk, and the bytes they take, counted at the start and every hour. No node reads them again, and none goes by itself before its actor is deleted: [which may be removed](cluster.md#copies-a-restore-set-aside). Rising steadily: actors come back to this node long after they left it. |
+| `wasmkeep_https_connections_total{outcome}` | counter | Connections to the [HTTPS port](deploy/https.md), by how their handshake ended: `ok`, `failed`, `timed_out` (10 s), or `address_full`: closed before one, since the client's address holds as many as it may (`--max-connections-per-address`). |
+| `wasmkeep_https_certificate_end_seconds{name}` | gauge | When a certificate of the [HTTPS port](deploy/https.md) ends, in seconds since 1970, by the first name it is for. Alert at 14 days. |
+| `wasmkeep_https_certificate_refused{name}` | gauge | 1 while the certificate's files hold another that the node does not take; the log says why, and the one before is served. |
 | `wasmkeep_write_idle_cuts_total` | counter | Connections this process closed because the client took nothing of a waiting answer for the [write-idle limit](security.md) (60 s; 10 s on the metrics listener), on any of its ports. Clients that go away in the middle of a large answer count too. |
 | `wasmkeep_slow_routes_cut_total` | counter | Requests, calls, sockets and alarms that stopped waiting after 250 ms for the read that says which node holds their actor, because 512 on this node, or 64 for the same actor, already waited longer. Each then tries to take the actor here, which reads the record again: right, but slower, and never placed on a lighter node. Rising means a bucket that takes more than 250 ms to answer, under load. The 512 are for all the apps of the process, first come, first served. |
 | `wasmkeep_parked_wakes_total` | counter | Wakes of a parked room on this node, each an acquisition at a new generation (the record's read and write). |
@@ -904,6 +907,10 @@ the target list has no `up` sample.
   Give each cluster a distinct `cluster` target label if they share a job.
   A cluster that always had one node stays quiet, and so does a process
   with no node id.
+- `WasmKeepCertificateEnding` means a certificate of the [HTTPS port](deploy/https.md)
+  ends within 14 days and was not renewed.
+- `WasmKeepCertificateRefused` means a node has not taken a certificate's new files
+  for an hour. The one before is served to its end.
 - `WasmKeepPoolFull` means all connections in a binding's confirmed share
   were busy for five minutes. This requires `pool-total` and a positive share.
 

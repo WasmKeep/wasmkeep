@@ -1163,11 +1163,29 @@ fn a_file_names_the_https_port_and_its_certificates() {
     );
     assert_eq!(file.edge.tls_key, [Path::new("/k/a.key"); 2]);
     assert_eq!(file.edge.max_connections_per_address, 256);
+    let both = https.replace(
+        "[listen]",
+        "[listen]\nhttp = \"0.0.0.0:80\"\nacme-webroot = \"w\"\nhttps-public-port = 8443",
+    );
+    let file = parse(&format!("{both}\n{certificate}{apps}"), at()).unwrap();
+    assert_eq!(file.edge.http_listen, Some("0.0.0.0:80".parse().unwrap()));
+    assert_eq!(file.edge.https_public_port, Some(8_443));
+    let webroot = file.edge.acme_webroot.unwrap();
+    assert_eq!(webroot, Path::new("/etc/wasmkeep/w"));
     let limits = "[limits]\nmax-connections-per-address = 0\n";
     let file = parse(&format!("{text}\n{limits}"), at()).unwrap();
     assert_eq!(file.edge.max_connections_per_address, 0);
 
+    let listen = |key: &str| LISTEN.replace("[listen]", &format!("[listen]\n{key}"));
     for (text, why) in [
+        (
+            format!("{}\n{apps}", listen("http = \"0.0.0.0:80\"")),
+            "http needs https",
+        ),
+        (
+            format!("{}\n{apps}", listen("acme-webroot = \"w\"")),
+            "acme-webroot needs http",
+        ),
         (format!("{https}\n{apps}"), "needs a [[certificate]]"),
         (
             format!("{LISTEN}\n{certificate}{apps}"),

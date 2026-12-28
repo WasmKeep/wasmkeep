@@ -18,7 +18,7 @@ pub(crate) struct EdgeArgs {
     pub(crate) https_listen: Option<SocketAddr>,
 
     /// The certificate of --https-listen and those that signed it, PEM
-    /// (certbot's `fullchain.pem`). Read again every minute: a renewed one
+    /// (certbot's `fullchain.pem`). Looked at every 15 s: a renewed one
     /// is taken without a restart. Repeatable, each with its --tls-key; a
     /// client gets the one for the name it asks for, else the first.
     #[arg(long, value_name = "FILE", requires = "https_listen")]
@@ -30,8 +30,24 @@ pub(crate) struct EdgeArgs {
     #[arg(long, value_name = "FILE", requires = "tls_cert")]
     pub(crate) tls_key: Vec<PathBuf>,
 
-    /// Connections one client address may hold on --https-listen, beside its
-    /// open WebSockets; more are closed at once. An IPv6 network of 64 bits
+    /// Plain HTTP on this address too (e.g. `0.0.0.0:80`), which sends every
+    /// client on to --https-listen, for the names its certificates are for.
+    #[arg(long, value_name = "ADDR", requires = "https_listen")]
+    pub(crate) http_listen: Option<SocketAddr>,
+
+    /// The port that clients reach --https-listen at, where --http-listen
+    /// sends them on: only behind an address that maps ports, such as a
+    /// container's. By default the one of --https-listen.
+    #[arg(long, value_name = "PORT", requires = "http_listen", value_parser = clap::value_parser!(u16).range(1..))]
+    pub(crate) https_public_port: Option<u16>,
+
+    /// Answer a certificate authority's challenges on --http-listen from this
+    /// folder: the DIR of `certbot certonly --webroot -w DIR`.
+    #[arg(long, value_name = "DIR", requires = "http_listen")]
+    pub(crate) acme_webroot: Option<PathBuf>,
+
+    /// Connections one client address may hold on --https-listen and
+    /// --http-listen, beside its open WebSockets; more are closed at once. An IPv6 network of 64 bits
     /// is one client. 0: no limit.
     #[arg(long, value_name = "N", default_value_t = 256)]
     pub(crate) max_connections_per_address: usize,
@@ -60,12 +76,22 @@ pub(crate) fn bind(
     });
     let certificates = Certificates::load(files.collect(), hostnames)
         .map_err(|why| anyhow::anyhow!("--https-listen: {why}"))?;
-    let socket = wasmkeep_server::bind_port(addr).with_context(|| {
-        format!(
-            "binding {addr} for HTTPS (a port below 1024 needs CAP_NET_BIND_SERVICE: \
-             docs/deploy/single-node.md)"
-        )
-    })?;
-    edge.https = Some((socket, Arc::new(certificates)));
+    edge.https = Some((bound(addr)?, Arc::new(certificates)));
+    if let Some(addr) = args.http_listen {
+        edge.http = Some(wasmkeep_server::HttpPort {
+            socket: bound(addr)?,
+            acme_webroot: args.acme_webroot.clone(),
+            https_port: args.https_public_port,
+        });
+    }
     Ok(edge)
+}
+
+fn bound(addr: SocketAddr) -> anyhow::Result<tokio::net::TcpSocket> {
+    wasmkeep_server::bind_port(addr).with_context(|| {
+        format!(
+            "binding {addr} (a port below 1024 needs CAP_NET_BIND_SERVICE: \
+             docs/deploy/https.md)"
+        )
+    })
 }

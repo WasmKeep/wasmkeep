@@ -59,7 +59,9 @@ pub(crate) struct AppTable {
     /// section 8): a connection beyond an app's share is refused, never
     /// waited for.
     connections: Arc<crate::shares::Shares>,
-    members: Mutex<Vec<Option<crate::shares::Member>>>,
+    /// Those of the edge ports, apart: strangers there fill no app's part of the plain port.
+    edge_connections: Arc<crate::shares::Shares>,
+    members: Mutex<Vec<Option<[crate::shares::Member; 2]>>>,
 }
 
 /// The app a public connection belongs to (its first request's), with its
@@ -94,7 +96,13 @@ impl AppTable {
         &self,
         i: usize,
         connection: &ConnectionApp,
+        edge: bool,
     ) -> Result<(), Box<Response<HyperOutgoingBody>>> {
+        let connections = if edge {
+            &self.edge_connections
+        } else {
+            &self.connections
+        };
         let mut first = connection.0.lock().unwrap_or_else(|p| p.into_inner());
         match first.as_ref() {
             Some((app, _)) if *app != i => Err(Box::new(text_response(
@@ -105,7 +113,7 @@ impl AppTable {
             None => {
                 // Refused, never waited for: a connection is held long
                 // (ADR 0038, section 8).
-                let Some(place) = self.connections.try_acquire(&self.slots[i].name, 1) else {
+                let Some(place) = connections.try_acquire(&self.slots[i].name, 1) else {
                     let mut r = text_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "this app has all the connections it may hold now; retry\n",
@@ -141,10 +149,12 @@ impl AppTable {
                 failed_starts: AtomicU64::new(0),
             }));
         }
-        let connections = Arc::new(crate::shares::Shares::new(max_connections as u64));
+        let shares = |most: usize| Arc::new(crate::shares::Shares::new(most as u64));
+        let connections = shares(max_connections);
+        let edge_connections = shares(super::edge::places(max_connections.max(1)));
         let members = Mutex::new(
             apps.iter()
-                .map(|(name, _)| Some(connections.join(name)))
+                .map(|(name, _)| Some([connections.join(name), edge_connections.join(name)]))
                 .collect(),
         );
         Self {
@@ -152,6 +162,7 @@ impl AppTable {
             by_host,
             by_name,
             connections,
+            edge_connections,
             members,
         }
     }
@@ -205,6 +216,7 @@ impl AppTable {
         &self,
         mut req: Request<Incoming>,
         connection: &ConnectionApp,
+        edge: bool,
         sent: &mut super::ByteCounter,
     ) -> Response<HyperOutgoingBody> {
         strip_node_headers(req.headers_mut());
@@ -224,7 +236,7 @@ impl AppTable {
                 "unknown host\n",
             ));
         };
-        if let Err(refused) = self.admit_connection(i, connection) {
+        if let Err(refused) = self.admit_connection(i, connection, edge) {
             return *refused;
         }
         self.serve(i, req, sent).await
@@ -301,11 +313,12 @@ fn refusal(status: StatusCode) -> &'static str {
     }
 }
 
-/// Removes every `x-wasmkeep-*` request header.
+/// Removes every `x-wasmkeep-*` request header, and those that many a library takes for one:
+/// with `_` for `-`.
 pub(crate) fn strip_node_headers(headers: &mut hyper::HeaderMap) {
     let names: Vec<hyper::header::HeaderName> = headers
         .keys()
-        .filter(|n| n.as_str().starts_with("x-wasmkeep-"))
+        .filter(|n| n.as_str().replace('_', "-").starts_with("x-wasmkeep-"))
         .cloned()
         .collect();
     for n in names {
@@ -578,23 +591,23 @@ mod tests {
         let shop: Vec<ConnectionApp> = (0..4).map(|_| ConnectionApp::default()).collect();
         let taken = shop
             .iter()
-            .filter(|c| table.admit_connection(0, c).is_ok())
+            .filter(|c| table.admit_connection(0, c, false).is_ok())
             .count();
         assert_eq!(taken, 3);
         // A second request on an admitted connection takes nothing more.
-        assert!(table.admit_connection(0, &shop[0]).is_ok());
+        assert!(table.admit_connection(0, &shop[0], false).is_ok());
         // Another app's host on it: 421.
-        let r = table.admit_connection(1, &shop[0]).unwrap_err();
+        let r = table.admit_connection(1, &shop[0], false).unwrap_err();
         assert_eq!(r.status(), StatusCode::MISDIRECTED_REQUEST);
         // Blog gets its floor at once; the refusals are 503s.
         let blog = ConnectionApp::default();
-        assert!(table.admit_connection(1, &blog).is_ok());
+        assert!(table.admit_connection(1, &blog, false).is_ok());
         let more = ConnectionApp::default();
-        let r = table.admit_connection(1, &more).unwrap_err();
+        let r = table.admit_connection(1, &more, false).unwrap_err();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         // A closed connection gives its place back.
         drop(shop);
-        assert!(table.admit_connection(1, &more).is_ok());
+        assert!(table.admit_connection(1, &more, false).is_ok());
     }
 
     #[test]
@@ -609,14 +622,14 @@ mod tests {
         let held: Vec<ConnectionApp> = (0..4).map(|_| ConnectionApp::default()).collect();
         assert_eq!(
             held.iter()
-                .filter(|c| table.admit_connection(0, c).is_ok())
+                .filter(|c| table.admit_connection(0, c, false).is_ok())
                 .count(),
             3
         );
         table.release_app(1);
         let more = ConnectionApp::default();
         assert!(
-            table.admit_connection(0, &more).is_ok(),
+            table.admit_connection(0, &more, false).is_ok(),
             "blog's floor is free now"
         );
     }
@@ -632,6 +645,24 @@ mod tests {
         let mut forwarded = h;
         forwarded.insert(crate::cluster::ADMITTED, "v4 1 a b c".parse().unwrap());
         assert!(carries_proof(&forwarded));
+    }
+
+    /// Strangers on the HTTPS port fill what an app has there, and leave it its part of the
+    /// plain port, where its health is asked.
+    #[test]
+    fn a_full_edge_leaves_an_app_its_part_of_the_plain_port() {
+        let table = AppTable::new(&[("acme/shop".into(), vec!["shop.test".into()])], 20);
+        let mut held = Vec::new();
+        loop {
+            let connection = ConnectionApp::default();
+            if table.admit_connection(0, &connection, true).is_err() {
+                break;
+            }
+            held.push(connection);
+        }
+        assert_eq!(held.len(), 18, "of 20, some are kept for the plain port");
+        let plain = ConnectionApp::default();
+        assert!(table.admit_connection(0, &plain, false).is_ok());
     }
 
     #[test]

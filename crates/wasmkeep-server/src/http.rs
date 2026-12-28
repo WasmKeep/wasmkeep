@@ -256,7 +256,7 @@ impl App {
 pub(crate) mod apps;
 mod begun;
 mod edge;
-pub use edge::Edge;
+pub use edge::{Edge, HttpPort};
 #[cfg(test)]
 mod front_limits_tests;
 mod panicked;
@@ -371,6 +371,18 @@ pub(crate) fn client_head<B>(req: &Request<B>) -> (usize, usize) {
         .fold((line, 0), |(bytes, count), (n, v)| {
             (bytes + n.as_str().len() + v.len() + 4, count + 1)
         })
+}
+
+/// Whether that is over what a client may send; `said`: a node may have added to it where the
+/// client came from ([`edge::say_where_from`]).
+fn client_head_over<B>(req: &Request<B>, said: bool) -> bool {
+    let (bytes, count) = client_head(req);
+    let (more_bytes, more) = if said {
+        (edge::SAID_BYTES, edge::SAID_HEADERS)
+    } else {
+        (0, 0)
+    };
+    bytes > MAX_REQUEST_HEAD_BYTES + more_bytes || count > MAX_REQUEST_HEADERS + more
 }
 
 /// 431, and the connection closed: the client's part of a head was over
@@ -873,10 +885,20 @@ pub(crate) async fn serve_served(
     shutdown: impl Future<Output = ()>,
     limits: ServeLimits,
 ) -> Result<(), Error> {
-    let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
+    let most = limits.max_connections.max(1);
+    let all = Arc::new(tokio::sync::Semaphore::new(most));
+    let slots = edge::Slots {
+        all: Arc::clone(&all),
+        edge: None,
+    };
+    let edge_slots = edge::Slots {
+        all,
+        edge: Some(Arc::new(tokio::sync::Semaphore::new(edge::places(most)))),
+    };
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();
     let mut tls_connections = tokio::task::JoinSet::new();
+    let mut http_connections = tokio::task::JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
     let cluster_loop = cluster.map(|port| {
         tokio::spawn(serve_cluster_port(
@@ -894,13 +916,25 @@ pub(crate) async fn serve_served(
     let ports = async {
         let listener = listener.await?;
         let Some((socket, certificates)) = edge.https else {
-            return Ok((listener, None));
+            return Ok((listener, None, None));
         };
         let addresses = Arc::new(edge::Addresses::new(limits.connections_per_address));
         let https = crate::supervisor::listen(socket, crate::supervisor::Port::Https)?;
         let https = edge::Https::new(https, &certificates, addresses).map_err(Error::Https)?;
+        let http = match edge.http {
+            None => None,
+            Some(HttpPort {
+                socket,
+                acme_webroot,
+                https_port,
+            }) => {
+                let port = crate::supervisor::Port::Http;
+                let http = crate::supervisor::listen(socket, port)?;
+                Some(edge::Http::new(http, (acme_webroot, https_port), &https)?)
+            }
+        };
         followers.spawn(certificates.follow());
-        Ok((listener, Some(https)))
+        Ok((listener, Some(https), http))
     };
     let (ports, listening) = tokio::select! {
         ports = ports => match ports {
@@ -909,7 +943,7 @@ pub(crate) async fn serve_served(
         },
         () = &mut shutdown => (None, Ok(())),
     };
-    if let Some((listener, https)) = &ports {
+    if let Some((listener, https, http)) = &ports {
         let plain = edge::accept_on(
             listener,
             &slots,
@@ -927,12 +961,18 @@ pub(crate) async fn serve_served(
         let https = async {
             if let Some(https) = https {
                 https
-                    .serve(&slots, &mut tls_connections, &app, &limits, &stop_rx)
+                    .serve(&edge_slots, &mut tls_connections, &app, &limits, &stop_rx)
+                    .await;
+            }
+        };
+        let http = async {
+            if let Some(http) = http {
+                http.serve(&edge_slots, &mut http_connections, &app, &limits, &stop_rx)
                     .await;
             }
         };
         tokio::select! {
-            _ = async { tokio::join!(plain, https) } => {}
+            _ = async { tokio::join!(plain, https, http) } => {}
             () = &mut shutdown => {}
         }
     }
@@ -967,6 +1007,7 @@ pub(crate) async fn serve_served(
     let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
         while connections.join_next().await.is_some() {}
         while tls_connections.join_next().await.is_some() {}
+        while http_connections.join_next().await.is_some() {}
         if let Some(cluster_loop) = cluster_loop.as_mut() {
             let _ = cluster_loop.await;
         }
@@ -976,8 +1017,10 @@ pub(crate) async fn serve_served(
         crate::traces::warn!("shutdown grace period elapsed with connections still open");
         connections.abort_all();
         tls_connections.abort_all();
+        http_connections.abort_all();
         while connections.join_next().await.is_some() {}
         while tls_connections.join_next().await.is_some() {}
+        while http_connections.join_next().await.is_some() {}
         // Aborting the cluster task drops its connection set, which aborts
         // (and so closes) every connection still open on the cluster port.
         if let Some(cluster_loop) = cluster_loop {
@@ -1092,8 +1135,10 @@ pub(crate) enum Arrival {
     /// `--listen`: clients, often through a proxy, and other nodes where they may talk in
     /// plain HTTP.
     Plain,
-    /// The HTTPS port ([`Edge`]): clients alone.
-    Https,
+    /// The HTTPS port ([`Edge`]): clients alone, for the hosts of these certificates.
+    Https(Arc<crate::https::Certificates>),
+    /// Plain HTTP beside it: clients alone, sent on.
+    Http(Arc<edge::ToHttps>),
     /// The cluster port: this node.
     Cluster(ClusterPeer),
 }
@@ -1115,19 +1160,41 @@ async fn serve_connection<I>(
     // The app of the connection's first request, on the public port of a
     // process serving several (ADR 0038, section 6).
     let first: Arc<apps::ConnectionApp> = Arc::default();
-    let https = matches!(arrival, Arrival::Https);
-    let cluster = match arrival {
-        Arrival::Cluster(peer) => Some(peer),
-        Arrival::Plain | Arrival::Https => None,
-    };
+    let (mut cluster, mut to_https, mut https) = (None, None, None);
+    match arrival {
+        Arrival::Plain => {}
+        Arrival::Https(certificates) => https = Some(certificates),
+        Arrival::Http(to) => to_https = Some(to),
+        Arrival::Cluster(peer) => cluster = Some(peer),
+    }
+    let edge = https.is_some() || to_https.is_some();
     let service = service_fn(move |mut req: Request<Incoming>| {
         let (app, cluster, first) = (app.clone(), cluster.clone(), Arc::clone(&first));
+        let (to_https, https) = (to_https.clone(), https.clone());
         async move {
-            if https {
+            if let Some(to) = &to_https {
+                apps::strip_node_headers(req.headers_mut());
+                if let Some(answer) = to.answer(&req).await {
+                    return Ok(answer.map(|b| CountBody::new(b, None)));
+                }
+            }
+            if let Some(certificates) = &https {
                 // Nobody but a client is on this port: no header here is a node's.
                 apps::strip_node_headers(req.headers_mut());
+                let refused = if client_head_over(&req, false) {
+                    Some(head_too_large())
+                } else {
+                    edge::wrong_host(certificates, &req)
+                };
+                if let Some(refused) = refused {
+                    return Ok(refused.map(|b| CountBody::new(b, None)));
+                }
                 edge::say_where_from(req.headers_mut(), peer.ip());
             }
+            // On this node, or on the one that a hop came from.
+            let said = https.is_some()
+                || cluster.is_some()
+                || req.headers().contains_key(crate::cluster::FORWARDED);
             // Whose sampled flag is followed: a hop's from a node with
             // tracing on (ADR 0044, section 4), on this port a live peer's.
             let mut trace = crate::traces::request(&mut req, |req| match &cluster {
@@ -1141,15 +1208,14 @@ async fn serve_connection<I>(
                     .run(async move {
                         #[cfg(test)]
                         panicked::planted(&req);
-                        let (bytes, count) = client_head(&req);
-                        if bytes > MAX_REQUEST_HEAD_BYTES || count > MAX_REQUEST_HEADERS {
+                        if client_head_over(&req, said) {
                             return Ok(head_too_large());
                         }
                         req.extensions_mut().insert(PeerAddress(peer));
                         let Some(cluster) = cluster else {
                             let response = match &app {
                                 Served::One(app) => app.route(req, sent).await,
-                                Served::Table(t) => t.route_public(req, &first, sent).await,
+                                Served::Table(t) => t.route_public(req, &first, edge, sent).await,
                             };
                             return Ok::<_, std::convert::Infallible>(response);
                         };

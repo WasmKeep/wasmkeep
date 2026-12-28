@@ -413,7 +413,7 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(exprs.matches("- alert: ").count(), 21, "{exprs}");
+    assert_eq!(exprs.matches("- alert: ").count(), 23, "{exprs}");
     let cases = include_str!("../../../../deploy/prometheus/alerts.test.yml");
     for name in exprs
         .lines()

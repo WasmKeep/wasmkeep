@@ -164,12 +164,74 @@ pub fn check_connection_file(
 /// # Errors
 /// The file is not private: who can open it, and how to fix it.
 pub(crate) fn check_key_file(file: &std::fs::File, path: &Path) -> Result<(), String> {
-    match open_file(file, path, false)? {
-        None => Ok(()),
-        Some((who, fix)) => Err(format!(
-            "{}: {who}; it holds a private key: {fix}",
-            path.display()
-        )),
+    let shown = path.display();
+    if let Some((who, fix)) = open_file(file, path, false)? {
+        return Err(format!("{shown}: {who}; it holds a private key: {fix}"));
+    }
+    // A mounted key is root's. Another user's, that a group reads, is that user's to change.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
+        let (owner, euid) = (meta.uid(), rustix::process::geteuid().as_raw());
+        if keyed_by_another(meta.permissions().mode(), owner, euid) {
+            return Err(format!(
+                "{shown}: it is another user's ({owner}), and its group can read it; it holds a \
+                 private key: chown root {shown}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a key's file is one that a user who is neither root nor the server gives out.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn keyed_by_another(mode: u32, owner: u32, euid: u32) -> bool {
+    owner != 0 && owner != euid && mode & 0o040 != 0
+}
+
+/// Refuses a folder of a private key in which others than its owner may put a file: one that
+/// is root's or the server's, and that no other user, nor another group than the server's,
+/// can write in.
+///
+/// # Errors
+/// Who can, and how to fix it.
+pub(crate) fn check_key_folder(folder: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let shown = folder.display();
+        let meta = std::fs::metadata(folder).map_err(|e| format!("{shown}: {e}"))?;
+        let euid = rustix::process::geteuid().as_raw();
+        let egid = rustix::process::getegid().as_raw();
+        let mode = meta.permissions().mode();
+        if let Some(who) = folder_open_to(mode, (meta.uid(), meta.gid()), (euid, egid)) {
+            return Err(format!(
+                "{shown}: {who} (mode {:o}), so the private key in it can be exchanged: \
+                 chmod go-w {shown}, and make it root's or the server's",
+                mode & 0o1777
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
+    Ok(())
+}
+
+/// Who can put a file in the place of one in a folder of `mode` and `owner` (user and
+/// group), other than root and the server `is`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn folder_open_to(mode: u32, owner: (u32, u32), is: (u32, u32)) -> Option<&'static str> {
+    // In such a folder (`/tmp`) each may change only his own files.
+    let sticky = mode & 0o1000 != 0;
+    if owner.0 != 0 && owner.0 != is.0 {
+        Some("the folder is another user's")
+    } else if !sticky && mode & 0o002 != 0 {
+        Some("other users can write in the folder")
+    } else if !sticky && mode & 0o020 != 0 && owner.1 != is.1 && owner.1 != 0 {
+        Some("another group can write in the folder")
+    } else {
+        None
     }
 }
 
@@ -697,6 +759,34 @@ mod tests {
     /// Deployed configuration is plain by design (it goes to the bucket in
     /// the clear): its files are not checked.
     #[cfg(unix)]
+    /// Whose a private key and its folder may be, for a server of user 7 and group 8.
+    #[test]
+    fn a_key_and_its_folder_are_roots_or_the_servers() {
+        for (mode, owner, other) in [
+            (0o600, 7, false),
+            (0o640, 0, false),
+            (0o640, 9, true),
+            (0o600, 9, false), // which cannot be read
+        ] {
+            assert_eq!(keyed_by_another(mode, owner, 7), other, "{mode:o} {owner}");
+        }
+        for (mode, owner, fine) in [
+            (0o750, (0, 8), true),
+            (0o755, (0, 0), true),
+            (0o700, (7, 8), true),
+            (0o775, (7, 8), true),
+            (0o770, (0, 0), true),
+            (0o1777, (0, 0), true),
+            (0o777, (0, 0), false),
+            (0o775, (0, 5), false),
+            (0o755, (9, 9), false),
+            (0o1777, (9, 9), false),
+        ] {
+            let open = folder_open_to(mode, owner, (7, 8));
+            assert_eq!(open.is_none(), fine, "{mode:o} {owner:?}: {open:?}");
+        }
+    }
+
     #[test]
     fn config_files_may_be_shared() {
         use std::os::unix::fs::PermissionsExt;

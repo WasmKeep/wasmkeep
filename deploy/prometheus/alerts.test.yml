@@ -436,3 +436,36 @@ tests:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 37m
         exp_samples: []
+
+  - name: Certificates that end, or are not taken
+    interval: 30s
+    input_series:
+      # Time starts at 0: these end in 13 and in 15 days.
+      - series: wasmkeep_https_certificate_end_seconds{job="wasmkeep",instance="a",name="old.example"}
+        values: '1123200x160 9000000x160'
+      - series: wasmkeep_https_certificate_end_seconds{job="wasmkeep",instance="a",name="shop.example"}
+        values: '1296000x320'
+      - series: wasmkeep_https_certificate_refused{job="wasmkeep",instance="a",name="shop.example"}
+        values: '1x160 0x160'
+    alert_rule_test:
+      - alertname: WasmKeepCertificateEnding
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "a", "name": "old.example", "severity": "warning"}
+            exp_annotations:
+              summary: "The certificate of old.example on a ends within 14 days"
+              description: "It should have been renewed by now. Clients refuse it once it has ended. Look at the tool that renews it (certbot renew), and at the node's log if its files are new."
+      - alertname: WasmKeepCertificateRefused
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: WasmKeepCertificateRefused
+        eval_time: 70m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "a", "name": "shop.example", "severity": "warning"}
+            exp_annotations:
+              summary: "a does not take the new certificate of shop.example"
+              description: "The files hold another certificate or key than the one that is served, and the node does not take it. The one before is served to its end. The node's log says why."
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 90m
+        exp_samples: []
