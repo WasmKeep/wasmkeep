@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use wasmkeep_cluster::early_reads::{EarlyObjects, Shown};
 
 use super::restore::{
-    AbortOnDrop, RESTORE_READ_SLOTS, RESTORE_READS, ReadTime, early_get, list_at_most, plan_keys,
+    AbortOnDrop, RESTORE_READ_SLOTS, RESTORE_READS, ReadTime, early_get, list_likely, plan_keys,
 };
 use super::*;
 
@@ -24,9 +24,10 @@ use super::*;
 const NODE_KIB: usize = 64 << 10;
 /// What it keeps of one actor at most.
 const ACTOR_BYTES: u64 = 8 << 20;
-/// Most objects an actor's listing may show for any of them to be read: what a
-/// listing says is held in memory too, beside the room above, for [`AT_ONCE`]
-/// actors at a time.
+/// Most objects either of an actor's two listings may show for any of them to be
+/// read: what a listing says is held in memory too, beside the room above, for
+/// [`AT_ONCE`] actors at a time. About 2 MiB. They are its snapshots, and its
+/// segments since the newest: how long its history is kept does not count.
 pub(super) const ACTOR_OBJECTS: usize = 4_096;
 /// Early reads under way at once on the node: 1,600 small objects at 90 ms
 /// take 9 s, of the 15 s and more that a dead node's lease takes to run out.
@@ -190,7 +191,7 @@ async fn read(
         if full() {
             return Ok(());
         }
-        list_at_most(store, prefix, Some(READ_IDLE), Some(ACTOR_OBJECTS)).await?
+        list_likely(store, prefix, ACTOR_OBJECTS).await?
     };
     let keys: Vec<String> = listed.iter().map(|(k, _)| k.clone()).collect();
     let plan = plan_restore(&Listing::from_keys(keys.iter().map(String::as_str)))
