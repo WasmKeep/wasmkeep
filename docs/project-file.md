@@ -82,14 +82,16 @@ least one class.
 | `build` | optional | a command for the system shell (`sh -c`, `cmd.exe` on Windows), run in the file's directory before `component` is read |
 | `watch` | optional | files or directories of sources; `wasmkeep dev` runs `build` again when one changes (name sources, not what the build writes) |
 
-### `[jobs.<name>]` (preview only)
+### `[jobs.<name>]`
 
-**This version does not run scheduled jobs yet.** You can build the app
-and use `wasmkeep dev`. A project deploy prints the job plan and exits
-with an error before running builds or opening the bucket. It saves nothing.
-A rollback still reads only `[app]`.
+A project deploy previews the next run times before building, then publishes
+the jobs with their exact timezone rules. Scheduled jobs require a versioned
+app with an upgrade floor of at least 0.26 and job support on every live node.
+`wasmkeep dev` builds and serves the app but does not run its schedules.
+A rollback still reads only `[app]`. See [scheduled jobs](scheduled-jobs.md)
+for target handlers, delivery rules and operator commands.
 
-For example, to preview a weekday digest for an existing class named
+For example, to schedule a weekday digest for an existing class named
 `worker`, add this table.
 
 ```toml

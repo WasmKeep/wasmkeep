@@ -193,9 +193,8 @@ A pass takes one version and returns failures by name. Keep at most
 16 calls in flight. Give each 35 seconds. Start another as each
 finishes. There is no shared timer for these jobs.
 
-The isolated service can start one reconciliation task. Startup requests
-a complete pass; a successful deploy swap requests its new sequence.
-Production services still install no scheduler in this build.
+A versioned service starts one reconciliation task. Startup requests a
+complete pass; a successful deploy swap requests its new sequence.
 Keep at most one pass active per app on that node. Retry a
 failed pass from the current snapshot after one second. Double the
 wait up to one minute. A newer sequence supersedes pending work.
@@ -244,8 +243,8 @@ sequence and job. Retries keep that sequence; they never retarget a new deploy.
 Run requires `--request-id`; reuse it for an uncertain retry. Mutations record
 intent before publication. An ambiguous publication or answer records an
 unknown outcome; an accepted manual run records requested. `--json` returns
-the full response. This build still installs no production scheduler and does
-not advertise job support.
+the full response. Services without a prepared scheduler refuse job commands
+without claiming them on behalf of a capable node.
 
 Commands wait in that job's mailbox. A `show` or `pause` behind a
 25 second call can wait for its answer and commit. The 35 second
@@ -320,24 +319,19 @@ of a deleted app, as well as before ordinary publication.
 
 [ADR 0043](0043-rolling-upgrades.md) requires a floor of at least 0.26
 and the word `jobs` from every live node of the app. Only a node that
-runs jobs may say it. This build never does.
-
-This build can inspect and back up 11. It refuses to install it even
-with every node stopped. It refuses a deploy over it, a rollback from
-or to it, and a restore that would install or keep it. A node stops at
-startup. A follower keeps its previous version, reports unready and
-retries. A reader of 0.25 refuses the header itself.
+runs jobs may say it. Versioned services advertise it only after scheduler
+startup is ready. Unversioned services never advertise it. A reader of 0.25
+refuses the header itself. A node that cannot run a selected manifest stops at
+startup; a follower keeps its previous version, reports unready and retries.
 
 Startup keeps the selected `Current` paired with the loaded version. The
 loader retains its exact immutable manifest, including the embedded zone
-rules, without reading `current` again. The isolated scheduler service test
-uses that loaded snapshot and sequence for its first reconciliation pass.
-Production startup still uses the runnable-manifest gate and installs no
-scheduler.
+rules, without reading `current` again. The scheduler uses that loaded snapshot
+and sequence for its first reconciliation pass.
 
-The prepared startup path compiles the embedded platform component through
-the service's component cache before starting cluster membership. It installs
-the scheduler for every versioned app once enabled, including an initially
+Startup compiles the embedded platform component through the service's
+component cache before starting cluster membership. It installs the scheduler
+for every versioned app, including an initially
 empty job set. Unversioned services do not install it. Membership defaults to
 no job capability; a weak service callback supplies it only after linkage,
 assets and the reconciliation worker are prepared. Shutdown or a finished
@@ -360,5 +354,5 @@ the normal change/drain rules. At the same sequence, the row's digest must
 match the selected definition, continuity and exact zone bytes; otherwise
 restore refuses before mutation. The host's recorded deploy still supplies
 its separate lower bound even when the guest row has not caught up.
-Neither path lowers the row's required deploy sequence. Both still refuse to
-install runnable jobs in this build.
+Neither path lowers the row's required deploy sequence. Both retain the
+manifest support and upgrade-floor checks.

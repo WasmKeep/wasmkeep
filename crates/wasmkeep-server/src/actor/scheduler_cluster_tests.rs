@@ -1,6 +1,6 @@
 //! Real leases, reconciliation and HTTP delivery under simulated scheduler
-//! advertisement. Deployment tests install selected snapshots explicitly; the
-//! production bucket follower and public runnable-manifest gate stay disabled.
+//! advertisement. Deployment tests install selected snapshots explicitly;
+//! they do not exercise the bucket follower.
 use super::*;
 use crate::apps::{AppRef, DeployedVersion};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
@@ -57,8 +57,7 @@ impl Fixture {
             .put(&key("current"), "two 2 3\n".into())
             .await
             .unwrap();
-        assert!(app.deployed_version(selected.clone()).await.is_err());
-        let selected = app.scheduler_startup_for_test(selected).await.unwrap();
+        let selected = app.deployed_version(selected).await.unwrap();
         assert_eq!(selected.current.seq, 1);
         assert_eq!(selected.version.manifest.jobs["digest"].path, "/ok");
         Self {
@@ -74,7 +73,7 @@ impl Fixture {
             .await
             .unwrap();
         let selected = self.app.current().await.unwrap().unwrap();
-        self.app.scheduler_startup_for_test(selected).await.unwrap()
+        self.app.deployed_version(selected).await.unwrap()
     }
 
     async fn pair(&self) -> (Node, Node) {

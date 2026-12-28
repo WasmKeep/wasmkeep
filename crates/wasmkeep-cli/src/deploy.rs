@@ -416,15 +416,18 @@ pub(super) fn deploy(
             let app = project::app(p, args.app.as_ref())?;
             let root = std::path::Path::new("/usr/share/zoneinfo");
             let refusal = "This version does not run scheduled jobs yet.";
-            let schedules = project::jobs::resolve(p, root).context(refusal)?;
+            let schedules = project::jobs::resolve(p, root).context("resolving scheduled jobs")?;
             if !p.jobs.is_empty() {
-                // Preview and the eventual writer share these exact zone bytes.
-                // Keep the current refusal before builds or opening the bucket.
+                // The preview uses the exact rules selected for the writer.
+                // Validate before builds or bucket access.
                 let now = crate::restore_guard::now_ms();
-                for line in schedules.plan(now).context(refusal)? {
+                for line in schedules.plan(now).context("planning scheduled jobs")? {
                     println!("{line}");
                 }
-                anyhow::bail!("{refusal} Remove the jobs to deploy.");
+                anyhow::ensure!(
+                    wasmkeep_cluster::membership::RUNS_JOBS,
+                    "{refusal} Remove the jobs to deploy."
+                );
             }
             if !args.rollback {
                 if !args.no_build {

@@ -1636,11 +1636,11 @@ fn manifest_decoding_is_total_and_an_accepted_11_has_one_spelling() {
 }
 
 #[tokio::test]
-async fn even_an_offline_finalized_app_cannot_publish_or_restore_11() {
+async fn a_pre_jobs_floor_refuses_manifest_11_publish_and_restore() {
     use wasmkeep_cluster::app_format::floor::{self, Minor};
     let minor = Minor {
         major: 0,
-        minor: 26,
+        minor: 25,
     };
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(minor);
@@ -1653,7 +1653,7 @@ async fn even_an_offline_finalized_app_cannot_publish_or_restore_11() {
         .await
         .unwrap();
     let error = app.check_readers(&manifest).await.unwrap_err().to_string();
-    assert!(error.contains("nightly"), "{error}");
+    assert!(error.contains("wasmkeep-manifest 11"), "{error}");
     for begun in [true, false] {
         let manifests = [two_classes(), manifest.clone()];
         let error = app
@@ -1661,7 +1661,7 @@ async fn even_an_offline_finalized_app_cannot_publish_or_restore_11() {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("nightly"), "{error}");
+        assert!(error.contains("wasmkeep-manifest 11"), "{error}");
     }
 }
 
@@ -1680,7 +1680,7 @@ fn manifest_11_contract() {
 }
 
 #[test]
-fn jobs_word_matches_support() {
+fn generic_membership_does_not_advertise_jobs_without_a_prepared_service() {
     use wasmkeep_cluster::{membership::Membership, object_store::ObjectStoreBucket};
     let bucket = ObjectStoreBucket::new(
         Arc::new(object_store::memory::InMemory::new()),
@@ -1698,9 +1698,8 @@ fn jobs_word_matches_support() {
     let payload = String::from_utf8(m.lease_payload()).unwrap();
     let said = payload.split_whitespace().any(|word| word == "jobs");
     let manifest = Manifest::decode(ELEVEN.as_bytes()).unwrap();
-    assert_eq!(said, manifest.require_support().is_ok());
-    assert_eq!(said, wasmkeep_cluster::membership::RUNS_JOBS);
-    assert!(!said);
+    manifest.require_support().unwrap();
+    assert!(!said, "generic membership has no service readiness source");
 }
 
 #[tokio::test]
@@ -1731,7 +1730,7 @@ async fn tzif1_is_readable_but_cannot_start_or_deploy() {
             .to_string(),
     ] {
         assert!(
-            error.contains("job nightly") && error.contains("does not run scheduled jobs"),
+            error.contains("Etc/GMT+5") && error.contains("TZif version"),
             "{error}"
         );
     }
@@ -1963,10 +1962,15 @@ fn schedule_deploy_plan_reports_timezone_changes_and_removal() {
 }
 
 #[tokio::test]
-async fn schedule_deploy_disabled_writer_leaves_the_bucket_untouched() {
+async fn schedule_deploy_before_jobs_floor_leaves_the_bucket_untouched() {
     use futures_util::TryStreamExt;
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(store.clone(), "", "default", "shop");
+    let app = AppRef::new(store.clone(), "", "default", "shop").as_version(
+        wasmkeep_cluster::app_format::floor::Minor {
+            major: 0,
+            minor: 25,
+        },
+    );
     let manifest = Manifest::parse(ELEVEN).unwrap();
     let wasm = crate::guests::build_guest("tests/guests/job-target", "job_target");
     let changes = Changes {
@@ -1980,7 +1984,7 @@ async fn schedule_deploy_disabled_writer_leaves_the_bucket_untouched() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("does not run scheduled jobs"), "{error}");
+    assert!(error.contains("wasmkeep-manifest 11"), "{error}");
     let keys: Vec<_> = store.list(None).try_collect().await.unwrap();
     assert!(
         keys.is_empty(),

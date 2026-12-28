@@ -1,10 +1,8 @@
 # Scheduled jobs
 
-**Production scheduled jobs are not enabled in this build.** The project
-format, target examples and operator commands are prepared, but deployment
-still refuses a runnable job manifest. Startup integration, live deployment
-following and recovery checks must pass before that gate changes.
-The commands below describe the prepared interface; they do not enable it.
+Scheduled jobs call ordinary actors on a cron schedule. Deploy the project to a
+versioned app with an upgrade floor of at least 0.26 and job support on every
+live node. Local `wasmkeep dev` and unversioned services do not run schedules.
 
 ## Write an ordinary actor handler
 

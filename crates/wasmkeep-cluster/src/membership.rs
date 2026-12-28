@@ -25,7 +25,7 @@ use crate::witness::beat::{self, Says};
 
 /// Build activation gate for scheduled jobs (ADR 0062). Membership additionally
 /// needs the app service's readiness source; this constant alone advertises nothing.
-pub const RUNS_JOBS: bool = false;
+pub const RUNS_JOBS: bool = true;
 
 /// Listing heartbeats (and, in tests, writing them unconditionally).
 #[allow(async_fn_in_trait)]

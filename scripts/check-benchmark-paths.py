@@ -136,6 +136,8 @@ REVIEWED_PATHS = {
     "docs/kv-and-queues.md": {"/setup"},
     # The scheduled report handler's HTTP route, not a local directory.
     "docs/scheduled-jobs.md": {"/daily"},
+    # Historical scheduler protocol route in the ADR, not a local directory.
+    "docs/adr/0062-scheduled-jobs-in-a-version.md": {"/wasmkeep-jobs/v1/"},
     "docs/deploy/three-nodes.md": {"/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache"},
     "docs/deploy/front-door.md": {"/actor"},
     "docs/deploy/https.md": {

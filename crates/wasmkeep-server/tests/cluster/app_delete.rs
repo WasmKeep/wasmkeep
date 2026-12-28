@@ -79,6 +79,20 @@ pub(super) async fn app_node_adjusted(
     store: &Arc<dyn ObjectStore>,
     adjust: impl FnOnce(&mut wasmkeep_server::ClusterConfig),
 ) -> Result<(Node, tokio::task::JoinHandle<()>), DeployError> {
+    app_node_configured(id, data, store, |config| {
+        adjust(config.cluster.as_mut().unwrap());
+    })
+    .await
+}
+
+/// The same versioned startup, with a fixture adjustment before construction.
+/// In particular, a backup can prepare pending work with alarms disabled.
+pub(super) async fn app_node_configured(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> Result<(Node, tokio::task::JoinHandle<()>), DeployError> {
     let app = app_ref(store);
     app.prepare_local(&wasmkeep_server::local_app_dir(data, TENANT, APP))
         .await?;
@@ -90,15 +104,43 @@ pub(super) async fn app_node_adjusted(
     })
     .unwrap();
     let current = app.current().await?.expect("something is deployed");
-    let version = app.version(&current.version).await?;
+    let loaded = app.deployed_version(current).await?;
+    let snapshot = loaded.startup_snapshot();
+    let version = loaded.version;
+    let cache = wasmkeep_runtime::ComponentCache::new(
+        runtime.clone(),
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("components"),
+    )
+    .unwrap();
     let classes = version
         .classes
         .into_iter()
-        .map(|(name, bytes)| (name, runtime.compile(&bytes).unwrap(), bytes))
+        .map(|(name, bytes)| (name, cache.get_or_compile(&bytes).unwrap(), bytes))
         .collect();
     after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.access = version.access;
+    config.config = version.config;
+    config.requires = version.requires;
+    config.batched = version.batched;
+    config.peer_held = version.peer_held;
+    config.connections = version.connections;
+    config.placing = version.placing;
+    config.limits = version.limits;
+    config.assets = version.assets;
+    config.expire_after_idle = version
+        .expire
+        .into_iter()
+        .map(|(class, seconds)| (class, Duration::from_secs(seconds)))
+        .collect();
+    if let Some(front) = version.front {
+        config.front = Some(wasmkeep_server::DeployedFront {
+            component: cache.get_or_compile(&front.wasm).unwrap(),
+            config: front.config,
+            requires: front.requires,
+        });
+    }
+    config.component_cache = Some(cache);
     config.mailbox.idle_timeout = Duration::from_secs(30);
     config.blob_links.base = Some(format!("http://{addr}"));
     let mut cluster = super::cluster_config(id, advertised(addr), Arc::clone(store));
@@ -107,12 +149,13 @@ pub(super) async fn app_node_adjusted(
     cluster.failover_wait = Some(Duration::ZERO);
     cluster.app = format!("{TENANT}/{APP}");
     cluster.follows_app = true;
-    adjust(&mut cluster);
     config.cluster = Some(cluster);
+    adjust(&mut config);
     let cluster_port = cluster_listener(&mut config).await;
     let cluster_addr = listening_on(&cluster_port);
-    let service = ActorService::new(runtime, config, classes).unwrap();
-    service.set_deploy_seq(current.seq);
+    let service = ActorService::new_deployed(runtime, config, classes, snapshot)
+        .await
+        .unwrap();
     let follow = tokio::spawn(app.follow(service.clone(), Duration::from_millis(200)));
     let (stop, stopped) = oneshot::channel::<()>();
     let served = spawn_serve(listener, cluster_port, service.clone(), async {

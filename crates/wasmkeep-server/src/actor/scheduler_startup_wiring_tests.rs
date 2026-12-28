@@ -66,12 +66,11 @@ async fn startup_empty_version_installs_before_the_first_job_and_keeps_the_priva
         .as_ref()
         .unwrap()
         .path_for(super::super::scheduler::component_bytes());
-    let svc = ActorService::from_deployed(
+    let svc = ActorService::new_deployed(
         runtime.clone(),
         config,
         classes(&runtime, &loaded),
         loaded.startup_snapshot(),
-        true,
     )
     .await
     .unwrap();
@@ -123,7 +122,7 @@ async fn startup_empty_version_installs_before_the_first_job_and_keeps_the_priva
 }
 
 #[tokio::test]
-async fn startup_disabled_and_unversioned_services_never_install_or_advertise_jobs() {
+async fn versioned_startup_installs_jobs_but_unversioned_service_does_not() {
     let loaded = empty_deployment(Arc::new(object_store::memory::InMemory::new())).await;
     let runtime = crate::test_runtime();
     let dir = tempfile::tempdir().unwrap();
@@ -139,23 +138,24 @@ async fn startup_disabled_and_unversioned_services_never_install_or_advertise_jo
             .await
             .unwrap();
     assert_eq!(svc.deploy_seq(), 7);
-    assert!(svc.inner.scheduler.is_none());
-    assert!(svc.inner.scheduler_reconcile.is_none());
-    assert!(
-        !cache_path.exists(),
-        "a disabled build does not compile the scheduler"
-    );
-    assert!(!super::super::scheduler::jobs_source(Arc::downgrade(
+    assert!(svc.inner.scheduler.is_some());
+    assert!(svc.inner.scheduler_reconcile.is_some());
+    assert!(cache_path.is_file());
+    assert!(super::super::scheduler::jobs_source(Arc::downgrade(
         &svc.inner
     ))());
     svc.shutdown(Duration::from_secs(3)).await;
     let unversioned = tempfile::tempdir().unwrap();
-    let svc = ActorService::new(
-        runtime.clone(),
-        cached_config(unversioned.path(), &runtime),
-        vec![],
-    )
-    .unwrap();
+    let config = cached_config(unversioned.path(), &runtime);
+    let cache_path = config
+        .component_cache
+        .as_ref()
+        .unwrap()
+        .path_for(super::super::scheduler::component_bytes());
+    let svc = ActorService::new(runtime.clone(), config, vec![]).unwrap();
+    assert!(svc.inner.scheduler.is_none());
+    assert!(svc.inner.scheduler_reconcile.is_none());
+    assert!(!cache_path.exists());
     assert!(!super::super::scheduler::jobs_source(Arc::downgrade(
         &svc.inner
     ))());
@@ -188,15 +188,10 @@ async fn startup_job_capability_reaches_real_leases_only_for_a_prepared_service(
     let dir = tempfile::tempdir().unwrap();
     let mut config = cached_config(dir.path(), &runtime);
     config.cluster = Some(node(store.clone(), "ready"));
-    let svc = ActorService::from_deployed(
-        runtime.clone(),
-        config,
-        vec![],
-        loaded.startup_snapshot(),
-        true,
-    )
-    .await
-    .unwrap();
+    let svc =
+        ActorService::new_deployed(runtime.clone(), config, vec![], loaded.startup_snapshot())
+            .await
+            .unwrap();
     svc.node_id_checked().await.unwrap();
     let key = svc.inner.cluster.as_ref().unwrap().node_key();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -235,27 +230,16 @@ async fn startup_scheduler_preparation_failure_writes_no_node_lease() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = ActorConfig::new(dir.path());
     config.cluster = Some(node(store.clone(), "missing-cache"));
-    let result = ActorService::from_deployed(
-        runtime.clone(),
-        config,
-        vec![],
-        loaded.startup_snapshot(),
-        true,
-    )
-    .await;
+    let result =
+        ActorService::new_deployed(runtime.clone(), config, vec![], loaded.startup_snapshot())
+            .await;
     assert!(matches!(result, Err(Error::Config(ref why)) if why.contains("component cache")));
     let mut config = cached_config(dir.path(), &runtime);
     config.cluster = Some(node(store.clone(), "bad-class"));
     let mut bad_classes = classes(&runtime, &loaded);
     bad_classes[0].0 = "_invalid".into();
-    let result = ActorService::from_deployed(
-        runtime,
-        config,
-        bad_classes,
-        loaded.startup_snapshot(),
-        true,
-    )
-    .await;
+    let result =
+        ActorService::new_deployed(runtime, config, bad_classes, loaded.startup_snapshot()).await;
     assert!(matches!(result, Err(Error::InvalidClass(_, _))));
     let after: Vec<_> = store.list(None).try_collect().await.unwrap();
     assert_eq!(

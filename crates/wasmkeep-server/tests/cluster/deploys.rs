@@ -2173,7 +2173,7 @@ mod changes_recorded {
     }
 
     #[tokio::test]
-    async fn unsupported_schedules_refuse_recreation_before_any_bucket_mutation() {
+    async fn scheduled_recreation_below_jobs_floor_refuses_before_any_bucket_mutation() {
         use wasmkeep_cluster::app_format::floor;
         use wasmkeep_server::apps::{
             Changes,
@@ -2184,14 +2184,18 @@ mod changes_recorded {
             old_tombstone: true,
             ..Default::default()
         });
-        let app = AppRef::new(bucket.clone(), "", "default", "shop");
+        let minor = floor::Minor {
+            major: 0,
+            minor: 25,
+        };
+        let app = AppRef::new(bucket.clone(), "", "default", "shop").as_version(minor);
         app.write_tombstone("scheduled-recreate").await.unwrap();
-        // Admit this writer's recreation. The later manifest gate may still
-        // reject format 11, but every refusal must leave the tombstone intact.
+        // This writer may recreate the name, but its real floor cannot admit
+        // manifest 11. Refusal must precede the tombstone and intent writes.
         bucket
             .put(
                 &"formats/default/shop/floor".into(),
-                floor::encode(wasmkeep_cluster::upgrade::this_minor().unwrap()).into(),
+                floor::encode(minor).into(),
             )
             .await
             .unwrap();
@@ -2258,7 +2262,7 @@ mod changes_recorded {
             before,
             "refusal must precede every object creation, rewrite and deletion"
         );
-        assert!(error.contains("does not run scheduled jobs"), "{error}");
+        assert!(error.contains("wasmkeep-manifest 11"), "{error}");
     }
 
     #[tokio::test]
@@ -2590,9 +2594,9 @@ mod changes_recorded {
 }
 
 // Install a complete, runnable counter under a newer manifest, without using
-// a publisher. Neither missing code nor the floor may explain the refusal.
+// a publisher. Its unsupported timeout must fail before startup or publication.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_without_jobs_refuses_manifest_11_at_start_and_while_following() {
+async fn unsupported_job_timeout_is_refused_at_start_while_following_and_on_rollback() {
     use object_store::ObjectStoreExt as _;
     use wasmkeep_cluster::app_format::floor::{self, Minor};
 
@@ -2617,6 +2621,7 @@ async fn a_node_without_jobs_refuses_manifest_11_at_start_and_while_following() 
     assert_eq!(service.not_ready(), None);
     let fixture = include_str!("../../../../scripts/mixed-version/manifest-11");
     let body = fixture
+        .replace("12 25", "12 26")
         .replace(&sha256_hex(b"\0asm\r\0\x01\0"), &sha256_hex(&wasm))
         .replace(
             "class counter",
@@ -2636,7 +2641,10 @@ async fn a_node_without_jobs_refuses_manifest_11_at_start_and_while_following() 
     put("current", b"v2 2 3\n".to_vec()).await;
     let current = app.current().await.unwrap().unwrap();
     let error = app.version(&current.version).await.unwrap_err().to_string();
-    assert!(error.contains("nightly"), "{error}");
+    assert!(
+        error.contains("nightly") && error.contains("timeout_seconds"),
+        "{error}"
+    );
     app.announce_change().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while service.not_ready() != Some("cannot apply the deployed version") {
@@ -2652,12 +2660,18 @@ async fn a_node_without_jobs_refuses_manifest_11_at_start_and_while_following() 
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("nightly"), "{error}");
+    assert!(
+        error.contains("nightly") && error.contains("timeout_seconds"),
+        "{error}"
+    );
     let error = app.rollback(true).await.unwrap_err().to_string();
-    assert!(error.contains("nightly"), "{error}");
+    assert!(
+        error.contains("nightly") && error.contains("timeout_seconds"),
+        "{error}"
+    );
     assert_eq!(app.current().await.unwrap(), Some(current));
 
-    // A rollback to 11 also stops, even on a finalized, empty cluster.
+    // A rollback to the unsupported job also stops on a finalized, empty cluster.
     drop(_node);
     after_stopped(dir.path()).await;
     let minor = Minor {
@@ -2689,6 +2703,9 @@ async fn a_node_without_jobs_refuses_manifest_11_at_start_and_while_following() 
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("nightly"), "{error}");
+    assert!(
+        error.contains("nightly") && error.contains("timeout_seconds"),
+        "{error}"
+    );
     assert_eq!(app.current().await.unwrap().unwrap().version, "v3");
 }

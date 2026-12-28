@@ -245,7 +245,7 @@ async fn reconciliation_replays_partial_startup_and_follows_a_newer_version() {
 }
 
 #[tokio::test]
-async fn startup_uses_the_loaded_job_snapshot_while_public_jobs_stay_disabled() {
+async fn startup_uses_the_publicly_loaded_selected_job_snapshot() {
     use object_store::{ObjectStoreExt, path::Path};
     use sha2::{Digest, Sha256};
     let store = Arc::new(object_store::memory::InMemory::new());
@@ -294,14 +294,7 @@ async fn startup_uses_the_loaded_job_snapshot_while_public_jobs_stay_disabled() 
         .put(&key("current"), "two 8 3\n".into())
         .await
         .unwrap();
-    let why = app
-        .deployed_version(selected.clone())
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(why.contains("does not run scheduled jobs"), "{why}");
-    assert!(app.runnable_manifest("one").await.is_err());
-    let loaded = app.scheduler_startup_for_test(selected).await.unwrap();
+    let loaded = app.deployed_version(selected).await.unwrap();
     assert_eq!(loaded.current.seq, 7);
     assert_eq!(*loaded.version.manifest, manifest);
     assert_eq!(&*loaded.version.manifest.zones["Test/Fixed"], &zone);
@@ -323,7 +316,7 @@ async fn startup_uses_the_loaded_job_snapshot_while_public_jobs_stay_disabled() 
     config.access = loaded.version.access;
     config.deploy_seq = 999; // The selected immutable pointer is authoritative.
     config.component_cache = Some(cache);
-    let svc = ActorService::from_deployed(runtime, config, classes, snapshot, true)
+    let svc = ActorService::new_deployed(runtime, config, classes, snapshot)
         .await
         .unwrap();
     assert!(

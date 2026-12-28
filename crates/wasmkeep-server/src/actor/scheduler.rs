@@ -1,4 +1,4 @@
-//! The deploy follower owns the snapshot. Production installation remains gated.
+//! The deploy follower owns the selected scheduler snapshot.
 use super::*;
 use wasmkeep_sdk::jobs::{self, SCHEDULER_CLASS};
 
@@ -6,7 +6,7 @@ mod admission;
 mod artifact;
 mod reconcile;
 pub(super) use reconcile::Reconciler;
-// The bucket adapter uses this entry point; production still installs no scheduler.
+// The bucket adapter uses this entry point.
 mod operator;
 pub(in crate::actor) use operator::Operation;
 
@@ -79,8 +79,7 @@ impl ServiceInner {
     }
 }
 
-// Production services still install no scheduler. The isolated service
-// can opt into reconciliation through the same bounded command pass.
+// Versioned services reconcile through the same bounded command pass.
 mod commands {
     use super::*;
     use futures_util::{StreamExt, stream};

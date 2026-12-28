@@ -852,8 +852,12 @@ impl AppRef {
                 self.name()
             )));
         }
-        if !unchanged && !recreate {
-            self.check_readers(&manifest).await?;
+        if !unchanged {
+            if recreate {
+                self.check_recreated_readers(&manifest).await?;
+            } else {
+                self.check_readers(&manifest).await?;
+            }
             self.check_imports(&imports, &kept).await?;
         }
         if !unchanged && !plan(&diff) {

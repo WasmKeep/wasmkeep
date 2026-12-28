@@ -56,7 +56,7 @@ mod s3;
 /// The same bucket on either side of the format change. Leave the component
 /// out on purpose. Only a node that took the manifest will ask for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn serve_stops_at_manifest_11_before_asking_for_code() {
+async fn serve_validates_manifest_semantics_before_asking_for_code() {
     use object_store::ObjectStoreExt as _;
     use wasmkeep_cluster::app_format::floor;
 
@@ -74,10 +74,10 @@ async fn serve_stops_at_manifest_11_before_asking_for_code() {
     let eleven = include_str!("../../../scripts/mixed-version/manifest-11");
     for (text, reason) in [
         (ten, "v1/counter.wasm"),
-        (eleven, "job nightly"),
+        (eleven, "v1/counter.wasm"),
         (
             include_str!("../../../scripts/mixed-version/manifest-11-tzif1"),
-            "does not run scheduled jobs",
+            "TZif version",
         ),
         ("wasmkeep-manifest 99\n", "unreadable v1/manifest"),
     ] {

@@ -25,9 +25,8 @@ impl ActorService {
     /// stay paired while the embedded platform component compiles through the
     /// configured cache. Unversioned services use [`Self::new`].
     ///
-    /// Scheduler installation remains disabled until this build's activation
-    /// gate opens; a versioned app with no jobs will then install it too, so a
-    /// later deployment can add the first job without restarting this service.
+    /// A versioned app with no jobs installs the scheduler too, so a later
+    /// deployment can add the first job without restarting this service.
     pub async fn new_deployed(
         runtime: Runtime,
         config: ActorConfig,

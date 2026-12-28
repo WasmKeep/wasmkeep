@@ -1,11 +1,10 @@
 # Embedded scheduler artifact
 
 `wasmkeep_scheduler.wasm` is the platform scheduler built from this crate. Its
-portable bytes are included by the server; production installation and the
-`jobs` capability remain disabled until the separate startup/deployment gates
-are complete. An optimized binary may omit the unused bytes until that startup
-path consumes them. Ordinary native builds do not build this guest, invoke
-Cargo recursively, or download a component.
+portable bytes are included by the server and installed during versioned app
+startup. The `jobs` capability is advertised only once that service is ready.
+Ordinary native builds do not build this guest, invoke Cargo recursively, or
+download a component.
 
 Refresh after changing an input listed in `artifact.json`:
 

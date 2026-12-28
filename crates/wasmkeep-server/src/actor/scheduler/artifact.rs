@@ -1,6 +1,4 @@
 //! Portable platform bytes, built explicitly by scripts/build-scheduler.py.
-//! Production startup does not install this component yet.
-#[allow(dead_code, reason = "production installation remains gated separately")]
 pub(super) fn bytes() -> &'static [u8] {
     include_bytes!("../../../components/scheduler/wasmkeep_scheduler.wasm")
 }
