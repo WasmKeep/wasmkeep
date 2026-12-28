@@ -282,20 +282,23 @@ impl ObjectStore for Scripted {
             return self.inner.list(prefix);
         }
         self.listed.fetch_add(1, SeqCst);
-        if let Some(page) = *self.page.lock().unwrap() {
-            return paged(self.inner.list(prefix), page, false);
-        }
+        let page = *self.page.lock().unwrap();
         let next = self.lists.lock().unwrap().pop_front();
         match next {
-            None => self.inner.list(prefix),
+            None => match page {
+                Some(page) => paged(self.inner.list(prefix), page, false),
+                None => self.inner.list(prefix),
+            },
             Some(List::Hang) => stream::pending().boxed(),
             Some(List::Fail) => stream::once(async { Err(reset()) }).boxed(),
-            Some(List::HangAfter(n)) => self
-                .inner
-                .list(prefix)
-                .take(n)
-                .chain(stream::pending())
-                .boxed(),
+            Some(List::HangAfter(n)) => {
+                let listing = self.inner.list(prefix).take(n);
+                let listing = match page {
+                    Some(page) => paged(listing.boxed(), page, false),
+                    None => listing.boxed(),
+                };
+                listing.chain(stream::pending()).boxed()
+            }
             Some(List::Foreign(meta)) => stream::once(async move { Ok(*meta) })
                 .chain(self.inner.list(prefix))
                 .boxed(),
@@ -308,7 +311,8 @@ impl ObjectStore for Scripted {
         offset: &StorePath,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let page = *self.page.lock().unwrap();
-        if let (true, Some(page)) = (self.scripted(prefix), page) {
+        let unscripted = self.lists.lock().unwrap().is_empty();
+        if let (true, true, Some(page)) = (unscripted, self.scripted(prefix), page) {
             self.listed.fetch_add(1, SeqCst);
             let listing = self.inner.list_with_offset(prefix, offset);
             return paged(listing, page, self.unordered.load(SeqCst));
@@ -1056,18 +1060,39 @@ async fn a_long_history_is_listed_side_by_side() {
     assert!(listed == serial, "{} of {}", listed.len(), serial.len());
 }
 
+/// Near the bucket, where a page takes no time worth saving, the listing goes on page
+/// after page: ranges would only ask a small store for more at once.
+#[tokio::test(start_paused = true)]
+async fn a_long_history_near_by_is_listed_page_after_page() {
+    use crate::replica::restore::list_to_restore;
+    let (scripted, store, prefix) = long_history().await;
+    for (page, lists, pages) in [(99, 1, 10), (100, 11, 2)] {
+        let page = Duration::from_millis(page);
+        *scripted.page.lock().unwrap() = Some(page);
+        scripted.next_lists([]);
+        let start = tokio::time::Instant::now();
+        let listed = list_to_restore(&store, prefix).await.unwrap();
+        assert_eq!(listed.len(), 10_000);
+        assert_eq!((scripted.lists(), start.elapsed()), (lists, page * pages));
+    }
+}
+
 /// A range that goes silent is asked for again, alone; one refused ends the listing,
 /// and nothing of it is returned.
 #[tokio::test(start_paused = true)]
 async fn a_range_that_goes_silent_is_asked_for_again() {
     use crate::replica::restore::{list_listed, list_to_restore};
+    const PAGE: Duration = Duration::from_millis(300);
     let (scripted, store, prefix) = long_history().await;
     let serial = list_listed(&store, prefix, None).await.unwrap();
+    *scripted.page.lock().unwrap() = Some(PAGE);
     let start = tokio::time::Instant::now();
-    scripted.next_lists([List::HangAfter(1_000), List::Hang, List::HangAfter(1_500)]);
+    scripted.next_lists([List::HangAfter(1_000), List::Hang, List::Hang]);
     let listed = list_to_restore(&store, prefix).await.unwrap();
     assert!(listed == serial);
-    assert_eq!((scripted.lists(), start.elapsed()), (13, READ_IDLE));
+    // The first page, a range that hung, and its own page.
+    let took = PAGE + READ_IDLE + PAGE;
+    assert_eq!((scripted.lists(), start.elapsed()), (13, took));
 
     scripted.next_lists([List::HangAfter(1_000), List::Fail]);
     let why = bucket_error(list_to_restore(&store, prefix).await);

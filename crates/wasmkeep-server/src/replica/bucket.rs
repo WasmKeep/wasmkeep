@@ -280,9 +280,17 @@ pub(super) async fn list_after(
 const BESIDE: usize = 64;
 static LANES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BESIDE);
 
+/// How long a page takes at least where ranges side by side are worth it. Such a bucket
+/// answers many requests at once, and the way to it, or its own latency, is what takes the
+/// time: 0.4 s a page from a server to an S3 provider in another town, where 10,000 keys
+/// took 0.8 s in ranges and 4.2 s page after page. A small store beside the node works on
+/// ten pages hardly faster than on one after the other: at 80 ms a page the ranges took
+/// longer, at 200 ms half the time.
+const FAR: Duration = Duration::from_millis(100);
+
 /// [`list`], of an actor's history, a long one in ranges side by side
-/// ([`wasmkeep_cluster::listing`]): every key under `prefix`, as the serial listing
-/// gives them, and in the same order. A bucket that lists in no order is listed
+/// ([`wasmkeep_cluster::listing`]) if a page takes [`FAR`]: every key under `prefix`, as the
+/// serial listing gives them, and in the same order. A bucket that lists in no order is listed
 /// serially.
 pub(super) async fn list_history(
     store: &dyn ObjectStore,
@@ -292,8 +300,14 @@ pub(super) async fn list_history(
     use wasmkeep_cluster::listing::{MOST, PAGE, STEP, rest};
     let under = Under::new(prefix);
     let mut ranges = None;
+    let mut since = tokio::time::Instant::now();
     let mut objects = part(store, &under, None, limits, |listed| {
         if listed.len() % PAGE != 0 {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        let page = now - std::mem::replace(&mut since, now);
+        if page < FAR {
             return false;
         }
         let keys: Vec<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
