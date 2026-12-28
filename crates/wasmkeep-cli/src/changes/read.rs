@@ -170,10 +170,7 @@ fn lines(body: &str) -> Option<impl Iterator<Item = (&str, &str)>> {
     if !version.bytes().all(|b| b.is_ascii_digit()) || version.trim_start_matches('0').is_empty() {
         return None;
     }
-    Some(lines.filter_map(|line| match line {
-        "secret" => Some(("secret", "")),
-        _ => line.split_once(' '),
-    }))
+    Some(lines.filter_map(|line| line.split_once(' ')))
 }
 
 const COLUMNS: &[&str] = &[
@@ -198,7 +195,6 @@ const COLUMNS: &[&str] = &[
     "outcome_time",
     "step",
     "key",
-    "secrets_omitted",
     "class",
     "actor",
     "nodes",
@@ -227,8 +223,7 @@ fn timestamp(ms: i64) -> Option<String> {
 }
 
 fn parse(intent: &str, ms: i64, id: &str, scope: &str) -> Option<Value> {
-    let mut row = json!({"secrets":[]});
-    let mut omitted = 0_u64;
+    let mut row = json!({});
     for (key, value) in lines(intent)? {
         match key {
             "time" | "request" | "app" | "operator" | "machine" | "cli" | "operation"
@@ -237,13 +232,6 @@ fn parse(intent: &str, ms: i64, id: &str, scope: &str) -> Option<Value> {
                     return None;
                 }
                 row[key] = json!(value);
-            }
-            "secret" => {
-                if !valid_secret(value) {
-                    omitted += 1;
-                    continue;
-                }
-                row["secrets"].as_array_mut()?.push(json!(value));
             }
             "class" | "actor" | "node" => {
                 let decoded = wasmkeep_server::percent_decode(value)?;
@@ -267,15 +255,11 @@ fn parse(intent: &str, ms: i64, id: &str, scope: &str) -> Option<Value> {
                 row[key] = json!(value);
             }
             "archive_id" if !archive_line(value).is_empty() => row[key] = json!(value),
-            "apps" | "actors" | "maps" | "retention_seconds" | "secrets_omitted" => {
+            "apps" | "actors" | "maps" | "retention_seconds" | "secrets" => {
                 row[key] = json!(value.parse::<u64>().ok()?)
             }
             _ => {}
         }
-    }
-    if omitted > 0 {
-        row["secrets_omitted"] =
-            json!(omitted.saturating_add(row["secrets_omitted"].as_u64().unwrap_or_default()));
     }
     if row["time"].as_str()?.parse::<i64>().ok()? != ms
         || row["app"] != scope
@@ -397,7 +381,6 @@ fn render(rows: &[Value], args: &Args) -> String {
             "sequence_from",
             "sequence_to",
             "secrets",
-            "secrets_omitted",
             "class",
             "actor",
             "nodes",
@@ -494,14 +477,15 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_secret_line_counts_too() {
+    fn only_the_numeric_count_reaches_the_reader() {
         let id = "0123456789abcdef";
         let intent = format!(
-            "{HEADER}\ntime 10\nrequest {id}\napp t/a\noperation secrets-set\noperator Jo\nsource login\nmachine m\ncli 1.2.3\nsecret\nsecret \nsecrets_omitted 1\n"
+            "{HEADER}\ntime 10\nrequest {id}\napp t/a\noperation secrets-set\noperator Jo\nsource login\nmachine m\ncli 1.2.3\nsecret\nsecret \nsecret cart/TOKEN\nsecrets 0\n"
         );
         let row = parse(&intent, 10, id, "t/a").unwrap();
-        assert_eq!(row["secrets_omitted"], 3);
-        assert_eq!(row["secrets"], json!([]));
+        assert_eq!(row["secrets"], 0);
+        assert!(!row.to_string().contains("cart/TOKEN"));
+        assert!(parse(&intent.replace("secrets 0", "secrets TOKEN"), 10, id, "t/a").is_none());
     }
 
     #[test]
@@ -576,30 +560,133 @@ mod tests {
     }
 
     #[test]
-    fn a_long_list_leaves_room_for_the_omitted_count() {
+    fn only_the_requested_count_goes_in_the_intent() {
+        for op in [Operation::Set(3), Operation::Unset(3), Operation::Reset(3)] {
+            let mut details = String::new();
+            op.append_details(&mut details);
+            assert_eq!(details, "secrets 3\n");
+        }
+        for op in [Operation::RotateKey, Operation::FinishRotation] {
+            let mut details = String::new();
+            op.append_details(&mut details);
+            assert!(details.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_largest_count_fits_near_the_limit() {
         let mut body = "x".repeat(LIMIT - 60);
-        let op = Operation::Unset(vec![("cart".into(), vec!["TOKEN".into(); 3])]);
+        let op = Operation::Unset(usize::MAX);
         op.append_details(&mut body);
         assert!(body.len() <= LIMIT);
-        assert!(body.ends_with("secret cart/TOKEN\nsecrets_omitted 2\n"));
+        assert!(body.ends_with(&format!("secrets {}\n", usize::MAX)));
     }
 
     #[tokio::test]
     async fn a_name_that_cannot_be_a_secret_neither_leaks_nor_blocks_the_change() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let op = Operation::Unset(vec![(
-            "cart".into(),
-            vec!["TOKEN".into(), "not=a-name".into()],
-        )]);
+        let names = ["TOKEN", "not=a-name"];
+        let op = Operation::Unset(names.len());
         let change = Change::new(&store, "", Some(("t", "a")), op, Some("a"));
         change.run(async { Ok(()) }).await.unwrap();
         let key = change.intent.get().unwrap().as_ref().unwrap();
         let text = store.get(key).await.unwrap().bytes().await.unwrap();
         assert!(!std::str::from_utf8(&text).unwrap().contains("not=a-name"));
         let rows = list(&store, "", &args(), 0..=i64::MAX).await.unwrap();
-        assert_eq!(rows[0]["secrets"], json!(["cart/TOKEN"]));
-        assert_eq!(rows[0]["secrets_omitted"], 1);
+        assert_eq!(rows[0]["secrets"], 2);
+        assert!(!std::str::from_utf8(&text).unwrap().contains("TOKEN"));
         assert_eq!(rows[0]["outcome"], "ok");
+    }
+
+    #[tokio::test]
+    async fn secret_changes_hide_names_scopes_and_values() -> anyhow::Result<()> {
+        use wasmkeep_server::secret_store::SecretStore;
+        use wasmkeep_server::secrets::{CONNECTION_SCOPE, FRONT_SCOPE, SecretSet, SecretsKey};
+
+        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let record = |op| {
+            let change = Change::new(&bucket, "", Some(("t", "a")), op, Some("Jo"));
+            let store = SecretStore::new(bucket.clone(), "", "t", "a").for_operator(change.clone());
+            (change, store)
+        };
+        let entries = [
+            ("privateclass", "CLASS_TOKEN", "planted-class-value"),
+            (FRONT_SCOPE, "FRONT_TOKEN", "planted-front-value"),
+            (
+                CONNECTION_SCOPE,
+                "private_binding",
+                "postgres://user:planted_password@host/db",
+            ),
+        ];
+        let mut set = SecretSet::default();
+        for (scope, name, value) in entries {
+            set.set(scope, name, value)?;
+        }
+        set.check_connections()?;
+        let key = SecretsKey::generate()?;
+        let keys = std::slice::from_ref(&key);
+        let (change, store) = record(Operation::Set(set.count()));
+        // A connection check can start the intent before the sequence is known.
+        change.begin().await?;
+        let seq = store
+            .change(keys, &key, |current| current.set_all(&set))
+            .await??;
+        change.finish(&Ok(seq)).await;
+
+        for (scope, name, _) in entries {
+            let (change, store) = record(Operation::Unset(1));
+            let seq = store
+                .change(keys, &key, |current| {
+                    assert!(current.unset(scope, name));
+                    anyhow::Ok(())
+                })
+                .await??;
+            change.finish(&Ok(seq)).await;
+        }
+        let (change, store) = record(Operation::Reset(set.count()));
+        let seq = store.reset(&key, &set).await?;
+        change.finish(&Ok(seq)).await;
+
+        let new = SecretsKey::generate()?;
+        let (change, store) = record(Operation::RotateKey);
+        let seq = store.change(keys, &new, |_| anyhow::Ok(())).await??;
+        change.finish(&Ok(seq)).await;
+        assert_eq!(store.read_current(&[new]).await?.1, set);
+
+        let (change, _) = record(Operation::Set(1));
+        change.begin().await?;
+        let error = SecretStoreError::Bucket(format!("{} {}", entries[2].1, entries[2].2));
+        change.finish(&Err::<(), _>(error.into())).await;
+
+        let mut objects = bucket.list(Some(&root("")));
+        let mut intents = 0;
+        let mut outcomes = 0;
+        let mut failures = 0;
+        while let Some(meta) = objects.try_next().await? {
+            let key = &meta.location;
+            let bytes = bucket.get(key).await?.bytes().await?;
+            let body = std::str::from_utf8(&bytes)?;
+            for (scope, name, value) in entries {
+                for planted in [scope, name, value, "planted_password"] {
+                    assert!(!key.as_ref().contains(planted));
+                    assert!(!body.contains(planted));
+                }
+            }
+            if key.as_ref().ends_with(".end") {
+                outcomes += 1;
+                assert!(!body.contains("secrets "));
+                if body.contains("outcome failed\n") {
+                    assert!(body.contains("error bucket\n"));
+                    failures += 1;
+                }
+            } else {
+                intents += 1;
+                assert!(body.contains("operator Jo\n"));
+                assert!(body.contains(&format!("machine {}\n", machine())));
+            }
+        }
+        assert_eq!((intents, outcomes, failures), (7, 7, 1));
+        Ok(())
     }
 
     fn stamp(dir: &std::path::Path, key: &Path, time: DateTime<Utc>) {

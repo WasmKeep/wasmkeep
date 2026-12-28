@@ -71,9 +71,9 @@ pub enum Operation {
     Recreate,
     ReplaceLostVersion,
     AssetsCollect(u64),
-    Set(Vec<(String, Vec<String>)>),
-    Unset(Vec<(String, Vec<String>)>),
-    Reset(Vec<(String, Vec<String>)>),
+    Set(usize),
+    Unset(usize),
+    Reset(usize),
     RotateKey,
     FinishRotation,
     StateSeal,
@@ -187,44 +187,12 @@ impl Operation {
             Self::StateWasRestored(count) => out.push_str(&format!("actors {count}\n")),
             Self::MapRepair(count) => out.push_str(&format!("maps {count}\n")),
             Self::AssetsCollect(seconds) => out.push_str(&format!("retention_seconds {seconds}\n")),
-            Self::Set(set) | Self::Unset(set) | Self::Reset(set) => {
-                // Unset can include names that match nothing. Do not
-                // copy arbitrary arguments or let them veto a change.
-                const RESERVE: usize =
-                    "secret \nsecrets_omitted \n".len() + usize::MAX.ilog10() as usize + 1;
-                let mut omitted = 0_usize;
-                for (scope, names) in set {
-                    for name in names {
-                        let qualified = format!("{scope}/{name}");
-                        // Reserve room for the count even at the limit.
-                        if valid_secret(&qualified)
-                            && out.len() + qualified.len() + RESERVE <= LIMIT
-                        {
-                            out.push_str(&format!("secret {qualified}\n"));
-                        } else {
-                            omitted += 1;
-                        }
-                    }
-                }
-                if omitted > 0 {
-                    out.push_str(&format!("secrets_omitted {omitted}\n"));
-                }
+            Self::Set(count) | Self::Unset(count) | Self::Reset(count) => {
+                out.push_str(&format!("secrets {count}\n"));
             }
             _ => {}
         }
     }
-}
-
-fn valid_secret(value: &str) -> bool {
-    use wasmkeep_server::secrets::{CONNECTION_SCOPE, FRONT_SCOPE, valid_binding};
-    value.split_once('/').is_some_and(|(scope, name)| {
-        if scope == CONNECTION_SCOPE {
-            valid_binding(name)
-        } else {
-            (scope == FRONT_SCOPE || wasmkeep_runtime::is_identifier(scope))
-                && wasmkeep_server::env::valid_name(name)
-        }
-    })
 }
 
 // One line per field. Also keep spreadsheet formulas, terminal controls,

@@ -17,7 +17,11 @@ who held the bucket keys.
 Use an operator name of 1 to 255 bytes. Letters, digits, spaces and `._@+-`
 are allowed. Leave out leading or trailing spaces and a leading `+`, `-` or `@`.
 An invalid `--operator` or `WASMKEEP_OPERATOR` stops a recorded change.
-Never put credentials in names. Secret names are visible in this history.
+Keep credentials out of operator and machine names.
+
+This history shows neither secret names nor values. That includes
+connection names and URLs. With the app's secrets key, use
+`wasmkeep secrets list` to see the current names.
 
 ## Emergency rollback or change
 
@@ -55,9 +59,11 @@ Two machines can disagree. Compare the sequences and request ids too.
 
 Use the original app name with `--app`. JSON is an array. CSV starts with
 column names. CSV adds a leading apostrophe to cells that could start
-a spreadsheet formula. Each secret is shown as
-`scope/name`. CSV separates several names with spaces. `secrets_omitted`
-counts names that did not fit or that the writer or reader rejected. Warnings go to stderr.
+a spreadsheet formula. Warnings go to stderr.
+
+In the table, JSON and CSV, `secrets` counts the entries requested by
+`set`, `unset` or `reset`. For example, asking to unset two names counts
+as two even if only one existed.
 
 | Outcome | What to do |
 | --- | --- |
@@ -103,7 +109,7 @@ A failed command can have changed some of them.
 | `deploy --recreate` | `recreate` | Deploy fields and `recreated` |
 | `deploy --replace-lost-version` | `replace-lost-version` | Deploy fields |
 | `assets collect` | `assets-collect` | `retention_seconds` |
-| `secrets set` | `secrets-set` | `secrets`, `secrets_omitted`, `sequence_from`, `sequence_to` |
+| `secrets set` | `secrets-set` | `secrets`, `sequence_from`, `sequence_to` |
 | `secrets unset` | `secrets-unset` | Same as set |
 | `secrets reset` | `secrets-reset` | Same as set |
 | `secrets rotate-key` | `secrets-rotate-key` | Sequences for one app, `apps` for `--all` |

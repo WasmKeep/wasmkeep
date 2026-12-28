@@ -7,7 +7,7 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 ## Unreleased
 
 - **Before you upgrade the command, give its keys one more right:** a deploy, a change to secrets and other changes now write to `changes/` first, and are refused without it. Backups are not concerned.
-- **Who changed what:** `wasmkeep app changes` lists each change with its time, its operator and how it ended.
+- **Who changed what:** `wasmkeep app changes` lists each change with its time, its operator and how it ended. It counts requested secrets and omits their names and values.
 - **What each app uses:** requests, computing time, storage calls and bytes, live and by day or month (`wasmkeep app usage`).
 - **A node put back from an older copy of its disk** finds that out and waits, where it could answer without the last writes.
 - **21 alerts** in place of 12, and links through a node that let a player seek and a download resume.

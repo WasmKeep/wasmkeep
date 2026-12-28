@@ -40,7 +40,7 @@ fn clean(text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn secrets_and_deploys_leave_only_names_and_declared_identity() {
+async fn secrets_and_deploys_record_counts_and_declared_identity() {
     let (bucket, _) = Server::start(CREDENTIAL.into()).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("input");
@@ -51,6 +51,13 @@ async fn secrets_and_deploys_leave_only_names_and_declared_identity() {
         .unwrap();
     let mut set = wasmkeep_server::secrets::SecretSet::default();
     set.set("cart", "TOKEN", VALUE).unwrap();
+    set.set("_front", "FRONT_KEY", VALUE).unwrap();
+    set.set(
+        "_connection",
+        "private_binding",
+        "postgres://user:planted-password@example.org/db",
+    )
+    .unwrap();
     std::fs::write(&file, set.encode()).unwrap();
     let run = |args: &[&str]| command(&bucket, args);
     let read = || run(&["app", "changes", "--app", "shop/web", "--json"]);
@@ -72,7 +79,8 @@ async fn secrets_and_deploys_leave_only_names_and_declared_identity() {
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["operator"], "release");
     assert_eq!(rows[0]["source"], "flag");
-    assert_eq!(rows[0]["secrets"][0], "cart/TOKEN");
+    assert!(!rows.to_string().contains("TOKEN"));
+    assert_eq!(rows[0]["secrets"], 3);
     let new = dir.path().join("replacement");
     wasmkeep_server::secrets::SecretsKey::generate()
         .unwrap()
@@ -80,7 +88,14 @@ async fn secrets_and_deploys_leave_only_names_and_declared_identity() {
         .unwrap();
     output(
         run(&[
-            "secrets", "unset", "--app", "shop/web", "--class", "cart", "TOKEN",
+            "secrets",
+            "unset",
+            "--app",
+            "shop/web",
+            "--class",
+            "cart",
+            "TOKEN",
+            "not=a-name",
         ])
         .arg("--key")
         .arg(&key)
@@ -141,7 +156,22 @@ async fn secrets_and_deploys_leave_only_names_and_declared_identity() {
     assert_eq!(rows[5]["operator"], "pipeline");
     let table = output(&mut run(&["app", "changes", "--all"]));
     assert!(table.lines().all(|line| line.len() <= 100));
-    assert!(output(&mut run(&["app", "changes", "--all", "--csv"])).contains("cart/TOKEN"));
+    assert_eq!(rows[4]["secrets"], 3);
+    assert_eq!(rows[5]["secrets"], 2);
+    assert_eq!(table.matches("secrets 3").count(), 2);
+    assert!(table.contains("secrets 2"));
+    let csv = output(&mut run(&["app", "changes", "--all", "--csv"]));
+    let mut lines = csv.lines();
+    let column = lines
+        .next()
+        .unwrap()
+        .split(',')
+        .position(|name| name == "secrets")
+        .unwrap();
+    let counts: Vec<_> = lines
+        .map(|line| line.split(',').nth(column).unwrap())
+        .collect();
+    assert_eq!(&counts[4..], [r#""3""#, r#""2""#, r#""3""#]);
     let cluster: serde_json::Value = serde_json::from_str(&output(&mut run(&[
         "app",
         "changes",
@@ -170,6 +200,25 @@ async fn secrets_and_deploys_leave_only_names_and_declared_identity() {
     assert_eq!(recovered[0]["outcome"], "ok");
     let all = records(&bucket).await;
     assert_eq!(all.len(), 20);
+    for report in [
+        all.join(""),
+        serde_json::to_string(rows).unwrap(),
+        table,
+        csv,
+    ] {
+        for planted in [
+            "cart",
+            "TOKEN",
+            "not=a-name",
+            "_front",
+            "FRONT_KEY",
+            "_connection",
+            "private_binding",
+            "planted-password",
+        ] {
+            assert!(!report.contains(planted));
+        }
+    }
     for path in [&key, &new] {
         let contents = std::fs::read_to_string(path).unwrap();
         assert!(!all.join("").contains(contents.trim()));
@@ -436,10 +485,8 @@ async fn unreadable_objects_name_the_key_and_leave_other_rows_in_every_format() 
             2 => VALUE.as_bytes().to_vec(),
             3 => vec![0xff],
             4 => vec![b'x'; (4 << 20) + 1],
-            5 => format!(
-                "{body}sequence_to 2\nsecret invalid/!\nsecrets_omitted 2\nsecret cart/TOKEN\n"
-            )
-            .into_bytes(),
+            5 => format!("{body}sequence_to 2\nunknown invalid/!\nsecrets 3\nsecret cart/TOKEN\n")
+                .into_bytes(),
             _ => body.into_bytes(),
         };
         store.put(&path(ms).into(), body.into()).await.unwrap();
@@ -460,14 +507,15 @@ async fn unreadable_objects_name_the_key_and_leave_other_rows_in_every_format() 
         }
         assert_eq!(report.matches("unreadable").count(), 4);
         assert!(report.contains("pipeline"), "{report}");
+        assert!(!report.contains("cart/TOKEN"));
         if format == Some("--json") {
             let rows: serde_json::Value = serde_json::from_str(&report).unwrap();
             assert_eq!(rows[0]["key"], end);
             assert_eq!(rows[0]["operator"], "Jo");
             assert_eq!(rows[0]["sequence_to"], 2);
             assert!(rows[0]["outcome_time"].is_null());
-            assert_eq!(rows[0]["secrets_omitted"], 3);
-            assert_eq!(rows[0]["secrets"][0], "cart/TOKEN");
+            assert_eq!(rows[0]["secrets"], 3);
+            assert!(rows[0].get("secret").is_none());
             assert_eq!(rows[4]["source"], "pipeline");
         }
     }

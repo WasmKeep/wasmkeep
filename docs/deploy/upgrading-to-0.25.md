@@ -93,3 +93,11 @@ need more, set `--max-open-downloads`.
 - **[21 alerts](../monitoring.md#alerts-worth-having)** in place of 12. The twelve keep their names and limits.
 - **Seeking in a video and resuming a download** through a node's links ([files](../files.md#parts-of-a-file)), and
   `wasmkeep app files`, which counts what an app stores.
+
+## What of this was run
+
+**With the binaries,** the published 0.24.0 and a build of 0.25 before its release, three nodes on one machine and an S3
+server for tests: each node moved to 0.25 while clients read, wrote and stayed connected; one put back to 0.24.0 and
+moved again; nodes killed while a peer held their newest writes; deploys, secrets and backups by the commands of both; the
+finalize, which refuses beside a node of 0.24.0; after it a node of 0.24.0 stops by itself, and one of 0.23.1 does not
+start. The keys had every right on the bucket, no app was encrypted, and no disk was put back from an older copy.

@@ -482,6 +482,11 @@ pub(super) fn deploy(
         .enable_all()
         .build()?;
     let from_file = file_changes.is_some();
+    // A retry whose first try removed the tombstone and lost the answer finds none, and no
+    // deploy: it still says which nodes are left out. A later deploy says it no more.
+    let again = args.recreate
+        && matches!(rt.block_on(app_ref.current()), Ok(None))
+        && rt.block_on(app_ref.was_recreated()).unwrap_or(false);
     let result = if args.rollback {
         rt.block_on(app_ref.rollback_lifting(args.allow_reopen, &lift_hold))
     } else if let (Some(changes), Some(p)) = (file_changes, &project) {
@@ -627,10 +632,9 @@ pub(super) fn deploy(
     // Collection is best effort. Even a command killed there has an outcome.
     rt.block_on(change.finish(&result));
     if change.recreated() {
-        println!("{tenant}/{name}: the deleted app's tombstone is removed. Deploying it anew.");
+        println!("{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew");
     }
-    if args.recreate
-        && (change.recreated() || rt.block_on(app_ref.was_recreated()).unwrap_or(false))
+    if (again || change.recreated())
         && let Ok(Some(older)) = rt.block_on(app_ref.left_below_the_floor())
     {
         eprintln!(

@@ -56,9 +56,9 @@ env:
 
 jobs:
   # A pull request runs format, clippy, MSRV, the simulations, the
-  # examples, the C SDK's unit tests, licences, the docs, and the Linux
-  # x86_64 tests in shards.
-  # The arm64 tests, every language, the S3 suites and the PostgreSQL
+  # examples, the C SDK's unit tests, licences, the docs, the S3 suites
+  # and the Linux x86_64 tests in shards.
+  # The arm64 tests, every language and the PostgreSQL
   # connector run on a push (main, release/**), nightly and by hand; macOS
   # only nightly and by hand. Their names stay required checks: a skipped
   # job reports as passed. A release needs a "full suite" that passed on
@@ -848,7 +848,7 @@ jobs:
     name: leases on an S3 API (moto)
     timeout-minutes: 45
     needs: changes
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

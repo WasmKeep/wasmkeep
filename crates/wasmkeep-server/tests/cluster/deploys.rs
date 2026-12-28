@@ -2303,7 +2303,7 @@ mod changes_recorded {
                 &bucket,
                 "",
                 Some(("default", "shop")),
-                Operation::Reset(set.names()),
+                Operation::Reset(set.count()),
                 Some("release"),
             );
             let store = SecretStore::new(bucket.clone(), "", "default", "shop")
@@ -2319,7 +2319,9 @@ mod changes_recorded {
                 assert_eq!(current.0, Some(1));
                 let records = lines(&bucket).await;
                 assert_eq!(records.len(), 1);
-                assert!(records[0].contains("secret cart/TOKEN"));
+                assert!(records[0].contains("\nsecrets 1\n"));
+                assert!(!records[0].contains("cart"));
+                assert!(!records[0].contains("TOKEN"));
             } else {
                 let why = result.unwrap_err().to_string();
                 assert!(why.contains("PutObject") && !why.contains("planted-provider-token"));
@@ -2356,7 +2358,7 @@ mod changes_recorded {
             &bucket,
             "",
             Some(("default", "shop")),
-            Operation::Reset(vec![]),
+            Operation::Reset(0),
             Some("release"),
         );
         let store =

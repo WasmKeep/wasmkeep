@@ -76,7 +76,7 @@ cli 0.25.0
 request 7860d4a3e87fc911
 sequence_from 3
 sequence_to 5
-secret cart/TOKEN
+secrets 1
 ```
 
 Its neighbour ends the same request.
@@ -92,7 +92,7 @@ error bucket
 ```
 
 The first eight fields of the intent are required. `app` can be `_cluster`.
-Only `secret` and `node` repeat. A source can be any valid label. Today the writer
+Only `node` repeats. A source can be any valid label. Today the writer
 uses `flag`, `environment` and `login`. Use the [operator name rules](../deploy/changes.md)
 for labels. Write `unknown` for an invalid machine name or CLI version.
 
@@ -106,14 +106,23 @@ never stop a scheduled backup. Create only reads the source. The archive
 already lists the runs and their start times. Prune only opens the archive.
 It needs no app credentials or new arguments.
 
-Write one `node` line per node id and one `secret` line per name.
-The reader lists these as `nodes` and `secrets`. Escape `class` and
-`actor` as actor key segments. Keep the whole name even for long keys.
+For `set`, `unset` and `reset`, pass only the requested count to the
+recorder. Write one `secrets N` line in the intent. Count every name
+given to `unset`, even if absent. Rotation carries no secret count.
+
+Anyone who can read the bucket can read these records without the key.
+[ADR 0016](0016-secrets-in-the-bucket.md) keeps secret names and values
+private from that reader. A connection binding is a secret name too.
+Leave out scopes, classes and hashes of secrets. A reader could guess a
+name and compare its hash.
+
+Write one `node` line per node id. The reader lists these as `nodes`.
+Actor keys already show the class and actor names. For actor commands,
+escape `class` and `actor` as actor key segments. Keep the whole name even for long keys.
 Floors are major.minor. The archive id is the run id.
 
 Escape each version id as one object key segment. Both the old hashes and
 the random ids are 16 lowercase hex digits and pass through unchanged.
-If a secret name is invalid or does not fit, count it in `secrets_omitted`.
 Numbers are decimal. No previous object means no `_from` field.
 
 Both objects carry their own `time`. An outcome is `ok`, `requested`, `failed`,
@@ -125,7 +134,7 @@ connection strings, environment dumps and provider messages.
 
 Join by key. If either object cannot be parsed, show `unreadable` with
 that object's key and continue. Keep the intent if only the outcome
-is unreadable. Count rejected secret lines in `secrets_omitted`.
+is unreadable.
 Never display the broken text.
 
 ## Consequences

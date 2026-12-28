@@ -49,6 +49,8 @@
 
 - [`wasmkeep app changes`](../deploy/changes.md) lists recorded changes, the
   declared operator and the result. Use `--operator` or `WASMKEEP_OPERATOR`.
+  For `secrets set`, `unset` and `reset`, the history shows how many
+  entries you requested. It leaves out names, scopes and values.
   Older commands leave gaps.
 
 - **Download links that point at a node take `Range` and `HEAD`**, as the bucket does

@@ -452,9 +452,12 @@ can leave a gap. Keep the incident log separately. Use bucket access logs
 for evidence of writes outside this history.
 
 Restrict reads too. Actor names can be personal data. Anyone with
-`s3:GetObject` on a record can read them. App, machine, operator and
-secret names are visible too. Keep credentials out of those fields. Values,
-key material, signed links and raw errors have no place in the record.
+`s3:GetObject` on a record can read them. App, actor class, machine and
+operator names are visible too. Keep credentials out of those fields.
+For secret changes the history shows how many entries the command
+asked to set, unset or reset. It omits secret names, scopes and values,
+including connection names and URLs. It also omits key material,
+signed links and raw errors.
 
 ## Configuration and secrets
 

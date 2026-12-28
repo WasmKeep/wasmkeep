@@ -871,10 +871,11 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
             check_nodes(&args.app)?;
             let keys = load_keys(&args.app.common.keys)?;
             let (tenant, app) = &args.app.common.app;
+            let count = changes.count();
             let seq = mutate(
                 &args.app.common.bucket,
                 (tenant, app),
-                Operation::Set(changes.names()),
+                Operation::Set(count),
                 recording,
                 async |store, change| {
                     first_key_is_current(store, &keys, args.app.nodes_have_new_key).await?;
@@ -916,7 +917,6 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
                     anyhow::Ok(seq)
                 },
             )?;
-            let count: usize = changes.names().iter().map(|(_, n)| n.len()).sum();
             println!("Set {count} secret(s) for {tenant}/{app}: seq {seq}.");
             Ok(())
         }
@@ -931,11 +931,10 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
             };
             // Removing adds no `_front` entry: no front check (ADR 0023);
             // removing the last one is the way out.
-            let names = vec![(scope.to_owned(), args.names.clone())];
             let (seq, removed) = mutate(
                 &args.app.common.bucket,
                 (tenant, app),
-                Operation::Unset(names),
+                Operation::Unset(args.names.len()),
                 recording,
                 async |store, _| {
                     first_key_is_current(store, &keys, args.app.nodes_have_new_key).await?;
@@ -1073,7 +1072,7 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
             let seq = mutate(
                 &args.bucket,
                 (tenant, app),
-                Operation::Reset(set.names()),
+                Operation::Reset(set.count()),
                 recording,
                 async |store, _| Ok(store.reset(&new, &set).await?),
             )?;
