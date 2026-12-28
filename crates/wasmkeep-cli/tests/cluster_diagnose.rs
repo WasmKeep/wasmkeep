@@ -190,6 +190,43 @@ fn two_runs_at_once_on_one_prefix_do_not_meet() {
         .unwrap();
 }
 
+/// `app files`, which can ask one of the same questions.
+#[test]
+fn the_count_of_an_apps_files_leaves_the_bucket_as_found() {
+    let Some((bucket, prefix, store)) = s3("app-files") else {
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let epoch = wasmkeep_server::blobs::epoch(None, None);
+    let key = format!("{prefix}/state/acme/shop/blobs/{epoch}/_front/main/0/a");
+    let key = Path::from(key);
+    let body = PutPayload::from_static(b"WKSEAL\0 and more");
+    rt.block_on(store.put(&key, body)).unwrap();
+    let url = format!("s3://{bucket}/{prefix}");
+    for (probe, condition) in [(None, "null"), (Some("--probe"), "true")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .args(["app", "files", "--app", "acme/shop", "--bucket", &url])
+            .arg("--json")
+            .args(probe)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            (&said["files"], &said["marked_files"]),
+            (&1.into(), &1.into())
+        );
+        let answer = said["complete_if_match"].to_string();
+        // Another bucket than the tests' own may not honour it.
+        assert!(
+            answer == condition || (probe.is_some() && answer == "false"),
+            "{answer}"
+        );
+        assert_eq!(listed(&store, &prefix), [key.to_string()]);
+    }
+    rt.block_on(store.delete(&key)).unwrap();
+}
+
 #[test]
 fn an_empty_scratch_prefix_is_refused_before_any_request() {
     let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))

@@ -40,6 +40,9 @@
   at once through a node's links. Past it, a link answers 503 with `Retry-After`.
   `wasmkeep_blob_downloads_open` counts them.
 
+- [`wasmkeep app files`](../files.md#what-files-an-app-has) counts an app's files
+  in the bucket, their bytes, and the requests it takes to write each once more.
+
 ### Changed
 
 ### Fixed

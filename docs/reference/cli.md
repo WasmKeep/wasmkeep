@@ -869,6 +869,19 @@ Usage: `wasmkeep app usage [OPTIONS]`
 | `--json` |  | Print all counters and coverage warnings as JSON |
 | `--csv` |  | Print all counters as CSV with a separate row per warning |
 
+#### `wasmkeep app files`
+
+Count an app's files in the bucket: how many, their bytes, those over 16 MiB, those that begin with the bytes WasmKeep marks sealed state with, and the requests it takes to write each once more.
+
+Usage: `wasmkeep app files [OPTIONS] --app <T/A> --bucket <BUCKET>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--app <T/A>` |  | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--probe` |  | Also ask the bucket whether the last request of a write in parts takes a condition. |
+| `--json` |  | Print the result as JSON |
+
 #### `wasmkeep app delete`
 
 Delete an app (ADR 0028): writes its tombstone first, from which deploys refuse the app and its nodes stop serving it within a few seconds (closing its WebSockets with 1001); then, once no live node of the app is left, removes every key under its two prefixes: every actor's history, the ownership records, the alarm index, the requests, every deployed version and the sealed secrets.

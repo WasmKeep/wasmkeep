@@ -446,6 +446,26 @@ downloads are plain navigations or `<img>`/`<video>` loads, which need
 none either; a page that `fetch`es a presigned URL needs a CORS rule on
 the bucket allowing `GET` from the app's origin.
 
+## What files an app has
+
+```sh
+wasmkeep app files --app acme/shop --bucket s3://acme-wasmkeep/prod
+```
+
+It prints how many files the app has and their bytes, how many are over
+16 MiB, and how many requests it takes to write every file once more. It also
+counts files that begin with the bytes `WKSEAL` and a zero, which mark sealed
+state in the bucket. An app may store such a file like any other. Files left
+by an earlier life of the app (before a recreation or a restore) are counted
+apart.
+
+The command reads the first bytes of every file, one request each, and
+changes nothing. With `--probe` it also asks the bucket whether the last
+request of a write in parts takes a condition
+([why that matters](#writing-over-a-file)): this writes one small object
+under `probe/` and deletes it. `--json` is for scripts. A server without a
+bucket keeps its files on its own disk, which the command does not read.
+
 ## Several apps, backups, metrics
 
 - In a process of several apps, each app's files, links and limit are

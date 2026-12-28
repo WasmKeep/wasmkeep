@@ -183,6 +183,12 @@ fn assets_collect_in(
 enum AppCommand {
     /// Sum saved usage by app for a UTC day or month (default this month).
     Usage(app_usage::Args),
+    /// Count an app's files in the bucket: how many, their bytes, those
+    /// over 16 MiB, those that begin with the bytes WasmKeep marks sealed
+    /// state with, and the requests it takes to write each once more. It
+    /// reads the first bytes of every file, one request each, and changes
+    /// nothing without --probe.
+    Files(wasmkeep_cli::app_files::Args),
     /// Delete an app (ADR 0028): writes its tombstone first, from which
     /// deploys refuse the app and its nodes stop serving it within a few
     /// seconds (closing its WebSockets with 1001); then, once no live node
@@ -845,6 +851,7 @@ fn main() -> anyhow::Result<()> {
         Command::Actor(ActorCommand::List(args)) => actor_list::run(&args),
         Command::Actor(ActorCommand::AcceptLoss(args)) => actor_accept_loss(&args),
         Command::App(AppCommand::Usage(args)) => app_usage::run(&args),
+        Command::App(AppCommand::Files(args)) => wasmkeep_cli::app_files::run(&args),
         Command::App(AppCommand::Delete(args)) => app_delete::run(&args),
         Command::App(AppCommand::Format(args)) => app_format_cmd::run(&args),
         Command::Map(command) => map_cmd::run(&command),
