@@ -262,4 +262,5 @@ are designs, not available capabilities. -->
 - [0059 Saved app usage](adr/0059-saved-app-usage.md)
 - [0060 Operator changes (0.25)](adr/0060-operator-changes.md)
 - [0061 Prefer fast bucket connections (0.26)](adr/0061-bucket-connections.md)
+- [0063 An app's files encrypted in the bucket (0.27)](adr/0063-files-encrypted-in-the-bucket.md)
 

@@ -35,6 +35,10 @@ use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_storage::ltx;
 use zeroize::Zeroizing;
 
+// Nothing reads or writes a sealed file yet.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) mod file;
+
 /// The first associated-data field: the form's name in the gate table.
 const FORMAT: &str = "wasmkeep-sealed 1";
 /// What HKDF derives an object's key for.
@@ -110,6 +114,37 @@ pub enum SealedError {
     /// A plain LTX file, for a caller that takes only sealed objects.
     #[error("a plain LTX file, where only sealed objects are taken")]
     NotSealed,
+    /// Sealed, or to be sealed, as something that is not an app's file.
+    #[error("sealed, and not as a file")]
+    NotAFile,
+    /// The file is not as long as was said when its sealing began.
+    #[error("{read} bytes, where {said} were said")]
+    OtherSize {
+        /// What was said.
+        said: u64,
+        /// What came.
+        read: u64,
+    },
+    /// The file was another when it was sealed than when it was looked at before.
+    #[error("the file changed while it was sealed: it is not stored")]
+    Changed,
+    /// Sealed under a data key that the app takes no more.
+    #[error("sealed under data key {number}, and the app takes {oldest} at least")]
+    NoLongerTaken {
+        /// The data key number the object names.
+        number: u64,
+        /// The lowest that is taken.
+        oldest: u64,
+    },
+    /// Sealed with a key of the app, and what it says of itself is not of its form.
+    #[error("sealed as a file by something that does not keep to its form")]
+    NoDetails,
+    /// A part of a file was asked for that is not in it.
+    #[error("not in the file, which has {size} bytes")]
+    Outside {
+        /// The file's size.
+        size: u64,
+    },
     /// Only an LTX file is sealed (so never a sealed object again).
     #[error("not an LTX file: not sealed")]
     NotLtx,
@@ -289,6 +324,8 @@ enum Holds {
     Ltx,
     /// What a command asks a node, or what that answers ([`crate::asks`]).
     Words,
+    /// An app's file ([`file`]).
+    File,
 }
 
 impl ObjectName {
@@ -484,8 +521,11 @@ fn seal_with_random(
 
 /// Whether `ltx` is what may be sealed as `name`.
 fn check(name: &ObjectName, ltx: &[u8]) -> Result<(), SealedError> {
-    if name.holds == Holds::Ltx && !ltx.starts_with(ltx::MAGIC) {
-        return Err(SealedError::NotLtx);
+    match name.holds {
+        Holds::Ltx if !ltx.starts_with(ltx::MAGIC) => return Err(SealedError::NotLtx),
+        // Files have a form of their own.
+        Holds::File => return Err(SealedError::NotLtx),
+        Holds::Ltx | Holds::Words => {}
     }
     within(ltx.len() as u64, MAX_LTX_LEN)
 }
@@ -564,23 +604,7 @@ pub fn open<'k>(
         .first_chunk::<SALT_LEN>()
         .ok_or(SealedError::CutShort(len))?;
 
-    let mut held = None;
-    let key = keys
-        .into_iter()
-        .filter(|k| k.number == number)
-        .find(|k| {
-            held = Some(k.id);
-            k.id == id
-        })
-        .ok_or(match held {
-            None => SealedError::NoKey { number, id },
-            Some(held) => SealedError::OtherKey {
-                number,
-                sealed: id,
-                held,
-            },
-        })?;
-    let opened = key
+    let opened = held(keys, number, id)?
         .object_key(salt)?
         // Reads the ciphertext after the header, writes the file from the
         // start of the buffer.
@@ -596,6 +620,27 @@ pub fn open<'k>(
     Ok(Opened::Sealed {
         number,
         ltx: object,
+    })
+}
+
+/// The one of `keys` with this number and id.
+fn held<'k>(
+    keys: impl IntoIterator<Item = &'k DataKey>,
+    number: u64,
+    id: DataKeyId,
+) -> Result<&'k DataKey, SealedError> {
+    let mut other = None;
+    let found = keys.into_iter().filter(|k| k.number == number).find(|k| {
+        other = Some(k.id);
+        k.id == id
+    });
+    found.ok_or(match other {
+        None => SealedError::NoKey { number, id },
+        Some(held) => SealedError::OtherKey {
+            number,
+            sealed: id,
+            held,
+        },
     })
 }
 
