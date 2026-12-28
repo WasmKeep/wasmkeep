@@ -254,7 +254,7 @@ pub(crate) fn heard_out(
     ended: impl FnOnce(bool) + Send + 'static,
 ) -> BoxStream<'static, Result<Path>> {
     struct Heard<F: FnOnce(bool)> {
-        /// One more until the last key was taken.
+        /// Every item that was taken, and one more until the last was.
         sent: Arc<std::sync::atomic::AtomicUsize>,
         heard: usize,
         all_answered: bool,
@@ -276,10 +276,9 @@ pub(crate) fn heard_out(
         ended: Some(ended),
     };
     let last = Arc::clone(&sent);
-    let keys = locations.inspect(move |key| {
-        if key.is_ok() {
-            sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        }
+    // One that is an error comes back as an item too.
+    let keys = locations.inspect(move |_| {
+        sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     });
     let taken = futures_util::stream::once(async move {
         last.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);

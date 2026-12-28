@@ -818,6 +818,26 @@ mod tests {
         }
     }
 
+    /// A key that is an error itself is no key more that was heard of: the one after it is
+    /// under way when the stream is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_that_is_an_error_answers_for_no_other() {
+        let writes = Arc::<Writes>::default();
+        let refuses = Arc::new(Refuses(InMemory::new()));
+        let store = counted_with(refuses, Arc::clone(&writes), None);
+        let denied = object_store::Error::PermissionDenied {
+            path: "x".into(),
+            source: "not this one".into(),
+        };
+        let keys = [Ok(Path::from("a")), Err(denied), Ok(Path::from("b"))];
+        let mut deletes = store.delete_stream(futures_util::stream::iter(keys).boxed());
+        for _ in 0..2 {
+            deletes.next().await.unwrap().unwrap_err();
+        }
+        drop(deletes);
+        assert!(!soon(&writes).await, "the last one may still land");
+    }
+
     /// Not while one is under way, nor for 40 s after one that was cut, or that got no
     /// answer.
     #[tokio::test(start_paused = true)]
