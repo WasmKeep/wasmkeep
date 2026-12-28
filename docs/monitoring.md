@@ -376,6 +376,9 @@ its first request.
 | `wasmkeep_node_fences_total` | counter | Fences this node wrote over a node that stopped renewing its lease (crashed, or cut off from the bucket). |
 | `wasmkeep_node_hellos_total` | counter | Signed hellos from peers that just started; each makes this node list `nodes/` at once (at most one early listing per heartbeat period). |
 | `wasmkeep_releases_after_lapse_total` | counter | Actors this node released while its own lease was not valid, the release landing although the lease writes did not: mostly after the lease ran out and before the lease task saw it (an event reached the actor, found its hold no longer valid and gave it up), also between the lease task's seeing the lapse and its ending the holds, and for a hold whose acquisition landed after the lapse. Another node may take those actors at once, without a fence. Counted on the node that released them, when the release was answered: one that landed with its reply lost is not, so read it as a lower bound. Its log warns at the first since the lease was last valid, and gives the count once the lease is valid again. See Failovers below. |
+| `wasmkeep_bucket_connections` | gauge | HTTP/1 connections believed open across bucket lanes and overflow. |
+| `wasmkeep_bucket_slow_connections_closed_total` | counter | Idle connections closed for slow answers. |
+| `wasmkeep_bucket_first_byte_seconds` | histogram | Time from sending each HTTP attempt to receiving its headers. |
 | `wasmkeep_bucket_requests_total{operation,status,family}` | counter | Requests this node made to the bucket: cost and errors, by what the key holds. See below. |
 | `wasmkeep_failovers_total` | counter | Actors this node took over whose ownership record still named another node, freed because that node was fenced, released or replaced by a new process. See below. |
 | `wasmkeep_history_collected_total` | counter | Objects of actors' history deleted from the bucket by garbage collection ([ADR 0012](adr/0012-bucket-garbage-collection.md)). |
@@ -732,7 +735,20 @@ operation: slow `put` (the node's lease and segment writes) and slow `get`
 (heartbeat reads) together, with `wasmkeep_segment_upload_seconds` rising,
 is a slow bucket or link.
 
-These three histograms (`wasmkeep_segment_upload_seconds`,
+Compare that with `wasmkeep_bucket_first_byte_seconds`. Each HTTP attempt
+that gets headers contributes once. This includes connection setup and
+the upload on both lanes and overflow. It excludes reading the response
+body. A retry with an answer adds another sample.
+
+`wasmkeep_bucket_connections` adds the [lanes and overflow](deploy/buckets.md#connection-choice)
+seen answering on this node. It can exceed 32. A new socket first
+counts when its response headers arrive. A silent close can count
+until idle expiry. The gauge is zero when the node uses only the
+plain client, including when the preference is off or HTTP/2 is enabled.
+`wasmkeep_bucket_slow_connections_closed_total` counts only connections
+the client retired for speed. Neither metric names a connection.
+
+These four histograms (`wasmkeep_bucket_first_byte_seconds`, `wasmkeep_segment_upload_seconds`,
 `wasmkeep_bucket_request_seconds`, `wasmkeep_runtime_schedule_lag_seconds`)
 have the bounds 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500 ms
 and 1, 2, 2.5, 5 and 30 s (the other duration histograms stop at 0.25, 1,

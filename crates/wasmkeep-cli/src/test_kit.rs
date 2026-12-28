@@ -139,21 +139,20 @@ impl KitBucket {
     /// A client could not be built.
     pub fn watched(&self) -> anyhow::Result<WatchedBucket> {
         let attempts = wasmkeep_server::settle::Settle::new();
-        let client = || {
+        let builder = crate::bucket_http::Connector::kit(Arc::clone(&attempts)).for_stores(
             object_store::aws::AmazonS3Builder::new()
                 .with_bucket_name(BUCKET)
                 .with_endpoint(format!("http://127.0.0.1:{}", self.port))
                 .with_allow_http(true)
                 .with_region(REGION)
                 .with_access_key_id(BUCKET)
-                .with_secret_access_key(&self.secret)
-                .with_http_connector(crate::Observed(Arc::clone(&attempts)))
-        };
+                .with_secret_access_key(&self.secret),
+        );
         let opening = "opening the test kit's bucket";
         Ok(WatchedBucket {
-            store: Arc::new(client().build().context(opening)?),
-            once: crate::once_store_of(client()).context(opening)?,
-            files: crate::file_requests_of(client).context(opening)?,
+            store: Arc::new(builder.clone().build().context(opening)?),
+            once: crate::once_store_of(builder.clone()).context(opening)?,
+            files: crate::file_requests_of(builder).context(opening)?,
             prefix: String::new(),
             attempts,
         })

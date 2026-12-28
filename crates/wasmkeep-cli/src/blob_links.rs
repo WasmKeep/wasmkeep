@@ -50,7 +50,12 @@ pub fn signer(bucket_url: &str, endpoint: Option<&str>) -> anyhow::Result<Arc<dy
     if let Some(e) = endpoint {
         b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
     }
-    Ok(Arc::new(b.build().context("building the link signer")?))
+    Ok(Arc::new(
+        crate::bucket_http::Connector::new(None)
+            .for_stores(b)
+            .build()
+            .context("building the link signer")?,
+    ))
 }
 
 /// One case of the proof, for a message.

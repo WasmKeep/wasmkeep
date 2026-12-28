@@ -170,9 +170,10 @@ pub(super) struct ServeArgs {
     #[arg(long, value_name = "SECS")]
     pub(super) failover_wait_secs: Option<u64>,
 
-    /// Bucket shared by the cluster: s3://BUCKET[/PREFIX]. Credentials,
-    /// region and endpoint come from the AWS_* environment variables
-    /// (AWS_ENDPOINT for MinIO or R2, AWS_ALLOW_HTTP=true for plain http).
+    /// Cluster bucket s3://BUCKET[/PREFIX]. Use AWS_* for credentials, region
+    /// and endpoint (AWS_ENDPOINT for MinIO or R2, AWS_ALLOW_HTTP=true for
+    /// plain http) and WASMKEEP_BUCKET_PREFER_FAST=0 to turn off the
+    /// preference for fast connections.
     #[arg(long)]
     pub(super) bucket: Option<String>,
 

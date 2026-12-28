@@ -261,4 +261,5 @@ are designs, not available capabilities. -->
 - [0058 A restore brings back rows, not the right to act (0.19; sharded maps are a preview)](adr/0058-a-restore-brings-back-rows-not-rights.md)
 - [0059 Saved app usage](adr/0059-saved-app-usage.md)
 - [0060 Operator changes (0.25)](adr/0060-operator-changes.md)
+- [0061 Prefer fast bucket connections (0.26)](adr/0061-bucket-connections.md)
 

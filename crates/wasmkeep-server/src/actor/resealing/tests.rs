@@ -519,9 +519,11 @@ async fn a_large_database_is_sent_off_the_mailbox_one_at_a_time() {
     tokio::time::sleep(window + Duration::from_millis(1_500)).await;
     let find = async || one(&app.service.inner, &app.cluster, app.goal, &app.x, true).await;
     assert_eq!(find().await, Resealed::Written);
-    // Let go by itself, once it was sent and what is old was deleted.
+    // Let go by itself, once it was sent and what is old was deleted. Its mailbox ends
+    // a moment after its hold, and until then it is in use here.
+    let mailboxes = &app.service.inner.mailboxes;
     let started = std::time::Instant::now();
-    while app.cluster.holds_here(&app.x) {
+    while app.cluster.holds_here(&app.x) || mailboxes.contains(&app.x) {
         assert!(started.elapsed() < Duration::from_secs(30), "never let go");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

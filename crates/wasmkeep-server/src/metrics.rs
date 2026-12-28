@@ -683,6 +683,9 @@ pub(crate) struct Metrics {
     /// How long each bucket request took, by operation and status
     /// (the labels of `bucket_requests` but its `family`).
     pub(crate) bucket_request_seconds: Family<Histogram<Wide>>,
+    bucket_pools: RwLock<Vec<std::sync::Weak<dyn BucketPool>>>,
+    bucket_slow_closed: AtomicU64,
+    bucket_first_byte: Histogram<Wide>,
     /// How much later than asked the runtime woke the probe task.
     pub(crate) runtime_schedule_lag_seconds: Histogram<Wide>,
     /// Actors this node acquired whose ownership record still named another
@@ -2090,6 +2093,33 @@ impl Metrics {
 
 /// The process's metrics.
 pub(crate) static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::seeded);
+
+/// A cluster bucket transport. Read only when the node is scraped.
+pub trait BucketPool: std::fmt::Debug + Send + Sync {
+    /// Connections believed open at this instant.
+    fn open_connections(&self) -> usize;
+}
+
+/// Count each transport once, however many stores wrap it. Do not keep
+/// clients of stopped apps alive.
+pub fn watch_bucket_pool(pool: Arc<dyn BucketPool>) {
+    let mut pools = METRICS
+        .bucket_pools
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    pools.retain(|p| p.strong_count() != 0);
+    pools.push(Arc::downgrade(&pool));
+}
+
+/// A slow bucket connection was retired.
+pub fn bucket_slow_closed() {
+    inc(&METRICS.bucket_slow_closed);
+}
+
+/// From sending one HTTP attempt to receiving its response headers.
+pub fn bucket_first_byte(duration: Duration) {
+    METRICS.bucket_first_byte.observe(duration);
+}
 
 /// Why a holder wrote its ownership record a second time (ADR 0046).
 pub(crate) const WITNESS_REWRITE_WHYS: [&str; 5] = ["tail", "unnamed", "gone", "leaving", "silent"];

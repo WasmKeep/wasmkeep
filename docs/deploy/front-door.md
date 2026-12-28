@@ -270,7 +270,7 @@ those themselves.
 
 | Setup | Pros | Cons |
 | --- | --- | --- |
-| **DNS round robin, Caddy on every node** | No extra machine; automatic certificates; the simplest | A dead node keeps getting a share of new connections until DNS caches expire (browsers usually retry another address, many API clients do not); no health checks; no routing by actor, so more forwarding |
+| **DNS round robin, Caddy on every node** | No extra machine | The Caddys have to [share their certificates](#dns-round-robin-with-caddy); a dead node keeps getting a share of new connections until DNS caches expire (browsers usually retry another address, many API clients do not); no health checks; no routing by actor, so more forwarding |
 | **A floating IP moved by keepalived, HAProxy on the nodes** | No extra machine; failover in seconds; health checks and routing by actor | One node takes all incoming traffic at a time; keepalived to set up |
 | **A managed load balancer** (Hetzner, DigitalOcean, AWS...) | Nothing to run; health checks | A small monthly cost; some cannot hash on a path prefix |
 | **An outbound tunnel, HAProxy on the nodes** | No inbound port and no public address on the nodes; TLS ends at the provider | Every request goes through the provider; a connector to run on each node; needs the loopback load balancer [below](#an-outbound-tunnel) |
@@ -290,8 +290,25 @@ app.example.com {
 }
 ```
 
-Each node gets its own certificate. Requests for an actor owned elsewhere
-are forwarded by WasmKeep over the private network.
+**The three Caddys need one place for their certificates.** The authority
+checks the name by a request to any of the three addresses, and
+[every one of them has to answer](https://letsencrypt.org/docs/challenge-types/).
+Three Caddys on their own do not know of each other's checks: a
+certificate may come by luck, and its renewal fail weeks later. Choose one:
+
+- **[Shared storage](https://caddyserver.com/docs/automatic-https)** for all
+  three, through one of Caddy's storage modules. They then act as one: any
+  of them answers, and one renews for all.
+- **The DNS challenge,** with Caddy's module for your DNS provider. No request
+  to the nodes is needed. Each node then holds a key to your DNS.
+- **A certificate that you bring,** renewed on one machine and copied to all
+  three (`tls cert.pem key.pem` in the Caddyfile).
+
+Both kinds of modules need a Caddy that was built with them. Try it against the
+authority's staging address first: failed tries count against a limit.
+
+Requests for an actor owned elsewhere are forwarded by WasmKeep over the
+private network.
 
 ### A floating IP with keepalived
 
