@@ -69,6 +69,10 @@
   so unchanged components reused by deployments are not always the first
   evicted when the cache reaches its size or entry limit (#1122).
 
+- A node still checking its app during startup leaves `map check` requests
+  available for a ready node, or for retry within the command's time limit,
+  instead of claiming them and immediately reporting "not checked" (#1134).
+
 - `state give-up-sealing` bounds each attempt to restore the encryption marker
   when sealing finishes concurrently. A silent bucket now leads to an explicit
   warning that the marker may be off, even with the bucket client's timeout

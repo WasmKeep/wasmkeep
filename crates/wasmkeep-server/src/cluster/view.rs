@@ -802,6 +802,11 @@ impl Cluster {
     /// again.
     pub(crate) async fn claim_ask(&self, key: &str) -> Result<bool, String> {
         use wasmkeep_cluster::lease::Bucket as _;
+        // Leave the claim for a ready peer, or for a later pass on this
+        // node. An error is retried without writing a terminal answer.
+        if let Some(why) = self.not_ready() {
+            return Err(why.to_owned());
+        }
         let key = crate::asks::claim_key(key);
         let claim = (self.control_keys).create(&key, format!("{}\n", self.node_id).into_bytes());
         match tokio::time::timeout(self.heartbeat_read_attempt, claim).await {
