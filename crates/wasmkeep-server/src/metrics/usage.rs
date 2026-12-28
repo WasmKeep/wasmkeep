@@ -9,6 +9,11 @@ use std::task::{Context, Poll};
 #[derive(Debug, Default)]
 pub(crate) struct Usage {
     pub requests: AtomicU64,
+    // Live limits and refusals are separate from saved usage.
+    pub requests_per_second: AtomicU64,
+    pub request_burst: AtomicU64,
+    pub actor_cpu_ms: AtomicU64,
+    pub rate_refusals: AtomicU64,
     pub actor_ns: Arc<AtomicU64>,
     pub front_ns: Arc<AtomicU64>,
     pub sql_ns: Arc<AtomicU64>,
@@ -17,6 +22,19 @@ pub(crate) struct Usage {
     pub service: Traffic,
     pub connector: Traffic,
     pub bucket: Arc<BucketUsage>,
+}
+
+impl Usage {
+    pub(crate) fn set_limits(&self, rate: Option<(usize, usize)>, cpu: Duration) {
+        let (rate, burst) = rate.unwrap_or_default();
+        self.requests_per_second
+            .store(rate as u64, Ordering::Relaxed);
+        self.request_burst.store(burst as u64, Ordering::Relaxed);
+        self.actor_cpu_ms.store(
+            u64::try_from(cpu.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 #[derive(Debug, Default)]

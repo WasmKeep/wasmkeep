@@ -18,6 +18,22 @@ impl ActorService {
         config: ActorConfig,
         classes: Vec<(String, Component, Vec<u8>)>,
     ) -> Result<Self, Error> {
+        let cpu = config.app_limits.actor_cpu.unwrap_or(runtime.cpu_budget());
+        if config.app_limits.actor_cpu.is_some() && (cpu.is_zero() || cpu > runtime.cpu_budget()) {
+            return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
+                "actor-cpu-budget-ms must be positive and within the node budget",
+            )));
+        }
+        if config.app_limits.configured()
+            && config
+                .cluster
+                .as_ref()
+                .is_some_and(|c| c.cluster_plaintext == crate::ClusterPlaintext::Accept)
+        {
+            return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
+                "app limits require a separate cluster port with mutual TLS",
+            )));
+        }
         // A call the host takes must be lifted whole before the host's own
         // check can answer it: the runtime's host-call limit stays above a
         // storage call at its bound (with room for the call's framing) and
@@ -155,6 +171,7 @@ impl ActorService {
         // Its work is recorded under its app (ADR 0038, section 9).
         let app_labels = crate::metrics::app_labels(root.tenant(), root.app());
         let usage = crate::metrics::usage::usage(root.tenant(), root.app());
+        usage.set_limits(config.app_limits.request_caps(), cpu);
         let factory_usage = Arc::clone(&usage);
         let connect_labels = Arc::clone(&app_labels);
         let factory_app_labels = Arc::clone(&app_labels);
@@ -184,6 +201,7 @@ impl ActorService {
         let factory_codeless = Arc::clone(&codeless);
         let factory_runtime = runtime.clone();
         let limits = EventLimits {
+            cpu,
             wall: config.wall_per_event,
             retry_initial: config.alarm_retry_initial,
             retry_max: config.alarm_retry_max,
@@ -445,6 +463,7 @@ impl ActorService {
                 front: front_slot,
                 limits: std::sync::RwLock::new(config.limits),
                 rate_limiter: Default::default(),
+                app_limits: config.app_limits,
                 not_now_warns: crate::warn_limit::WarnLimit::once(
                     "this node cannot run the actor now",
                 ),

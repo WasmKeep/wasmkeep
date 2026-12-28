@@ -1640,6 +1640,45 @@ fn render_usage(out: &mut String, m: &Metrics, runs: &[AppRun]) {
         );
     }
     let seconds = |v: &AtomicU64| Duration::from_nanos(v.load(Ordering::Relaxed)).as_secs_f64();
+    for (name, help, read) in [
+        (
+            "wasmkeep_app_requests_per_second",
+            "Request tokens earned per second on this node.",
+            (|u: &usage::Usage| u.requests_per_second.load(Ordering::Relaxed) as f64)
+                as fn(&usage::Usage) -> f64,
+        ),
+        (
+            "wasmkeep_app_request_burst",
+            "Maximum request tokens on this node.",
+            |u: &usage::Usage| u.request_burst.load(Ordering::Relaxed) as f64,
+        ),
+        (
+            "wasmkeep_app_actor_cpu_budget_seconds",
+            "Guest CPU budget per actor event.",
+            |u: &usage::Usage| {
+                Duration::from_millis(u.actor_cpu_ms.load(Ordering::Relaxed)).as_secs_f64()
+            },
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+        for (labels, u) in &apps {
+            let value = read(u);
+            if value > 0.0 {
+                let _ = writeln!(out, "{name}{{{labels}}} {value}");
+            }
+        }
+    }
+    let name = "wasmkeep_app_limit_refusals_total";
+    head(out, name, "Attempts refused by the operator's app limits.");
+    for (labels, u) in &apps {
+        if u.requests_per_second.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(
+                out,
+                "{name}{{{labels},reason=\"request_rate\"}} {}",
+                u.rate_refusals.load(Ordering::Relaxed)
+            );
+        }
+    }
     let name = "wasmkeep_app_guest_seconds_total";
     head(
         out,

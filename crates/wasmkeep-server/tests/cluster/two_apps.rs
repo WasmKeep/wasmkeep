@@ -27,6 +27,7 @@ struct Def {
     blob: bool,
     /// Its stored-bytes limit, counted every 100 ms.
     quota: Option<u64>,
+    limits: Option<wasmkeep_server::AppLimits>,
 }
 
 const fn def(
@@ -44,6 +45,7 @@ const fn def(
         min_resident: None,
         blob: false,
         quota: None,
+        limits: None,
     }
 }
 
@@ -156,6 +158,7 @@ async fn process_limited(
                 let mut config = ActorConfig::new(&data);
                 config.tenant = d.tenant.into();
                 config.app = d.app.into();
+                config.app_limits = d.limits.unwrap_or_default();
                 // As the CLI does: node links under the app's first hostname.
                 config.blob_links.base = d.hosts.first().map(|h| format!("https://{h}"));
                 config.mailbox.idle_timeout = Duration::from_secs(30);
@@ -195,6 +198,7 @@ async fn process_limited(
                         .map_err(|e| e.to_string())?;
                     config.assets = version.assets;
                     config.access = version.access;
+                    config.limits = version.limits;
                     cluster.follows_app = true;
                     follow = Some((app, current.seq));
                     version
@@ -1719,4 +1723,144 @@ async fn not_served_yet(addr: std::net::SocketAddr) {
         Err(_) if cfg!(target_os = "linux") => panic!("{addr}: held, not refused"),
         Err(_) => {}
     }
+}
+
+fn limited(mut d: Def, rate: usize, burst: usize) -> Def {
+    let mut limits = wasmkeep_server::AppLimits::default();
+    limits.set_request_rate(rate, burst).unwrap();
+    d.limits = Some(limits);
+    d
+}
+
+#[tokio::test]
+async fn operator_limit_precedes_owner_reads_and_refills_per_tenant() {
+    if !over_tls() {
+        return;
+    }
+    let read = Arc::new(AtomicBool::new(true));
+    let store = super::ingress_limits::watch_owner_read(read.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let p = process(
+        &store,
+        dir.path(),
+        &[
+            limited(def("a", "acme", "shop", &["a.test"]), 100, 20),
+            limited(def("b", "beta", "shop", &["b.test"]), 100, 20),
+        ],
+    )
+    .await;
+    // Keep a runnable task so socket I/O cannot advance the paused clock.
+    tokio::time::pause();
+    let clock = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    for i in 0..20 {
+        let r = to(
+            p.public,
+            "a.test",
+            "GET",
+            &format!("/actor/counter/n{i}"),
+            &format!("x-client-id: {i}\r\n"),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let path = "/actor/counter/race";
+    let marks = "x-wasmkeep-app: acme/shop\r\nx-wasmkeep-forwarded: 1\r\n";
+    let r = to(p.public, "a.test", "GET", path, marks).await;
+    assert!(read.load(Ordering::Acquire), "attempt 21 read the owner");
+    assert_eq!((r.status, r.retry_after.as_deref()), (429, Some("1")));
+    assert_eq!(
+        wasmkeep_server::metrics::usage_snapshot("acme", "shop")[0],
+        21
+    );
+    assert_eq!(to(p.public, "b.test", "GET", path, "").await.status, 200);
+    assert!(
+        !read.load(Ordering::Acquire),
+        "the store saw the sibling's lookup"
+    );
+    tokio::time::advance(Duration::from_millis(9)).await;
+    assert_eq!(to(p.public, "a.test", "GET", path, "").await.status, 429);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(to(p.public, "a.test", "GET", path, "").await.status, 200);
+    assert_eq!(to(p.public, "a.test", "GET", path, "").await.status, 429);
+    clock.abort();
+    tokio::time::resume();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_limit_survives_a_whole_deploy_and_a_runtime_restart() {
+    use object_store::ObjectStoreExt as _;
+    if !over_tls() {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let app = AppRef::new(Arc::clone(&store), "", "acme", "shop");
+    app.deploy(
+        &deploy_runtime(),
+        vec![("counter".into(), counter_wasm().to_vec())],
+    )
+    .await
+    .unwrap();
+    let mut shop = limited(SHOP_BLOG[0].clone(), 1, 64);
+    shop.deployed = true;
+    let p = process(&store, dir.path(), &[shop, SHOP_BLOG[1].clone()]).await;
+    let spend = async || {
+        to(p.public, "shop.test", "GET", "/missing", "")
+            .await
+            .status
+    };
+    for _ in 0..64 {
+        assert_eq!(spend().await, 404);
+    }
+    assert_eq!(spend().await, 429);
+    let old = p.service("shop-1").unwrap();
+    let version = app
+        .deploy_changes(
+            &deploy_runtime(),
+            wasmkeep_server::apps::Changes {
+                assets: super::assets::changes(b"shop").assets,
+                ..wasmkeep_server::apps::Changes::whole(None, vec![])
+            },
+        )
+        .await
+        .unwrap();
+    runs_deploy(&old, version.current.seq).await;
+    // A restart takes at least a second. Allow for refill during the wait.
+    let check = async || {
+        for _ in 0..32 {
+            let r = to(p.public, "shop.test", "GET", "/index.html", "").await;
+            if r.status == 429 {
+                return;
+            }
+            assert_eq!((r.status, r.body.as_str()), (200, "shop"));
+        }
+        panic!("a fresh burst");
+    };
+    check().await;
+    let before = token_of(&store, "shop-1").await;
+    let fence = wasmkeep_cluster::node_lease::NodeLeaseObject {
+        state: wasmkeep_cluster::node_lease::NodeState::Fenced,
+        instance: Some(before.clone()),
+        written_at_ms: now_ms(),
+    };
+    store
+        .put(&"nodes/shop-1".into(), fence.encode().into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), old.node_id_lost())
+        .await
+        .unwrap();
+    eventually("shop restarted", async || {
+        to(p.public, "shop.test", "GET", "/_wasmkeep/ready", "")
+            .await
+            .status
+            == 200
+            && token_of(&store, "shop-1").await != before
+    })
+    .await;
+    check().await;
 }
