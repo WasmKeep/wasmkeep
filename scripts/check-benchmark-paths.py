@@ -134,6 +134,8 @@ REVIEWED_PATHS = {
     "docs/concepts.md": {"/history?limit=20"},
     # A route of the examples of a sharded map.
     "docs/kv-and-queues.md": {"/setup"},
+    # The scheduled report handler's HTTP route, not a local directory.
+    "docs/scheduled-jobs.md": {"/daily"},
     "docs/deploy/three-nodes.md": {"/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache"},
     "docs/deploy/front-door.md": {"/actor"},
     "docs/deploy/https.md": {

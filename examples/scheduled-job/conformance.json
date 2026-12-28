@@ -1,0 +1,206 @@
+[
+  {
+    "name": "first",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 1,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": false
+    },
+    "status": 200,
+    "reply": "report:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1000:scheduled\n",
+    "effects": 1
+  },
+  {
+    "name": "retry_after_restart",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 2,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": false
+    },
+    "status": 200,
+    "reply": "report:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1000:scheduled\n",
+    "effects": 1,
+    "restart": true
+  },
+  {
+    "name": "duplicate_returns_saved_answer",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 3000,
+      "attempt": 3,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": true
+    },
+    "status": 200,
+    "reply": "report:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1000:scheduled\n",
+    "effects": 1
+  },
+  {
+    "name": "manual",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 2000,
+      "attempt": 1,
+      "run_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "manual": true
+    },
+    "status": 200,
+    "reply": "report:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:2000:manual\n",
+    "effects": 2
+  },
+  {
+    "name": "another_job",
+    "caller": "acme/_jobs/other",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 1,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": false
+    },
+    "status": 403,
+    "reply": "forbidden\n",
+    "effects": 2
+  },
+  {
+    "name": "another_class",
+    "caller": "acme/reports/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 1,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": false
+    },
+    "status": 403,
+    "reply": "forbidden\n",
+    "effects": 2
+  },
+  {
+    "name": "another_tenant",
+    "caller": "other/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 1,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": false
+    },
+    "status": 403,
+    "reply": "forbidden\n",
+    "effects": 2
+  },
+  {
+    "name": "platform_command",
+    "caller": "command",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 1,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": false
+    },
+    "status": 403,
+    "reply": "forbidden\n",
+    "effects": 2
+  },
+  {
+    "name": "wrong_payload_job",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "other",
+      "scheduled_ms": 1000,
+      "attempt": 1,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": false
+    },
+    "status": 400,
+    "reply": "invalid payload\n",
+    "effects": 2
+  },
+  {
+    "name": "bad_run_id",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 1,
+      "run_id": "short",
+      "manual": false
+    },
+    "status": 400,
+    "reply": "invalid payload\n",
+    "effects": 2
+  },
+  {
+    "name": "bad_attempt",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 0,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": false
+    },
+    "status": 400,
+    "reply": "invalid payload\n",
+    "effects": 2
+  },
+  {
+    "name": "fractional_time",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1.5,
+      "attempt": 1,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": false
+    },
+    "status": 400,
+    "reply": "invalid payload\n",
+    "effects": 2
+  },
+  {
+    "name": "text_manual",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 1,
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manual": "false"
+    },
+    "status": 400,
+    "reply": "invalid payload\n",
+    "effects": 2
+  },
+  {
+    "name": "missing_field",
+    "caller": "acme/_jobs/nightly",
+    "payload": {
+      "job": "nightly",
+      "scheduled_ms": 1000,
+      "attempt": 1,
+      "manual": false
+    },
+    "status": 400,
+    "reply": "invalid payload\n",
+    "effects": 2
+  },
+  {
+    "name": "malformed_json",
+    "caller": "acme/_jobs/nightly",
+    "payload": "{",
+    "status": 400,
+    "reply": "invalid payload\n",
+    "effects": 2
+  }
+]

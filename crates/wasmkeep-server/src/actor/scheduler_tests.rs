@@ -809,3 +809,6 @@ async fn repeat_a_partial_apply_after_restart_and_list_a_full_version() {
 
 #[path = "scheduler_admission_tests.rs"]
 mod admission;
+
+#[path = "scheduler_examples_tests.rs"]
+mod scheduler_examples;

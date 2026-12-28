@@ -1,0 +1,16 @@
+# Prepared example: this build still refuses production job deployment.
+[app]
+tenant = "acme"
+name = "scheduled-demo"
+
+[classes.reports]
+component = "scheduled-job.wasm"
+build = "./build.sh"
+watch = ["scheduled_job.c"]
+access = "internal"
+
+[jobs.nightly]
+cron = "0 3 * * *"
+timezone = "UTC"
+actor = "reports/main"
+path = "/daily"

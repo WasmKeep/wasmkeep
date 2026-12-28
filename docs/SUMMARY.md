@@ -35,6 +35,7 @@
 - [Files](files.md)
 - [When a node dies, and how it scales](failover-and-scaling.md)
 - [Key-value and queues](kv-and-queues.md)
+- [Scheduled jobs (not yet enabled)](scheduled-jobs.md)
 - [Workflows](workflows.md)
   - [Workflows with named steps](named-steps.md)
 - [A database kept by one actor](database.md)
