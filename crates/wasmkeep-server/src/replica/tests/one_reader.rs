@@ -1077,24 +1077,39 @@ async fn a_long_history_near_by_is_listed_page_after_page() {
     }
 }
 
-/// A range that goes silent is asked for again, alone; one refused ends the listing,
-/// and nothing of it is returned.
+/// The parts are an attempt. If one of them goes silent or is refused, as by a bucket that
+/// cannot answer so many requests at once, all is listed page after page, once: a restore
+/// waits for one silence more than it would have without them, and never fails by them.
 #[tokio::test(start_paused = true)]
-async fn a_range_that_goes_silent_is_asked_for_again() {
+async fn parts_that_a_bucket_does_not_answer_cost_one_silence() {
     use crate::replica::restore::{list_listed, list_to_restore};
     const PAGE: Duration = Duration::from_millis(300);
     let (scripted, store, prefix) = long_history().await;
     let serial = list_listed(&store, prefix, None).await.unwrap();
     *scripted.page.lock().unwrap() = Some(PAGE);
-    let start = tokio::time::Instant::now();
-    scripted.next_lists([List::HangAfter(1_000), List::Hang, List::Hang]);
-    let listed = list_to_restore(&store, prefix).await.unwrap();
-    assert!(listed == serial);
-    // The first page, a range that hung, and its own page.
-    let took = PAGE + READ_IDLE + PAGE;
-    assert_eq!((scripted.lists(), start.elapsed()), (13, took));
-
-    scripted.next_lists([List::HangAfter(1_000), List::Fail]);
+    let all_silent = || (0..10).map(|_| List::Hang).collect::<Vec<_>>();
+    for (parts, waited) in [
+        (all_silent(), READ_IDLE),
+        (vec![List::Hang], READ_IDLE),
+        (vec![List::Fail], Duration::ZERO),
+    ] {
+        let start = tokio::time::Instant::now();
+        // The first page, then what becomes of the parts.
+        scripted.next_lists(std::iter::once(List::HangAfter(1_000)).chain(parts));
+        let listed = list_to_restore(&store, prefix).await.unwrap();
+        assert!(listed == serial);
+        assert_eq!(start.elapsed(), PAGE + waited + PAGE * 10);
+        // The first page, the parts, one listing. A refusal ends the attempt at once.
+        let parts = if waited.is_zero() { 1 } else { 10 };
+        assert_eq!(scripted.lists(), 1 + parts + 1);
+    }
+    // The listing page after page then has its own tries, and says how it ends.
+    scripted.next_lists(
+        [List::HangAfter(1_000)]
+            .into_iter()
+            .chain(all_silent())
+            .chain([List::Fail]),
+    );
     let why = bucket_error(list_to_restore(&store, prefix).await);
     assert!(why.contains("connection reset"), "{why}");
 }

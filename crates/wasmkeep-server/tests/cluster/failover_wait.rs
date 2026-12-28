@@ -903,7 +903,8 @@ async fn a_long_history_is_restored_whole() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_a_long_history_is_restored_whole() {
     s3::run("long-history", async |store| {
-        taken_over_with_a_long_history(store, 10_000).await;
+        // Fewer than below: the S3 server of the tests is one process, and lists slowly.
+        taken_over_with_a_long_history(store, 6_000).await;
     })
     .await;
 }

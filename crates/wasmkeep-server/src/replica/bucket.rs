@@ -290,7 +290,10 @@ const FAR: Duration = Duration::from_millis(100);
 
 /// [`list`], of an actor's history, a long one in ranges side by side
 /// ([`wasmkeep_cluster::listing`]) if a page takes [`FAR`]: every key under `prefix`, as the
-/// serial listing gives them, and in the same order. A bucket that lists in no order is listed
+/// serial listing gives them, and in the same order. The ranges are an attempt, one try
+/// each: if the bucket does not answer one of them within the idle limit, or refuses it, all
+/// is listed page after page. A bucket that works on one request after the other would let
+/// the last of ten wait too long, again and again, though it answers each in good time. A bucket that lists in no order is listed
 /// serially.
 pub(super) async fn list_history(
     store: &dyn ObjectStore,
@@ -319,6 +322,28 @@ pub(super) async fn list_history(
     let Some(ranges) = ranges else {
         return Ok(objects);
     };
+    match in_ranges(store, &under, &ranges, limits).await {
+        Ok(rest) => objects.extend(rest),
+        Err(e) => {
+            tracing::info!(prefix, error = ?e, "the parts of a listing were not answered side by side; listing page after page");
+            return list(store, prefix, limits).await;
+        }
+    }
+    // A range ends at the first key past it, which is right in this order alone.
+    if objects.is_sorted_by(|(a, _), (b, _)| a < b) {
+        return Ok(objects);
+    }
+    list(store, prefix, limits).await
+}
+
+/// The objects of `ranges`, asked for side by side, each once.
+async fn in_ranges(
+    store: &dyn ObjectStore,
+    under: &Under,
+    ranges: &[wasmkeep_cluster::listing::Range],
+    limits: ListLimits,
+) -> Result<Vec<Listed>, ListError> {
+    let mut objects = Vec::new();
     let mut left = ranges.iter();
     let mut asked = futures_util::stream::FuturesOrdered::new();
     let mut done = 0;
@@ -332,11 +357,10 @@ pub(super) async fn list_history(
                 }
             }
             let Some(range) = left.next() else { break };
-            let under = &under;
             asked.push_back(async move {
                 let after = under.location(&range.after).map_err(ListError::Refused)?;
                 let past = |listed: &[Listed]| listed.last().is_some_and(|(k, _)| range.is_past(k));
-                let mut listed = part(store, under, Some(&after), limits, past).await?;
+                let mut listed = part_within(store, under, Some(&after), limits, 1, past).await?;
                 if past(&listed) {
                     listed.pop();
                 }
@@ -350,11 +374,7 @@ pub(super) async fn list_history(
         done += 1;
         lanes.truncate(asked.len());
     }
-    // A range ends at the first key past it, which is right in this order alone.
-    if objects.is_sorted_by(|(a, _), (b, _)| a < b) {
-        return Ok(objects);
-    }
-    list(store, prefix, limits).await
+    Ok(objects)
 }
 
 /// A prefix, as a store takes it and as it gives it back.
@@ -383,21 +403,33 @@ impl Under {
     }
 }
 
-/// The objects under a prefix, after `after` if there is one, up to and with the one
-/// after which `enough` says so, given all listed until then.
+/// [`part_within`] the attempts of a listing.
 async fn part(
     store: &dyn ObjectStore,
     under: &Under,
     after: Option<&StorePath>,
     limits: ListLimits,
-    mut enough: impl FnMut(&[Listed]) -> bool,
+    enough: impl FnMut(&[Listed]) -> bool,
 ) -> Result<Vec<Listed>, ListError> {
-    let prefix = under.base.as_ref();
     let attempts = if limits.idle.is_some() {
         READ_ATTEMPTS
     } else {
         1
     };
+    part_within(store, under, after, limits, attempts, enough).await
+}
+
+/// The objects under a prefix, after `after` if there is one, up to and with the one
+/// after which `enough` says so, given all listed until then, in at most `attempts`.
+async fn part_within(
+    store: &dyn ObjectStore,
+    under: &Under,
+    after: Option<&StorePath>,
+    limits: ListLimits,
+    attempts: u32,
+    mut enough: impl FnMut(&[Listed]) -> bool,
+) -> Result<Vec<Listed>, ListError> {
+    let prefix = under.base.as_ref();
     'attempts: for _ in 0..attempts {
         let mut listing = match after {
             None => store.list(Some(&under.base)),

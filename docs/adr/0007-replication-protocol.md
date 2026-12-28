@@ -332,6 +332,10 @@ early did not help: a listing of more than 4,096 objects had nothing read.
   key past it. A bucket that lists in no order (S3 directory buckets) is found out by the
   keys it gave, and listed page after page. One that gave every key in order but one, past
   the end of a range, would not be: what followed in that range would be missing.
+- **The parts are an attempt,** one try each. If the bucket does not answer one of them for
+  5 s, or refuses it, all is listed page after page. A bucket that works on one request
+  after the other would let the last of ten wait too long each time. At worst a restore so
+  waits for the first page and one silence of 5 s more than without parts.
 - **Bounds.** A listing asks for at most 64 ranges, wider ones for a longer history.
   All listings of a node share 64 places, and each has one of its own besides: a
   hundred at once are not slower than before. Requests: one page more for each
