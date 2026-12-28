@@ -46,6 +46,20 @@ fn succeeded(output: &Output) {
     );
 }
 
+fn changes(bucket: &S3, url: &str, scope: &str) -> Vec<serde_json::Value> {
+    let result = wasmkeep(
+        &bucket.settings(),
+        &["app", "changes", "--bucket", url, scope, "--json"],
+    );
+    succeeded(&result);
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+async fn object_json(bucket: &S3, key: &str) -> serde_json::Value {
+    let object = bucket.store.get(&Key::from(key)).await.unwrap();
+    serde_json::from_slice(&object.bytes().await.unwrap()).unwrap()
+}
+
 /// An app of one actor under `prod` in `bucket`, finalized.
 async fn seed(bucket: &S3, dir: &Path) {
     let state = StateDir {
@@ -83,6 +97,44 @@ async fn seed(bucket: &S3, dir: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scheduled_backups_need_no_history_rights() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = S3::start("live", "us-east-1").await;
+    let archive = S3::start("archive", "eu-west-3").await;
+    seed(&live, &dir.path().join("data")).await;
+    live.read_only("prod/changes/");
+    archive.read_only("fleet/changes/");
+    let file = dir.path().join("archive.env");
+    std::fs::write(&file, archive.env_file()).unwrap();
+    succeeded(&backup(
+        &live,
+        &[
+            "create",
+            "--bucket",
+            "s3://live/prod",
+            "--all",
+            "--to",
+            "s3://archive/fleet",
+            "--to-env",
+            file.to_str().unwrap(),
+        ],
+    ));
+    let before = live.taken();
+    succeeded(&backup(
+        &archive,
+        &["prune", "--from", "s3://archive/fleet", "--keep-runs", "2"],
+    ));
+    assert_eq!(live.taken(), before);
+    let keys = archive.keys().await;
+    assert!(keys.iter().any(|k| k == "fleet/latest"));
+    assert!(keys.iter().any(|k| k.starts_with("fleet/prune-done/")));
+    for bucket in [live, archive] {
+        assert!(bucket.taken().iter().all(|r| !r.contains("/changes/")));
+        assert!(bucket.refused().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_backup_restores_into_a_bucket_of_another_account_and_region() {
     let dir = tempfile::tempdir().unwrap();
     let live: Arc<S3> = S3::start("live", "us-east-1").await;
@@ -93,6 +145,7 @@ async fn a_backup_restores_into_a_bucket_of_another_account_and_region() {
     std::fs::write(&file, archive.env_file()).unwrap();
     let file = file.to_str().unwrap();
 
+    live.read_only("");
     let create = [
         "create",
         "--bucket",
@@ -105,6 +158,12 @@ async fn a_backup_restores_into_a_bucket_of_another_account_and_region() {
         file,
     ];
     succeeded(&backup(&live, &create));
+    assert!(
+        live.taken()
+            .iter()
+            .all(|r| r.starts_with("GET ") || r.starts_with("HEAD "))
+    );
+    let latest = object_json(&archive, "fleet/latest").await;
 
     let restore = [
         "restore",
@@ -122,6 +181,10 @@ async fn a_backup_restores_into_a_bucket_of_another_account_and_region() {
 
     let with_file = [&restore[..], &["--from-env", file]].concat();
     succeeded(&backup(&recovery, &with_file));
+    let restored = changes(&recovery, "s3://recovery/prod", "--all");
+    assert_eq!(restored[0]["operation"], "backup-restore");
+    assert!(latest["run"].is_string());
+    assert_eq!(restored[0]["archive_id"], latest["run"]);
     for key in live.keys().await {
         let bytes = async |bucket: &S3| {
             let key = Key::parse(&key).unwrap();
@@ -150,6 +213,7 @@ async fn a_backup_restores_into_a_bucket_of_another_account_and_region() {
     for key in recovery.keys().await {
         assert!(!key.contains("before-restore/") && !key.contains("runs/"));
     }
+    assert!(!archive.keys().await.iter().any(|k| k.contains("/changes/")));
     assert_eq!(archive.refused(), [""; 0]);
     assert_eq!(live.refused(), [""; 0]);
 }
@@ -176,6 +240,86 @@ async fn archived(dir: &Path) -> (Arc<S3>, Arc<S3>, String) {
             .unwrap();
     }
     (live, archive, file)
+}
+
+/// Refused late, after the whole archive was checked: the target is as it was, without even
+/// a record of the try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_is_refused_writes_nothing_to_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, _archive, file) = archived(dir.path()).await;
+    let target = S3::start("recovery", "ap-south-1").await;
+    // The same floor, so that nothing refuses before the look at what is there.
+    let floor = Key::from("prod/formats/acme/shop/floor");
+    let body = live.store.get(&floor).await.unwrap().bytes().await.unwrap();
+    target.store.put(&floor, body.into()).await.unwrap();
+    let there = Key::from("prod/state/acme/shop/actors/cart/somebody/head");
+    let body = object_store::PutPayload::from_static(b"of another life");
+    target.store.put(&there, body).await.unwrap();
+    let before = target.keys().await;
+    let restore = [
+        "restore",
+        "--from",
+        "s3://archive/fleet",
+        "--from-env",
+        &file,
+        "--app",
+        "acme/shop",
+        "--bucket",
+        "s3://recovery/prod",
+    ];
+    let refused = backup(&target, &restore);
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("requires --in-place"), "{said}");
+    assert_eq!(target.keys().await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_abort_and_resume_record_the_run_in_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, archive, file) = archived(dir.path()).await;
+    let target = S3::start("recovery", "ap-south-1").await;
+    let args = [
+        "restore",
+        "--from",
+        "s3://archive/fleet",
+        "--from-env",
+        &file,
+        "--app",
+        "acme/shop",
+        "--bucket",
+        "s3://recovery/prod",
+    ];
+    target.fail_puts(Some("prod/state/"));
+    assert!(!backup(&target, &args).status.success());
+    let journal = object_json(&target, "prod/apps/acme/shop/restoring").await;
+    let id = journal["nonce"].as_str().unwrap();
+
+    // Stop the abort at the lock so the same restore can resume.
+    target.fail_puts(Some("prod/apps/acme/shop/restore-lock"));
+    assert!(
+        !backup(&target, &[&args[..], &["--abort"]].concat())
+            .status
+            .success()
+    );
+    target.fail_puts(None);
+    succeeded(&backup(&target, &[&args[..], &["--resume", id]].concat()));
+
+    let rows = changes(&target, "s3://recovery/prod", "--all");
+    assert_eq!(rows.len(), 3);
+    for (op, outcome) in [
+        ("backup-restore", "failed"),
+        ("backup-restore-abort", "failed"),
+        ("backup-restore-resume", "ok"),
+    ] {
+        let row = rows.iter().find(|row| row["operation"] == op).unwrap();
+        assert_eq!(row["outcome"], outcome);
+        assert_eq!(row["archive_id"], journal["run"]);
+    }
+    for bucket in [live, archive] {
+        assert!(bucket.keys().await.iter().all(|k| !k.contains("/changes/")));
+    }
 }
 
 const ACTOR: [&str; 7] = [
@@ -210,6 +354,10 @@ async fn an_actor_restores_from_an_archive_of_another_account() {
         let stray = live.refused().len();
 
         let args = [&ACTOR[..], &source, &["--from-env", &file]].concat();
+        live.fail_puts(Some("prod/changes/"));
+        assert!(!wasmkeep(&live.settings(), &args).status.success());
+        assert_eq!(before, (live.keys().await, archive.keys().await));
+        live.fail_puts(None);
         let output = wasmkeep(&live.settings(), &args);
         succeeded(&output);
         assert_eq!(live.refused().len(), stray, "asked the live endpoint");
@@ -220,7 +368,12 @@ async fn an_actor_restores_from_an_archive_of_another_account() {
         let run = pins[0]
             .strip_prefix(&format!("{prefix}/restoring/"))
             .unwrap();
-        let staged = without(live.keys().await, &before.0);
+        let rows = changes(&live, "s3://live/prod", "--all");
+        assert_eq!(rows[0]["operation"], "actor-restore");
+        assert_eq!(rows[0]["archive_id"], run);
+        assert_eq!(rows[0]["outcome"], "requested");
+        let mut staged = without(live.keys().await, &before.0);
+        staged.retain(|k| !k.starts_with("prod/changes/"));
         let request = staged
             .iter()
             .find(|k| k.contains("/restores/") && !k.ends_with(".ltx"))
@@ -261,6 +414,9 @@ async fn an_actor_restores_from_an_archive_of_another_account() {
             &[&ACTOR[..], &["--resume", id]].concat(),
         ));
         assert_eq!(archive.taken().len(), asked);
+        let rows = changes(&live, "s3://live/prod", "--all");
+        assert_eq!(rows[0]["operation"], "actor-restore-resume");
+        assert_eq!(rows[0]["outcome"], "ok");
         for key in staged {
             live.store.delete(&Key::parse(key).unwrap()).await.unwrap();
         }

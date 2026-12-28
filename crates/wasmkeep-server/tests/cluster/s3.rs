@@ -4,6 +4,14 @@ use futures_util::{FutureExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 
 pub(super) async fn run(name: &str, test: impl AsyncFnOnce(Arc<dyn ObjectStore>)) {
+    run_at(name, async |store, _, _| test(store).await).await;
+}
+
+/// [`run`], with the bucket itself and the prefix of the test's objects in it.
+pub(super) async fn run_at(
+    name: &str,
+    test: impl AsyncFnOnce(Arc<dyn ObjectStore>, object_store::aws::AmazonS3, String),
+) {
     let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
@@ -15,8 +23,11 @@ pub(super) async fn run(name: &str, test: impl AsyncFnOnce(Arc<dyn ObjectStore>)
         "testprep-{name}-{}",
         wasmkeep_cluster::control::new_request_id()
     );
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::prefix::PrefixStore::new(s3, prefix));
-    let result = std::panic::AssertUnwindSafe(test(store.clone()))
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::prefix::PrefixStore::new(
+        s3.clone(),
+        prefix.clone(),
+    ));
+    let result = std::panic::AssertUnwindSafe(test(store.clone(), s3, prefix))
         .catch_unwind()
         .await;
     for meta in store.list(None).try_collect::<Vec<_>>().await.unwrap() {

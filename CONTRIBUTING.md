@@ -153,7 +153,8 @@ repository rules, not elapsed time:
   examples, dependency and licence checks, the docs site, the
   publication backstop described below, the LTX conformance, the workspace
   tests on Linux x86_64, in shards (`test (ubuntu-latest)` passes when
-  every shard did), and the cluster suites built as the next minor release.
+  every shard did), the S3 suites, and the cluster suites built as the next
+  minor release.
   A test that fails once is run again and reported as flaky. The
   dependency check reads the security advisories only when the pull
   request changes a `Cargo.lock` or `deny.toml`. A pull request that
@@ -172,8 +173,8 @@ repository rules, not elapsed time:
   when required checks pass; optional jobs do not hold the merge.
 - **On a push to `main` or to a `release/**` branch**: the full suite but
   macOS. That adds the tests on Linux arm64 (with no retry on either
-  platform), the advisories, every language, the longer TypeScript tests, the
-  S3 suites and the PostgreSQL suites. The job `full suite` passes when every one of them
+  platform), the advisories, every language, the longer TypeScript tests
+  and the PostgreSQL suites. The job `full suite` passes when every one of them
   did; a release needs it on its commit ([releasing](docs/releasing.md)).
   Only the latest commit runs: a newer push replaces the run in progress,
   except for a release commit's. A failure there is fixed forward.

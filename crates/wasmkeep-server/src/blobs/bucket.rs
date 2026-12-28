@@ -217,16 +217,30 @@ impl Bucket {
             return Ok(None);
         };
         let (start, length) = clamp(Some(range), i.size)?;
+        let source = self.open_part(ns, key, &i.etag, start, length).await?;
+        Ok(source.map(|source| (i, source)))
+    }
+
+    /// The bytes `[start, start + length)`, within the file, of its version `etag`. Nothing
+    /// else is asked of the bucket. `None`: there is no file any more.
+    pub(super) async fn open_part(
+        &self,
+        ns: &Namespace,
+        key: &str,
+        etag: &str,
+        start: u64,
+        length: u64,
+    ) -> Result<Option<Source>, BlobError> {
         if length == 0 {
-            return Ok(Some((i, Source::Empty)));
+            return Ok(Some(Source::Empty));
         }
         let options = GetOptions {
             range: Some(GetRange::Bounded(start..start + length)),
-            if_match: (!i.etag.is_empty()).then(|| i.etag.clone()),
+            if_match: (!etag.is_empty()).then(|| etag.to_owned()),
             ..GetOptions::default()
         };
-        match self.store.get_opts(&path, options).await {
-            Ok(r) => Ok(Some((i, Source::Bucket(r.into_stream())))),
+        match self.store.get_opts(&self.path(ns, key)?, options).await {
+            Ok(r) => Ok(Some(Source::Bucket(r.into_stream()))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(object_store::Error::Precondition { .. }) => {
                 Err(unavailable("the file changed while it was opened"))

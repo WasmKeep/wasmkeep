@@ -70,7 +70,7 @@ pub(crate) fn run(command: &MapCommand) -> anyhow::Result<()> {
         .build()?;
     let clean = match command {
         MapCommand::Check(args) => rt.block_on(check(args))?,
-        MapCommand::Repair(args) => rt.block_on(repair::run(args))?,
+        MapCommand::Repair(args) => args.record.report(rt.block_on(repair::run(args)))?,
     };
     if !clean {
         std::process::exit(NOT_CLEAN);

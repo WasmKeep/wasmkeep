@@ -1,6 +1,7 @@
 //! `wasmkeep actor`: move and delete (the other subcommands live in their own modules).
 
 use super::*;
+use wasmkeep_cli::changes::Actor;
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ActorCommand {
@@ -50,6 +51,8 @@ pub(super) enum ActorCommand {
 
 #[derive(Debug, Args)]
 pub(super) struct DeleteArgs {
+    #[command(flatten)]
+    pub(super) record: crate::RecordArgs,
     /// Resume this operation ID without submitting another request.
     #[arg(long)]
     resume: Option<String>,
@@ -93,6 +96,8 @@ pub(super) struct DeleteArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct AcceptLossArgs {
+    #[command(flatten)]
+    pub(super) record: crate::RecordArgs,
     /// The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for
     /// the implicit app `default/default`. With `--node` too, only if it
     /// is this node that the actor waits for.
@@ -124,6 +129,8 @@ pub(super) struct AcceptLossArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct MoveArgs {
+    #[command(flatten)]
+    pub(super) record: crate::RecordArgs,
     /// The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for
     /// the implicit app `default/default` (the name may contain `/`).
     actor: String,
@@ -159,6 +166,7 @@ pub(super) fn actor_move(args: &MoveArgs) -> anyhow::Result<()> {
     match actor_move_on(args, || open_bucket_unchecked(&args.bucket), settle) {
         Err(e) if e.downcast_ref::<MoveUndecided>().is_some() => {
             eprintln!("Error: {e}");
+            args.record.report(Ok(()))?;
             std::process::exit(MOVE_UNDECIDED_EXIT);
         }
         done => done,
@@ -284,49 +292,62 @@ pub(super) fn actor_move_on(
         // Replaces the actor's requests to other targets: the nodes order
         // requests by the bucket's whole seconds (ADR 0017, amendment of
         // 2026-11-28).
-        let written = control::write_move(&keys, &key).await;
-        // Deleted meanwhile (ADR 0028): the request is taken back.
-        if let Err(e) = refuse_deleted_async(&store, &prefix, tenant, &app).await {
-            let _ = keys.delete(&key).await;
-            return Err(e);
-        }
-        announce_intent_async(&keys).await;
-        let actor = format!("{tenant}/{class}/{name}");
-        match written {
-            Err(e) => Err(anyhow::anyhow!(
-                "the move request was not written: {e}. An earlier request for {actor} to \
-                 another target may have been removed already"
-            )),
-            Ok(control::MoveWrite::Alone) => anyhow::Ok(()),
-            Ok(control::MoveWrite::Unverified(e)) => Err(MoveUndecided(format!(
-                "the move request for {actor} to {to} was written, but the listing after it \
-                 failed ({e}): whether another request stands beside it is not known. \
-                 {ASK_AGAIN}"
-            ))
-            .into()),
-            Ok(control::MoveWrite::Concurrent(listed)) => {
-                if !listed.iter().any(|m| m.key() == key) {
-                    let outcome = settle_move(&keys, &key, to, listed, settle).await;
-                    return Err(MoveUndecided(format!(
-                        "the move request for {actor} to {to} was written but is no longer listed: \
-                         {outcome}. {ASK_AGAIN}"
-                    ))
-                    .into());
+        let change = args.record.recording().change(
+            &store,
+            &prefix,
+            Some((tenant, &app)),
+            Operation::ActorMove(Actor(class.clone(), name.clone()), to.clone()),
+        );
+        change
+            .run(async {
+                let written = control::write_move(&keys, &key).await;
+                // Deleted meanwhile (ADR 0028): the request is taken back.
+                if let Err(e) = refuse_deleted_async(&store, &prefix, tenant, &app).await {
+                    let _ = keys.delete(&key).await;
+                    return Err(e);
                 }
-                let others: Vec<&str> = listed
-                    .iter()
-                    .filter(|m| m.key() != key)
-                    .map(|m| m.target.as_str())
-                    .collect();
-                let others = others.join(", ");
-                let outcome = settle_move(&keys, &key, to, listed, settle).await;
-                Err(MoveUndecided(format!(
-                    "another move request for {actor} was written at the same time (to \
-                     {others}), and the nodes decide which counts: {outcome}. {ASK_AGAIN}"
-                ))
-                .into())
-            }
-        }
+                announce_intent_async(&keys).await;
+                let actor = format!("{tenant}/{class}/{name}");
+                if written.is_ok() {
+                    change.requested();
+                }
+                match written {
+                    Err(e) => Err(anyhow::anyhow!(
+                        "the move request was not written: {e}. An earlier request for {actor} to \
+                         another target may have been removed already"
+                    )),
+                    Ok(control::MoveWrite::Alone) => anyhow::Ok(()),
+                    Ok(control::MoveWrite::Unverified(e)) => Err(MoveUndecided(format!(
+                        "the move request for {actor} to {to} was written, but the listing after it \
+                         failed ({e}): whether another request stands beside it is not known. \
+                         {ASK_AGAIN}"
+                    ))
+                    .into()),
+                    Ok(control::MoveWrite::Concurrent(listed)) => {
+                        if !listed.iter().any(|m| m.key() == key) {
+                            let outcome = settle_move(&keys, &key, to, listed, settle).await;
+                            return Err(MoveUndecided(format!(
+                                "the move request for {actor} to {to} was written but is no longer listed: \
+                                 {outcome}. {ASK_AGAIN}"
+                            ))
+                            .into());
+                        }
+                        let others: Vec<&str> = listed
+                            .iter()
+                            .filter(|m| m.key() != key)
+                            .map(|m| m.target.as_str())
+                            .collect();
+                        let others = others.join(", ");
+                        let outcome = settle_move(&keys, &key, to, listed, settle).await;
+                        Err(MoveUndecided(format!(
+                            "another move request for {actor} was written at the same time (to \
+                             {others}), and the nodes decide which counts: {outcome}. {ASK_AGAIN}"
+                        ))
+                        .into())
+                    }
+                }
+            })
+            .await
     })?;
     println!(
         "Asked the owner of {tenant}/{class}/{name} to move it to {} (expires in 5 minutes).",
@@ -396,95 +417,122 @@ pub(super) fn actor_delete_on(
             let check = crate::delete_guard::check(&app_store, &root, &args.secrets, &address);
             rt.block_on(check)?;
         }
-        // Before the request is filed: it may stand though the write of it fails.
-        println!("Operation ID: {id}");
-        rt.block_on(crate::file_request(&keys, &key, &[]))
-            .with_context(|| {
-                format!(
-                    "writing the delete request got no answer. It may have been filed, and \
-                     {actor} be deleted: run this command again with --resume {id} to see"
-                )
-            })?;
-
-        // Deleted meanwhile (ADR 0028): the request is taken back.
-        if let Err(e) = rt.block_on(refuse_deleted_async(&app_store, &app_prefix, &tenant, &app)) {
-            let _ = rt.block_on(keys.delete(&key));
-            return Err(e);
-        }
-        // Nodes list the requests when `control/changed` changes (ADR 0014,
-        // amendment of 2026-11-14).
-        rt.block_on(announce_intent_async(&keys));
+    }
+    let dropped = || {
+        anyhow::anyhow!(
+            "the request to delete {actor} was dropped without an outcome (expired by a \
+             node's clock, or not an actor address): nothing is known to be deleted"
+        )
+    };
+    // One that nobody knows is refused, and leaves no record.
+    if args.resume.is_some()
+        && !listed(&keys)?
+            .iter()
+            .any(|(k, _)| *k == key || control::DeleteOutcome::of(k, &key).is_some())
+    {
+        return Err(dropped());
+    }
+    let actor_name = Actor(class.clone(), name.clone());
+    let op = if args.resume.is_some() {
+        Operation::ActorDeleteResume(actor_name)
     } else {
-        println!("Operation ID: {id}");
-    }
-    let written = listed(&keys)?
-        .into_iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, at)| at);
-    let until = written.map_or_else(
-        || "an hour from now".to_owned(),
-        |at| {
-            format!(
-                "{} ms since the epoch, the bucket's clock",
-                at + control::DELETE_TTL_MS
-            )
-        },
-    );
-    if args.no_wait && args.resume.is_none() {
-        println!("Asked the cluster to delete {actor} (the request expires at {until}).");
-        return Ok(());
-    }
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_secs(if args.no_wait { 0 } else { args.wait });
-    loop {
-        // The node that carried the request out writes its outcome beside
-        // it before deleting it: the key going away alone (it expires)
-        // says nothing.
-        let now = listed(&keys)?;
-        // Of two outcomes, of two nodes that acted on it, the one that
-        // deleted: "nothing was deleted" is not true then.
-        let outcomes = || {
-            now.iter()
-                .filter_map(|(k, _)| control::DeleteOutcome::of(k, &key))
-        };
-        let done = outcomes().find(|o| *o == control::DeleteOutcome::Done);
-        let outcome = done.or_else(|| outcomes().next());
-        if let Some(outcome) = outcome {
-            match outcome {
-                control::DeleteOutcome::Done => {
-                    println!("Deleted {actor}: the delete is recorded in the bucket.");
-                    return Ok(());
-                }
-                control::DeleteOutcome::Superseded => anyhow::bail!(
-                    "delete {id} superseded: target incarnation changed; nothing deleted"
-                ),
-                control::DeleteOutcome::Expired => anyhow::bail!(
-                    "delete {id} expired: a node came to it more than an hour after it was made, \
-                     by this machine's clock or the bucket's, and did not carry it out. Nothing \
-                     says whether another node had: look at the actor, and delete it again if it \
-                     is still there. If you had only just asked, this machine's clock is behind"
-                ),
-                control::DeleteOutcome::Absent => anyhow::bail!(
-                    "no such actor: the node found nothing for {actor}; nothing was deleted"
-                ),
+        Operation::ActorDelete(actor_name)
+    };
+    let change = args
+        .record
+        .recording()
+        .change(&app_store, &app_prefix, Some((&tenant, &app)), op);
+    change.run_blocking(&rt, || {
+        if args.resume.is_none() {
+            // Before the request is filed: it may stand though the write of it fails.
+            println!("Operation ID: {id}");
+            rt.block_on(crate::file_request(&keys, &key, &[]))
+                .with_context(|| {
+                    format!(
+                        "writing the delete request got no answer. It may have been filed, and \
+                         {actor} be deleted: run this command again with --resume {id} to see"
+                    )
+                })?;
+
+            // Deleted meanwhile (ADR 0028): the request is taken back.
+            if let Err(e) = rt.block_on(refuse_deleted_async(&app_store, &app_prefix, &tenant, &app)) {
+                let _ = rt.block_on(keys.delete(&key));
+                return Err(e);
             }
+            // Nodes list the requests when `control/changed` changes (ADR 0014,
+            // amendment of 2026-11-14).
+            rt.block_on(announce_intent_async(&keys));
+        } else {
+            println!("Operation ID: {id}");
         }
-        if !now.iter().any(|(k, _)| *k == key) {
-            anyhow::bail!(
-                "the request to delete {actor} was dropped without an outcome (expired by a \
-                 node's clock, or not an actor address): nothing is known to be deleted"
-            );
+        let written = listed(&keys)?
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, at)| at);
+        let until = written.map_or_else(
+            || "an hour from now".to_owned(),
+            |at| {
+                format!(
+                    "{} ms since the epoch, the bucket's clock",
+                    at + control::DELETE_TTL_MS
+                )
+            },
+        );
+        if args.no_wait && args.resume.is_none() {
+            change.requested();
+            println!("Asked the cluster to delete {actor} (the request expires at {until}).");
+            return Ok(());
         }
-        if std::time::Instant::now() >= deadline {
-            anyhow::bail!(
-                "requested; {actor} is not deleted yet after {} s. The cluster keeps trying \
-                 until {until}; resume with --resume {id} (a \
-                 node of the app must serve class {class} and be able to hold the actor)",
-                args.wait
-            );
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if args.no_wait { 0 } else { args.wait });
+        loop {
+            // The node that carried the request out writes its outcome beside
+            // it before deleting it: the key going away alone (it expires)
+            // says nothing.
+            let now = listed(&keys)?;
+            // Of two outcomes, of two nodes that acted on it, the one that
+            // deleted: "nothing was deleted" is not true then.
+            let outcomes = || {
+                now.iter()
+                    .filter_map(|(k, _)| control::DeleteOutcome::of(k, &key))
+            };
+            let done = outcomes().find(|o| *o == control::DeleteOutcome::Done);
+            let outcome = done.or_else(|| outcomes().next());
+            if let Some(outcome) = outcome {
+                match outcome {
+                    control::DeleteOutcome::Done => {
+                        println!("Deleted {actor}: the delete is recorded in the bucket.");
+                        return Ok(());
+                    }
+                    control::DeleteOutcome::Superseded => anyhow::bail!(
+                        "delete {id} superseded: target incarnation changed; nothing deleted"
+                    ),
+                    control::DeleteOutcome::Expired => anyhow::bail!(
+                        "delete {id} expired: a node came to it more than an hour after it was made, \
+                         by this machine's clock or the bucket's, and did not carry it out. Nothing \
+                         says whether another node had: look at the actor, and delete it again if it \
+                         is still there. If you had only just asked, this machine's clock is behind"
+                    ),
+                    control::DeleteOutcome::Absent => anyhow::bail!(
+                        "no such actor: the node found nothing for {actor}; nothing was deleted"
+                    ),
+                }
+            }
+            if !now.iter().any(|(k, _)| *k == key) {
+                return Err(dropped());
+            }
+            if std::time::Instant::now() >= deadline {
+                change.requested();
+                anyhow::bail!(
+                    "requested; {actor} is not deleted yet after {} s. The cluster keeps trying \
+                     until {until}; resume with --resume {id} (a \
+                     node of the app must serve class {class} and be able to hold the actor)",
+                    args.wait
+                );
+            }
+            std::thread::sleep(poll);
         }
-        std::thread::sleep(poll);
-    }
+    })
 }
 
 /// A warning for `actor move --app TENANT/APP TENANT/CLASS/NAME`, the
@@ -566,7 +614,14 @@ pub(super) fn actor_accept_loss(args: &AcceptLossArgs) -> anyhow::Result<()> {
             None
         },
     };
-    rt.block_on(accept_loss_on(args, store, &prefix, &mut operator))
+    let history = wasmkeep_cli::open_bucket_once(&args.bucket)?;
+    rt.block_on(accept_loss_recorded(
+        args,
+        store,
+        &prefix,
+        &mut operator,
+        &history,
+    ))
 }
 
 /// Who runs `actor accept-loss`.
@@ -586,11 +641,22 @@ const LOSSES_SHOWN: usize = 20;
 /// given to `operator.out` as each actor is done. An error from it stops it
 /// before the next actor, and the error carries the line it could not
 /// write: a loss already accepted cannot be read back from its record.
+#[cfg(test)]
 pub(super) async fn accept_loss_on(
     args: &AcceptLossArgs,
     store: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
     operator: &mut Operator<'_>,
+) -> anyhow::Result<()> {
+    accept_loss_recorded(args, store.clone(), prefix, operator, &store).await
+}
+
+async fn accept_loss_recorded(
+    args: &AcceptLossArgs,
+    store: std::sync::Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    operator: &mut Operator<'_>,
+    history: &std::sync::Arc<dyn object_store::ObjectStore>,
 ) -> anyhow::Result<()> {
     use wasmkeep_cluster::state_root::{Family, StateRoot};
     use wasmkeep_cluster::takeover::{Loss, accept_loss, pointer};
@@ -728,93 +794,102 @@ pub(super) async fn accept_loss_on(
             anyhow::bail!("not confirmed: nothing given up");
         }
     }
-    let still = Still::default();
-    let mut named = 0;
-    let mut accepted = 0;
-    for key in keys {
-        let actor = key.strip_prefix(&owners).unwrap_or(&key).to_owned();
-        let was = shown.get(&key).copied();
-        let names =
-            |r: &wasmkeep_cluster::node_lease::OwnerRecord| was.is_some() && pointer(r) == was;
-        let outcome = accept_loss(&bucket, &key, names, async |holder, instance| {
-            holder_free(&bucket, holder, instance, &lease, &still).await
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("{actor}: {e:?}; run the command again"))?;
-        match outcome {
-            Loss::Accepted(given) => {
-                named += 1;
-                accepted += 1;
-                let store: String = given.store.0.iter().map(|b| format!("{b:02x}")).collect();
-                out(format!(
-                    "{actor}: gave up the writes of generation {} that {} (store {store}) may hold; \
-                     its record is now at generation {}, naming nobody, with no recorded head.",
-                    given.generation,
-                    given.node.as_str(),
-                    given.written_at
-                ))?;
+    let actor = one.clone().map(|(class, name)| Actor(class, name));
+    let change = args.record.recording().change(
+        history,
+        prefix,
+        Some((&tenant, &app)),
+        Operation::ActorAcceptLoss(actor, args.node.clone(), shown.len()),
+    );
+    change.run(async {
+        let still = Still::default();
+        let mut named = 0;
+        let mut accepted = 0;
+        for key in keys {
+            let actor = key.strip_prefix(&owners).unwrap_or(&key).to_owned();
+            let was = shown.get(&key).copied();
+            let names =
+                |r: &wasmkeep_cluster::node_lease::OwnerRecord| was.is_some() && pointer(r) == was;
+            let outcome = accept_loss(&bucket, &key, names, async |holder, instance| {
+                holder_free(&bucket, holder, instance, &lease, &still).await
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{actor}: {e:?}; run the command again"))?;
+            match outcome {
+                Loss::Accepted(given) => {
+                    named += 1;
+                    accepted += 1;
+                    let store: String = given.store.0.iter().map(|b| format!("{b:02x}")).collect();
+                    out(format!(
+                        "{actor}: gave up the writes of generation {} that {} (store {store}) may hold; \
+                         its record is now at generation {}, naming nobody, with no recorded head.",
+                        given.generation,
+                        given.node.as_str(),
+                        given.written_at
+                    ))?;
+                }
+                Loss::Held { node } => {
+                    named += 1;
+                    out(format!(
+                        "{actor}: left alone: its holder {node} is live (its takeover resolves the \
+                         witness itself, or `wasmkeep cluster fence {node}` first)."
+                    ))?;
+                }
+                // It reads now: given up only once it was shown, and asked about.
+                Loss::NotNamed if unread.contains(&key) => {
+                    named += 1;
+                    out(format!(
+                        "{actor}: its record could not be read when the others were shown: left alone; \
+                         run the command again."
+                    ))?;
+                }
+                Loss::NotNamed if was.is_some() => {
+                    named += 1;
+                    out(format!(
+                        "{actor}: its record is not the one shown: left alone; run the command again."
+                    ))?;
+                }
+                Loss::Changed => {
+                    named += 1;
+                    out(format!(
+                        "{actor}: its record changed while it was checked: left alone; run the command again."
+                    ))?;
+                }
+                Loss::Corrupt => out(format!("{actor}: its record cannot be read: left alone."))?,
+                Loss::NotNamed if one.is_some() => {
+                    named += 1;
+                    out(format!(
+                        "{actor}: its record does not name {}: left alone.",
+                        args.node.as_deref().unwrap_or("that node")
+                    ))?;
+                }
+                Loss::Absent if one.is_some() => {
+                    out(format!("{actor}: no ownership record: nothing to give up."))?;
+                }
+                Loss::NoPointer if one.is_some() => out(format!(
+                    "{actor}: its record names no witness and carries no tail: nothing to give up."
+                ))?,
+                Loss::Absent | Loss::NoPointer | Loss::NotNamed => {}
             }
-            Loss::Held { node } => {
-                named += 1;
-                out(format!(
-                    "{actor}: left alone: its holder {node} is live (its takeover resolves the \
-                     witness itself, or `wasmkeep cluster fence {node}` first)."
-                ))?;
-            }
-            // It reads now: given up only once it was shown, and asked about.
-            Loss::NotNamed if unread.contains(&key) => {
-                named += 1;
-                out(format!(
-                    "{actor}: its record could not be read when the others were shown: left alone; \
-                     run the command again."
-                ))?;
-            }
-            Loss::NotNamed if was.is_some() => {
-                named += 1;
-                out(format!(
-                    "{actor}: its record is not the one shown: left alone; run the command again."
-                ))?;
-            }
-            Loss::Changed => {
-                named += 1;
-                out(format!(
-                    "{actor}: its record changed while it was checked: left alone; run the command again."
-                ))?;
-            }
-            Loss::Corrupt => out(format!("{actor}: its record cannot be read: left alone."))?,
-            Loss::NotNamed if one.is_some() => {
-                named += 1;
-                out(format!(
-                    "{actor}: its record does not name {}: left alone.",
-                    args.node.as_deref().unwrap_or("that node")
-                ))?;
-            }
-            Loss::Absent if one.is_some() => {
-                out(format!("{actor}: no ownership record: nothing to give up."))?;
-            }
-            Loss::NoPointer if one.is_some() => out(format!(
-                "{actor}: its record names no witness and carries no tail: nothing to give up."
-            ))?,
-            Loss::Absent | Loss::NoPointer | Loss::NotNamed => {}
         }
-    }
-    if let Some(node) = &args.node
-        && one.is_none()
-        && named == 0
-    {
-        out(format!(
-            "No record of {tenant}/{app} names {node} as its witness or tail: nothing to give up."
-        ))?;
-    }
-    if accepted > 0 {
-        say(
-            "An actor given up can answer 503 for another 30 s: a node that waited for it asks \
-             again less and less often. The writes may still be in the actor's local file on the \
-             node that ran it. Before that node starts again, copy the file: see \"An actor that \
-             waits for its witness\" in docs/cluster-operations.md.",
-        );
-    }
-    Ok(())
+        if let Some(node) = &args.node
+            && one.is_none()
+            && named == 0
+        {
+            out(format!(
+                "No record of {tenant}/{app} names {node} as its witness or tail: nothing to give up."
+            ))?;
+        }
+        if accepted > 0 {
+            say(
+                "An actor given up can answer 503 for another 30 s: a node that waited for it asks \
+                 again less and less often. The writes may still be in the actor's local file on the \
+                 node that ran it. Before that node starts again, copy the file: see \"An actor that \
+                 waits for its witness\" in docs/cluster-operations.md.",
+            );
+        }
+        Ok(())
+    }).await
 }
 
 /// The node leases that `accept-loss` read for what it says before it asks:

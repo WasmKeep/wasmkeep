@@ -495,6 +495,11 @@ impl SecretSet {
         self.classes.contains_key(FRONT_SCOPE)
     }
 
+    /// Number of entries across all scopes, including connections.
+    pub fn count(&self) -> usize {
+        self.classes.values().map(|vars| vars.len()).sum()
+    }
+
     /// Every class with secrets, and its names (no values), for listing.
     pub fn names(&self) -> Vec<(String, Vec<String>)> {
         self.classes

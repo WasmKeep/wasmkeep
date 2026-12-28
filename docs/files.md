@@ -273,6 +273,28 @@ start proof passed and uses node links otherwise; `node` uses node
 links only; `presigned` refuses to start when the proof fails.
 `wasmkeep_blob_links_mode` says which a process uses.
 
+<a id="parts-of-a-file"></a>
+**Parts of a file.** A download link takes `Range`, so a player can seek
+and a client can resume. A node link answers as S3 does on a presigned one:
+
+| Request | Answer |
+|---|---|
+| One range (`bytes=0-99`, `bytes=100-`, `bytes=-100`) | `206` with `Content-Range`; only those bytes are read from the bucket |
+| A range that starts past the end | `416` with the file's size in `Content-Range` |
+| Several ranges, or one that is not valid | `200` with the whole file |
+| `If-Range` with the file's `ETag` | The range if the file is still that one, else the whole file |
+| `If-Range` with a date | The whole file |
+
+A node link also takes `HEAD`, and says of the whole file what `GET`
+would. A presigned link takes `GET` alone: that is what it was signed for.
+
+**Open downloads.** A node has at most 512 downloads through its links open
+at once, all apps together (`--max-open-downloads`). The next one is
+answered `503` with `Retry-After: 1`. A client that reads slowly keeps its
+download open, and some of the node's memory with it; one that stops reading
+is cut after one to two minutes. Presigned downloads do not count: the bucket
+serves them.
+
 **Links in the wild.** A URL leaks through history, logs, `Referer`
 headers and screenshots: serve pages that show download links with
 `Referrer-Policy: no-referrer`. A presigned link shows the bucket's
@@ -423,6 +445,26 @@ cannot upload through them (the node answers no preflight). Presigned
 downloads are plain navigations or `<img>`/`<video>` loads, which need
 none either; a page that `fetch`es a presigned URL needs a CORS rule on
 the bucket allowing `GET` from the app's origin.
+
+## What files an app has
+
+```sh
+wasmkeep app files --app acme/shop --bucket s3://acme-wasmkeep/prod
+```
+
+It prints how many files the app has and their bytes, how many are over
+16 MiB, and how many requests it takes to write every file once more. It also
+counts files that begin with the bytes `WKSEAL` and a zero, which mark sealed
+state in the bucket. An app may store such a file like any other. Files left
+by an earlier life of the app (before a recreation or a restore) are counted
+apart.
+
+The command reads the first bytes of every file, one request each, and
+changes nothing. With `--probe` it also asks the bucket whether the last
+request of a write in parts takes a condition
+([why that matters](#writing-over-a-file)): this writes one small object
+under `probe/` and deletes it. `--json` is for scripts. A server without a
+bucket keeps its files on its own disk, which the command does not read.
 
 ## Several apps, backups, metrics
 

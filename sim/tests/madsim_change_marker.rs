@@ -331,3 +331,45 @@ fn the_unsafe_marker_rules_are_caught() {
         assert_eq!(bound, breaks, "{broken:?}, first caught at seed {seed}");
     }
 }
+
+/// ADR 0060. A writer can die with just an intent. A resent switch can
+/// also get a 412. Its read back delays the marker or fails altogether.
+/// A follower must still see the switch. The other writer's marker can
+/// arrive on either side of it.
+#[test]
+fn an_unanswered_intent_neither_announces_nor_hides_a_switch() {
+    for seed in 0..seeds() {
+        let mut rng = Rng::new(seed);
+        let read_back = 1 + rng.below(90_000);
+        for (switched, delay) in [
+            (false, None),
+            (true, None),
+            (true, Some(1)),
+            (true, Some(read_back)),
+        ] {
+            let at = 10_000 + rng.below(20_000);
+            let mut writes = vec![Write {
+                at: 5_000,
+                marker: Some(5_001 + rng.below(30_000)),
+            }];
+            if switched {
+                writes.push(Write {
+                    at,
+                    marker: delay.map(|ms| at + ms),
+                });
+            }
+            let markers = writes.iter().filter_map(|w| w.marker).collect();
+            let bucket = Bucket {
+                writes,
+                markers,
+                removals: Vec::new(),
+            };
+            let (views, _) = run(&mut rng, &bucket, Broken::None);
+            assert_eq!(check(&bucket, &views), None, "seed {seed}");
+            assert_eq!(
+                views.iter().rev().find_map(|(_, v)| *v),
+                Some(1 + usize::from(switched))
+            );
+        }
+    }
+}

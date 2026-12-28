@@ -77,8 +77,16 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
     wasmkeep_cluster::upgrade::this_minor()
         .and_then(|this| readers.settings_writer(this))
         .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?;
-    rt.block_on(enable_recorded_head(&store, &key))
-        .map_err(|e| anyhow::anyhow!("{tenant}/{app}: {e}"))?;
+    let change = args.record.recording().change(
+        &store,
+        &prefix,
+        Some((tenant, app)),
+        crate::Operation::AppFormatEnable,
+    );
+    change.run_blocking(&rt, || {
+        rt.block_on(enable_recorded_head(&store, &key))
+            .map_err(|e| anyhow::anyhow!("{tenant}/{app}: {e}"))
+    })?;
     println!(
         "{tenant}/{app}: the recorded-head format is enabled, for good. Start only nodes of \
          this version or later; a server outside the bucket's registrations must be upgraded \

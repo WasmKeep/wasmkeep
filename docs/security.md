@@ -429,6 +429,36 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   so it is refused: the node stays not ready and `serve` exits
   (`wasmkeep_cluster::bucket_check`).
 
+## Operator history
+
+[Change history](deploy/changes.md) records a declared operator. A shared
+bucket key proves no human identity. Anyone with unrestricted bucket keys
+can write anything here, including a false name or a fabricated outcome.
+
+Keep the backup role read-only on the app bucket. `backup create` and
+`backup prune` need no access to operator history. Prune needs credentials
+only for the archive. Grant the [history right](deploy/buckets.md#change-history)
+to the restore role in the target bucket. It also covers resume and abort.
+
+A policy that enforces create only and denies deletion under `changes/`
+preserves existing objects against that writer. It still allows invented
+requests and a false answer beside an unanswered intent. It also prevents
+the command from removing expired records. Give retention to a separate
+role if needed. Keep an independent copy for stronger evidence.
+
+An operator can use [`--allow-unrecorded`](deploy/changes.md#emergency-rollback-or-change)
+in an emergency. The CLI still tries to save the intent. A failed create
+can leave a gap. Keep the incident log separately. Use bucket access logs
+for evidence of writes outside this history.
+
+Restrict reads too. Actor names can be personal data. Anyone with
+`s3:GetObject` on a record can read them. App, actor class, machine and
+operator names are visible too. Keep credentials out of those fields.
+For secret changes the history shows how many entries the command
+asked to set, unset or reset. It omits secret names, scopes and values,
+including connection names and URLs. It also omits key material,
+signed links and raw errors.
+
 ## Configuration and secrets
 
 `--env CLASS=FILE` (`NAME=value` files, readable only by the server: on

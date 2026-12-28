@@ -281,7 +281,8 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_blob_bytes_total` | counter | app, `direction` (`in`, `out`) | Bytes of files through the host, node links included. |
 | `wasmkeep_blob_links_total` | counter | app, `kind` (`download`, `upload`) | Links to files made. |
 | `wasmkeep_blob_links_mode` | gauge | none | 1 when this process presigns downloads, 0 for node links only. |
-| `wasmkeep_blob_node_link_requests_total` | counter | app, `outcome` (`ok`, `expired`, `bad_token`, `wrong_app`, `exists`, `wrong_size`, `busy`, `slow`) | Node-link requests answered. |
+| `wasmkeep_blob_downloads_open` | gauge | none | Downloads through node links open now on this process. |
+| `wasmkeep_blob_node_link_requests_total` | counter | app, `outcome` (`ok`, `expired`, `bad_token`, `wrong_app`, `exists`, `wrong_size`, `busy`, `slow`, `full`) | Node-link requests answered. |
 | `wasmkeep_blob_sweeps_total` | counter | app, `outcome` (`swept`, `not_deleted`, `final`, `aged_out`, `failed`, `old_epoch`) | Sweep records of deleted actors' files this node acted on. |
 | `wasmkeep_blob_stored_bytes` | gauge | app | Bytes of an app's files at its last hourly count. |
 | `wasmkeep_blob_stored_files` | gauge | app | Files of an app at its last hourly count. |

@@ -4,8 +4,10 @@
 
 use anyhow::Context;
 mod actor_groups;
+pub mod app_files;
 pub mod backup;
 pub mod blob_links;
+pub mod changes;
 pub mod feed;
 pub mod test_kit;
 pub mod verify;

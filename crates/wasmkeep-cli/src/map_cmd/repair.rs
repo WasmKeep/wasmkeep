@@ -37,6 +37,8 @@ const PAUSE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct RepairArgs {
+    #[command(flatten)]
+    pub(super) record: crate::RecordArgs,
     /// The app, TENANT/APP.
     #[arg(value_name = "TENANT/APP", value_parser = crate::parse_app)]
     app: (String, String),
@@ -150,66 +152,78 @@ pub(super) async fn run(args: &RepairArgs) -> anyhow::Result<bool> {
         return Ok(false);
     }
 
-    let who = std::env::var("USER").unwrap_or_else(|_| "-".into());
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    let by = format!(
-        "{who} at {} on {}",
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        host.trim()
+    let change = args.record.recording().change(
+        &app.store,
+        app.root.prefix(),
+        Some((&args.app.0, &args.app.1)),
+        crate::Operation::MapRepair(maps.len()),
     );
-    let mut note = Note::begin(&app.keys, &app.root, &asked.run, by, args.take_over).await?;
-    if let Some(before) = &note.before {
-        asked.forget_run(before).await;
-    }
-    // One that was opened since is nobody's hold now.
-    let still = Holds::still_held(&app, note.maps()).await?;
-    note.set(still).await?;
-    let switching = Arc::new(AtomicBool::new(false));
-    let mut run = Run {
-        app: &app,
-        asked,
-        note,
-        deploy,
-        accepted,
-        ends: BTreeMap::new(),
-        nodes,
-        held: Vec::new(),
-        switching: Arc::clone(&switching),
-    };
-    let done = {
-        let mut all = std::pin::pin!(run.all(&maps));
-        let mut stop = std::pin::pin!(tokio::signal::ctrl_c());
-        let mut asked_to = false;
-        loop {
-            tokio::select! {
-                done = &mut all => break done,
-                _ = &mut stop, if !asked_to => {
-                    asked_to = true;
-                    println!("Stopping. Once more to end at once, without the last words");
-                    tokio::spawn(async {
-                        let _ = tokio::signal::ctrl_c().await;
-                        std::process::exit(130);
-                    });
-                }
-                () = tokio::time::sleep(Duration::from_millis(50)), if asked_to => {}
-            }
-            // Not between a deploy and its note.
-            if asked_to && !switching.load(Ordering::SeqCst) {
-                break Err(anyhow::anyhow!("stopped by you"));
-            }
+    change.begin().await?;
+    let result = async {
+        let who = std::env::var("USER").unwrap_or_else(|_| "-".into());
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        let by = format!(
+            "{who} at {} on {}",
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            host.trim()
+        );
+        let mut note = Note::begin(&app.keys, &app.root, &asked.run, by, args.take_over).await?;
+        if let Some(before) = &note.before {
+            asked.forget_run(before).await;
         }
-    };
-    let own = run.asked.run.clone();
-    run.asked.forget_run(&own).await;
-    // Whatever came of it, what is held now is said last.
-    let clean = older.is_empty()
-        && maps
-            .iter()
-            .all(|m| run.ends.get(&m.keeper()) == Some(&Ends::Open));
-    let ends = run.say(&maps).await;
-    done?;
-    ends?;
-    Ok(clean)
+        // One that was opened since is nobody's hold now.
+        let still = Holds::still_held(&app, note.maps()).await?;
+        note.set(still).await?;
+        let switching = Arc::new(AtomicBool::new(false));
+        let mut run = Run {
+            app: &app,
+            asked,
+            note,
+            deploy,
+            accepted,
+            ends: BTreeMap::new(),
+            nodes,
+            held: Vec::new(),
+            switching: Arc::clone(&switching),
+        };
+        let done = {
+            let mut all = std::pin::pin!(run.all(&maps));
+            let mut stop = std::pin::pin!(tokio::signal::ctrl_c());
+            let mut asked_to = false;
+            loop {
+                tokio::select! {
+                    done = &mut all => break done,
+                    _ = &mut stop, if !asked_to => {
+                        asked_to = true;
+                        println!("Stopping. Once more to end at once, without the last words");
+                        tokio::spawn(async {
+                            let _ = tokio::signal::ctrl_c().await;
+                            std::process::exit(130);
+                        });
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(50)), if asked_to => {}
+                }
+                // Not between a deploy and its note.
+                if asked_to && !switching.load(Ordering::SeqCst) {
+                    break Err(anyhow::anyhow!("stopped by you"));
+                }
+            }
+        };
+        let own = run.asked.run.clone();
+        run.asked.forget_run(&own).await;
+        // Whatever came of it, what is held now is said last.
+        let clean = older.is_empty()
+            && maps
+                .iter()
+                .all(|m| run.ends.get(&m.keeper()) == Some(&Ends::Open));
+        let ends = run.say(&maps).await;
+        done?;
+        ends?;
+        Ok(clean)
+    }
+    .await;
+    change.finish_checked(&result, |clean| *clean).await;
+    result
 }
 
 fn has(wasm: &[u8], text: &[u8]) -> bool {

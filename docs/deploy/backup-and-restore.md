@@ -15,8 +15,8 @@ what the destination actually holds:
 ```bash
 wasmkeep backup create --bucket s3://live/prod --app acme/shop \
   --to s3://archive/prod --to-env backup.env --history head --cache backup-cache
+# Use the archive account's AWS_* environment for both commands.
 wasmkeep backup list --from s3://archive/prod
-# Run with the archive account's AWS_* environment:
 wasmkeep backup verify --from s3://archive/prod
 ```
 
@@ -25,9 +25,13 @@ line. Bucket overrides (`AWS_BUCKET`, `AWS_BUCKET_NAME`, `bucket`, and
 `bucket_name`) are rejected in both source and destination settings. The CLI
 bucket is applied after configuration; overlapping prefixes with the same
 bucket name are refused unless both endpoints identify distinct, well-known AWS
-partitions (AWS and AWS China). Source credentials need only LIST and GET; no lease, owner request,
-source write or running-node connection is made. The destination needs
-LIST, GET and PUT. Use a separate bucket and account. Keep credentials,
+partitions (AWS and AWS China).
+
+`backup create` needs only LIST and GET on the source. It takes no lease
+and contacts no node. Scheduled backups need no access to `changes/`.
+Use `backup list` to see when each run started.
+
+The destination needs LIST, GET and PUT. Use a separate bucket and account. Keep credentials,
 archives and the local plaintext cache private. `--all` discovers deployed
 apps instead of requiring `--app`. An app still in the bucket layout from before
 0.4.0 must be [upgraded](upgrading-before-0.15.md) first.
@@ -440,8 +444,10 @@ them.
 wasmkeep backup prune --from s3://archive/prod --keep-runs 7
 ```
 
-This command opens only the archive destination, using the current bucket
-credentials (LIST, GET, PUT and DELETE). It never opens or changes a live bucket.
+Run with the archive account's `AWS_*` settings. Prune opens only the
+archive. It needs LIST, GET, PUT and DELETE there. It writes no operator
+history and needs no app credentials.
+
 The retention rule keeps the newest N complete runs by run ID (UTC start time,
 with the random suffix breaking ties). It also always keeps `latest`, complete
 runs whose `started` object is at most 24 hours old, and runs pinned by
@@ -481,6 +487,10 @@ refer to the run. A destination-only
 pruner cannot discover fences in arbitrary live buckets.
 
 ## Restore an online archive
+
+`backup restore`, including `--resume` and `--abort`, writes
+[operator history](changes.md) in the target bucket. Grant the
+[history right](buckets.md#change-history) there.
 
 Stop the selected app's nodes first; other apps can keep running. Restore
 always verifies the entire selected run, even if a sampled verification
@@ -1728,7 +1738,7 @@ as the node.
 
 The drill creates a random top-level scratch prefix and refuses overlap
 with an externally supplied source. Only the standalone fixture setup writes
-to its source; backup of a supplied soak source is read-only. Cleanup stops
+to its source. The drill only reads a supplied soak source. Cleanup stops
 all owned nodes before deleting the exact scratch prefix and the temporary
 data directory, on success and ordinary failure/interrupt. Cleanup errors
 fail the drill. SIGKILL or machine loss cannot run cleanup; operators must

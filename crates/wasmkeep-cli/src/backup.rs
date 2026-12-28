@@ -235,6 +235,8 @@ enum DeployChoice {
 
 #[derive(Debug, Clone, Args)]
 pub struct Restore {
+    #[command(flatten)]
+    record: crate::changes::RecordArgs,
     /// Resume this operation ID without submitting another request.
     #[arg(long, conflicts_with = "abort")]
     resume: Option<String>,
@@ -740,6 +742,18 @@ pub struct ActorArchive {
     /// What [`Observed`] records of its requests.
     pub settle: Arc<wasmkeep_server::settle::Settle>,
 }
+impl ActorArchive {
+    /// Resolve latest once so the intent names the run that export will pin.
+    pub async fn run_id(&self, id: Option<&str>) -> anyhow::Result<String> {
+        match id {
+            Some(id) => Ok(id.to_owned()),
+            None => latest(&self.store, &self.prefix)
+                .await?
+                .context("backup has no complete run"),
+        }
+    }
+}
+
 /// The archive of `actor restore --from`, under the environment's settings.
 /// Sends no request.
 ///
@@ -831,7 +845,22 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                     endpoint: Some(sides.target_endpoint),
                     ..args.clone()
                 };
-                restore::execute_settled(
+                use crate::changes::Operation;
+                let op = if args.abort {
+                    Operation::BackupRestoreAbort
+                } else if args.resume.is_some() {
+                    Operation::BackupRestoreResume
+                } else {
+                    Operation::BackupRestore
+                };
+                let change = args.record.recording().change(
+                    &sides.target,
+                    &sides.tp,
+                    Some((&args.app.0, &args.app.1)),
+                    op,
+                );
+                let result = restore::execute_recorded(
+                    Some(&change),
                     &args,
                     &sides.archive,
                     &sides.ap,
@@ -841,7 +870,9 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                     wasmkeep_server::apps::LATE_WRITES,
                     settle,
                 )
-                .await
+                .await;
+                change.finish(&result).await;
+                args.record.report(result)
             }
             Command::Create(args) => {
                 let (source, sp, se) = configured(&args.bucket, None, None)?;

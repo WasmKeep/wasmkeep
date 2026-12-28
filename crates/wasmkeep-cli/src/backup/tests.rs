@@ -1635,6 +1635,7 @@ fn restore_args(id: &str, in_place: bool) -> Restore {
         secrets: Default::default(),
         from_secrets: Vec::new(),
         writer: None,
+        record: Default::default(),
         endpoint: None,
     }
 }
@@ -1731,8 +1732,17 @@ async fn backup_and_restore_leave_usage_with_each_site() {
 async fn restore_replays_head_seeds_generation_and_rebuilds_alarm() {
     let mut f = Fixture::new().await;
     f.increment().await;
+    let record = "changes/acme/shop/00000000000000000010-0123456789abcdef";
+    put(&f.source, record, b"source".to_vec(), false)
+        .await
+        .unwrap();
     let id = f.create().await;
+    verify_now(&f.dest, "", &id, None).await.unwrap();
+    assert!(list_bounded(&f.dest, "changes/").await.unwrap().is_empty());
     let target: Store = Arc::new(object_store::memory::InMemory::new());
+    put(&target, record, b"target".to_vec(), false)
+        .await
+        .unwrap();
     restore::execute(
         &restore_args(&id, false),
         &f.dest,
@@ -1743,6 +1753,7 @@ async fn restore_replays_head_seeds_generation_and_rebuilds_alarm() {
     )
     .await
     .unwrap();
+    assert_eq!(optional(&target, record).await.unwrap().unwrap(), b"target");
     let tmp = tempfile::tempdir().unwrap();
     let result = history::replay(
         &target,

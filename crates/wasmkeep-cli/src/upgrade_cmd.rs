@@ -74,6 +74,8 @@ pub(crate) struct StatusArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct FinalizeArgs {
+    #[command(flatten)]
+    record: crate::RecordArgs,
     /// Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from
     /// the AWS_* environment variables).
     #[arg(long)]
@@ -106,6 +108,7 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let this = upgrade::this_minor().map_err(anyhow::Error::msg)?;
+    let mut report = None;
     let (out, code) = match command {
         UpgradeCommand::Status(args) => {
             let (store, prefix) = crate::open_bucket_unchecked(&args.bucket)?;
@@ -146,22 +149,44 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
         }
         UpgradeCommand::Finalize(args) => {
             let (store, prefix) = crate::open_bucket(&args.bucket)?;
-            let bucket = ObjectStoreBucket::new(store, prefix);
+            let bucket = ObjectStoreBucket::new(store.clone(), prefix.clone());
             let wait = Duration::from_millis(upgrade::finalize_wait_ms(
                 &wasmkeep_server::LeaseConfig::default_safe(),
                 horizon_ms(),
             ));
-            rt.block_on(finalize(
+            let result = rt.block_on(finalize(
                 &bucket,
                 named(&args.app).as_deref(),
                 this,
                 args.yes,
                 wait,
                 &mut |line| println!("{line}"),
-            ))?
+                |apps| {
+                    let from = apps.first()?.floor_in_force().filter(|floor| {
+                        apps.iter().all(|app| app.floor_in_force() == Some(*floor))
+                    });
+                    let scope = args.app.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
+                    Some(args.record.recording().change(
+                        &store,
+                        &prefix,
+                        scope,
+                        crate::Operation::ClusterUpgradeFinalize(from, this, apps.len()),
+                    ))
+                },
+            ));
+            match result {
+                Ok(done) => {
+                    report = Some(args.record);
+                    done
+                }
+                Err(e) => return args.record.report(Err(e)),
+            }
         }
     };
     print!("{out}");
+    if let Some(record) = report {
+        record.report(Ok(()))?;
+    }
     if code != 0 {
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
@@ -425,6 +450,7 @@ pub(crate) async fn finalize(
     yes: bool,
     wait: Duration,
     say: &mut (dyn FnMut(String) + Send),
+    record: impl FnOnce(&[AppUpgrade]) -> Option<std::sync::Arc<wasmkeep_cli::changes::Change>>,
 ) -> anyhow::Result<(String, u8)> {
     let horizon = horizon_ms();
     let now = crate::status::now_ms;
@@ -458,104 +484,114 @@ pub(crate) async fn finalize(
         out.push_str("Nothing written. Pass --yes to finalize.\n");
         return Ok((out, 2));
     }
-    let mut failed = false;
-    let mut refused = Vec::new();
-    let mut written = Vec::new();
-    let mut settled = Vec::new();
-    for app in &apps {
-        let (tenant, name) = app.app.split_once('/').unwrap_or((&app.app, ""));
-        match upgrade::finalize_write(bucket, tenant, name, target, now(), horizon).await {
-            Ok(Finalize::Already(floor)) => {
-                say(format!("{}: already finalized at {floor}", app.app));
-                failed |= !write_marker(bucket, tenant, name, say).await;
-                settled.push((tenant, name, app, false));
+    let change = record(&apps);
+    if let Some(change) = &change {
+        change.begin().await?;
+    }
+    let result = async {
+        let mut failed = false;
+        let mut refused = Vec::new();
+        let mut written = Vec::new();
+        let mut settled = Vec::new();
+        for app in &apps {
+            let (tenant, name) = app.app.split_once('/').unwrap_or((&app.app, ""));
+            match upgrade::finalize_write(bucket, tenant, name, target, now(), horizon).await {
+                Ok(Finalize::Already(floor)) => {
+                    say(format!("{}: already finalized at {floor}", app.app));
+                    failed |= !write_marker(bucket, tenant, name, say).await;
+                    settled.push((tenant, name, app, false));
+                }
+                Ok(Finalize::Raise(from, to)) => {
+                    say(format!(
+                        "{}: upgrade floor raised from {} to {to}. No node older than {to} starts \
+                         from now, and going back is not supported",
+                        app.app,
+                        from.map_or_else(|| app.floor_text(), |f| f.to_string())
+                    ));
+                    failed |= !write_marker(bucket, tenant, name, say).await;
+                    written.push((tenant, name, app, true));
+                }
+                Err(why) => {
+                    failed = true;
+                    refused.push(app.app.as_str());
+                    say(format!("error: {}: {why}", app.app));
+                }
             }
-            Ok(Finalize::Raise(from, to)) => {
-                say(format!(
-                    "{}: upgrade floor raised from {} to {to}. No node older than {to} starts \
-                     from now, and going back is not supported",
-                    app.app,
-                    from.map_or_else(|| app.floor_text(), |f| f.to_string())
-                ));
-                failed |= !write_marker(bucket, tenant, name, say).await;
-                written.push((tenant, name, app, true));
-            }
-            Err(why) => {
+        }
+        // The second listing (ADR 0043, section 4, step 5): never skipped.
+        if !written.is_empty() {
+            say(format!(
+                "Waiting {} s (one start check) before listing the nodes again...",
+                wait.as_secs()
+            ));
+            tokio::time::sleep(wait).await;
+        }
+        for (tenant, name, app, wrote) in written.into_iter().chain(settled) {
+            let seen = upgrade::finalize_confirm(bucket, tenant, name, target, now(), horizon)
+                .await
+                .map_err(|e| anyhow::anyhow!("listing the nodes of {} again: {e}", app.app))?;
+            let list = |nodes: &[upgrade::NodeVersion]| {
+                nodes
+                    .iter()
+                    .map(|n| format!("{} ({})", n.id, n.version))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if !seen.late.is_empty() {
                 failed = true;
-                refused.push(app.app.as_str());
-                say(format!("error: {}: {why}", app.app));
+                let _ = writeln!(
+                    out,
+                    "error: {}: nodes older than the floor {target} are live, or stale without a \
+                     release or a fence: {}. Each started while the floor was written, or keeps \
+                     checking a floor it cannot read: stop it, or run `wasmkeep cluster fence` on \
+                     it. The floor stays, and formats that need {target} stay refused while it is \
+                     live",
+                    app.app,
+                    list(&seen.late)
+                );
+            }
+            if !seen.unread.is_empty() {
+                failed = true;
+                let _ = writeln!(
+                    out,
+                    "error: {}: objects under `nodes/` do not decode at the listing after the \
+                     write: {}. Each may be a node of this app, of a version this `wasmkeep` cannot \
+                     read, which the floor cannot be shown to stop. The floor stays; find what \
+                     writes each object, stop it, and delete the object from the bucket by hand",
+                    app.app,
+                    seen.unread.join(", ")
+                );
+            }
+            if wrote && seen.late.is_empty() && seen.unread.is_empty() {
+                let _ = writeln!(out, "{}: finalized at {target}", app.app);
+            }
+            if !seen.stopped_older.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{}: stopped nodes still name an older version: {}. Such a node stops at its \
+                     next start; install {target} there, or remove its lease with `wasmkeep \
+                     cluster forget`",
+                    app.app,
+                    list(&seen.stopped_older)
+                );
             }
         }
-    }
-    // The second listing (ADR 0043, section 4, step 5): never skipped.
-    if !written.is_empty() {
-        say(format!(
-            "Waiting {} s (one start check) before listing the nodes again...",
-            wait.as_secs()
-        ));
-        tokio::time::sleep(wait).await;
-    }
-    for (tenant, name, app, wrote) in written.into_iter().chain(settled) {
-        let seen = upgrade::finalize_confirm(bucket, tenant, name, target, now(), horizon)
-            .await
-            .map_err(|e| anyhow::anyhow!("listing the nodes of {} again: {e}", app.app))?;
-        let list = |nodes: &[upgrade::NodeVersion]| {
-            nodes
-                .iter()
-                .map(|n| format!("{} ({})", n.id, n.version))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        if !seen.late.is_empty() {
-            failed = true;
+        if only.is_none() && !refused.is_empty() && apps.len() > 1 {
             let _ = writeln!(
                 out,
-                "error: {}: nodes older than the floor {target} are live, or stale without a \
-                 release or a fence: {}. Each started while the floor was written, or keeps \
-                 checking a floor it cannot read: stop it, or run `wasmkeep cluster fence` on \
-                 it. The floor stays, and formats that need {target} stay refused while it is \
-                 live",
-                app.app,
-                list(&seen.late)
+                "{} of {} apps refused, nothing written for them: {}. Each `error:` line above says \
+                 why and what to do; finalize one again with `--app TENANT/APP`",
+                refused.len(),
+                apps.len(),
+                refused.join(", ")
             );
         }
-        if !seen.unread.is_empty() {
-            failed = true;
-            let _ = writeln!(
-                out,
-                "error: {}: objects under `nodes/` do not decode at the listing after the \
-                 write: {}. Each may be a node of this app, of a version this `wasmkeep` cannot \
-                 read, which the floor cannot be shown to stop. The floor stays; find what \
-                 writes each object, stop it, and delete the object from the bucket by hand",
-                app.app,
-                seen.unread.join(", ")
-            );
-        }
-        if wrote && seen.late.is_empty() && seen.unread.is_empty() {
-            let _ = writeln!(out, "{}: finalized at {target}", app.app);
-        }
-        if !seen.stopped_older.is_empty() {
-            let _ = writeln!(
-                out,
-                "{}: stopped nodes still name an older version: {}. Such a node stops at its \
-                 next start; install {target} there, or remove its lease with `wasmkeep \
-                 cluster forget`",
-                app.app,
-                list(&seen.stopped_older)
-            );
-        }
+        Ok((out, u8::from(failed)))
+    }.await;
+    if let Some(change) = change {
+        change.finish_checked(&result, |(_, code)| *code == 0).await;
     }
-    if only.is_none() && !refused.is_empty() && apps.len() > 1 {
-        let _ = writeln!(
-            out,
-            "{} of {} apps refused, nothing written for them: {}. Each `error:` line above says \
-             why and what to do; finalize one again with `--app TENANT/APP`",
-            refused.len(),
-            apps.len(),
-            refused.join(", ")
-        );
-    }
-    Ok((out, u8::from(failed)))
+    result
 }
 
 #[cfg(test)]

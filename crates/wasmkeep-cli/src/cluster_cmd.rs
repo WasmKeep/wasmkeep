@@ -5,6 +5,8 @@ use super::*;
 
 #[derive(Debug, Args)]
 pub(super) struct DrainArgs {
+    #[command(flatten)]
+    pub(super) record: crate::RecordArgs,
     /// The node's id.
     #[arg(required_unless_present = "process", conflicts_with = "process")]
     node: Option<String>,
@@ -30,6 +32,8 @@ pub(super) struct DrainArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct NodeArgs {
+    #[command(flatten)]
+    pub(super) record: crate::RecordArgs,
     /// The node's id.
     node: String,
 
@@ -171,7 +175,8 @@ pub(super) fn cluster_drain(args: &DrainArgs, drain: bool) -> anyhow::Result<()>
         wasmkeep_cluster::control::drain_key(node)?;
     }
     let (store, prefix) = open_bucket_unchecked(&args.bucket)?;
-    let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix);
+    let keys =
+        wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), prefix.clone());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -198,10 +203,24 @@ pub(super) fn cluster_drain(args: &DrainArgs, drain: bool) -> anyhow::Result<()>
         }
         (None, None) => anyhow::bail!("give a node id, or --process ID"),
     };
-    for id in &ids {
-        drain_node(&rt, &keys, id, drain, args.force)?;
-    }
-    announce_intent(&rt, &keys);
+    let op = if drain {
+        Operation::ClusterDrain(ids.clone())
+    } else {
+        Operation::ClusterUndrain(ids.clone())
+    };
+    let history = if drain {
+        wasmkeep_cli::open_bucket_once(&args.bucket)?
+    } else {
+        store
+    };
+    let change = args.record.recording().change(&history, &prefix, None, op);
+    change.run_blocking(&rt, || {
+        for id in &ids {
+            drain_node(&rt, &keys, id, drain, args.force)?;
+        }
+        announce_intent(&rt, &keys);
+        Ok(())
+    })?;
     for id in &ids {
         if drain {
             println!("{}", drain_asked(id));
@@ -267,6 +286,12 @@ pub(super) fn cluster_fence(args: &NodeArgs) -> anyhow::Result<()> {
     wasmkeep_cluster::membership::validate_node_id(&args.node)
         .map_err(|e| anyhow::anyhow!("invalid node id {:?}: {e}", args.node))?;
     let (store, prefix) = open_bucket(&args.bucket)?;
+    let change = args.record.recording().change(
+        &wasmkeep_cli::open_bucket_once(&args.bucket)?,
+        &prefix,
+        None,
+        Operation::ClusterFence(args.node.clone()),
+    );
     let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -282,66 +307,68 @@ pub(super) fn cluster_fence(args: &NodeArgs) -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_millis(step))
         })
     });
-    let mut outcome = rt
-        .block_on(operator_fence(&bucket, &status::Wall, &key, create))
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "fencing {}: {e:?} (a fence may have been written; run this command again)",
+    change.run_blocking(&rt, || {
+        let mut outcome = rt
+            .block_on(operator_fence(&bucket, &status::Wall, &key, create))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "fencing {}: {e:?} (a fence may have been written; run this command again)",
+                    args.node
+                )
+            })?;
+        if let Some(warning) = rt.block_on(date_by_bucket(&bucket, &key, &lease, &mut outcome))? {
+            eprintln!("warning: {warning}");
+        }
+        let free_at = |at: u64| {
+            let free = at
+                .saturating_add(lease.ttl_ms())
+                .saturating_add(lease.grace_ms());
+            let left = free.saturating_sub(status::now_ms());
+            format!("{:.1} s from now", left as f64 / 1000.0)
+        };
+        match outcome {
+            OperatorFence::Fenced {
+                written_at_ms,
+                created: false,
+                ..
+            } => println!(
+                "Fenced {}: it stops at its next write; its actors are free {} (its last write plus 15 s).",
+                args.node,
+                free_at(written_at_ms)
+            ),
+            OperatorFence::Fenced {
+                written_at_ms,
+                created: true,
+                ..
+            } => println!(
+                "{} had no heartbeat object: wrote a fence; its actors are free {}, and a process still running under that id stops at its next write.",
+                args.node,
+                free_at(written_at_ms)
+            ),
+            OperatorFence::NotLive {
+                state,
+                written_at_ms,
+            } => println!(
+                "{} is already {}; its actors are free {}.",
+                args.node,
+                state.as_str(),
+                free_at(written_at_ms)
+            ),
+            OperatorFence::Forgotten => anyhow::bail!(
+                "{}'s node lease is being removed by `wasmkeep cluster forget`, which did not finish: \
+                 nothing is held under that id (the lease it removes was released). Run `wasmkeep \
+                 cluster forget {}` again; to fence the id after that, run this command again",
+                args.node,
                 args.node
-            )
-        })?;
-    if let Some(warning) = rt.block_on(date_by_bucket(&bucket, &key, &lease, &mut outcome))? {
-        eprintln!("warning: {warning}");
-    }
-    let free_at = |at: u64| {
-        let free = at
-            .saturating_add(lease.ttl_ms())
-            .saturating_add(lease.grace_ms());
-        let left = free.saturating_sub(status::now_ms());
-        format!("{:.1} s from now", left as f64 / 1000.0)
-    };
-    match outcome {
-        OperatorFence::Fenced {
-            written_at_ms,
-            created: false,
-            ..
-        } => println!(
-            "Fenced {}: it stops at its next write; its actors are free {} (its last write plus 15 s).",
-            args.node,
-            free_at(written_at_ms)
-        ),
-        OperatorFence::Fenced {
-            written_at_ms,
-            created: true,
-            ..
-        } => println!(
-            "{} had no heartbeat object: wrote a fence; its actors are free {}, and a process still running under that id stops at its next write.",
-            args.node,
-            free_at(written_at_ms)
-        ),
-        OperatorFence::NotLive {
-            state,
-            written_at_ms,
-        } => println!(
-            "{} is already {}; its actors are free {}.",
-            args.node,
-            state.as_str(),
-            free_at(written_at_ms)
-        ),
-        OperatorFence::Forgotten => anyhow::bail!(
-            "{}'s node lease is being removed by `wasmkeep cluster forget`, which did not finish: \
-             nothing is held under that id (the lease it removes was released). Run `wasmkeep \
-             cluster forget {}` again; to fence the id after that, run this command again",
-            args.node,
-            args.node
-        ),
-        OperatorFence::Unreadable => anyhow::bail!(
-            "nodes/{} does not decode as a node lease: no fence written. Stop any process writing this key; `wasmkeep cluster forget {}` removes the unreadable object",
-            args.node,
-            args.node
-        ),
-    }
-    Ok(())
+            ),
+            OperatorFence::Unreadable => anyhow::bail!(
+                "nodes/{} does not decode as a node lease: no fence written. Stop any process writing this key; `wasmkeep cluster forget {}` removes the unreadable object",
+                args.node,
+                args.node
+            ),
+        }
+        Ok(())
+    })
 }
 
 /// Dates a fence an operator created (no instance) by the bucket's time,
@@ -466,14 +493,21 @@ pub(super) fn cluster_forget(args: &NodeArgs) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let done = rt
-        .block_on(status::forget_on(
+    let change = args.record.recording().change(
+        &store,
+        &prefix,
+        None,
+        Operation::ClusterForget(args.node.clone()),
+    );
+    let done = change.run_blocking(&rt, || {
+        rt.block_on(status::forget_on(
             &store,
             &prefix,
             &args.node,
             status::now_ms(),
         ))
-        .map_err(|why| anyhow::anyhow!("{why}"))?;
+        .map_err(|why| anyhow::anyhow!("{why}"))
+    })?;
     println!("{done}");
     Ok(())
 }

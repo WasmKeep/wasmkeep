@@ -7,34 +7,31 @@ internal tools and staging
 published release is [0.24.0](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.24.0).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
-the next release. The [upgrade guides](docs/deploy/upgrading-to-0.21.md)
+the next release. The [upgrade guides](docs/cluster-upgrades.md)
 state compatibility requirements; [benchmarks](docs/benchmarks.md) hold
 measured results. This roadmap describes priorities, not release dates or
 a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.21 is the current line.** [Upgrading to 0.21](docs/deploy/upgrading-to-0.21.md) has the order: an app has to be
-finalized at 0.20 before a node of 0.21 takes it over. [Its notes](docs/changelog/0.21.0.md) have every change:
+**0.24 is the current line.** [Its notes](docs/changelog/0.24.0.md) have every change, and
+[upgrading to 0.24](docs/deploy/upgrading-to-0.24.md) the order.
 
-- **Every language is on the same parts,** written once in Rust: fronts and the client of a database kept by one actor in
-  Python, Go, C and Zig; counting trees, big rooms and that database as ready components.
-- **Sharded maps (preview).** One command finds an app's maps and says what each needs, and one repairs them after a
-  restore.
-- **Files.** A delete or a large write from an event that was cut takes nothing from a later write of the file.
+## Next
 
-If you have TypeScript components built with an SDK before 0.20.1, or C and Zig ones built before 0.20.2, build them
-again: [0.20.1](docs/changelog/0.20.1.md) and [0.20.2](docs/changelog/0.20.2.md) say why.
+In this order. Each release has one theme, and nothing new enters it once it is begun. No dates:
 
-**Next, in this order:** 0.22, actor state encrypted in the bucket if you turn it on (its files are not), and an end to the second implementation of maps, trees,
-rooms and databases in TypeScript; what makes building an app easier (a test kit, a browser client, an easier
-install); connections to the outside; and running it (limits and usage per app, a record of changes, alerts).
+| Release | Theme | In it |
+| --- | --- | --- |
+| **0.25** | Running it | who changed what; what each app uses; 21 alerts; a node put back from an older disk finds that out |
+| **0.26** | Faster | quick connections to the bucket ([#1153](https://github.com/WasmKeep/wasmkeep/issues/1153)); a shorter pause when a server dies; durable writes of one busy actor that share an upload ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)); scheduled jobs; HTTPS built in |
+| **0.27** | Encrypted files | an app's files encrypted in the bucket, if you turn it on ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)) |
+| **0.28** | Safe to share | limits per app; long SQL of one app that weighs less on the others; old local copies cleaned up ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)); room to finish on a full disk ([#1154](https://github.com/WasmKeep/wasmkeep/issues/1154)); a built-in backup schedule |
+| **0.29** | Comfortable to run | a trial copy of an app with its own data; an app's logs with one command; deploys from GitHub; a web page to manage nodes and apps; deleting everything about one person |
 
-The [release gates](docs/releasing.md) apply to each selected release
-commit, including relevant cluster compatibility checks. A new API,
-protocol or storage-format floor belongs in a minor release. The changelog
-and published tag are the release record.
-[Current limits](docs/limitations.md) lists what else remains.
+Then Beta and 1.0, below. The [release gates](docs/releasing.md) apply to each release commit, with the checks of a
+cluster that runs two versions. A new API, protocol or stored form belongs in a minor release. The changelog and the
+published tag are the release record. [Current limits](docs/limitations.md) lists what else remains.
 
 ## The way to 1.0
 
@@ -46,44 +43,16 @@ WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, 
 | **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed: **they are, for every app built with 0.22** (since 0.19 in the Rust classes, and 0.22 has no others; shards in TypeScript that are deployed have to move to them); SQL limits hold inside one row and one sort (0.19); the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
-**Also before 1.0,** decided on 2026-12-24, after the work under [Next](#next). It is
-what nearly every application needs; each starts with its design:
+**Also before 1.0:** the releases [above](#next), and a support promise for 1.x: how long a version gets fixes.
 
-- **Easier install.**
-- **A test kit for app developers,** with "the node dies here".
-- **A ready-made browser client** with live updates and reconnection
-  ([in the React guide](docs/build/react.md)).
-- **A connector for external buckets** (S3 API), beside PostgreSQL, MySQL, Redis and
-  NATS: an app reads, writes, lists and signs links in a bucket of its own.
-- **APIs outside:** a guide (retries, timeouts, keys against doubles, webhooks, sending
-  mail through a provider), and answers read as a stream in every main language.
-- **Limits and usage per app.**
-- **A record of who changed what:** deploys, secrets, moves, deletes, restores.
-- **A shorter pause when a server dies.** Its actors answer again after 15 to about 21 s today; first a measurement of
-  where the seconds go.
-- **Durable writes of one busy actor that share an upload**
-  ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)).
-- **Scheduled jobs of an app** ("every night at 3"), beside an actor's alarms.
-- **HTTPS built in,** for a small setup without a proxy in front.
-- **A support promise for 1.x:** how long a version gets fixes.
-
-**When someone needs it,** and before or after 1.0: a kit for AI agents (today
-[one example](examples/agent)); a tested guide and a Helm chart for Kubernetes; alerts,
-and a web page to manage a cluster; Google Cloud Storage and Azure Blob Storage
+**When someone needs it,** most likely after 1.0: a kit for AI agents (today
+[one example](examples/agent)); a tested guide and a Helm chart for Kubernetes; alerts
+without Prometheus; a login block for apps; Google Cloud Storage and Azure Blob Storage
 ([ADR 0031](docs/adr/0031-google-cloud-storage-and-azure-blob-buckets.md)); gradual
 rollouts; roles for operators; an SMTP connector, off until the operator turns it on.
 Tell us [what you miss](https://github.com/WasmKeep/wasmkeep/issues).
 
-## Next
-
-In no fixed order, and with no date:
-
-- **An app's files encrypted too** ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
-  0.22 encrypts the state of an app's actors, if you turn it on
-  ([how](docs/deploy/encrypting-an-app.md)); files stay readable in the bucket.
-- **Long SQL of one app that weighs less on the others.**
-- **Alerts:** a node that tells you when something needs you. This needs a design
-  first; today there are [metrics and a file of alert rules](docs/monitoring.md).
+## Beside the releases
 
 **Maintainability.** Reduce duplicated maintenance work and make large
 modules and release tooling easier to change. The largest test
@@ -214,7 +183,7 @@ Several nodes on one S3-compatible bucket
 
 Languages, documentation, hardening, and `0.1.0`
 ([changelog](docs/changelog/0.1.0.md)). What is left of it is under [Now](#now) and
-[Next](#next).
+[Beside the releases](#beside-the-releases).
 
 - Languages: SDKs for Rust, TypeScript (QuickJS by default,
   [ADR 0018](docs/adr/0018-quickjs-the-default-typescript-engine.md)),
@@ -258,7 +227,7 @@ Languages, documentation, hardening, and `0.1.0`
 ### M4: Operating a cluster
 
 Started alongside M3; what is left of it is under [Now](#now) and
-[Next](#next). By subject, as it is today; the [changelog](CHANGELOG.md)
+[Beside the releases](#beside-the-releases). By subject, as it is today; the [changelog](CHANGELOG.md)
 says which release brought what.
 
 - **Apps.** A front for each app, deployed, versioned and rolled back with

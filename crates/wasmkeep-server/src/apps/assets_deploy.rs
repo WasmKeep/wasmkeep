@@ -54,13 +54,13 @@ impl AppRef {
                 },
             )
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let switching = Arc::new(std::sync::Mutex::new(None));
         // `Err`: the renewal failed, and the operation was stopped.
         let result = async {
             let meta = match self.store.head(&key).await {
                 Ok(meta) => meta,
-                Err(e) => return Ok(Err(bucket(e))),
+                Err(e) => return Ok(Err(provider(e))),
             };
             let (last, receiver) = tokio::sync::watch::channel(start);
             let marker = Marker { last: receiver, start: Instant::now(), bucket_ms: meta.last_modified.timestamp_millis(), switching: Arc::clone(&switching) };
@@ -90,7 +90,7 @@ impl AppRef {
         };
         // No detached task: cancelling/killing this future leaves the marker.
         // Ordinary errors, including a failed renewal, always pass this cleanup.
-        let cleanup = self.store.delete(&key).await.map_err(bucket);
+        let cleanup = self.store.delete(&key).await.map_err(provider);
         match result {
             Err(e) => Err(e),
             Ok(value) => {
@@ -111,6 +111,7 @@ impl AppRef {
         switching: &std::sync::Mutex<Option<(String, u64)>>,
         error: &object_store::Error,
     ) -> DeployError {
+        let error = crate::secret_store::bucket_description(error);
         let target = switching
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -148,6 +149,7 @@ impl AppRef {
                  ({e}): check what `current` names before deploying again"
             ),
             Ok(Some((now, _))) if now.version == version && now.seq == seq => {
+                self.step(crate::operator::Step::Switched("assets-marker"));
                 format!(
                     "`current` already names the new version {version} (seq {seq}): the deploy took effect"
                 )
@@ -197,12 +199,12 @@ impl AppRef {
             Err(object_store::Error::NotFound { .. }) => {
                 return Ok(None);
             }
-            Err(e) => return Err(bucket(e)),
+            Err(e) => return Err(provider(e)),
         };
         if object.meta.size > crate::assets::MAX_INDEX as u64 {
             return Err(DeployError::Corrupt(format!("{key} exceeds 8 MiB")));
         }
-        let bytes = object.bytes().await.map_err(bucket)?;
+        let bytes = object.bytes().await.map_err(provider)?;
         if digest(&bytes) != hash {
             return Err(DeployError::Refused(format!(
                 "{key} digest mismatch; deploy again with --assets"
@@ -227,7 +229,7 @@ impl AppRef {
             let collecting = self.path("_assets/collecting/");
             let mut objects = self.store.list(Some(&collecting));
             let mut fresh = false;
-            while let Some(meta) = objects.try_next().await.map_err(bucket)? {
+            while let Some(meta) = objects.try_next().await.map_err(provider)? {
                 let tail = meta.location.filename().unwrap_or("");
                 if tail.len() == 16
                     && tail
@@ -265,7 +267,7 @@ impl AppRef {
             .map_ok(|m| m.location)
             .try_collect()
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         let mut repaired = 0;
         // At most eight requests in flight; index publication follows contents.
         if let Some(bundle) = supplied {
@@ -291,7 +293,7 @@ impl AppRef {
                 Err(object_store::Error::NotFound { .. }) => {
                     repaired += usize::from(self.asset_put(&key, &index_bytes).await?)
                 }
-                Err(e) => return Err(bucket(e)),
+                Err(e) => return Err(provider(e)),
             }
         }
         expected.insert(
@@ -307,7 +309,7 @@ impl AppRef {
                         "{key} missing after upload; deploy again with --assets"
                     )));
                 }
-                Err(e) => return Err(bucket(e)),
+                Err(e) => return Err(provider(e)),
             };
             let wrong = meta.size != size
                 || (verify && {
@@ -315,10 +317,10 @@ impl AppRef {
                         .store
                         .get(&path)
                         .await
-                        .map_err(bucket)?
+                        .map_err(provider)?
                         .bytes()
                         .await
-                        .map_err(bucket)?;
+                        .map_err(provider)?;
                     digest(&bytes) != hash
                 });
             if wrong {
@@ -334,9 +336,9 @@ impl AppRef {
                         DeployError::Refused(format!("missing local asset bytes {hash}"))
                     })?
                 };
-                self.store.delete(&path).await.map_err(bucket)?;
+                self.store.delete(&path).await.map_err(provider)?;
                 repaired += usize::from(self.asset_put(&key, bytes).await?);
-                let meta = self.store.head(&path).await.map_err(bucket)?;
+                let meta = self.store.head(&path).await.map_err(provider)?;
                 if meta.size != size {
                     return Err(DeployError::Corrupt(format!("{key} (size after repair)")));
                 }
@@ -345,10 +347,10 @@ impl AppRef {
                         .store
                         .get(&path)
                         .await
-                        .map_err(bucket)?
+                        .map_err(provider)?
                         .bytes()
                         .await
-                        .map_err(bucket)?;
+                        .map_err(provider)?;
                     if digest(&bytes) != hash {
                         return Err(DeployError::Corrupt(format!("{key} (digest after repair)")));
                     }
@@ -375,7 +377,7 @@ impl AppRef {
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
             ) => Ok(false),
-            Err(e) => Err(bucket(e)),
+            Err(e) => Err(provider(e)),
         }
     }
 }
@@ -517,7 +519,8 @@ mod tests {
             })
             .await;
         let e = before.unwrap_err().to_string();
-        assert!(e.contains("renewal refused"), "{e}");
+        assert!(!e.contains("renewal refused"), "{e}");
+        assert!(e.contains("provider request failed"), "{e}");
         assert!(e.contains("nothing was switched"), "{e}");
         assert_eq!(markers().await, 0);
 
@@ -638,7 +641,8 @@ mod tests {
             )
             .await;
         let e = deployed.unwrap_err().to_string();
-        assert!(e.contains("renewal refused"), "{e}");
+        assert!(!e.contains("renewal refused"), "{e}");
+        assert!(e.contains("provider request failed"), "{e}");
         assert!(e.contains("may still land"), "{e}");
         assert!(e.contains("nothing is deployed"), "{e}");
         assert_eq!(app.current().await.unwrap(), None);

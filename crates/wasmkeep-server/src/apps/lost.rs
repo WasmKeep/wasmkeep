@@ -36,7 +36,7 @@ use object_store::ObjectStore;
 use object_store::path::Path as StorePath;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 
-use super::{AppRef, Changes, Current, DeployError, FrontChange, Manifest, bucket};
+use super::{AppRef, Changes, Current, DeployError, FrontChange, Manifest, provider};
 use crate::actor::FRONT_CLASS as FRONT;
 
 /// How long after it found the current version lost a deploy asks again,
@@ -184,7 +184,7 @@ impl AppRef {
         if matches!(changes.assets, crate::assets::Change::Keep) {
             let index = self.path("_assets/index");
             let held = self.store.list(Some(&index)).try_next().await;
-            if held.map_err(bucket)?.is_some() {
+            if held.map_err(provider)?.is_some() {
                 notes.push(
                     "the bucket holds static assets of this app, and this deploy gives none: \
                      they are no longer served, and a later collection removes them. Deploy from \
@@ -304,7 +304,7 @@ impl AppRef {
             .list(Some(&self.path(&current.version)))
             .try_collect()
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         for object in left {
             let Some(file) = object.location.filename() else {
                 continue;
@@ -324,7 +324,7 @@ impl AppRef {
             .store
             .list_with_delimiter(Some(&owners))
             .await
-            .map_err(bucket)?;
+            .map_err(provider)?;
         known.extend(
             listed
                 .common_prefixes

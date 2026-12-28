@@ -456,10 +456,12 @@ cross-actor invariant back after a restore keeps it in one actor, or
 repairs it from its own records (ADR 0015 and 0019 patterns are
 idempotent by design).
 
-**The source is only read.** `backup create` needs LIST and GET on the
-source and nothing else, never a node, never a write: a credential
-that can read but not write or delete the bucket is enough. The
-destination needs PUT: objects are created with `If-None-Match: *`,
+**The source is only read.** `backup create` needs only LIST and GET
+on the source. It needs no running node. `backup prune` opens only the
+archive. Neither writes [operator history](0060-operator-changes.md).
+The archive lists the runs. Restore records changes in the target bucket.
+
+The destination needs PUT. Objects are created with `If-None-Match: *`,
 and only `latest`, `runs/<id>/verified` and the conditional publication lock
 are replaced. Only `prune`
 needs DELETE there, and is meant to run with another credential. The

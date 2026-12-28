@@ -59,6 +59,55 @@ under `probe/`, and refuses to run on a store that ignores them. It asks for [th
 conditions of files](#the-conditions-of-files) there too, and runs without them. `cluster
 diagnose` goes further, and measures what the start check cannot.
 
+### Change history
+
+From 0.25, grant the following rights under the configured bucket prefix
+for [operator changes](changes.md). Scope them to `changes/TENANT/APP/`
+where possible. Grant `changes/_cluster/` for node and prefix-wide work.
+A node needs none of them to serve an app.
+
+`backup create` and `backup prune` need no rights under `changes/`.
+Create needs only LIST and GET on the source. Prune opens only the
+archive. Grant the history write right for `backup restore`, including
+`--resume` and `--abort`, in the target bucket.
+
+| Role | Rights on history |
+| --- | --- |
+| Run a recorded command | Create objects with `s3:PutObject` and `If-None-Match: *`. The first create is required. The second saves the result. |
+| Read one app | `s3:ListBucket` for that prefix and `s3:GetObject` on its objects |
+| Read all apps | The same under `changes/`. For cluster changes alone use `changes/_cluster/`. |
+| Remove expired records | Optional `s3:ListBucket` for the scope and `s3:DeleteObject` on its objects |
+
+Before upgrading the CLI, add this statement to the operator's IAM policy
+for `acme/shop` in `s3://example/prod`. Adjust the bucket, prefix and app.
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "s3:PutObject",
+  "Resource": "arn:aws:s3:::example/prod/changes/acme/shop/*",
+  "Condition": {
+    "StringEquals": { "s3:if-none-match": "*" }
+  }
+}
+```
+
+Use the same escapes as the app's object keys. For a tenant named
+`_cluster`, use `%5Fcluster` under `changes/`.
+
+Only a write can confirm this right. A deploy may finish its build first.
+If the bucket refuses the first record, the CLI stops before uploading the app.
+
+A 0.24 role may lack this grant. If an incident cannot wait, use
+[`--allow-unrecorded`](changes.md#emergency-rollback-or-change).
+The command still tries to save the intent. If the create fails, it
+warns and proceeds without a confirmed record.
+
+A writer without list or delete rights leaves expired objects in place.
+Pruning uses the bucket stamps in the listing. It needs no read of the bodies.
+Plain write permission can allow replacement. Enforce the create condition
+in the bucket policy if supported. See [operator history](../security.md#operator-history).
+
 ## Running `cluster diagnose`
 
 Run it from a node, or any machine with the nodes' `AWS_*` settings

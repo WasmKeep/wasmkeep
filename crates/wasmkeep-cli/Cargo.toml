@@ -66,8 +66,8 @@ object_store = { workspace = true, features = ["aws", "fs"] }
 reqwest.workspace = true
 # Concurrent requests in `cluster diagnose`; already a workspace dependency.
 futures-util.workspace = true
-# The workspace's rustix, with `thread` for prctl(PR_SET_THP_DISABLE).
-rustix = { workspace = true, features = ["thread"] }
+# The workspace's rustix, with `thread` for prctl and `system` for the machine name.
+rustix = { workspace = true, features = ["thread", "system"] }
 # wasmkeep.toml, the project file (ADR 0026).
 toml.workspace = true
 # The read-only, counted store of `cluster verify` (the `ObjectStore` trait is

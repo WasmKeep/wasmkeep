@@ -1363,6 +1363,17 @@ pub(super) fn render_page(
         "wasmkeep_blob_links_mode {}",
         m.blob_links_mode.load(Ordering::Relaxed)
     );
+    head(
+        &mut out,
+        "wasmkeep_blob_downloads_open",
+        "gauge",
+        "Downloads through node links open now on this process (--max-open-downloads).",
+    );
+    let _ = writeln!(
+        out,
+        "wasmkeep_blob_downloads_open {}",
+        crate::blobs::downloads::process().open()
+    );
     app_family(
         &mut out,
         "wasmkeep_front_requests_total",
