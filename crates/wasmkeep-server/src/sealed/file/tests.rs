@@ -77,7 +77,7 @@ fn part(
 fn first_of(object: &[u8]) -> &[u8] {
     let first = &object[..object.len().min(FIRST)];
     match form(first) {
-        Ok(FileForm::Sealed { header }) if header > first.len() => {
+        Ok(FileForm::Sealed { header, .. }) if header > first.len() => {
             &object[..header.min(object.len())]
         }
         _ => first,
@@ -518,7 +518,13 @@ fn other_things_are_not_files() {
     // Long enough to look like one: it is not opened, and nothing of it is believed.
     let mut own = b"WKSEAL\0\x02".to_vec();
     own.resize(500, 0);
-    assert_eq!(form(&own), Ok(FileForm::Sealed { header: 90 }));
+    assert_eq!(
+        form(&own),
+        Ok(FileForm::Sealed {
+            header: 90,
+            number: 0
+        })
+    );
     assert!(matches!(refused(&own), SealedError::NoKey { .. }));
     own[8..16].copy_from_slice(&7u64.to_be_bytes());
     own[16..32].copy_from_slice(&ID.0);
@@ -532,7 +538,7 @@ fn a_reader_applies_no_limit_of_this_build() {
         let kind = "é".repeat(len / 2);
         let object = seal_file(&key(), &name(), &kind, b"small").unwrap();
         let first = &object[..object.len().min(FIRST)];
-        let FileForm::Sealed { header } = form(first).unwrap() else {
+        let FileForm::Sealed { header, .. } = form(first).unwrap() else {
             panic!("not sealed");
         };
         assert_eq!(header, FIXED + details(&kind).unwrap().len() + TAG_LEN);

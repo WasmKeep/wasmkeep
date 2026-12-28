@@ -57,6 +57,8 @@ pub(super) struct Bucket {
     claims: Arc<Claims>,
     /// The app's metric labels.
     labels: std::sync::OnceLock<Arc<str>>,
+    /// How files are read that may be encrypted; none where they cannot be.
+    pub(super) reading: std::sync::OnceLock<super::sealed::Reading>,
 }
 
 impl std::fmt::Debug for Bucket {
@@ -65,7 +67,7 @@ impl std::fmt::Debug for Bucket {
     }
 }
 
-fn bucket_error(e: object_store::Error) -> BlobError {
+pub(super) fn bucket_error(e: object_store::Error) -> BlobError {
     unavailable(format!("the bucket: {e}"))
 }
 
@@ -93,7 +95,7 @@ pub(super) fn page(mut rows: Vec<BlobInfo>, limit: u32) -> (Vec<BlobInfo>, Optio
     }
 }
 
-fn info(key: &str, meta: &ObjectMeta, attributes: Option<&Attributes>) -> BlobInfo {
+pub(super) fn info(key: &str, meta: &ObjectMeta, attributes: Option<&Attributes>) -> BlobInfo {
     let content_type = attributes
         .and_then(|a| a.get(&Attribute::ContentType))
         .map_or(DEFAULT_CONTENT_TYPE, |v| v.as_ref())
@@ -136,6 +138,7 @@ impl Bucket {
             requests,
             claims: Arc::default(),
             labels: std::sync::OnceLock::new(),
+            reading: std::sync::OnceLock::new(),
         })
     }
 
@@ -157,7 +160,8 @@ impl Bucket {
         Path::parse(format!("{}{key}", self.ns_base(ns))).map_err(unavailable)
     }
 
-    pub(super) async fn head(
+    /// What a request for the object's head says of it.
+    pub(super) async fn head_object(
         &self,
         ns: &Namespace,
         key: &str,
@@ -174,7 +178,8 @@ impl Bucket {
         }
     }
 
-    pub(super) async fn get(
+    /// The object, whole.
+    pub(super) async fn get_object(
         &self,
         ns: &Namespace,
         key: &str,
@@ -200,28 +205,38 @@ impl Bucket {
         key: &str,
         range: Option<(u64, u64)>,
     ) -> Result<Option<(BlobInfo, Source)>, BlobError> {
-        let path = self.path(ns, key)?;
         let Some(range) = range else {
-            return match self.store.get_opts(&path, GetOptions::default()).await {
-                Ok(r) => {
-                    let i = info(key, &r.meta, Some(&r.attributes));
-                    Ok(Some((i, Source::Bucket(r.into_stream()))))
-                }
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(e) => Err(bucket_error(e)),
-            };
+            return self.stream_whole(ns, key).await;
         };
         // A range is checked against the file's size first, then read from
         // that very version of the file.
-        let Some(i) = self.head(ns, key).await? else {
+        let Some(found) = self.look(ns, key).await? else {
             return Ok(None);
         };
-        let (start, length) = clamp(Some(range), i.size)?;
-        let source = self.open_part(ns, key, &i.etag, start, length).await?;
-        Ok(source.map(|source| (i, source)))
+        let info = found.info.clone();
+        let (start, length) = clamp(Some(range), info.size)?;
+        let source = self.stream_part(ns, found, start, length).await?;
+        Ok(source.map(|source| (info, source)))
     }
 
-    /// The bytes `[start, start + length)`, within the file, of its version `etag`. Nothing
+    /// The object as a stream.
+    pub(super) async fn stream_object(
+        &self,
+        ns: &Namespace,
+        key: &str,
+    ) -> Result<Option<(BlobInfo, Source)>, BlobError> {
+        let path = self.path(ns, key)?;
+        match self.store.get_opts(&path, GetOptions::default()).await {
+            Ok(r) => {
+                let i = info(key, &r.meta, Some(&r.attributes));
+                Ok(Some((i, Source::Bucket(r.into_stream()))))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(bucket_error(e)),
+        }
+    }
+
+    /// The bytes `[start, start + length)`, within the object, of its version `etag`. Nothing
     /// else is asked of the bucket. `None`: there is no file any more.
     pub(super) async fn open_part(
         &self,
@@ -688,8 +703,15 @@ impl Bucket {
         });
         // A listing has no types: each entry's comes from its own head. A
         // file deleted since it was listed is left out.
+        let looks = self.reading.get().map(super::sealed::Reading::files);
+        let looks = looks.is_some_and(|files| files >= super::sealed::Files::Sealed);
         let entries: Vec<Option<BlobInfo>> = futures_util::stream::iter(found)
             .map(|(key, meta)| async move {
+                if looks {
+                    // One that does not open is an error with its name: left out, nobody
+                    // would know of it.
+                    return Ok(self.look(ns, &key).await?.map(|found| found.info));
+                }
                 let options = GetOptions {
                     head: true,
                     ..GetOptions::default()

@@ -35,7 +35,7 @@ use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_storage::ltx;
 use zeroize::Zeroizing;
 
-// Nothing reads or writes a sealed file yet.
+// Nothing writes a sealed file yet.
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod file;
 

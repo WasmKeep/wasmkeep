@@ -19,6 +19,7 @@ pub(crate) mod host;
 pub(crate) mod keys;
 mod late;
 pub mod links;
+pub(crate) mod sealed;
 pub(crate) mod serve;
 mod streams;
 pub(crate) mod sweep;
@@ -238,6 +239,20 @@ impl Blobs {
         Some(Receiving { blobs: self, claim })
     }
 
+    /// The same files, read as those of the app of `root`, whose files may be encrypted.
+    /// Nothing says so of an app yet: tests do.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn with_file_keys(
+        self,
+        root: wasmkeep_cluster::state_root::StateRoot,
+        keys: Arc<dyn sealed::FileKeys>,
+    ) -> Self {
+        if let Backend::Bucket(b) = &self.backend {
+            b.reading.get_or_init(|| sealed::Reading::new(root, keys));
+        }
+        self
+    }
+
     /// The same files, with links made and checked by `links`.
     pub(crate) fn with_links(mut self, links: links::Links) -> Self {
         self.links = Some(links);
@@ -319,6 +334,7 @@ impl Blobs {
         };
         let name = links::filename(filename, key);
         if let (Some(presigner), Backend::Bucket(b)) = (&links.settings.presigner, &self.backend)
+            && b.links_to_objects()
             && let Some(signer) = presigner.signer().await
         {
             let disposition = links::disposition(inline, &name);
@@ -371,9 +387,18 @@ impl Blobs {
         ns: &Namespace,
         key: &str,
     ) -> Result<Option<BlobInfo>, BlobError> {
+        Ok(self.look(ns, key).await?.map(|found| found.info))
+    }
+
+    /// [`Self::head`], for [`Self::open_part`] of the same version.
+    pub(crate) async fn look(
+        &self,
+        ns: &Namespace,
+        key: &str,
+    ) -> Result<Option<sealed::Found>, BlobError> {
         let r = match &self.backend {
-            Backend::Bucket(b) => b.head(ns, key).await,
-            Backend::Disk(d) => d.head(ns, key).await,
+            Backend::Bucket(b) => b.look(ns, key).await,
+            Backend::Disk(d) => d.head(ns, key).await.map(|i| i.map(sealed::Found::from)),
             Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
         };
         self.count_op("head", found(&r));
@@ -386,7 +411,7 @@ impl Blobs {
         key: &str,
     ) -> Result<Option<(BlobInfo, Vec<u8>)>, BlobError> {
         let r = match &self.backend {
-            Backend::Bucket(b) => b.get(ns, key).await,
+            Backend::Bucket(b) => b.read_whole(ns, key).await,
             Backend::Disk(d) => d.get(ns, key).await,
             Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
         };
@@ -482,23 +507,26 @@ impl Blobs {
         r
     }
 
-    /// The bytes `[start, start + length)`, within the file, of the version `info` is of.
+    /// The bytes `[start, start + length)`, within the file, of the version that was `found`.
     /// `None`: there is no file any more.
     pub(crate) async fn open_part(
         &self,
         ns: &Namespace,
-        info: &BlobInfo,
+        of: sealed::Found,
         start: u64,
         length: u64,
     ) -> Result<Option<streams::Source>, BlobError> {
         let r = match &self.backend {
-            Backend::Bucket(b) => b.open_part(ns, &info.key, &info.etag, start, length).await,
-            Backend::Disk(d) => match d.open_read(ns, &info.key, Some((start, length))).await {
-                Ok(Some((now, _))) if now.etag != info.etag => {
-                    Err(unavailable("the file changed while it was opened"))
+            Backend::Bucket(b) => b.stream_part(ns, of, start, length).await,
+            Backend::Disk(d) => {
+                let info = of.info;
+                match d.open_read(ns, &info.key, Some((start, length))).await {
+                    Ok(Some((now, _))) if now.etag != info.etag => {
+                        Err(unavailable("the file changed while it was opened"))
+                    }
+                    r => r.map(|found| found.map(|(_, source)| source)),
                 }
-                r => r.map(|found| found.map(|(_, source)| source)),
-            },
+            }
             Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
         };
         self.count_op("read", found(&r));

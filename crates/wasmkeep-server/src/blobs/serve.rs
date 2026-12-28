@@ -325,11 +325,12 @@ async fn download(
         // Without a range one request does. With one its answer depends on the file's size
         // and version, which are asked for first; then that part of that version.
         let (info, source) = if ranged {
-            let info = match blobs.head(ns, key).await {
-                Ok(Some(info)) => info,
+            let found = match blobs.look(ns, key).await {
+                Ok(Some(found)) => found,
                 Ok(None) => return no_file(),
                 Err(_) => return unread(),
             };
+            let info = found.info.clone();
             let (start, length) = match wanted(headers, &info).and_then(|r| one_range(r, info.size))
             {
                 Some(Err(())) => {
@@ -346,7 +347,7 @@ async fn download(
                 Some(Ok(range)) => *part.insert(range),
                 None => (0, info.size),
             };
-            match blobs.open_part(ns, &info, start, length).await {
+            match blobs.open_part(ns, found, start, length).await {
                 Ok(Some(source)) => (info, source),
                 Ok(None) => return no_file(),
                 // Written again in between, or not to be read: the next look says which.
