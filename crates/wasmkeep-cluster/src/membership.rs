@@ -23,7 +23,8 @@ use crate::node_lease::{NodeLeaseObject, NodeState};
 use crate::sealed_state::SealedState;
 use crate::witness::beat::{self, Says};
 
-/// Only builds that run scheduled jobs advertise support (ADR 0062).
+/// Build activation gate for scheduled jobs (ADR 0062). Membership additionally
+/// needs the app service's readiness source; this constant alone advertises nothing.
 pub const RUNS_JOBS: bool = false;
 
 /// Listing heartbeats (and, in tests, writing them unconditionally).
@@ -601,6 +602,18 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Whether this app service has prepared its scheduler and live controller.
+/// No source means unsupported, independently of the binary's build gate.
+pub type JobsSource = Box<dyn Fn() -> bool + Send + Sync>;
+
+struct JobsFn(JobsSource);
+
+impl std::fmt::Debug for JobsFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JobsFn")
+    }
+}
+
 /// Reads this node's load as a heartbeat is built
 /// ([`Membership::set_load_source`]).
 pub type LoadSource = Box<dyn Fn() -> Load + Send + Sync>;
@@ -675,6 +688,7 @@ pub struct Membership<D, C> {
     /// from `load_source` as each payload is built (the last read kept).
     load: std::sync::Mutex<Option<Load>>,
     load_source: std::sync::OnceLock<LoadFn>,
+    jobs_source: std::sync::OnceLock<JobsFn>,
     /// The word and the payload line `sealed-state` (ADR 0051), as read.
     sealed_source: std::sync::OnceLock<SealedFn>,
     /// Published on line 11 as `place` (ADR 0041, section 9).
@@ -723,6 +737,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             process: None,
             load: std::sync::Mutex::new(None),
             load_source: std::sync::OnceLock::new(),
+            jobs_source: std::sync::OnceLock::new(),
             sealed_source: std::sync::OnceLock::new(),
             pool_claims: std::sync::Mutex::default(),
             place: false,
@@ -736,6 +751,12 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             ttl_ms,
             max_skew_ms,
         })
+    }
+
+    /// Read this app service's scheduler readiness for each lease payload.
+    /// The first source set stays. Until then, the node never announces jobs.
+    pub fn set_jobs_source(&self, source: JobsSource) {
+        let _ = self.jobs_source.set(JobsFn(source));
     }
 
     /// Reads from `source`, as each heartbeat is built, when the first certificate of this
@@ -983,7 +1004,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // ADR 0046: announced once the whole feature is built.
             can_witness: self.witness_enabled(),
             can_wasi3: self.wasi3,
-            can_run_jobs: RUNS_JOBS,
+            can_run_jobs: self.jobs_source.get().is_some_and(|source| (source.0)()),
             pool_claims: self.pool_claims(),
             witness_store,
             witness_says,

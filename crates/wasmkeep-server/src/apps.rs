@@ -59,8 +59,8 @@ pub use manifest::{
     AllowConnection, CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL,
     DEFAULT_TRANSACTION_TIMEOUT_MS, DeployedVersion, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES,
     MAX_CONNECTIONS, MAX_MASTER_NAME, MAX_POOL, MAX_POOL_TOTAL, MAX_ROWS,
-    MAX_TRANSACTION_TIMEOUT_MS, Manifest, Part, Pooler, RedisMode, Version, VersionFront,
-    allow_connection_from_text, allow_connection_text, format_config,
+    MAX_TRANSACTION_TIMEOUT_MS, Manifest, Part, Pooler, RedisMode, StartupSnapshot, Version,
+    VersionFront, allow_connection_from_text, allow_connection_text, format_config,
 };
 pub use readers::{Readers, RestoreCheck, live_nodes};
 

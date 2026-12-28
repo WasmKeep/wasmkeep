@@ -1196,3 +1196,44 @@ fn a_heartbeat_says_how_far_its_clock_is_from_the_buckets() {
     assert_eq!(read(&text.replace(" clock=-4321", "")), None);
     assert_eq!(read(&text.replace("clock=-4321", "clock=soon")), None);
 }
+
+#[test]
+fn jobs_payload_follows_service_readiness_and_defaults_to_unsupported() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let mem = Mem::default();
+    let now = Cell::new(1_000);
+    let member = Membership::new(&mem, At(&now), "a", "http://a:1", 3_000, 0).unwrap();
+    let published = || {
+        let mut body = NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some("test".into()),
+            written_at_ms: now.get(),
+        }
+        .encode();
+        body.extend(member.lease_payload());
+        NodeInfo::decode(&body).unwrap().can_run_jobs
+    };
+    assert!(
+        !published(),
+        "generic membership cannot advertise from a build constant"
+    );
+    let ready = Arc::new(AtomicBool::new(false));
+    let source = Arc::clone(&ready);
+    member.set_jobs_source(Box::new(move || source.load(Ordering::Acquire)));
+    assert!(!published());
+    ready.store(true, Ordering::Release);
+    assert!(published());
+    ready.store(false, Ordering::Release);
+    assert!(
+        !published(),
+        "a stopped service withdraws jobs from its next payload"
+    );
+    member.set_jobs_source(Box::new(|| true));
+    assert!(
+        !published(),
+        "a second source cannot replace the service lifecycle"
+    );
+}

@@ -920,6 +920,10 @@ impl Cluster {
         self.membership.set_drain_state(state);
     }
 
+    pub(crate) fn set_jobs_source(&self, source: wasmkeep_cluster::membership::JobsSource) {
+        self.membership.set_jobs_source(source);
+    }
+
     /// Where this node's heartbeats read payload line 10, as each is built.
     pub(crate) fn set_load_source(&self, source: wasmkeep_cluster::membership::LoadSource) {
         self.membership.set_load_source(source);

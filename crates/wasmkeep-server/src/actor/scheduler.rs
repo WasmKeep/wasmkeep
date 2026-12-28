@@ -1,4 +1,4 @@
-//! The deploy follower owns the snapshot. Only isolation tests supply one.
+//! The deploy follower owns the snapshot. Production installation remains gated.
 use super::*;
 use wasmkeep_sdk::jobs::{self, SCHEDULER_CLASS};
 
@@ -13,6 +13,27 @@ pub(in crate::actor) use operator::Operation;
 pub(super) struct Version {
     pub seq: u64,
     pub manifest: crate::apps::Manifest,
+}
+
+pub(super) fn component_bytes() -> &'static [u8] {
+    artifact::bytes()
+}
+
+pub(super) fn jobs_source(
+    service: std::sync::Weak<ServiceInner>,
+) -> wasmkeep_cluster::membership::JobsSource {
+    Box::new(move || {
+        service.upgrade().is_some_and(|inner| {
+            inner.scheduler.is_some()
+                && !inner
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && inner
+                    .scheduler_reconcile
+                    .as_ref()
+                    .is_some_and(|r| r.running())
+        })
+    })
 }
 
 impl ServiceInner {

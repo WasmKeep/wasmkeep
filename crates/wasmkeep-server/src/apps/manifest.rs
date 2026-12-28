@@ -281,6 +281,33 @@ pub struct DeployedVersion {
     pub version: Version,
 }
 
+/// The immutable deployment selected for a service start. Constructed from the
+/// loaded version before its component and configuration fields are consumed.
+#[derive(Clone)]
+pub struct StartupSnapshot {
+    pub(crate) current: Current,
+    pub(crate) manifest: Arc<Manifest>,
+}
+
+impl std::fmt::Debug for StartupSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartupSnapshot")
+            .field("current", &self.current)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeployedVersion {
+    /// Preserve the selected pointer and exact loaded manifest without reading
+    /// the bucket again, even if `current` advances while components compile.
+    pub fn startup_snapshot(&self) -> StartupSnapshot {
+        StartupSnapshot {
+            current: self.current.clone(),
+            manifest: Arc::clone(&self.version.manifest),
+        }
+    }
+}
+
 /// What a node runs for one version (ADR 0013). Its `Debug` shows names
 /// and sizes, never a configuration value.
 #[derive(Clone)]

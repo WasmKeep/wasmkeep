@@ -324,6 +324,16 @@ uses that loaded snapshot and sequence for its first reconciliation pass.
 Production startup still uses the runnable-manifest gate and installs no
 scheduler.
 
+The prepared startup path compiles the embedded platform component through
+the service's component cache before starting cluster membership. It installs
+the scheduler for every versioned app once enabled, including an initially
+empty job set. Unversioned services do not install it. Membership defaults to
+no job capability; a weak service callback supplies it only after linkage,
+assets and the reconciliation worker are prepared. Shutdown or a finished
+worker withdraws it from subsequent lease payloads. A payload captured before
+shutdown may still arrive later; existing admission and lease checks remain
+necessary.
+
 Rollback and restore already carry stored manifests, rather than the loaded
 `apps::Version` representation. Rollback copies the chosen manifest into a
 new version and advances the deploy sequence; restore checks the archived or

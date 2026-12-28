@@ -46,6 +46,11 @@ impl Reconciler {
         })));
     }
 
+    pub(in crate::actor) fn running(&self) -> bool {
+        let task = self.task.lock().unwrap_or_else(|p| p.into_inner());
+        task.as_ref().is_some_and(|task| !task.is_finished()) && self.wanted.borrow().is_some()
+    }
+
     pub(in crate::actor) fn request(&self, seq: u64) {
         self.wanted.send_if_modified(|wanted| {
             if wanted.is_some_and(|old| seq > old) {

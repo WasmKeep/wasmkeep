@@ -21,8 +21,63 @@ impl ActorService {
         Self::with_scheduler(runtime, config, classes, None, false)
     }
 
-    // Only the isolation tests supply a scheduler. No deployed class
-    // opts into these rules by choosing its name.
+    /// Start one already loaded deployment. The selected sequence and manifest
+    /// stay paired while the embedded platform component compiles through the
+    /// configured cache. Unversioned services use [`Self::new`].
+    ///
+    /// Scheduler installation remains disabled until this build's activation
+    /// gate opens; a versioned app with no jobs will then install it too, so a
+    /// later deployment can add the first job without restarting this service.
+    pub async fn new_deployed(
+        runtime: Runtime,
+        config: ActorConfig,
+        classes: Vec<(String, Component, Vec<u8>)>,
+        snapshot: crate::apps::StartupSnapshot,
+    ) -> Result<Self, Error> {
+        Self::from_deployed(
+            runtime,
+            config,
+            classes,
+            snapshot,
+            wasmkeep_cluster::membership::RUNS_JOBS,
+        )
+        .await
+    }
+
+    // The public entry point alone selects the production gate. Isolation
+    // tests exercise the same preparation without a public enable override.
+    pub(super) async fn from_deployed(
+        runtime: Runtime,
+        mut config: ActorConfig,
+        classes: Vec<(String, Component, Vec<u8>)>,
+        snapshot: crate::apps::StartupSnapshot,
+        install_jobs: bool,
+    ) -> Result<Self, Error> {
+        config.deploy_seq = snapshot.current.seq;
+        let scheduler = if install_jobs {
+            let cache = config.component_cache.clone().ok_or_else(|| {
+                Error::Config("a deployed scheduler requires a component cache".into())
+            })?;
+            let bytes = scheduler::component_bytes();
+            let component = tokio::task::spawn_blocking(move || cache.get_or_compile(bytes))
+                .await
+                .map_err(|e| Error::Config(format!("compiling the platform scheduler: {e}")))??;
+            Some((
+                component,
+                bytes.to_vec(),
+                scheduler::Version {
+                    seq: snapshot.current.seq,
+                    manifest: (*snapshot.manifest).clone(),
+                },
+            ))
+        } else {
+            None
+        };
+        Self::with_scheduler(runtime, config, classes, scheduler, install_jobs)
+    }
+
+    // The gated deployment path and isolation tests supply the platform
+    // scheduler. No deployed class opts in by choosing its name.
     pub(super) fn with_scheduler(
         runtime: Runtime,
         mut config: ActorConfig,
@@ -698,6 +753,13 @@ impl ActorService {
                 Arc::downgrade(&service.inner),
                 config.blob_count_every,
             ));
+        }
+
+        // Cluster membership starts earlier than ServiceInner. Only now, after
+        // linkage, assets and controller preparation, can its next lease say
+        // jobs. The weak source also withdraws it when this service stops.
+        if let Some(cluster) = &service.inner.cluster {
+            cluster.set_jobs_source(scheduler::jobs_source(Arc::downgrade(&service.inner)));
         }
 
         // Re-arm alarms persisted before a restart or crash (not with

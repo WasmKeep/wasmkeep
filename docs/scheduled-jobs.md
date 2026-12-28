@@ -2,8 +2,8 @@
 
 **Production scheduled jobs are not enabled in this build.** The project
 format, target examples and operator commands are prepared, but deployment
-still refuses a runnable job manifest. The remaining cluster admission,
-restart, rollback and restore checks must pass before that gate changes.
+still refuses a runnable job manifest. Startup integration, live deployment
+following and recovery checks must pass before that gate changes.
 The commands below describe the prepared interface; they do not enable it.
 
 ## Write an ordinary actor handler
@@ -30,6 +30,12 @@ timezone = "UTC"
 actor = "reports/main"
 path = "/daily"
 ```
+
+Cron uses five fields, down to the minute, with lists, ranges and steps.
+`timezone` defaults to `UTC`. Optional `attempts` sets the saved-failure limit
+(1–100, default 12); `timeout_seconds` bounds one attempt (1–25, default 25).
+An app can declare up to 256 jobs. Each target must be an existing internal
+actor class in the project.
 
 The target checks the parsed host caller's **tenant, class and name**: its own
 tenant, `_jobs`, and `nightly`. An internal class can also receive calls from
@@ -122,7 +128,12 @@ replaying every occurrence. Starts have deterministic jitter of up to 59 seconds
 
 UTC needs no zone file. Named zones use rules bundled in the immutable version;
 updating the machine's timezone data alone does not change deployed jobs.
-Redeploy to select new rules. A nonexistent local time in spring is skipped.
+The deploy command reads named zones from `/usr/share/zoneinfo` before building
+components. Its preview and version writer share those exact bytes, even if the
+machine's timezone data changes during the build. Missing or unsupported rules
+stop deployment. Redeploy to select new rules.
+
+A nonexistent local time in spring is skipped.
 A fixed local hour occurs once in autumn; an unrestricted `*` hour follows real
 time through both repeated hours. See the [design](adr/0062-scheduled-jobs-in-a-version.md)
 for the exact calendar and retry rules.

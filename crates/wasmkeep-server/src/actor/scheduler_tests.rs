@@ -306,12 +306,10 @@ async fn startup_uses_the_loaded_job_snapshot_while_public_jobs_stay_disabled() 
 
     let dir = tempfile::tempdir().unwrap();
     let runtime = crate::test_runtime();
-    let bytes = guests::build_guest("components/scheduler", "wasmkeep_scheduler");
-    let component = guests::compile(&runtime, &bytes);
-    let snapshot = Version {
-        seq: loaded.current.seq,
-        manifest: (*loaded.version.manifest).clone(),
-    };
+    let snapshot = loaded.startup_snapshot();
+    let cache =
+        wasmkeep_runtime::ComponentCache::new(runtime.clone(), dir.path().join("cache")).unwrap();
+    let cached = cache.path_for(super::scheduler::component_bytes());
     let classes = loaded
         .version
         .classes
@@ -321,15 +319,15 @@ async fn startup_uses_the_loaded_job_snapshot_while_public_jobs_stay_disabled() 
     let mut config = ActorConfig::new(dir.path());
     config.no_alarms = true;
     config.access = loaded.version.access;
-    config.deploy_seq = loaded.current.seq;
-    let svc = ActorService::with_scheduler(
-        runtime,
-        config,
-        classes,
-        Some((component, bytes, snapshot)),
-        true,
-    )
-    .unwrap();
+    config.deploy_seq = 999; // The selected immutable pointer is authoritative.
+    config.component_cache = Some(cache);
+    let svc = ActorService::from_deployed(runtime, config, classes, snapshot, true)
+        .await
+        .unwrap();
+    assert!(
+        cached.is_file(),
+        "the embedded component must compile through the cache"
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         while !svc
             .inner
@@ -815,3 +813,6 @@ mod scheduler_examples;
 
 #[path = "scheduler_cluster_tests.rs"]
 mod clustered;
+
+#[path = "scheduler_startup_wiring_tests.rs"]
+mod startup_wiring;
