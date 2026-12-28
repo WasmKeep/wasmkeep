@@ -65,6 +65,9 @@ pub struct Breaks {
     /// A node remembers a lease as ended also when a fence's read showed some other end,
     /// which may be an old one of an instance before, and never looks at it again.
     pub remembers_any_end: bool,
+    /// A node remembers its own fence for good, and not only for as long as a write of the
+    /// dead process may be under way.
+    pub remembers_for_good: bool,
     /// The resolver releases what an unresolved acquire wrote even while a
     /// hold of the actor lives here.
     pub resolve_while_held: bool,
@@ -420,8 +423,9 @@ pub struct LeaseTask<B, C> {
     owners: Owners<B, C>,
     peers_bucket: B,
     watch: FenceWatch,
-    /// By peer, the lease this process fenced last (the server's `fence_turns`).
-    fenced: HashMap<String, (String, u64)>,
+    /// By peer, the lease this process fenced last (the server's `fence_turns`),
+    /// and when.
+    fenced: HashMap<String, (String, u64, u64)>,
     shared: Arc<Mutex<Shared>>,
     /// Its place in its process's reads, if it joined them
     /// ([`LeaseNode::try_start_in`]): its peers are read there.
@@ -1150,8 +1154,13 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
     /// Fences the lease of `peer` that `instance` wrote at `written_at_ms`, on the fence's
     /// own read, unless this process did: whether it did now.
     async fn fence_unless_done(&mut self, peer: &str, instance: &str, written_at_ms: u64) -> bool {
-        let this = (instance.to_owned(), written_at_ms);
-        if self.fenced.get(peer) == Some(&this) {
+        let now = self.clock.now_ms();
+        let for_good = self.setup.breaks.remembers_for_good;
+        if let Some((of, written, at)) = self.fenced.get(peer)
+            && of == instance
+            && *written == written_at_ms
+            && (for_good || now.saturating_sub(*at) < UNRESOLVED_WAIT_MS)
+        {
             return false;
         }
         let key = format!("{}{peer}", self.setup.nodes_prefix);
@@ -1159,6 +1168,13 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         let found = fence(bucket, &self.clock, config, &key, instance, written_at_ms).await;
         let any_end = self.setup.breaks.remembers_any_end && found == Fence::NotLive;
         if found == Fence::Fenced || any_end {
+            // The broken rule kept what it had not fenced itself for good.
+            let at = if any_end {
+                u64::MAX
+            } else {
+                self.clock.now_ms()
+            };
+            let this = (instance.to_owned(), written_at_ms, at);
             self.fenced.insert(peer.to_owned(), this);
         }
         found == Fence::Fenced

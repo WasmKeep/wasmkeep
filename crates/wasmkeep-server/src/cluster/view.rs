@@ -2106,8 +2106,10 @@ impl Cluster {
                 // fences it: the others need no read then.
                 let turn = self.transport.fence_turn(&due.node);
                 let mut ended = turn.lock().await;
-                let this = (due.instance.clone(), due.written_at_ms);
-                if ended.as_ref() == Some(&this) {
+                let (instance, written) = (due.instance.clone(), due.written_at_ms);
+                if let Some(own) = &*ended
+                    && own.still_ends(&instance, written)
+                {
                     self.failover.nudge(&due.node);
                     return;
                 }
@@ -2120,7 +2122,7 @@ impl Cluster {
                     return;
                 }
                 if self.fence_one(due).await {
-                    *ended = Some(this);
+                    *ended = Some(super::process::OwnFence::landed(instance, written));
                 }
             })
             .await;

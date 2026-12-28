@@ -895,15 +895,7 @@ async fn a_restore_uses_the_history_read_while_its_owner_was_suspected() {
 /// in parts, finds the acknowledged writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_history_is_restored_whole() {
-    use object_store::throttle::{ThrottleConfig, ThrottledStore};
-    // Each listing takes long enough for its parts to be asked for side by side.
-    let far = ThrottleConfig {
-        wait_list_per_call: Duration::from_millis(150),
-        ..Default::default()
-    };
-    let store = ThrottledStore::new(InMemory::new(), far);
-    let listings = taken_over_with_a_long_history(Arc::new(store), 10_000).await;
-    assert!(listings > 10, "{listings} requests: not in parts");
+    taken_over_with_a_long_history(Arc::new(InMemory::new()), 10_000).await;
 }
 
 /// The same through a real S3 API, whose pages the parts of the listing begin and end
@@ -911,7 +903,7 @@ async fn a_long_history_is_restored_whole() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_a_long_history_is_restored_whole() {
     s3::run("long-history", async |store| {
-        taken_over_with_a_long_history(store, 4_000).await;
+        taken_over_with_a_long_history(store, 10_000).await;
     })
     .await;
 }
@@ -925,8 +917,15 @@ async fn listings(metrics: SocketAddr) -> u64 {
     counts.map(count).sum()
 }
 
-/// How many listings the takeover asked for.
-async fn taken_over_with_a_long_history(shared: Arc<dyn ObjectStore>, more: u64) -> u64 {
+/// The takeover from `store`, whose listings take long enough for their parts to be asked
+/// for side by side.
+async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    let far = ThrottleConfig {
+        wait_list_per_call: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let shared: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(store, far));
     use object_store::ObjectStoreExt as _;
     let lease = LeaseConfig::new(3_000, 500, 500, 100).unwrap();
     let mut duo = duo_on(shared, KEPT, 100, "t", test_actor_wasm(), false, lease).await;
@@ -973,7 +972,8 @@ async fn taken_over_with_a_long_history(shared: Arc<dyn ObjectStore>, more: u64)
     eprintln!("{keys} keys: {serial:?} page after page; {listing:?}");
     let bounds = page.lines().filter(|l| l.contains("part=\"list\",le="));
     eprintln!("{}", bounds.collect::<Vec<_>>().join("\n"));
-    after - before
+    let listings = after - before;
+    assert!(listings > 10, "{listings} requests: not in parts");
 }
 
 /// Objects written again under their keys since they were read early: the

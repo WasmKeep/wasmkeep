@@ -123,7 +123,11 @@ struct SimEnv(Instant);
 
 impl SimEnv {
     fn now(&self) -> u64 {
-        EPOCH_MS + u64::try_from(self.0.elapsed().as_millis()).unwrap()
+        self.at(Instant::now())
+    }
+
+    fn at(&self, at: Instant) -> u64 {
+        EPOCH_MS + u64::try_from(at.duration_since(self.0).as_millis()).unwrap()
     }
 }
 
@@ -158,6 +162,8 @@ enum Variant {
     /// The same, and a node takes any end that a fence's read shows for the end of the
     /// lease it looked at.
     RemembersAnyEnd,
+    /// The same, and a node never forgets a fence of its own.
+    RemembersForGood,
     /// An acquisition writes the record's generation again.
     ReuseGeneration,
     /// A fenced node's records are free at once, without the time bound.
@@ -336,7 +342,10 @@ impl Variant {
     fn stale_peers(self) -> bool {
         matches!(
             self,
-            Self::StalePeersHotOperator | Self::StalePeersDeath | Self::RemembersAnyEnd
+            Self::StalePeersHotOperator
+                | Self::StalePeersDeath
+                | Self::RemembersAnyEnd
+                | Self::RemembersForGood
         )
     }
 
@@ -662,6 +671,8 @@ impl Env for SimEnv {
 #[derive(Default)]
 struct Shared {
     claims: Vec<Claim>,
+    /// See [`Outcome::live_deleted`].
+    live_deleted: Vec<(u64, u64)>,
     /// Starts that stopped over a fence or release of their own instance.
     own_ended: u64,
     holds: Vec<HoldSeen>,
@@ -897,6 +908,7 @@ async fn run_node(
         unconditional_fence: variant == Variant::UnconditionalFence,
         look_without_reading: variant == Variant::LookWithoutReading,
         remembers_any_end: variant == Variant::RemembersAnyEnd,
+        remembers_for_good: variant == Variant::RemembersForGood,
         resolve_while_held: variant == Variant::ResolveWhileHeld,
         epoch_ignored: variant == Variant::EpochIgnored,
         pending_uncounted: false,
@@ -1326,8 +1338,8 @@ async fn run_node(
 }
 
 struct Outcome {
-    /// The instances (as claims name them) whose live lease the operator deleted.
-    live_deleted: Vec<u64>,
+    /// The instances (as claims name them) whose live lease the operator deleted, and when.
+    live_deleted: Vec<(u64, u64)>,
     /// Writes of `live X` the bucket applied after a `fenced X` or
     /// `released X` under the same key ([`bucket::take_revived`]).
     revived: bucket::Revived,
@@ -1600,6 +1612,11 @@ fn simulate_sparing(
                 }
             });
         }
+        let deleted = bucket::live_leases_deleted().into_iter();
+        let deleted = deleted.filter_map(|(instance, at)| {
+            Some((u64::from_str_radix(&instance, 16).ok()?, env.at(at)))
+        });
+        shared.lock().unwrap().live_deleted = deleted.collect();
     });
     let fences = take_fences();
     let unpins = take_unpins();
@@ -1615,12 +1632,8 @@ fn simulate_sparing(
         revived.over_end
     );
     let s = out.lock().unwrap();
-    let live_deleted = bucket::live_leases_deleted();
     Outcome {
-        live_deleted: live_deleted
-            .iter()
-            .filter_map(|i| u64::from_str_radix(i, 16).ok())
-            .collect(),
+        live_deleted: s.live_deleted.clone(),
         own_ended: s.own_ended,
         revived,
         claims: s.claims.clone(),
@@ -1755,8 +1768,9 @@ fn each_broken_variant_is_caught() {
 }
 
 /// n1 dies, is fenced, comes back and dies for good soon after, so that its peers may still
-/// be served its first end. Whether its last lease is ended within two minutes. `None`: it
-/// was not live when it died.
+/// be served its first end; and its last write lands again after its lease was fenced and
+/// removed. Whether that lease is ended each time within two minutes. `None`: it was not
+/// live when it died.
 fn dies_for_good(seed: u64, variant: Variant) -> Option<bool> {
     let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
     rt.block_on(async move {
@@ -1817,7 +1831,21 @@ fn dies_for_good(seed: u64, variant: Variant) -> Option<bool> {
         sleep(Duration::from_millis(rng.below(500))).await;
         handle.kill(nodes[0]);
         let last = lease().filter(|l| l.state == NodeState::Live)?;
-        Some(until(&|l| l.instance != last.instance || l.state != NodeState::Live).await)
+        let key = format!("{NODES}n1");
+        let (body, version) = kept.lock().unwrap().get(&key).cloned()?;
+        let ended = |l: &NodeLeaseObject| l.instance != last.instance || l.state != NodeState::Live;
+        // Then an operator has the ended lease removed, and that write lands once more, over
+        // the absence: often enough that both peers fenced it themselves.
+        for again in 1..=4 {
+            if !until(&ended).await {
+                return Some(false);
+            }
+            kept.lock().unwrap().remove(&key);
+            sleep(Duration::from_millis(rng.below(300))).await;
+            let late = (body.clone(), version + again * 1_000_000);
+            kept.lock().unwrap().insert(key.clone(), late);
+        }
+        Some(until(&ended).await)
     })
 }
 
@@ -1836,6 +1864,10 @@ fn a_node_that_died_is_fenced_whatever_its_peers_were_served() {
         .find(|&seed| dies_for_good(seed, Variant::RemembersAnyEnd) == Some(false));
     eprintln!("{deaths} deaths, all fenced; remembering any end: caught by seed {caught:?}");
     assert!(caught.is_some(), "remembering any end was never caught");
+    let caught = (0..seeds().max(100))
+        .find(|&seed| dies_for_good(seed, Variant::RemembersForGood) == Some(false));
+    eprintln!("remembering its own fence for good: caught by seed {caught:?}");
+    assert!(caught.is_some(), "remembering for good was never caught");
 }
 
 /// The server's start as before ADR 0020's amendment of 2026-11-29
@@ -1987,15 +2019,18 @@ fn stale_lease_reads_never_free_a_held_record() {
 }
 
 /// Whether the two owners of `d` are the limit of leases deleted out of band (ADR 0020): the
-/// first one's live lease was deleted while it ran, another process of its id, or its own
-/// late create, then wrote over the absence, and its record was free.
+/// first one's live lease was deleted while it ran and before the second acquired; another
+/// process of its id, or its own late create, wrote over the absence; and its record was
+/// free.
 fn by_a_live_lease_deleted(o: &Outcome, d: &DoubleOwnership) -> bool {
-    let first = if d.a.generation < d.b.generation {
-        &d.a
+    let (first, second) = if d.a.generation < d.b.generation {
+        (&d.a, &d.b)
     } else {
-        &d.b
+        (&d.b, &d.a)
     };
-    o.live_deleted.contains(&first.instance)
+    let of_first =
+        |(instance, at): &(u64, u64)| *instance == first.instance && *at <= second.from_ms;
+    o.live_deleted.iter().any(of_first)
 }
 
 /// Seeds that gave two owners under stale reads with the correct rules, by that limit; the

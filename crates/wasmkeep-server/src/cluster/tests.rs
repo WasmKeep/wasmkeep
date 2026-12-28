@@ -8073,6 +8073,50 @@ async fn a_death_met_by_an_old_end_is_fenced_by_the_next_look() {
     }
 }
 
+/// This process fenced a dead node, `cluster forget` removed the lease, and then a write of
+/// the dead process lands late, a second time: live, the same instance and date. It is
+/// fenced again once such a write can be under way no longer, and not kept for good.
+#[tokio::test]
+async fn a_late_write_over_a_forgotten_fence_is_fenced_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
+    config.heartbeat = Duration::from_secs(3_600);
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let key = StorePath::from("nodes/b");
+    let written = now_ms() - 4 * 3_600_000;
+    let live = live_lease_body("b", "beef", written).into_bytes();
+    let fenced = async |within: Duration| {
+        let started = std::time::Instant::now();
+        while started.elapsed() < within {
+            let far = Some(now_ms() + 10_000_000);
+            a.validity.set_until(far);
+            {
+                let mut watch = a.fence_watch.lock().unwrap();
+                watch.own_lease(far, written);
+                watch.observe("b", "beef", written, written);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+            if String::from_utf8_lossy(&body).contains("\nfenced beef\n") {
+                return true;
+            }
+        }
+        false
+    };
+    store.put(&key, live.clone().into()).await.unwrap();
+    assert!(fenced(Duration::from_secs(10)).await, "the first time");
+    store.delete(&key).await.unwrap();
+    store.put(&key, live.into()).await.unwrap();
+    assert!(
+        !fenced(Duration::from_secs(2)).await,
+        "remembered for a while"
+    );
+    let wait = wasmkeep_cluster::node_lease::UNRESOLVED_WAIT_MS;
+    a.transport.age_fences(Duration::from_millis(wait)).await;
+    assert!(fenced(Duration::from_secs(5)).await, "never again");
+}
+
 /// A hundred leases that end in one moment (a rack, or a bucket that was away): one
 /// read for each, over a second, and few at once.
 #[tokio::test]

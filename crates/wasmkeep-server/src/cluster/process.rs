@@ -480,7 +480,40 @@ pub(super) enum Heartbeats {
 }
 
 /// See [`Transport::fence_turn`].
-type FenceTurn = Arc<tokio::sync::Mutex<Option<(String, u64)>>>;
+type FenceTurn = Arc<tokio::sync::Mutex<Option<OwnFence>>>;
+
+/// A fence of this process that landed.
+#[derive(Debug, Clone)]
+pub(super) struct OwnFence {
+    instance: String,
+    written_at_ms: u64,
+    at: std::time::Instant,
+}
+
+impl OwnFence {
+    /// Now, of the lease that `instance` wrote at `written_at_ms`.
+    pub(super) fn landed(instance: String, written_at_ms: u64) -> Self {
+        Self {
+            instance,
+            written_at_ms,
+            at: std::time::Instant::now(),
+        }
+    }
+
+    /// Whether that lease needs no look now. Not for good: once an operator removed the
+    /// fence, a write of the dead process may land over the absence, late and a second time.
+    /// None is under way any more after [`UNRESOLVED_WAIT_MS`], so what lies there then is
+    /// to be fenced.
+    ///
+    /// [`UNRESOLVED_WAIT_MS`]: wasmkeep_cluster::node_lease::UNRESOLVED_WAIT_MS
+    pub(super) fn still_ends(&self, instance: &str, written_at_ms: u64) -> bool {
+        let known_for =
+            std::time::Duration::from_millis(wasmkeep_cluster::node_lease::UNRESOLVED_WAIT_MS);
+        self.instance == instance
+            && self.written_at_ms == written_at_ms
+            && self.at.elapsed() < known_for
+    }
+}
 
 impl Transport {
     /// The turn to fence `node`, one for the apps of this process, with the lease that
@@ -492,6 +525,20 @@ impl Transport {
             turns.retain(|_, turn| Arc::strong_count(turn) > 1);
         }
         Arc::clone(turns.entry(node.to_owned()).or_default())
+    }
+
+    /// As if every fence of this process had landed `by` earlier.
+    #[cfg(test)]
+    pub(super) async fn age_fences(&self, by: std::time::Duration) {
+        let turns: Vec<FenceTurn> = {
+            let turns = self.fence_turns.lock().unwrap_or_else(|p| p.into_inner());
+            turns.values().cloned().collect()
+        };
+        for turn in turns {
+            if let Some(fence) = turn.lock().await.as_mut() {
+                fence.at -= by;
+            }
+        }
     }
 
     /// When the process's next round of heartbeat reads is issued, if it

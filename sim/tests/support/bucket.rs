@@ -292,8 +292,8 @@ pub(crate) fn writes_watched() -> Vec<Replaced> {
 struct LiveDeletes {
     /// Not applied, though answered as if.
     spared: bool,
-    /// The instances whose live lease one took.
-    taken: Vec<String>,
+    /// The instances whose live lease one took, and when.
+    taken: Vec<(String, madsim::time::Instant)>,
 }
 
 thread_local! {
@@ -312,9 +312,9 @@ pub(crate) fn spare_live_leases(spared: bool) {
     });
 }
 
-/// The instances whose live lease a DELETE took since [`spare_live_leases`].
+/// The instances whose live lease a DELETE took since [`spare_live_leases`], and when.
 #[allow(dead_code, reason = "not every simulation deletes leases")]
-pub(crate) fn live_leases_deleted() -> Vec<String> {
+pub(crate) fn live_leases_deleted() -> Vec<(String, madsim::time::Instant)> {
     LIVE_DELETES.with(|d| d.borrow().taken.clone())
 }
 
@@ -331,7 +331,7 @@ fn deletes(body: Option<&Vec<u8>>) -> bool {
     LIVE_DELETES.with(|d| {
         let mut d = d.borrow_mut();
         if !d.spared {
-            d.taken.push(instance);
+            d.taken.push((instance, madsim::time::Instant::now()));
         }
         !d.spared
     })
