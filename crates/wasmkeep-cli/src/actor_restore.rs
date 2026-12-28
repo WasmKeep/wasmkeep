@@ -279,9 +279,13 @@ async fn execute_in(
     };
     let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
     if class == wasmkeep_server::apps::jobs::SCHEDULER_CLASS {
-        let required = wasmkeep_cli::backup::scheduler_sequence(&path, &export.verification, &app)?;
-        let deploy = app_ref.current().await?.map_or(0, |current| current.seq);
-        wasmkeep_cli::backup::check_scheduler_sequence(required, deploy)?;
+        let state = wasmkeep_cli::backup::scheduler_state(&path, &export.verification, &app)?;
+        let current = app_ref
+            .current()
+            .await?
+            .context("scheduler restore needs a deployed version")?;
+        let manifest = app_ref.manifest(&current.version).await?;
+        state.check(&name, &manifest, current.seq)?;
     }
     let (bytes, page_size, checksum, member) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -1223,8 +1227,8 @@ mod tests {
         for seq in [1, 2] {
             let live = small_app().await;
             put_actor(&live, "_jobs", "digest", &[
-                "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT)",
-                &format!("INSERT INTO scheduler VALUES(1,1,'a','{seq}')")
+                "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT, encoding INTEGER, digest BLOB)",
+                &format!("INSERT INTO scheduler VALUES(1,1,'a','{seq}',2,X'')")
             ],false).await;
             let archive: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
             back_up(&live, &archive, None).await;
@@ -1245,6 +1249,28 @@ mod tests {
                 assert!(staged(&live).await.is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn scheduler_same_sequence_identity_is_refused_before_staging() {
+        let live = small_app().await;
+        put_actor(&live, "_jobs", "digest", &[
+            "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT, encoding INTEGER, digest BLOB)",
+            "INSERT INTO scheduler VALUES(1,1,'a','1',2,zeroblob(32))"
+        ], false).await;
+        let archive: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        back_up(&live, &archive, None).await;
+        let error = restore_part(
+            &live,
+            Some(&archive),
+            ("_jobs", "digest"),
+            (Point::Head, None),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("same sequence"), "{error:#}");
+        assert!(staged(&live).await.is_empty());
     }
 
     /// The rules for a restore are followed.

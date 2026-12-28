@@ -3,7 +3,6 @@
 use super::*;
 use crate::shard::node::{Db, Host};
 use crate::{Value, actors, http, json, wire};
-use sha2::{Digest, Sha256};
 
 mod store;
 use store::{Fault, Row, init, load};
@@ -110,12 +109,16 @@ impl Current {
                 schedule: None,
             });
         }
-        let digest = Sha256::digest(r.rest()).to_vec();
+        let continuity = r.u64().ok_or(bad)?;
+        if continuity == 0 || continuity > seq {
+            return Err(bad.into());
+        }
         let job = store::definition(r.bytes().ok_or(bad)?).ok_or(bad)?;
         let rules = r.bytes().ok_or(bad)?;
         if !r.is_empty() || (job.timezone == "UTC") != rules.is_empty() {
             return Err(bad.into());
         }
+        let digest = definition_digest(Some((continuity, &job, rules)));
         let schedule = Schedule {
             cron: Cron::parse(&job.cron)?,
             zone: if rules.is_empty() {
@@ -170,16 +173,11 @@ impl Row {
                 self.seq, current.seq
             )));
         }
-        let mut dirty = self.seq != current.seq || self.encoding != current.encoding;
-        let same_sequence = self.seq == current.seq;
-        if same_sequence
-            && self.encoding != current.encoding
-            && self.digest.is_empty() == current.digest.is_empty()
-        {
-            // A sequence names one immutable version. Only its encoding changed.
-            self.digest.clone_from(&current.digest);
+        if self.encoding != DIGEST_ENCODING || current.encoding != DIGEST_ENCODING {
+            return Err("unsupported scheduler digest encoding".into());
         }
-        self.encoding = current.encoding;
+        let mut dirty = self.seq != current.seq;
+        let same_sequence = self.seq == current.seq;
         if self.digest != current.digest {
             if same_sequence {
                 return Err("different definition at the same sequence".into());

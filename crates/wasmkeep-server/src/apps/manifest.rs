@@ -425,6 +425,8 @@ pub struct Manifest {
     pub zones: BTreeMap<String, std::sync::Arc<[u8]>>,
     /// Scheduled jobs in name order.
     pub jobs: BTreeMap<String, super::jobs::Job>,
+    /// Publication sequence at the start of each continuous job definition.
+    pub job_continuity: BTreeMap<String, u64>,
     /// SHA-256 of the canonical static assets index (format 7).
     pub assets: Option<String>,
     /// The version that was current when this one was deployed.
@@ -1082,7 +1084,11 @@ impl Manifest {
             out.push_str(&super::jobs::zone_line(name, rules));
         }
         for (name, job) in &self.jobs {
-            out.push_str(&super::jobs::line(job, name));
+            out.push_str(&super::jobs::line(
+                job,
+                name,
+                self.job_continuity.get(name).copied().unwrap_or(0),
+            ));
         }
         out
     }
@@ -1170,6 +1176,7 @@ impl Manifest {
         let mut manifest = Self {
             zones: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            job_continuity: BTreeMap::new(),
             assets: None,
             previous: None,
             classes: BTreeMap::new(),

@@ -30,6 +30,7 @@ impl Fixture {
             let mut definition = job(path);
             definition.timeout_seconds = u16::from(jobs::MAX_TIMEOUT_SECONDS);
             manifest.jobs.insert("digest".into(), definition);
+            manifest.assign_job_continuity(None, 1);
             store
                 .put(
                     &key(&format!("{version}/worker.wasm")),

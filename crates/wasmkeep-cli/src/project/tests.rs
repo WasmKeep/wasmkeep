@@ -1114,6 +1114,7 @@ fn the_project_and_the_exact_zone_file_determine_the_version_identity() {
             .into_schedules();
         m.zones = schedules.zones;
         m.jobs = schedules.jobs;
+        m.job_continuity = m.jobs.keys().map(|name| (name.clone(), 1)).collect();
         m.identity()
     };
     let before = identity(&project);

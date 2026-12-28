@@ -242,6 +242,7 @@ fn manifest(previous: Option<String>) -> Manifest {
     Manifest {
         zones: BTreeMap::new(),
         jobs: BTreeMap::new(),
+        job_continuity: BTreeMap::new(),
         assets: None,
         previous,
         classes: BTreeMap::from([("counter".into(), "ff".into())]),

@@ -203,6 +203,12 @@ impl ActorService {
                     Error::InvalidClass(SCHEDULER_CLASS.into(), "missing job snapshot".into()),
                 )
             })?;
+            manifest.check_job_sequence(seq).map_err(|why| {
+                (
+                    SCHEDULER_CLASS.into(),
+                    Error::InvalidClass(SCHEDULER_CLASS.into(), why),
+                )
+            })?;
             Some(Arc::new(scheduler::Version {
                 seq,
                 manifest: manifest.clone(),

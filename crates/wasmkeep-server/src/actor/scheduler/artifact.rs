@@ -33,6 +33,7 @@ mod tests {
                 timeout_seconds: 10,
             },
         )]);
+        manifest.assign_job_continuity(None, 1);
         let target = guests::build_guest("tests/guests/job-target", "job_target");
         let scheduler = super::bytes();
         ActorService::with_scheduler(

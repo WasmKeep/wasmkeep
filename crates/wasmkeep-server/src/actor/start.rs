@@ -53,6 +53,10 @@ impl ActorService {
         snapshot: crate::apps::StartupSnapshot,
         install_jobs: bool,
     ) -> Result<Self, Error> {
+        snapshot
+            .manifest
+            .check_job_sequence(snapshot.current.seq)
+            .map_err(Error::Config)?;
         config.deploy_seq = snapshot.current.seq;
         let scheduler = if install_jobs {
             let cache = config.component_cache.clone().ok_or_else(|| {
@@ -87,6 +91,10 @@ impl ActorService {
     ) -> Result<Self, Error> {
         use wasmkeep_sdk::jobs::SCHEDULER_CLASS as CLASS;
         if let Some((_, _, version)) = &scheduler {
+            version
+                .manifest
+                .check_job_sequence(version.seq)
+                .map_err(Error::Config)?;
             config.access.set(CLASS, crate::Access::Internal);
             config.expire_after_idle.remove(CLASS);
             config.deploy_seq = version.seq;

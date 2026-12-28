@@ -75,6 +75,7 @@ fn version(seq: u64, jobs: BTreeMap<String, Job>) -> Version {
     ))
     .unwrap();
     manifest.jobs = jobs;
+    manifest.assign_job_continuity(None, 1);
     Version { seq, manifest }
 }
 
@@ -270,6 +271,7 @@ async fn startup_uses_the_loaded_job_snapshot_while_public_jobs_stay_disabled() 
     let mut definition = job("/ok");
     definition.timezone = "Test/Fixed".into();
     manifest.jobs.insert("nightly".into(), definition);
+    manifest.assign_job_continuity(None, 1);
     manifest
         .zones
         .insert("Test/Fixed".into(), zone.clone().into());
@@ -803,6 +805,63 @@ async fn repeat_a_partial_apply_after_restart_and_list_a_full_version() {
     assert_eq!(rows[0]["paused"], true);
     assert_eq!(rows[1]["active"], run["job"]["active"]);
     svc.shutdown(Duration::from_secs(3)).await;
+}
+
+async fn check_identical_readd(restart_without_observing_removal: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let definitions = BTreeMap::from([("digest".into(), job("/ok"))]);
+    let first = version(1, definitions.clone());
+    let mut removed = version(2, BTreeMap::new());
+    removed
+        .manifest
+        .assign_job_continuity(Some(&first.manifest), 2);
+    let mut readded = version(3, definitions);
+    readded
+        .manifest
+        .assign_job_continuity(Some(&removed.manifest), 3);
+    assert_eq!(readded.manifest.job_continuity["digest"], 3);
+    let mut svc = service(dir.path(), true, first);
+    apply(&svc).await;
+    let accepted = ask(&svc, "digest", "run", b"before-removal").await;
+    assert!(!accepted["job"]["active"].is_null());
+    ask(&svc, "digest", "pause", b"").await;
+
+    if restart_without_observing_removal {
+        // The service misses the intermediate empty deployment entirely.
+        // Its durable row is still seq 1 when it starts on seq 3.
+        svc.shutdown(Duration::from_secs(3)).await;
+        drop(svc);
+        svc = service(dir.path(), true, readded);
+    } else {
+        follow(&svc, removed);
+        apply(&svc).await;
+        // No show/apply command names the absent actor, and no alarm runs.
+        follow(&svc, readded);
+    }
+    apply(&svc).await;
+    let shown = ask(&svc, "digest", "show", b"").await;
+    assert_eq!(shown["sequence"], 3);
+    assert_eq!(shown["job"]["paused"], true);
+    assert_eq!(
+        ask(&svc, "digest", "run", b"before-removal").await["duplicate"],
+        true
+    );
+    assert!(
+        shown["job"]["active"].is_null(),
+        "removed work survived (restart={restart_without_observing_removal}): {shown}"
+    );
+    assert_eq!(shown["job"]["revision"], 3);
+    svc.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn removal_and_identical_readd_drop_pending_work_without_an_absence_command() {
+    check_identical_readd(false).await;
+}
+
+#[tokio::test]
+async fn skipped_removal_and_identical_readd_drop_pending_work_after_restart() {
+    check_identical_readd(true).await;
 }
 
 #[path = "scheduler_admission_tests.rs"]

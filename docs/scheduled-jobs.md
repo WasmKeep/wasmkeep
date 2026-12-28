@@ -139,8 +139,10 @@ time through both repeated hours. See the [design](adr/0062-scheduled-jobs-in-a-
 for the exact calendar and retry rules.
 
 A deploy reconciles definitions at a new sequence. Unchanged definitions retain
-state and pauses; removal cancels pending work. A rollback selects older
-definitions at a **higher sequence**, without rewinding completed runs. A backup
+state and pauses. When the scheduler observes removal, it cancels pending work.
+Re-adding the same definition cannot revive that work, even after a restart or
+a missed deployment. A rollback selects older definitions at a **higher
+sequence**, without rewinding completed runs. A backup
 restore brings back the scheduler and target records from that backup; outside
 systems are not rewound. Preserve provider idempotency and reason about work
 completed after the backup. Production enablement remains pending the cluster

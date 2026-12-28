@@ -1,7 +1,7 @@
 {
   "artifact": {
-    "bytes": 169979,
-    "sha256": "bff4254e9face61379e48672b7a9f8ef57f5e3a9104e4255c94a8eb7e57a4566"
+    "bytes": 170387,
+    "sha256": "20b3e1caa349adf6389e0325d199dfa159fc1a5e6029229e25438aaa03fad1b4"
   },
   "format": 1,
   "inputs": {
@@ -63,15 +63,15 @@
     "crates/wasmkeep-sdk/src/front.rs": "f2c9ef86a44a3326341370095ffa3142df1c279ed23b67f0ec694daaa4a8ce4e",
     "crates/wasmkeep-sdk/src/headers.rs": "cf49ca7419864d9893454a1be36eacc092d8b25aa87a3cb7f7eff07df597b6d0",
     "crates/wasmkeep-sdk/src/http.rs": "da5f08d9eeda6b0838cc01295932ce949bf07f545ffe926bab12051a854bf9a2",
-    "crates/wasmkeep-sdk/src/jobs.rs": "3b4621d887b1a1dc87cca28064cd309d260542cc54ea1f57638f68ff0aef05dd",
+    "crates/wasmkeep-sdk/src/jobs.rs": "816e9225e0e4747596cee9f1eee7e82d301819e8d5bcc43e637870a664dc2576",
     "crates/wasmkeep-sdk/src/jobs/calendar_tests.rs": "16a7c695998f048bcf8ddf2f59a1cbbf4df622722e6bb0fcfd90bda67ee9f77a",
     "crates/wasmkeep-sdk/src/jobs/cron.rs": "45dd8256ce888e1abb83b795d3d0485c7bcd7dca1afe925ee10da65679b387bc",
     "crates/wasmkeep-sdk/src/jobs/model.rs": "bf5c6f73ef4a4add427990e7e3a4029ca1df333550a09f5001ea8abfe4677971",
     "crates/wasmkeep-sdk/src/jobs/posix.rs": "36b6483dc1a4a7f295ea809f316f159de60903f3b2dbbf4b68c6283e254e4502",
     "crates/wasmkeep-sdk/src/jobs/rules.rs": "ccf056e9db5e9b6aed24cc2430b0b0709d7fcb61fb4bebdd24020320307a4f5b",
-    "crates/wasmkeep-sdk/src/jobs/scheduler.rs": "6636ff0a0a4a56bc09daa84c54b05fe9b703df8fce4000ea0cfc8bd46f43f800",
-    "crates/wasmkeep-sdk/src/jobs/scheduler/model.rs": "66d8bf0c075e51d221d7eb73ef6c7238c00740afe24d586de8b327c1313964a7",
-    "crates/wasmkeep-sdk/src/jobs/scheduler/store.rs": "2183154888d429db5143bbd96d59541c6cc9a695222def74cc387953ead7d16d",
+    "crates/wasmkeep-sdk/src/jobs/scheduler.rs": "e0de73ad1803c0120506846baea2be25e21e858a216f91eba6cb99637fbfa36d",
+    "crates/wasmkeep-sdk/src/jobs/scheduler/model.rs": "09dac68c66838a6e644a38ea160899ec7ea0224b1596119c7b5aa9b16a69aa7f",
+    "crates/wasmkeep-sdk/src/jobs/scheduler/store.rs": "4e5fd6ad81de496a915c9705650640193a4b479b2b548289a3d320b9fb11ba09",
     "crates/wasmkeep-sdk/src/jobs/zone.rs": "246e9e7535d6bbdd8b0d134f7de08e5958d5828bed79a953c922f42c1103cf01",
     "crates/wasmkeep-sdk/src/json.rs": "5c9cffa77417bb026ab603fe085167bc16215c20afb7789057cf1c05163d7662",
     "crates/wasmkeep-sdk/src/kv.rs": "1bfacc369e3b1d26cf4dd1719b90453bd226fbff1014fa0ce69c365685a0b61a",

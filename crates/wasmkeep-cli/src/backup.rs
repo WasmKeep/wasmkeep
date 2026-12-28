@@ -1285,42 +1285,127 @@ async fn check_boundary(
     Ok(())
 }
 
-/// Read the fence from a verified scheduler database. Never inspect an
-/// app class for a table of this name.
-pub fn scheduler_sequence(
+/// Verified restore fences for one scheduler actor. Host metadata can run
+/// ahead of the guest row; identity comparisons use the row's own sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerState {
+    pub required_deploy: u64,
+    row: Option<SchedulerRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchedulerRow {
+    seq: u64,
+    digest: Vec<u8>,
+}
+
+impl SchedulerState {
+    /// Check the selected version before restoring any history into it.
+    pub fn check(
+        &self,
+        name: &str,
+        manifest: &wasmkeep_server::apps::Manifest,
+        sequence: u64,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            wasmkeep_runtime::is_identifier(name),
+            "invalid scheduler name"
+        );
+        manifest
+            .check_job_sequence(sequence)
+            .map_err(anyhow::Error::msg)?;
+        check_scheduler_sequence(self.required_deploy, sequence)?;
+        if let Some(row) = self.row.as_ref().filter(|row| row.seq == sequence) {
+            let definition = match manifest.jobs.get(name) {
+                Some(job) => {
+                    let rules = if job.timezone == "UTC" {
+                        &[][..]
+                    } else {
+                        manifest
+                            .zones
+                            .get(&job.timezone)
+                            .context("scheduler zone is missing")?
+                            .as_ref()
+                    };
+                    Some((manifest.job_continuity[name], job, rules))
+                }
+                None => None,
+            };
+            let expected = wasmkeep_server::apps::jobs::definition_digest(definition);
+            ensure!(
+                row.digest == expected,
+                "Scheduler {name} differs from deploy {sequence} at the same sequence. Choose a matching backup or a newer deploy."
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Read the fence and identity from a verified scheduler database. Never
+/// inspect an application class for a table of this name.
+pub fn scheduler_state(
     database: &std::path::Path,
     verified: &wasmkeep_storage::readonly::Verification,
     app: &str,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<SchedulerState> {
     use wasmkeep_storage::{SqlValue, readonly};
-    // The host can record the new deploy before the guest saves its row.
     let host = readonly::backup_deploy_seq(database)?
         .map(|s| s.parse::<u64>())
         .transpose()
         .context("invalid scheduler deploy sequence")?
         .unwrap_or(0);
+    let mut state = SchedulerState {
+        required_deploy: host,
+        row: None,
+    };
     // A deletion leaves only host tables, including its deploy fence.
     if verified.tables.is_empty() {
-        return Ok(host);
+        return Ok(state);
     }
-    let rows = readonly::query(database, "SELECT id,form,app,seq FROM scheduler LIMIT 2")
-        .context("cannot check scheduler row")?;
-    let seq = match rows.values.as_slice() {
-        [] => return Ok(host),
+    let rows = readonly::query(
+        database,
+        "SELECT id,form,app,seq,encoding,digest FROM scheduler LIMIT 2",
+    )
+    .context("cannot check scheduler row")?;
+    let (seq, digest) = match rows.values.as_slice() {
+        [] => return Ok(state),
         [row] => match row.as_slice() {
             [
                 SqlValue::Integer(1),
                 SqlValue::Integer(1),
                 SqlValue::Text(owner),
                 SqlValue::Text(seq),
-            ] if owner == app => seq,
-            _ => bail!("invalid scheduler form or wrong app. Choose a matching backup."),
+                SqlValue::Integer(encoding),
+                SqlValue::Blob(digest),
+            ] if owner == app && *encoding == wasmkeep_server::apps::jobs::DIGEST_ENCODING => {
+                (seq, digest)
+            }
+            _ => bail!(
+                "invalid scheduler form, digest encoding or wrong app. Choose a matching backup."
+            ),
         },
         _ => bail!("invalid scheduler row. Choose a matching backup."),
     };
     let seq = seq.parse::<u64>().context("invalid scheduler sequence")?;
-    ensure!(seq > 0, "invalid scheduler sequence");
-    Ok(seq.max(host))
+    ensure!(
+        seq > 0 && matches!(digest.len(), 0 | 32),
+        "invalid scheduler identity"
+    );
+    state.required_deploy = seq.max(host);
+    state.row = Some(SchedulerRow {
+        seq,
+        digest: digest.clone(),
+    });
+    Ok(state)
+}
+
+/// Read just the required sequence of a verified scheduler database.
+pub fn scheduler_sequence(
+    database: &std::path::Path,
+    verified: &wasmkeep_storage::readonly::Verification,
+    app: &str,
+) -> anyhow::Result<u64> {
+    Ok(scheduler_state(database, verified, app)?.required_deploy)
 }
 
 /// A restore must not put the scheduler ahead of the version it will see.
@@ -1375,12 +1460,13 @@ async fn replay(
         let address = reading::Address::of(prefix)?;
         if address.app == *app && address.class == wasmkeep_server::apps::jobs::SCHEDULER_CLASS {
             let (_, name) = app.split_once('/').context("invalid app")?;
-            let seq =
-                scheduler_sequence(&tmp.path().join("verified.db"), &result.verification, name)
+            let state =
+                scheduler_state(&tmp.path().join("verified.db"), &result.verification, name)
                     .with_context(|| format!("checking {prefix}"))?;
-            reading
-                .job_sequence
-                .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
+            let job = wasmkeep_storage::decode_segment(address.object("").1)
+                .filter(|name| wasmkeep_runtime::is_identifier(name))
+                .context("invalid scheduler name")?;
+            reading.record_scheduler(job, state)?;
         }
     }
     let (alarm, indexed) =

@@ -6,6 +6,7 @@ fn two_classes() -> Manifest {
     Manifest {
         zones: BTreeMap::new(),
         jobs: BTreeMap::new(),
+        job_continuity: BTreeMap::new(),
         assets: None,
         previous: Some("abc".into()),
         classes: BTreeMap::from([
@@ -708,6 +709,7 @@ fn a_front_makes_format_3_and_a_new_version() {
     let alone = Manifest {
         zones: BTreeMap::new(),
         jobs: BTreeMap::new(),
+        job_continuity: BTreeMap::new(),
         assets: None,
         previous: None,
         classes: BTreeMap::new(),
@@ -1574,12 +1576,14 @@ fn jobs_round_trip_in_name_order_with_every_earlier_field() {
     m.jobs.insert("second".into(), job.clone());
     job.timezone = "UTC".into();
     m.jobs.insert("first".into(), job);
+    m.assign_job_continuity(None, 1);
     let text = m.format();
     assert!(text.starts_with("wasmkeep-manifest 11\n"));
     assert!(text.find("job first ").unwrap() < text.find("job second ").unwrap());
     assert_eq!(Manifest::parse(&text), Some(m.clone()));
     assert_ne!(old, m.identity());
     m.jobs.clear();
+    m.job_continuity.clear();
     m.zones.clear();
     assert_eq!(old, m.identity());
     assert_eq!(m.format_number(), 10);
@@ -1814,6 +1818,7 @@ fn table_errors_do_not_name_a_job() {
 fn one_zone_per_name_no_matter_how_many_jobs() {
     let mut m = Manifest::parse(ELEVEN).unwrap();
     m.jobs.insert("weekly".into(), m.jobs["nightly"].clone());
+    m.assign_job_continuity(None, 1);
     let text = m.format();
     assert_eq!(text.matches("zone Etc/GMT+5 ").count(), 1);
     assert_eq!(Manifest::decode(text.as_bytes()).unwrap(), m);
@@ -1849,6 +1854,7 @@ fn scheduler_is_outside_the_class_grammar() {
     assert!(Manifest::parse("wasmkeep-manifest 1\nclass _jobs a\n").is_none());
     let mut empty = manifest;
     empty.jobs.clear();
+    empty.job_continuity.clear();
     empty.zones.clear();
     empty.require_support().unwrap();
 }
@@ -1879,6 +1885,7 @@ fn schedule_deploy_keeps_exact_rules_or_replaces_the_entire_set() {
     let empty = ScheduleSet::select(Some(ScheduleSet::default()), Some(&original));
     next.jobs = empty.jobs;
     next.zones = empty.zones;
+    next.assign_job_continuity(Some(&original), 2);
     next.check_written_schedules().unwrap();
     let decoded = Manifest::decode(next.format().as_bytes()).unwrap();
     assert!(decoded.jobs.is_empty());
@@ -1979,4 +1986,85 @@ async fn schedule_deploy_disabled_writer_leaves_the_bucket_untouched() {
         keys.is_empty(),
         "refusal must precede every write: {keys:?}"
     );
+}
+
+#[test]
+fn schedule_continuity_follows_current_content_across_readd_and_rollback() {
+    let first = Manifest::parse(ELEVEN).unwrap();
+    let mut unchanged = first.clone();
+    unchanged.assign_job_continuity(Some(&first), 2);
+    assert_eq!(unchanged.identity(), first.identity());
+    let mut absent = first.clone();
+    absent.jobs.clear();
+    absent.zones.clear();
+    absent.assign_job_continuity(Some(&first), 2);
+    absent.check_job_sequence(2).unwrap();
+    let mut readded = first.clone();
+    readded.assign_job_continuity(Some(&absent), 3);
+    assert_eq!(readded.job_continuity["nightly"], 3);
+    assert_ne!(readded.identity(), first.identity());
+    let mut rollback = first.clone();
+    rollback.assign_job_continuity(Some(&readded), 4);
+    assert_eq!(rollback.job_continuity["nightly"], 3);
+    let mut changed = readded.clone();
+    changed.jobs.get_mut("nightly").unwrap().path = "/different".into();
+    changed.assign_job_continuity(Some(&readded), 4);
+    assert_eq!(changed.job_continuity["nightly"], 4);
+    rollback.assign_job_continuity(Some(&changed), 5);
+    assert_eq!(rollback.job_continuity["nightly"], 5);
+    let mut zone_changed = first.clone();
+    let rules = zone_changed.zones.values_mut().next().unwrap();
+    let mut bytes = rules.to_vec();
+    let position = bytes.windows(4).rposition(|b| b == b"EST5").unwrap();
+    bytes[position + 3] = b'6';
+    *rules = bytes.into();
+    zone_changed.assign_job_continuity(Some(&first), 2);
+    assert_eq!(zone_changed.job_continuity["nightly"], 2);
+}
+
+#[test]
+fn schedule_continuity_requires_exact_names_and_selected_sequence_bounds() {
+    let original = Manifest::parse(ELEVEN).unwrap();
+    original.check_job_sequence(1).unwrap();
+    let job_line = ELEVEN
+        .lines()
+        .find(|line| line.starts_with("job "))
+        .unwrap();
+    let fields = job_line.rsplit_once(' ').unwrap().0;
+    for suffix in ["", " 0", " 01", " +1", " 18446744073709551616"] {
+        let invalid = ELEVEN.replace(job_line, &format!("{fields}{suffix}"));
+        assert!(Manifest::decode(invalid.as_bytes()).is_err(), "{suffix:?}");
+    }
+    for fault in 0..4 {
+        let mut manifest = original.clone();
+        match fault {
+            0 => manifest.job_continuity.clear(),
+            1 => {
+                manifest.job_continuity.insert("missing".into(), 1);
+            }
+            2 => {
+                manifest.job_continuity.insert("nightly".into(), 0);
+            }
+            3 => {
+                manifest.job_continuity.insert("nightly".into(), 2);
+            }
+            _ => unreachable!(),
+        }
+        assert!(manifest.check_job_sequence(1).is_err(), "fault {fault}");
+    }
+}
+
+#[tokio::test]
+async fn startup_rejects_a_job_continuity_ahead_of_its_selected_current() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let mut manifest = Manifest::parse(ELEVEN).unwrap();
+    manifest.job_continuity.insert("nightly".into(), 2);
+    store
+        .put(&app.path("one/manifest"), manifest.format().into())
+        .await
+        .unwrap();
+    let current = Current::parse(b"one 1 3\n").unwrap();
+    let error = app.scheduler_startup_for_test(current).await.unwrap_err();
+    assert!(error.to_string().contains("exceeds deploy 1"), "{error}");
 }

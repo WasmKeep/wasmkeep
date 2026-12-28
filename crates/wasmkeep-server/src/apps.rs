@@ -1125,6 +1125,10 @@ impl AppRef {
     /// remains paired with the manifest and components in that version directory.
     pub async fn deployed_version(&self, current: Current) -> Result<DeployedVersion, DeployError> {
         let version = self.version(&current.version).await?;
+        version
+            .manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
         Ok(DeployedVersion { current, version })
     }
 
@@ -1136,6 +1140,9 @@ impl AppRef {
         current: Current,
     ) -> Result<DeployedVersion, DeployError> {
         let manifest = self.manifest(&current.version).await?;
+        manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
         manifest
             .check_schedules()
             .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;

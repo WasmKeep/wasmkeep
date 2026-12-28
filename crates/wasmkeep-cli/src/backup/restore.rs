@@ -1294,6 +1294,7 @@ async fn execute_in(
     // deploy, before anything is written.
     let archived_floor = archived_floor(app)?;
     let mut manifests = Vec::new();
+    let mut manifest_versions = Vec::new();
     // The backup's components built for WASI 0.3, as (version, class), and
     // the version its `current` names: what the restored app serves.
     let mut wasi3 = Vec::new();
@@ -1321,6 +1322,7 @@ async fn execute_in(
                 archived_seq = current.seq;
                 served_version = Some(current.version);
             } else if tail.split('/').count() == 2 && tail.ends_with("/manifest") {
+                manifest_versions.push(tail.trim_end_matches("/manifest").to_owned());
                 manifests.push(
                     apps::Manifest::decode(&bytes)
                         .map_err(anyhow::Error::msg)
@@ -1350,6 +1352,13 @@ async fn execute_in(
             }
         }
         check_scheduler_sequence(required, archived_seq)?;
+        if let Some(served) = &served_version {
+            let index = manifest_versions
+                .iter()
+                .position(|version| version == served)
+                .context("current manifest is missing from backup")?;
+            reading.check_schedulers(&manifests[index], archived_seq)?;
+        }
     }
     let wasi3: Vec<String> = wasi3
         .into_iter()
@@ -1417,7 +1426,12 @@ async fn execute_in(
                 .await?
                 .context("--deploy keep needs an existing deploy")?;
             check_scheduler_sequence(required, current.seq)?;
-            let kept = gated.runnable_manifest(&current.version).await;
+            let kept = async {
+                let manifest = gated.runnable_manifest(&current.version).await?;
+                reading.check_schedulers(&manifest, current.seq)?;
+                Ok::<_, anyhow::Error>(manifest)
+            }
+            .await;
             if begun(journal) && journal["binding"]["in_place"] == true {
                 kept.with_context(|| format!(
                     "The kept deploy cannot run during {}. Keep nodes stopped. Resume with a build that can run it. To undo, restore the pinned before_restore run with --run {} --in-place --deploy backup using a build that supports that backup",

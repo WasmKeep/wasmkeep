@@ -6986,12 +6986,15 @@ async fn scheduler_history_and_alarm_require_a_matching_or_newer_deploy() {
     );
     let mut db = storage.open("_jobs", "digest").unwrap();
     db.exec(
-        "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT)",
+        "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT, encoding INTEGER, digest BLOB)",
         &[],
     )
     .unwrap();
-    db.exec("INSERT INTO scheduler VALUES(1,1,'shop','7')", &[])
-        .unwrap();
+    db.exec(
+        "INSERT INTO scheduler VALUES(1,1,'shop','7',2,zeroblob(32))",
+        &[],
+    )
+    .unwrap();
     // A later deploy can have opened this actor before it saved a row.
     db.set_meta("deploy_seq", "8").unwrap();
     db.set_alarm(123456).unwrap();
@@ -7081,4 +7084,140 @@ async fn scheduler_history_and_alarm_require_a_matching_or_newer_deploy() {
             .any(|a| a.class == "_jobs" && a.name == "digest" && a.entry.at == 123456),
         "{alarms:?}"
     );
+}
+
+#[test]
+fn scheduler_restore_identity_uses_row_sequence_separately_from_host_fence() {
+    let manifest = wasmkeep_server::apps::Manifest::parse("wasmkeep-manifest 3\n").unwrap();
+    let state = SchedulerState {
+        required_deploy: 8,
+        row: Some(SchedulerRow {
+            seq: 7,
+            digest: vec![1; 32],
+        }),
+    };
+    state.check("nightly", &manifest, 8).unwrap();
+    assert!(
+        state
+            .check("nightly", &manifest, 7)
+            .unwrap_err()
+            .to_string()
+            .contains("sequence 8")
+    );
+    let equal = SchedulerState {
+        required_deploy: 8,
+        row: Some(SchedulerRow {
+            seq: 8,
+            digest: vec![1; 32],
+        }),
+    };
+    assert!(
+        equal
+            .check("nightly", &manifest, 8)
+            .unwrap_err()
+            .to_string()
+            .contains("same sequence")
+    );
+    let absent = SchedulerState {
+        required_deploy: 8,
+        row: Some(SchedulerRow {
+            seq: 8,
+            digest: Vec::new(),
+        }),
+    };
+    absent.check("nightly", &manifest, 8).unwrap();
+    let deleted = SchedulerState {
+        required_deploy: 8,
+        row: None,
+    };
+    deleted.check("nightly", &manifest, 8).unwrap();
+    let mut present = wasmkeep_server::apps::Manifest::decode(JOB_MANIFEST).unwrap();
+    let job = &present.jobs["nightly"];
+    let digest = wasmkeep_server::apps::jobs::definition_digest(Some((
+        present.job_continuity["nightly"],
+        job,
+        &present.zones[&job.timezone],
+    )));
+    let matching = SchedulerState {
+        required_deploy: 8,
+        row: Some(SchedulerRow { seq: 8, digest }),
+    };
+    matching.check("nightly", &present, 8).unwrap();
+    present.job_continuity.insert("nightly".into(), 8);
+    assert!(
+        matching
+            .check("nightly", &present, 8)
+            .unwrap_err()
+            .to_string()
+            .contains("same sequence")
+    );
+    matching.check("nightly", &present, 9).unwrap();
+    present.job_continuity.insert("nightly".into(), 10);
+    assert!(
+        matching
+            .check("nightly", &present, 9)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds deploy 9")
+    );
+
+    let reading = Reading::of_plain_app("acme/shop");
+    reading
+        .record_scheduler("nightly".into(), state.clone())
+        .unwrap();
+    reading.record_scheduler("nightly".into(), state).unwrap();
+    assert!(
+        reading
+            .record_scheduler("nightly".into(), equal)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting")
+    );
+}
+
+#[tokio::test]
+async fn scheduler_same_sequence_identity_is_refused_before_restore_mutation() {
+    let f = Fixture::new().await;
+    let storage = Storage::new(
+        StorageConfig::new(f._dir.path()),
+        StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "acme".into(),
+        },
+    );
+    let mut db = storage.open("_jobs", "nightly").unwrap();
+    db.exec("CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT, encoding INTEGER, digest BLOB)", &[]).unwrap();
+    db.exec(
+        "INSERT INTO scheduler VALUES(1,1,'shop','1',2,zeroblob(32))",
+        &[],
+    )
+    .unwrap();
+    db.start_capture().unwrap();
+    let bytes = db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    let key = format!(
+        "state/acme/shop/actors/_jobs/nightly/{}",
+        snapshot_key(SegmentId {
+            generation: 1,
+            txid: 1
+        })
+    );
+    put(&f.source, &key, bytes, false).await.unwrap();
+    let id = f.create().await;
+    for keep in [false, true] {
+        let target = Fixture::new().await;
+        let before = list_bounded(&target.source, "").await.unwrap();
+        let error = restore::execute(
+            &restore_args(&id, keep),
+            &f.dest,
+            "",
+            &target.source,
+            "",
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("same sequence"), "{error:#}");
+        assert_eq!(list_bounded(&target.source, "").await.unwrap(), before);
+    }
 }

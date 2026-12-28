@@ -100,6 +100,7 @@ mod tests {
             timeout_seconds: 1,
         };
         manifest.jobs = BTreeMap::from([("second".into(), job.clone()), ("first".into(), job)]);
+        manifest.assign_job_continuity(None, 1);
         let version = Version { seq: 7, manifest };
         let mut config = ActorConfig::new(dir);
         config.no_alarms = true;

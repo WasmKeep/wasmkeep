@@ -410,6 +410,9 @@ impl AppRef {
                 return Err(error);
             }
         };
+        manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
         // Remember decoded policies before fetching any components. A bucket
         // outage alone is not evidence of a policy; a decoded policy is.
         service.set_rate_limits_pending(!manifest.limits.is_empty());

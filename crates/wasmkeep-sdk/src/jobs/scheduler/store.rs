@@ -261,6 +261,9 @@ pub(super) fn load(db: &mut impl Db, tenant: &str, app: &str, name: &str) -> Res
     };
     let seq = number(&r[1])?;
     let encoding = r[2].as_i64().ok_or(INVALID)?;
+    if encoding != DIGEST_ENCODING {
+        return Err("unsupported scheduler digest encoding".into());
+    }
     let digest = r[3].as_bytes().ok_or(INVALID)?.to_vec();
     state.revision = number(&r[4])?;
     state.paused = flag(&r[5])?;
@@ -276,7 +279,6 @@ pub(super) fn load(db: &mut impl Db, tenant: &str, app: &str, name: &str) -> Res
     state.through = optional(&r[13])?.ok_or(INVALID)?;
     let last = last(&r[14..], state.revision)?;
     if seq == 0
-        || encoding <= 0
         || !matches!(digest.len(), 0 | 32)
         || state.revision > seq
         || (!digest.is_empty() && state.revision == 0)

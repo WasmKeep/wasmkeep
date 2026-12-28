@@ -17,7 +17,7 @@ jobs in strict name order. A version has 1 to 256 jobs.
 
 ```text
 zone NAME SHA256 RULES
-job NAME CRON ZONE CLASS ACTOR PATH ATTEMPTS TIMEOUT_SECONDS
+job NAME CRON ZONE CLASS ACTOR PATH ATTEMPTS TIMEOUT_SECONDS CONTINUITY_SEQUENCE
 ```
 
 Separate fields with one space. End each line with LF. Use standard
@@ -42,7 +42,7 @@ The scheduler sends JSON with `job`, `scheduled_ms`, `attempt`,
 The path can include a query. It starts with exactly one slash and
 takes up to 1,024 bytes of printable ASCII. Omit spaces and `#`.
 
-Write both numbers in decimal without signs or leading zeros.
+Write numeric fields in decimal without signs or leading zeros.
 Allow 1 to 100 attempts, including the first. The default is 12.
 The stored timeout is 1 to 3,600 seconds. The call limit is 1 to 25.
 First check that this build runs jobs. Only then check the zones,
@@ -68,6 +68,14 @@ readable if either parser changes. The accepted and refused texts in
 The whole manifest still fits in 1 MiB. All job fields count when
 comparing versions. A change of rules alone makes a new version.
 An unchanged deploy keeps its id.
+
+Each present job carries a positive continuity sequence, no greater than the
+selected deployment sequence. The writer preserves it only while the same job
+name, definition and exact zone bytes remain continuously present. A new,
+changed or re-added job takes the new publication sequence. Removal stores no
+entry. A follower can therefore distinguish an identical re-add from an
+unchanged job even if it skipped the removal version or restarted afterward.
+The marker is part of version identity, not a project setting.
 
 Backup and app copies carry each manifest whole. Prune keeps the rules
 as long as it keeps that version. There is no separate object to collect.
@@ -126,11 +134,12 @@ its id, revision, planned time, attempt number and manual flag.
 Keep the last run, kind, status, start, finish and failure flag in
 separate columns. Build the JSON answer on request.
 
-Encoding 1 hashes the framed job and zone bytes with SHA-256.
-Absence has an empty digest. Compare digests at the same sequence only
-within one encoding. On a change of encoding, use the same immutable
-version to compute the digest again. Keep the revision, dates and work.
-A change between presence and absence at one sequence is always an error.
+Encoding 2 hashes the continuity sequence and framed job and zone bytes with
+SHA-256. The internal host envelope carries that sequence with each present
+definition. Absence has an empty digest. Refuse any other digest encoding,
+including the unpublished encoding-1 preview, both when opening a scheduler
+and in restore preflight. Do not silently replace a digest at the same
+sequence. A different digest at one sequence is always an error.
 At a higher sequence, treat a different digest as a change.
 An unchanged apply writes only to repair a missing or wrong alarm.
 
@@ -138,8 +147,10 @@ Refuse unknown forms. A writer of form 2 must first raise the app's
 upgrade floor to a release that reads it. Every node that can still
 serve the app must understand that form.
 
-A change drops pending retries and unsent work. Removal clears the
-alarm unless a start is unanswered. Keep its old deadline across
+A change drops pending retries and unsent work. When an actor observes removal,
+it clears the alarm unless a start is unanswered. An absent job's next alarm
+can perform this cleanup; re-adding it first still changes its continuity and
+cannot revive the old pending work. Keep the old unanswered start's deadline across
 changes and removal. Until then, `show` reports `draining` on a
 replacement. At the deadline record a timeout for the old run.
 Release the new schedule or clear the alarm if the job is gone.
@@ -335,7 +346,19 @@ shutdown may still arrive later; existing admission and lease checks remain
 necessary.
 
 Rollback and restore already carry stored manifests, rather than the loaded
-`apps::Version` representation. Rollback copies the chosen manifest into a
-new version and advances the deploy sequence; restore checks the archived or
-kept manifest. Retaining the startup snapshot changes neither path nor their
-refusal to run jobs in this build.
+`apps::Version` representation. Rollback copies the chosen content into a new
+version at a higher sequence. It derives job continuity against the current
+published manifest, never blindly copies the older markers. A continuously
+unchanged job keeps its current marker; a changed or re-added job takes the
+rollback's new sequence.
+
+Restore checks the archived or kept manifest, including continuity bounded by
+its selected sequence. An archived deployment and scheduler rows restore as a
+unit with their markers intact. Keeping a newer deployment retains its markers;
+at a strictly newer sequence, restored work with different continuity follows
+the normal change/drain rules. At the same sequence, the row's digest must
+match the selected definition, continuity and exact zone bytes; otherwise
+restore refuses before mutation. The host's recorded deploy still supplies
+its separate lower bound even when the guest row has not caught up.
+Neither path lowers the row's required deploy sequence. Both still refuse to
+install runnable jobs in this build.

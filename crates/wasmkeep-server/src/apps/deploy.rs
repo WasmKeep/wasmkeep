@@ -298,6 +298,9 @@ impl AppRef {
             Some((current, _)) => {
                 let read = async {
                     let manifest = self.runnable_manifest(&current.version).await?;
+                    manifest.check_job_sequence(current.seq).map_err(|why| {
+                        DeployError::Corrupt(format!("{}/manifest ({why})", current.version))
+                    })?;
                     // Kept from it unless the whole set is given, so it must be
                     // readable then: a deploy never drops rules it could not read.
                     let settings = match self.settings(&current.version, &manifest).await {
@@ -739,6 +742,7 @@ impl AppRef {
         let mut manifest = Manifest {
             zones: schedules.zones,
             jobs: schedules.jobs,
+            job_continuity: BTreeMap::new(),
             assets,
             previous: None,
             classes: table,
@@ -813,6 +817,11 @@ impl AppRef {
             let lifted = super::hold::lifted(before, &set);
             uploads.extend(lifted.map(|text| (super::hold::LIFTED.to_owned(), text)));
         }
+        let sequence = next_sequence(read.as_ref().map(|(current, _)| current))?;
+        manifest.assign_job_continuity(base.as_ref().map(|(_, manifest, _)| manifest), sequence);
+        manifest
+            .check_job_sequence(sequence)
+            .map_err(DeployError::Refused)?;
         // Recreating a deleted app changes its tombstone before the full
         // reader check. Reject locally unsupported schedules before even
         // proposing or recording that operation or evaluating its calendar.
@@ -950,7 +959,7 @@ impl AppRef {
             Some(c) if unchanged => (c.version.clone(), c.seq),
             _ => (
                 wasmkeep_cluster::control::new_request_id(),
-                from.map_or(1, |c| c.seq + 1),
+                next_sequence(from)?,
             ),
         };
         if let Some(recorder) = &self.recorder {
@@ -1056,7 +1065,7 @@ impl AppRef {
             if first && self.recreated().await? != recreated {
                 return Err(DeployError::Conflict);
             }
-            let seq = read.as_ref().map_or(1, |(c, _)| c.seq + 1);
+            let seq = next_sequence(read.as_ref().map(|(current, _)| current))?;
             if let Some(marker) = marker {
                 marker.check()?;
                 marker.switching(&version, seq);
@@ -1317,11 +1326,20 @@ impl AppRef {
             Ok(manifest) => manifest,
             Err(e) => return Err(self.or_lost(&current, e).await),
         };
+        manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
         let previous = manifest
             .previous
             .clone()
             .ok_or(DeployError::Nothing("no previous version to roll back to"))?;
-        let back = self.manifest(&previous).await?;
+        let mut back = self.manifest(&previous).await?;
+        let sequence = next_sequence(Some(&current))?;
+        back.assign_job_continuity(Some(&manifest), sequence);
+        back.check_job_sequence(sequence)
+            .map_err(DeployError::Refused)?;
+        back.check_written_schedules()
+            .map_err(DeployError::Refused)?;
         if let Some(hash) = &back.assets {
             self.read_assets_index(hash).await?;
         }
@@ -1388,6 +1406,13 @@ impl AppRef {
             newly_marked: !was.marked,
         })
     }
+}
+
+fn next_sequence(current: Option<&Current>) -> Result<u64, DeployError> {
+    current
+        .map_or(0, |current| current.seq)
+        .checked_add(1)
+        .ok_or_else(|| DeployError::Refused("deployment sequence exhausted".into()))
 }
 
 /// `read`, tried again twice: what a command reads after it switched

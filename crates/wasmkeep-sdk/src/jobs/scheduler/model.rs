@@ -105,8 +105,35 @@ impl Model {
             .unwrap()
     }
     fn follow(&mut self, seq: u64, job: Option<&Job>, rules: &[u8]) {
+        // Fixtures retain continuity for the same exact definition; explicit
+        // skipped-version cases below supply the writer's later marker.
+        let continuity = job
+            .and_then(|job| {
+                let bytes = wire::unhex(self.view.as_ref()?)?;
+                let mut r = wire::Reader::new(&bytes);
+                r.bytes()?;
+                r.u64()?;
+                let continuity = r.u64()?;
+                let mut definition = wire::Writer::default();
+                definition.bytes(&job.encode()).bytes(rules);
+                (r.rest() == definition.finish()).then_some(continuity)
+            })
+            .unwrap_or(seq);
+        self.follow_with_continuity(seq, continuity, job, rules);
+    }
+    fn follow_with_continuity(
+        &mut self,
+        seq: u64,
+        continuity: u64,
+        job: Option<&Job>,
+        rules: &[u8],
+    ) {
         self.seq = seq;
-        self.view = Some(current_job("news", seq, job.map(|job| (job, rules))));
+        self.view = Some(current_job(
+            "news",
+            seq,
+            job.map(|job| (continuity, job, rules)),
+        ));
     }
     fn apply(&mut self, seq: u64, job: &Job) -> Result<String, String> {
         self.follow(seq, Some(job), &[]);
@@ -213,7 +240,7 @@ fn a_missing_view_retries_but_a_conflict_stops_the_alarm() {
     assert_eq!(m.db.total_changes(), writes);
     for view in [
         current_job("news", 1, None),
-        current_job("news", 1, Some((&job(), &[]))),
+        current_job("news", 1, Some((1, &job(), &[]))),
         current_job("news", 2, None),
     ] {
         m.view = Some(view);
@@ -718,7 +745,7 @@ fn a_deploy_between_commit_and_post_cannot_spend_an_attempt() {
         m.before_call = Some(Some(current_job(
             "news",
             2,
-            (!removed).then_some((&job, &[])),
+            (!removed).then_some((1, &job, &[])),
         )));
         m.wake().unwrap();
         assert!(m.calls.is_empty());
@@ -780,36 +807,53 @@ fn a_changed_job_waits_only_for_the_old_deadline() {
 }
 
 #[test]
-fn another_digest_encoding_at_the_same_sequence_preserves_work() {
+fn old_digest_encoding_is_refused_without_a_same_sequence_migration() {
     let mut m = Model::new();
     m.apply(1, &job()).unwrap();
     m.ask("run", b"x").unwrap();
-    let before = m.row();
-    // A later host frames an extra default field for the same job.
-    let mut bytes = wire::Writer::default();
-    bytes.bytes(&job().encode()).bytes(&[]).bytes(b"default");
-    let later = Current {
-        encoding: 2,
-        digest: Sha256::digest(bytes.finish()).to_vec(),
+    let old = Current {
+        encoding: 1,
         ..Current::read(&m).unwrap()
     };
-    assert_ne!(before.digest, later.digest);
-    let (updated, dirty) = m.row().follow(later, m.now).unwrap();
-    assert!(dirty);
-    assert_eq!(updated.encoding, 2);
-    assert_eq!(updated.state, before.state);
-    updated.commit(&mut m).unwrap();
-    // Switch back to the original host without rescheduling.
-    m.apply(1, &job()).unwrap();
-    assert_eq!(m.row().state, before.state);
-    assert_eq!(m.row().wake, before.wake);
+    assert!(
+        matches!(m.row().follow(old, m.now), Err(Fault::Invalid(reason)) if reason.contains("encoding"))
+    );
+    m.exec("UPDATE scheduler SET encoding=1", &[]).unwrap();
+    let before = m.db.total_changes();
+    assert!(m.ask("show", b"").unwrap_err().contains("digest encoding"));
+    assert_eq!(m.db.total_changes(), before);
     assert_eq!(
         m.query("SELECT encoding FROM scheduler", &[]).unwrap()[0][0].as_i64(),
         Some(1)
     );
-    let mut changed = job();
-    changed.actor = "other".into();
-    assert!(m.apply(1, &changed).is_err());
+}
+
+#[test]
+fn continuity_changes_are_fenced_by_the_selected_sequence() {
+    let mut m = Model::new();
+    m.follow_with_continuity(3, 1, Some(&job()), &[]);
+    m.ask("apply", b"").unwrap();
+    m.ask("run", b"x").unwrap();
+    m.follow_with_continuity(3, 3, Some(&job()), &[]);
+    assert!(m.ask("show", b"").unwrap_err().contains("same sequence"));
+    for marker in [0, 4] {
+        m.follow_with_continuity(3, marker, Some(&job()), &[]);
+        assert!(m.ask("show", b"").unwrap_err().contains("invalid host job"));
+    }
+}
+
+#[test]
+fn a_skipped_removal_changes_continuity_and_drops_unsent_work() {
+    let mut m = Model::new();
+    m.apply(1, &job()).unwrap();
+    m.ask("run", b"x").unwrap();
+    m.ask("pause", b"").unwrap();
+    m.follow_with_continuity(3, 3, Some(&job()), &[]);
+    m.ask("apply", b"").unwrap();
+    assert!(m.row().state.active().is_none());
+    assert_eq!(m.row().state.revision, 3);
+    assert!(m.row().state.paused);
+    assert!(m.ask("run", b"x").unwrap().contains("duplicate"));
 }
 
 #[test]

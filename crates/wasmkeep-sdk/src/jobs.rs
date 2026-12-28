@@ -79,9 +79,8 @@ pub const HOST_JOB: &str = "WASMKEEP_HOST_JOB";
 pub const JOB_NOT_SENT: &str = "job version changed before dispatch";
 pub const SEQUENCE_HEADER: &str = "x-wasmkeep-job-sequence";
 
-// Bump when changing the job or zone framing that the scheduler hashes.
-#[cfg(feature = "actor")]
-const DIGEST_ENCODING: i64 = 1;
+/// Supported continuity, job and zone framing in a stored scheduler digest.
+pub const DIGEST_ENCODING: i64 = 2;
 
 /// Shown by both the host deploy check and the scheduler.
 pub fn recovery(name: &str, reason: &str) -> String {
@@ -92,13 +91,30 @@ pub fn recovery(name: &str, reason: &str) -> String {
 
 /// The host selects the job by the actor's own name. Only an explicit
 /// absence means removal. A missing host value stops the event.
-pub fn current_job(app: &str, sequence: u64, definition: Option<(&Job, &[u8])>) -> String {
+pub fn current_job(app: &str, sequence: u64, definition: Option<(u64, &Job, &[u8])>) -> String {
     let mut w = crate::wire::Writer::default();
     w.bytes(app.as_bytes()).u64(sequence);
-    if let Some((job, zone)) = definition {
-        w.bytes(&job.encode()).bytes(zone);
+    let mut bytes = w.finish();
+    bytes.extend(definition_bytes(definition));
+    crate::wire::hex(&bytes)
+}
+
+fn definition_bytes(definition: Option<(u64, &Job, &[u8])>) -> Vec<u8> {
+    let mut w = crate::wire::Writer::default();
+    if let Some((continuity, job, zone)) = definition {
+        w.u64(continuity).bytes(&job.encode()).bytes(zone);
     }
-    crate::wire::hex(&w.finish())
+    w.finish()
+}
+
+/// The stored scheduler identity, shared by guest execution and restore checks.
+/// An explicit absence has an empty digest, not the hash of an empty payload.
+pub fn definition_digest(definition: Option<(u64, &Job, &[u8])>) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    match definition {
+        Some(_) => Sha256::digest(definition_bytes(definition)).to_vec(),
+        None => Vec::new(),
+    }
 }
 
 impl Job {

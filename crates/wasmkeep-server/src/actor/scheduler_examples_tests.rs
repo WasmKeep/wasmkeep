@@ -37,6 +37,7 @@ fn example_service(data: &Path, target: &[u8]) -> ActorService {
         ("nightly".into(), definition.clone()),
         ("other".into(), definition),
     ]);
+    manifest.assign_job_continuity(None, 1);
     let scheduler = guests::build_guest("components/scheduler", "wasmkeep_scheduler");
     ActorService::with_scheduler(
         runtime.clone(),

@@ -63,7 +63,11 @@ impl ServiceInner {
                 } else {
                     manifest.zones.get(&job.timezone)?.as_ref()
                 };
-                Some((job, zone))
+                let continuity = *manifest.job_continuity.get(me.name())?;
+                if continuity == 0 || continuity > version.seq {
+                    return None;
+                }
+                Some((continuity, job, zone))
             }
             None => None,
         };

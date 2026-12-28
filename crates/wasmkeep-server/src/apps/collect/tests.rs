@@ -38,6 +38,7 @@ async fn lineage(n: usize) -> (Arc<dyn ObjectStore>, AppRef) {
         let manifest = Manifest {
             zones: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            job_continuity: BTreeMap::new(),
             assets: None,
             previous: (i > 0).then(|| format!("v{}", i - 1)),
             classes: BTreeMap::from([("counter".into(), format!("{i:02}"))]),
@@ -200,6 +201,7 @@ async fn a_previous_that_is_not_a_version_id_ends_the_walk() {
     let manifest = Manifest {
         zones: BTreeMap::new(),
         jobs: BTreeMap::new(),
+        job_continuity: BTreeMap::new(),
         assets: None,
         previous: Some("/".into()),
         classes: BTreeMap::from([("counter".into(), "01".into())]),
@@ -284,6 +286,7 @@ async fn version_dir(store: &Arc<dyn ObjectStore>, id: &str, previous: Option<Op
         let manifest = Manifest {
             zones: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            job_continuity: BTreeMap::new(),
             assets: None,
             previous: previous.map(str::to_owned),
             classes: BTreeMap::from([("counter".into(), "ff".into())]),
