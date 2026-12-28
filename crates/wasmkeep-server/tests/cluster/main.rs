@@ -1734,6 +1734,8 @@ impl std::fmt::Display for Flaky {
     }
 }
 
+mod flaky_listing_tests;
+
 /// A read counted in `now` (and the most at once in `peak`) while it
 /// lives: a read cancelled half-way is not counted on.
 struct Counted<'a>(&'a std::sync::atomic::AtomicU32);
@@ -1802,6 +1804,152 @@ impl Flaky {
             });
         }
         Ok(())
+    }
+}
+
+impl Flaky {
+    fn listed(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        offset: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        // Forward a range to the real store: the trait's default filters a full
+        // listing, making each parallel range read all its preceding pages again.
+        fn list(
+            inner: &dyn ObjectStore,
+            prefix: Option<&object_store::path::Path>,
+            offset: Option<&object_store::path::Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            match offset {
+                Some(offset) => inner.list_with_offset(prefix, offset),
+                None => inner.list(prefix),
+            }
+        }
+        let held = {
+            let mut held = self.hold_next_list_of.lock().unwrap();
+            if held
+                .as_ref()
+                .is_some_and(|held| prefix.is_some_and(|prefix| prefix.as_ref() == held.prefix))
+            {
+                held.take()
+            } else {
+                None
+            }
+        };
+        if let Some(HeldListing {
+            entered, release, ..
+        }) = held
+        {
+            let (inner, prefix, offset) =
+                (Arc::clone(&self.inner), prefix.cloned(), offset.cloned());
+            return futures_util::stream::once(async move {
+                let _ = entered.send(());
+                let _ = release.await;
+                list(inner.as_ref(), prefix.as_ref(), offset.as_ref())
+            })
+            .flatten()
+            .boxed();
+        }
+        let slow = self
+            .delay_lists_of
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(of, _)| prefix.is_some_and(|p| p.as_ref().contains(of)))
+            .map(|(_, delay)| *delay);
+        if let Some(delay) = slow {
+            let listing = list(self.inner.as_ref(), prefix, offset);
+            return futures_util::stream::once(async move {
+                tokio::time::sleep(delay).await;
+                listing
+            })
+            .flatten()
+            .boxed();
+        }
+        let control = prefix.is_some_and(|p| p.as_ref().starts_with("control"));
+        let armed = {
+            let mut armed = self.fail_next_list_of.lock().unwrap();
+            let hit = armed.is_some() && armed.as_deref() == prefix.map(|p| p.as_ref());
+            if hit {
+                *armed = None;
+            }
+            hit
+        };
+        if armed
+            || (control && self.fail_control_list.load(Ordering::SeqCst))
+            || (prefix.is_some_and(|p| p.as_ref() == "nodes")
+                && self.fail_node_list.load(Ordering::SeqCst))
+        {
+            return futures_util::stream::once(async {
+                Err(object_store::Error::Generic {
+                    store: "flaky",
+                    source: "listing failed".into(),
+                })
+            })
+            .boxed();
+        }
+        if prefix.is_some_and(|p| p.as_ref() == "nodes") {
+            let delay = self
+                .delay_node_gets_ms
+                .load(Ordering::SeqCst)
+                .max(self.delay_node_lists_ms.load(Ordering::SeqCst));
+            if delay > 0 {
+                let listing = list(self.inner.as_ref(), prefix, offset);
+                return futures_util::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    listing
+                })
+                .flatten()
+                .boxed();
+            }
+        }
+        if prefix.is_some_and(|p| p.as_ref().contains("/owners/")) {
+            let delay = self.delay_owner_lists_ms.load(Ordering::SeqCst);
+            let (taken, done) = (
+                Arc::clone(&self.owner_lists_taken),
+                Arc::clone(&self.owner_lists_done),
+            );
+            let listing = list(self.inner.as_ref(), prefix, offset);
+            return futures_util::stream::once(async move {
+                let listed: Vec<_> = listing.collect().await;
+                taken.lock().unwrap().push(now_ms());
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                done.fetch_add(1, Ordering::SeqCst);
+                futures_util::stream::iter(listed)
+            })
+            .flatten()
+            .boxed();
+        }
+        let hidden = self.hide_delete_requests.load(Ordering::SeqCst);
+        let aged = self.aged_history.clone();
+        let listed_aged = self.listed_aged.clone();
+        list(self.inner.as_ref(), prefix, offset)
+            .filter(move |meta| {
+                futures_util::future::ready(
+                    !hidden
+                        || !meta
+                            .as_ref()
+                            .is_ok_and(|m| m.location.as_ref().contains("/deletes/")),
+                )
+            })
+            .map(move |meta| {
+                meta.map(|mut meta| {
+                    if let Some((key, age)) = &*listed_aged.lock().unwrap()
+                        && key == meta.location.as_ref()
+                    {
+                        meta.last_modified = (std::time::SystemTime::now() - *age).into();
+                    }
+                    if aged.lock().unwrap().contains(meta.location.as_ref()) {
+                        meta.last_modified =
+                            (std::time::SystemTime::now() - Duration::from_secs(7200)).into();
+                    }
+                    meta
+                })
+            })
+            .boxed()
     }
 }
 
@@ -2323,129 +2471,16 @@ impl ObjectStore for Flaky {
         prefix: Option<&object_store::path::Path>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
-        use futures_util::StreamExt as _;
-        let held = {
-            let mut held = self.hold_next_list_of.lock().unwrap();
-            if held
-                .as_ref()
-                .is_some_and(|held| prefix.is_some_and(|prefix| prefix.as_ref() == held.prefix))
-            {
-                held.take()
-            } else {
-                None
-            }
-        };
-        if let Some(HeldListing {
-            entered, release, ..
-        }) = held
-        {
-            let (inner, prefix) = (Arc::clone(&self.inner), prefix.cloned());
-            return futures_util::stream::once(async move {
-                let _ = entered.send(());
-                let _ = release.await;
-                inner.list(prefix.as_ref())
-            })
-            .flatten()
-            .boxed();
-        }
-        let slow = self
-            .delay_lists_of
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(of, _)| prefix.is_some_and(|p| p.as_ref().contains(of)))
-            .map(|(_, delay)| *delay);
-        if let Some(delay) = slow {
-            let listing = self.inner.list(prefix);
-            return futures_util::stream::once(async move {
-                tokio::time::sleep(delay).await;
-                listing
-            })
-            .flatten()
-            .boxed();
-        }
-        let control = prefix.is_some_and(|p| p.as_ref().starts_with("control"));
-        let armed = {
-            let mut armed = self.fail_next_list_of.lock().unwrap();
-            let hit = armed.is_some() && armed.as_deref() == prefix.map(|p| p.as_ref());
-            if hit {
-                *armed = None;
-            }
-            hit
-        };
-        if armed
-            || (control && self.fail_control_list.load(Ordering::SeqCst))
-            || (prefix.is_some_and(|p| p.as_ref() == "nodes")
-                && self.fail_node_list.load(Ordering::SeqCst))
-        {
-            return futures_util::stream::once(async {
-                Err(object_store::Error::Generic {
-                    store: "flaky",
-                    source: "listing failed".into(),
-                })
-            })
-            .boxed();
-        }
-        if prefix.is_some_and(|p| p.as_ref() == "nodes") {
-            let delay = self
-                .delay_node_gets_ms
-                .load(Ordering::SeqCst)
-                .max(self.delay_node_lists_ms.load(Ordering::SeqCst));
-            if delay > 0 {
-                let listing = self.inner.list(prefix);
-                return futures_util::stream::once(async move {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                    listing
-                })
-                .flatten()
-                .boxed();
-            }
-        }
-        if prefix.is_some_and(|p| p.as_ref().contains("/owners/")) {
-            let delay = self.delay_owner_lists_ms.load(Ordering::SeqCst);
-            let (taken, done) = (
-                Arc::clone(&self.owner_lists_taken),
-                Arc::clone(&self.owner_lists_done),
-            );
-            let listing = self.inner.list(prefix);
-            return futures_util::stream::once(async move {
-                let listed: Vec<_> = listing.collect().await;
-                taken.lock().unwrap().push(now_ms());
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                done.fetch_add(1, Ordering::SeqCst);
-                futures_util::stream::iter(listed)
-            })
-            .flatten()
-            .boxed();
-        }
-        let hidden = self.hide_delete_requests.load(Ordering::SeqCst);
-        let aged = self.aged_history.clone();
-        let listed_aged = self.listed_aged.clone();
-        self.inner
-            .list(prefix)
-            .filter(move |meta| {
-                futures_util::future::ready(
-                    !hidden
-                        || !meta
-                            .as_ref()
-                            .is_ok_and(|m| m.location.as_ref().contains("/deletes/")),
-                )
-            })
-            .map(move |meta| {
-                meta.map(|mut meta| {
-                    if let Some((key, age)) = &*listed_aged.lock().unwrap()
-                        && key == meta.location.as_ref()
-                    {
-                        meta.last_modified = (std::time::SystemTime::now() - *age).into();
-                    }
-                    if aged.lock().unwrap().contains(meta.location.as_ref()) {
-                        meta.last_modified =
-                            (std::time::SystemTime::now() - Duration::from_secs(7200)).into();
-                    }
-                    meta
-                })
-            })
-            .boxed()
+        self.listed(prefix, None)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        offset: &object_store::path::Path,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.listed(prefix, Some(offset))
     }
 
     async fn list_with_delimiter(

@@ -912,6 +912,14 @@ async fn s3_a_long_history_is_restored_whole() {
 /// The takeover from `store`, whose listings take long enough for their parts to be asked
 /// for side by side.
 async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) {
+    // Keep the restore error when a slow S3 fixture misses the takeover
+    // deadline; aggregate metrics also include the deliberately stopped owner.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            "wasmkeep_server::replica::restore=info,wasmkeep_server::actor::state=warn",
+        )
+        .with_test_writer()
+        .try_init();
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
     let far = ThrottleConfig {
         wait_list_per_call: Duration::from_millis(150),
