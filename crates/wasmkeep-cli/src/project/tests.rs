@@ -87,6 +87,7 @@ fn ingress_limits_are_canonical_and_shared_by_dev_and_deploy() {
             classes: vec![],
             config: Default::default(),
         },
+        Default::default(),
     );
     assert_eq!(changes.limits.as_ref(), Some(&p.limits));
     assert_eq!(
@@ -177,7 +178,7 @@ fn apart_from_and_spread_are_class_keys() {
             .to_vec(),
         config: BTreeMap::new(),
     };
-    let changes = to_changes(&p, parts);
+    let changes = to_changes(&p, parts, Default::default());
     let fan = "fan".to_owned();
     assert!(
         changes
@@ -424,7 +425,11 @@ fn parts(front: bool, config: &[(&str, &str)]) -> Parts {
 fn the_changes_are_the_whole_file() {
     use wasmkeep_server::apps::FrontChange;
     let p = parse_ok(FULL);
-    let c = to_changes(&p, parts(true, &[("_front", "A=1"), ("rooms", "B=2")]));
+    let c = to_changes(
+        &p,
+        parts(true, &[("_front", "A=1"), ("rooms", "B=2")]),
+        Default::default(),
+    );
     assert!(c.every_rule);
     let names: Vec<&str> = c
         .classes
@@ -464,7 +469,7 @@ fn the_changes_are_the_whole_file() {
     // No [front]: the front is removed, with nothing of its own.
     let mut p = p;
     p.front = None;
-    let c = to_changes(&p, parts(false, &[]));
+    let c = to_changes(&p, parts(false, &[]), Default::default());
     assert!(matches!(c.front, FrontChange::Remove));
     assert!(c.front_config.is_none() && c.front_requires.is_none());
     // A front without config removes the front's configuration.
@@ -473,7 +478,7 @@ fn the_changes_are_the_whole_file() {
         f.config = None;
         f.requires.clear();
     }
-    let c = to_changes(&p, parts(true, &[]));
+    let c = to_changes(&p, parts(true, &[]), Default::default());
     assert_eq!(c.front_config, Some(None));
     assert_eq!(c.front_requires, Some(BTreeSet::new()));
 }
@@ -726,7 +731,9 @@ fn connections_are_bindings_with_a_kind_and_classes() {
         config: BTreeMap::new(),
     };
     assert_eq!(
-        to_changes(&p, parts).connections.as_ref(),
+        to_changes(&p, parts, Default::default())
+            .connections
+            .as_ref(),
         Some(&p.connections)
     );
     for (bad, says) in [
@@ -876,7 +883,9 @@ fn a_binding_narrows_where_its_connections_go() {
         config: BTreeMap::new(),
     };
     assert_eq!(
-        to_changes(&p, parts).connections.as_ref(),
+        to_changes(&p, parts, Default::default())
+            .connections
+            .as_ref(),
         Some(&p.connections)
     );
     let seventeen: Vec<String> = (0..17).map(|i| format!("\"10.0.{i}.0/24\"")).collect();
@@ -1009,8 +1018,12 @@ fn job_errors_point_to_the_key_and_show_a_correction() {
     );
 }
 
+fn job_preview(project: &Project, root: &Path, now: i64) -> anyhow::Result<Vec<String>> {
+    jobs::resolve(project, root)?.plan(now)
+}
+
 #[test]
-fn named_zone_is_read_only_for_the_plan_and_utc_needs_no_files() {
+fn named_zone_resolution_and_preview_need_no_host_database() {
     use sha2::{Digest, Sha256};
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
@@ -1021,12 +1034,12 @@ fn named_zone_is_read_only_for_the_plan_and_utc_needs_no_files() {
     let now = chrono::DateTime::parse_from_rfc3339("2024-03-09T00:00:00Z")
         .unwrap()
         .timestamp_millis();
-    let utc = jobs::plan(&parse_ok(JOB), path, now).unwrap().join("\n");
+    let utc = job_preview(&parse_ok(JOB), path, now).unwrap().join("\n");
     assert!(
         utc.contains("2024-03-10T02:30:00 UTC  2024-03-10T02:30:00Z"),
         "{utc}"
     );
-    let missing = jobs::plan(&project, path, now).unwrap_err().to_string();
+    let missing = job_preview(&project, path, now).unwrap_err().to_string();
     assert!(
         missing.contains("wasmkeep.toml:10:") && missing.contains("use UTC"),
         "{missing}"
@@ -1038,7 +1051,7 @@ fn named_zone_is_read_only_for_the_plan_and_utc_needs_no_files() {
         vec![0; wasmkeep_server::apps::jobs::Zone::MAX_BYTES + 1],
     )
     .unwrap();
-    let err = jobs::plan(&project, path, now).unwrap_err();
+    let err = job_preview(&project, path, now).unwrap_err();
     assert!(format!("{err:#}").contains("128 KiB"));
     // Empty tables with a recurring rule so the test needs no host database.
     let mut bytes = Vec::new();
@@ -1053,7 +1066,7 @@ fn named_zone_is_read_only_for_the_plan_and_utc_needs_no_files() {
     bytes.extend(b"\nEST5EDT,M3.2.0,M11.1.0\n");
     std::fs::write(&file, &bytes).unwrap();
     std::fs::write(path.join("tzdata.zi"), "# version test123\n").unwrap();
-    let lines = jobs::plan(&project, path, now).unwrap().join("\n");
+    let lines = job_preview(&project, path, now).unwrap().join("\n");
     assert!(lines.contains("tzdata test123"));
     assert!(lines.contains(&format!("SHA-256 {:x}", Sha256::digest(&bytes))));
     assert_eq!(
@@ -1076,7 +1089,7 @@ fn zone_alias_must_stay_inside_the_zone_database() {
     std::fs::write(&other, "outside").unwrap();
     std::os::unix::fs::symlink(other, root.join("Etc/Alias")).unwrap();
     let project = parse_ok(&format!("{JOB}timezone = 'Etc/Alias'\n"));
-    let err = jobs::plan(&project, &root, 0).unwrap_err();
+    let err = job_preview(&project, &root, 0).unwrap_err();
     assert!(format!("{err:#}").contains("expected a file under"));
 }
 
@@ -1096,10 +1109,11 @@ fn the_project_and_the_exact_zone_file_determine_the_version_identity() {
         let mut m =
             Manifest::parse("wasmkeep-manifest 2\nclass worker 11\naccess worker internal\n")
                 .unwrap();
-        let (_, rules) = jobs::read_zone(root.path(), "Etc/GMT+5").unwrap();
-        m.zones.insert("Etc/GMT+5".into(), rules);
-        m.jobs
-            .insert("digest".into(), project.jobs["digest"].stored.clone());
+        let schedules = jobs::resolve(&project, root.path())
+            .unwrap()
+            .into_schedules();
+        m.zones = schedules.zones;
+        m.jobs = schedules.jobs;
         m.identity()
     };
     let before = identity(&project);
@@ -1126,7 +1140,7 @@ fn the_project_and_the_exact_zone_file_determine_the_version_identity() {
 #[test]
 fn job_preview_uses_stored_limits_and_cron() {
     let plan = |text: &str| {
-        jobs::plan(&parse_ok(text), Path::new("unused"), 0)
+        job_preview(&parse_ok(text), Path::new("unused"), 0)
             .unwrap()
             .join("\n")
     };
@@ -1182,4 +1196,86 @@ fn scheduler_is_outside_the_class_grammar() {
     parse_ok(text.split_once("[jobs.").unwrap().0);
     parse_ok(&text);
     parse_err(&JOB.replace("worker", "_jobs"));
+}
+
+#[test]
+fn resolved_jobs_share_exact_rules_between_preview_and_deployment() {
+    use wasmkeep_server::apps::Manifest;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("Etc")).unwrap();
+    let file = root.path().join("Etc/GMT+5");
+    let fixture = include_str!("../../../../scripts/mixed-version/manifest-11");
+    let original = Manifest::parse(fixture).unwrap().zones["Etc/GMT+5"].clone();
+    std::fs::write(&file, &original).unwrap();
+    std::fs::write(root.path().join("tzdata.zi"), "# version selected\n").unwrap();
+    let project = parse_ok(&format!(
+        "{JOB}timezone = 'Etc/GMT+5'\n\
+        [jobs.archive]\ncron = '15 0 * * *'\nactor = 'worker/other'\n\
+        path = '/archive'\ntimezone = 'Etc/GMT+5'\n"
+    ));
+    let resolved = jobs::resolve(&project, root.path()).unwrap();
+    // Neither preview nor deployment may reread this file or the tzdata label.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(root.path().join("tzdata.zi"), "# version replaced\n").unwrap();
+    let preview = resolved.plan(0).unwrap().join("\n");
+    let digest = wasmkeep_server::assets::digest(&original);
+    assert_eq!(preview.matches(&format!("SHA-256 {digest}")).count(), 2);
+    assert!(preview.contains("tzdata selected"));
+    assert!(!preview.contains("tzdata replaced"));
+    let changes = to_changes(
+        &project,
+        Parts {
+            front: None,
+            classes: vec![("worker".into(), vec![])],
+            config: Default::default(),
+        },
+        resolved.into_schedules(),
+    );
+    let schedules = changes.schedules.unwrap();
+    assert_eq!(schedules.zones.len(), 1);
+    assert_eq!(schedules.zones["Etc/GMT+5"], original);
+    assert_eq!(schedules.jobs.len(), 2);
+    for (name, job) in &project.jobs {
+        assert_eq!(schedules.jobs[name], job.stored);
+    }
+}
+
+#[test]
+fn utc_and_empty_projects_resolve_without_a_zone_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("not-a-zone-directory");
+    let project = parse_ok(JOB);
+    let resolved = jobs::resolve(&project, &missing).unwrap();
+    assert!(resolved.plan(0).unwrap().join("\n").contains("UTC"));
+    let schedules = resolved.into_schedules();
+    assert_eq!(schedules.jobs["digest"], project.jobs["digest"].stored);
+    assert!(schedules.zones.is_empty());
+
+    let project = parse_ok(FULL);
+    let schedules = jobs::resolve(&project, &missing).unwrap().into_schedules();
+    let changes = to_changes(&project, parts(true, &[]), schedules);
+    assert_eq!(changes.schedules, Some(Default::default()));
+    assert!(!missing.exists());
+}
+
+#[test]
+fn job_resolution_refuses_missing_and_invalid_rules_with_source_context() {
+    let root = tempfile::tempdir().unwrap();
+    let project = parse_ok(&format!("{JOB}timezone = 'Etc/Missing'\n"));
+    let missing = jobs::resolve(&project, root.path()).unwrap_err();
+    assert!(missing.to_string().contains("wasmkeep.toml:10:"));
+    assert!(
+        missing
+            .to_string()
+            .contains("[jobs.digest] timezone Etc/Missing")
+    );
+    std::fs::create_dir(root.path().join("Etc")).unwrap();
+    std::fs::write(root.path().join("Etc/Missing"), b"not a TZif file").unwrap();
+    let invalid = jobs::resolve(&project, root.path()).unwrap_err();
+    assert!(invalid.to_string().contains("wasmkeep.toml:10:"));
+    assert!(
+        invalid
+            .to_string()
+            .contains("install its zone data or use UTC")
+    );
 }

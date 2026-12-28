@@ -1,4 +1,4 @@
-//! Job declarations and their local deploy preview.
+//! Job declarations, resolved rules and their local deploy preview.
 
 use super::{Class, DeValue, Project, Source, Table, get, known_keys, string, table};
 use anyhow::Context;
@@ -10,7 +10,8 @@ use std::path::Path;
 use std::sync::Arc;
 use wasmkeep_server::apps::jobs::{
     Cron, DEFAULT_ATTEMPTS, Job as Stored, MAX_ATTEMPTS, MAX_CRON_BYTES, MAX_JOBS, MAX_PATH_BYTES,
-    MAX_TIMEOUT_SECONDS, MAX_ZONE_BYTES, Zone, valid_cron_text, valid_path, valid_zone,
+    MAX_TIMEOUT_SECONDS, MAX_ZONE_BYTES, ScheduleSet, Zone, valid_cron_text, valid_path,
+    valid_zone,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,74 +184,117 @@ fn version(root: &Path) -> Option<String> {
     .then(|| label.to_owned())
 }
 
-pub(crate) fn plan(project: &Project, root: &Path, now: i64) -> anyhow::Result<Vec<String>> {
-    let mut out = vec![format!(
-        "{}/{} from {}. Scheduled jobs (preview only):",
-        project.tenant,
-        project.name,
-        project.path.display()
-    )];
+/// The exact project and zone files selected before any guest build. Both
+/// preview and deployment consume this result without reopening zone files.
+#[derive(Debug)]
+pub(crate) struct Resolved<'a> {
+    project: &'a Project,
+    zones: BTreeMap<String, (Zone, Arc<[u8]>)>,
+    tzdata: Option<String>,
+}
+
+pub(crate) fn resolve<'a>(project: &'a Project, root: &Path) -> anyhow::Result<Resolved<'a>> {
     let mut zones = BTreeMap::new();
-    if project
-        .jobs
-        .values()
-        .any(|job| job.stored.timezone != "UTC")
-        && let Some(version) = version(root)
-    {
-        out.push(format!("  tzdata {version}"));
-    }
-    let utc = Zone::utc();
     for (name, job) in &project.jobs {
-        let stored = &job.stored;
-        let tz = &stored.timezone;
-        out.push(format!(
-            "  {name}  {}  {tz}  POST {}/{} {}  attempts {}  timeout_seconds {}",
-            stored.cron,
-            stored.class,
-            stored.actor,
-            stored.path,
-            stored.attempts,
-            stored.timeout_seconds
-        ));
-        let zone = if tz == "UTC" {
-            &utc
-        } else {
-            let (zone, rules) = match zones.entry(tz) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(read_zone(root, tz).with_context(|| {
-                        format!(
-                            "{}: [jobs.{name}] timezone {tz}: install its zone data or use UTC",
-                            job.zone_at
-                        )
-                    })?)
-                }
-            };
-            out.push(format!(
-                "    SHA-256 {}",
-                wasmkeep_server::assets::digest(rules)
-            ));
-            zone
-        };
-        let mut at = now;
-        for _ in 0..3 {
-            at = job
-                .cron
-                .next(zone, at)
-                .with_context(|| format!("{}: [jobs.{name}] cron has no future time in {tz}. Choose a different hour or date.", job.cron_at))?;
-            let utc = DateTime::from_timestamp_millis(at).context("date out of range")?;
-            let offset = zone
-                .offset_seconds(at)
-                .context("zone offset out of range")?;
-            let local = utc
-                .checked_add_signed(TimeDelta::seconds(i64::from(offset)))
-                .context("local date out of range")?;
-            out.push(format!(
-                "    {} {tz}  {}Z",
-                local.format("%FT%T"),
-                utc.format("%FT%T")
-            ));
+        let tz = &job.stored.timezone;
+        if tz != "UTC"
+            && let std::collections::btree_map::Entry::Vacant(entry) = zones.entry(tz.clone())
+        {
+            entry.insert(read_zone(root, tz).with_context(|| {
+                format!(
+                    "{}: [jobs.{name}] timezone {tz}: install its zone data or use UTC",
+                    job.zone_at
+                )
+            })?);
         }
     }
-    Ok(out)
+    // UTC and empty projects need neither a zone directory nor a tzdata label.
+    let tzdata = if zones.is_empty() {
+        None
+    } else {
+        version(root)
+    };
+    Ok(Resolved {
+        project,
+        zones,
+        tzdata,
+    })
+}
+
+impl Resolved<'_> {
+    pub(crate) fn into_schedules(self) -> ScheduleSet {
+        ScheduleSet {
+            jobs: self
+                .project
+                .jobs
+                .iter()
+                .map(|(name, job)| (name.clone(), job.stored.clone()))
+                .collect(),
+            zones: self
+                .zones
+                .into_iter()
+                .map(|(name, (_, rules))| (name, rules))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn plan(&self, now: i64) -> anyhow::Result<Vec<String>> {
+        let project = self.project;
+        let mut out = vec![format!(
+            "{}/{} from {}. Scheduled jobs (preview only):",
+            project.tenant,
+            project.name,
+            project.path.display()
+        )];
+        if let Some(version) = &self.tzdata {
+            out.push(format!("  tzdata {version}"));
+        }
+        let utc = Zone::utc();
+        for (name, job) in &project.jobs {
+            let stored = &job.stored;
+            let tz = &stored.timezone;
+            out.push(format!(
+                "  {name}  {}  {tz}  POST {}/{} {}  attempts {}  timeout_seconds {}",
+                stored.cron,
+                stored.class,
+                stored.actor,
+                stored.path,
+                stored.attempts,
+                stored.timeout_seconds
+            ));
+            let zone = if tz == "UTC" {
+                &utc
+            } else {
+                let (zone, rules) = self
+                    .zones
+                    .get(tz)
+                    .context("resolved project is missing timezone rules")?;
+                out.push(format!(
+                    "    SHA-256 {}",
+                    wasmkeep_server::assets::digest(rules)
+                ));
+                zone
+            };
+            let mut at = now;
+            for _ in 0..3 {
+                at = job
+                    .cron
+                    .next(zone, at)
+                    .with_context(|| format!("{}: [jobs.{name}] cron has no future time in {tz}. Choose a different hour or date.", job.cron_at))?;
+                let utc = DateTime::from_timestamp_millis(at).context("date out of range")?;
+                let offset = zone
+                    .offset_seconds(at)
+                    .context("zone offset out of range")?;
+                let local = utc
+                    .checked_add_signed(TimeDelta::seconds(i64::from(offset)))
+                    .context("local date out of range")?;
+                out.push(format!(
+                    "    {} {tz}  {}Z",
+                    local.format("%FT%T"),
+                    utc.format("%FT%T")
+                ));
+            }
+        }
+        Ok(out)
+    }
 }

@@ -414,13 +414,14 @@ pub(super) fn deploy(
         Some(p) => {
             project::refuse_flags(p, &version_flags(&args))?;
             let app = project::app(p, args.app.as_ref())?;
+            let root = std::path::Path::new("/usr/share/zoneinfo");
+            let refusal = "This version does not run scheduled jobs yet.";
+            let schedules = project::jobs::resolve(p, root).context(refusal)?;
             if !p.jobs.is_empty() {
-                // Even a recreate can write before the ordinary plan callback.
-                // Preview locally before running builds or opening the bucket.
+                // Preview and the eventual writer share these exact zone bytes.
+                // Keep the current refusal before builds or opening the bucket.
                 let now = crate::restore_guard::now_ms();
-                let root = std::path::Path::new("/usr/share/zoneinfo");
-                let refusal = "This version does not run scheduled jobs yet.";
-                for line in project::jobs::plan(p, root, now).context(refusal)? {
+                for line in schedules.plan(now).context(refusal)? {
                     println!("{line}");
                 }
                 anyhow::bail!("{refusal} Remove the jobs to deploy.");
@@ -430,7 +431,7 @@ pub(super) fn deploy(
                     project::run_builds(p)?;
                 }
                 let parts = project::read_parts(p, &mut |w| eprintln!("warning: {w}"))?;
-                let mut changes = project::to_changes(p, parts);
+                let mut changes = project::to_changes(p, parts, schedules.into_schedules());
                 if let Some(assets) = &p.assets {
                     // The [dev] env and connections files are never
                     // published, under any name.

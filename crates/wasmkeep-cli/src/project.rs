@@ -1336,7 +1336,11 @@ pub(crate) fn read_parts(project: &Project, warn: &mut dyn FnMut(String)) -> any
 /// What a deploy from the file asks of the bucket: exactly the file, every
 /// rule written, values and required names removed where the file has
 /// none, the front set or removed (ADR 0026).
-pub(crate) fn to_changes(project: &Project, parts: Parts) -> wasmkeep_server::apps::Changes {
+pub(crate) fn to_changes(
+    project: &Project,
+    parts: Parts,
+    schedules: wasmkeep_server::apps::jobs::ScheduleSet,
+) -> wasmkeep_server::apps::Changes {
     use wasmkeep_server::apps::{Changes, Part};
     let Parts {
         front,
@@ -1372,6 +1376,8 @@ pub(crate) fn to_changes(project: &Project, parts: Parts) -> wasmkeep_server::ap
         _ => None,
     };
     let mut changes = Changes::whole(front, classes);
+    // The project replaces the complete schedule set; an empty set removes it.
+    changes.schedules = Some(schedules);
     changes.limits = Some(project.limits.clone());
     changes.connections = Some(project.connections.clone());
     changes
