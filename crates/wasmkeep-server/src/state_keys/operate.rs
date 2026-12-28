@@ -323,6 +323,8 @@ impl From<DeployError> for OperateError {
 /// later that the mark is gone.
 pub(crate) const MARK_BACK_WITHIN: Duration = Duration::from_secs(30);
 const MARK_AGAIN: Duration = Duration::from_secs(1);
+// Bound the whole read/CAS attempt independently of bucket-client timeouts.
+const MARK_ATTEMPT: Duration = Duration::from_secs(5);
 
 /// What [`Operator::seal`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -772,10 +774,10 @@ impl Operator {
         };
         // Once whatever happens, however long the rest took: then for as long as there is time.
         // Nodes wait longer before they believe that the mark is gone.
-        let mut back = self.keys.mark().await;
+        let mut back = super::within(MARK_ATTEMPT, 1, self.keys.mark()).await;
         while back.is_err() && began.elapsed() + MARK_AGAIN < MARK_BACK_WITHIN {
             tokio::time::sleep(MARK_AGAIN).await;
-            back = self.keys.mark().await;
+            back = super::within(MARK_ATTEMPT, 1, self.keys.mark()).await;
         }
         match (back, unmarked) {
             (Ok(()), Ok(())) => Err(why),

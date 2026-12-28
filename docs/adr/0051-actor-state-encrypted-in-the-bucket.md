@@ -1653,7 +1653,11 @@ the floor.
   command reads `current` right before it takes the mark off, and again after, whatever came
   of its write, and puts the mark back unless that says `unused`. If it cannot, or if its write
   failed and may still land, its error says that the mark may be off, and `state status` names an encrypted app without one; `state seal`
-  again puts it back.
+  again puts it back. Each attempt to restore the mark has its own five-second limit,
+  even when the bucket client's timeout is disabled. A timeout does not prove the write
+  failed: the command retries with a fresh read and conditional write. It starts retries
+  within 30 seconds of beginning to remove the mark, but always tries restoration once
+  even if the preceding requests took longer. This is not a deadline for the whole command.
 - **What is left:** both at once, and one of them killed between its two steps, or its write on
   its way for longer than it waits. And while the mark is off for a moment, a node that begins
   just then and may not read `current` never saw the mark: it serves the app in the clear until

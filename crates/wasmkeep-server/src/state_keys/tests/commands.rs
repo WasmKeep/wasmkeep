@@ -729,12 +729,23 @@ struct Raced {
     loses: Option<usize>,
     /// This write is done at once, and answered after longer than a command has.
     slow: Option<usize>,
+    remark: Option<Arc<StalledRemark>>,
     /// These are denied, each time: a kind of request, in a folder.
     forbids: Option<(&'static str, &'static str)>,
     /// What was denied last: "GET key".
     denied: Mutex<Option<String>>,
     /// What was asked for and absent, if the store goes on saying so.
     absent: Option<Mutex<BTreeSet<StorePath>>>,
+}
+
+/// Complete sealing after unmark, then stall selected restoration answers.
+#[derive(Debug)]
+struct StalledRemark {
+    sealed: Vec<u8>,
+    attempts: std::sync::atomic::AtomicUsize,
+    hang_count: usize,
+    landed: bool,
+    slow_unmark: bool,
 }
 
 impl Raced {
@@ -794,6 +805,7 @@ async fn raced(app: &StateKeys, of: impl FnOnce(&mut Raced)) -> Arc<Raced> {
         denies: None,
         loses: None,
         slow: None,
+        remark: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -851,6 +863,31 @@ impl ObjectStore for Meanwhile {
     ) -> object_store::Result<PutResult> {
         let lost = Some(self.0.sent()) == self.0.loses;
         self.0.request("PUT", at.as_ref()).await?;
+        if at.as_ref() == FLOOR
+            && let Some(remark) = &self.0.remark
+        {
+            let body: Vec<u8> = payload.iter().flatten().copied().collect();
+            let marking = floor::decode_record(Some(&body)).unwrap().unwrap().sealed;
+            if marking {
+                let attempt = remark
+                    .attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if attempt < remark.hang_count {
+                    if remark.landed {
+                        self.0.inner.put_opts(at, payload, options).await?;
+                    }
+                    return std::future::pending().await;
+                }
+            } else {
+                let done = self.0.inner.put_opts(at, payload, options).await;
+                let app = app_in(self.0.inner.clone());
+                put_raw(&app, CURRENT, &remark.sealed).await;
+                if remark.slow_unmark {
+                    tokio::time::sleep(2 * operate::MARK_BACK_WITHIN).await;
+                }
+                return done;
+            }
+        }
         let done = self.0.inner.put_opts(at, payload, options).await;
         if lost {
             return Err(super::failure());
@@ -974,6 +1011,7 @@ async fn a_data_key_drawn_while_the_old_key_is_retired_is_not_lost() {
                     denies: None,
                     loses: None,
                     slow: None,
+                    remark: None,
                     forbids: None,
                     denied: Mutex::default(),
                     absent: None,
@@ -1049,6 +1087,7 @@ async fn a_kept_copy_that_goes_away_is_missed_before_the_next_delete() {
                 denies: None,
                 loses: None,
                 slow: None,
+                remark: None,
                 forbids: None,
                 denied: Mutex::default(),
                 absent: None,
@@ -1093,6 +1132,7 @@ fn denying_and_drawn(
         denies: Some(at),
         loses: None,
         slow: None,
+        remark: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -1269,6 +1309,7 @@ async fn a_missing_permission_stops_the_end_of_a_change_of_key() {
                 denies: None,
                 loses: None,
                 slow: None,
+                remark: None,
                 forbids: Some((kind, folder)),
                 denied: Mutex::default(),
                 absent: None,
@@ -1586,6 +1627,7 @@ async fn a_copy_that_stays_after_its_delete_ends_the_run() {
         denies: None,
         loses: None,
         slow: None,
+        remark: None,
         forbids: None,
         denied: Mutex::default(),
         absent: None,
@@ -1617,6 +1659,7 @@ async fn a_bucket_that_remembers_what_was_absent_is_refused() {
         denies: None,
         loses: None,
         slow: None,
+        remark: None,
         forbids: None,
         denied: Mutex::default(),
         absent: Some(Mutex::default()),
@@ -2081,6 +2124,55 @@ async fn a_slow_answer_does_not_keep_the_mark_from_going_back() {
         }
     }
     assert!(back > 5, "{back}");
+}
+
+/// A store with no request timeout must not hide the recovery outcome forever.
+#[tokio::test(start_paused = true)]
+async fn stalled_mark_restoration_is_bounded_and_reports_uncertainty() {
+    for (hang_count, landed, slow_unmark) in [
+        (usize::MAX, false, false),
+        (usize::MAX, true, false),
+        (1, false, false),
+        (usize::MAX, false, true),
+    ] {
+        let (app, sealed) = half_way().await;
+        let remark = Arc::new(StalledRemark {
+            sealed,
+            attempts: 0.into(),
+            hang_count,
+            landed,
+            slow_unmark,
+        });
+        let raced = raced(&app, |plan| plan.remark = Some(remark.clone())).await;
+        let after = app_in(raced.inner.clone());
+        let operator =
+            Operator::new(Arc::new(Meanwhile(raced)), "prod", "acme", "shop").with_built(NEXT);
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(100), operator.give_up())
+            .await
+            .expect("restoring the mark must have its own timeout")
+            .unwrap_err();
+        let attempts = remark.attempts.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(attempts > 0);
+        if hang_count == 1 || landed {
+            // A fresh read can confirm a write whose answer was lost.
+            assert_eq!(attempts, if landed { 1 } else { 2 });
+            assert!(matches!(result, OperateError::Encrypted(_)), "{result}");
+            assert_eq!(after.marked().await, Ok(Marked::Sealed));
+        } else {
+            assert!(matches!(result, OperateError::MarkMayBeOff(_)), "{result}");
+            assert!(result.to_string().contains("state status"));
+            assert!(result.to_string().contains("`wasmkeep state seal` again"));
+            assert_eq!(after.marked().await, Ok(Marked::Never));
+        }
+        let max = if slow_unmark {
+            assert_eq!(attempts, 1, "still try once after the retry window");
+            Duration::from_secs(65)
+        } else {
+            Duration::from_secs(35)
+        };
+        assert!(started.elapsed() <= max, "{:?}", started.elapsed());
+    }
 }
 
 /// It cannot say what became of the mark: then it says so, and what to run.
