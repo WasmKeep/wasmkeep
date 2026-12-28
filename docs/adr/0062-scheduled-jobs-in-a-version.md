@@ -256,6 +256,18 @@ reuse can start new work. Pause lets active work settle.
 
 ### Delivery and delay
 
+Bind each dispatch to its selected deploy sequence and job name. The target
+checks that sequence, the installed definition and its pinned class before
+admission and again after mailbox, ownership, activation and replica waits,
+immediately before entering the guest. A changed or unavailable version is
+a host refusal: the handler has not run, so it does not spend an attempt.
+
+Remote calls carry this context in the existing authenticated host metadata.
+Only a peer advertising job support may receive it. Calls without this
+context keep their existing wire form. A guest's 503 response or an unknown
+delivery outcome still counts as an attempt; neither is proof of an unsent
+call.
+
 Use the existing [alarm index](0009-alarms-in-a-cluster.md). Each job
 wakes on its holder at its own spread. After an outage, consider only
 the latest date. Count dates skipped during the outage or a planned

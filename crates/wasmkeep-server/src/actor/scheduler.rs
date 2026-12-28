@@ -2,6 +2,7 @@
 use super::*;
 use wasmkeep_sdk::jobs::{self, SCHEDULER_CLASS};
 
+mod admission;
 mod reconcile;
 pub(super) use reconcile::Reconciler;
 // The bucket adapter uses this entry point; production still installs no scheduler.

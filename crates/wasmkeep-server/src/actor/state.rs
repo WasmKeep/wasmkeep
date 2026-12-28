@@ -69,6 +69,7 @@ pub(super) struct NotNow {
     /// When to come back, if it is known: how long the actor still waits
     /// after a restore.
     pub(super) after: Option<Duration>,
+    pub(super) job_unsent: bool,
 }
 
 impl NotNow {
@@ -77,6 +78,17 @@ impl NotNow {
             cause,
             why: why.into(),
             after: None,
+            job_unsent: false,
+        }
+    }
+
+    pub(super) fn job_not_sent() -> Self {
+        Self {
+            job_unsent: true,
+            ..Self::new(
+                crate::metrics::Unavailable::Deploy,
+                wasmkeep_sdk::jobs::JOB_NOT_SENT,
+            )
         }
     }
 
@@ -816,7 +828,15 @@ impl ActorState {
                     let _ = response_tx.send(Outcome::Refused(refused));
                     return None;
                 }
+                if let Some(refused) = self.job_version_refusal(&req) {
+                    let _ = response_tx.send(Outcome::Refused(refused));
+                    return None;
+                }
                 let admission = self.admit(outside).await;
+                if let Some(refused) = self.job_admission(&req) {
+                    let _ = response_tx.send(Outcome::Refused(refused));
+                    return None;
+                }
                 match admission {
                     Ok(Admitted::Yes) => {}
                     Ok(Admitted::Missing) => {
@@ -849,6 +869,10 @@ impl ActorState {
                 // `apart`: a wake-up of this node's own, of an actor nobody holds
                 // (ADR 0041, amendment of 2026-11-22); any other is acquired here.
                 let ownership = self.ensure_owner_with(None, apart).await;
+                if let Some(refused) = self.job_admission(&req) {
+                    let _ = response_tx.send(Outcome::Refused(refused));
+                    return None;
+                }
                 match ownership {
                     // Asked again after the wait for ownership (a takeover's restore
                     // can be long): whoever sent it may have gone meanwhile.
@@ -1322,11 +1346,15 @@ impl ActorState {
         crate::traces::inject_current(&mut req);
         self.chain = chain;
         // Again, as `abandoned` was just now: the acquisition can be long.
-        if let Some(refused) = too_late(&req) {
+        if let Some(refused) = self.job_admission(&req).or_else(|| too_late(&req)) {
             let _ = response_tx.send(Outcome::Refused(refused));
             return None;
         }
         if let Err(e) = self.ensure_ready().await {
+            if let Some(refused) = self.job_admission(&req) {
+                let _ = response_tx.send(Outcome::Refused(refused));
+                return None;
+            }
             // A newer deploy or an interrupted activation is temporary:
             // retry (503), rather than reporting an actor error.
             let outcome = if std::mem::take(&mut self.behind_deploy) {
@@ -1344,7 +1372,7 @@ impl ActorState {
         self.install_call_context().await;
         self.stamp_incarnation(&mut req);
         // And last, just before the guest: so can an activation be.
-        let late = too_late(&req);
+        let late = self.job_admission(&req).or_else(|| too_late(&req));
         if late.is_some() || self.abandoned(&response_tx) {
             // `ensure_ready` may have run `on-init`: finished like any
             // event, so that its writes are replicated. Boxed: rarely taken.
@@ -1354,6 +1382,7 @@ impl ActorState {
             }
             return None;
         }
+        let admission = self.job_guard(&req);
         let Some(live) = self.live.as_mut() else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
@@ -1382,6 +1411,13 @@ impl ActorState {
         // learns why from what this returns (#814).
         let mut answered = false;
         let outcome = async {
+            // `limit` may first wait for a batched replica's mutex. The
+            // selected version must still hold when it polls the guest.
+            if let Some(refused) = admission.and_then(|check| check.refusal()) {
+                let _ = response_tx.send(Outcome::Refused(refused));
+                answered = true;
+                return Ok(());
+            }
             let req = live
                 .store
                 .data_mut()

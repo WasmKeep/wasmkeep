@@ -216,8 +216,19 @@ impl ActorService {
             .cluster
             .as_ref()
             .and_then(|cluster| cluster.placed_mark(&req, signed_body.as_ref()));
+        let dispatch = if internal {
+            match crate::cluster::JobDispatch::read(req.headers(), &self.inner.tenant) {
+                Ok(dispatch) => dispatch,
+                Err(()) => return crate::cluster::hop_refusal(req.headers()),
+            }
+        } else {
+            None
+        };
         req.headers_mut().remove(crate::cluster::APP);
         if !read(&self.inner.classes).contains_key(class) {
+            if dispatch.is_some() {
+                return crate::cluster::job_not_sent();
+            }
             // A placed wake-up for a class this node does not serve yet (a
             // deploy adding it is still on its way here): the sender, which
             // serves it, runs it (review item 1).
@@ -501,6 +512,9 @@ impl ActorService {
             |never: std::convert::Infallible| -> wasmtime_wasi_http::Error { match never {} },
         );
         let mut req = Request::from_parts(parts, body);
+        if let Some(dispatch) = dispatch {
+            req.extensions_mut().insert(dispatch);
+        }
         if let Some(cluster) = &self.inner.cluster {
             req.extensions_mut().insert(cluster.start_by(&signed));
         }
@@ -1013,6 +1027,9 @@ impl ActorService {
             }
             Ok(Outcome::Refused(refused)) => {
                 self.inner.not_now(&address, &refused, "request");
+                if refused.job_unsent {
+                    return Ok(crate::cluster::job_not_sent());
+                }
                 if let Some(left) = refused.after {
                     return Ok(super::restore_wait::waiting_response(left, hop));
                 }

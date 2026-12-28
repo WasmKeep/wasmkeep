@@ -37,6 +37,7 @@ mod forwarding;
 mod handoff;
 mod hello;
 pub(crate) mod identity;
+mod job_dispatch;
 mod lease_hold;
 mod lease_removal_task;
 mod node_lease_task;
@@ -46,6 +47,7 @@ pub(crate) mod pool_claims;
 mod process;
 pub(crate) mod removing;
 pub(crate) mod sealing;
+pub(crate) use job_dispatch::{JOB_DISPATCH, JobDispatch, is_job_not_sent, job_not_sent};
 mod signing;
 mod view;
 pub(crate) mod witness;
@@ -144,7 +146,7 @@ pub(crate) const APP: &str = "x-wasmkeep-app";
 /// the request (a call, or a WebSocket's open): the signature, the
 /// sender's proof (ADR 0038), the caller and chain it vouches for, and a
 /// hand-off's upgrade mark.
-pub(crate) const HOP_PROOFS: [&str; 8] = [
+pub(crate) const HOP_PROOFS: [&str; 9] = [
     INTERNAL,
     SENDER,
     CALLER,
@@ -153,6 +155,7 @@ pub(crate) const HOP_PROOFS: [&str; 8] = [
     CHAIN,
     UPGRADE_MARK,
     PLACED,
+    JOB_DISPATCH,
 ];
 /// The app name of nodes given classes on the command line (`serve
 /// --actor`, `dev`): with their tenant, `default`, the implicit app
@@ -995,6 +998,8 @@ pub(crate) struct Peer {
     /// It has moves by load on (heartbeat line 11, `load-moves`, ADR 0057,
     /// section 10).
     pub(crate) can_load_moves: bool,
+    /// It understands scheduled attempt admission (heartbeat `jobs`).
+    pub(crate) can_run_jobs: bool,
     /// Until when (this node's clock, ms) its heartbeat may be believed:
     /// the horizon after it was written.
     pub(crate) believed_until_ms: u64,
@@ -1104,6 +1109,7 @@ impl Peer {
             instance: node.instance.clone(),
             can_place: node.can_place,
             can_load_moves: node.can_load_moves,
+            can_run_jobs: node.can_run_jobs,
             believed_until_ms: node.written_at_ms.saturating_add(horizon_ms),
             pool_claims: node.pool_claims.clone(),
             traces: node.can_trace,
@@ -2518,8 +2524,28 @@ impl Cluster {
         );
         *req.uri_mut() = uri.parse().map_err(|e| format!("bad address: {e}"))?;
         let secret = self.secret().await?.to_owned();
+        let dispatch = req.extensions().get::<JobDispatch>().cloned();
+        if dispatch.is_some()
+            && !self
+                .peers
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(owner)
+                .is_some_and(|p| p.can_run_jobs)
+        {
+            return Err(CallFailure::Other(wasmkeep_sdk::jobs::JOB_NOT_SENT.into()));
+        }
         let method = req.method().clone();
         let headers = req.headers_mut();
+        headers.remove(JOB_DISPATCH);
+        if let Some(dispatch) = dispatch {
+            headers.insert(
+                JOB_DISPATCH,
+                dispatch
+                    .header()
+                    .map_err(|_| wasmkeep_sdk::jobs::JOB_NOT_SENT.to_owned())?,
+            );
+        }
         headers.insert(FORWARDED, hyper::header::HeaderValue::from_static("1"));
         // Signed below with the rest (ADR 0022).
         headers.insert(APP, self.app_header()?);
@@ -2801,6 +2827,7 @@ impl Cluster {
             instance: None,
             can_place: false,
             can_load_moves: false,
+            can_run_jobs: false,
             believed_until_ms: u64::MAX,
             renewed: true,
             pool_claims: std::collections::BTreeMap::new(),

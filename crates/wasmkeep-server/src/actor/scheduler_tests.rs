@@ -806,3 +806,6 @@ async fn repeat_a_partial_apply_after_restart_and_list_a_full_version() {
     assert_eq!(rows[1]["active"], run["job"]["active"]);
     svc.shutdown(Duration::from_secs(3)).await;
 }
+
+#[path = "scheduler_admission_tests.rs"]
+mod admission;
