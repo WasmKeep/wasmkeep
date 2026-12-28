@@ -940,7 +940,22 @@ async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) 
         let key = object_store::path::Path::from(format!("{history}/{key}"));
         duo.shared.put(&key, "x".into()).await.unwrap();
     };
-    futures_util::StreamExt::for_each_concurrent(futures_util::stream::iter(keys), 128, put).await;
+    // Populate history without flooding the same S3 server that renews
+    // these live nodes' three-second leases. This tests restore, not load.
+    futures_util::StreamExt::for_each_concurrent(futures_util::stream::iter(keys), 8, put).await;
+    let ready = tokio::time::timeout(
+        Duration::from_secs(3),
+        get_raw(duo.b.addr, "/_wasmkeep/ready"),
+    )
+    .await
+    .expect("survivor readiness did not answer after history setup");
+    assert_eq!(
+        ready.0,
+        200,
+        "history setup left the survivor unready: {}; {}",
+        ready.1,
+        history_takeover_state(&duo).await
+    );
     let before = log.len();
     duo.kill_a().await;
     let started = std::time::Instant::now();
@@ -951,7 +966,12 @@ async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) 
             break;
         }
         assert_eq!(r.status, 503, "{}", r.body);
-        assert!(started.elapsed() < Duration::from_secs(20), "never taken");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "never taken; last response: {}; {}",
+            r.body,
+            history_takeover_state(&duo).await
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // Of this history alone: a node lists the heartbeats and more meanwhile.
@@ -975,6 +995,35 @@ async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) 
         listings > 5,
         "{listings} listings of the history: not in parts"
     );
+}
+
+/// Bounded evidence for a failed fixture or takeover, before cleanup
+/// removes the bucket state. Successful runs need no extra polling.
+async fn history_takeover_state(duo: &Duo) -> String {
+    let evidence = async {
+        let (ready, owner, metrics) = tokio::join!(
+            get_raw(duo.b.addr, "/_wasmkeep/ready"),
+            lease_holder_of(&duo.shared, "t", "early"),
+            get_raw(duo.metrics, "/metrics"),
+        );
+        let metrics: Vec<_> = metrics
+            .1
+            .lines()
+            .filter(|line| {
+                line.starts_with("wasmkeep_node_lease_failures_total")
+                    || line.starts_with("wasmkeep_restore_failures_total")
+                    || line.starts_with("wasmkeep_restore_part_seconds_sum")
+                    || line.starts_with("wasmkeep_takeover_seconds_count")
+            })
+            .collect();
+        format!(
+            "readiness {ready:?}; owner {owner:?}; {}",
+            metrics.join("; ")
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(3), evidence)
+        .await
+        .unwrap_or_else(|_| "takeover diagnostics timed out".into())
 }
 
 /// Objects written again under their keys since they were read early: the
