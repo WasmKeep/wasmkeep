@@ -1,0 +1,18 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+0,back,ab,PASS,2,0,0,0,0,0
+1,gone,bc,VOID: no actor that lost both was being written to,3,2,45,7955,1440,28
+2,late,ca,PASS,4,4,95,4518,1702,64
+3,gone,ba,PASS,3,3,84,3845,1842,51
+4,late,cb,PASS,4,4,58,3080,1240,46
+5,back,ac,PASS,4,0,0,0,0,0
+6,late,ab,PASS,3,3,26,2927,520,26
+7,back,bc,PASS,2,0,0,0,0,0
+8,gone,ca,VOID: no actor that lost both was being written to,3,3,72,15311,1282,56
+9,back,ba,PASS,7,0,0,0,0,0
+10,gone,cb,VOID: no actor that lost both was being written to,5,5,115,4232,1186,95
+11,late,ac,PASS,4,4,118,3640,1839,68
+25,gone,bc,PASS,4,4,114,15379,1840,73
+32,gone,ca,PASS,6,6,176,4800,1879,97
+34,gone,cb,PASS,5,5,115,4302,1754,83
+totals: both 59, lost 1018, actors_that_lost 43, numbers_given_twice 687, waited_with_one 0, acknowledged 56685
+RESULT PASS: valid rounds {'back': 4, 'late': 4, 'gone': 4}, 8 of them lost an acknowledged write
