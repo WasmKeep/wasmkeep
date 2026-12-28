@@ -36,3 +36,7 @@
 - The guide for [three nodes behind one DNS name with Caddy](../deploy/front-door.md#dns-round-robin-with-caddy)
   said that each node gets a certificate of its own. That can fail, at the first one or weeks later at the
   renewal. It says now what the three need: one shared place, the DNS challenge, or a certificate you bring.
+
+- A test that runs [once for each death](../build/testing.md) failed now and then with "does not save the
+  same each time it runs" where two actors worked at once and saved in another order. Each actor's saves
+  are now counted by themselves.

@@ -140,7 +140,7 @@ const TRIES: u32 = 3;
 
 /// A test that is run once for each death that can come.
 struct Cases {
-    /// The actors of the writes that the first run saved, in order; `None` during it.
+    /// The actors of the writes that the first run saved, in its order; `None` during it.
     saves: Option<Vec<String>>,
     /// Whether a second run saved the same.
     counted: bool,
@@ -456,7 +456,7 @@ impl Kit {
             let saves: Vec<String> = saves.iter().map(|key| self.actor_of(key)).collect();
             match &cases.saves {
                 None => cases.saves = Some(saves),
-                Some(first) if *first == saves => cases.counted = true,
+                Some(first) if alike(first, &saves) => cases.counted = true,
                 Some(first) => {
                     let first = first.join(", ");
                     wrong = Some(format!(
@@ -525,13 +525,14 @@ impl Kit {
         cases.stalls = self.heard.stalls.load(Ordering::Relaxed);
         let mut said = json!({"number": cases.number, "of": total, "again": again});
         if let Some((save, at)) = cases.death() {
-            let actor = cases.saves.as_ref().and_then(|saves| saves.get(save));
+            let saves = cases.saves.as_deref().unwrap_or_default();
+            let (actor, before) = of_its_actor(saves, save);
             said["at"] = at.as_str().into();
             said["save"] = (save + 1).into();
-            said["actor"] = actor.cloned().into();
+            said["actor"] = actor.into();
             self.bucket.trap(Some(Trap {
-                folder: self.histories(),
-                skip: save as u64,
+                folder: format!("{}{actor}/", self.histories()),
+                skip: before,
                 landed: at == At::AfterSave,
             }));
             self.armed = Some(Death {
@@ -647,6 +648,27 @@ impl Kit {
         self.target.send_replace(Some(addr));
         Ok(())
     }
+}
+
+/// Whether two runs saved the same: each actor as often. Two actors at work at once save in
+/// no order that a test could promise.
+fn alike(first: &[String], second: &[String]) -> bool {
+    let sorted = |saves: &[String]| {
+        let mut saves = saves.to_vec();
+        saves.sort_unstable();
+        saves
+    };
+    sorted(first) == sorted(second)
+}
+
+/// The actor of this save, and how many it had before. A node dies at a save counted
+/// among its actor's own, which other actors do not move.
+fn of_its_actor(saves: &[String], save: usize) -> (&str, u64) {
+    let Some(actor) = saves.get(save) else {
+        return ("", save as u64);
+    };
+    let before = saves[..save].iter().filter(|other| *other == actor).count();
+    (actor, before as u64)
 }
 
 impl Cases {
@@ -945,4 +967,38 @@ async fn proxy(target: watch::Receiver<Option<SocketAddr>>) -> anyhow::Result<St
         }
     });
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two actors that work at once save in one order and in the other. Each save has
+    /// its deaths all the same, and none has them twice.
+    #[test]
+    fn saves_of_two_actors_at_once_are_alike_in_any_order() {
+        let saves = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let first = saves(&["orders/one", "orders/one", "app/main", "orders/one"]);
+        assert!(alike(
+            &first,
+            &saves(&["orders/one", "app/main", "orders/one", "orders/one"])
+        ));
+        for other in [
+            &["orders/one", "orders/one", "orders/one", "orders/one"][..],
+            &["orders/one", "app/main", "orders/one"],
+            &["orders/one", "app/main", "app/main", "orders/one"],
+        ] {
+            assert!(!alike(&first, &saves(other)), "{other:?}");
+        }
+        let places: Vec<_> = (0..first.len()).map(|n| of_its_actor(&first, n)).collect();
+        assert_eq!(
+            places,
+            [
+                ("orders/one", 0),
+                ("orders/one", 1),
+                ("app/main", 0),
+                ("orders/one", 2)
+            ]
+        );
+    }
 }
