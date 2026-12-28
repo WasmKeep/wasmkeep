@@ -243,6 +243,68 @@ fn answered<T>(result: &Result<T>) -> bool {
     )
 }
 
+/// The deletes of `locations`, which `delete` sends; `ended` is told once whether each that
+/// was sent had a definite answer, as `answered` says: when the stream has ended, or when
+/// it is dropped. Whoever deletes one key drops it at a refusal, which is an answer. With
+/// more keys to come, or sent and not heard of, it is not known how those end.
+pub(crate) fn heard_out(
+    locations: BoxStream<'static, Result<Path>>,
+    delete: impl FnOnce(BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>>,
+    answered: fn(&Result<Path>) -> bool,
+    ended: impl FnOnce(bool) + Send + 'static,
+) -> BoxStream<'static, Result<Path>> {
+    struct Heard<F: FnOnce(bool)> {
+        /// One more until the last key was taken.
+        sent: Arc<std::sync::atomic::AtomicUsize>,
+        heard: usize,
+        all_answered: bool,
+        ended: Option<F>,
+    }
+    impl<F: FnOnce(bool)> Drop for Heard<F> {
+        fn drop(&mut self) {
+            let sent = self.sent.load(std::sync::atomic::Ordering::Acquire);
+            if let Some(ended) = self.ended.take() {
+                ended(self.all_answered && self.heard >= sent);
+            }
+        }
+    }
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let heard = Heard {
+        sent: Arc::clone(&sent),
+        heard: 0,
+        all_answered: true,
+        ended: Some(ended),
+    };
+    let last = Arc::clone(&sent);
+    let keys = locations.inspect(move |key| {
+        if key.is_ok() {
+            sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    });
+    let taken = futures_util::stream::once(async move {
+        last.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        None
+    });
+    let keys = keys.map(Some).chain(taken);
+    let keys = keys.filter_map(std::future::ready);
+    futures_util::stream::unfold(
+        (delete(keys.boxed()), heard),
+        move |(mut deletes, mut heard)| async move {
+            let Some(item) = deletes.next().await else {
+                // One answer may be for many keys.
+                if let Some(ended) = heard.ended.take() {
+                    ended(heard.all_answered);
+                }
+                return None;
+            };
+            heard.heard += 1;
+            heard.all_answered &= answered(&item);
+            Some((item, (deletes, heard)))
+        },
+    )
+    .boxed()
+}
+
 /// `store`, with every mutating call recorded in `settle`.
 pub fn tracked(store: Arc<dyn ObjectStore>, settle: Arc<Settle>) -> Arc<dyn ObjectStore> {
     Arc::new(Tracked {
@@ -310,27 +372,10 @@ impl ObjectStore for Tracked {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        // One attempt for the whole stream: answered only if it ends with
-        // every deletion answered; unanswered if dropped before its end.
+        // One attempt for the whole stream.
         let attempt = self.settle.begin();
-        futures_util::stream::unfold(
-            (self.inner.delete_stream(locations), Some(attempt)),
-            |(mut inner, mut attempt)| async move {
-                let Some(item) = inner.next().await else {
-                    if let Some(a) = attempt.take() {
-                        a.answered(true);
-                    }
-                    return None;
-                };
-                if !answered(&item)
-                    && let Some(a) = attempt.take()
-                {
-                    a.answered(false);
-                }
-                Some((item, (inner, attempt)))
-            },
-        )
-        .boxed()
+        let delete = |keys| self.inner.delete_stream(keys);
+        heard_out(locations, delete, answered, |known| attempt.answered(known))
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
