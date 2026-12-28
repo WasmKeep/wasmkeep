@@ -51,6 +51,7 @@ async fn start_app(
     let done = tokio::spawn(serve_with_cluster(
         std::future::ready(Ok(public)),
         Some(port),
+        Edge::default(),
         app,
         async {
             let _ = stopped.await;

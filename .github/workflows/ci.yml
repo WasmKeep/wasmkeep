@@ -876,7 +876,7 @@ jobs:
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
             crates/wasmkeep-server/tests/cluster crates/wasmkeep-cluster/tests/s3.rs \
             crates/wasmkeep-cli/tests/{failover,cluster_tls,cluster_status,deploy_config,cluster_diagnose}.rs \
-            crates/wasmkeep-cli/tests/{actor_list,state_keys,sealed_readers,sealed_backup,serve_project}.rs
+            crates/wasmkeep-cli/tests/{actor_list,state_keys,sealed_readers,sealed_backup,serve_project,https}.rs
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: S3 suites and the backup-restore drill
         run: ./scripts/s3-suites.sh

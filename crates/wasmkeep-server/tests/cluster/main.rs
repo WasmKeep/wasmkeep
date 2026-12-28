@@ -151,6 +151,8 @@ mod front_sockets;
 mod generation_floor;
 #[path = "golden_trace.rs"]
 mod golden_trace;
+#[path = "https.rs"]
+mod https;
 #[path = "idle_pass.rs"]
 mod idle_pass;
 #[path = "incarnations.rs"]

@@ -14,6 +14,7 @@ never wasmkeep-cli::soak three_nodes_against_a_real_bucket by hand (bench/soak.s
 never wasmkeep-server::cluster room_versions::* the nightly builds the released classes (scripts/released-room.sh)
 never wasmkeep-server::cluster_over_tls suite::room_versions::* the same, in `cluster` alone
 never wasmkeep-server::cluster_over_tls suite::saved_langs::* runs in `cluster`: a language's SDK does not see how nodes talk
+never wasmkeep-server::cluster_over_tls suite::https::scheme_* runs in `cluster`: a language's SDK does not see how nodes talk
 never wasmkeep-server::cluster_over_tls suite::blobs::the_*_sdk_keeps_files* runs in `cluster`: a language's SDK does not see how nodes talk
 never wasmkeep-server::cluster_over_tls suite::*::s3_* runs in `cluster`: it talks to the bucket, not to a node
 

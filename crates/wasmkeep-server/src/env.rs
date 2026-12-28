@@ -159,6 +159,20 @@ pub fn check_connection_file(
     Err(format!("{shown}: {who}; it can hold a password: {fix}"))
 }
 
+/// Refuses a private key's file (`--tls-key`) that is not private, by the same rule.
+///
+/// # Errors
+/// The file is not private: who can open it, and how to fix it.
+pub(crate) fn check_key_file(file: &std::fs::File, path: &Path) -> Result<(), String> {
+    match open_file(file, path, false)? {
+        None => Ok(()),
+        Some((who, fix)) => Err(format!(
+            "{}: {who}; it holds a private key: {fix}",
+            path.display()
+        )),
+    }
+}
+
 /// A warning if a file of bucket credentials (`--to-env`, `--from-env`) is
 /// not private, by the same rule; it is read all the same.
 ///
