@@ -729,8 +729,10 @@ that way.
 
 Watch `status="error"`; the other two are part of normal operation. A
 listing counts once per call, however many pages it took: S3 and R2 return
-1,000 keys a page, so a restore of an actor with 10,000 objects in the
-bucket counts 2 `list` requests here but bills about 22.
+1,000 keys a page, so a cleanup pass over an actor with 10,000 objects in
+the bucket counts 1 `list` request here but bills about 10. A restore of
+that actor lists it in parts of a page each, side by side, and counts each
+of them: 11, and bills 11.
 
 `wasmkeep_bucket_request_seconds` times the same calls. Read it by
 operation: slow `put` (the node's lease and segment writes) and slow `get`

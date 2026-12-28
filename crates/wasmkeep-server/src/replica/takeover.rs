@@ -48,7 +48,7 @@ struct Calls<'a> {
 
 impl TailCalls for Calls<'_> {
     async fn listing(&mut self) -> Result<Listing, String> {
-        let listed = list_listed(&self.store, &self.prefix, Some(READ_IDLE))
+        let listed = restore::list_to_restore(&self.store, &self.prefix)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Listing::from_keys(listed.iter().map(|(k, _)| k.as_str())))

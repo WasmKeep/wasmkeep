@@ -1,6 +1,7 @@
 //! The one reader and the one lister of the replica: every GET of a whole
 //! object and every listing of a prefix that `replica/` makes goes
-//! through [`read`] and [`list`].
+//! through [`read`] and [`list`] or its two kin, [`list_history`] and
+//! [`list_after`].
 //!
 //! Their callers do not agree on what a failure means, so the loops are
 //! here and the rules are the caller's:
@@ -243,9 +244,11 @@ pub(super) struct ListLimits {
     pub(super) log: bool,
 }
 
-/// The objects under `prefix`, each with its key relative to the prefix
-/// and the metadata the listing gave (its exact location, size, ETag and
-/// last-modified time), in the order the bucket listed them. An empty
+/// An object listed: its key relative to the prefix listed, and the metadata the
+/// listing gave (its exact location, size, ETag and last-modified time).
+pub(super) type Listed = (String, ObjectMeta);
+
+/// The objects under `prefix`, in the order the bucket listed them. An empty
 /// prefix lists the whole bucket.
 ///
 /// A long listing is slow but is never cut while keys keep coming; one
@@ -254,23 +257,138 @@ pub(super) async fn list(
     store: &dyn ObjectStore,
     prefix: &str,
     limits: ListLimits,
-) -> Result<Vec<(String, ObjectMeta)>, ListError> {
-    let base = StorePath::from(prefix.trim_end_matches('/'));
-    // Listed locations come back in the store's encoding, where a `%` in a
-    // segment (as in an escaped actor name) is escaped again: compare with
-    // the prefix in that same encoding, not with the raw string.
-    let encoded = if base.as_ref().is_empty() {
-        String::new()
-    } else {
-        format!("{}/", base.as_ref())
+) -> Result<Vec<Listed>, ListError> {
+    let under = Under::new(prefix);
+    part(store, &under, None, limits, |_| false).await
+}
+
+/// [`list`], of the keys after `after` only, which is relative to `prefix`.
+pub(super) async fn list_after(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    after: &str,
+    limits: ListLimits,
+) -> Result<Vec<Listed>, ListError> {
+    let under = Under::new(prefix);
+    let after = under.location(after).map_err(ListError::Refused)?;
+    part(store, &under, Some(&after), limits, |_| false).await
+}
+
+/// Ranges that all listings of this process ask for at once, beside the one that each
+/// may always ask for: so one alone is as quick as it can be, and a hundred together
+/// are never slower than page after page.
+const BESIDE: usize = 64;
+static LANES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BESIDE);
+
+/// [`list`], of an actor's history, a long one in ranges side by side
+/// ([`wasmkeep_cluster::listing`]): every key under `prefix`, as the serial listing
+/// gives them, and in the same order. A bucket that lists in no order is listed
+/// serially.
+pub(super) async fn list_history(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    limits: ListLimits,
+) -> Result<Vec<Listed>, ListError> {
+    use wasmkeep_cluster::listing::{MOST, PAGE, STEP, rest};
+    let under = Under::new(prefix);
+    let mut ranges = None;
+    let mut objects = part(store, &under, None, limits, |listed| {
+        if listed.len() % PAGE != 0 {
+            return false;
+        }
+        let keys: Vec<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
+        ranges = rest(&keys, STEP, MOST);
+        ranges.is_some()
+    })
+    .await?;
+    // `None` too when another attempt of that listing ended without them.
+    let Some(ranges) = ranges else {
+        return Ok(objects);
     };
+    let mut left = ranges.iter();
+    let mut asked = futures_util::stream::FuturesOrdered::new();
+    let mut done = 0;
+    let mut lanes = Vec::new();
+    loop {
+        while done + asked.len() < ranges.len() {
+            if !asked.is_empty() && lanes.len() < asked.len() {
+                match LANES.try_acquire() {
+                    Ok(lane) => lanes.push(lane),
+                    Err(_) => break,
+                }
+            }
+            let Some(range) = left.next() else { break };
+            let under = &under;
+            asked.push_back(async move {
+                let after = under.location(&range.after).map_err(ListError::Refused)?;
+                let past = |listed: &[Listed]| listed.last().is_some_and(|(k, _)| range.is_past(k));
+                let mut listed = part(store, under, Some(&after), limits, past).await?;
+                if past(&listed) {
+                    listed.pop();
+                }
+                Ok(listed)
+            });
+        }
+        let Some(listed) = asked.next().await else {
+            break;
+        };
+        objects.extend(listed?);
+        done += 1;
+        lanes.truncate(asked.len());
+    }
+    // A range ends at the first key past it, which is right in this order alone.
+    if objects.is_sorted_by(|(a, _), (b, _)| a < b) {
+        return Ok(objects);
+    }
+    list(store, prefix, limits).await
+}
+
+/// A prefix, as a store takes it and as it gives it back.
+struct Under {
+    base: StorePath,
+    encoded: String,
+}
+
+impl Under {
+    fn new(prefix: &str) -> Self {
+        let base = StorePath::from(prefix.trim_end_matches('/'));
+        // Listed locations come back in the store's encoding, where a `%` in a
+        // segment (as in an escaped actor name) is escaped again: compare with
+        // the prefix in that same encoding, not with the raw string.
+        let encoded = if base.as_ref().is_empty() {
+            String::new()
+        } else {
+            format!("{}/", base.as_ref())
+        };
+        Self { base, encoded }
+    }
+
+    /// Where `key`, relative to the prefix and in the store's encoding, lies.
+    fn location(&self, key: &str) -> object_store::Result<StorePath> {
+        Ok(StorePath::parse(format!("{}{key}", self.encoded))?)
+    }
+}
+
+/// The objects under a prefix, after `after` if there is one, up to and with the one
+/// after which `enough` says so, given all listed until then.
+async fn part(
+    store: &dyn ObjectStore,
+    under: &Under,
+    after: Option<&StorePath>,
+    limits: ListLimits,
+    mut enough: impl FnMut(&[Listed]) -> bool,
+) -> Result<Vec<Listed>, ListError> {
+    let prefix = under.base.as_ref();
     let attempts = if limits.idle.is_some() {
         READ_ATTEMPTS
     } else {
         1
     };
     'attempts: for _ in 0..attempts {
-        let mut listing = store.list(Some(&base));
+        let mut listing = match after {
+            None => store.list(Some(&under.base)),
+            Some(after) => store.list_with_offset(Some(&under.base), after),
+        };
         let mut objects = Vec::new();
         let mut count = 0usize;
         loop {
@@ -294,8 +412,11 @@ pub(super) async fn list(
                     {
                         return Err(ListError::Over(max));
                     }
-                    if let Some(key) = meta.location.as_ref().strip_prefix(encoded.as_str()) {
+                    if let Some(key) = meta.location.as_ref().strip_prefix(under.encoded.as_str()) {
                         objects.push((key.to_owned(), meta));
+                        if enough(&objects) {
+                            return Ok(objects);
+                        }
                     }
                 }
                 Some(Err(e)) => return Err(ListError::Refused(e)),

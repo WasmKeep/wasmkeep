@@ -66,6 +66,7 @@ pub mod incarnation;
 pub mod lease;
 pub mod lease_removal;
 pub mod legacy_layout;
+pub mod listing;
 pub mod local_heads;
 pub mod membership;
 pub mod node_lease;
