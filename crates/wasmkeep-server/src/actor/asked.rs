@@ -358,6 +358,7 @@ mod tests {
                 timeout_seconds: 1,
             },
         );
+        manifest.job_continuity.insert("nightly".into(), 1);
         let mut config = ActorConfig::new(dir);
         config.no_alarms = true;
         config.access.set("worker", crate::Access::Internal);
@@ -417,6 +418,8 @@ mod tests {
             let mut config =
                 crate::ClusterConfig::over_one_client(id, "http://127.0.0.1:9", Arc::clone(&store));
             config.sealing.on = false;
+            config.heartbeat = Duration::from_millis(100);
+            config.lease = crate::LeaseConfig::new(4_000, 200, 200, 100).unwrap();
             Cluster::new(&config, &root).unwrap()
         };
         let (front, worker) = (cluster("front-only"), cluster("job-worker"));
@@ -461,6 +464,14 @@ mod tests {
             )))
         );
         assert!(unsupported.inner.mailboxes.addresses().is_empty());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            worker.identity().await.unwrap();
+            while worker.not_ready().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the supported worker became ready");
         answer(&supported.inner, &worker, &key).await.unwrap();
         let claimed = store
             .get(&claim.into())

@@ -504,6 +504,48 @@ fn fast_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
     Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
 }
 
+/// A live lease is not enough to take a command's one shared claim: the
+/// app's tombstone check must have passed too. Hold that barrier explicitly,
+/// without depending on how quickly the startup tasks happen to run.
+#[tokio::test]
+async fn an_unready_node_leaves_command_claims_for_ready_nodes() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let (a, b) = (fast_node("a", &store), fast_node("b", &store));
+    let (first, second) = tokio::join!(a.identity(), b.identity());
+    first.unwrap();
+    second.unwrap();
+    wait_lease_valid(&a).await;
+    wait_lease_valid(&b).await;
+    assert_eq!(a.not_ready(), None);
+    assert_eq!(b.not_ready(), None);
+
+    a.expect_app_check();
+    let why = "this node has not yet checked whether its app was deleted";
+    assert_eq!(a.not_ready(), Some(why));
+    let root = StateRoot::new("", "t", "default");
+    let key = crate::asks::key(&root, &wasmkeep_cluster::control::new_ordered_request_id());
+    assert_eq!(a.claim_ask(&key).await, Err(why.to_owned()));
+    let claimed = StorePath::from(crate::asks::claim_key(&key));
+    assert!(matches!(
+        store.head(&claimed).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert!(b.claim_ask(&key).await.unwrap());
+    let body = store.get(&claimed).await.unwrap().bytes().await.unwrap();
+    assert_eq!(&body[..], b"b\n");
+
+    // A separate request can wait for this same node to become ready.
+    let key = crate::asks::key(&root, &wasmkeep_cluster::control::new_ordered_request_id());
+    assert_eq!(a.claim_ask(&key).await, Err(why.to_owned()));
+    a.app_checked();
+    assert_eq!(a.not_ready(), None);
+    assert!(a.claim_ask(&key).await.unwrap());
+    assert!(
+        !b.claim_ask(&key).await.unwrap(),
+        "one node alone claims it"
+    );
+}
+
 /// A [`fast_node`] whose lease outlasts a stalled runtime, for every test that
 /// holds an actor and is not about lease timing: across several uploads, a
 /// restore's listings, or two writes of its record. With `fast_node`'s 1 s lease
