@@ -108,6 +108,31 @@ Pruning uses the bucket stamps in the listing. It needs no read of the bodies.
 Plain write permission can allow replacement. Enforce the create condition
 in the bucket policy if supported. See [operator history](../security.md#operator-history).
 
+## Connection choice
+
+Nodes and commands prefer quick connections for small requests to the
+cluster bucket. By default a node measures up to 32 HTTP/1 connections and a command up to eight
+called lanes. If all are busy, the request goes straight to the shared
+client. This overflow has no limit on simultaneous requests. No request
+waits for a lane. The usual request timeout applies.
+
+Uploads and byte ranges over 64 KiB, multipart parts and actor snapshots
+use the shared client from the start. A download of unknown size can
+hold a lane until the body ends or the caller drops it.
+
+After several slow answers compared with a fast peer, the client
+closes an idle connection. It waits at least 30 s before closing
+another for speed. There are no extra requests. When all connections
+are slow it keeps them. An explicit idle limit leaves at least one
+place for overflow. With fewer than three idle places or with HTTP/2
+enabled, all requests use the usual pool.
+
+If this hurts your workload, set `WASMKEEP_BUCKET_PREFER_FAST=0` in the
+environment of the command or restart the node with it set. Unset it
+to turn the preference back on. This leaves an app's own S3 connection
+alone. See [bucket metrics](../monitoring.md#bucket-requests) and
+[how a connection is chosen](../adr/0061-bucket-connections.md).
+
 ## Running `cluster diagnose`
 
 Run it from a node, or any machine with the nodes' `AWS_*` settings

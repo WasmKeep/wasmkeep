@@ -7,6 +7,7 @@ mod actor_groups;
 pub mod app_files;
 pub mod backup;
 pub mod blob_links;
+mod bucket_http;
 pub mod changes;
 pub mod feed;
 pub mod test_kit;
@@ -22,35 +23,26 @@ pub fn parse_app(s: &str) -> Result<(String, String), String> {
     Ok((tenant.to_owned(), app.to_owned()))
 }
 
+/// One transport policy for all the cluster clients built from the environment.
+/// On a node, record each HTTP attempt, even one hidden by a successful retry.
+fn bucket_builder(
+    bucket: &str,
+    attempts: Option<&std::sync::Arc<wasmkeep_server::settle::Settle>>,
+) -> object_store::aws::AmazonS3Builder {
+    bucket_http::Connector::new(attempts.cloned())
+        .for_stores(object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket))
+}
+
 /// Opens a bucket without migration checks, for status and archive commands.
 pub fn open_bucket_unchecked(
     url: &str,
 ) -> anyhow::Result<(std::sync::Arc<dyn object_store::ObjectStore>, String)> {
     let (bucket, prefix) = parse_bucket(url)?;
-    let store = object_store::aws::AmazonS3Builder::from_env()
-        .with_bucket_name(bucket)
+    let store = bucket_builder(bucket, None)
         .build()
         .with_context(|| format!("opening bucket {url}"))?;
     let store: std::sync::Arc<dyn object_store::ObjectStore> = std::sync::Arc::new(store);
     Ok((store, prefix.to_owned()))
-}
-
-/// Every HTTP attempt of a store, recorded in a [`wasmkeep_server::settle::Settle`]:
-/// the store's own retries can hide an attempt without an answer behind a
-/// call that succeeds.
-#[derive(Debug)]
-pub(crate) struct Observed(pub(crate) std::sync::Arc<wasmkeep_server::settle::Settle>);
-impl object_store::client::HttpConnector for Observed {
-    fn connect(
-        &self,
-        options: &object_store::ClientOptions,
-    ) -> object_store::Result<object_store::client::HttpClient> {
-        let inner = object_store::client::ReqwestConnector::default().connect(options)?;
-        Ok(wasmkeep_server::settle::observe(
-            inner,
-            std::sync::Arc::clone(&self.0),
-        ))
-    }
 }
 
 /// A node's bucket: both its clients, every HTTP attempt of either recorded.
@@ -73,15 +65,11 @@ pub struct WatchedBucket {
 pub fn open_bucket_watched(url: &str) -> anyhow::Result<WatchedBucket> {
     let (bucket, prefix) = parse_bucket(url)?;
     let attempts = wasmkeep_server::settle::Settle::new();
-    let client = || {
-        object_store::aws::AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .with_http_connector(Observed(std::sync::Arc::clone(&attempts)))
-    };
+    let builder = bucket_builder(bucket, Some(&attempts));
     let opening = || format!("opening bucket {url}");
-    let store = std::sync::Arc::new(client().build().with_context(opening)?);
-    let once = once_store_of(client()).with_context(opening)?;
-    let files = file_requests_of(client).with_context(opening)?;
+    let store = std::sync::Arc::new(builder.clone().build().with_context(opening)?);
+    let once = once_store_of(builder.clone()).with_context(opening)?;
+    let files = file_requests_of(builder).with_context(opening)?;
     Ok(WatchedBucket {
         store,
         once,
@@ -91,19 +79,17 @@ pub fn open_bucket_watched(url: &str) -> anyhow::Result<WatchedBucket> {
     })
 }
 
-/// The clients for the deletes and large writes of files, each made of `client`, whose
-/// HTTP attempts are watched. A single DELETE takes a condition; the bulk request does not
-/// everywhere.
+/// Use a single DELETE for files. Some stores ignore conditions on bulk deletes.
 fn file_requests_of(
-    client: impl Fn() -> object_store::aws::AmazonS3Builder,
+    builder: object_store::aws::AmazonS3Builder,
 ) -> object_store::Result<wasmkeep_server::blobs::FileRequests> {
-    let single = || {
-        let key = object_store::aws::AmazonS3ConfigKey::DisableBulkDelete;
-        client().with_config(key, "true")
-    };
+    let single = builder.with_config(
+        object_store::aws::AmazonS3ConfigKey::DisableBulkDelete,
+        "true",
+    );
     Ok(wasmkeep_server::blobs::FileRequests::new(
-        std::sync::Arc::new(single().build()?),
-        once_store_of(single())?,
+        std::sync::Arc::new(single.clone().build()?),
+        once_store_of(single)?,
     ))
 }
 
@@ -111,12 +97,8 @@ fn file_requests_of(
 pub fn open_bucket_files(url: &str) -> anyhow::Result<wasmkeep_server::blobs::FileRequests> {
     let (bucket, _) = parse_bucket(url)?;
     let attempts = wasmkeep_server::settle::Settle::new();
-    file_requests_of(|| {
-        object_store::aws::AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .with_http_connector(Observed(std::sync::Arc::clone(&attempts)))
-    })
-    .with_context(|| format!("opening bucket {url}"))
+    let builder = bucket_builder(bucket, Some(&attempts));
+    file_requests_of(builder).with_context(|| format!("opening bucket {url}"))
 }
 
 /// `--secrets-key`, for a command that reads actors' history.
@@ -189,8 +171,7 @@ pub fn open_bucket_once(
     url: &str,
 ) -> anyhow::Result<std::sync::Arc<dyn object_store::ObjectStore>> {
     let (bucket, _) = parse_bucket(url)?;
-    once_store_of(object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket))
-        .with_context(|| format!("opening bucket {url}"))
+    once_store_of(bucket_builder(bucket, None)).with_context(|| format!("opening bucket {url}"))
 }
 
 fn once_store_of(

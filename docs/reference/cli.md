@@ -203,7 +203,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--no-lease-removal` |  | Never remove released node leases (ADR 0020, amendment of 2026-11-27). |
 | `--ended-record-age-secs <SECS>` | `86400` | Seconds the ownership record of an ended actor (deleted, or never written) stays unwritten before it is removed with its last history (ADR 0054): a day by default, two hours at least. |
 | `--failover-wait-secs <SECS>` |  | Seconds a request for an actor whose node died or is stopping is kept until another node can take the actor over, instead of a 503 at once: a GET or HEAD without a body, or a WebSocket upgrade, arriving from outside. |
-| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX]. Credentials, region and endpoint come from the AWS_* environment variables (AWS_ENDPOINT for MinIO or R2, AWS_ALLOW_HTTP=true for plain http) |
+| `--bucket <BUCKET>` |  | Cluster bucket s3://BUCKET[/PREFIX]. Use AWS_* for credentials, region and endpoint (AWS_ENDPOINT for MinIO or R2, AWS_ALLOW_HTTP=true for plain http) and WASMKEEP_BUCKET_PREFER_FAST=0 to turn off the preference for fast connections |
 | `--cache-dir <CACHE_DIR>` | `.wasmkeep/cache` | Directory for pre-compiled components |
 | `--max-instances <MAX_INSTANCES>` | `1000` | Maximum concurrently live instances (pooling allocator slots) |
 | `--cpu-budget-ms <CPU_BUDGET_MS>` | `50` | Guest CPU time allowed per actor event, in milliseconds. |

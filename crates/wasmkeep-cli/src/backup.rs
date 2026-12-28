@@ -586,9 +586,7 @@ fn open_observed(
     settle: &Arc<wasmkeep_server::settle::Settle>,
 ) -> anyhow::Result<(Store, String)> {
     let (bucket, prefix) = crate::parse_bucket(url)?;
-    let store = object_store::aws::AmazonS3Builder::from_env()
-        .with_bucket_name(bucket)
-        .with_http_connector(crate::Observed(Arc::clone(settle)))
+    let store = crate::bucket_builder(bucket, Some(settle))
         .build()
         .with_context(|| format!("opening bucket {url}"))?;
     Ok((Arc::new(store), prefix.to_owned()))
@@ -661,9 +659,7 @@ fn configured_settled(
         "S3 endpoint must be an origin without path or credentials"
     );
     let endpoint = endpoint_identity(&endpoint)?;
-    if let Some(settle) = settle {
-        builder = builder.with_http_connector(crate::Observed(settle));
-    }
+    builder = builder.with_http_connector(crate::bucket_http::Connector::new(settle));
     let store = builder
         .with_bucket_name(bucket)
         .build()

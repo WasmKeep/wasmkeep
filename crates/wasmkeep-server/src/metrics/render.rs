@@ -732,6 +732,32 @@ pub(super) fn render_page(
     m.bucket_request_seconds.each(|labels, h| {
         h.render(&mut out, "wasmkeep_bucket_request_seconds", labels);
     });
+    gauge(
+        &mut out,
+        "wasmkeep_bucket_connections",
+        "HTTP/1 connections believed open across bucket lanes and overflow.",
+        m.bucket_pools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|pool| pool.open_connections())
+            .sum(),
+    );
+    counter(
+        &mut out,
+        "wasmkeep_bucket_slow_connections_closed_total",
+        "Idle bucket connections closed for answering slowly.",
+        m.bucket_slow_closed.load(Ordering::Relaxed),
+    );
+    head(
+        &mut out,
+        "wasmkeep_bucket_first_byte_seconds",
+        "histogram",
+        "Time from sending a bucket HTTP attempt to its response headers.",
+    );
+    m.bucket_first_byte
+        .render(&mut out, "wasmkeep_bucket_first_byte_seconds", "");
     head(
         &mut out,
         "wasmkeep_runtime_schedule_lag_seconds",

@@ -46,7 +46,7 @@ const STORED_TYPE: &str = "text/html";
 /// The client cannot be built.
 pub fn signer(bucket_url: &str, endpoint: Option<&str>) -> anyhow::Result<Arc<dyn Signer>> {
     let (bucket, _) = crate::parse_bucket(bucket_url)?;
-    let mut b = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket);
+    let mut b = crate::bucket_builder(bucket, None);
     if let Some(e) = endpoint {
         b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
     }
