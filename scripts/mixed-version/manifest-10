@@ -1,0 +1,4 @@
+wasmkeep-manifest 10
+class counter 24eaf3439a60c96764c4f2c92a0a81b52bd4fe5d5b91f090184a0f6486b1bf29
+access counter internal
+connection main postgres 5 10000 8388608 counter

@@ -2649,6 +2649,7 @@ fn node_lease_of(
         can_place: false,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -5441,6 +5442,15 @@ async fn restore_with_deploy_keep_still_carries_the_floor() {
         "{text}"
     );
     assert_eq!(keys_of(&target).await, ["apps/acme/shop/current"]);
+    // A kept version must be readable before the restore can proceed.
+    put(
+        &target,
+        "apps/acme/shop/v1/manifest",
+        b"wasmkeep-manifest 1\n".to_vec(),
+        false,
+    )
+    .await
+    .unwrap();
     keep(NINETEEN).await.unwrap();
     assert_eq!(floor_at(&target).await, Some(NINETEEN));
     assert_eq!(
@@ -6698,4 +6708,109 @@ async fn a_run_says_when_it_began_by_the_clock_of_the_bucket() {
     for not_one in ["", "20261220", "x0261220T030000Z-1f0c2d3e"] {
         assert_eq!(began_ms(not_one, &json!({})), None);
     }
+}
+
+const JOB_MANIFEST: &[u8] = include_bytes!("../../../../scripts/mixed-version/manifest-11");
+
+async fn with_scheduled_job(f: &Fixture) {
+    set_floor(
+        &f.source,
+        Minor {
+            major: 0,
+            minor: 26,
+        },
+    )
+    .await;
+    put(
+        &f.source,
+        "apps/acme/shop/v1/counter.wasm",
+        b"\0asm\r\0\x01\0".to_vec(),
+        false,
+    )
+    .await
+    .unwrap();
+    put(
+        &f.source,
+        "apps/acme/shop/v1/manifest",
+        JOB_MANIFEST.to_vec(),
+        true,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn backup_includes_the_exact_job_rules_and_restore_refuses_before_writing() {
+    let f = Fixture::new().await;
+    with_scheduled_job(&f).await;
+    let id = f.create().await;
+    verify_now(&f.dest, "", &id, None).await.unwrap();
+    assert_eq!(
+        read(&f.dest, &format!("data/{}", digest(JOB_MANIFEST)), MAX)
+            .await
+            .unwrap(),
+        JOB_MANIFEST
+    );
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    let mut args = restore_args(&id, false);
+    args.writer = Some(Minor {
+        major: 0,
+        minor: 26,
+    });
+    let err = restore::execute(&args, &f.dest, "", &target, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("nightly"), "{err:#}");
+    assert!(history::list_objects(&target, "").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn prune_keeps_job_rules_of_a_retained_previous_deploy() {
+    let f = Fixture::new().await;
+    with_scheduled_job(&f).await;
+    let old = f.create().await;
+    put(
+        &f.source,
+        "apps/acme/shop/v2/manifest",
+        b"wasmkeep-manifest 1\nprevious v1\n".to_vec(),
+        false,
+    )
+    .await
+    .unwrap();
+    put(
+        &f.source,
+        "apps/acme/shop/current",
+        b"v2 2 3\n".to_vec(),
+        true,
+    )
+    .await
+    .unwrap();
+    let kept = f.create().await;
+    prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
+    assert!(load(&f.dest, "", &old).await.is_err());
+    verify_now(&f.dest, "", &kept, None).await.unwrap();
+    assert_eq!(
+        read(&f.dest, &format!("data/{}", digest(JOB_MANIFEST)), MAX)
+            .await
+            .unwrap(),
+        JOB_MANIFEST
+    );
+}
+
+#[tokio::test]
+async fn restore_cannot_keep_a_deploy_with_jobs() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    with_scheduled_job(&f).await;
+    let before = history::list_objects(&f.source, "").await.unwrap();
+    let mut args = restore_args(&id, true);
+    args.writer = Some(Minor {
+        major: 0,
+        minor: 26,
+    });
+    let err = restore::execute(&args, &f.dest, "", &f.source, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("nightly"), "{err:#}");
+    assert_eq!(history::list_objects(&f.source, "").await.unwrap(), before);
 }

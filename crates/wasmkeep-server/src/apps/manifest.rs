@@ -376,6 +376,8 @@ pub(super) fn parse_config(bytes: &[u8]) -> Result<Vars, String> {
 /// configuration digests, and the version before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
+    /// Scheduled jobs in name order, including their exact zone rules (ADR 0062).
+    pub jobs: BTreeMap<String, super::jobs::Job>,
     /// SHA-256 of the canonical static assets index (format 7).
     pub assets: Option<String>,
     /// The version that was current when this one was deployed.
@@ -985,10 +987,10 @@ impl Manifest {
             .collect()
     }
 
-    /// The lines that make the version: classes, then rules, then
-    /// configuration digests. Without rules or configuration, exactly the
-    /// class table, so versions deployed before ADR 0013 keep their id.
-    pub(super) fn identity(&self) -> String {
+    /// Compare the contents of two versions, including job lines and their
+    /// rule bytes. The previous version and directory id do not count.
+    #[must_use]
+    pub fn identity(&self) -> String {
         let mut out = Self::table(&self.classes);
         if let Some(digest) = &self.front {
             out.push_str(&format!("front main {digest}\n"));
@@ -1029,9 +1031,13 @@ impl Manifest {
         for (binding, connection) in &self.connections {
             out.push_str(&connection.line(binding));
         }
+        for (name, job) in &self.jobs {
+            out.push_str(&job.line(name));
+        }
         out
     }
 
+    /// 11 with a scheduled job (ADR 0062),
     /// 10 with a connection (ADR 0032, section 3); 9 with a `peer-held`
     /// class (ADR 0046); 8 with a per-class placement
     /// key (ADR 0043, section 2), the first number behind the upgrade
@@ -1043,7 +1049,9 @@ impl Manifest {
     /// ADR 0013, kept as the minimal one), else 2.
     #[must_use]
     pub fn format_number(&self) -> u8 {
-        if !self.connections.is_empty() {
+        if !self.jobs.is_empty() {
+            11
+        } else if !self.connections.is_empty() {
             10
         } else if !self.peer_held.is_empty() {
             9
@@ -1077,6 +1085,33 @@ impl Manifest {
 
     /// Decode a deploy manifest without contacting or mutating the app.
     pub fn parse(text: &str) -> Option<Self> {
+        Self::decode(text.as_bytes()).ok()
+    }
+
+    /// Read stored bytes for inspection or backup. A job error names the job.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| super::jobs::utf8_error(&bytes[..e.valid_up_to()]))?;
+        if text.lines().next() == Some("wasmkeep-manifest 11") {
+            if bytes.len() > super::MAX_MANIFEST {
+                return Err("manifest 11 exceeds 1 MiB".into());
+            }
+            return super::jobs::parse(text);
+        }
+        Self::parse_table(text).ok_or_else(|| "invalid manifest".into())
+    }
+
+    /// Inspection and backup can read more than this binary can run.
+    pub(super) fn require_support(&self) -> Result<(), String> {
+        if let Some((name, _)) = self.jobs.first_key_value() {
+            return Err(format!(
+                "job {name}: this version does not run scheduled jobs"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn parse_table(text: &str) -> Option<Self> {
         let mut lines = text.lines();
         let format = match lines.next()? {
             "wasmkeep-manifest 1" => 1,
@@ -1089,9 +1124,11 @@ impl Manifest {
             "wasmkeep-manifest 8" => 8,
             "wasmkeep-manifest 9" => 9,
             "wasmkeep-manifest 10" => 10,
+            "wasmkeep-manifest 11" => 11,
             _ => return None,
         };
         let mut manifest = Self {
+            jobs: BTreeMap::new(),
             assets: None,
             previous: None,
             classes: BTreeMap::new(),

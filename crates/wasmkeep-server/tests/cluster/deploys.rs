@@ -2499,3 +2499,107 @@ mod changes_recorded {
         assert!(records.iter().any(|r| r.contains("recreated yes")));
     }
 }
+
+// Install a complete, runnable counter under a newer manifest, without using
+// a publisher. Neither missing code nor the floor may explain the refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_jobs_refuses_manifest_11_at_start_and_while_following() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let rt = deploy_runtime();
+    let wasm = counter_wasm().to_vec();
+    let old = app
+        .deploy(&rt, vec![("counter".into(), wasm.clone())])
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (_node, service) = node_app(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+    )
+    .await;
+    settle().await;
+    assert_eq!(service.not_ready(), None);
+    let fixture = include_str!("../../../../scripts/mixed-version/manifest-11");
+    let body = fixture
+        .replace(&sha256_hex(b"\0asm\r\0\x01\0"), &sha256_hex(&wasm))
+        .replace(
+            "class counter",
+            &format!("previous {}\nclass counter", old.version),
+        );
+    let put = async |key: &str, bytes: Vec<u8>| {
+        store
+            .put(
+                &format!("apps/default/shop/{key}").as_str().into(),
+                bytes.into(),
+            )
+            .await
+            .unwrap();
+    };
+    put("v2/counter.wasm", wasm.clone()).await;
+    put("v2/manifest", body.into_bytes()).await;
+    put("current", b"v2 2 3\n".to_vec()).await;
+    let current = app.current().await.unwrap().unwrap();
+    let error = app.version(&current.version).await.unwrap_err().to_string();
+    assert!(error.contains("nightly"), "{error}");
+    app.announce_change().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while service.not_ready() != Some("cannot apply the deployed version") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(service.deploy_seq(), old.seq);
+    // No flag deploy or rollback may silently erase a schedule.
+    let error = app
+        .deploy(&rt, vec![("counter".into(), wasm.clone())])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nightly"), "{error}");
+    let error = app.rollback(true).await.unwrap_err().to_string();
+    assert!(error.contains("nightly"), "{error}");
+    assert_eq!(app.current().await.unwrap(), Some(current));
+
+    // A rollback to 11 also stops, even on a finalized, empty cluster.
+    drop(_node);
+    after_stopped(dir.path()).await;
+    let minor = Minor {
+        major: 0,
+        minor: 26,
+    };
+    store
+        .put(
+            &"formats/default/shop/floor".into(),
+            floor::encode(minor).into(),
+        )
+        .await
+        .unwrap();
+    put(
+        "v3/manifest",
+        format!(
+            "wasmkeep-manifest 2\nprevious v2\nclass counter {}\naccess counter internal\n",
+            sha256_hex(&wasm)
+        )
+        .into_bytes(),
+    )
+    .await;
+    put("v3/counter.wasm", wasm).await;
+    put("current", b"v3 3 3\n".to_vec()).await;
+    let error = app
+        .clone()
+        .as_version(minor)
+        .rollback(true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nightly"), "{error}");
+    assert_eq!(app.current().await.unwrap().unwrap().version, "v3");
+}

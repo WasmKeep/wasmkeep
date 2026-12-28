@@ -401,7 +401,7 @@ impl AppRef {
         if current.seq <= service.deploy_seq() {
             return Ok(false);
         }
-        let manifest = match self.manifest(&current.version).await {
+        let manifest = match self.runnable_manifest(&current.version).await {
             Ok(manifest) => manifest,
             Err(error) => {
                 if matches!(error, DeployError::Corrupt(_)) {

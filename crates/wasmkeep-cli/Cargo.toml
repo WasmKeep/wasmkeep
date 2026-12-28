@@ -14,8 +14,6 @@ name = "wasmkeep"
 path = "src/main.rs"
 
 [dependencies]
-# Preview schedules with the same calendar as a component.
-wasmkeep-sdk = { path = "../wasmkeep-sdk", default-features = false, features = ["jobs"] }
 # Transactional feed target; also the connector driver named by ADR 0032.
 tokio-postgres = { version = "=0.7.18", default-features = false, features = ["runtime"] }
 # Inspector HTTP transport and bodies: reuse the workspace server stack.

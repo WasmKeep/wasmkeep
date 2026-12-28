@@ -112,6 +112,9 @@ pub struct NodeInfo {
     /// component is deployed only while every live node of the app
     /// announces it. Withheld by a node without the opt-in.
     pub can_wasi3: bool,
+    /// The peer runs scheduled jobs (ADR 0062). Reading the manifest alone
+    /// does not qualify a node.
+    pub can_run_jobs: bool,
     /// Its claims, by binding (heartbeat line 11, `pool:<binding>=<claim>`,
     /// ADR 0055, section 2): the most connections it may hold for each
     /// binding with a total in the version it runs. Empty from a node that
@@ -433,6 +436,7 @@ impl NodeInfo {
             can_sealed_state: words.can_sealed_state,
             can_witness: words.can_witness,
             can_wasi3: words.can_wasi3,
+            can_run_jobs: words.can_run_jobs,
             pool_claims: words.pool_claims,
             witness_store: words.witness_store,
             witness_says: words.witness_says,
@@ -465,6 +469,7 @@ impl NodeInfo {
             (self.can_witness, "witness"),
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
+            (self.can_run_jobs, "jobs"),
             (self.can_load_moves, crate::rebalance::by_load::WORD),
             (self.can_sealed_state, crate::sealed_state::WORD),
         ]
@@ -503,6 +508,7 @@ impl NodeInfo {
             can_sealed_state: words.contains(&crate::sealed_state::WORD),
             can_witness: words.contains(&"witness"),
             can_wasi3: words.contains(&"wasi3"),
+            can_run_jobs: words.contains(&"jobs"),
             pool_claims: crate::pool_total::claims(words.iter().copied()),
             witness_store: words
                 .iter()
@@ -922,6 +928,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // ADR 0046: announced once the whole feature is built.
             can_witness: self.witness_enabled(),
             can_wasi3: self.wasi3,
+            can_run_jobs: false,
             pool_claims: self.pool_claims(),
             witness_store,
             witness_says,

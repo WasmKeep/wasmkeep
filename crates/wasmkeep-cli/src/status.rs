@@ -2974,8 +2974,8 @@ pub(crate) async fn manifest(
     version: &str,
 ) -> anyhow::Result<wasmkeep_server::apps::Manifest> {
     let body = metadata(store, &app.clone().join(version).join("manifest")).await?;
-    wasmkeep_server::apps::Manifest::parse(std::str::from_utf8(&body)?)
-        .ok_or_else(|| anyhow::anyhow!("unreadable manifest"))
+    wasmkeep_server::apps::Manifest::decode(&body)
+        .map_err(|why| anyhow::anyhow!("unreadable manifest: {why}"))
 }
 
 #[cfg(test)]

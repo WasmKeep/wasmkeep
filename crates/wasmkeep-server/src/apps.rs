@@ -6,7 +6,7 @@
 //! apps/<tenant>/<app>/<version>/<class>.config plain configuration, immutable
 //! apps/<tenant>/<app>/<version>/_front.wasm    the front (ADR 0023), immutable
 //! apps/<tenant>/<app>/<version>/_front.config  its plain configuration, immutable
-//! apps/<tenant>/<app>/<version>/manifest       previous, classes, rules, config digests
+//! apps/<tenant>/<app>/<version>/manifest       previous, classes, rules, config digests, jobs
 //! apps/<tenant>/<app>/current                  "<version> <seq>"; If-Match only
 //! ```
 //!
@@ -20,6 +20,7 @@
 //! actor's database records the highest `seq` that ran an event on it, and a
 //! node behind that refuses the actor instead of running older code.
 
+pub mod jobs;
 pub mod limits;
 
 use std::collections::BTreeMap;
@@ -1058,8 +1059,18 @@ impl AppRef {
                 .ok_or(DeployError::Corrupt(format!(
                     "{version}/manifest (missing)"
                 )))?;
-        Manifest::parse(&String::from_utf8_lossy(&bytes))
-            .ok_or_else(|| DeployError::Corrupt(format!("{version}/manifest")))
+        Manifest::decode(&bytes)
+            .map_err(|why| DeployError::Corrupt(format!("{version}/manifest ({why})")))
+    }
+
+    /// Load a manifest that this build can run or use as the base of a deploy.
+    /// Treat unsupported jobs like an unknown format, including on a follower.
+    pub async fn runnable_manifest(&self, version: &str) -> Result<Manifest, DeployError> {
+        let manifest = self.manifest(version).await?;
+        manifest
+            .require_support()
+            .map_err(|why| DeployError::Corrupt(format!("{version}/manifest ({why})")))?;
+        Ok(manifest)
     }
 
     /// Which holds of sharded maps `version` lifted on purpose, a line for each class.
@@ -1106,7 +1117,7 @@ impl AppRef {
     /// configuration, each checked against the manifest's digests. Errors
     /// name objects and lines, never a configuration value.
     pub async fn version(&self, version: &str) -> Result<Version, DeployError> {
-        let manifest = self.manifest(version).await?;
+        let manifest = self.runnable_manifest(version).await?;
         self.version_from_manifest(version, &manifest).await
     }
 

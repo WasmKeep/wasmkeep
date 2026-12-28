@@ -4,6 +4,7 @@ use super::*;
 
 fn two_classes() -> Manifest {
     Manifest {
+        jobs: BTreeMap::new(),
         assets: None,
         previous: Some("abc".into()),
         classes: BTreeMap::from([
@@ -703,6 +704,7 @@ fn a_front_makes_format_3_and_a_new_version() {
     assert_ne!(none.format(), m.format());
     // A front alone, no class.
     let alone = Manifest {
+        jobs: BTreeMap::new(),
         assets: None,
         previous: None,
         classes: BTreeMap::new(),
@@ -1361,4 +1363,243 @@ fn s3_connection_options_survive_deploy() {
     assert!(
         Manifest::parse(&text.replace("s3 5 10000 16777216", "redis 5 10000 8388608")).is_none()
     );
+}
+
+const ELEVEN: &str = include_str!("../../../../scripts/mixed-version/manifest-11");
+const TEN: &str = include_str!("../../../../scripts/mixed-version/manifest-10");
+
+#[test]
+fn mixed_version_manifest_fixtures() {
+    assert_eq!(Manifest::parse(TEN).unwrap().format(), TEN);
+    let parsed = Manifest::parse(ELEVEN);
+    assert!(
+        parsed.is_some(),
+        "reader returned {parsed:?} for manifest 11"
+    );
+    assert_eq!(parsed.unwrap().format(), ELEVEN);
+}
+
+#[test]
+fn versions_without_jobs_keep_the_bytes_of_formats_1_to_10() {
+    let mut m = two_classes();
+    let mut lines = vec![m.format()];
+    m.access.insert("chat".into(), "internal".into());
+    lines.push(m.format());
+    m.front = Some("33".into());
+    lines.push(m.format());
+    m.expire.insert("chat".into(), 3600);
+    lines.push(m.format());
+    m.batched.insert("chat".into());
+    lines.push(m.format());
+    m.limits.insert(
+        "login".into(),
+        limits::Policy::parse("POST /login", "ip", None, "5/s", 10).unwrap(),
+    );
+    lines.push(m.format());
+    m.assets = Some("a".repeat(64));
+    lines.push(m.format());
+    m.placing.apart.insert("chat".into(), "counter".into());
+    lines.push(m.format());
+    m.peer_held.insert("counter".into());
+    lines.push(m.format());
+    m.connections
+        .insert("main".into(), connection("postgres", &["counter", "chat"]));
+    lines.push(m.format());
+    assert_eq!(lines.join("\n"), include_str!("manifest-1-to-10.txt"));
+    for text in lines {
+        assert_eq!(Manifest::parse(&text).unwrap().format(), text);
+    }
+}
+
+#[tokio::test]
+async fn malformed_job_lines_name_the_job() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let job = ELEVEN.lines().last().unwrap();
+    let rules = job.split(' ').next_back().unwrap();
+    let digest = job.split(' ').nth(4).unwrap();
+    let with_rules = |bytes: &[u8]| {
+        ELEVEN
+            .replace(rules, &STANDARD.encode(bytes))
+            .replace(digest, &hex(&Sha256::digest(bytes)))
+    };
+    for bad in [
+        ELEVEN.replace("job nightly", "unknown nightly"),
+        ELEVEN.replace("access counter", "unknown line\naccess counter"),
+        format!("{ELEVEN}unknown nightly\n"),
+        format!("{ELEVEN}{job}\n"),
+        format!("{}{job}\n", ELEVEN.replace("nightly", "weekly")),
+        ELEVEN.replace("MCAzICogKiAq", &STANDARD.encode("72 4 * * *")),
+        ELEVEN.replace("MCAzICogKiAq", &STANDARD.encode("0 4 31 2 *")),
+        ELEVEN.replace("Etc/GMT+5", "../outside"),
+        ELEVEN.replace("Etc/GMT+5", "UTC"),
+        ELEVEN.replace(digest, &"0".repeat(64)),
+        ELEVEN.replace(rules, "!"),
+        with_rules(b"not TZif"),
+        with_rules(&vec![0; 128 * 1024 + 1]),
+        ELEVEN.replace(" counter bWF", " absent bWF"),
+        ELEVEN.replace("internal", "open"),
+        ELEVEN.replace("internal", "existing"),
+        ELEVEN.replace("access counter internal\n", ""),
+        ELEVEN
+            .replace("access counter", "front main 33\naccess counter")
+            .replace(" counter bWF", " _front bWF"),
+        ELEVEN.replace("bWFpbg==", &STANDARD.encode("a/b")),
+        ELEVEN.replace("/daily", "//host"),
+        ELEVEN.replace("access counter", "access counter open\naccess counter"),
+        ELEVEN.replace("job nightly", "job nightly extra"),
+    ] {
+        assert!(Manifest::parse(&bad).is_none());
+        store
+            .put(&app.path("v/manifest"), bad.into_bytes().into())
+            .await
+            .unwrap();
+        let error = app.manifest("v").await.unwrap_err().to_string();
+        assert!(error.contains("nightly"), "{error}");
+    }
+}
+
+#[test]
+fn a_damaged_field_does_not_hide_the_job_or_print_control_characters() {
+    for field in ["MCAzICogKiAq", "Etc/GMT+5", "/daily"] {
+        let mut damaged = ELEVEN.as_bytes().to_vec();
+        damaged[ELEVEN.find(field).unwrap()] = 0xff;
+        let error = Manifest::decode(&damaged).unwrap_err();
+        assert!(error.contains("nightly"), "{error}");
+    }
+    let damaged = ELEVEN.replace("nightly", "nightly\x1b");
+    let error = Manifest::decode(damaged.as_bytes()).unwrap_err();
+    assert!(
+        error.contains("nightly") && !error.contains('\x1b'),
+        "{error}"
+    );
+}
+
+#[test]
+fn only_a_version_with_jobs_can_use_11() {
+    for head in [
+        "wasmkeep-manifest 11",
+        "wasmkeep-manifest 11\r\nclass x 22\r\n",
+        "wasmkeep-manifest 11\nclass x 22\n",
+    ] {
+        assert_eq!(
+            Manifest::decode(head.as_bytes()).unwrap_err(),
+            "manifest 11 needs at least one job",
+            "{head:?}"
+        );
+    }
+    for n in (1..=10).chain([12, 99]) {
+        assert!(
+            Manifest::parse(&ELEVEN.replace("manifest 11", &format!("manifest {n}"))).is_none()
+        );
+    }
+}
+
+#[test]
+fn jobs_round_trip_in_name_order_with_every_earlier_field() {
+    use super::jobs::UTC;
+    let mut m = Manifest::parse(
+        include_str!("manifest-1-to-10.txt")
+            .rsplit("\n\n")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let old = m.identity();
+    let mut job = Manifest::parse(ELEVEN)
+        .unwrap()
+        .jobs
+        .remove("nightly")
+        .unwrap();
+    job.class = "chat".into();
+    job.actor = "main office".into();
+    job.cron = "0  4\t* * MON".into();
+    m.jobs.insert("second".into(), job.clone());
+    job.timezone = "UTC".into();
+    job.rules = UTC.into();
+    m.jobs.insert("first".into(), job);
+    let text = m.format();
+    assert!(text.starts_with("wasmkeep-manifest 11\n"));
+    assert!(text.find("job first ").unwrap() < text.find("job second ").unwrap());
+    assert_eq!(Manifest::parse(&text), Some(m.clone()));
+    assert_ne!(old, m.identity());
+    m.jobs.clear();
+    assert_eq!(old, m.identity());
+    assert_eq!(m.format_number(), 10);
+}
+
+#[test]
+fn manifest_decoding_is_total_and_an_accepted_11_has_one_spelling() {
+    let check = |bytes: &[u8]| {
+        if let Ok(m) = Manifest::decode(bytes)
+            && bytes.starts_with(b"wasmkeep-manifest 11")
+        {
+            assert_eq!(m.format_number(), 11);
+            assert_eq!(m.format().as_bytes(), bytes);
+        }
+    };
+    // Cut every field short and replace bytes throughout a valid manifest.
+    let mut bytes = ELEVEN.as_bytes().to_vec();
+    for i in 0..bytes.len() {
+        check(&bytes[..i]);
+        let saved = bytes[i];
+        for b in [0, b' ', b'\n', b'\r', b'=', 0x80, 0xff] {
+            bytes[i] = b;
+            check(&bytes);
+        }
+        bytes[i] = saved;
+    }
+    // Arbitrary bytes, also behind a correct header and a matching digest
+    // so that malformed rule tables reach the zone parser.
+    let mut state = 42_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+    };
+    let mut m = Manifest::parse(ELEVEN).unwrap();
+    let rules = m.jobs["nightly"].rules.clone();
+    for _ in 0..2048 {
+        let n = usize::from(next());
+        let junk = (0..n).map(|_| next()).collect::<Vec<_>>();
+        check(&junk);
+        check(&[b"wasmkeep-manifest 11\n".as_slice(), &junk].concat());
+        let mut changed = rules.to_vec();
+        changed[usize::from(next()) % rules.len()] = next();
+        m.jobs.get_mut("nightly").unwrap().rules = changed.into();
+        check(m.format().as_bytes());
+    }
+    assert!(Manifest::decode(&[ELEVEN.as_bytes(), &vec![b'a'; MAX_MANIFEST]].concat()).is_err());
+}
+
+#[tokio::test]
+async fn even_an_offline_finalized_app_cannot_publish_or_restore_11() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let minor = Minor {
+        major: 0,
+        minor: 26,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(minor);
+    let manifest = Manifest::parse(ELEVEN).unwrap();
+    store
+        .put(
+            &"formats/default/shop/floor".into(),
+            floor::encode(minor).into(),
+        )
+        .await
+        .unwrap();
+    let error = app.check_readers(&manifest).await.unwrap_err().to_string();
+    assert!(error.contains("nightly"), "{error}");
+    for begun in [true, false] {
+        let manifests = [two_classes(), manifest.clone()];
+        let error = app
+            .check_restore(Some(minor), &manifests, begun)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nightly"), "{error}");
+    }
 }

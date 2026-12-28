@@ -175,6 +175,7 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
         can_place: false,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -227,6 +228,7 @@ fn tls_node() -> NodeInfo {
         can_place: false,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -458,6 +460,7 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
         can_place: false,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -813,6 +816,7 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         can_place: true,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -1145,4 +1149,14 @@ fn an_0_18_heartbeat_reader_passes_over_what_a_node_says_of_an_encrypted_app() {
     let before = a.lease_payload();
     a.set_sealed_source(Box::new(|| (false, None)));
     assert_eq!(a.lease_payload(), before);
+}
+
+#[test]
+fn this_node_never_claims_to_run_jobs() {
+    let mem = Mem::default();
+    let t = Cell::new(0);
+    let m = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
+    assert!(!m.info().announces("jobs"));
+    let payload = String::from_utf8(m.lease_payload()).unwrap();
+    assert!(!payload.split_whitespace().any(|word| word == "jobs"));
 }

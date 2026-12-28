@@ -608,6 +608,10 @@ A restore is checked like a deploy, before it writes anything in the target
   version's manifest and each kept one's. A version with `apart-from` or
   `spread` (manifest format 8) needs the floor at 0.9, which the backup of
   such an app carries.
+- **Scheduled jobs stay with their version.** Backup copies the zone rules
+  inside [manifest 11](../adr/0062-scheduled-jobs-in-a-version.md).
+  Prune keeps them with every retained version. This build refuses to
+  install a version with jobs or keep one with `--deploy keep`.
 - **A backup without a floor** (made by 0.8, or of an app never finalized)
   restores as before, and no floor is written. One exception: if it holds a
   version in manifest format 8 (its floor record was missing when the run was

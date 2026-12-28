@@ -1232,12 +1232,6 @@ async fn execute_in(
     } else {
         DeployChoice::Backup
     });
-    if choice == DeployChoice::Keep {
-        ensure!(
-            optional(target, &key(&base, "current")).await?.is_some(),
-            "--deploy keep needs an existing deploy"
-        );
-    }
     // A verified app record may contain extra content-addressed objects.
     // Only deploy payloads and secrets are allowed to become target metadata;
     // in particular, a trailing slash must not normalize into a fence key.
@@ -1328,7 +1322,8 @@ async fn execute_in(
                 served_version = Some(current.version);
             } else if tail.split('/').count() == 2 && tail.ends_with("/manifest") {
                 manifests.push(
-                    apps::Manifest::parse(std::str::from_utf8(&bytes)?)
+                    apps::Manifest::decode(&bytes)
+                        .map_err(anyhow::Error::msg)
                         .with_context(|| format!("invalid manifest {tail} in backup"))?,
                 );
             } else if let Some((_, file)) = tail.split_once('/')
@@ -1414,6 +1409,17 @@ async fn execute_in(
     } else {
         checked?
     };
+    let check_kept = async || -> anyhow::Result<()> {
+        if choice == DeployChoice::Keep {
+            let current = gated
+                .current()
+                .await?
+                .context("--deploy keep needs an existing deploy")?;
+            gated.runnable_manifest(&current.version).await?;
+        }
+        Ok(())
+    };
+    check_kept().await?;
     if let (Some(floor), Some(note)) = (checked.raise, floor_note(&checked)) {
         eprintln!("WARNING: this restore sets the upgrade floor of {name} to {floor}; {note}.");
     }
@@ -1677,6 +1683,8 @@ async fn execute_in(
         // a resume in clear or copy included: the nodes are listed again
         // after it, then the gate runs on the floor the target now has.
         // `--abort` leaves the floor.
+        // A deploy could have landed before the restore acquired its fence.
+        check_kept().await?;
         let checked = gated.check_restore(archived_floor, &manifests, begun(&journal)).await?;
         gated.settle_restored_floor(checked.raise).await?;
         if let Some(floor) = checked.raise {
@@ -1949,10 +1957,8 @@ pub(super) async fn imports_blobs(
         }
     };
     let current = Current::parse(&get("current").await?).context("invalid current")?;
-    let manifest = Manifest::parse(std::str::from_utf8(
-        &get(&format!("{}/manifest", current.version)).await?,
-    )?)
-    .context("invalid manifest")?;
+    let manifest = Manifest::decode(&get(&format!("{}/manifest", current.version)).await?)
+        .map_err(anyhow::Error::msg)?;
     // Reads components of either world, and only compiles to read imports:
     // one instance slot, as the deploy path's throwaway engine (#574).
     let runtime = wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig {

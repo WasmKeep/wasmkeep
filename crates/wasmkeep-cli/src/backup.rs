@@ -2443,8 +2443,8 @@ async fn app_metadata(
                         let vp = key(&base, &v);
                         let manifest_key = key(&vp, "manifest");
                         let manifest_bytes = read(source, &manifest_key, META_MAX).await?;
-                        let manifest = Manifest::parse(std::str::from_utf8(&manifest_bytes)?)
-                            .context("invalid deploy manifest")?;
+                        let manifest = Manifest::decode(&manifest_bytes)
+                            .map_err(|why| anyhow::anyhow!("invalid deploy manifest: {why}"))?;
                         insert_metadata(
                             &mut objects,
                             &mut metadata_bytes,
@@ -3200,7 +3200,7 @@ async fn verify_app(
             break;
         };
         let vp = key(&base, &v);
-        let manifest = Manifest::parse(std::str::from_utf8(
+        let manifest = Manifest::decode(
             &blob(
                 store,
                 dp,
@@ -3209,8 +3209,8 @@ async fn verify_app(
                     .context("deploy manifest missing")?,
             )
             .await?,
-        )?)
-        .context("invalid deploy manifest")?;
+        )
+        .map_err(|why| anyhow::anyhow!("invalid deploy manifest: {why}"))?;
         for (class, hash) in &manifest.classes {
             ensure!(
                 digest(

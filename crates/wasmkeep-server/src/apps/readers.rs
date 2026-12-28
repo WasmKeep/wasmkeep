@@ -468,6 +468,10 @@ impl AppRef {
         readers
             .gate(format)
             .map_err(|blocked| DeployError::Refused(format!("{app}: {blocked}")))?;
+        // No heartbeat can speak for the writer on an offline restore.
+        manifest
+            .require_support()
+            .map_err(|why| DeployError::Refused(format!("{app}: {why}")))?;
         self.this_minor()
             .and_then(|this| readers.writer(this))
             .map_err(|why| DeployError::Refused(format!("{app}: {why}")))

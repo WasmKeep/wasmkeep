@@ -1033,7 +1033,11 @@ fn named_zone_is_read_only_for_the_plan_and_utc_needs_no_files() {
     );
     std::fs::create_dir(path.join("America")).unwrap();
     let file = path.join("America/Toronto");
-    std::fs::write(&file, vec![0; wasmkeep_sdk::jobs::Zone::MAX_BYTES + 1]).unwrap();
+    std::fs::write(
+        &file,
+        vec![0; wasmkeep_server::apps::jobs::Zone::MAX_BYTES + 1],
+    )
+    .unwrap();
     let err = jobs::plan(&project, path, now).unwrap_err();
     assert!(format!("{err:#}").contains("128 KiB"));
     // Empty tables with a recurring rule so the test needs no host database.
@@ -1074,4 +1078,36 @@ fn zone_alias_must_stay_inside_the_zone_database() {
     let project = parse_ok(&format!("{JOB}timezone = 'Etc/Alias'\n"));
     let err = jobs::plan(&project, &root, 0).unwrap_err();
     assert!(format!("{err:#}").contains("expected a file under"));
+}
+
+#[test]
+fn the_project_and_the_exact_zone_file_determine_the_version_identity() {
+    use wasmkeep_server::apps::Manifest;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("Etc")).unwrap();
+    let file = root.path().join("Etc/GMT+5");
+    let fixture = include_str!("../../../../scripts/mixed-version/manifest-11");
+    let manifest = Manifest::parse(fixture).unwrap();
+    let mut bytes = manifest.jobs["nightly"].rules.to_vec();
+    std::fs::write(&file, &bytes).unwrap();
+    let project = format!("{JOB}timezone = 'Etc/GMT+5'\n");
+    let identity = |text: &str| {
+        let project = parse_ok(text);
+        let mut m =
+            Manifest::parse("wasmkeep-manifest 2\nclass worker 11\naccess worker internal\n")
+                .unwrap();
+        let (_, rules) = jobs::read_zone(root.path(), "Etc/GMT+5").unwrap();
+        m.jobs
+            .insert("digest".into(), project.jobs["digest"].stored(rules));
+        m.identity()
+    };
+    let before = identity(&project);
+    assert_eq!(identity(&project), before);
+    assert_ne!(identity(&project.replace("30 2", "31 2")), before);
+    assert_ne!(identity(&project.replace("30 2", "30  2")), before);
+    // Change only the future rule in this valid test file.
+    let hour = bytes.len() - 2;
+    bytes[hour] = b'6';
+    std::fs::write(&file, &bytes).unwrap();
+    assert_ne!(identity(&project), before);
 }

@@ -128,6 +128,10 @@ UTC) and the installed data version when available. It lists the next
 three planned times in that zone and UTC, before any start delay.
 It does not check for updates.
 
+[Manifest 11](adr/0062-scheduled-jobs-in-a-version.md) stores the exact
+zone rules with each job. This build can read that form for backup.
+It cannot publish it or serve an app that uses it.
+
 <a id="ingress-limits"></a>
 
 ### `[limits.<name>]`

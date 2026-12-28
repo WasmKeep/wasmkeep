@@ -296,7 +296,7 @@ impl AppRef {
         let base = match &read {
             Some((current, _)) => {
                 let read = async {
-                    let manifest = self.manifest(&current.version).await?;
+                    let manifest = self.runnable_manifest(&current.version).await?;
                     // Kept from it unless the whole set is given, so it must be
                     // readable then: a deploy never drops rules it could not read.
                     let settings = match self.settings(&current.version, &manifest).await {
@@ -732,6 +732,7 @@ impl AppRef {
             }
         }
         let mut manifest = Manifest {
+            jobs: BTreeMap::new(),
             assets,
             previous: None,
             classes: table,
@@ -1299,7 +1300,7 @@ impl AppRef {
             .read_current()
             .await?
             .ok_or(DeployError::Nothing("nothing is deployed"))?;
-        let manifest = match self.manifest(&current.version).await {
+        let manifest = match self.runnable_manifest(&current.version).await {
             Ok(manifest) => manifest,
             Err(e) => return Err(self.or_lost(&current, e).await),
         };

@@ -3,12 +3,12 @@
 use super::{Class, Project, Source, Table, get, known_keys, string, table};
 use anyhow::Context;
 use chrono::{DateTime, TimeDelta};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use wasmkeep_sdk::jobs::{Cron, Zone};
+use std::sync::Arc;
+use wasmkeep_server::apps::jobs::{Cron, Job as Stored, UTC, Zone, valid_path, valid_zone};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Job {
@@ -17,23 +17,9 @@ pub(crate) struct Job {
     timezone: String,
     zone_at: String,
     cron_at: String,
+    class: String,
     actor: String,
     path: String,
-}
-
-fn valid_zone(name: &str) -> bool {
-    name == "UTC"
-        || (name.len() <= 255
-            && name.contains('/')
-            && !name.starts_with("right/")
-            && !name.starts_with("posix/")
-            && name.split('/').all(|part| {
-                !part.is_empty()
-                    && !part.starts_with('.')
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-+.".contains(&b))
-            }))
 }
 
 pub(super) fn parse(
@@ -97,11 +83,7 @@ pub(super) fn parse(
         wasmkeep_runtime::ActorAddress::new("app", class, instance)
             .map_err(|e| format!("{}: {what} actor: {e}. Use CLASS/NAME.", at("actor")))?;
         let path = required("path", "/summary")?;
-        if !path.starts_with('/')
-            || path.starts_with("//")
-            || path.contains('#')
-            || path.parse::<hyper::http::uri::PathAndQuery>().is_err()
-        {
+        if !valid_path(&path) {
             return Err(format!(
                 "{}: {what} path: use a request path like /summary.",
                 at("path")
@@ -115,7 +97,8 @@ pub(super) fn parse(
                 timezone,
                 zone_at,
                 cron_at: at("cron"),
-                actor,
+                class: class.into(),
+                actor: instance.into(),
                 path,
             },
         );
@@ -123,9 +106,22 @@ pub(super) fn parse(
     Ok(jobs)
 }
 
-fn read_zone(root: &Path, name: &str) -> anyhow::Result<(Zone, String)> {
+impl Job {
+    pub(super) fn stored(&self, rules: Arc<[u8]>) -> Stored {
+        Stored {
+            cron: self.expression.clone(),
+            timezone: self.timezone.clone(),
+            rules,
+            class: self.class.clone(),
+            actor: self.actor.clone(),
+            path: self.path.clone(),
+        }
+    }
+}
+
+pub(super) fn read_zone(root: &Path, name: &str) -> anyhow::Result<(Zone, Arc<[u8]>)> {
     if name == "UTC" {
-        return Ok((Zone::utc(), format!("{:x}", Sha256::digest(b"UTC0"))));
+        return Ok((Zone::utc(), UTC.into()));
     }
     let root = root.canonicalize()?;
     let path = root.join(name).canonicalize()?;
@@ -139,7 +135,7 @@ fn read_zone(root: &Path, name: &str) -> anyhow::Result<(Zone, String)> {
         .take(Zone::MAX_BYTES as u64 + 1)
         .read_to_end(&mut data)?;
     let zone = Zone::from_tzif(&data).map_err(anyhow::Error::msg)?;
-    Ok((zone, format!("{:x}", Sha256::digest(&data))))
+    Ok((zone, data.into()))
 }
 
 fn version(root: &Path) -> Option<String> {
@@ -172,7 +168,7 @@ pub(crate) fn plan(project: &Project, root: &Path, now: i64) -> anyhow::Result<V
     }
     for (name, job) in &project.jobs {
         let tz = &job.timezone;
-        let (zone, digest) = match zones.entry(tz) {
+        let (zone, rules) = match zones.entry(tz) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(read_zone(root, tz).with_context(|| {
@@ -183,16 +179,19 @@ pub(crate) fn plan(project: &Project, root: &Path, now: i64) -> anyhow::Result<V
                 })?)
             }
         };
+        let stored = job.stored(Arc::clone(rules));
         out.push(format!(
-            "  {name}  {}  {tz}  POST {} {}",
-            job.expression
+            "  {name}  {}  {tz}  POST {}/{} {}",
+            stored
+                .cron
                 .split_ascii_whitespace()
                 .collect::<Vec<_>>()
                 .join(" "),
-            job.actor,
-            job.path
+            stored.class,
+            stored.actor,
+            stored.path
         ));
-        out.push(format!("    SHA-256 {digest}"));
+        out.push(format!("    SHA-256 {}", stored.digest()));
         let mut at = now;
         for _ in 0..3 {
             at = job
