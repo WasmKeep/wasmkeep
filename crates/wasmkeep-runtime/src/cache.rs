@@ -19,10 +19,12 @@ const STALE_TEMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The key is SHA-256 over the engine's compatibility hash (Wasmtime version,
 /// target, compiler settings) and the component bytes, so a Wasmtime upgrade
 /// or a config change never loads an incompatible artifact; it misses and
-/// recompiles. At open and after a miss, the oldest written artifacts are
-/// pruned to at most 1 GiB and 1024 entries. An artifact larger than the byte
-/// limit is used without caching. Unlocked temporary files older than a day
-/// are removed too. Pruning is best effort; loaded components stay usable.
+/// recompiles. A successful cache hit refreshes its artifact's modified time,
+/// best effort. At open and after a miss, artifacts least recently written
+/// or successfully loaded are pruned to at most 1 GiB and 1024 entries. An
+/// artifact larger than the byte limit is used without caching. Unlocked
+/// temporary files older than a day are removed too. Pruning is best effort;
+/// loaded components stay usable.
 /// The directory must be private to the node: anything in it is
 /// loaded as native code. So, on Unix, an entry is loaded only while the
 /// directory and the file belong to this process's user and neither its
@@ -115,8 +117,12 @@ impl ComponentCache {
         let name = self.name_for(wasm);
         let path = self.dir.join(&name);
         match checked::read_entry(&dir, &name) {
-            checked::Entry::Bytes(bytes) => {
+            checked::Entry::Bytes { bytes, file } => {
                 if let Ok(component) = self.deserialize(&bytes) {
+                    // Touch the same handle that was checked and read, never
+                    // a path that could now name another file. Recency is best
+                    // effort: a read-only cache must still serve a valid hit.
+                    let _ = file.set_modified(SystemTime::now());
                     return Ok(component);
                 }
             }
@@ -218,7 +224,7 @@ mod checked {
     pub(super) enum Entry {
         Missing,
         Refused(String),
-        Bytes(Vec<u8>),
+        Bytes { bytes: Vec<u8>, file: std::fs::File },
     }
 
     fn euid() -> u32 {
@@ -283,8 +289,9 @@ mod checked {
             let _ = rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o600));
         }
         let mut bytes = Vec::new();
-        match std::fs::File::from(fd).read_to_end(&mut bytes) {
-            Ok(_) => Entry::Bytes(bytes),
+        let mut file = std::fs::File::from(fd);
+        match file.read_to_end(&mut bytes) {
+            Ok(_) => Entry::Bytes { bytes, file },
             Err(e) => Entry::Refused(format!("cannot be read ({e})")),
         }
     }
@@ -354,6 +361,7 @@ mod checked {
 /// Elsewhere: checked by path (on other Unix systems, the modes only).
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod checked {
+    use std::io::Read as _;
     use std::path::{Path, PathBuf};
 
     pub(super) struct Dir(PathBuf);
@@ -361,7 +369,7 @@ mod checked {
     pub(super) enum Entry {
         Missing,
         Refused(String),
-        Bytes(Vec<u8>),
+        Bytes { bytes: Vec<u8>, file: std::fs::File },
     }
 
     #[cfg(unix)]
@@ -401,8 +409,13 @@ mod checked {
         if let Err(why) = writable_by_others(&meta) {
             return Entry::Refused(why);
         }
-        match std::fs::read(&path) {
-            Ok(bytes) => Entry::Bytes(bytes),
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) => return Entry::Refused(format!("cannot be read ({e})")),
+        };
+        let mut bytes = Vec::new();
+        match file.read_to_end(&mut bytes) {
+            Ok(_) => Entry::Bytes { bytes, file },
             Err(e) => Entry::Refused(format!("cannot be read ({e})")),
         }
     }
@@ -582,6 +595,43 @@ impl Hasher for Sha256Hasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cache_hit_keeps_an_old_artifact_ahead_of_an_unused_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(&crate::RuntimeConfig {
+            max_instances: 8,
+            ..crate::RuntimeConfig::default()
+        })
+        .unwrap();
+        let cache = ComponentCache::new(runtime, dir.path()).unwrap();
+        let wat = include_str!("../tests/fixtures/answer.wat");
+        let used = wat::parse_str(wat).unwrap();
+        let unused = wat::parse_str(wat.replace("i32.const 42", "i32.const 7")).unwrap();
+        cache.get_or_compile(&used).unwrap();
+        cache.get_or_compile(&unused).unwrap();
+        let (used_path, unused_path) = (cache.path_for(&used), cache.path_for(&unused));
+        let now = SystemTime::now();
+        for (path, age) in [(&used_path, 2), (&unused_path, 1)] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age * 24 * 60 * 60))
+                .unwrap();
+        }
+        cache.get_or_compile(&used).unwrap();
+        let checked = checked::open_dir(cache.dir()).unwrap();
+        prune(&checked, now, u64::MAX, 1).unwrap();
+        assert!(
+            used_path.exists(),
+            "the cache hit refreshed the older artifact"
+        );
+        assert!(
+            !unused_path.exists(),
+            "the unused artifact was evicted first"
+        );
+    }
 
     /// A temp file another process left (a killed start, a container
     /// whose pid is always 1) neither fails the write nor is touched.

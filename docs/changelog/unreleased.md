@@ -53,6 +53,10 @@
 
 ### Fixed
 
+- Successfully loaded compiled components refresh their cache timestamp,
+  so unchanged components reused by deployments are not always the first
+  evicted when the cache reaches its size or entry limit (#1122).
+
 - `app usage` no longer warns just because the latest run has not ended.
   In the current reporting period it warns once samples are more than two
   sampling intervals overdue. Unfinished earlier runs and past periods remain
