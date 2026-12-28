@@ -27,8 +27,8 @@ pub const STEP: u64 = 900;
 /// Most ranges of one listing. A longer history has longer ranges, of several pages.
 pub const MOST: u64 = 64;
 
-/// A part of a listing: the keys after `after`, which is none of them, and before
-/// `until`, if it ends. Relative to the actor's prefix.
+/// A part of a listing: the keys after `after`, which is none of them, up to and with
+/// `until`, if it ends, where the next one begins. Relative to the actor's prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Range {
     pub after: String,
@@ -38,7 +38,7 @@ pub struct Range {
 impl Range {
     /// Whether `key`, listed for this range, is past its end: the range is whole.
     pub fn is_past(&self, key: &str) -> bool {
-        self.until.as_deref().is_some_and(|until| key >= until)
+        self.until.as_deref().is_some_and(|until| key > until)
     }
 }
 
@@ -152,6 +152,11 @@ mod tests {
             "wal/~".into(),
             "zz".into(),
         ]);
+        all.sort();
+        // And one just where a range ends and the next begins: past the first page, so the
+        // bounds stay.
+        let ranges = rest(&refs(&all[..PAGE]), STEP, MOST).unwrap();
+        all.push(ranges[3].after.clone());
         all.sort();
         let ranges = whole(&all, PAGE, STEP, MOST);
         assert_eq!(ranges, 10);
