@@ -581,6 +581,8 @@ pub(super) fn deploy(
             }
         };
         let changes = wasmkeep_server::apps::Changes {
+            // Flag-only updates retain the deployed jobs and exact zone bytes.
+            schedules: None,
             // Kept: only the project file sets them (`apart-from`,
             // `spread`).
             apart: Vec::new(),

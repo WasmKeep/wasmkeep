@@ -166,6 +166,7 @@ impl AppRef {
         let changes = Changes {
             classes: Some(classes),
             front: FrontChange::Remove,
+            schedules: Some(Default::default()),
             ..Changes::default()
         };
         let set = Settings {
@@ -731,9 +732,13 @@ impl AppRef {
                 }
             }
         }
+        let schedules = super::jobs::ScheduleSet::select(
+            changes.schedules.take(),
+            base.as_ref().map(|(_, manifest, _)| manifest),
+        );
         let mut manifest = Manifest {
-            zones: BTreeMap::new(),
-            jobs: BTreeMap::new(),
+            zones: schedules.zones,
+            jobs: schedules.jobs,
             assets,
             previous: None,
             classes: table,
@@ -808,6 +813,13 @@ impl AppRef {
             let lifted = super::hold::lifted(before, &set);
             uploads.extend(lifted.map(|text| (super::hold::LIFTED.to_owned(), text)));
         }
+        // Recreating a deleted app changes its tombstone before the full
+        // reader check. Reject locally unsupported schedules before even
+        // proposing or recording that operation or evaluating its calendar.
+        manifest.require_support().map_err(DeployError::Refused)?;
+        manifest
+            .check_written_schedules()
+            .map_err(DeployError::Refused)?;
         let mut diff = Diff::between(base.as_ref().map(|(_, m, s)| (m, s)), (&manifest, &set));
         let replaced = (!lost_notes.is_empty())
             .then(|| read.as_ref().map(|(current, _)| current.version.clone()))

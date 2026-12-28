@@ -1852,3 +1852,131 @@ fn scheduler_is_outside_the_class_grammar() {
     empty.zones.clear();
     empty.require_support().unwrap();
 }
+
+#[test]
+fn schedule_deploy_keeps_exact_rules_or_replaces_the_entire_set() {
+    use jobs::ScheduleSet;
+    let original = Manifest::parse(ELEVEN).unwrap();
+    let kept = ScheduleSet::select(None, Some(&original));
+    assert_eq!(kept.jobs, original.jobs);
+    assert_eq!(kept.zones, original.zones);
+    let mut next = original.clone();
+    next.jobs = kept.jobs;
+    next.zones = kept.zones;
+    next.check_written_schedules().unwrap();
+    assert_eq!(next.format(), original.format());
+
+    let mut replacement = ScheduleSet::select(None, Some(&original));
+    replacement.jobs.get_mut("nightly").unwrap().timezone = "UTC".into();
+    replacement.zones.clear();
+    let replacement = ScheduleSet::select(Some(replacement), Some(&original));
+    next.jobs = replacement.jobs;
+    next.zones = replacement.zones;
+    next.check_written_schedules().unwrap();
+    assert_eq!(next.jobs["nightly"].timezone, "UTC");
+    assert!(next.zones.is_empty());
+
+    let empty = ScheduleSet::select(Some(ScheduleSet::default()), Some(&original));
+    next.jobs = empty.jobs;
+    next.zones = empty.zones;
+    next.check_written_schedules().unwrap();
+    let decoded = Manifest::decode(next.format().as_bytes()).unwrap();
+    assert!(decoded.jobs.is_empty());
+    assert!(decoded.zones.is_empty());
+    assert!(!next.format().starts_with("wasmkeep-manifest 11\n"));
+    assert!(
+        Changes::whole(None, vec![])
+            .schedules
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
+}
+
+#[test]
+fn schedule_deploy_revalidates_kept_targets_and_typed_definitions() {
+    let original = Manifest::parse(ELEVEN).unwrap();
+    for fault in 0..7 {
+        let mut next = original.clone();
+        match fault {
+            0 => {
+                next.classes.remove("counter");
+            }
+            1 => {
+                next.access.insert("counter".into(), "open".into());
+            }
+            2 => next.zones.clear(),
+            3 => next.jobs.get_mut("nightly").unwrap().cron = "99 3 * * *".into(),
+            4 => next.jobs.get_mut("nightly").unwrap().path = "/bad\npath".into(),
+            5 => {
+                next.zones.insert(
+                    "Unused/Zone".into(),
+                    original.zones.values().next().unwrap().clone(),
+                );
+            }
+            6 => next.jobs.clear(),
+            _ => unreachable!(),
+        }
+        assert!(next.check_written_schedules().is_err(), "fault {fault}");
+    }
+}
+
+#[test]
+fn schedule_deploy_plan_reports_timezone_changes_and_removal() {
+    let before = Manifest::parse(ELEVEN).unwrap();
+    let mut after = before.clone();
+    let settings = Settings::default();
+    assert!(
+        Diff::between(Some((&before, &settings)), (&after, &settings))
+            .jobs
+            .is_empty()
+    );
+    let zone = after.zones.values_mut().next().unwrap();
+    let mut rules = zone.to_vec();
+    let position = rules
+        .windows(4)
+        .rposition(|bytes| bytes == b"EST5")
+        .unwrap();
+    rules[position + 3] = b'6';
+    *zone = rules.into();
+    after.check_written_schedules().unwrap();
+    let diff = Diff::between(Some((&before, &settings)), (&after, &settings));
+    assert_eq!(diff.jobs, ["nightly: changed"]);
+    assert!(diff.lines().contains(&"job nightly: changed".into()));
+    after.jobs.clear();
+    after.zones.clear();
+    assert_eq!(
+        Diff::between(Some((&before, &settings)), (&after, &settings)).jobs,
+        ["nightly: removed"]
+    );
+    assert_eq!(
+        Diff::between(None, (&before, &settings)).jobs,
+        ["nightly: added"]
+    );
+}
+
+#[tokio::test]
+async fn schedule_deploy_disabled_writer_leaves_the_bucket_untouched() {
+    use futures_util::TryStreamExt;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(store.clone(), "", "default", "shop");
+    let manifest = Manifest::parse(ELEVEN).unwrap();
+    let wasm = crate::guests::build_guest("tests/guests/job-target", "job_target");
+    let changes = Changes {
+        classes: Some(vec![("counter".into(), wasm)]),
+        access: vec![("counter".into(), "internal".into())],
+        schedules: Some(jobs::ScheduleSet::select(None, Some(&manifest))),
+        ..Default::default()
+    };
+    let error = app
+        .deploy_changes(&crate::test_runtime(), changes)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("does not run scheduled jobs"), "{error}");
+    let keys: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert!(
+        keys.is_empty(),
+        "refusal must precede every write: {keys:?}"
+    );
+}

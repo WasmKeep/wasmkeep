@@ -2173,6 +2173,95 @@ mod changes_recorded {
     }
 
     #[tokio::test]
+    async fn unsupported_schedules_refuse_recreation_before_any_bucket_mutation() {
+        use wasmkeep_cluster::app_format::floor;
+        use wasmkeep_server::apps::{
+            Changes,
+            jobs::{Job, ScheduleSet},
+        };
+
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            old_tombstone: true,
+            ..Default::default()
+        });
+        let app = AppRef::new(bucket.clone(), "", "default", "shop");
+        app.write_tombstone("scheduled-recreate").await.unwrap();
+        // Admit this writer's recreation. The later manifest gate may still
+        // reject format 11, but every refusal must leave the tombstone intact.
+        bucket
+            .put(
+                &"formats/default/shop/floor".into(),
+                floor::encode(wasmkeep_cluster::upgrade::this_minor().unwrap()).into(),
+            )
+            .await
+            .unwrap();
+        async fn snapshot(
+            bucket: &Arc<dyn ObjectStore>,
+        ) -> std::collections::BTreeMap<String, Vec<u8>> {
+            let mut all = std::collections::BTreeMap::new();
+            let mut listed = bucket.list(None);
+            while let Some(key) = listed.try_next().await.unwrap() {
+                let bytes = bucket
+                    .get(&key.location)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                all.insert(key.location.to_string(), bytes.to_vec());
+            }
+            all
+        }
+        let before = snapshot(&bucket).await;
+        let tombstone = app.tombstone().await.unwrap();
+        assert!(tombstone.is_some());
+        let change = Change::new(
+            &bucket,
+            "",
+            Some(("default", "shop")),
+            Operation::Recreate,
+            Some("schedule"),
+        );
+        let app = app.for_operator(change, true);
+        let changes = Changes {
+            classes: Some(vec![("counter".into(), counter_wasm().to_vec())]),
+            access: vec![("counter".into(), "internal".into())],
+            schedules: Some(ScheduleSet {
+                jobs: std::collections::BTreeMap::from([(
+                    "nightly".into(),
+                    Job {
+                        cron: "0 3 * * *".into(),
+                        timezone: "UTC".into(),
+                        class: "counter".into(),
+                        actor: "main".into(),
+                        path: "/daily".into(),
+                        attempts: 1,
+                        timeout_seconds: 1,
+                    },
+                )]),
+                zones: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let error = app
+            .deploy_changes(&deploy_runtime(), changes)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            app.tombstone().await.unwrap(),
+            tombstone,
+            "an unsupported deployment must leave the deleted app fenced: {error}"
+        );
+        assert_eq!(
+            snapshot(&bucket).await,
+            before,
+            "refusal must precede every object creation, rewrite and deletion"
+        );
+        assert!(error.contains("does not run scheduled jobs"), "{error}");
+    }
+
+    #[tokio::test]
     async fn a_removed_tombstone_survives_a_failed_announcement_in_the_record() {
         let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
             old_tombstone: true,

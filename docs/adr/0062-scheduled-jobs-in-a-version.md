@@ -298,6 +298,15 @@ while a slow call runs. Capacity and delivery still affect start times.
 
 ## Rollout
 
+Deployment changes carry jobs and their embedded zone rules as one optional
+replacement set. An omitted set preserves both tables exactly; an explicit
+empty set removes both. A whole-version deployment replaces the set. Before
+publication, validate kept jobs against the resulting classes and access
+rules, and require the typed manifest to round-trip through its stored form.
+The deploy plan reports a job as changed when its definition or embedded
+zone bytes change. Local execution support is checked before any recreation
+of a deleted app, as well as before ordinary publication.
+
 [ADR 0043](0043-rolling-upgrades.md) requires a floor of at least 0.26
 and the word `jobs` from every live node of the app. Only a node that
 runs jobs may say it. This build never does.

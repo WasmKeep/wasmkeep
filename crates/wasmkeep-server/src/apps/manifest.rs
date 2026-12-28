@@ -77,6 +77,10 @@ impl Current {
 /// What `wasmkeep deploy` changes (ADR 0013).
 #[derive(Default)]
 pub struct Changes {
+    /// The complete job and embedded timezone set: `None` preserves it,
+    /// `Some(Default::default())` removes it, and `Some(set)` replaces it.
+    /// Targets are validated against the resulting classes and access rules.
+    pub schedules: Option<super::jobs::ScheduleSet>,
     /// Keep, replace, or remove the static assets index.
     pub assets: crate::assets::Change,
     /// Read contents back as well as checking their sizes.
@@ -190,6 +194,7 @@ impl Changes {
     pub fn whole(front: Option<Part>, classes: Vec<(String, String, Part)>) -> Self {
         let mut changes = Self {
             classes: Some(Vec::new()),
+            schedules: Some(Default::default()),
             every_rule: true,
             assets: crate::assets::Change::Remove,
             limits: Some(Default::default()),

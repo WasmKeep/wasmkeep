@@ -62,6 +62,9 @@ pub struct Diff {
     pub placement: Vec<String>,
     /// Policy additions, changes and removals, without client values.
     pub limits: Vec<String>,
+    /// Named jobs added, changed or removed, including a change to their
+    /// embedded timezone rules. Definitions and raw zone bytes are omitted.
+    pub jobs: Vec<String>,
     /// The version before lost its manifest ([`super::Changes::replace_lost`]):
     /// what this cannot show, to say before the switch.
     pub lost: Vec<String>,
@@ -99,6 +102,25 @@ impl Diff {
         let (bm, bs) = before.unwrap_or((&empty_manifest, &empty));
         let (am, as_) = after;
         let mut diff = Self::default();
+        for name in bm
+            .jobs
+            .keys()
+            .chain(am.jobs.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let change = match (bm.jobs.get(name), am.jobs.get(name)) {
+                (None, Some(_)) => "added",
+                (Some(_), None) => "removed",
+                (Some(before), Some(after))
+                    if before != after
+                        || bm.zones.get(&before.timezone) != am.zones.get(&after.timezone) =>
+                {
+                    "changed"
+                }
+                _ => continue,
+            };
+            diff.jobs.push(format!("{name}: {change}"));
+        }
         for name in bm
             .limits
             .keys()
@@ -287,6 +309,7 @@ impl Diff {
                 format!("access {c}: open, no longer written in the version (the same rule)")
             }
         }));
+        out.extend(self.jobs.iter().map(|l| format!("job {l}")));
         out.extend(self.limits.iter().map(|l| format!("limit {l}")));
         out.extend(self.config.iter().map(|l| format!("config {l}")));
         out.extend(self.holds.iter().map(|l| format!("hold {l}")));

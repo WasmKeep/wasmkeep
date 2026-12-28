@@ -2,7 +2,7 @@
 
 use super::Manifest;
 use crate::assets::digest;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -13,6 +13,25 @@ pub use wasmkeep_sdk::jobs::{
 };
 
 const STORED_TIMEOUT_SECONDS: u16 = 3600;
+
+/// One replacement of a version's schedules, including the exact timezone
+/// bytes used by its jobs. UTC is built in and has no entry in `zones`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScheduleSet {
+    pub jobs: BTreeMap<String, Job>,
+    pub zones: BTreeMap<String, Arc<[u8]>>,
+}
+
+impl ScheduleSet {
+    pub(super) fn select(given: Option<Self>, previous: Option<&Manifest>) -> Self {
+        given.unwrap_or_else(|| {
+            previous.map_or_else(Self::default, |m| Self {
+                jobs: m.jobs.clone(),
+                zones: m.zones.clone(),
+            })
+        })
+    }
+}
 
 pub(super) fn line(job: &Job, name: &str) -> String {
     format!(
@@ -197,6 +216,23 @@ impl Manifest {
             return Err(format!(
                 "job {name}: this version does not run scheduled jobs"
             ));
+        }
+        self.check_schedules()
+    }
+
+    // A writer starts with typed fields, not decoded bytes. Validate the
+    // complete stored form too, so target/access edits cannot strand a kept
+    // job and a malformed typed field cannot produce an unreadable version.
+    pub(super) fn check_written_schedules(&self) -> Result<(), String> {
+        if self.jobs.is_empty() && self.zones.is_empty() {
+            return Ok(());
+        }
+        if self.jobs.is_empty() {
+            return Err("zone rules require at least one job".into());
+        }
+        let encoded = self.format();
+        if Self::decode(encoded.as_bytes())? != *self {
+            return Err("schedule fields must preserve the typed manifest in stored form".into());
         }
         self.check_schedules()
     }
