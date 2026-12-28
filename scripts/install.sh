@@ -340,6 +340,8 @@ server() {
     say "copy wasmkeep.toml and the files it names to $home/app, then type"
     say "  sudo systemctl enable --now wasmkeep"
   fi
+  $write_unit && say "It listens on 127.0.0.1:8080. Put a proxy in front, or let it serve HTTPS: https://docs.wasmkeep.dev/deploy/https.html"
+  return 0
 }
 
 main() {

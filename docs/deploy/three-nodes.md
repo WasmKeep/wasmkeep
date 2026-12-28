@@ -174,6 +174,9 @@ runs out of disk, see [Monitoring](../monitoring.md)). A request can go to **any
 forwarded there (one hop), and responses carry `x-wasmkeep-node` so you can
 see where an actor runs. WebSockets work the same way.
 
+Without a load balancer, each node can [serve HTTPS itself](https.md#three-nodes-with-one-name)
+under one name.
+
 No stickiness is needed. Routing by actor path (hashing
 `/actor/<class>/<name>`) saves the forwarding hop, and is an optimisation,
 not a requirement: see [the front door](front-door.md) for HAProxy and nginx

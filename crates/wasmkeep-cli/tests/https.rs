@@ -296,3 +296,101 @@ async fn the_key_is_in_no_bucket_and_no_backup() {
         let _ = s3.delete(&meta.location).await;
     }
 }
+
+/// The guide's way, but for certbot itself, which needs a public name: the first
+/// certificate is one that `openssl` signs, the node answers a challenge from the folder
+/// that certbot writes to, and the guide's hook brings the renewed pair, from links as
+/// certbot keeps them. The node takes it soon, and an open connection stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guides_hook_brings_a_renewed_certificate() {
+    let guide = include_str!("../../../docs/deploy/https.md");
+    let hook = guide
+        .split("<!-- test: certificate-hook -->\n```bash\n")
+        .nth(1);
+    let hook = hook.unwrap().split("```").next().unwrap();
+    // Root's files with the service's group, which this test is not root to make.
+    let hook = hook.replace("-m 640", "-m 600");
+    let mut setup = Setup::new();
+    setup.write("hook", &hook, 0o755);
+    let openssl = guide.split("sudo openssl req").nth(1).unwrap();
+    let openssl = openssl.split("sudo chown").next().unwrap();
+    let openssl = openssl
+        .replace("/etc/wasmkeep/tls", &setup.path("."))
+        .replace("shop.example.com", NAME);
+    let made = Command::new("sh")
+        .args(["-c", &format!("openssl req{openssl}")])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let first = std::fs::read_to_string(setup.path("cert.pem")).unwrap();
+    let renewed = std::mem::replace(&mut setup.cert, first);
+    let key = setup.key.clone();
+    std::fs::set_permissions(
+        setup.path("key.pem"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+
+    let actor = format!("counter={}", counter().display());
+    let webroot = setup.path("acme");
+    let args = [
+        "--listen",
+        "127.0.0.1:0",
+        "--actor",
+        &actor,
+        "--http-listen",
+        "127.0.0.1:0",
+        "--acme-webroot",
+        &webroot,
+    ];
+    let mut child = Running(setup.serve(&args).spawn().unwrap());
+    let log = setup.dir.path().join("serve.log");
+    support::listening_on(&mut child.0, &log, LIMIT);
+    let https = https_of(&setup.log());
+    // As `curl -k`: it is its own authority, which no client takes.
+    let any = reqwest::Client::builder()
+        .no_proxy()
+        .tls_danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let health = any.get(format!("https://{https}/_wasmkeep/health"));
+    assert_eq!(health.send().await.unwrap().status(), 200);
+    let of = Path::new(&webroot).join(".well-known/acme-challenge");
+    std::fs::create_dir_all(&of).unwrap();
+    std::fs::write(of.join("token"), "token.thumbprint").unwrap();
+    let said = setup.log();
+    let http = said.split("clients of http://").nth(1).unwrap();
+    let http = http.split_whitespace().next().unwrap();
+    let url = format!("http://{http}/.well-known/acme-challenge/token");
+    let answer = reqwest::get(url).await.unwrap().text().await.unwrap();
+    assert_eq!(answer, "token.thumbprint");
+
+    // certbot keeps versions in archive/, and links to them in live/.
+    let (archive, live) = (
+        setup.dir.path().join("archive"),
+        setup.dir.path().join("live"),
+    );
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::create_dir_all(&live).unwrap();
+    for (name, text) in [("fullchain", &renewed), ("privkey", &key)] {
+        let kept = archive.join(format!("{name}2.pem"));
+        std::fs::write(&kept, text).unwrap();
+        std::os::unix::fs::symlink(&kept, live.join(format!("{name}.pem"))).unwrap();
+    }
+    let group = Command::new("id").arg("-g").output().unwrap().stdout;
+    let ran = Command::new(setup.path("hook"))
+        .env("RENEWED_LINEAGE", &live)
+        .env("WASMKEEP_TLS", setup.dir.path())
+        .env("WASMKEEP_GROUP", String::from_utf8(group).unwrap().trim())
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    setup.cert = renewed;
+    let started = std::time::Instant::now();
+    while !setup.log().contains("a new certificate") {
+        assert!(started.elapsed() < Duration::from_secs(90));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // The renewed one alone is trusted now.
+    assert_eq!(asked(&setup, https, "/actor/counter/a").await.0, 200);
+}

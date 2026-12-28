@@ -16,6 +16,16 @@
   free they were fenced and taken) and `wasmkeep_restore_part_seconds` (the listing,
   the reads, what the witness held).
 
+- **A node can serve HTTPS itself**, for a server without a proxy in front:
+  `serve --https-listen` with a certificate that you bring (`--tls-cert`,
+  `--tls-key`). A renewed one is taken without a restart, and no connection
+  closes for it. `--http-listen` sends clients on from plain HTTP and answers
+  certbot's challenges. On this port the node tells the app the client's address,
+  the host and the scheme itself, whatever the client says of them, and one
+  client address may hold 256 connections. The end of a certificate is a metric,
+  a line of `wasmkeep cluster status` and an alert. [The guide](../deploy/https.md),
+  and [when a proxy is less work](../deploy/https.md#https-without-a-proxy).
+
 ### Changed
 
 - A dead node's actors are free **when its lease and the grace end**, about 15 s after
