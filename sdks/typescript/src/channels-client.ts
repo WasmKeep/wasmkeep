@@ -595,12 +595,16 @@ export class ChannelClient {
         if (!lost.length) return;
         this.options.onState?.("disconnected");
         // A lost socket has one counter of its own; once open again the
-        // channels subscribe there, `pending` at a time.
+        // channels subscribe there, `pending` at a time. Every channel that
+        // is nowhere then, not this socket's alone: the delay replaces that
+        // of a socket lost just before (both sockets of a move, say), whose
+        // channels would wait for ever.
         const delay = backoff(this.attempt++, this.random, code);
         if (this.reconnect !== undefined) this.clock.clear(this.reconnect);
         this.reconnect = this.clock.set(() => {
             this.reconnect = undefined;
-            for (const ch of lost) this.place(ch);
+            for (const ch of this.channels)
+                if (!ch.sub && !ch.plain && ch.timer === undefined) this.place(ch);
         }, delay);
     }
     /** @internal */ forget(ch: Channel, code: number, reason: string) {

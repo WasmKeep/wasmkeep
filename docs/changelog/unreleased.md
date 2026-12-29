@@ -155,6 +155,11 @@
   its next keepalive. The edge now tells such a page the head, as it tells the sockets it kept through
   a hibernation, and the page fetches what it lacks.
 
+- **A channel could stay closed after a network loss during a move.** When a node asks the browser's
+  channel client to move to a new socket, some channels are still on the old one for a moment. If both
+  sockets were then lost, the second loss replaced the first one's delay, and the channels of the first
+  were never subscribed again. Every channel that is nowhere is now subscribed again when the delay ends.
+
 - **A migration whose commit could not be made durable was reported as failed.** The database actor
   answered `migration-failed` with "nothing of the request ran" and refused the same list for 30 s,
   though the migration was applied on the node and usually became durable soon after. It now answers
