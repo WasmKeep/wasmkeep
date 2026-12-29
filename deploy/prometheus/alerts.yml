@@ -269,6 +269,21 @@ groups:
             served, and the node does not take it. The one before is served to
             its end. The node's log says why.
 
+      - alert: WasmKeepClockOff
+        expr: abs(wasmkeep_clock_offset_milliseconds{to="nodes"}) > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The clock of {{ $labels.instance }} is {{ $value }} ms off from the other nodes'"
+          description: >-
+            The nodes' leases allow for one second. From seven seconds apart
+            on, a node that loses the bucket can act for an actor that another
+            one has taken. Look at the time service of this machine
+            (timedatectl, chronyc tracking) and have it set the clock. If two
+            nodes name each other, either clock may be the wrong one: compare
+            both with a third.
+
       - alert: WasmKeepLeaseLost
         expr: >-
           wasmkeep_not_ready{reason=~"bucket unreachable [(]node lease not renewed[)]|this node holds no lease"} == 1

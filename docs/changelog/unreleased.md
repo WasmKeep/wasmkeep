@@ -27,8 +27,9 @@
   and [when a proxy is less work](../deploy/https.md#https-without-a-proxy).
 
 - A node says how far its **clock is off** from the other nodes', and warns from 1 s on. `cluster
-  status` and `wasmkeep_clock_offset_milliseconds` show it. Nothing else changes: it is for
-  you to set the clock ([details](../protocols/leases.md#a-clock-that-is-off)).
+  status` and `wasmkeep_clock_offset_milliseconds` show it, and the alert `WasmKeepClockOff` tells you
+  after five minutes. Nothing else changes: it is for you to set the clock
+  ([details](../protocols/leases.md#a-clock-that-is-off)).
 
 ### Changed
 
