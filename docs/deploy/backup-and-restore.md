@@ -435,7 +435,8 @@ long as it runs. Start that node again.
 [began encrypted](encrypting-an-app.md#a-new-app-with-its-files) are encrypted in the backup
 too, those of any other are not, also where its state is. File names, stored sizes, times
 and static assets remain visible. In an app that takes encrypted files only, `create` names one
-that is in the clear all the same: something else wrote it, and its nodes refuse it.
+that is in the clear all the same: something else wrote it, and its nodes refuse it. `restore`
+brings it as it is and names it, before it changes anything and at its end.
 
 **A backup from before an app was encrypted** is not restored into one that takes nothing in the
 clear. The command says so before it changes anything. Restore it into another prefix.

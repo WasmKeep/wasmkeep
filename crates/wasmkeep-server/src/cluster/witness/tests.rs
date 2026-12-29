@@ -1243,6 +1243,7 @@ async fn a_sweep_does_not_count_what_the_app_takes_no_more() {
         oldest: 0,
         used,
         files: None,
+        turn: wasmkeep_cluster::sealed_state::Turn::default(),
     };
     let sealed = line(Use::Sealed);
     keys.advance(&secrets, line(Use::Unused), sealed)

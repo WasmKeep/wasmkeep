@@ -304,5 +304,6 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_blob_downloads_open` | gauge | none | Downloads through node links open now on this process. |
 | `wasmkeep_blob_node_link_requests_total` | counter | app, `outcome` (`ok`, `expired`, `bad_token`, `wrong_app`, `exists`, `wrong_size`, `busy`, `slow`, `full`) | Node-link requests answered. |
 | `wasmkeep_blob_sweeps_total` | counter | app, `outcome` (`swept`, `not_deleted`, `final`, `aged_out`, `failed`, `old_epoch`) | Sweep records of deleted actors' files this node acted on. |
+| `wasmkeep_blob_sealed_again_total` | counter | app, `outcome` (`sealed`, `changed`, `stuck`, `failed`) | Files in the clear that this node came to write back encrypted, by tenant, app and outcome. |
 | `wasmkeep_blob_stored_bytes` | gauge | app | Bytes of an app's files at its last hourly count. |
 | `wasmkeep_blob_stored_files` | gauge | app | Files of an app at its last hourly count. |

@@ -1564,7 +1564,12 @@ async fn execute_in(
             .map(|of_it| of_it.map(|(_, actor)| actor))
             .transpose()
     });
-    let plan = Plan::new(&into, &reading, &id, places, actors, &run.files)?;
+    let from = files::Archive {
+        store: archive,
+        prefix: ap,
+        lanes,
+    };
+    let plan = Plan::new(&into, &reading, &id, places, actors, &run.files, from)?;
     let adoption = plan.check().await.map_err(unchanged)?;
     plan.gate(&gated, checked.raise, now_ms()?)
         .await

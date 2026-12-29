@@ -34,7 +34,7 @@ use object_store::{ObjectStoreExt as _, PutPayload};
 
 use super::{
     ATTEMPTS, CURRENT, Current, FilesUse, Listed, MAX_OBJECT, NONE, OfFiles, Plain, Proven as _,
-    RESERVATION, StateKeyError, StateKeys, Use, answered, copy_name, covered, id_of, new_key,
+    RESERVATION, StateKeyError, StateKeys, Turn, Use, answered, copy_name, covered, id_of, new_key,
     object_name, parse_copy, parse_object_name, unhex,
 };
 use crate::sealed::{DataKey, DataKeyId};
@@ -354,6 +354,10 @@ impl StateKeys {
             oldest,
             used: before.map_or(Use::Sealed, |before| before.used.max(Use::Sealed)),
             files,
+            // The target's own, while it stands as it stood.
+            turn: before
+                .filter(|before| before.files == files)
+                .map_or_else(Turn::default, |before| before.turn),
         };
         let adoption = Adoption {
             before,

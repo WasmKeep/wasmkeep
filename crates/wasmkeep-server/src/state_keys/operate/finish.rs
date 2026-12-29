@@ -285,7 +285,9 @@ impl Operator {
         }
         let mut began = BTreeSet::new();
         'again: for _ in 0..TIMES {
-            let quiet = self.wait_quiet(line.number, wait).await?;
+            let quiet = self
+                .wait_quiet(Quiet::new(line.number, &self.lease), wait)
+                .await?;
             self.check_no_ask(to).await?;
             // Before the look for one that is under way.
             let restored = self.restored().await?;
@@ -364,7 +366,7 @@ impl Operator {
     }
 
     /// The line of an app that is sealed, checked.
-    async fn line(&self, secrets: &[SecretsKey]) -> Result<Current, OperateError> {
+    pub(super) async fn line(&self, secrets: &[SecretsKey]) -> Result<Current, OperateError> {
         let read = self.keys.read_current(secrets).await?;
         let line = read.map(|(line, _)| line);
         line.filter(|line| line.used > Use::Unused)
@@ -447,9 +449,12 @@ impl Operator {
         read.map_err(|e| OperateError::App(e.to_string()))
     }
 
-    /// Waits until nothing older than data key `number` can come from any node.
-    async fn wait_quiet(&self, number: u64, wait: Wait<'_>) -> Result<Quiet, OperateError> {
-        let quiet = Quiet::new(number, &self.lease);
+    /// Waits until nothing older than what `quiet` is for can come from any node.
+    pub(super) async fn wait_quiet(
+        &self,
+        quiet: Quiet,
+        wait: Wait<'_>,
+    ) -> Result<Quiet, OperateError> {
         let mut quiet = quiet.with_late_ms(self.late_ms);
         let started = Instant::now();
         let mut said = None;

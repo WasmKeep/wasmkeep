@@ -408,6 +408,7 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
         oldest,
         used: Use::Sealed,
         files: None,
+        turn: wasmkeep_server::state_keys::Turn::default(),
     };
     line.advance(secrets, stands(0), stands(1)).await.unwrap();
     seals(1).await;

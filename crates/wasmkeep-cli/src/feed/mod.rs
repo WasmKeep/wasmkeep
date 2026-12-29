@@ -670,6 +670,7 @@ async fn went_back(
         oldest,
         used: if only { Use::SealedOnly } else { Use::Sealed },
         files: None,
+        turn: wasmkeep_server::state_keys::Turn::default(),
     };
     match now {
         Some(now) if !now.is_behind(&seen) => {

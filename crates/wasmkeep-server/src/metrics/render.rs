@@ -1377,6 +1377,13 @@ pub(super) fn render_page(
     );
     app_family(
         &mut out,
+        "wasmkeep_blob_sealed_again_total",
+        "Files in the clear that this node came to write back encrypted, by tenant, app and outcome.",
+        &m.files_sealed_again,
+        &FILE_SEALED_AGAIN_OUTCOMES,
+    );
+    app_family(
+        &mut out,
         "wasmkeep_blob_node_link_requests_total",
         "Node-link requests answered, by tenant, app and outcome.",
         &m.blob_node_links,

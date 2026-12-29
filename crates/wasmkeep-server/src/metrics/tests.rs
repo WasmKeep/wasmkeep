@@ -698,6 +698,11 @@ fn bounded_families_are_on_the_page_at_zero_from_the_start() {
             "wasmkeep_blob_sweeps_total{{tenant=\"default\",app=\"default\",outcome=\"{o}\"}} 0"
         ));
     }
+    for o in FILE_SEALED_AGAIN_OUTCOMES {
+        expected.push(format!(
+            "wasmkeep_blob_sealed_again_total{{tenant=\"default\",app=\"default\",outcome=\"{o}\"}} 0"
+        ));
+    }
     for o in FRONT_CALL_OUTCOMES {
         expected.push(format!(
             "wasmkeep_front_calls_total{{tenant=\"default\",app=\"default\",outcome=\"{o}\"}} 0"

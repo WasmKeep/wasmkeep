@@ -1,11 +1,11 @@
 //! Writing files that are encrypted.
 
 use object_store::{MultipartUpload, PutResult, UploadPart};
-use wasmkeep_wit::wasmkeep::actor::blobs::{Condition, WriteOptions};
+use wasmkeep_wit::wasmkeep::actor::blobs::WriteOptions;
 use wasmtime::component::ResourceTable;
 
 use super::super::super::bucket::PART;
-use super::super::super::{MAX_BUFFERED, MAX_FILE_CEILING, Write, streams};
+use super::super::super::{MAX_BUFFERED, MAX_FILE_CEILING, streams};
 use super::*;
 use crate::sealed::file::largest_in;
 
@@ -563,6 +563,9 @@ async fn what_is_not_known_is_never_taken_for_the_clear() {
         async fn stand(&self) -> Result<Stand, String> {
             Err("denied".into())
         }
+        async fn stand_anew(&self) -> Result<Stand, String> {
+            Err("denied".into())
+        }
         async fn key(&self, _: u64) -> Result<Arc<DataKey>, NoKey> {
             panic!("asked for a key")
         }
@@ -605,5 +608,86 @@ async fn what_is_not_known_is_never_taken_for_the_clear() {
         }
         let there = store.get(&at).await.unwrap().bytes().await.unwrap();
         assert_eq!(&there[..], b"there");
+    }
+}
+
+/// Before the first file is encrypted they are stored in the clear, but for one that would pass
+/// for an encrypted one later. A large one whose parts are still sent when it begins leaves
+/// nothing: an hour later nobody stores one in the clear any more, however long that took.
+#[tokio::test]
+async fn nothing_in_the_clear_is_stored_once_files_are_encrypted() {
+    let (app, store) = app(Files::Links);
+    let file = content(MAX_BUFFERED as usize + 9);
+    app.save("small", b"small", any()).await.unwrap();
+    assert_eq!(
+        app.object("small").await.unwrap(),
+        (b"small".to_vec(), KIND.into())
+    );
+    app.save_streamed("large", &file, any()).await.unwrap();
+    assert!(app.object("large").await.unwrap() == (file.clone(), KIND.into()));
+
+    let mut marked = file.clone();
+    marked[..7].copy_from_slice(b"WKSEAL\0");
+    for size in [7, marked.len()] {
+        let saved = app.save_streamed("marked", &marked[..size], any()).await;
+        assert!(matches!(saved, Err(BlobError::NotAllowed(why)) if why.contains("WKSEAL")));
+    }
+    assert!(app.object("marked").await.is_none());
+
+    // Nor one that a node began to send before it was told anything of the files.
+    store.parts.told();
+    app.at(Files::Plain, 0);
+    let stands = Arc::clone(&app.stands);
+    store.parts.before(move |part| {
+        if part == 1 {
+            stands.0.lock().unwrap().0 = Files::Links;
+        }
+    });
+    let saved = app.save_streamed("marked", &marked, any()).await;
+    assert!(matches!(saved, Err(BlobError::NotAllowed(why)) if why.contains("WKSEAL")));
+    assert!(app.object("marked").await.is_none());
+    assert_eq!(store.parts.told().2, 1);
+
+    let stands = Arc::clone(&app.stands);
+    store.parts.before(move |part| {
+        if part == 1 {
+            stands.0.lock().unwrap().0 = Files::Sealed;
+        }
+    });
+    let late = app.save_streamed("late", &file, any()).await;
+    assert!(matches!(late, Err(BlobError::Unavailable(why)) if why.contains("write it again")));
+    assert!(app.object("late").await.is_none());
+    let (_, completed, aborted) = store.parts.told();
+    assert_eq!((completed, aborted), (0, 1));
+}
+
+/// A process can stand still between any two requests, for hours. So one in the clear is not sent
+/// on what was known when the write began: also not the one that is sent again since the first got
+/// no answer.
+#[tokio::test]
+async fn a_small_file_is_not_sent_in_the_clear_on_what_was_known_before() {
+    for (condition, size, loses) in [
+        (Condition::Any, 5, false),
+        // It asks what is there first.
+        (Condition::Any, MAX_BUFFERED as usize, false),
+        (Condition::Absent, 5, false),
+        (Condition::Any, 5, true),
+    ] {
+        let (app, store) = app(Files::Links);
+        let write = Write {
+            content_type: KIND.into(),
+            condition,
+        };
+        let asks = if loses { 2 } else { 1 };
+        *app.stands.2.lock().unwrap() = Some((asks, Files::Sealed));
+        if loses {
+            *store.parts.loses_answers.lock().unwrap() = 1;
+        }
+        let saved = app.save("late", &content(size), write).await;
+        assert!(
+            matches!(saved, Err(BlobError::Unavailable(why)) if why.contains("write it again"))
+        );
+        assert_eq!(app.object("late").await.is_some(), loses);
+        assert_eq!(store.parts.puts.lock().unwrap().len(), usize::from(loses));
     }
 }

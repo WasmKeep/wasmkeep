@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wasmkeep_server::sealed::{DataKey, Form, ObjectName, seal};
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{
-    Adoption, Bring, Current, FilesUse, NoAnswer, StateKeyError, StateKeys, Use,
+    Adoption, Bring, Current, FilesUse, NoAnswer, StateKeyError, StateKeys, Turn, Use,
 };
 use wasmkeep_server::{StateRoot, apps};
 
@@ -71,6 +71,7 @@ pub(super) struct Plan<'a> {
     holds: Holds,
     needed: BTreeSet<u64>,
     files: &'a files::Needs,
+    archive: files::Archive<'a>,
     /// The target is not where the run was made.
     copy: bool,
     /// Where the run was made, and the target, as they are compared.
@@ -200,7 +201,7 @@ impl Target {
 impl<'a> Plan<'a> {
     /// `run` is the run's id, `actors` the manifests to restore, and `places`
     /// where the run was made and where the target is: one address, bucket and
-    /// prefix is one place, whatever answers there.
+    /// prefix is one place, whatever answers there. `archive` is where the run lies.
     pub(super) fn new(
         target: &'a Target,
         reading: &'a Reading,
@@ -208,6 +209,7 @@ impl<'a> Plan<'a> {
         places: [String; 2],
         actors: impl Iterator<Item = anyhow::Result<Value>>,
         files: &'a files::Needs,
+        archive: files::Archive<'a>,
     ) -> anyhow::Result<Self> {
         let mut holds = Holds::default();
         for actor in actors {
@@ -236,6 +238,7 @@ impl<'a> Plan<'a> {
                 .copied()
                 .collect(),
             files,
+            archive,
             holds,
             copy: places[0] != places[1],
             places,
@@ -243,7 +246,8 @@ impl<'a> Plan<'a> {
     }
 
     /// Whether the target may be written to as the run needs, and what that
-    /// changes for it. Reads only.
+    /// changes for it. Reads only: the target, and for one that encrypts its files the beginning of
+    /// those of a run from before it was said.
     pub(super) async fn check(&self) -> anyhow::Result<Option<Adoption>> {
         let (app, run) = (&self.target.app, self.run);
         let Stands {
@@ -258,8 +262,18 @@ impl<'a> Plan<'a> {
                 self.holds.plain
             );
         }
+        // One that takes encrypted files only refuses each in the clear, below.
+        let files = stands.and_then(|now| now.files);
+        if files.is_some_and(|files| files.used == FilesUse::Sealed)
+            && let Some(rel) = self.files.marked(&self.archive).await?
+        {
+            bail!(
+                "{app} encrypts its files in the target bucket, and {rel} of backup run {run}, from \
+                 before that, begins as an encrypted one does and is none: no node would open it. \
+                 Restore the run into another prefix"
+            );
+        }
         let Some(held) = self.held else {
-            let files = stands.and_then(|now| now.files);
             let only = files.is_some_and(|files| files.used == FilesUse::SealedOnly);
             self.takes_plain(!only)?;
             return Ok(None);
@@ -373,6 +387,11 @@ impl<'a> Plan<'a> {
         let Some(adoption) = adoption else {
             return notes;
         };
+        if !adoption.takes_file(None)
+            && let Some(refused) = self.files.says_refused(app)
+        {
+            notes.push(format!("WARNING: {refused}"));
+        }
         let [source, target] = &self.places;
         notes.push(if self.copy {
             format!(
@@ -542,7 +561,14 @@ impl Settled<'_> {
     ) -> anyhow::Result<Vec<String>> {
         let app = &self.plan.target.app;
         let stands = self.plan.target.reader().await?.stands().await;
-        if stands != self.stood {
+        // How far a conversion of the app's files is says nothing of what the app takes.
+        let takes = |line: Option<Current>| {
+            line.map(|line| Current {
+                turn: Turn::default(),
+                ..line
+            })
+        };
+        if takes(stands) != takes(self.stood) {
             let shown = |line: Option<Current>| {
                 line.map_or_else(
                     || "not encrypted".into(),
@@ -578,6 +604,7 @@ impl Settled<'_> {
             "`wasmkeep state seal --finish --app {app}` ends that, once it has checked the history"
         );
         if let Some((adoption, now, _)) = &self.adopted
+            && let now = stands.as_ref().unwrap_or(now)
             && adoption.run.used == Use::SealedOnly
             && now.used == Use::Sealed
         {
@@ -594,6 +621,13 @@ impl Settled<'_> {
                      backup: plain history is read again. {finish}."
                 ));
             }
+        }
+        // Said again, below all that a long restore printed.
+        if let Some((adoption, ..)) = &self.adopted
+            && !adoption.takes_file(None)
+            && let Some(refused) = self.plan.files.says_refused(app)
+        {
+            says.push(format!("WARNING: {refused}"));
         }
         if plain > 0 && self.opener.stands().await.is_some() {
             says.push(format!(

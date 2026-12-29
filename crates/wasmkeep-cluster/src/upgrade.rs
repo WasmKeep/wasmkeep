@@ -662,6 +662,15 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[crate::sealed_state::WORD]),
         "the_known_files_still_open_and_seal_the_same",
     ),
+    // What the same field says of an app that is there already, whose files are still in the clear
+    // (`files=links`), and the time beside a step since when every node knows it (ADR 0063,
+    // section 8). A node of before refuses such a line.
+    row(
+        "files of state-keys/current, for an app that has some",
+        OLD_FILES_SEALING_RELEASE,
+        Rule::Gate(&[crate::sealed_state::WORD]),
+        "a_line_says_where_an_app_with_files_is_on_its_way",
+    ),
     // The furthest `state-keys/current` this node saw of an encrypted app, in
     // its data directory (ADR 0051, section 8). An older binary does not read
     // it; one that a node cannot read refuses the app until the operator
@@ -693,6 +702,13 @@ pub const FILES_SEALING_BUILT: bool = true;
 
 /// The release that does: the `since` of the row `wasmkeep-sealed 2`.
 pub const FILES_SEALING_RELEASE: Minor = m(0, 26);
+
+/// Whether this build lets an app that is there already get its files encrypted (ADR 0063,
+/// section 8). Reading such an app's line, and what it says, is in every build that has this.
+pub const OLD_FILES_SEALING_BUILT: bool = false;
+
+/// The release that does: the `since` of the row of that line.
+pub const OLD_FILES_SEALING_RELEASE: Minor = m(0, 27);
 
 /// The first version that backs up a sealed app and verifies such a backup, given
 /// its key: before the one that lets an app be sealed. An older `wasmkeep backup`
