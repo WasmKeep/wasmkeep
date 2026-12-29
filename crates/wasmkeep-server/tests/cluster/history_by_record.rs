@@ -463,7 +463,6 @@ async fn a_recorded_head_is_not_hidden_for_good_by_a_late_upload() {
 /// restore never reaches, and the actor would wait for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_tail_behind_a_late_upload_is_resolved() {
-    use object_store::ObjectStoreExt as _;
     if !over_tls() {
         return;
     }
@@ -492,25 +491,9 @@ async fn an_empty_tail_behind_a_late_upload_is_resolved() {
     let (head, stamp, _) = stamped(&t.shared).await;
     assert_eq!((head.generation, stamp), (first, named.generation));
     t.kill(second);
-    // One more upload of the first hold, on its way for all this time. What is in it
-    // does not matter: nobody reads it.
-    let late = Segment {
-        id: SegmentId {
-            generation: first,
-            txid: head.txid + 1,
-        },
-        parent_generation: head.generation,
-    };
-    let keys = bucket_keys(&t.shared).await;
-    let one = keys.iter().find(|k| k.contains("t/x/wal/")).unwrap();
-    let folder = &one[..one.rfind("wal/").unwrap()];
-    let key = StorePath::from(format!("{folder}{}", segment_key(&late)));
-    t.shared
-        .put(&key, b"a late upload".to_vec().into())
-        .await
-        .unwrap();
+    let late = late_upload_on(&t.shared, first, head).await;
     let plan = plan_restore(&listed(&t.shared).await).unwrap();
-    assert_eq!(plan.head(), late.id, "the listing alone ends at it");
+    assert_eq!(plan.head(), late, "the listing alone ends at it");
 
     let r = served_by(&t, last, Duration::from_secs(30)).await;
     assert_eq!(r.body.trim(), "1", "what the second hold's reader was told");
@@ -725,4 +708,190 @@ async fn a_write_on_the_witness_after_an_anchor_is_found_by_the_next_hold() {
     bucket.down.store(true, Ordering::SeqCst);
     let read = read_on(&t.nodes[last.0], last.1).await;
     assert_eq!(read, "2", "the acknowledged write survived");
+}
+
+/// Whether this build's own nodes go by the record in an app that they made.
+pub(crate) fn is_open() -> bool {
+    wasmkeep_cluster::upgrade::this_minor().unwrap() == new_minor()
+}
+
+pub(crate) fn head_and_stamp(record: &OwnerRecord) -> (Position, u64) {
+    let recorded = record.recorded.as_ref().unwrap();
+    (recorded.head, recorded.set_at)
+}
+
+/// Gives up what x's record points at, as `wasmkeep actor accept-loss` does with the gate
+/// open or shut: the generation whose writes are gone.
+pub(crate) async fn accept_loss(store: &Arc<dyn ObjectStore>, open: bool) -> u64 {
+    use wasmkeep_cluster::takeover::{Loss, accept_loss, accept_loss_by_record};
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(store), "");
+    let key = test_key(Family::Owners, "t/x");
+    let started = std::time::Instant::now();
+    loop {
+        // Released by now, or its holder is dead (by its lease, which the caller waited for).
+        let free = async |_: &str, _: &str| Ok(false);
+        let loss = if open {
+            let listing = async || Ok(listed(store).await);
+            accept_loss_by_record(&bucket, &key, |_| true, free, listing).await
+        } else {
+            accept_loss(&bucket, &key, |_| true, free).await
+        };
+        let loss = loss.unwrap();
+        if let Loss::Accepted(given) = loss {
+            return given.generation;
+        }
+        // The waiting taker's release may still be in flight.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the loss was never accepted: {loss:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The holder's bucket takes nothing and then its witness is lost, so it gives the actor up:
+/// its record says how far the writes reach that it acknowledged, and that only that witness
+/// has them. Then the holder is lost too, and the loss is accepted. The bucket has no such
+/// head, so the record keeps none: the next node opens the actor, with what the bucket has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_that_only_a_lost_witness_had_goes_with_the_accepted_loss() {
+    if !over_tls() {
+        return;
+    }
+    let mut t = trio_on(
+        bucket_at(new_minor()).await,
+        None,
+        None,
+        &|config: &mut ActorConfig| {
+            goes_by_record(config);
+            patient(config);
+        },
+    )
+    .await;
+    let (witness, other) = owned_by_a(&t).await;
+    let of_a = record(&t.shared).await.unwrap().generation;
+    keep_from_taking(&t, other);
+    backlog_on_a(&t, 4).await;
+    let (gone, last) = (t.index(witness), t.index(other));
+    t.kill(witness);
+    stop_listening(t.nodes.remove(gone)).await;
+    let r = send(t.node("a").addr, "POST", PATH, "").await;
+    assert_ne!(r.status, 200, "{}", r.body);
+    eventually("a gives the actor up", async || {
+        record(&t.shared).await.unwrap().holder.is_none()
+    })
+    .await;
+    t.kill("a");
+    let (head, stamp, _) = stamped(&t.shared).await;
+    assert_eq!(stamp, of_a);
+    let plan = plan_restore(&listed(&t.shared).await).unwrap();
+    assert!(plan.head().txid < head.txid, "{head:?} is in the bucket");
+
+    assert_eq!(accept_loss(&t.shared, true).await, of_a);
+    let rec = record(&t.shared).await.unwrap();
+    assert_eq!(head_and_stamp(&rec), (Position::Unknown, 0));
+    assert_eq!(rec.recorded.unwrap().loss_accepted, Some(of_a));
+    *t.flaky[last].fail_puts_of.lock().unwrap() = None;
+    // The witness is gone from `nodes`, not from `flaky`.
+    let node = &t.nodes[last - usize::from(last > gone)];
+    assert_eq!(read_on(node, other).await, "1", "what the bucket has");
+    let r = send(node.addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+    // It is still said by the record, whatever was written since.
+    let now = record(&t.shared).await.unwrap();
+    assert!(matches!(head_and_stamp(&now).0, Position::Known { .. }));
+    let over = wasmkeep_cluster::takeover::over(&now, of_a);
+    assert_eq!(over, Some(wasmkeep_cluster::takeover::Over::LossAccepted));
+}
+
+/// A hold dies with an upload on its way. The next one tells what it restored without that,
+/// names a witness, and both are lost; the operator accepts the loss. Then the upload lands.
+/// The record still says which history the second hold took, so it is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_upload_is_left_out_after_an_accepted_loss() {
+    use object_store::ObjectStoreExt as _;
+    if !over_tls() {
+        return;
+    }
+    let t = trio_on(
+        bucket_at(new_minor()).await,
+        None,
+        None,
+        &|config: &mut ActorConfig| goes_by_record(config),
+    )
+    .await;
+    let (last, second) = owned_by_a(&t).await;
+    let first = record(&t.shared).await.unwrap().generation;
+    t.kill("a");
+    let r = served_by(&t, second, Duration::from_secs(20)).await;
+    assert_eq!(r.body.trim(), "1");
+    eventually("the second hold names its witness", async || {
+        let now = record(&t.shared).await.unwrap();
+        now.generation > first && now.witness().is_some()
+    })
+    .await;
+    let named = record(&t.shared).await.unwrap();
+    // Both, and nobody else is there: what follows is the operator's.
+    t.kill(second);
+    t.kill(last);
+    let released = OwnerRecord {
+        holder: None,
+        generation: named.generation + 1,
+        recorded: Some(wasmkeep_cluster::recorded_head::RecordedHead {
+            witness: None,
+            tail: named
+                .witness()
+                .map(|w| wasmkeep_cluster::recorded_head::Tail {
+                    node: w.node,
+                    store: w.store,
+                    generation: named.generation,
+                }),
+            ..named.recorded.unwrap()
+        }),
+    };
+    // A taker that found the witness silent.
+    let key = StorePath::from(test_key(Family::Owners, "t/x"));
+    t.shared.put(&key, released.encode().into()).await.unwrap();
+    assert_eq!(accept_loss(&t.shared, true).await, named.generation);
+    let rec = record(&t.shared).await.unwrap();
+    assert_eq!(head_and_stamp(&rec), head_and_stamp(&named));
+    let (head, _, _) = stamped(&t.shared).await;
+    let late = late_upload_on(&t.shared, first, head).await;
+    let plan = plan_restore(&listed(&t.shared).await).unwrap();
+    assert_eq!(plan.head(), late, "the listing alone ends at it");
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = node_configured(
+        "d",
+        dir.path(),
+        &t.shared,
+        Duration::from_secs(300),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        goes_by_record,
+    )
+    .await;
+    assert_eq!(read_on(&node, "d").await, "1", "what the reader was told");
+}
+
+/// One more upload of the hold `of`, on `head`, that was on its way for all this time. What
+/// is in it does not matter: nobody reads it.
+async fn late_upload_on(store: &Arc<dyn ObjectStore>, of: u64, head: SegmentId) -> SegmentId {
+    use object_store::ObjectStoreExt as _;
+    let late = Segment {
+        id: SegmentId {
+            generation: of,
+            txid: head.txid + 1,
+        },
+        parent_generation: head.generation,
+    };
+    let keys = bucket_keys(store).await;
+    let one = keys.iter().find(|k| k.contains("t/x/wal/")).unwrap();
+    let folder = &one[..one.rfind("wal/").unwrap()];
+    let key = StorePath::from(format!("{folder}{}", segment_key(&late)));
+    let body = b"a late upload".to_vec();
+    store.put(&key, body.into()).await.unwrap();
+    late.id
 }

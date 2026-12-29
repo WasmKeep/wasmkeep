@@ -14,9 +14,7 @@
 //! chain proves a recorded head ([`prove`]), and the one decision of ADR 0068
 //! ([`wasmkeep_cluster::ancestry`]): what is left out before anything is planned, whether a
 //! hold's history is settled, and what a tool may keep. The anchor (the record written once
-//! more, before the component is instantiated) is written here as the server does it. What
-//! the server does not have yet is marked `to take over`: an `accept-loss` that keeps the
-//! head and stamp it found.
+//! more, before the component is instantiated) is written here as the server does it.
 //!
 //! Five servers run the same steps: the released one, the first repair (a row in the
 //! history), the repair tried for `0.26.1`, the design's second draft, and the design.
@@ -893,8 +891,9 @@ impl World {
         }
     }
 
-    /// `accept-loss`: the tail goes. To take over: the head and stamp that the bucket
-    /// proved stay; until then the record forgets them.
+    /// `accept-loss`: the tail goes, and the head and stamp stay. There is no witness here,
+    /// so every head is one that the bucket has; one that it does not have goes with the
+    /// tail, which `wasmkeep_cluster::takeover` tests.
     fn accept_loss(&mut self) {
         let Some(record) = self.record.clone().filter(|r| r.tail) else {
             return;

@@ -452,6 +452,12 @@ or name one actor in place of `--node`, or beside it: then only if it waits for 
 is free. It writes it one generation up, naming nobody, with no pointer and no recorded
 head. The writes that only the witness had are given up. This cannot be undone.
 
+In an app finalized at 0.28 or later, the head and its `set-at` stay if the bucket has
+that head ([ADR 0068](../adr/0068-which-history-is-an-actors.md)). One that only the
+witness had becomes `unknown`: no restore would ever reach it. The record then has a last
+line, `loss-accepted <generation>`: whose writes were given up. Every later record of the
+actor carries it, until the next accepted loss.
+
 A record names its witness even when the backlog is empty. So after such a loss every
 actor of that pair waits, also those that lost nothing.
 

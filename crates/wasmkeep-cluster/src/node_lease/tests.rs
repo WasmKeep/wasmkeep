@@ -3483,6 +3483,7 @@ fn a_version_2_record_is_read_but_never_written_over() {
     run(lease.start(None)).unwrap();
     let a = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg());
     let recorded = RecordedHead {
+        loss_accepted: None,
         head: Position::Known {
             generation: 4,
             txid: 9,
@@ -4953,6 +4954,79 @@ mod peers {
         lands();
         hold_cell::acknowledge(&cell, || true, Some(head(4))).unwrap();
         assert_eq!(naming(None), Err(NoRewrite::Spent), "once");
+    }
+
+    /// An accepted loss stays in the record through everybody who writes one, whatever else
+    /// changes in it: a hold taken over nobody and over a dead one, its anchor, a naming, a
+    /// "no witness", its release (verified, or not), an idle pass, and the release of an
+    /// acquisition that nobody knew had landed.
+    #[test]
+    fn every_writer_of_a_record_carries_an_accepted_loss() {
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let head = |txid| Position::Known {
+            generation: 1,
+            txid,
+            checksum: 7,
+        };
+        let lost = |holder: Option<(&str, &str)>, generation, loss_accepted| {
+            let holder = holder.map(|(n, i)| (n.to_owned(), i.to_owned()));
+            let recorded = crate::recorded_head::RecordedHead {
+                head: head(2),
+                set_at: 4,
+                loss_accepted,
+                ..crate::recorded_head::RecordedHead::UNKNOWN
+            };
+            OwnerRecord {
+                holder,
+                generation,
+                recorded: Some(recorded),
+            }
+            .encode()
+        };
+        for loss in [None, Some(3)] {
+            let mut seen = Vec::new();
+            let mut carried = |writer: &'static str| {
+                assert_eq!(read(&mem).recorded.unwrap().loss_accepted, loss, "{writer}");
+                seen.push((writer, read(&mem).encode()));
+            };
+            let acquire = || run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            // Of the process before the one that has that node's lease.
+            mem.overwrite("owners/x", Some(&lost(Some(("b", "i1")), 5, loss)));
+            acquire();
+            carried("an acquisition over a dead holder");
+            mem.overwrite("owners/x", Some(&lost(None, 6, loss)));
+            let cell = Mutex::new(Some(acquire()));
+            carried("an acquisition");
+            hold_cell::verify(&cell, || true, head(2)).unwrap();
+            let writes = || assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            a.anchoring(&cell, || true).unwrap();
+            writes();
+            carried("an anchor");
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            writes();
+            carried("a naming");
+            hold_cell::acknowledge(&cell, || true, Some(head(3))).unwrap();
+            a.rewriting(&cell, || true, None).unwrap();
+            writes();
+            carried("a \"no witness\"");
+            let ended = hold_cell::end(&cell).unwrap();
+            assert_eq!(run(a.release(&ended)), Released::Released);
+            carried("a release");
+            assert_eq!(run(a.release(&acquire())), Released::Released);
+            carried("a release that verified nothing");
+            let pass = run(a.acquire_unchanged("owners/x", |_| true, || true)).unwrap();
+            carried("an idle pass");
+            assert_eq!(run(a.release(&pass)), Released::Released);
+            carried("an idle pass's release");
+            mem.overwrite("owners/x", Some(&lost(Some(("a", "i1")), 20, loss)));
+            let resolved = run(a.resolve("owners/x", 20, None, false));
+            assert_eq!(resolved, Released::Released);
+            carried("a resolver");
+            let all: std::collections::BTreeSet<_> = seen.iter().map(|(_, body)| body).collect();
+            assert_eq!(all.len(), seen.len(), "each wrote a record of its own");
+        }
     }
 
     /// An anchor that landed while its hold did not know is not taken back: the release

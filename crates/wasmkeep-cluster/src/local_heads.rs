@@ -78,8 +78,7 @@ impl Requirement {
                     _ => Completeness::LowerBound,
                 },
                 idle_since_ms,
-                witness: None,
-                tail: None,
+                ..RecordedHead::UNKNOWN
             },
         }
     }

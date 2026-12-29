@@ -904,7 +904,10 @@ the bucket's time for that lease, and does not change while the command
 watches it for that long, 15 s, once for each node), the command writes it one generation
 up, naming nobody, with no witness and no recorded head, and prints the
 actor, the node and store given up and the generation whose writes they
-may have held. A record held by a live node is left alone, and so is one
+may have held. In an app finalized at 0.28 or later, a recorded head that the
+bucket has stays in the record, which also says which generation's writes
+were given up. If the history in the bucket is not whole, the command says so
+and leaves that actor alone. A record held by a live node is left alone, and so is one
 that changed while it was read; run the command again. Each actor's line
 is printed as its record is written, so an error at a later actor (the
 bucket not answering, say) still shows every change already made; run
@@ -917,8 +920,9 @@ also if it reads a moment later: run the command again.
 
 A witness that comes back after its writes were given up logs a warning a few
 seconds after its start, `… whose loss was accepted while the node was away`, for
-each actor it still has writes of. It cannot tell any more once the actor was
-released since.
+each actor it still has writes of. In an app finalized at 0.28 or later the
+record keeps saying it, until another loss of the same actor is accepted. In
+any other, the node cannot tell any more once the actor was released since.
 
 **The writes given up may still be in a file.** The node that ran the actor wrote
 them to its own database first. If its disk turns up later, take them out before

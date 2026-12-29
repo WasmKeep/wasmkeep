@@ -728,9 +728,15 @@ pub(crate) fn recorded_line(
         ),
         (None, None) => (2, String::new()),
     };
+    let lost = r.loss_accepted.map_or_else(String::new, |of| {
+        format!(
+            " An operator gave up writes of generation {of} (`wasmkeep actor accept-loss`): this \
+             listing may never have had them."
+        )
+    });
     Some(format!(
         "Recorded head (wasmkeep-owner {version}): {head}, set at generation {}, {phase}; a \
-         hint, not proof of what this listing holds.{pointer}",
+         hint, not proof of what this listing holds.{pointer}{lost}",
         r.set_at
     ))
 }
@@ -751,9 +757,8 @@ mod recorded_tests {
             },
             set_at: 5,
             completeness: Completeness::Complete,
-            idle_since_ms: None,
-            witness: None,
-            tail: None,
+            loss_accepted: Some(3),
+            ..RecordedHead::UNKNOWN
         }))
         .unwrap();
         assert!(
@@ -768,6 +773,7 @@ mod recorded_tests {
                 .contains("unknown")
         );
         assert!(line.contains("wasmkeep-owner 2"), "{line}");
+        assert!(line.contains("gave up writes of generation 3"), "{line}");
         // Version 3: labelled as such, with its pointer.
         let tail = recorded_line(Some(&RecordedHead {
             tail: Some(wasmkeep_cluster::recorded_head::Tail {

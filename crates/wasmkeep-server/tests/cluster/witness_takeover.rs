@@ -1068,34 +1068,21 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
     assert!(waits >= 1, "{waits}");
     // The operator accepts the loss (what `wasmkeep actor accept-loss`
     // writes): one generation up, naming nobody, neither field.
-    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&t.shared), "");
-    let key = test_key(Family::Owners, "t/x");
-    let started = std::time::Instant::now();
-    loop {
-        let loss = wasmkeep_cluster::takeover::accept_loss(
-            &bucket,
-            &key,
-            |_| true,
-            async |_, _| Ok(false),
-        )
-        .await
-        .unwrap();
-        if matches!(loss, wasmkeep_cluster::takeover::Loss::Accepted(_)) {
-            break;
-        }
-        // The waiting taker's release may still be in flight.
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the loss was never accepted: {loss:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let given_up = by_record::accept_loss(&t.shared, by_record::is_open()).await;
     let rec = record(&t.shared).await.unwrap();
     assert!(!rec.carries());
-    assert_eq!(
-        rec.recorded,
-        Some(wasmkeep_cluster::recorded_head::RecordedHead::UNKNOWN)
-    );
+    if by_record::is_open() {
+        // ADR 0068: the head and stamp that the bucket has, and whose writes are gone.
+        let (head, set_at) = by_record::head_and_stamp(&rec);
+        assert_ne!(head, wasmkeep_cluster::recorded_head::Position::Unknown);
+        assert_eq!(set_at, given_up);
+        assert_eq!(rec.recorded.unwrap().loss_accepted, Some(given_up));
+    } else {
+        assert_eq!(
+            rec.recorded,
+            Some(wasmkeep_cluster::recorded_head::RecordedHead::UNKNOWN)
+        );
+    }
     // It serves what the bucket holds: the first write only.
     let r = served_by(&t, other, Duration::from_secs(40)).await;
     assert_eq!(

@@ -84,6 +84,7 @@ fn released(recorded: Option<RecordedHead>) -> Vec<u8> {
 
 fn complete(txid: u64, fill: u8) -> RecordedHead {
     RecordedHead {
+        loss_accepted: None,
         head: Position::Known {
             generation: 1,
             txid,

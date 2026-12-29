@@ -489,6 +489,7 @@ fn record(holder: Option<(&str, &str)>, witness: bool, tail_gen: Option<u64>) ->
         holder: holder.map(|(n, i)| (n.to_owned(), i.to_owned())),
         generation: 6,
         recorded: Some(RecordedHead {
+            loss_accepted: None,
             head: Head::Known {
                 generation: 5,
                 txid: 3,
@@ -521,6 +522,7 @@ fn accepting_a_loss_clears_both_fields_and_the_head_one_generation_up() {
                 store: RecordStore([7; 16]),
                 generation,
                 written_at: 7,
+                head_kept: false,
             })
         );
         let after = OwnerRecord::decode(&bucket.0.lock().unwrap().clone().unwrap().0).unwrap();
@@ -750,4 +752,112 @@ fn what_the_owner_kept_stands_in_for_a_silent_witness_only() {
     let gap = Sealed::Tail(vec![append(1, head), append(3, p(4, 2))]);
     let mut o = owner(vec![head], vec![silent()], vec![gap], Ok(true));
     assert!(matches!(run(&mut o), Err(Unresolved::NotAChain(_))));
+}
+
+/// ADR 0068, section 4: in an app that goes by its records an accepted loss keeps the head
+/// and stamp that the bucket has, and says whose writes were given up. A head that is only
+/// on the store given up is kept by nobody: no hold would ever reach it.
+#[test]
+fn an_accepted_loss_by_record_keeps_only_a_head_that_the_bucket_has() {
+    let id = |generation, txid| SegmentId { generation, txid };
+    let up_to = |last: u64, without: u64| {
+        let mut listing = Listing::default();
+        listing.snapshots.push(id(5, 1));
+        let txids = (2..=last).filter(|txid| *txid != without);
+        listing.segments.extend(txids.map(|txid| Segment {
+            id: id(5, txid),
+            parent_generation: 5,
+        }));
+        listing
+    };
+    let accept = |r: &OwnerRecord, listing: Option<Result<Listing, BucketError>>| {
+        let bucket = One(std::sync::Mutex::new(Some((r.encode(), 1))));
+        let loss = block(accept_loss_by_record(
+            &bucket,
+            "k",
+            |_| true,
+            async |_, _| Ok(true),
+            async || listing.expect("nothing to list for"),
+        ));
+        let after = bucket.0.lock().unwrap().clone().unwrap().0;
+        (loss, OwnerRecord::decode(&after).unwrap())
+    };
+    let held = record(Some(("a", "i")), true, None);
+    let own_tail = record(None, false, Some(6));
+    let earlier_tail = record(None, false, Some(4));
+    let mut unknown = record(None, false, Some(4));
+    unknown.recorded.as_mut().unwrap().head = Head::Unknown;
+    unknown.recorded.as_mut().unwrap().set_at = 0;
+    let there = || Some(Ok(up_to(3, 0)));
+    for (r, listing, of, kept) in [
+        (&held, there(), 6, true),
+        (&held, Some(Ok(up_to(2, 0))), 6, false),
+        (&own_tail, there(), 6, true),
+        // More than the head: it is on the way to the end.
+        (&own_tail, Some(Ok(up_to(4, 0))), 6, true),
+        (&own_tail, Some(Ok(up_to(2, 0))), 6, false),
+        (&own_tail, Some(Ok(Listing::default())), 6, false),
+        // The hold that stamped it had it from the bucket.
+        (&earlier_tail, None, 4, true),
+        (&unknown, None, 4, false),
+    ] {
+        let (loss, after) = accept(r, listing);
+        let Loss::Accepted(given) = loss.unwrap() else {
+            panic!("{r:?}");
+        };
+        assert_eq!((given.generation, given.head_kept), (of, kept), "{r:?}");
+        let mut expected = RecordedHead {
+            loss_accepted: Some(of),
+            ..RecordedHead::UNKNOWN
+        };
+        if kept {
+            let was = r.recorded.unwrap();
+            (expected.head, expected.set_at) = (was.head, was.set_at);
+        }
+        assert_eq!((&after.holder, after.generation), (&None, 7));
+        assert_eq!(after.recorded, Some(expected));
+        // It is told apart for good, and from the tenure before it.
+        let mut later = after.clone();
+        later.generation = 9;
+        later.recorded.as_mut().unwrap().head = Head::Empty;
+        later.recorded.as_mut().unwrap().set_at = 7;
+        for r in [&after, &later] {
+            assert_eq!(over(r, of), Some(Over::LossAccepted), "{r:?}");
+        }
+        assert_eq!(over(&later, of - 1), Some(Over::Record));
+        // Until the next one.
+        later.recorded.as_mut().unwrap().tail = Some(tail(8));
+        let (_, again) = accept(&later, None);
+        assert_eq!(again.recorded.unwrap().loss_accepted, Some(8));
+    }
+    // A listing that fails, or whose history is not whole, says nothing of the head.
+    let failed = Some(Err(BucketError::Unavailable("no answer".into())));
+    let (loss, after) = accept(&own_tail, failed);
+    assert!(matches!(loss, Err(BucketError::Unavailable(_))), "{loss:?}");
+    assert_eq!(after, own_tail);
+    let (loss, after) = accept(&own_tail, Some(Ok(up_to(4, 3))));
+    assert!(matches!(loss, Ok(Loss::NotWhole(_))), "{loss:?}");
+    assert_eq!(after, own_tail);
+}
+
+/// A hold that begins while the history is listed: nothing is given up of what it carries.
+#[test]
+fn an_accepted_loss_by_record_is_written_only_over_the_record_it_was_judged_by() {
+    let r = record(None, false, Some(6));
+    let bucket = One(std::sync::Mutex::new(Some((r.encode(), 1))));
+    let mut taken = record(Some(("b", "j")), false, Some(6));
+    taken.generation = 7;
+    let loss = block(accept_loss_by_record(
+        &bucket,
+        "k",
+        |_| true,
+        async |_, _| Ok(true),
+        async || {
+            *bucket.0.lock().unwrap() = Some((taken.encode(), 2));
+            Ok(Listing::default())
+        },
+    ));
+    assert_eq!(loss.unwrap(), Loss::Changed);
+    let after = bucket.0.lock().unwrap().clone().unwrap().0;
+    assert_eq!(OwnerRecord::decode(&after), Some(taken));
 }

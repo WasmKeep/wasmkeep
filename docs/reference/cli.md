@@ -635,7 +635,7 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 
 #### `wasmkeep actor accept-loss`
 
-Give up the writes a lost witness may still hold (ADR 0046): for an actor whose takeover waits because the node that may hold its last acknowledged writes is gone, write its ownership record one generation up, naming nobody, with no witness, no tail and no recorded head.
+Give up the writes a lost witness may still hold (ADR 0046): for an actor whose takeover waits because the node that may hold its last acknowledged writes is gone, write its ownership record one generation up, naming nobody, with no witness, no tail and no recorded head (one that the bucket has stays, once the app is finalized at 0.28).
 
 Usage: `wasmkeep actor accept-loss [OPTIONS] --bucket <BUCKET> [ACTOR]`
 

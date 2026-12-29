@@ -21,6 +21,7 @@ fn the_adr_example_decodes_and_encodes_byte_for_byte() {
     assert_eq!(
         r.recorded,
         Some(RecordedHead {
+            loss_accepted: None,
             head: known(41, 187, 0x09ab_cdef_0123_4567),
             set_at: 42,
             completeness: Completeness::Complete,
@@ -42,6 +43,7 @@ fn every_valid_form_round_trips() {
             None,
             5,
             RecordedHead {
+                loss_accepted: None,
                 head: Position::Empty,
                 set_at: 5,
                 completeness: Completeness::Complete,
@@ -54,6 +56,7 @@ fn every_valid_form_round_trips() {
             held.clone(),
             6,
             RecordedHead {
+                loss_accepted: None,
                 head: Position::Empty,
                 set_at: 5,
                 completeness: Completeness::CompleteInherited,
@@ -66,6 +69,7 @@ fn every_valid_form_round_trips() {
             held.clone(),
             9,
             RecordedHead {
+                loss_accepted: None,
                 head: known(4, 1, 0),
                 set_at: 7,
                 completeness: Completeness::LowerBound,
@@ -78,6 +82,7 @@ fn every_valid_form_round_trips() {
             None,
             u64::MAX,
             RecordedHead {
+                loss_accepted: None,
                 head: known(u64::MAX, u64::MAX, u64::MAX),
                 set_at: u64::MAX,
                 completeness: Completeness::LowerBound,
@@ -421,4 +426,44 @@ fn a_migration_tombstone_is_never_a_record() {
             Some(OwnerObject::Record(OwnerRecord::decode(&body).unwrap()))
         );
     }
+}
+
+/// ADR 0068: an accepted loss is one line more, the last one, in version 2 and in version 3.
+/// A record without one is byte for byte what it was. It is of an earlier generation than
+/// the record.
+#[test]
+fn an_accepted_loss_is_one_line_more() {
+    let tail = Tail {
+        node: NodeName::new("w").unwrap(),
+        store: StoreId([1; 16]),
+        generation: 41,
+    };
+    for tail in [None, Some(tail)] {
+        let mut r = OwnerRecord::decode(EXAMPLE).unwrap();
+        r.recorded.as_mut().unwrap().tail = tail;
+        let before = r.encode();
+        r.recorded.as_mut().unwrap().loss_accepted = Some(40);
+        let body = r.encode();
+        assert_eq!(body, [before.as_slice(), b"loss-accepted 40\n"].concat());
+        assert_eq!(OwnerRecord::decode(&body), Some(r.clone()));
+        for wrong in [
+            "0",
+            "42",
+            "43",
+            "-",
+            "040",
+            "",
+            "40 1",
+            "40\nloss-accepted 40",
+        ] {
+            let body = [
+                before.as_slice(),
+                format!("loss-accepted {wrong}\n").as_bytes(),
+            ]
+            .concat();
+            assert_eq!(OwnerRecord::decode(&body), None, "{wrong:?}");
+        }
+    }
+    let r = OwnerRecord::decode(EXAMPLE).unwrap();
+    assert_eq!(r.recorded.unwrap().loss_accepted, None);
 }

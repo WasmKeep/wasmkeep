@@ -3326,6 +3326,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             RecordedHead {
                 tail,
                 witness,
+                // Whoever held the record: only the next accepted loss replaces it.
+                loss_accepted: before
+                    .and_then(|b| b.recorded.as_ref())
+                    .and_then(|r| r.loss_accepted),
                 ..Requirement::stored(inherited, true, idle)
             }
         }))
@@ -3405,6 +3409,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 inherited,
                 recorded: attempted.recorded.is_some(),
                 idle_since_ms: attempted.recorded.as_ref().and_then(|r| r.idle_since_ms),
+                loss_accepted: attempted.recorded.as_ref().and_then(|r| r.loss_accepted),
                 first_record: false,
                 anchored: false,
                 by_record: Default::default(),
@@ -3904,7 +3909,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             .head
             .released_tail(requirement.as_ref(), hold.generation)
             .ok()?;
-        let stored = || Requirement::stored(requirement, false, hold.head.idle_since_ms);
+        let stored = || RecordedHead {
+            loss_accepted: hold.head.loss_accepted,
+            ..Requirement::stored(requirement, false, hold.head.idle_since_ms)
+        };
         let mut recorded = hold.head.recorded.then(stored);
         if let Some(tail) = tail {
             match recorded.as_mut() {
@@ -3946,6 +3954,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 set_at,
                 completeness: crate::recorded_head::Completeness::LowerBound,
                 idle_since_ms: attempt.idle_since_ms,
+                loss_accepted: attempt.loss_accepted,
                 witness: attempt.witness,
                 tail: None,
             }),
@@ -4288,6 +4297,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                             inherited: Requirement::of_record(&r),
                             recorded: true,
                             idle_since_ms: r.recorded.as_ref().and_then(|x| x.idle_since_ms),
+                            loss_accepted: r.recorded.as_ref().and_then(|x| x.loss_accepted),
                             first_record: false,
                             anchored: false,
                             by_record: Default::default(),

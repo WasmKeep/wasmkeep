@@ -187,6 +187,11 @@ pub struct RecordedHead {
     /// An idle origin carried from an earlier release (Unix ms); `None`:
     /// the object's own last-modified time.
     pub idle_since_ms: Option<u64>,
+    /// The generation whose writes an operator gave up last (`actor accept-loss`, ADR 0068):
+    /// the bucket may never have held what a store has of it. Carried by every record after
+    /// that one, until the next accepted loss. Only in an app that goes by its records: an
+    /// older version cannot read it.
+    pub loss_accepted: Option<u64>,
     /// Version 3: the witness of the holder's tenure. Only on a held
     /// record, never beside a tail, and never the holder's own node.
     pub witness: Option<Witness>,
@@ -203,6 +208,7 @@ impl RecordedHead {
         set_at: 0,
         completeness: Completeness::LowerBound,
         idle_since_ms: None,
+        loss_accepted: None,
         witness: None,
         tail: None,
     };
@@ -247,7 +253,11 @@ impl RecordedHead {
             }
             (None, None) => true,
         };
-        position_ok && phase_ok && peers_ok
+        // The record that gives up a tenure's writes is of a later generation.
+        let loss_ok = self
+            .loss_accepted
+            .is_none_or(|of| of > 0 && of < generation);
+        position_ok && phase_ok && peers_ok && loss_ok
     }
 
     /// The lines after the generation, each ending in a newline.
@@ -273,9 +283,16 @@ impl RecordedHead {
                 let _ = writeln!(out, "idle-since {ms}");
             }
         }
-        if !self.carries() {
-            return;
+        if self.carries() {
+            self.encode_peers(out);
         }
+        if let Some(generation) = self.loss_accepted {
+            let _ = writeln!(out, "loss-accepted {generation}");
+        }
+    }
+
+    fn encode_peers(&self, out: &mut String) {
+        use std::fmt::Write as _;
         match &self.witness {
             None => out.push_str("witness -\n"),
             Some(w) => {
@@ -295,7 +312,8 @@ impl RecordedHead {
     }
 
     /// Parses the four lines after the generation, and in version 3
-    /// (`v3`) the `witness` and `tail` lines after them. Strictness (no
+    /// (`v3`) the `witness` and `tail` lines after them; then, if it is there,
+    /// the one of an accepted loss. Strictness (no
     /// extra or missing lines, canonical numbers, lowercase hex, a
     /// version 3 record that carries something) is checked by the caller
     /// comparing the re-encoding with the stored bytes.
@@ -365,6 +383,10 @@ impl RecordedHead {
         } else {
             (None, None)
         };
+        let loss_accepted = match lines.next() {
+            None => None,
+            Some(line) => Some(number(line.strip_prefix("loss-accepted ")?)?),
+        };
         if lines.next().is_some() {
             return None;
         }
@@ -373,6 +395,7 @@ impl RecordedHead {
             set_at,
             completeness,
             idle_since_ms,
+            loss_accepted,
             witness,
             tail,
         })

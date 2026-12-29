@@ -114,6 +114,31 @@ pub fn leave_out(listing: &mut Listing, recorded: Option<&Requirement>) -> usize
     count
 }
 
+/// Whether a restore that goes by `recorded` finds its head in `listing`: the history that
+/// [`decide`] plans goes through it, or was built on it, by the proofs of ADR 0035 that ask
+/// no object for its bytes. If not, no node opens the actor with that head in its record.
+///
+/// # Errors
+/// As [`decide`].
+pub fn has_head(listing: Listing, recorded: &Requirement) -> Result<bool, PlanError> {
+    use crate::local_heads::{Proof, collected_by_its_holder, linked_back, prove};
+    let decided = decide(listing, Some(recorded))?;
+    let (plan, listing) = (&decided.plan, &decided.listing);
+    let chain: Vec<_> = plan
+        .snapshot
+        .into_iter()
+        .chain(plan.segments.iter().copied())
+        .map(|id| (id, None))
+        .collect();
+    let floor = Some(recorded);
+    Ok(match prove(floor, &chain) {
+        Proof::Proven | Proof::NeedsReplay => true,
+        Proof::Missing | Proof::Conflict => plan.snapshot.is_some_and(|base| {
+            linked_back(floor, base, listing) || collected_by_its_holder(floor, base, listing)
+        }),
+    })
+}
+
 /// The positions of the chain that ends at `end`, as far down as it is listed; `None`
 /// if it breaks off above every snapshot, so that a part of it is not listed.
 fn chain_to(listing: &Listing, end: SegmentId) -> Option<BTreeSet<SegmentId>> {

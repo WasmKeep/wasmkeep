@@ -144,6 +144,8 @@ pub struct Attempt {
     pub head: Position,
     /// The idle origin it carries.
     pub idle_since_ms: Option<u64>,
+    /// The accepted loss it carries ([`HoldHead::loss_accepted`]).
+    pub loss_accepted: Option<u64>,
     /// It anchors the hold ([`anchoring`]): the record goes on naming what it named.
     pub anchors: bool,
     /// Whether its write was ever sent: only then can the record be it.
@@ -224,6 +226,9 @@ pub struct HoldHead {
     /// An idle origin carried from the record it acquired (Unix ms; ADR
     /// 0035, section 3), kept until a verified activation clears it.
     pub idle_since_ms: Option<u64>,
+    /// The generation of an accepted loss, as the record it acquired says (ADR 0068, section
+    /// 4): in every record that this hold writes, unchanged.
+    pub loss_accepted: Option<u64>,
     /// It was acquired where no record was: the actor's first hold, as far as the bucket
     /// can say (ADR 0068, section 2).
     pub first_record: bool,
@@ -641,6 +646,7 @@ fn rewriting_inner(
         witness,
         head,
         idle_since_ms: hold.head.idle_since_ms,
+        loss_accepted: hold.head.loss_accepted,
         anchors,
         sent: false,
     };
