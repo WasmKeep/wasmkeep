@@ -1,6 +1,6 @@
 # 0062. Scheduled jobs in a version
 
-Accepted, 2026-12-28. Stored form and isolated scheduler. Publication stays off.
+Accepted, 2026-12-28.
 
 ## Context
 
@@ -80,12 +80,12 @@ The marker is part of version identity, not a project setting.
 Backup and app copies carry each manifest whole. Prune keeps the rules
 as long as it keeps that version. There is no separate object to collect.
 
-## Scheduler in isolation
+## Scheduler
 
 Use one strict actor per job, `_jobs/NAME`. Each has its own SQLite
 database, alarm and history. It never expires. No app class can start
-with an underscore. An app can use `wk-jobs` with or without jobs.
-Only tests install the component in this build.
+with an underscore. The name `wk-jobs` is an ordinary app class name.
+An app can use it with or without jobs. Only `_jobs` names the scheduler.
 
 The class has internal access. Only a platform command can reach it.
 The host checks the caller before routing. The actor checks the full
@@ -97,8 +97,7 @@ can name a class `_command`.
 Use the manifest and sequence the deploy follower installed together.
 The deploy swap retains the platform class even when the last job is
 removed. It publishes the snapshot with the classes and sequence only
-after every fallible preparation succeeds. Tests use this same swap;
-only their services install the scheduler component in this build.
+after every fallible preparation succeeds.
 The follower already watches the app's change marker and checks
 `current` ([ADR 0008](0008-deploy-and-rolling-upgrades.md)).
 There is no extra bucket poll. No job reads the bucket or lists actors.
@@ -110,9 +109,12 @@ sequence and either that job with its exact zone bytes or an explicit
 absence. If that lookup fails, stop before applying or dispatching.
 After the durable write, the host checks the sequence and target again
 before routing the call. It takes the deadline from the same definition.
-Save a refusal as unsent before asking the host again. Keep the run id
-and attempt number. A refusal can never clear an earlier unanswered
-delivery. Wait for that delivery's deadline before trying again.
+On refusal keep the run ID and attempt number. Commit the unsent state,
+alarm and any newer definition together. A missing host view does not
+prevent this commit. Wait one second, then double up to one minute.
+Keep the delay for this attempt in one optional SQLite row in `refusal`.
+A refusal cannot clear an earlier unanswered delivery. Wait for that
+delivery's deadline before trying again.
 
 A command names the sequence it expects. A node still on the previous
 version refuses the new command. A node known to be behind withholds
@@ -163,18 +165,27 @@ commit. A later wake always checks the version before a retry.
 
 ### Recovery
 
-An invalid row, a different app, a sequence ahead of the host or a
-conflict at the same sequence stops delivery. Keep the row. Clear the
-alarm and log the reason once. `show` gives the reason and the remedy.
-Check that the node has caught up and can read this form. If it has,
-use `actor restore _jobs/NAME` with a matching backup and app. Apply
-again to repair the alarm. Deleting the actor loses the pause, last
-answer and request ids. Check the target's effects before resuming.
+If the form or digest encoding is unknown, leave the row and alarm alone.
+Do the same when the scheduler sequence exceeds the local deploy.
+Fail the event so the platform backs off. A compatible node or a newer
+deploy can resume delivery. Report the reason once while it persists.
+`show` gives the reason and `list` marks the job unavailable.
+
+Clear the alarm for a broken invariant in a known form. This includes a
+different definition at the same sequence. Keep the row and log the reason.
+Use `actor restore _jobs/NAME` with a matching backup and app. Apply again
+to repair the alarm.
+
+A row from another app also stops delivery. For a renamed copy, use
+`actor delete _jobs/NAME` on the copy, then deploy again. This loses the
+pause, last answer and request IDs. Check the target's effects first.
+Start copies with `--no-alarms`. This also refuses new manual runs.
 
 The host also records a deploy before it lets an actor run. If that
 number is ahead, the host refuses even to open the job for a command.
-It gives the same recovery advice. Log the alarm failure once and wait
-for a deploy. Keep the alarm on disk for a node that is up to date.
+It advises checking the deploy and restoring a matching backup. Log the
+alarm failure once and wait for a deploy. Keep the alarm on disk for a
+node that is up to date.
 
 An in-place restore can keep an older deploy. A single actor can
 also come from a later backup. In the replayed database take the higher
@@ -330,10 +341,12 @@ rules, without reading `current` again. The scheduler uses that loaded snapshot
 and sequence for its first reconciliation pass.
 
 Startup compiles the embedded platform component through the service's
-component cache before starting cluster membership. It installs the scheduler
-for every versioned app, including an initially
-empty job set. Unversioned services do not install it. Membership defaults to
-no job capability; a weak service callback supplies it only after linkage,
+component cache before starting cluster membership. A versioned app tries
+to install it even before the first job. If compilation or linkage fails,
+log the error. An app without jobs can still start. It omits the `jobs`
+capability and refuses a later version with jobs. An app with jobs must
+stop. Unversioned services do not install the scheduler. Membership starts
+without job support. A weak service callback supplies it only after linkage,
 assets and the reconciliation worker are prepared. Shutdown or a finished
 worker withdraws it from subsequent lease payloads. A payload captured before
 shutdown may still arrive later; existing admission and lease checks remain

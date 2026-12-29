@@ -111,11 +111,20 @@ pub(super) struct Row {
 
 // Never call the target if the durable commit failed. It may have landed.
 pub(super) fn commit(db: &mut impl Env, row: Option<&Row>) -> Result<(), String> {
+    transaction(db, |db| {
+        if let Some(row) = row {
+            row.save(db)?;
+        }
+        db.arm(row.and_then(|row| row.wake))
+    })
+}
+
+fn transaction<D: Env>(
+    db: &mut D,
+    write: impl FnOnce(&mut D) -> Result<(), String>,
+) -> Result<(), String> {
     db.exec("BEGIN", &[])?;
-    let result = row
-        .map_or(Ok(()), |row| row.save(db))
-        .and_then(|()| db.arm(row.and_then(|row| row.wake)))
-        .and_then(|()| db.exec_durable("COMMIT", &[]).map(drop));
+    let result = write(db).and_then(|()| db.exec_durable("COMMIT", &[]).map(drop));
     if result.is_err() {
         let _ = db.exec("ROLLBACK", &[]);
     }
@@ -125,6 +134,34 @@ pub(super) fn commit(db: &mut impl Env, row: Option<&Row>) -> Result<(), String>
 impl Row {
     pub(super) fn commit(&self, db: &mut impl Env) -> Result<(), String> {
         commit(db, Some(self))
+    }
+
+    // Keep the delay outside form 1. Only refusals need this one entry.
+    // The encoded run includes the revision and attempt, so the next
+    // attempt starts at one second even after a restart or handoff.
+    pub(super) fn refused(mut self, db: &mut impl Env, run: Run) -> Result<(), String> {
+        transaction(db, |db| {
+            db.exec("CREATE TABLE IF NOT EXISTS refusal (id INTEGER PRIMARY KEY CHECK(id=1), run BLOB, seconds INTEGER)", &[])?;
+            let key = Value::from(encode_run(run));
+            let rows = db.query(
+                "SELECT seconds FROM refusal WHERE run=?",
+                std::slice::from_ref(&key),
+            )?;
+            let previous = rows.first().and_then(|r| r.first()).and_then(Value::as_i64);
+            let delay = match previous {
+                Some(n @ (1 | 2 | 4 | 8 | 16 | 32 | 60)) => (n * 2).min(60),
+                _ => 1,
+            };
+            if previous != Some(delay) {
+                db.exec(
+                    "INSERT OR REPLACE INTO refusal VALUES(1,?,?)",
+                    &[key, delay.into()],
+                )?;
+            }
+            self.wake = Some(db.now().saturating_add(delay * 1000));
+            self.save(db)?;
+            db.arm(self.wake)
+        })
     }
 
     fn save(&self, db: &mut impl Db) -> Result<(), String> {
@@ -165,7 +202,29 @@ impl Row {
 #[derive(Debug)]
 pub(super) enum Fault {
     Storage(String),
+    // A different node or a later build can read the same row.
+    Retry(String),
+    Foreign,
+    // Only a broken invariant of a known layout can stop delivery.
     Invalid(String),
+}
+
+impl Fault {
+    pub(super) fn encoding(value: i64) -> Self {
+        Self::Retry(format!(
+            "unsupported scheduler digest encoding {value}. Wait for a compatible node or upgrade this one."
+        ))
+    }
+
+    pub(super) fn message(self, name: &str) -> String {
+        match self {
+            Self::Invalid(reason) => recovery(name, &reason),
+            Self::Foreign => format!(
+                "scheduler row belongs to another app. For a renamed copy, use actor delete _jobs/{name}, then deploy again. This discards the job history, pause and request IDs."
+            ),
+            Self::Retry(reason) | Self::Storage(reason) => reason,
+        }
+    }
 }
 
 impl From<&str> for Fault {
@@ -245,14 +304,17 @@ pub(super) fn load(db: &mut impl Db, tenant: &str, app: &str, name: &str) -> Res
     let [id, form, r @ ..] = row.as_slice() else {
         return Err(INVALID.into());
     };
-    if form.as_i64() != Some(1) {
-        return Err("unknown scheduler form".into());
+    let form = form.as_i64().ok_or(INVALID)?;
+    if form != 1 {
+        return Err(Fault::Retry(format!(
+            "unknown scheduler form {form}. Wait for a compatible node or upgrade this one."
+        )));
     }
     if id.as_i64() != Some(1) || r.len() != 20 {
         return Err(INVALID.into());
     }
-    if r[0].as_str() != Some(app) {
-        return Err("scheduler row belongs to another app".into());
+    if r[0].as_str().ok_or(INVALID)? != app {
+        return Err(Fault::Foreign);
     }
     let number = |v: &Value| {
         v.as_str()
@@ -262,7 +324,7 @@ pub(super) fn load(db: &mut impl Db, tenant: &str, app: &str, name: &str) -> Res
     let seq = number(&r[1])?;
     let encoding = r[2].as_i64().ok_or(INVALID)?;
     if encoding != DIGEST_ENCODING {
-        return Err("unsupported scheduler digest encoding".into());
+        return Err(Fault::encoding(encoding));
     }
     let digest = r[3].as_bytes().ok_or(INVALID)?.to_vec();
     state.revision = number(&r[4])?;

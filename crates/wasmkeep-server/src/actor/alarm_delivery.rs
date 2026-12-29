@@ -369,8 +369,16 @@ impl ActorState {
                 self.clear_stale_hint(stale_hint, named).await;
             }
             other => {
+                let mut report = true;
                 let reason = match other {
-                    Ok(Ok(Err(msg))) => format!("on-alarm returned an error: {msg}"),
+                    Ok(Ok(Err(msg))) => {
+                        if self.address.class() == wasmkeep_sdk::jobs::SCHEDULER_CLASS {
+                            report = scheduler::Reconciler::report_alarm_error(
+                                self.service.get(), self.address.name(), &msg, failures,
+                            );
+                        }
+                        format!("on-alarm returned an error: {msg}")
+                    }
                     Ok(Err(trap)) => {
                         super::state::log_table_full(&self.app_name, &self.address, "alarm", &trap);
                         format!("on-alarm trapped: {trap:#}")
@@ -380,7 +388,7 @@ impl ActorState {
                 };
                 if deleted {
                     crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %reason, "alarm failed after deleting the actor; not retried");
-                } else {
+                } else if report {
                     crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %reason, "alarm will be retried");
                 }
                 // The retry is the committed alarm, moved later with backoff:

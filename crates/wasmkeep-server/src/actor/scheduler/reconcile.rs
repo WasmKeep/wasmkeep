@@ -1,6 +1,7 @@
 //! One reconciliation task per service. The desired sequence is not a
 //! completion record: a newly started service always makes a complete pass.
 use super::super::{ActorService, ServiceInner};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Mutex, Weak};
 use std::time::Duration;
@@ -8,6 +9,7 @@ use tokio::sync::watch;
 
 pub(in crate::actor) struct Reconciler {
     wanted: watch::Sender<Option<u64>>,
+    reported: Mutex<BTreeMap<String, String>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -16,6 +18,7 @@ impl Reconciler {
         Self {
             wanted: watch::Sender::new(Some(seq)),
             task: Mutex::new(None),
+            reported: Mutex::default(),
         }
     }
 
@@ -33,17 +36,58 @@ impl Reconciler {
                 };
                 let service = ActorService { inner };
                 let failed = service.apply_jobs(&version).await;
+                let Some(worker) = &service.inner.scheduler_reconcile else {
+                    return true;
+                };
+                worker
+                    .reported
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|job, _| failed.contains_key(job));
                 for (job, reason) in &failed {
+                    if !worker.first_failure(job, reason) {
+                        continue;
+                    }
                     tracing::warn!(
                         seq,
                         job,
                         reason,
-                        "applying scheduled job failed; retrying the version"
+                        "applying scheduled job failed. Retrying the version"
                     );
                 }
                 failed.is_empty()
             }
         })));
+    }
+
+    pub(in crate::actor) fn report_alarm_error(
+        service: Option<&Weak<ServiceInner>>,
+        job: &str,
+        reason: &str,
+        failures: u32,
+    ) -> bool {
+        // Only current jobs participate in reconciliation. For a removed
+        // job the durable alarm failure count already spans retries.
+        if let Some(service) = service.and_then(Weak::upgrade)
+            && let Some(worker) = &service.scheduler_reconcile
+            && service
+                .job_version()
+                .is_some_and(|v| v.manifest.jobs.contains_key(job))
+        {
+            return worker.first_failure(job, reason);
+        }
+        failures == 0
+    }
+
+    // A startup pass and the timer can encounter the same unreadable
+    // row in either order. Report it once until it changes or clears.
+    fn first_failure(&self, job: &str, reason: &str) -> bool {
+        let mut reported = self.reported.lock().unwrap_or_else(|p| p.into_inner());
+        if reported.get(job).is_some_and(|last| last == reason) {
+            return false;
+        }
+        reported.insert(job.to_owned(), reason.to_owned());
+        true
     }
 
     pub(in crate::actor) fn running(&self) -> bool {

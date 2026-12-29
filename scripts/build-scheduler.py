@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Refresh/check the embedded scheduler; never called by Cargo or at runtime."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -14,6 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 GUEST = Path("crates/wasmkeep-server/components/scheduler")
 TARGET = "wasm32-wasip2"
 WASM_TOOLS_VERSION = "1.264.0"
+# Cargo hashes the absolute path of a path dependency outside its workspace into
+# every symbol, and the linker orders functions and strings by those symbols. So
+# each build has its sources at one place, wherever the checkout is.
+SOURCES = Path("/tmp/wasmkeep-scheduler-sources")
 PROFILE = {
     "opt-level": "z", "debug": "0", "strip": "debuginfo", "lto": "fat",
     "codegen-units": "1", "panic": "abort", "incremental": "false",
@@ -50,7 +56,30 @@ def verify(root):
     return metadata
 
 
+@contextlib.contextmanager
+def at_one_place(root):
+    """The inputs of this checkout, alone, at `SOURCES`. One build at a time."""
+    SOURCES.mkdir(mode=0o700)  # refuses what is there, a link too
+    try:
+        for name in inputs(root):
+            copy = SOURCES / name
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / name, copy)
+        yield SOURCES
+    finally:
+        shutil.rmtree(SOURCES)
+
+
 def build(root, target_dir, wasm_tools):
+    try:
+        with at_one_place(root) as sources:
+            return build_at(sources, target_dir, wasm_tools)
+    except FileExistsError as error:
+        raise ValueError(f"{SOURCES} is there: another build runs, or one was cut off. "
+                         "Remove it if none runs") from error
+
+
+def build_at(root, target_dir, wasm_tools):
     tool_version = subprocess.check_output([wasm_tools, "--version"], text=True).split()
     if tool_version[:2] != ["wasm-tools", WASM_TOOLS_VERSION]:
         raise ValueError(f"scheduler packaging requires wasm-tools {WASM_TOOLS_VERSION}")
@@ -77,9 +106,6 @@ def build(root, target_dir, wasm_tools):
     subprocess.run(command, cwd=root, env=env, check=True)
     raw = target_dir / TARGET / "release/wasmkeep_scheduler.wasm"
     wasm = target_dir / "scheduler.wasm"
-    # Cargo's local-crate disambiguators depend on checkout paths. They remain
-    # in custom symbol names even with remapped source paths; no executable
-    # section is changed by stripping these diagnostic/custom sections.
     subprocess.run([wasm_tools, "strip", "--all", str(raw), "-o", str(wasm)], check=True)
     subprocess.run([wasm_tools, "validate", str(wasm)], check=True)
     subprocess.run([wasm_tools, "component", "targets", "--world", "actor",

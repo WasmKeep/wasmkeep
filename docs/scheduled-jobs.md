@@ -143,5 +143,24 @@ a missed deployment. A rollback selects older definitions at a **higher
 sequence**, without rewinding completed runs. A backup
 restore brings back the scheduler and target records from that backup; outside
 systems are not rewound. Preserve provider idempotency and reason about work
-completed after the backup. Production enablement remains pending the cluster
-recovery checks stated at the top of this page.
+completed after the backup.
+
+## Start a copy safely
+
+Start every node of a test copy with `--no-alarms`. A restore brings back
+pending alarms, including manual runs. Without the flag both copies can
+send the same report. With it, pending work stays on disk and `app jobs run`
+refuses new requests. Ordinary requests can still have side effects.
+
+For the same tenant, app, job and planned date, `run_id` is the same in
+both copies, even in different buckets. Give the provider that ID as its
+idempotency key.
+
+If `show` says the row belongs to another app, check the destination name.
+For an intentional rename, use `wasmkeep actor delete _jobs/NAME` on the
+copy, then deploy again. Deletion loses that job's history, pause and
+request IDs. Check the target's effects before enabling alarms.
+
+If this node cannot read the scheduler form or digest encoding, `show`
+names the problem. `list` marks the job unavailable with the same reason.
+The node logs it once and retries with backoff. Use a compatible node.

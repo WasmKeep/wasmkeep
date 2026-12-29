@@ -213,6 +213,11 @@ impl ActorService {
                 seq,
                 manifest: manifest.clone(),
             }))
+        } else if manifest.is_some_and(|m| !m.jobs.is_empty()) {
+            return Err((
+                SCHEDULER_CLASS.into(),
+                Error::Config("scheduler unavailable for this deploy".into()),
+            ));
         } else {
             None
         };

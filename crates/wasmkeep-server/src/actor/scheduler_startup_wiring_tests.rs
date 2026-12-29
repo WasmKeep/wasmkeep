@@ -230,9 +230,10 @@ async fn startup_scheduler_preparation_failure_writes_no_node_lease() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = ActorConfig::new(dir.path());
     config.cluster = Some(node(store.clone(), "missing-cache"));
-    let result =
-        ActorService::new_deployed(runtime.clone(), config, vec![], loaded.startup_snapshot())
-            .await;
+    let mut selected = loaded.startup_snapshot();
+    selected.manifest =
+        Arc::new(version(7, BTreeMap::from([("digest".into(), job("/ok"))])).manifest);
+    let result = ActorService::new_deployed(runtime.clone(), config, vec![], selected).await;
     assert!(matches!(result, Err(Error::Config(ref why)) if why.contains("component cache")));
     let mut config = cached_config(dir.path(), &runtime);
     config.cluster = Some(node(store.clone(), "bad-class"));
@@ -246,4 +247,43 @@ async fn startup_scheduler_preparation_failure_writes_no_node_lease() {
         before, after,
         "new fallible preparation must finish before Cluster starts"
     );
+}
+
+#[tokio::test]
+async fn empty_version_survives_scheduler_preparation_failure_without_advertising_jobs() {
+    let loaded = empty_deployment(Arc::new(object_store::memory::InMemory::new())).await;
+    let runtime = crate::test_runtime();
+    let (logs, _guard) = admission_tests::capture_logs();
+    // Malformed Wasm fails compilation. An empty component compiles
+    // but does not export the required actor world.
+    for bytes in [b"invalid".as_slice(), b"\0asm\x0d\0\x01\0"] {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = ActorService::from_deployed(
+            runtime.clone(),
+            cached_config(dir.path(), &runtime),
+            classes(&runtime, &loaded),
+            loaded.startup_snapshot(),
+            Some(bytes),
+        )
+        .await
+        .unwrap();
+        assert_eq!(svc.deploy_seq(), 7);
+        assert!(svc.class_names().iter().any(|n| n == "worker"));
+        assert!(!svc.class_names().iter().any(|n| n == CLASS));
+        let advertises = super::super::scheduler::jobs_source(Arc::downgrade(&svc.inner));
+        assert!(!advertises());
+        assert!(
+            deploy(
+                &svc,
+                &version(8, BTreeMap::from([("digest".into(), job("/ok"))])),
+                "worker"
+            )
+            .is_err()
+        );
+        assert_eq!(svc.deploy_seq(), 7);
+        svc.shutdown(Duration::from_secs(3)).await;
+    }
+    let warnings = logs.lines("scheduler unavailable");
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings.iter().all(|s| !s.contains("jobs")), "{warnings:?}");
 }

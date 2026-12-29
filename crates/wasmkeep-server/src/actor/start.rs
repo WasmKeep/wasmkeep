@@ -3,6 +3,26 @@
 
 use super::*;
 
+// A later deploy can add schedules only if this node advertises support.
+fn prepared<T>(
+    result: Result<T, Error>,
+    manifest: &crate::apps::Manifest,
+) -> Result<Option<T>, Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if manifest.jobs.is_empty() => {
+            let reason = match error {
+                Error::NotAnActor(_, cause) => cause.to_string(),
+                Error::Wasi03Refused(_, reason) => reason,
+                other => other.to_string(),
+            };
+            tracing::warn!(%reason, "scheduler unavailable. Starting without schedule support");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl ActorService {
     /// The tenant, app and node id this node's metrics page names
     /// ([`crate::metrics::render_for`]).
@@ -25,8 +45,8 @@ impl ActorService {
     /// stay paired while the embedded platform component compiles through the
     /// configured cache. Unversioned services use [`Self::new`].
     ///
-    /// A versioned app with no jobs installs the scheduler too, so a later
-    /// deployment can add the first job without restarting this service.
+    /// A versioned app tries to install the scheduler even before the first
+    /// job. If preparation fails, only an app without jobs can start.
     pub async fn new_deployed(
         runtime: Runtime,
         config: ActorConfig,
@@ -38,7 +58,7 @@ impl ActorService {
             config,
             classes,
             snapshot,
-            wasmkeep_cluster::membership::RUNS_JOBS,
+            wasmkeep_cluster::membership::RUNS_JOBS.then(scheduler::component_bytes),
         )
         .await
     }
@@ -50,33 +70,37 @@ impl ActorService {
         mut config: ActorConfig,
         classes: Vec<(String, Component, Vec<u8>)>,
         snapshot: crate::apps::StartupSnapshot,
-        install_jobs: bool,
+        scheduler_bytes: Option<&'static [u8]>,
     ) -> Result<Self, Error> {
         snapshot
             .manifest
             .check_job_sequence(snapshot.current.seq)
             .map_err(Error::Config)?;
         config.deploy_seq = snapshot.current.seq;
-        let scheduler = if install_jobs {
-            let cache = config.component_cache.clone().ok_or_else(|| {
-                Error::Config("a deployed scheduler requires a component cache".into())
-            })?;
-            let bytes = scheduler::component_bytes();
-            let component = tokio::task::spawn_blocking(move || cache.get_or_compile(bytes))
-                .await
-                .map_err(|e| Error::Config(format!("compiling the platform scheduler: {e}")))??;
-            Some((
-                component,
-                bytes.to_vec(),
-                scheduler::Version {
-                    seq: snapshot.current.seq,
-                    manifest: (*snapshot.manifest).clone(),
-                },
-            ))
+        let scheduler = if let Some(bytes) = scheduler_bytes {
+            let compiled = match config.component_cache.clone() {
+                Some(cache) => tokio::task::spawn_blocking(move || cache.get_or_compile(bytes))
+                    .await
+                    .map_err(|e| Error::Config(format!("compiling the platform scheduler: {e}")))
+                    .and_then(|result| result.map_err(Error::from)),
+                None => Err(Error::Config(
+                    "a deployed scheduler requires a component cache".into(),
+                )),
+            };
+            prepared(compiled, &snapshot.manifest)?.map(|component| {
+                (
+                    component,
+                    bytes.to_vec(),
+                    scheduler::Version {
+                        seq: snapshot.current.seq,
+                        manifest: (*snapshot.manifest).clone(),
+                    },
+                )
+            })
         } else {
             None
         };
-        Self::with_scheduler(runtime, config, classes, scheduler, install_jobs)
+        Self::with_scheduler(runtime, config, classes, scheduler, true)
     }
 
     // The gated deployment path and isolation tests supply the platform
@@ -94,8 +118,6 @@ impl ActorService {
                 .manifest
                 .check_job_sequence(version.seq)
                 .map_err(Error::Config)?;
-            config.access.set(CLASS, crate::Access::Internal);
-            config.expire_after_idle.remove(CLASS);
             config.deploy_seq = version.seq;
         }
         // A call the host takes must be lifted whole before the host's own
@@ -113,6 +135,18 @@ impl ActorService {
             )));
         }
         let linker = actor_linker(&runtime)?;
+        let scheduler = if let Some((component, bytes, version)) = scheduler {
+            ActorAddress::new(&config.tenant, CLASS, "x")
+                .map_err(|e| Error::InvalidClass(CLASS.into(), e.to_string()))?;
+            let linked = link_class(&runtime, &linker, CLASS, &component, &bytes);
+            prepared(linked, &version.manifest)?.map(|class| {
+                config.access.set(CLASS, crate::Access::Internal);
+                config.expire_after_idle.remove(CLASS);
+                (class, version)
+            })
+        } else {
+            None
+        };
 
         let mut map = HashMap::new();
         let rules = Arc::new(config.access.clone());
@@ -146,10 +180,7 @@ impl ActorService {
                 }),
             );
         }
-        let scheduler = if let Some((component, bytes, version)) = scheduler {
-            ActorAddress::new(&config.tenant, CLASS, "x")
-                .map_err(|e| Error::InvalidClass(CLASS.into(), e.to_string()))?;
-            let class = link_class(&runtime, &linker, CLASS, &component, &bytes)?;
+        let scheduler = if let Some((class, version)) = scheduler {
             map.insert(
                 CLASS.into(),
                 Arc::new(ActorClass {

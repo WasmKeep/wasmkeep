@@ -339,7 +339,7 @@ mod tests {
 
     fn scheduled_service(dir: &std::path::Path) -> ActorService {
         let runtime = crate::test_runtime();
-        let scheduler = guests::build_guest("components/scheduler", "wasmkeep_scheduler");
+        let scheduler = crate::actor::scheduler::component_bytes().to_vec();
         let target = guests::build_guest("tests/guests/job-target", "job_target");
         let mut manifest = crate::apps::Manifest::parse(&format!(
             "wasmkeep-manifest 2\nclass worker {}\naccess worker internal\n",

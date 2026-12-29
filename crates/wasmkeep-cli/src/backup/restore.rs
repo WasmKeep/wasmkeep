@@ -1233,10 +1233,22 @@ async fn execute_in(
     } else {
         DeployChoice::Backup
     });
+    if choice == DeployChoice::Keep {
+        ensure!(
+            optional(target, &key(&base, "current")).await?.is_some(),
+            "--deploy keep needs an existing deploy"
+        );
+    }
     // A verified app record may contain extra content-addressed objects.
     // Only deploy payloads and secrets are allowed to become target metadata;
     // in particular, a trailing slash must not normalize into a fence key.
     let source_app = format!("{}/", key(sp, &format!("apps/{name}")));
+    if app.get("files").is_none() {
+        let imports = imports_blobs(archive, ap, app, &source_app, target, &base, choice).await?;
+        if let Some(warning) = missing_files_warning(imports, app) {
+            eprintln!("{warning}");
+        }
+    }
     for object in array(app, "objects")? {
         let tail = text(object, "key")?
             .strip_prefix(&source_app)
@@ -1445,14 +1457,6 @@ async fn execute_in(
         Ok(())
     };
     check_kept(&journal).await?;
-    // Older backups need an import check. With keep it reads the target
-    // deploy, so report a missing deploy first.
-    if app.get("files").is_none() {
-        let imports = imports_blobs(archive, ap, app, &source_app, target, &base, choice).await?;
-        if let Some(warning) = missing_files_warning(imports, app) {
-            eprintln!("{warning}");
-        }
-    }
     if let (Some(floor), Some(note)) = (checked.raise, floor_note(&checked)) {
         eprintln!("WARNING: this restore sets the upgrade floor of {name} to {floor}; {note}.");
     }

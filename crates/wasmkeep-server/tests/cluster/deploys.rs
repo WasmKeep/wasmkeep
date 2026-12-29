@@ -2173,6 +2173,35 @@ mod changes_recorded {
     }
 
     #[tokio::test]
+    async fn recreation_without_jobs_can_decline_before_the_manifest_reader_check() {
+        use wasmkeep_server::apps::{DeployError, Writes};
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            old_tombstone: true,
+            ..Default::default()
+        });
+        let app = AppRef::new(bucket.clone(), "", "default", "shop");
+        app.write_tombstone("decline").await.unwrap();
+        let change = Change::new(
+            &bucket,
+            "",
+            Some(("default", "shop")),
+            Operation::Recreate,
+            None,
+        );
+        let app = app.for_operator(change, true);
+        // Peer-held writes need recorded heads. A declined plan will never publish them.
+        let mut next = changes(vec![("counter".into(), counter_wasm().to_vec())]);
+        next.writes = vec![("counter".into(), Writes::PeerHeld)];
+        let error = app
+            .deploy_changes_with(&deploy_runtime(), next, |_| false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DeployError::Stopped), "{error}");
+        assert!(app.tombstone().await.unwrap().is_some());
+        assert!(lines(&bucket).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn scheduled_recreation_below_jobs_floor_refuses_before_any_bucket_mutation() {
         use wasmkeep_cluster::app_format::floor;
         use wasmkeep_server::apps::{

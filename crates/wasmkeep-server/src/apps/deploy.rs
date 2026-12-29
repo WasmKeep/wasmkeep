@@ -852,13 +852,12 @@ impl AppRef {
                 self.name()
             )));
         }
-        if !unchanged {
-            if recreate {
-                self.check_recreated_readers(&manifest).await?;
-            } else {
-                self.check_readers(&manifest).await?;
-            }
+        if !unchanged && !recreate {
+            self.check_readers(&manifest).await?;
             self.check_imports(&imports, &kept).await?;
+        } else if recreate && !manifest.jobs.is_empty() {
+            // Refuse form 11 before recording intent or lifting the tombstone.
+            self.check_recreated_readers(&manifest).await?;
         }
         if !unchanged && !plan(&diff) {
             return Err(DeployError::Stopped);

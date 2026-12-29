@@ -168,13 +168,15 @@ impl Row {
     // Keep it even when the next definition has a different timeout.
     fn follow(mut self, current: Current, now: i64) -> Result<(Self, bool), Fault> {
         if current.seq < self.seq {
-            return Err(Fault::Invalid(format!(
-                "Scheduler sequence {} exceeds deploy {}",
+            return Err(Fault::Retry(format!(
+                "Scheduler sequence {} exceeds deploy {}. Wait for the deploy to catch up or upgrade the node.",
                 self.seq, current.seq
             )));
         }
-        if self.encoding != DIGEST_ENCODING || current.encoding != DIGEST_ENCODING {
-            return Err("unsupported scheduler digest encoding".into());
+        for encoding in [self.encoding, current.encoding] {
+            if encoding != DIGEST_ENCODING {
+                return Err(Fault::encoding(encoding));
+            }
         }
         let mut dirty = self.seq != current.seq;
         let same_sequence = self.seq == current.seq;
@@ -248,10 +250,7 @@ fn control(
     let now = db.now();
     let (mut row, mut save) = load(db, tenant, &current.app, name)
         .and_then(|row| row.follow(current, now))
-        .map_err(|e| match e {
-            Fault::Invalid(reason) => recovery(name, &reason),
-            Fault::Storage(e) => e,
-        })?;
+        .map_err(|e| e.message(name))?;
     let answer = match (job, event) {
         _ if verb == "apply" => {
             save |= db.alarm() != row.wake;
@@ -370,12 +369,12 @@ fn fire(db: &mut impl Env, tenant: &str, name: &str) -> Result<(), String> {
     let (mut row, _) =
         match load(db, tenant, &current.app, name).and_then(|row| row.follow(current, now)) {
             Ok(row) => row,
-            Err(Fault::Storage(e)) => return Err(e),
-            Err(Fault::Invalid(reason)) => {
+            Err(Fault::Storage(e) | Fault::Retry(e)) => return Err(e),
+            Err(fault @ (Fault::Invalid(_) | Fault::Foreign)) => {
                 // The host hides the delivered alarm. Clear it durably
                 // before logging. Leave the row for inspection.
                 store::commit(db, None)?;
-                db.warn(&recovery(name, &reason));
+                db.warn(&fault.message(name));
                 return Ok(());
             }
         };
@@ -397,11 +396,9 @@ fn fire(db: &mut impl Env, tenant: &str, name: &str) -> Result<(), String> {
     if let Some(answer) = answer {
         row = row.finish(run, now, db.now(), answer);
     } else {
-        // Save the refusal before the next host lookup. A node that
-        // refused the call can also withhold its view.
+        // A refusal is unsent. Fold a newer snapshot into the same
+        // commit, even if it removes the job. A missing view is fine.
         row.started = None;
-        row.wake = Some(db.now().saturating_add(1000));
-        row.commit(db)?;
     }
     if let Ok(current) = Current::read(db)
         && current.app == row.state.app
@@ -411,8 +408,9 @@ fn fire(db: &mut impl Env, tenant: &str, name: &str) -> Result<(), String> {
             .follow(current, db.now())
             .map_err(|_| "invalid new deploy")?
             .0;
-    } else if answer.is_none() {
-        return Ok(());
+    }
+    if answer.is_none() && row.state.active() == Some(run) {
+        return row.refused(db, run);
     }
     row.commit(db)
 }

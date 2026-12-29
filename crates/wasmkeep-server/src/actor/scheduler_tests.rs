@@ -1,4 +1,4 @@
-//! The real component, linked only here. Calls go through the same
+//! The embedded component. Calls go through the same
 //! mailboxes, SQLite host, timer and Wasmtime as an application.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -25,7 +25,7 @@ fn configured_reconciliation(
     reconcile: bool,
 ) -> ActorService {
     let runtime = crate::test_runtime();
-    let bytes = guests::build_guest("components/scheduler", "wasmkeep_scheduler");
+    let bytes = crate::actor::scheduler::component_bytes().to_vec();
     let scheduler = (guests::compile(&runtime, &bytes), bytes, version);
     let target = guests::build_guest("tests/guests/job-target", "job_target");
     config.batched.insert(CLASS.into());
@@ -382,11 +382,11 @@ async fn scheduler_alarm_logs_the_repair_once_and_leaves_the_row() {
         StorageConfig::new(dir.path()),
         crate::state_dir(&crate::StateRoot::new("", "default", "default")),
     );
-    // Only the row is ahead. The host can open this database.
+    // A known form cannot have an active run without a wake time.
     storage
         .open(CLASS, "digest")
         .unwrap()
-        .exec("UPDATE scheduler SET seq='2'", &[])
+        .exec("UPDATE scheduler SET wake_ms=NULL", &[])
         .unwrap();
 
     let (logs, _guard) = admission_tests::capture_logs();
@@ -400,7 +400,10 @@ async fn scheduler_alarm_logs_the_repair_once_and_leaves_the_row() {
     .await
     .unwrap();
     let why = svc.job_command(1, "digest", "show", &[]).await.unwrap_err();
-    assert!(why.contains("sequence 2") && why.contains(repair), "{why}");
+    assert!(
+        why.contains("invalid scheduler row") && why.contains(repair),
+        "{why}"
+    );
     assert_eq!(list(&svc).await["jobs"][0]["reason"], why);
     svc.shutdown(Duration::from_secs(3)).await;
     drop(svc);
@@ -868,3 +871,170 @@ mod clustered;
 
 #[path = "scheduler_startup_wiring_tests.rs"]
 mod startup_wiring;
+
+fn scheduler_storage(dir: &std::path::Path) -> Storage {
+    Storage::new(
+        StorageConfig::new(dir),
+        crate::state_dir(&crate::StateRoot::new("", "default", "default")),
+    )
+}
+
+#[tokio::test]
+async fn unreadable_scheduler_retries_and_reports_the_same_reason_once() {
+    for (change, reason) in [
+        ("form=2", "form 2"),
+        ("encoding=3", "digest encoding 3"),
+        ("seq=2", "sequence 2"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path(), true, digest("/ok"));
+        ask(&svc, "digest", "run", b"pending").await;
+        svc.shutdown(Duration::from_secs(3)).await;
+        drop(svc);
+        let storage = scheduler_storage(dir.path());
+        storage
+            .open(CLASS, "digest")
+            .unwrap()
+            .exec(&format!("UPDATE scheduler SET {change}"), &[])
+            .unwrap();
+        let (logs, _guard) = admission_tests::capture_logs();
+        let mut config = ActorConfig::new(dir.path());
+        config.alarm_retry_initial = Duration::from_millis(100);
+        config.alarm_retry_max = config.alarm_retry_initial;
+        let svc = configured_reconciliation(config, digest("/ok"), true);
+        let why = svc.job_command(1, "digest", "show", b"").await.unwrap_err();
+        assert!(why.contains(reason) && why.contains("upgrade"), "{why}");
+        let listed = list(&svc).await;
+        assert_eq!(listed["jobs"][0]["unavailable"], true);
+        assert_eq!(listed["jobs"][0]["reason"], why);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        svc.shutdown(Duration::from_secs(3)).await;
+        drop(svc);
+        let mut db = storage.open(CLASS, "digest").unwrap();
+        assert!(db.alarm().unwrap().is_some());
+        assert!(
+            db.meta(ALARM_FAILURES_KEY)
+                .unwrap()
+                .unwrap()
+                .parse::<u32>()
+                .unwrap()
+                >= 2
+        );
+        assert_eq!(logs.lines(&why).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn no_alarms_keeps_due_work_and_refuses_a_manual_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = || {
+        version(
+            1,
+            BTreeMap::from([("digest".into(), job("/ok")), ("daily".into(), job("/ok"))]),
+        )
+    };
+    let svc = service(dir.path(), true, jobs());
+    apply(&svc).await;
+    // A backup can contain a manual request that was already accepted.
+    let pending = ask(&svc, "digest", "run", b"pending").await;
+    svc.shutdown(Duration::from_secs(3)).await;
+    drop(svc);
+    let storage = scheduler_storage(dir.path());
+    {
+        let mut db = storage.open(CLASS, "daily").unwrap();
+        let wake = 1000 * u64::from(jobs::spread("default", "default", "daily", 0));
+        db.exec(
+            &format!("UPDATE scheduler SET next_ms=0,wake_ms={wake}"),
+            &[],
+        )
+        .unwrap();
+        db.set_alarm(wake).unwrap();
+    }
+    let svc = service(dir.path(), true, jobs());
+    apply(&svc).await;
+    let run = svc
+        .operate_jobs(
+            1,
+            scheduler::Operation::Run {
+                name: "daily",
+                request_id: "new",
+            },
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = call(&svc, Caller::Command, "worker", "main", "/calls", vec![])
+        .await
+        .unwrap();
+    assert_eq!(calls.body, b"[]");
+    assert_eq!(
+        ask(&svc, "digest", "show", b"").await["job"]["active"],
+        pending["job"]["active"]
+    );
+    assert!(run.unwrap_err().contains("--no-alarms"));
+    assert!(ask(&svc, "daily", "show", b"").await["job"]["active"].is_null());
+    svc.shutdown(Duration::from_secs(3)).await;
+    drop(svc);
+    for name in ["daily", "digest"] {
+        assert!(
+            storage
+                .open(CLASS, name)
+                .unwrap()
+                .alarm()
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn renamed_copy_explains_delete_then_deploy_and_starts_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), true, digest("/ok"));
+    ask(&svc, "digest", "pause", b"").await;
+    svc.shutdown(Duration::from_secs(3)).await;
+    drop(svc);
+    let copy = Storage::new(
+        StorageConfig::new(dir.path()),
+        crate::state_dir(&crate::StateRoot::new("", "default", "copy")),
+    );
+    copy.prepare_dir(CLASS, "digest").unwrap();
+    std::fs::copy(
+        scheduler_storage(dir.path()).db_path(CLASS, "digest"),
+        copy.db_path(CLASS, "digest"),
+    )
+    .unwrap();
+    let mut config = ActorConfig::new(dir.path());
+    config.app = "copy".into();
+    config.no_alarms = true;
+    let svc = configured(config, digest("/ok"));
+    let why = svc.job_command(1, "digest", "show", b"").await.unwrap_err();
+    assert_eq!(list(&svc).await["jobs"][0]["reason"], why);
+    assert!(
+        why.contains("actor delete _jobs/digest") && why.contains("then deploy"),
+        "{why}"
+    );
+    let address = ActorAddress::new("default", CLASS, "digest").unwrap();
+    let deleted = svc
+        .inner
+        .mailboxes
+        .submit_wait(&address, Duration::from_secs(5), |state| {
+            Box::pin(state.operator_delete(
+                now_ms(),
+                wasmkeep_cluster::control::new_request_id(),
+                String::new(),
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(matches!(deleted, deletes::Deleted::Done), "{deleted:?}");
+    follow(
+        &svc,
+        version(2, BTreeMap::from([("digest".into(), job("/ok"))])),
+    );
+    apply(&svc).await;
+    let fresh = ask(&svc, "digest", "show", b"").await;
+    assert_eq!(fresh["job"]["paused"], false);
+    assert_eq!(fresh["job"]["revision"], 2);
+    assert!(fresh["job"]["wake_ms"].is_number());
+    svc.shutdown(Duration::from_secs(3)).await;
+}

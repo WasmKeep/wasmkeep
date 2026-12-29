@@ -120,7 +120,7 @@ impl Node {
         node.heartbeat = Duration::from_millis(100);
         node.lease = LeaseConfig::new(3_000, 500, 500, 100).unwrap();
         let runtime = crate::test_runtime();
-        let bytes = guests::build_guest("components/scheduler", "wasmkeep_scheduler");
+        let bytes = crate::actor::scheduler::component_bytes().to_vec();
         let scheduler = (
             guests::compile(&runtime, &bytes),
             bytes,
@@ -403,4 +403,35 @@ async fn clean_takeover_restores_the_pending_run_and_manual_request_window() {
         true
     );
     b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusing_peer_delays_the_same_attempt_until_it_catches_up() {
+    let fixture = Fixture::new().await;
+    let (a, b) = fixture.pair().await;
+    // Only the scheduler owner has the new sequence. The definition is unchanged.
+    let next = fixture.select("one", 2).await;
+    install(&a.svc, &next);
+    let run = ask(&a.svc, "digest", "run", b"refused").await["job"]["active"].clone();
+    for delay in [1000, 2000] {
+        let before = now_ms();
+        fire(&a.svc).await;
+        let shown = ask(&a.svc, "digest", "show", b"").await;
+        let row = &shown["job"];
+        assert_eq!(row["active"], run, "{row}");
+        assert!(
+            row["started_ms"].is_null() && row["last"].is_null(),
+            "{row}"
+        );
+        let at = row["wake_ms"].as_u64().unwrap();
+        assert!((before + delay..=now_ms() + delay).contains(&at), "{row}");
+        assert!(calls(&b.svc).await.is_empty());
+        tokio::time::sleep(Duration::from_millis(at.saturating_sub(now_ms()) + 1)).await;
+    }
+    install(&b.svc, &next);
+    fire(&a.svc).await;
+    assert_eq!(result(&a.svc, "digest").await["run"], run);
+    assert_eq!(calls(&b.svc).await, [run]);
+    b.stop().await;
+    a.stop().await;
 }

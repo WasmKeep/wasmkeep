@@ -245,8 +245,13 @@ fn a_missing_view_retries_but_a_conflict_stops_the_alarm() {
     ] {
         m.view = Some(view);
         assert!(m.ask("apply", b"").is_err());
-        m.wake().unwrap();
-        assert_eq!(m.alarm(), None);
+        if Current::read(&m).unwrap().seq < 2 {
+            assert!(m.wake().is_err());
+            assert_eq!(m.alarm(), alarm);
+        } else {
+            m.wake().unwrap();
+            assert_eq!(m.alarm(), None);
+        }
         // Restore the original view, including its continuity marker, rather
         // than inheriting one from the deliberately conflicting view.
         m.follow_with_continuity(2, 2, Some(&job()), &[]);
@@ -257,8 +262,8 @@ fn a_missing_view_retries_but_a_conflict_stops_the_alarm() {
     init(&mut m).unwrap();
     assert!(m.apply(3, &job()).is_err());
     assert!(m.ask("show", b"").is_err());
-    m.wake().unwrap();
-    assert_eq!(m.alarm(), None);
+    assert!(m.wake().is_err());
+    assert_eq!(m.alarm(), alarm);
     assert!(m.calls.is_empty());
 }
 
@@ -819,7 +824,7 @@ fn old_digest_encoding_is_refused_without_a_same_sequence_migration() {
         ..Current::read(&m).unwrap()
     };
     assert!(
-        matches!(m.row().follow(old, m.now), Err(Fault::Invalid(reason)) if reason.contains("encoding"))
+        matches!(m.row().follow(old, m.now), Err(Fault::Retry(reason)) if reason.contains("encoding"))
     );
     m.exec("UPDATE scheduler SET encoding=1", &[]).unwrap();
     let before = m.db.total_changes();
@@ -940,14 +945,8 @@ fn last_answer_is_structured_and_checked_before_show() {
 }
 
 #[test]
-fn broken_foreign_and_ahead_rows_stop_retrying_and_explain_recovery() {
-    for bad in [
-        "seq='9'",
-        "app='foreign'",
-        "active=X'00'",
-        "form=2",
-        "wake_ms=NULL",
-    ] {
+fn broken_and_foreign_rows_stop_retrying_and_explain_recovery() {
+    for bad in ["app='foreign'", "active=X'00'", "wake_ms=NULL"] {
         let mut m = Model::new();
         m.apply(1, &job()).unwrap();
         m.now = 92_000;
@@ -955,7 +954,12 @@ fn broken_foreign_and_ahead_rows_stop_retrying_and_explain_recovery() {
         m.wake().unwrap();
         assert_eq!(m.alarm(), None);
         let why = m.ask("show", b"").unwrap_err();
-        assert!(why.contains("restore"), "{why}");
+        let remedy = if bad.starts_with("app") {
+            "actor delete _jobs/digest"
+        } else {
+            "restore"
+        };
+        assert!(why.contains(remedy), "{why}");
         m.wake().unwrap();
         assert_eq!(m.warnings, [why]);
         assert!(m.calls.is_empty());
@@ -987,4 +991,78 @@ fn losing_every_answer_commit_exhausts_the_attempts() {
         assert_eq!(m.effects.len(), usize::from(cut == 6));
         assert!(m.ask("show", b"").unwrap().contains(r#""failed":true"#));
     }
+}
+
+fn unreadable_row_keeps_alarm(change: &str, reason: &str) {
+    let mut m = Model::new();
+    m.apply(2, &job()).unwrap();
+    m.now = m.alarm().unwrap();
+    m.exec(&format!("UPDATE scheduler SET {change}"), &[])
+        .unwrap();
+    let before = m.db.total_changes();
+    for _ in 0..2 {
+        let result = m.wake();
+        assert_eq!(m.alarm(), Some(m.now));
+        let error = result.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(m.ask("show", b"").unwrap_err(), error);
+        assert_eq!(m.ask("apply", b"").unwrap_err(), error);
+        assert!(error.contains("upgrade"), "{error}");
+    }
+    assert!(m.calls.is_empty() && m.warnings.is_empty());
+    assert_eq!(m.db.total_changes(), before);
+}
+
+#[test]
+fn future_encoding_keeps_alarm() {
+    unreadable_row_keeps_alarm("encoding=3", "digest encoding 3");
+}
+
+#[test]
+fn future_form_keeps_alarm() {
+    unreadable_row_keeps_alarm("form=2", "form 2");
+}
+
+#[test]
+fn behind_deploy_keeps_alarm() {
+    unreadable_row_keeps_alarm("seq='3'", "sequence 3");
+}
+
+#[test]
+fn refused_dispatch_backs_off_without_spending_an_attempt() {
+    let mut m = Model::new();
+    m.apply(1, &job()).unwrap();
+    m.ask("run", b"manual").unwrap();
+    let run = m.row().state.active().unwrap();
+    for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+        m.now = m.alarm().unwrap();
+        m.before_call = Some(m.view.clone());
+        let before = m.boundary;
+        m.wake().unwrap();
+        assert_eq!(m.boundary - before, 4, "only the start and refusal");
+        assert_eq!(m.alarm(), Some(m.now + seconds * 1000));
+        assert_eq!(m.row().state.active(), Some(run));
+        assert_eq!(m.row().started, None);
+    }
+    m.now = m.alarm().unwrap();
+    m.wake().unwrap();
+    assert_eq!(m.calls, [(m.name.clone(), run)]);
+    m.now = m.alarm().unwrap();
+    m.before_call = Some(m.view.clone());
+    m.wake().unwrap();
+    assert_eq!(m.alarm(), Some(m.now + 1000));
+}
+
+#[test]
+fn refused_dispatch_folds_a_new_view_into_the_refusal_commit() {
+    let mut m = Model::new();
+    m.apply(1, &job()).unwrap();
+    m.now = m.alarm().unwrap();
+    m.before_call = Some(Some(current_job("news", 2, None)));
+    let before = m.boundary;
+    m.wake().unwrap();
+    assert_eq!(m.boundary - before, 4);
+    assert_eq!(m.alarm(), None);
+    assert_eq!(m.row().seq, 2);
+    assert!(m.row().last.is_none());
 }

@@ -1,7 +1,7 @@
 {
   "artifact": {
-    "bytes": 170387,
-    "sha256": "20b3e1caa349adf6389e0325d199dfa159fc1a5e6029229e25438aaa03fad1b4"
+    "bytes": 172592,
+    "sha256": "c7edfd5cd4d18f416966ff6d3e03b95040b10d6c303ea9be896b67b330bf622b"
   },
   "format": 1,
   "inputs": {
@@ -69,9 +69,9 @@
     "crates/wasmkeep-sdk/src/jobs/model.rs": "bf5c6f73ef4a4add427990e7e3a4029ca1df333550a09f5001ea8abfe4677971",
     "crates/wasmkeep-sdk/src/jobs/posix.rs": "36b6483dc1a4a7f295ea809f316f159de60903f3b2dbbf4b68c6283e254e4502",
     "crates/wasmkeep-sdk/src/jobs/rules.rs": "ccf056e9db5e9b6aed24cc2430b0b0709d7fcb61fb4bebdd24020320307a4f5b",
-    "crates/wasmkeep-sdk/src/jobs/scheduler.rs": "e0de73ad1803c0120506846baea2be25e21e858a216f91eba6cb99637fbfa36d",
-    "crates/wasmkeep-sdk/src/jobs/scheduler/model.rs": "c9d93c591a1f0e31585b21ec09c1048673177e1f1ace6784c0ca18c80800ee6b",
-    "crates/wasmkeep-sdk/src/jobs/scheduler/store.rs": "4e5fd6ad81de496a915c9705650640193a4b479b2b548289a3d320b9fb11ba09",
+    "crates/wasmkeep-sdk/src/jobs/scheduler.rs": "c17f8d1ce6a1fb8308a16d6abb7b5dd85a899f98445937d9fa960ff002b90637",
+    "crates/wasmkeep-sdk/src/jobs/scheduler/model.rs": "5f9787f057dc9233baa974d95a61f7af0824f759b7cd7b4e70b3af112e41e8a0",
+    "crates/wasmkeep-sdk/src/jobs/scheduler/store.rs": "1690a9627c3a54c813fc367cf4e64e7db47cc12d91dbbc5f09d3540f5b94d99a",
     "crates/wasmkeep-sdk/src/jobs/zone.rs": "246e9e7535d6bbdd8b0d134f7de08e5958d5828bed79a953c922f42c1103cf01",
     "crates/wasmkeep-sdk/src/json.rs": "5c9cffa77417bb026ab603fe085167bc16215c20afb7789057cf1c05163d7662",
     "crates/wasmkeep-sdk/src/kv.rs": "1bfacc369e3b1d26cf4dd1719b90453bd226fbff1014fa0ce69c365685a0b61a",
@@ -168,7 +168,7 @@
     "crates/wasmkeep-wit/wit/deps/random.wit": "48578c40213d5cab6650980905fa146a0be8c39c4433ee5e7e00637b87dbe08f",
     "crates/wasmkeep-wit/wit/deps/sockets.wit": "ad38dbf3b0bbdf34c0f2b608edcbfee04d71b443a63faff1f5e0053c3f84b377",
     "rust-toolchain.toml": "4736a944e87b329ba16be2c6aecb705f435a4b2ce405de2524af8da8b37bc271",
-    "scripts/build-scheduler.py": "23c1781b600b308d1de3c309d87a79bede2f73353dc7557c354653e2f9c01e0f"
+    "scripts/build-scheduler.py": "4ac77980500e0d3281840250b1c1241d28f24e87c9bfc49940fc6c344afa8abe"
   },
   "path_remapping": {
     "cargo_home": "/cargo",

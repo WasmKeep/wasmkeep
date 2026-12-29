@@ -492,6 +492,16 @@ pruner cannot discover fences in arbitrary live buckets.
 [operator history](changes.md) in the target bucket. Grant the
 [history right](buckets.md#change-history) there.
 
+**Start every node of a test copy with `--no-alarms`.** Both copies
+can fire a restored alarm. A pending manual run waits with the flag and
+`app jobs run` refuses new requests. Ordinary requests still run.
+The same scheduled date has the same `run_id` in both copies of the
+same app and job. Use it as the provider's idempotency key.
+
+If a renamed copy reports that a scheduler row belongs to another app,
+check the destination. On the copy, use `wasmkeep actor delete _jobs/NAME`,
+then deploy again. This loses the job's history, pause and request IDs.
+
 Stop the selected app's nodes first; other apps can keep running. Restore
 always verifies the entire selected run, even if a sampled verification
 previously passed. Partial or corrupt runs and tombstoned apps are refused.
@@ -610,8 +620,9 @@ A restore is checked like a deploy, before it writes anything in the target
   such an app carries.
 - **Scheduled jobs stay with their version.** Backup copies the zone rules
   inside [manifest 11](../adr/0062-scheduled-jobs-in-a-version.md).
-  Prune keeps them with every retained version. This build refuses to
-  install a version with jobs or keep one with `--deploy keep`.
+  Prune keeps them with every retained version. To install or keep a
+  version with jobs, check the [scheduled job requirements](../scheduled-jobs.md).
+  The chosen deploy must cover the restored scheduler's sequence.
 - **A backup without a floor** (made by 0.8, or of an app never finalized)
   restores as before, and no floor is written. One exception: if it holds a
   version in manifest format 8 (its floor record was missing when the run was

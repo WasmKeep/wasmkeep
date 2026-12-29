@@ -42,11 +42,15 @@ impl http::Guest for Target {
             wasmkeep_sdk::caller(&request),
             wasmkeep_sdk::Caller::Actor(a) if a.class == "_jobs" && a.name == name
         ));
+        // Let the cluster test kill the scheduler after this write.
+        // The next planned call must still be able to finish.
+        let hold = path == "/hold-manual" && text.contains(r#""manual":true"#);
         storage::exec_durable("INSERT INTO calls VALUES (?)", &[text.into()]).unwrap();
         match path.as_str() {
             "/wait" => std::thread::sleep(std::time::Duration::from_millis(700)),
             "/cut" => return,
             "/trap" => panic!("target trapped"),
+            _ if hold => std::thread::sleep(std::time::Duration::from_secs(30)),
             "/never" => loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
             },

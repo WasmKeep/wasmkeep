@@ -53,6 +53,9 @@ impl ActorService {
         if op == "run" && (body.is_empty() || body.len() > 128) {
             return Err("request id must contain 1 to 128 UTF-8 bytes".into());
         }
+        if op == "run" && self.inner.no_alarms {
+            return Err("this node cannot run a job with --no-alarms".into());
+        }
         let answer = self.job_command(version.seq, name, op, body).await?;
         checked_answer(version.seq, name, answer)
     }
@@ -83,7 +86,7 @@ mod tests {
 
     fn service(dir: &std::path::Path) -> ActorService {
         let runtime = crate::test_runtime();
-        let bytes = guests::build_guest("components/scheduler", "wasmkeep_scheduler");
+        let bytes = crate::actor::scheduler::component_bytes().to_vec();
         let target = guests::build_guest("tests/guests/job-target", "job_target");
         let mut manifest = crate::apps::Manifest::parse(&format!(
             "wasmkeep-manifest 2\nclass worker {}\naccess worker internal\n",
@@ -103,7 +106,6 @@ mod tests {
         manifest.assign_job_continuity(None, 1);
         let version = Version { seq: 7, manifest };
         let mut config = ActorConfig::new(dir);
-        config.no_alarms = true;
         config.access.set("worker", crate::Access::Internal);
         ActorService::with_scheduler(
             runtime.clone(),
@@ -226,12 +228,19 @@ mod tests {
         assert!(started["job"]["active"].is_object());
         let duplicate = svc.operate_jobs(7, op).await.unwrap();
         assert_eq!(duplicate["duplicate"], true);
-        assert_eq!(duplicate["job"]["active"], started["job"]["active"]);
+        // The alarm can finish before the next command.
+        let same_run = |row: &Json| {
+            assert!(
+                row["active"] == started["job"]["active"]
+                    || row["last"]["run"] == started["job"]["active"]
+            );
+        };
+        same_run(&duplicate["job"]);
         let listed = svc.operate_jobs(7, Operation::List).await.unwrap();
         assert_eq!(listed["sequence"], 7);
         assert_eq!(listed["jobs"][0]["name"], "first");
         assert_eq!(listed["jobs"][1]["name"], "second");
-        assert_eq!(listed["jobs"][0]["active"], started["job"]["active"]);
+        same_run(&listed["jobs"][0]);
         svc.shutdown(Duration::from_secs(3)).await;
     }
 }

@@ -6986,6 +6986,22 @@ async fn archive_before_files(f: &Fixture, id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn keep_needs_a_deploy_before_checking_the_restore_floor() {
+    let f = Fixture::new().await;
+    set_floor(&f.source, NINETEEN).await;
+    let id = f.create().await;
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    let mut args = restore_args(&id, false);
+    args.deploy = Some(DeployChoice::Keep);
+    args.writer = Some(upgrade_floor::ABSENT);
+    let error = restore::execute(&args, &f.dest, "", &target, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "--deploy keep needs an existing deploy");
+    assert!(keys_of(&target).await.is_empty());
+}
+
+#[tokio::test]
 async fn keep_needs_a_deploy_even_before_reading_imports() {
     let f = Fixture::new().await;
     let id = f.create().await;
