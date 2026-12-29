@@ -18,7 +18,7 @@ pub(super) struct FenceDue {
     epoch: u64,
 }
 
-use super::periodic::Tick;
+use super::periodic::{Drains, Tick};
 use super::process::Heartbeats;
 use wasmkeep_cluster::lease::BucketError;
 use wasmkeep_cluster::node_lease::fence_turn_ms;
@@ -692,7 +692,7 @@ pub(super) async fn control_loop(cluster: std::sync::Weak<Cluster>, every: Durat
 pub(super) struct Bounded<'a> {
     keys: &'a ObjectStoreBucket,
     attempt: Duration,
-    drains: Option<(&'a super::periodic::Polls, Tick)>,
+    drains: Option<(&'a Drains, Tick)>,
 }
 
 impl Bounded<'_> {
@@ -715,9 +715,9 @@ impl control::Keys for Bounded<'_> {
     async fn list_keys(&self, prefix: &str) -> Result<Vec<(String, u64)>, BucketError> {
         let read = self.within(self.keys.list_keys(prefix));
         if prefix == control::DRAIN
-            && let Some((polls, tick)) = self.drains
+            && let Some((drains, tick)) = self.drains
         {
-            return polls.drains.read(tick, read, Result::is_ok).await.0;
+            return drains.read(tick, read, Result::is_ok).await.0;
         }
         read.await
     }
@@ -780,13 +780,20 @@ impl Cluster {
     ) -> Option<Option<Vec<u8>>> {
         use control::Keys as _;
         let keys = self.bounded_control();
-        let read = keys.get_body(control::CHANGED);
-        let (marker, shared) = match tick {
+        // Give each GET its own slot. A second GET cannot reuse a LIST
+        // begun after the first GET but before the second.
+        let read = async {
+            (
+                keys.get_body(control::CHANGED).await,
+                Arc::<Drains>::default(),
+            )
+        };
+        let ((marker, drains), shared) = match tick {
             Some(tick) => {
                 self.transport
                     .polls
                     .marker
-                    .read(tick, read, Result::is_ok)
+                    .read(tick, read, |(marker, _)| marker.is_ok())
                     .await
             }
             None => (read.await, false),
@@ -804,7 +811,9 @@ impl Cluster {
                 .is_multiple_of(u128::from(control::LISTING_FALLBACK_EVERY))
         });
         if (watch.should_list(read) || fallback)
-            && self.refresh_control(tick.filter(|_| shared)).await
+            && self
+                .refresh_control(tick.filter(|_| shared).map(|t| (drains.as_ref(), t)))
+                .await
         {
             watch.listed(marker.as_ref().ok().cloned());
         }
@@ -920,9 +929,9 @@ impl Cluster {
     /// app's moves under its root) and publishes whether
     /// this node is asked to drain. A failed listing keeps the last intents
     /// read (ADR 0014); false then.
-    pub(super) async fn refresh_control(&self, tick: Option<Tick>) -> bool {
+    pub(super) async fn refresh_control(&self, drains: Option<(&Drains, Tick)>) -> bool {
         let mut keys = self.bounded_control();
-        keys.drains = tick.map(|t| (&self.transport.polls, t));
+        keys.drains = drains;
         let started = std::time::Instant::now();
         match control::read(&keys, Some(&self.root), now_ms()).await {
             Ok(read) => {
@@ -1636,7 +1645,10 @@ impl Cluster {
             return true;
         }
         let me = Arc::downgrade(self);
-        if let Some((_, publication)) = before.iter().find(|(app, _)| app.ptr_eq(&me)) {
+        if let Some((_, publication)) = before
+            .iter()
+            .find(|(app, p)| app.ptr_eq(&me) && *p == self.publication())
+        {
             self.listed_after(*publication);
             true
         } else {

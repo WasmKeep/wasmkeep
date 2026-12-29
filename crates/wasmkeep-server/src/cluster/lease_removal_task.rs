@@ -80,6 +80,7 @@ pub(super) async fn lease_removal_loop(cluster: std::sync::Weak<Cluster>) {
                 &settings,
                 || tokio::time::sleep(bound),
                 go_on,
+                || c.transport.ending_marks.try_lock().ok(),
             )
             .await;
         match round {

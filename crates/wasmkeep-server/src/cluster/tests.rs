@@ -8072,6 +8072,8 @@ pub(super) fn node_info(id: &str) -> NodeInfo {
 #[derive(Debug, Default)]
 struct SlowNodeReads {
     inner: Arc<object_store::memory::InMemory>,
+    // Backdate test leases and let deletes of nodes/b land one second apart.
+    mark_deletes: Option<Arc<std::sync::atomic::AtomicU64>>,
     lists: Mutex<HashMap<String, u64>>,
     marker_gets: std::sync::atomic::AtomicU64,
     fail_list: Mutex<Option<String>>,
@@ -8207,6 +8209,21 @@ impl ObjectStore for SlowNodeReads {
         &self,
         locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        if let Some(count) = &self.mark_deletes {
+            use futures_util::StreamExt as _;
+            let count = count.clone();
+            let delayed = locations.then(move |key| {
+                let count = count.clone();
+                async move {
+                    if key.as_ref().is_ok_and(|path| path.as_ref() == "nodes/b") {
+                        let seconds = 1 + count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    }
+                    key
+                }
+            });
+            return self.inner.delete_stream(delayed.boxed());
+        }
         self.inner.delete_stream(locations)
     }
 
@@ -8233,6 +8250,17 @@ impl ObjectStore for SlowNodeReads {
         }
         let listing = self.inner.list(prefix);
         let nodes = prefix.is_some_and(|p| p.as_ref() == "nodes");
+        if nodes && self.mark_deletes.is_some() {
+            use futures_util::TryStreamExt as _;
+            return listing
+                .map_ok(|mut meta| {
+                    if matches!(meta.location.as_ref(), "nodes/b" | "nodes/old") {
+                        meta.last_modified = std::time::UNIX_EPOCH.into();
+                    }
+                    meta
+                })
+                .boxed();
+        }
         let delay = if nodes {
             self.list_nodes_delay_ms
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -11558,6 +11586,99 @@ async fn idle_requests_ten_apps() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lease_removal_only_one_app_ends_a_stale_mark() {
+    use wasmkeep_cluster::node_lease::encode_forgotten;
+    let store = Arc::new(SlowNodeReads {
+        mark_deletes: Some(Default::default()),
+        ..Default::default()
+    });
+    let process = NodeProcess::new();
+    let apps = ["shop", "blog"].map(|id| idle_app(&store, &process, id));
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(apps.iter().all(|c| c.removes_released_leases()));
+    let key = StorePath::from("nodes/b");
+    store
+        .inner
+        .put(&key, encode_forgotten(1).into())
+        .await
+        .unwrap();
+    // The round starts at 14 s. Reuse the name just after the first delete.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(matches!(
+        store.inner.get(&key).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    put_b(&store, node_lease_body("b", "live", "beef", now_ms())).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let deletes = store
+        .mark_deletes
+        .as_ref()
+        .unwrap()
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let reads = store.gets_by_key.lock().unwrap()["nodes/b"];
+    // Both judge the key, only one reads it again before deleting.
+    assert_eq!(
+        (reads, deletes, store.inner.get(&key).await.is_ok()),
+        (3, 1, true)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_removal_busy_marks_allow_removals_and_cancellation_releases_the_lock() {
+    use wasmkeep_cluster::lease_removal::{NodeListing, Remover, Settings};
+    use wasmkeep_cluster::node_lease::encode_forgotten;
+    let store = Arc::new(SlowNodeReads {
+        mark_deletes: Some(Default::default()),
+        ..Default::default()
+    });
+    let process = NodeProcess::new();
+    let [shop, blog] = ["shop", "blog"].map(|id| idle_app(&store, &process, id));
+    store
+        .inner
+        .put(&StorePath::from("nodes/b"), encode_forgotten(1).into())
+        .await
+        .unwrap();
+    let body = node_lease_body("old", "released", "beef", 1).replace("t/\n", "t/blog\n");
+    store
+        .inner
+        .put(&StorePath::from("nodes/old"), body.into_bytes().into())
+        .await
+        .unwrap();
+    let listing = NodeListing::read(&shop.control_keys, &SystemClock).await;
+    let settings = Settings::new(0, 10_000, shop.lease_config);
+    let mut remover = Remover::new();
+    let mut first = Box::pin(remover.round_from(
+        listing.clone(),
+        &shop.control_keys,
+        &SystemClock,
+        &shop.serves,
+        &settings,
+        std::future::pending,
+        || true,
+        || shop.transport.ending_marks.try_lock().ok(),
+    ));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(blog.transport.ending_marks.try_lock().is_err());
+    let other = Remover::new()
+        .round_from(
+            listing,
+            &blog.control_keys,
+            &SystemClock,
+            &blog.serves,
+            &settings,
+            std::future::pending,
+            || true,
+            || blog.transport.ending_marks.try_lock().ok(),
+        )
+        .await
+        .unwrap();
+    assert!(other.ended.is_empty());
+    assert_eq!(other.removed, ["old"]);
+    drop(first);
+    assert!(blog.transport.ending_marks.try_lock().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
 async fn idle_requests_a_failed_listing_does_not_hide_another_apps_drain() {
     let store = Arc::new(SlowNodeReads::default());
     let process = NodeProcess::new();
@@ -11636,6 +11757,79 @@ async fn idle_requests_a_failed_shared_listing_is_not_an_empty_answer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn control_second_marker_cannot_reuse_the_first_markers_retried_list() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = NodeProcess::new();
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|id| idle_app(&store, &process, id));
+    let tick = super::periodic::Schedule::default().next(Duration::from_secs(5));
+    tokio::time::sleep_until(tick.start).await;
+    store.marker_gets.store(0, Relaxed);
+    store.lists.lock().unwrap().clear();
+
+    // A's GET finishes before due but its LIST is slow. B shares the
+    // GET and issues a second LIST at due, still under the first GET.
+    store.others_delay_ms.store(600, Relaxed);
+    let mut watch = control::ControlWatch::new();
+    let mut first = Box::pin(a.poll_control(&mut watch, Some(tick)));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(futures_util::poll!(&mut first).is_pending());
+    store.others_delay_ms.store(0, Relaxed);
+    b.poll_control(&mut control::ControlWatch::new(), Some(tick))
+        .await;
+    assert_eq!(store.marker_gets.load(Relaxed), 1);
+    assert_eq!(store.lists.lock().unwrap()["control/drain"], 2);
+
+    for key in ["control/drain/c", "control/drain/d", control::CHANGED] {
+        store
+            .inner
+            .put(&StorePath::from(key), b"new".to_vec().into())
+            .await
+            .unwrap();
+    }
+    for app in [c, d] {
+        let marker = app
+            .poll_control(&mut control::ControlWatch::new(), Some(tick))
+            .await;
+        assert_eq!(marker, Some(Some(b"new".to_vec())));
+        assert!(app.draining());
+    }
+    assert_eq!(store.marker_gets.load(Relaxed), 2);
+    assert_eq!(store.lists.lock().unwrap()["control/drain"], 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_late_private_marker_lists_for_itself() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = NodeProcess::new();
+    let [a, b] = ["a", "b"].map(|id| idle_app(&store, &process, id));
+    let tick = super::periodic::Schedule::default().next(Duration::from_secs(5));
+    tokio::time::sleep_until(tick.start).await;
+    store.marker_gets.store(0, Relaxed);
+    store.lists.lock().unwrap().clear();
+    store.others_delay_ms.store(1100, Relaxed);
+    let mut watch = control::ControlWatch::new();
+    let mut first = Box::pin(a.poll_control(&mut watch, Some(tick)));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    store.others_delay_ms.store(0, Relaxed);
+    b.poll_control(&mut control::ControlWatch::new(), Some(tick))
+        .await;
+    for key in ["control/drain/a", control::CHANGED] {
+        store
+            .inner
+            .put(&StorePath::from(key), b"new".to_vec().into())
+            .await
+            .unwrap();
+    }
+    assert_eq!(first.await, Some(Some(b"new".to_vec())));
+    assert!(a.draining());
+    assert_eq!(store.marker_gets.load(Relaxed), 2);
+    assert_eq!(store.lists.lock().unwrap()["control/drain"], 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn idle_requests_a_shared_listing_cannot_prove_a_later_publication() {
     use std::sync::atomic::Ordering::Relaxed;
     let store = Arc::new(SlowNodeReads::default());
@@ -11653,9 +11847,10 @@ async fn idle_requests_a_shared_listing_cannot_prove_a_later_publication() {
         c.published_ms.store(now_ms(), Relaxed);
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(store.lists.lock().unwrap()["nodes"], 1);
-    assert!(apps.iter().all(|c| !c.peers_know()));
-    tokio::time::sleep(Duration::from_secs(30)).await;
+    // The waiter needs its own listing. The issuer still has its old proof.
     assert_eq!(store.lists.lock().unwrap()["nodes"], 2);
+    assert_eq!(apps.iter().filter(|c| c.peers_know()).count(), 1);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(store.lists.lock().unwrap()["nodes"], 3);
     assert!(apps.iter().all(|c| c.peers_know()));
 }

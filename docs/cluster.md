@@ -388,10 +388,12 @@ Old node objects left under `nodes/` also cost reads until forgotten.
 
 **What may share an answer.** Apps on the same transport agree on
 scheduled polls. One starts up to a quarter period early (at most 1 s).
-A sibling uses a success from that poll only. On failure or cancellation
-it reads for itself, and if still waiting at the scheduled deadline it
-starts its own request. Different schedules, retries, starts and early
-asks can therefore cost extra. The bounds below use default settings.
+A sibling uses a success from that poll only. When the first request
+fails, or has no answer at the scheduled deadline, the apps still waiting
+share one more. If that one fails too, or takes as long again after the
+deadline, they stagger their own requests over 32 ms.
+Different schedules, retries, starts and early asks can therefore cost
+extra. The bounds below use default settings.
 
 | Reader | What the answer can establish |
 | --- | --- |
