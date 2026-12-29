@@ -272,3 +272,4 @@ are designs, not available capabilities. -->
 - [0065 SQLite work per app](adr/0065-sqlite-work-per-app.md)
 - [0066 What two SDK releases share (0.27)](adr/0066-what-two-sdk-releases-share.md)
 - [0067 Answers held until their write is durable (proposed)](adr/0067-answers-held-until-their-write-is-durable.md)
+- [0068 Which history is an actor's (proposed)](adr/0068-which-history-is-an-actors.md)
