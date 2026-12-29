@@ -264,6 +264,8 @@ operator's machine), never by copying components to the nodes
 every node follows within a few seconds, switching each actor at its
 next event; `deploy` checks every component before it uploads anything.
 
+For a CI job, [deploy from GitHub Actions](../deploy/from-github.md) shows how to keep the bucket credentials out of the build.
+
 - [ ] **The values a class needs, required.** With `--requires`, a class
   whose secret is not set refuses its requests with 503 instead of
   running without it:

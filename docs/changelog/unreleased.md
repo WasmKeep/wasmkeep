@@ -6,6 +6,9 @@
 
 ### Added
 
+- [Deploy from GitHub Actions](../deploy/from-github.md) with the bucket key in the deploy step alone.
+  `wasmkeep deploy --confined` keeps the files under the project directory. `--json` gives the result and request id.
+
 - Replicated apps report [local copies not in use](../monitoring.md#local-copies-not-in-use), their size and age, and the cost of counting them. The report removes nothing.
 
 ### Changed

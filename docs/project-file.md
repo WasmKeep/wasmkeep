@@ -49,6 +49,11 @@ builds run there, wherever the command is run from. Paths may leave that
 directory (`../shared/...`). They are read on the machine that runs the
 command; what reaches the bucket is named by class, never by path.
 
+For a [prebuilt project](deploy/from-github.md), use
+`wasmkeep deploy --confined --no-build` on Unix. Paths in the file must
+be relative and contain no `..`. The command follows no symbolic links
+to the project file or any of its files, including assets.
+
 ## Keys
 
 Every key below is the whole list: an unknown key or table, or a value

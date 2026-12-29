@@ -16,14 +16,18 @@ pub(crate) struct Scan {
 
 impl Scan {
     pub(crate) fn print(&self) {
+        self.print_to(&mut |line| println!("{line}"));
+    }
+
+    pub(crate) fn print_to(&self, say: &mut dyn FnMut(&str)) {
         for (name, file) in &self.bundle.index.files {
-            println!(
+            say(&format!(
                 "  asset {name}: {} bytes, {}",
                 file.identity.size, file.content_type
-            );
+            ));
         }
         for name in &self.skipped {
-            println!("  skipped asset {name}");
+            say(&format!("  skipped asset {name}"));
         }
         for warning in &self.warnings {
             eprintln!("warning: {warning}");
@@ -39,6 +43,7 @@ fn skipped(name: &str) -> bool {
 
 #[derive(Default)]
 struct Walk {
+    confined: bool,
     files: BTreeMap<String, Vec<u8>>,
     skipped: Vec<String>,
     warnings: Vec<String>,
@@ -113,8 +118,14 @@ fn walk(dir: &std::fs::File, prefix: &str, out: &mut Walk) -> anyhow::Result<()>
                 "{name:?}: symlink or non-regular file"
             );
             if skipped(&name) {
-                out.skipped.push(name.clone());
-                return Ok(());
+                if !skipped(prefix) {
+                    out.skipped.push(name.clone());
+                }
+                // A confined deploy checks even the parts of the tree
+                // that it will not publish. Do not read their contents.
+                if !out.confined || kind != FileType::Directory {
+                    return Ok(());
+                }
             }
             let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
             if kind == FileType::Directory {
@@ -260,8 +271,18 @@ pub(crate) fn scan_dev_at_excluding(
     rules: Index,
     never: &[(u64, u64)],
 ) -> anyhow::Result<Scan> {
+    scan_at_excluding(root, rules, never, true)
+}
+
+pub(crate) fn scan_at_excluding(
+    root: &std::fs::File,
+    rules: Index,
+    never: &[(u64, u64)],
+    dev: bool,
+) -> anyhow::Result<Scan> {
     rules.validate_rules().map_err(anyhow::Error::msg)?;
     let mut found = Walk {
+        confined: !dev,
         forbidden: never.to_vec(),
         ..Walk::default()
     };
@@ -269,7 +290,7 @@ pub(crate) fn scan_dev_at_excluding(
     walk(root, "", &mut found)?;
     #[cfg(not(unix))]
     anyhow::bail!("safe dev asset scanning requires Unix");
-    finish_scan(found, rules, true)
+    finish_scan(found, rules, dev)
 }
 
 fn finish_scan(mut found: Walk, mut rules: Index, dev: bool) -> anyhow::Result<Scan> {

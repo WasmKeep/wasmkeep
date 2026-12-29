@@ -868,7 +868,10 @@ fn main() -> anyhow::Result<()> {
         Command::TestKitNode(args) => serve_for_the_test_kit(*args),
         Command::Deploy(args) => {
             let record = args.record.clone();
-            record.report(deploy(args, record.recording(), None))
+            let json = args.json;
+            let result = deploy(args, record.recording(), None);
+            // The recorder already warned on stderr. Keep stdout for JSON.
+            if json { result } else { record.report(result) }
         }
         Command::TestKitDeploy(args) => {
             let mut line = String::new();

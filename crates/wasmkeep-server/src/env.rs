@@ -354,8 +354,15 @@ fn modes_kept(dir: &Path) -> bool {
     kept
 }
 
+/// Read plain configuration from the handle already opened by a confined deploy.
+///
+/// # Errors
+/// As for [`read_config_file`].
+pub fn read_config_handle(file: std::fs::File, path: &Path) -> Result<Vars, String> {
+    read_handle(file, path, Check::None).map(|(vars, _)| vars)
+}
+
 fn read(path: &Path, check: Check) -> Result<(Vars, Option<String>), String> {
-    use std::io::Read as _;
     let shown = path.display();
     // Before opening: opening a fifo would block.
     let meta = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
@@ -363,6 +370,16 @@ fn read(path: &Path, check: Check) -> Result<(Vars, Option<String>), String> {
         return Err(format!("{shown}: not a file"));
     }
     let file = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+    read_handle(file, path, check)
+}
+
+fn read_handle(
+    file: std::fs::File,
+    path: &Path,
+    check: Check,
+) -> Result<(Vars, Option<String>), String> {
+    use std::io::Read as _;
+    let shown = path.display();
     let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{shown}: not a file"));

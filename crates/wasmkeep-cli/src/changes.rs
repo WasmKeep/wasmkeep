@@ -330,7 +330,57 @@ struct Progress {
     requested: bool,
     unknown: bool,
     target: String,
+    deploy: Option<(String, u64)>,
+    // A second proposal resets step for history, but cannot undo a switch.
+    switched: bool,
     step: Option<Step>,
+}
+
+/// Only the public identifiers of the operation. Never include a provider
+/// error, the plan or any configuration in the machine-readable result.
+#[derive(Debug, Default)]
+pub struct DeployReport {
+    target: Option<(String, u64)>,
+    request_id: Option<String>,
+    result: DeployResult,
+}
+
+#[derive(Debug, Default)]
+enum DeployResult {
+    Deployed,
+    Unchanged,
+    #[default]
+    Refused,
+    Uncertain,
+}
+
+impl DeployReport {
+    /// JSON callers must also stop when the deploy succeeded but the
+    /// outcome write failed. Preserve the original error on all other failures.
+    pub fn exit_status(&self, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        result?;
+        anyhow::ensure!(
+            !matches!(self.result, DeployResult::Uncertain),
+            "deploy outcome not recorded: check app changes and cluster status before trying again"
+        );
+        Ok(())
+    }
+
+    pub fn json(&self, app: Option<&str>) -> String {
+        serde_json::json!({
+            "app": app,
+            "version": self.target.as_ref().map(|(version, _)| version),
+            "seq": self.target.as_ref().map(|(_, seq)| seq),
+            "request_id": self.request_id,
+            "result": match self.result {
+                DeployResult::Deployed => "deployed",
+                DeployResult::Unchanged => "unchanged",
+                DeployResult::Refused => "refused",
+                DeployResult::Uncertain => "uncertain",
+            },
+        })
+        .to_string()
+    }
 }
 
 const NOTICE: &str =
@@ -581,8 +631,50 @@ impl Change {
     /// For a command with an acceptance point of its own, call this once
     /// on return. Before acceptance (e.g. a declined preview) it does nothing.
     pub async fn finish<T>(&self, result: &anyhow::Result<T>) {
-        let Some(Some(intent)) = self.intent.get() else {
-            return;
+        self.save_outcome(result).await;
+    }
+
+    /// Save the same history as a human deploy. Automation must stop for
+    /// inspection even on a confirmed switch if we could not record it.
+    pub async fn finish_deploy(
+        &self,
+        result: &anyhow::Result<wasmkeep_server::apps::Deployed>,
+    ) -> DeployReport {
+        let saved = self.save_outcome(result).await;
+        let request_id = self
+            .intent
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(Path::filename)
+            .and_then(key_parts)
+            .map(|(_, id)| id.to_owned());
+        let progress = self.progress();
+        let status = match result {
+            Ok(done) if done.unchanged => DeployResult::Unchanged,
+            Ok(_) if !saved => DeployResult::Uncertain,
+            Ok(_) => DeployResult::Deployed,
+            Err(_) if progress.switched || matches!(progress.step, Some(Step::Switching)) => {
+                DeployResult::Uncertain
+            }
+            Err(_) => DeployResult::Refused,
+        };
+        DeployReport {
+            request_id,
+            target: match result {
+                Ok(done) => Some((done.current.version.clone(), done.current.seq)),
+                Err(_) => progress.deploy.clone(),
+            },
+            result: status,
+        }
+    }
+
+    /// False if the change should have a record of its outcome and has none.
+    async fn save_outcome<T>(&self, result: &anyhow::Result<T>) -> bool {
+        let intent = match self.intent.get() {
+            Some(Some(intent)) => intent,
+            // --allow-unrecorded: the operator took a change without a record.
+            Some(None) => return true,
+            None => return self.test_kit,
         };
         let body = {
             let progress = self.progress();
@@ -631,6 +723,7 @@ impl Change {
             );
         }
         let _ = self.prune(intent).await;
+        saved
     }
 
     // The listing gives both stamps, even for a role without GetObject.
@@ -707,6 +800,9 @@ impl Recorder for Change {
         // Each proposal has its own progress, even after a first switch
         // across a recreation. Keep the fact that we removed a tombstone.
         let mut progress = self.progress();
+        if let Target::Deploy { version, seq, .. } = target {
+            progress.deploy = Some((version.to_owned(), seq));
+        }
         progress.target = lines;
         progress.step = None;
         Ok(())
@@ -715,6 +811,7 @@ impl Recorder for Change {
     fn step(&self, step: Step) {
         let mut progress = self.progress();
         progress.recreated |= matches!(step, Step::Recreated);
+        progress.switched |= matches!(step, Step::Switched(_));
         progress.step = Some(step);
     }
 }

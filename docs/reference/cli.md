@@ -339,6 +339,8 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 | `--project <PATH>` |  | The project file (ADR 0026): a wasmkeep.toml, or a directory holding one. |
 | `--no-project` |  | Ignore ./wasmkeep.toml: deploy with flags only |
 | `--no-build` |  | With a project file, do not run its build commands (components built in an earlier step) |
+| `--confined` |  | Read the project and its files without following links (Unix). |
+| `--json` |  | Print one JSON object on stdout (app, version, seq, request_id and result). |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--actor <CLASS=PATH>` |  | Actor class to deploy, as CLASS=PATH. |
 | `--access <CLASS=MODE>` |  | Who may reach a class from outside, as CLASS=MODE (`open`, `existing`, `existing:NAME,...`, `internal`; see `serve --access`). |
