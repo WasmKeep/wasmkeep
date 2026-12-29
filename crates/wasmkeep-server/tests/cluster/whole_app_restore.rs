@@ -57,7 +57,13 @@ impl Shop {
     async fn restore(&self) {
         // One that stopped while the bucket was slow counts until its lease has run out.
         eventually("no node is live", async || {
-            let live = wasmkeep_server::apps::live_nodes(self.store.clone(), "", "default", "shop");
+            let live = wasmkeep_server::apps::live_nodes(
+                self.store.clone(),
+                "",
+                "default",
+                "shop",
+                super::now_ms(),
+            );
             live.await.unwrap().is_empty()
         })
         .await;

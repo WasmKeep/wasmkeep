@@ -8,7 +8,7 @@ type Time = chrono::DateTime<chrono::Utc>;
 
 /// A bucket whose `ETag` of a file is the digest of it, as S3's is of one that came in one request.
 #[derive(Debug)]
-struct ByContent {
+pub(super) struct ByContent {
     inner: Store,
     /// The keys of the files that were asked for, and whether only for what is known of them.
     asked: std::sync::Mutex<Vec<(String, bool)>>,
@@ -45,7 +45,7 @@ async fn by_content(
 }
 
 impl ByContent {
-    fn of(inner: &Store, aged: &'static str, older_secs: i64) -> Self {
+    pub(super) fn of(inner: &Store, aged: &'static str, older_secs: i64) -> Self {
         Self {
             inner: inner.clone(),
             asked: Default::default(),
