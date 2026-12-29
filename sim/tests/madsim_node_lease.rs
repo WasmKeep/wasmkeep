@@ -920,6 +920,7 @@ async fn run_node(
         unknown_wake_drops_parked: false,
         resolver_ends_unchanged: false,
         resolver_never_ends: false,
+        resolver_never_tries: false,
         release_before_stop: false,
         act_on_cell_only: false,
         read_fault: variant.read_fault(),

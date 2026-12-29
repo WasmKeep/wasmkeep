@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use wasmkeep_cluster::holds::{self, Parked, PendingEntry, Validity};
+use wasmkeep_cluster::holds::{self, Parked, PendingEntry, Retried, Validity};
 use wasmkeep_cluster::lease::{Bucket, Clock, LeaseConfig, Now, Until, Version};
 use wasmkeep_cluster::node_lease::{
     AcquireError, Fence, FenceWatch, Hold, NewestReads, NodeLease, NodeLeaseError, NodeLeaseObject,
@@ -101,6 +101,8 @@ pub struct Breaks {
     /// without a bound: an entry whose write never lands stays, and a
     /// drain never ends.
     pub resolver_never_ends: bool,
+    /// The resolver leaves unresolved acquires where they are, unread.
+    pub resolver_never_tries: bool,
     /// A hold given up keeps acting until its release is answered: the
     /// release is sent before the hold leaves the live set (the server
     /// empties the hold's cell first, ADR 0020 section 1's amendment).
@@ -172,6 +174,21 @@ pub struct Held {
     pub epoch: u64,
 }
 
+/// How long an unresolved acquire may stay, by the node's own count (steady
+/// clock, ms) and not the entry's deadline, which a broken wait may not
+/// bound.
+#[derive(Debug, Clone, Copy)]
+struct Wait {
+    /// [`UNRESOLVED_WAIT_MS`] after it was last made.
+    due: u64,
+    /// When the resolver last could not learn anything of it: the lease was
+    /// not valid, an acquisition had the actor's lock, or the bucket gave no
+    /// answer for a whole attempt.
+    hindered: u64,
+    /// A read issued once it was due was answered, and it stayed.
+    outstayed: bool,
+}
+
 /// What the lease task and the workload share.
 #[derive(Debug, Default)]
 struct Shared {
@@ -181,10 +198,9 @@ struct Shared {
     /// Holds parked by hibernations with sockets open (ADR 0024).
     parked: Parked<()>,
     pending: Vec<PendingEntry>,
-    /// When each unresolved acquire (key, generation) was last made, for
-    /// [`LeaseNode::overdue_unresolved`]: by the node's own count, not the
-    /// entry's deadline, which a broken wait may not bound.
-    unresolved_since: HashMap<(String, u64), u64>,
+    /// What [`LeaseNode::overdue_unresolved`] asks of each unresolved
+    /// acquire (key, generation).
+    waits: HashMap<(String, u64), Wait>,
     /// Releases sent and retry passes under way: their entries are in
     /// neither `holds` nor `pending` meanwhile, and the set must not read
     /// as empty (the server's `InFlight`).
@@ -828,8 +844,12 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
                 if let Some(entry) = PendingEntry::unresolved(&self.owners, key, &e) {
                     if let PendingEntry::Unresolved { generation, .. } = &entry {
                         let now = self.clock.steady_ms();
-                        s.unresolved_since
-                            .insert((key.to_owned(), *generation), now);
+                        let wait = Wait {
+                            due: now.saturating_add(UNRESOLVED_WAIT_MS),
+                            hindered: now,
+                            outstayed: false,
+                        };
+                        s.waits.insert((key.to_owned(), *generation), wait);
                     }
                     holds::add(&mut s.pending, entry);
                 }
@@ -880,10 +900,14 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         false
     }
 
-    /// Whether an unresolved acquire waits in the pending set more than
-    /// `slack_ms` past [`UNRESOLVED_WAIT_MS`] after it was made (this
-    /// node's clock) while the lease is valid: the resolver should have
-    /// ended it on its first pass after its deadline.
+    /// Whether an unresolved acquire waits in the pending set that the
+    /// resolver should have ended, while the lease is valid. The first
+    /// answered read issued [`UNRESOLVED_WAIT_MS`] or more after it was made
+    /// ends it, whatever it finds ([`holds::retry`]), so it is overdue at once
+    /// if such a read left it. It is overdue too if the resolver did not
+    /// read for `slack_ms` past that time with nothing in its way. A
+    /// bucket that does not answer is in its way: without an answer nothing
+    /// says whether the write landed, and the server keeps the entry too.
     pub fn overdue_unresolved(&self, slack_ms: u64) -> bool {
         let clocks = self.clock.now();
         let now = clocks.steady_ms;
@@ -892,10 +916,9 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             && s.pending.iter().any(|e| match e {
                 PendingEntry::Unresolved {
                     key, generation, ..
-                } => s
-                    .unresolved_since
-                    .get(&(key.clone(), *generation))
-                    .is_some_and(|since| since.saturating_add(UNRESOLVED_WAIT_MS + slack_ms) < now),
+                } => s.waits.get(&(key.clone(), *generation)).is_some_and(|w| {
+                    w.outstayed || w.due.max(w.hindered).saturating_add(slack_ms) < now
+                }),
                 PendingEntry::Release(_) => false,
             })
     }
@@ -1365,10 +1388,30 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         self.peers_bucket.replace(key, body, &now).await.is_ok()
     }
 
+    /// The resolver could not learn anything of `entry` now.
+    fn hindered(&self, entry: &PendingEntry) {
+        if let PendingEntry::Unresolved {
+            key, generation, ..
+        } = entry
+            && let Some(wait) = lock(&self.shared)
+                .waits
+                .get_mut(&(key.clone(), *generation))
+        {
+            wait.hindered = self.clock.steady_ms();
+        }
+    }
+
     async fn retry_pending(&mut self) {
         let entries = {
             let mut s = lock(&self.shared);
-            if !s.validity.valid(self.clock.now()) || s.pending.is_empty() {
+            if s.pending.is_empty() {
+                return;
+            }
+            let now = self.clock.now();
+            if !s.validity.valid(now) {
+                for wait in s.waits.values_mut() {
+                    wait.hindered = now.steady_ms;
+                }
                 return;
             }
             // For the whole pass: the entries are out of the set while
@@ -1380,6 +1423,13 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         };
         for entry in entries {
             if !lock(&self.shared).validity.valid(self.clock.now()) {
+                self.hindered(&entry);
+                lock(&self.shared).pending.push(entry);
+                continue;
+            }
+            if self.setup.breaks.resolver_never_tries
+                && matches!(entry, PendingEntry::Unresolved { .. })
+            {
                 lock(&self.shared).pending.push(entry);
                 continue;
             }
@@ -1393,13 +1443,15 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                 PendingEntry::Release(_) => None,
             };
             if locked && !lock(&self.shared).acquiring.insert(key.clone()) {
+                self.hindered(&entry);
                 lock(&self.shared).pending.push(entry);
                 continue;
             }
             let shared = &self.shared;
             let held_here = !self.setup.breaks.resolve_while_held;
             let any_generation = self.setup.breaks.resolver_ignores_parked_generation;
-            let still = holds::retry(&self.owners, entry, |k, generation| {
+            let began = self.clock.steady_ms();
+            let retried = holds::retry(&self.owners, entry, |k, generation| {
                 let s = lock(shared);
                 let parked = if any_generation {
                     s.parked.contains(k)
@@ -1408,8 +1460,26 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                 };
                 held_here && (s.holds.contains_key(k) || parked)
             })
-            .await
-            .still();
+            .await;
+            match &retried {
+                Retried::Waiting(PendingEntry::Unresolved {
+                    key, generation, ..
+                }) => {
+                    let mut s = lock(&self.shared);
+                    if let Some(wait) = s.waits.get_mut(&(key.clone(), *generation)) {
+                        wait.outstayed |= began >= wait.due;
+                    }
+                }
+                // Only a whole attempt without an answer: one that said so
+                // sooner was answered.
+                Retried::Pending(entry)
+                    if self.clock.steady_ms() + 1 >= began + self.setup.attempt_ms =>
+                {
+                    self.hindered(entry);
+                }
+                _ => {}
+            }
+            let still = retried.still();
             // An unresolved acquire that ended: a hold parked at an
             // earlier generation is forgotten if the record no longer names
             // it (the server's `forget_parked_behind`).

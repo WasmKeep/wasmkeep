@@ -440,7 +440,8 @@ the record.
   at that same generation that waits for an actor asleep with open WebSockets, and for
   one that ended but whose release has not landed.
 - The record is unchanged: the write may still land. The task waits for it for
-  30 s, as long as a request given up may take.
+  30 s, as long as a request given up may take. The first answered read after that ends it. While
+  the bucket gives no answer, it stays.
 
 Why the third case: a second acquisition can write the very same bytes as the first,
 so the record may be that hold's. The task's release would carry
