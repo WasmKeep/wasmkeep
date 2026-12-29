@@ -123,7 +123,7 @@ const TWO_ON_THEIR_WAY: [Step; 2] = [
 /// The design is for an app whose records carry the head: it is given one.
 fn app_of(rule: Rule, setting: Setting) -> Setting {
     Setting {
-        recorded: setting.recorded || rule == Rule::Designed,
+        recorded: setting.recorded || rule.by_record(),
         ..setting
     }
 }
@@ -323,28 +323,31 @@ fn a_reader_while_the_bucket_takes_no_writes() {
     let before = holds(Rule::Designed, Setting::default(), &steps[..3]).served;
     let o = holds(Rule::Designed, Setting::default(), &steps);
     assert_eq!((o.served, o.anchors), (before + 3, 1));
-    // Half an hour of silence settles it with no upload.
+    // Half an hour of silence proves nothing: the same write of the record.
     let steps = [WRITE, died, Step::Quiet, off, READ];
     let o = holds(Rule::Designed, Setting::default(), &steps);
-    assert_eq!((o.served, o.anchors), (before + 1, 0));
+    assert_eq!((o.served, o.anchors), (before + 1, 1));
 }
 
 /// The design on drawn runs: nothing told is taken back and the actor opens at the end.
 /// The released server and the first repair are found by the same runs, but for the
 /// refused anchor in front of a recorded head, which no draw of 200 has: its order is
-/// written out above.
+/// written out above. So are the second draft's four orders, which no draw of 5,000 has.
 #[test]
 fn what_is_told_stays_on_every_seed() {
-    let (anchors, served) = settled::safe_on_every_seed();
-    println!("the design: {anchors} anchors for {served} answers");
-    assert!(anchors > 0 && served > 0);
+    let o = settled::safe_on_every_seed();
+    println!(
+        "the design: {} anchors for {} answers; tools kept {} histories and said \"provisional\" {} times",
+        o.anchors, o.served, o.copies, o.provisional_said
+    );
+    assert!(o.anchors > 0 && o.served > 0 && o.copies > 0 && o.provisional_said > 0);
     for (rule, by) in [
         (Rule::Released, Unsettled::ToldAndLost),
         (Rule::Released, Unsettled::NeverOpens),
         (Rule::FirstRepair, Unsettled::ToldAndLost),
         (Rule::FirstRepair, Unsettled::PaidWhenClean),
         (Rule::StuckRepair, Unsettled::ToldAndLost),
-        (Rule::StuckRepair, Unsettled::ReaderOnAnotherBranch),
+        (Rule::StuckRepair, Unsettled::ToolOnAnotherBranch),
     ] {
         let seeds = settled::seeds_that_find(rule, by);
         println!("{rule:?}: {by:?} on {seeds} seeds");
@@ -398,14 +401,18 @@ fn a_tool_that_reads_another_branch() {
         Rule::StuckRepair,
         setting,
         &steps,
-        Unsettled::ReaderOnAnotherBranch,
+        Unsettled::ToolOnAnotherBranch,
     );
     let o = holds(Rule::Designed, setting, &steps);
-    assert_eq!((o.copies, o.not_settled_said), (1, 0));
-    // A history that is not settled is not kept: the tool says so.
+    assert_eq!((o.copies, o.provisional_said), (1, 0));
+    // What the record names is kept, also after a hold that died with nothing.
     let died = Step::Hold(Events::None, Ending::Dies);
     let o = holds(Rule::Designed, setting, &[WRITE, died, Step::Reader]);
-    assert_eq!((o.copies, o.not_settled_said), (0, 1));
+    assert_eq!((o.copies, o.provisional_said), (1, 0));
+    // An upload that landed late and that no record names is not kept: the tool says
+    // "provisional".
+    let o = holds(Rule::Designed, setting, &[a, b, Step::Land, Step::Reader]);
+    assert_eq!((o.copies, o.provisional_said), (0, 1));
 }
 
 /// Second review, 4: a late upload whose parent is gone, in front of the recorded head.
@@ -446,5 +453,187 @@ fn an_app_without_the_recorded_head_is_as_before() {
         o.violations.contains(&Unsettled::ToldAndLost),
         "{:?}",
         o.violations
+    );
+}
+
+// The review of the second draft: its orders 1, 3 and 7, each found in that draft.
+
+const DIED: Step = Step::Hold(Events::None, Ending::Dies);
+/// A hold stamps what a clean hold left, and dies with an upload on its way; the hold
+/// right after it finds that stamp, so it writes none, and dies with an upload of its own
+/// on its way. Two branches above one head, and the first one's hold is the stamp.
+const TWO_ABOVE_A_STAMP: [Step; 4] = [
+    WRITE,
+    DIED,
+    Step::Hold(Events::Write(Upload::OnItsWay), Ending::Dies),
+    Step::Hold(Events::Write(Upload::OnItsWay), Ending::Dies),
+];
+
+/// Order 1: half an hour of silence bounds no upload. A hold ends before it restored
+/// anything; the first upload lands; long after, a hold reads it, with no anchor in the
+/// second draft, and dies; the second upload lands.
+#[test]
+fn a_late_landing_after_any_silence() {
+    let [a, b, c, d] = TWO_ABOVE_A_STAMP;
+    let read_and_die = Step::Hold(Events::Read, Ending::Dies);
+    let steps = [
+        a,
+        b,
+        c,
+        d,
+        Step::Fumble,
+        Step::Land,
+        Step::Quiet,
+        read_and_die,
+        Step::Quiet,
+        Step::Land,
+        READ,
+    ];
+    let setting = Setting::default();
+    finds(Rule::SecondDraft, setting, &steps, Unsettled::ToldAndLost);
+    // One write of the record more than the second draft made.
+    let before = run(
+        Rule::SecondDraft,
+        app_of(Rule::SecondDraft, setting),
+        &steps,
+    )
+    .anchors;
+    assert_eq!(holds(Rule::Designed, setting, &steps).anchors, before + 1);
+}
+
+/// Order 3: a hold anchors the first upload, names a witness that never held a byte,
+/// tells somebody and dies. The second upload lands. `accept-loss` gives up what only
+/// the witness had: not the head that the bucket proved.
+#[test]
+fn an_accept_loss_keeps_what_the_bucket_proved() {
+    let [a, b, c, d] = TWO_ABOVE_A_STAMP;
+    let names = Step::Hold(Events::NamesWitness, Ending::Dies);
+    let steps = [
+        a,
+        b,
+        c,
+        d,
+        Step::Land,
+        names,
+        Step::Land,
+        Step::AcceptLoss,
+        READ,
+    ];
+    let setting = Setting {
+        start_function: true,
+        ..Setting::default()
+    };
+    finds(Rule::SecondDraft, setting, &steps, Unsettled::ToldAndLost);
+    holds(Rule::Designed, setting, &steps);
+}
+
+/// Orders 1 and 7: a hold lists the first upload and stops before its anchor; the second
+/// lands; a backup beside it applies that hold's test to what it lists, and keeps the
+/// second; the hold anchors the first.
+#[test]
+fn a_reader_beside_an_acquiring_hold() {
+    let [a, b, c, d] = TWO_ABOVE_A_STAMP;
+    let go_on = Step::Resume(Events::Read, Ending::Released);
+    let steps = [
+        a,
+        b,
+        c,
+        d,
+        Step::Land,
+        Step::Open,
+        Step::Land,
+        Step::Reader,
+        go_on,
+    ];
+    let setting = Setting::default();
+    finds(
+        Rule::SecondDraft,
+        setting,
+        &steps,
+        Unsettled::ToolOnAnotherBranch,
+    );
+    let o = holds(Rule::Designed, setting, &steps);
+    assert_eq!((o.copies, o.provisional_said), (0, 1));
+    // Once the hold has anchored, the same tool keeps what the record names.
+    let steps = [
+        a,
+        b,
+        c,
+        d,
+        Step::Land,
+        Step::Open,
+        Step::Land,
+        go_on,
+        Step::Reader,
+    ];
+    let o = holds(Rule::Designed, setting, &steps);
+    assert_eq!((o.copies, o.provisional_said), (1, 0));
+}
+
+/// Orders 3 and 7: in the same window a restore to a point stages the second upload;
+/// the hold anchors the first; the staged one is asked of the node, by its transaction
+/// number alone.
+#[test]
+fn a_staged_restore_of_the_branch_left_out() {
+    let [a, b, c, d] = TWO_ABOVE_A_STAMP;
+    let go_on = Step::Resume(Events::Read, Ending::Released);
+    let steps = [
+        a,
+        b,
+        c,
+        d,
+        Step::Land,
+        Step::Open,
+        Step::Land,
+        Step::Stage,
+        go_on,
+        Step::Install,
+        READ,
+    ];
+    let setting = Setting::default();
+    finds(
+        Rule::SecondDraft,
+        setting,
+        &steps,
+        Unsettled::ToolOnAnotherBranch,
+    );
+    let o = holds(Rule::Designed, setting, &steps);
+    assert_eq!(o.provisional_said, 1);
+}
+
+/// Order 2 of the review: an anchor that landed and whose answer was lost. A backup
+/// reads the record while the hold has yet to release, and keeps what it names. A
+/// release that wrote the older stamp would take that back.
+#[test]
+fn a_landed_anchor_is_not_taken_back() {
+    let [a, b, c, d] = TWO_ABOVE_A_STAMP;
+    let steps = [
+        a,
+        b,
+        c,
+        d,
+        Step::Land,
+        Step::Open,
+        Step::Resume(Events::Read, Ending::Released),
+        Step::Reader,
+        Step::Resume(Events::Read, Ending::Released),
+        Step::Land,
+        READ,
+    ];
+    let setting = Setting {
+        anchors: &[Upload::Answered, Upload::OnItsWay],
+        ..Setting::default()
+    };
+    let o = holds(Rule::Designed, setting, &steps);
+    assert_eq!((o.copies, o.provisional_said), (1, 0));
+    let taken_back = Setting {
+        takes_back: true,
+        ..setting
+    };
+    finds(
+        Rule::Designed,
+        taken_back,
+        &steps,
+        Unsettled::ToolOnAnotherBranch,
     );
 }
