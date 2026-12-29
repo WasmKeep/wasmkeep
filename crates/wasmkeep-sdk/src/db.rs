@@ -602,7 +602,8 @@ fn decode(body: &[u8], limits: &Limits) -> Result<(Vec<Statement>, Option<Named>
 
 /// Whether `sql`'s first keyword controls a transaction (`BEGIN`,
 /// `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), skipping
-/// whitespace, comments and empty statements (`;`) as SQLite does. The
+/// whitespace, the byte order mark, comments and empty statements (`;`)
+/// as SQLite does. The
 /// handler refuses those: a `COMMIT` in the middle of a batch would keep
 /// the first half of it.
 pub fn controls_transaction(sql: &str) -> bool {
@@ -611,6 +612,8 @@ pub fn controls_transaction(sql: &str) -> bool {
     loop {
         match s.get(at) {
             Some(b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' | b';') => at += 1,
+            // The byte order mark is a space for SQLite's tokenizer, wherever it stands.
+            Some(0xef) if s[at + 1..].starts_with(&[0xbb, 0xbf]) => at += 3,
             Some(b'-') if s.get(at + 1) == Some(&b'-') => {
                 while s.get(at).is_some_and(|b| *b != b'\n') {
                     at += 1;
@@ -1220,5 +1223,54 @@ mod tests {
         ] {
             assert!(!controls_transaction(sql), "{sql:?}");
         }
+    }
+
+    /// What SQLite itself takes for a statement that ends a transaction, the check takes for
+    /// one: before the keyword SQLite reads spaces, comments, `;` and the byte order mark
+    /// (U+FEFF, which its tokenizer makes a space wherever it stands).
+    #[test]
+    fn what_sqlite_reads_as_the_end_of_a_transaction_is_refused() {
+        let before = [
+            "",
+            "\u{feff}",
+            " \u{feff}\n",
+            "\u{feff}\u{feff}",
+            "\u{feff};\u{feff}",
+            "/* a */\u{feff}-- b\n\u{feff}",
+            "\t\u{feff}\r\n\x0c",
+            // Not spaces for SQLite: no statement, or a name.
+            "\u{b}",
+            "\u{a0}",
+            "\u{fb00}",
+            "\u{feff}\u{fb00}",
+            "\u{2028}",
+        ];
+        let mut ended = 0;
+        for before in before {
+            for word in [
+                "COMMIT",
+                "end",
+                "Rollback",
+                "COMMIT TRANSACTION",
+                "SELECT 1",
+            ] {
+                let sql = format!("{before}{word}");
+                let conn = rusqlite::Connection::open_in_memory().unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                let ran = conn.prepare(&sql).and_then(|mut s| s.raw_execute());
+                if !conn.is_autocommit() {
+                    continue;
+                }
+                assert!(ran.is_ok(), "{sql:?}");
+                assert!(controls_transaction(&sql), "{sql:?}");
+                ended += 1;
+            }
+        }
+        // Seven of the twelve are read as spaces, with each of the four words.
+        assert_eq!(ended, 28);
+        assert!(!controls_transaction("\u{feff}SELECT 1"));
+        assert!(!controls_transaction("\u{fb00}COMMIT"));
+        // A mark that is cut short is the start of a name.
+        assert!(!controls_transaction("\u{feff}\u{fb00}COMMIT"));
     }
 }

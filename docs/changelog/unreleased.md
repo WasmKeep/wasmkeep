@@ -125,6 +125,13 @@
   reload. The browser client stands at the head after a reset, with a room of an older release too, and
   reads a kept position below 0 as 0. Deploy the app's rooms and front; pages need nothing.
 
+- **A database actor took `COMMIT` after a byte order mark for an ordinary statement.** The handler of
+  `wasmkeep_sdk::db` refuses `BEGIN`, `COMMIT`, `ROLLBACK` and the like, since each request is one
+  transaction. SQLite reads a byte order mark (U+FEFF) as a space, the check did not: such a statement
+  ran, ended the request's transaction, and what came before it in the batch was kept while the rest ran
+  each on its own. A read request could keep a write that way. The check now reads the mark as SQLite
+  does, in requests and in migrations.
+
 - **An alarm of a `peer-held` class could stay undelivered after an accepted loss.** An alarm that came due
   just as an event moved or cleared it had its old index entry removed while that event was on the witness
   alone. If owner and witness were then both lost and the loss accepted, the state that came back still had
