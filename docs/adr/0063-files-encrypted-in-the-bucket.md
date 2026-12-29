@@ -1,7 +1,7 @@
 # 0063. An app's files encrypted in the bucket
 
 - Status: accepted, built in 0.26 for apps that begin with it (section 7). For an app that is
-  there already it is built, and waits for 0.27 behind a gate of its own (section 8)
+  there already, built in 0.27 (section 8)
 - [Issue 967](https://github.com/WasmKeep/wasmkeep/issues/967)
 - Follows [ADR 0030](0030-files-and-static-assets.md) (files) and
   [ADR 0051](0051-actor-state-encrypted-in-the-bucket.md) (state, the data keys, and the

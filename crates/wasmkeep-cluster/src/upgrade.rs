@@ -705,7 +705,7 @@ pub const FILES_SEALING_RELEASE: Minor = m(0, 26);
 
 /// Whether this build lets an app that is there already get its files encrypted (ADR 0063,
 /// section 8). Reading such an app's line, and what it says, is in every build that has this.
-pub const OLD_FILES_SEALING_BUILT: bool = false;
+pub const OLD_FILES_SEALING_BUILT: bool = true;
 
 /// The release that does: the `since` of the row of that line.
 pub const OLD_FILES_SEALING_RELEASE: Minor = m(0, 27);
