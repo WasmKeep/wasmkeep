@@ -33,8 +33,6 @@ type Bytes_ = BoxStream<'static, object_store::Result<Bytes>>;
 
 /// How an app's files stand. Each step takes up what the ones before do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-// Nothing says how an app's files stand yet.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) enum Files {
     /// In the clear, and nobody looks at what they begin with.
     Plain,
@@ -56,11 +54,16 @@ pub(crate) trait FileKeys: Send + Sync {
 
     /// The data key of this number.
     async fn key(&self, number: u64) -> Result<Arc<DataKey>, NoKey>;
+
+    /// The data key that a new file is sealed under; `None`: files are written in the clear.
+    /// Asked once for each write, which uses that one to its end.
+    ///
+    /// # Errors
+    /// It is not known now, or the node does not serve the app: why. The file is not written.
+    async fn seals(&self) -> Result<Option<Arc<DataKey>>, String>;
 }
 
 /// Why there is no data key of a number.
-// Nothing says it yet.
-#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NoKey {
     /// Nobody could say: it may be there the next time.

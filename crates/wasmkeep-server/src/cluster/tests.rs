@@ -7682,6 +7682,7 @@ async fn a_peer_vouches_for_a_line_once_it_is_known_to_live() {
     let mut state = SealedState {
         keys: vec![0],
         seen: Some(Seen {
+            files: None,
             number: 0,
             oldest: 0,
             used: "unused".into(),

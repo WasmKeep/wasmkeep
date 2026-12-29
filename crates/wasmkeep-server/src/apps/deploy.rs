@@ -278,6 +278,7 @@ impl AppRef {
         if recreate && read.is_some() {
             return Err(DeployError::Conflict);
         }
+        self.check_encrypts(read.is_some()).await?;
         if let Some(seq) = changes.only_on
             && read.as_ref().is_none_or(|(current, _)| current.seq != seq)
         {
@@ -851,6 +852,10 @@ impl AppRef {
         // Accepted, and before it writes anything of the app: a fresh app is
         // born finalized (ADR 0043, section 3).
         self.born_finalized().await?;
+        let encrypted = match read {
+            None => self.begin_encrypted().await?,
+            Some(_) => None,
+        };
         let supplied = match &changes.assets {
             crate::assets::Change::Set(b) => Some(b),
             _ => None,
@@ -913,6 +918,15 @@ impl AppRef {
         } else {
             publish(None).await?
         };
+        if let Some(line) = encrypted
+            && let Err(e) = self.end_encrypted(line).await
+        {
+            eprintln!(
+                "warning: the app is deployed and encrypted, but still takes state and files in \
+                 the clear, which somebody who may write to the bucket could put there: {e}. \
+                 `wasmkeep state seal --finish` ends that for its state"
+            );
+        }
         if let Some(version) = replaced
             && let Err(e) = self.remove_replaced(&version, &done.current).await
         {

@@ -2424,6 +2424,7 @@ fn lost(oldest: u64, give_up_older: bool) -> Lost {
         oldest,
         give_up_older,
         sealed_only: false,
+        files: None,
     }
 }
 
@@ -2619,6 +2620,7 @@ pub(super) fn serving(keys: &[SecretsKey], line: Option<Current>) -> SealedState
         secrets: vec![keys[0].id().into()],
         keys: line.map(|line| line.number).into_iter().collect(),
         seen: line.map(|line| Seen {
+            files: None,
             number: line.number,
             oldest: line.oldest,
             used: line.used.word().into(),
@@ -2728,6 +2730,7 @@ async fn an_app_is_not_sealed_beside_a_node_that_could_not_serve_it() {
     };
     let later = SealedState {
         seen: Some(Seen {
+            files: None,
             number: 0,
             oldest: 0,
             used: "of-tomorrow".into(),

@@ -39,6 +39,7 @@ mod collect;
 mod delete;
 mod deploy;
 mod diff;
+mod encrypt;
 mod follow;
 pub mod hold;
 mod lost;
@@ -235,6 +236,10 @@ pub struct AppRef {
     recreate_on_deploy: bool,
     /// See [`AppRef::with_secrets_keys`].
     secrets_keys: Vec<crate::secrets::SecretsKey>,
+    /// See [`AppRef::that_is_encrypted`].
+    encrypts: Option<crate::secrets::SecretsKey>,
+    /// Whether this build lets an app begin with encrypted files.
+    seals_files: bool,
     store: Arc<dyn ObjectStore>,
     /// `<prefix>apps/<tenant>/<app>/`
     base: String,
@@ -389,6 +394,8 @@ impl AppRef {
             recorder: None,
             recreate_on_deploy: false,
             secrets_keys: Vec::new(),
+            encrypts: None,
+            seals_files: wasmkeep_cluster::upgrade::FILES_SEALING_BUILT,
             deletes: Arc::clone(&store),
             store,
             base: format!("{prefix}apps/{tenant}/{app}/"),
@@ -418,6 +425,23 @@ impl AppRef {
     #[must_use]
     pub fn with_secrets_keys(mut self, keys: Vec<crate::secrets::SecretsKey>) -> Self {
         self.secrets_keys = keys;
+        self
+    }
+
+    /// The same app, whose first deploy encrypts it, state and files, before any node runs it
+    /// (ADR 0063), under [the secrets keys given](Self::with_secrets_keys). `copy`: a copy of
+    /// one of them that is kept elsewhere, and has to open the app's data key too.
+    #[must_use]
+    pub fn that_is_encrypted(mut self, copy: crate::secrets::SecretsKey) -> Self {
+        self.encrypts = Some(copy);
+        self
+    }
+
+    /// The same, in a build whose gate is not open yet: for tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn that_seals_files(mut self) -> Self {
+        self.seals_files = true;
         self
     }
 

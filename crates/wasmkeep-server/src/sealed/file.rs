@@ -102,6 +102,13 @@ pub(crate) fn form(first: &[u8]) -> Result<FileForm, SealedError> {
     Ok(FileForm::Sealed { header, number })
 }
 
+/// Whether an object that begins so is a sealed file, by its first bytes alone.
+pub(crate) fn is_sealed(first: &[u8]) -> bool {
+    first
+        .strip_prefix(MAGIC)
+        .is_some_and(|rest| rest.first() == Some(&FILE_FORM))
+}
+
 impl ObjectName {
     /// The app's file `file` of the namespace `namespace` (`<class>/<name id>/<incarnation>`,
     /// or `_front/main/0`), its key as the app gave it, not as a bucket spells it. The epoch

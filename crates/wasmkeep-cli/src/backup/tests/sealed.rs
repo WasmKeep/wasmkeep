@@ -870,6 +870,7 @@ async fn an_archive_older_than_a_rotation_is_read() {
         number: 1,
         oldest: 1,
         used: Use::SealedOnly,
+        files: None,
     };
     keys.advance(own, from, to).await.unwrap();
     let second = app.create(&[&app.file]).await.unwrap();

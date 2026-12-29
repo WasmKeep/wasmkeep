@@ -349,6 +349,7 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
         number: 1,
         oldest,
         used: Use::Sealed,
+        files: None,
     };
     line.advance(secrets, stands(0), stands(1)).await.unwrap();
     seals(1).await;

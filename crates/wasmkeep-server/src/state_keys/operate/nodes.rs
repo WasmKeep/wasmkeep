@@ -55,11 +55,7 @@ pub(crate) fn seen(node: &NodeInfo) -> Option<Current> {
 
 /// The highest of each field, of what nodes saw: every one of them only goes up.
 pub(super) fn highest(seen: impl Iterator<Item = Current>) -> Option<Current> {
-    seen.reduce(|a, b| Current {
-        number: a.number.max(b.number),
-        oldest: a.oldest.max(b.oldest),
-        used: a.used.max(b.used),
-    })
+    seen.reduce(Current::furthest)
 }
 
 /// Why the app cannot be encrypted, or rotated, beside `node`; `ids`: the

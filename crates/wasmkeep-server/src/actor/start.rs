@@ -444,6 +444,10 @@ impl ActorService {
             .with_quota(config.max_app_blob_bytes)
             .with_labels(Arc::clone(&app_labels)),
         );
+        if let Some(cluster) = &cluster {
+            let keys = crate::cluster::sealing::ClusterFiles(Arc::clone(cluster));
+            blobs.reads_with(root.clone(), Arc::new(keys));
+        }
         let service = Self {
             inner: Arc::new(ServiceInner {
                 codeless,
