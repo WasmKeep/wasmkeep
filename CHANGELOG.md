@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.27.0 (2026-12-29)
+
 - **Before you finalize a cluster to 0.27, upgrade every machine that runs `wasmkeep` commands,** a backup host too: an older `wasmkeep backup` does not read the new floor record of an encrypted app and completes no run.
 - **Encrypt the files of an app that is already there,** while it is served: `wasmkeep state seal --files`, in three steps, once its state is encrypted.
 - **Dead letters page by page,** from any place, and their deletion, in every SDK with a queue client. A class built with an older SDK now says so instead of answering `404`.
 - **A release has 7 files, not 50:** the ready-made components are in one archive, and one signature covers every file.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.27.0.md)
 
 ## 0.26.1 (2026-12-29)
 
@@ -173,17 +177,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.18.5.md)
 
-## 0.18.4 (2026-12-24)
-
-- Act now if a class of an aggregation tree or of a large room has `expire-after-idle`: that limit deletes their parts one by one, and with them totals and messages. Take the limit off with a deploy, then upgrade.
-- Act now if you back up a single server with the script from our guide: since 0.4.0, its copies hold no data. Take the new script, run it, and see that the copy has your `.db` files. Copies made in a bucket are not concerned.
-- `wasmkeep actor delete` can no longer delete an actor that was created after it answered "nothing was deleted". Since 0.15, that could lose writes already acknowledged.
-- Build your C and D actors again: with the command given until now, a call stack that overflows could damage the actor's own data without an error.
-
-[Full notes](docs/changelog/0.18.4.md)
-
 ## Older versions
 
+- [0.18.4](docs/changelog/0.18.4.md) (2026-12-24): Act now if a class of an aggregation tree or of a large room has `expire-after-idle`: that limit deletes their parts one by one, and with them totals and messages. Take the limit off with a deploy, then upgrade.
 - [0.18.3](docs/changelog/0.18.3.md) (2026-12-24): Act now if a class of a sharded map has `expire-after-idle`: since 0.12.0, that limit deletes parts of the map that nobody used for a while, with their rows and without an error. Take the limit off with a deploy, then upgrade.
 - [0.18.2](docs/changelog/0.18.2.md) (2026-12-24): Upgrade soon if you restored a shard of a sharded key-value map: since 0.17.0, `check` could say clean while that shard served old rows. The fix is in the SDKs, so build and deploy your app again.
 - [0.18.1](docs/changelog/0.18.1.md) (2026-12-23): Upgrade soon if your actors write with `RETURNING`: since 0.1.0, such a write could answer an error and be there all the same, so trying again could write twice.
