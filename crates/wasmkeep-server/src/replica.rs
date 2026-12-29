@@ -16,6 +16,7 @@ use tokio::sync::watch;
 
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use wasmkeep_cluster::actor_restore::Origin;
 use wasmkeep_cluster::ancestry;
 use wasmkeep_cluster::local_heads::{
     Proof, Requirement, collected_by_its_holder, linked_back, prove,
@@ -375,6 +376,61 @@ impl Replica {
         let header = header.and_then(|bytes| wasmkeep_storage::ltx::Header::decode(bytes).ok());
         let header = header.ok_or_else(|| ReplicaError::Local(format!("{key} does not read")))?;
         Ok(header.timestamp_ms <= ms)
+    }
+
+    /// Whether the app goes by its records, as this hold found (ADR 0068).
+    pub(crate) fn by_record(&self) -> bool {
+        self.lease.by_record()
+    }
+
+    /// Whether the transaction that `origin` names is of the history that this hold has,
+    /// with that database after it: found on the way back from the hold's own head, never by
+    /// what is listed. One that collection took meanwhile is not.
+    ///
+    /// Asked once the bucket has all that the hold wrote. While the hold lasts it stays true.
+    pub(crate) async fn is_of_history(&self, origin: &Origin) -> Result<bool, ReplicaError> {
+        let Origin { end, checksum } = *origin;
+        if end == self.head {
+            return Ok(
+                matches!(self.verified_head(), Position::Known { checksum: c, .. } if c == checksum),
+            );
+        }
+        let listed =
+            restore::list_listed(&self.store, &self.prefix, Some(self.upload_idle)).await?;
+        let listing = Listing::from_keys(listed.iter().map(|(key, _)| key.as_str()));
+        if !history::ancestry(&listing, self.head).contains(&end) {
+            return Ok(false);
+        }
+        // Its own segment; a history can begin with a snapshot that has none.
+        let mut found = None;
+        for (key, meta) in &listed {
+            let object = Listing::from_keys([key.as_str()]);
+            if object.segments.iter().any(|s| s.id == end) {
+                found = Some((key, meta, false));
+                break;
+            }
+            if object.snapshots.contains(&end) {
+                found = Some((key, meta, true));
+            }
+        }
+        let Some((key, meta, snapshot)) = found else {
+            return Ok(false);
+        };
+        let read = restore::get_expected(&self.store, &meta.location, meta.size).await?;
+        let name = self.sealing.name_of(&self.address, key);
+        let most = self.max_db_bytes.saturating_mul(2);
+        let ltx = self
+            .sealing
+            .open_stored(|| name.clone(), &meta.location, read, most)
+            .await?;
+        let checked = tokio::task::spawn_blocking(move || {
+            history::check_object(&ltx, end, snapshot).map(|(_, after)| after)
+        });
+        let after = checked
+            .await
+            .map_err(|e| ReplicaError::Local(e.to_string()))?
+            .map_err(|e| ReplicaError::Local(format!("{key}: {e}")))?;
+        Ok(after == checksum)
     }
 
     /// Resolve a delete's ordering from the immutable reset, never a node clock.

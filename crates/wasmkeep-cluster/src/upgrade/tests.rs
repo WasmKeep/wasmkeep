@@ -1539,6 +1539,7 @@ fn a_later_header_is_never_read_as_a_known_one() {
         checksum: 123,
         if_head: None,
         app: None,
+        origin: None,
         hold: None,
         moment: None,
     };
@@ -1546,8 +1547,16 @@ fn a_later_header_is_never_read_as_a_known_one() {
         app: Some("6e340b9cffb37a98".into()),
         ..request.clone()
     };
+    let end = crate::replication::SegmentId {
+        generation: 4,
+        txid: 8,
+    };
+    let of_origin = Request {
+        origin: Some(crate::actor_restore::Origin { end, checksum: 7 }),
+        ..of_app.clone()
+    };
     type Reads = fn(&[u8]) -> bool;
-    let cases: [(&str, Vec<u8>, Reads); 12] = [
+    let cases: [(&str, Vec<u8>, Reads); 13] = [
         (
             "wasmkeep-node-forgotten 1",
             crate::node_lease::encode_forgotten(42),
@@ -1586,6 +1595,9 @@ fn a_later_header_is_never_read_as_a_known_one() {
             Request::decode(b).is_some()
         }),
         ("wasmkeep-restore 4", of_app.encode(), |b| {
+            Request::decode(b).is_some()
+        }),
+        ("wasmkeep-restore 5", of_origin.encode(), |b| {
             Request::decode(b).is_some()
         }),
         (

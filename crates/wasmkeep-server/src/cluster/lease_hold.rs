@@ -2909,6 +2909,13 @@ impl LeaseView {
         hold_cell::goes_by_record(&self.cell, self.epoch);
     }
 
+    /// Whether it found that the app does.
+    pub(crate) fn by_record(&self) -> bool {
+        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        cell.as_ref()
+            .is_some_and(|hold| hold.head.by_record.since.is_some())
+    }
+
     /// The hold goes on to run the actor ([`hold_cell::activated`]).
     pub(crate) fn activated(&self) {
         hold_cell::activated(&self.cell);

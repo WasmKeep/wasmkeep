@@ -9,6 +9,7 @@
 
 use super::*;
 
+use wasmkeep_cluster::actor_restore;
 use wasmkeep_cluster::ancestry::{decide, end_of};
 use wasmkeep_cluster::app_format::floor::{self, Minor};
 use wasmkeep_cluster::local_heads::Requirement;
@@ -1129,6 +1130,99 @@ async fn a_reader_and_a_backup_take_the_history_that_the_nodes_take() {
     let by = format!("\"set_at\":{}", stamped(&order.shared).await.1);
     assert!(said.contains("\"read_by\"") && said.contains(&by), "{said}");
     assert!(!said.contains("\"provisional\":\""), "{said}");
+    drop(c);
+}
+
+/// `actor restore` of x at the head that `read` shows, as the live history of the app: what
+/// is staged, and its request, which names that head.
+async fn restore_read_of(read: &Arc<dyn ObjectStore>) -> (Vec<u8>, actor_restore::Request) {
+    use wasmkeep_server::history::{self, Point};
+    let (bytes, request) = super::super::restore::actor_restore_stage(read, "x").await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "default", "default");
+    let x = wasmkeep_runtime::ActorAddress::new("default", "t", "x").unwrap();
+    let out = dir.path().join("x.db");
+    let export = history::export_raw(read, &root, &x, Point::Head, &out, 1 << 20);
+    let export = export.await.unwrap();
+    let end = export.position;
+    let request = actor_restore::Request {
+        source: format!("live {}:{}", end.generation, end.txid),
+        app: Some(wasmkeep_server::blobs::epoch(None, None)),
+        origin: Some(actor_restore::Origin {
+            end,
+            checksum: export.raw_checksum,
+        }),
+        ..request
+    };
+    (bytes, request)
+}
+
+/// The source of an actor's restore is of the history that its node has, or nothing is
+/// replaced: one staged from the branch that the record leaves out has the same transaction
+/// number, and a whole database. So is one that says nothing of where it is of, since the
+/// command that staged it went by the listing. An archive's is not asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_of_the_branch_that_was_left_out_is_refused() {
+    use super::super::restore::{actor_restore_submit, restore_ended};
+    let mut order = Order::new(new_minor()).await;
+    order.two_lost().await;
+    let first = order.lands(0).await;
+    let c = order.node("c").await;
+    assert_eq!(read_on(&c, "c").await, "2");
+    let second = order.lands(1).await;
+    assert_eq!(second.id.txid, first.id.txid);
+
+    // As the listing alone has it: the later hold's.
+    let by_listing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for key in bucket_keys(&order.shared).await {
+        use object_store::ObjectStoreExt as _;
+        if key.contains("t/x/") && !key.contains("/owners/") {
+            let key = StorePath::from(key);
+            let body = order.shared.get(&key).await.unwrap().bytes().await.unwrap();
+            by_listing.put(&key, body.into()).await.unwrap();
+        }
+    }
+    let other_branch = restore_read_of(&by_listing).await;
+    assert_eq!(other_branch.1.origin.unwrap().end, second.id);
+    let own = restore_read_of(&order.shared).await;
+    assert_eq!(own.1.origin.unwrap().end, first.id);
+
+    let changed = |of: &(Vec<u8>, actor_restore::Request),
+                   change: fn(&mut actor_restore::Request)| {
+        let (bytes, mut request) = of.clone();
+        change(&mut request);
+        (bytes, request)
+    };
+    let another_database = changed(&own, |r| r.origin.as_mut().unwrap().checksum ^= 1);
+    let not_said = changed(&own, |r| r.origin = None);
+    let of_an_archive = changed(&other_branch, |r| {
+        r.origin = None;
+        r.source = "backup run-1 2:2".into();
+    });
+    let before = (stamped(&order.shared).await, read_on(&c, "c").await);
+    for (id, stage, outcome, why) in [
+        ("1", &other_branch, "refused", "not of the history"),
+        ("2", &another_database, "refused", "not of the history"),
+        ("3", &not_said, "refused", "ask for the restore again"),
+        ("4", &own, "done", ""),
+        // The actor went on from there: what it was is still of its history.
+        ("5", &own, "done", ""),
+        ("6", &of_an_archive, "done", ""),
+    ] {
+        let id = format!("{id:0>16}");
+        let key = actor_restore_submit(&order.shared, "x", &id, stage).await;
+        eventually("the restore ended", async || {
+            restore_ended(&order.shared, &key).await.is_some()
+        })
+        .await;
+        let (ended, said) = restore_ended(&order.shared, &key).await.unwrap();
+        assert_eq!(ended, outcome, "{id}: {said}");
+        assert!(said.contains(why), "{id}: {said}");
+        if outcome == "refused" {
+            let now = (stamped(&order.shared).await, read_on(&c, "c").await);
+            assert_eq!(now, before, "{id}: nothing was replaced");
+        }
+    }
     drop(c);
 }
 

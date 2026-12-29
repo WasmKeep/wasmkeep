@@ -9,7 +9,7 @@ use wasmkeep_cluster::{
     state_root::StateRoot,
 };
 use wasmkeep_server::apps::Writes;
-use wasmkeep_server::history::{self, Point};
+use wasmkeep_server::history::{self, Point, standing::Standing};
 
 #[derive(Debug, Args)]
 pub(crate) struct RestoreArgs {
@@ -538,6 +538,14 @@ async fn execute_in(
         checksum,
         if_head,
         app: Some(of_app),
+        // An archive's history is its own. An app that goes by the listing has none that a
+        // record says: its nodes would not read the line either.
+        origin: (archive.is_none() && export.standing == Standing::Certified).then_some(
+            wasmkeep_cluster::actor_restore::Origin {
+                end: export.position,
+                checksum: export.raw_checksum,
+            },
+        ),
         hold,
         moment: match point {
             Point::At(ms) if archive.is_none() => Some(wasmkeep_cluster::actor_restore::Moment {
@@ -564,6 +572,14 @@ async fn execute_in(
     };
     match look.await {
         Ok(None) => {}
+        // None starts in an app that goes by its records.
+        Ok(Some(old)) if request.origin.is_some() => {
+            let _ = keys.delete(&staged).await;
+            anyhow::bail!(
+                "these nodes do not read a request that says what was read of the history: {old}. \
+                 Stop them. Nothing was asked for"
+            );
+        }
         Ok(Some(old)) => {
             eprintln!(
                 "warning: this restore does not say which app it is for, since these nodes would \
@@ -1022,21 +1038,23 @@ mod tests {
         found
     }
 
+    /// The requests that are filed.
+    async fn requests(live: &Store) -> Vec<Vec<u8>> {
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
+        let mut found = Vec::new();
+        for (key, _) in keys.list_keys("state/t/a/restores/").await.unwrap() {
+            if !key.ends_with(".ltx") {
+                found.push(keys.get_body(&key).await.unwrap().unwrap());
+            }
+        }
+        found
+    }
+
     /// The request says which app its actor was read of. Beside a live node that would
     /// refuse such a one, it is of the form that the node carries out, and does not.
     #[tokio::test]
     async fn a_request_says_which_app_it_is_for() {
         use object_store::{ObjectStoreExt as _, path::Path};
-        let requests = async |live: &Store| {
-            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
-            let mut found = Vec::new();
-            for (key, _) in keys.list_keys("state/t/a/restores/").await.unwrap() {
-                if !key.ends_with(".ltx") {
-                    found.push(keys.get_body(&key).await.unwrap().unwrap());
-                }
-            }
-            found
-        };
         let this = wasmkeep_cluster::VERSION;
         let this_reads = wasmkeep_cluster::actor_restore::reads_app(this);
         let before = wasmkeep_cluster::upgrade::this_minor().unwrap().previous();
@@ -1359,6 +1377,33 @@ mod tests {
             let because = "is provisional: the actor has no ownership record";
             assert!(refused.contains(because), "{refused}");
             assert!(staged(&source).await.is_empty());
+
+            // Its record says where its history ends: the request says what was read, for
+            // the node to find in the history that it has.
+            let x = wasmkeep_runtime::ActorAddress::new("t", "c", "n").unwrap();
+            let (root, dir) = (StateRoot::new("", "t", "a"), tempfile::tempdir().unwrap());
+            let out = dir.path().join("n.db");
+            let read = history::export_raw(&source, &root, &x, Point::Head, &out, 1 << 30);
+            let read = read.await.unwrap();
+            let own = wasmkeep_cluster::node_lease::OwnerRecord {
+                holder: None,
+                generation: read.position.generation,
+                recorded: Some(wasmkeep_cluster::recorded_head::RecordedHead::UNKNOWN),
+            };
+            let owner = Path::from("state/t/a/owners/c/n");
+            source.put(&owner, own.encode().into()).await.unwrap();
+            restore_actor(&source, None, &[]).await.unwrap();
+            let origin = async |of: &Store| {
+                let filed = requests(of).await.remove(0);
+                wasmkeep_cluster::actor_restore::Request::decode(&filed)
+                    .unwrap()
+                    .origin
+            };
+            let from = origin(&source).await.unwrap();
+            assert_eq!(from.end, read.position);
+            assert_eq!(from.checksum, read.raw_checksum);
+            // Of an archive it says none.
+            assert_eq!(origin(&live).await, None);
         }
     }
 

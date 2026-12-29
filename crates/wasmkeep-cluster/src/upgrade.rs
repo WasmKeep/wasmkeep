@@ -460,6 +460,14 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
+    // The same, and which transaction of the live history it brings back (ADR 0068): in an
+    // app that goes by its records, whose nodes all read it.
+    row(
+        "wasmkeep-restore 5",
+        HISTORY_BY_RECORD_RELEASE,
+        Rule::Gate(&[crate::ancestry::WORD]),
+        "a_later_header_is_never_read_as_a_known_one",
+    ),
     // What became of a restore request: beside one that only nodes with the word
     // carry out. An older node passes over the object.
     row(

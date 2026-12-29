@@ -1050,6 +1050,7 @@ pub(crate) async fn restored(bed: &Bed, name: &str) -> Observed {
         checksum: all.post_apply.value(),
         if_head: None,
         app: None,
+        origin: None,
         hold: None,
         moment: None,
     };

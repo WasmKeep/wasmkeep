@@ -297,6 +297,7 @@ async fn actor_restore_replaces_at_a_new_head_and_survives_a_second_node() {
         checksum: all.post_apply.value(),
         if_head: None,
         app: None,
+        origin: None,
         hold: None,
         moment: None,
     };
@@ -453,6 +454,7 @@ async fn actor_restore_refuses_absent_conflicting_corrupt_and_other_page_size() 
             checksum: 1,
             if_head,
             app: None,
+            origin: None,
             hold: None,
             moment: None,
         };
@@ -554,6 +556,7 @@ pub(super) async fn actor_restore_stage_at(
         checksum: all.post_apply.value(),
         if_head: None,
         app: None,
+        origin: None,
         hold: None,
         moment: None,
     };

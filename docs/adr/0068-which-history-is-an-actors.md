@@ -115,8 +115,12 @@ one case of no record, below.
   of a run, written only when an app in it goes by its records. `create` looks at each provisional actor once more before
   it copies the app's files, since a file may not be older than the row that names it. It says how many are left, and ends
   with 0.
-- `actor restore --txid` names its source by its chain's end and checksum, not by a transaction number. The serving
-  hold checks that the source is on its own chain before it replaces anything.
+- `actor restore` of the live history names its source by its chain's end and checksum, not by a transaction number: the
+  generation and number of the last transaction read, and the checksum of the database after it. The serving hold checks
+  that this transaction is on its own chain, back from its own head, before it closes or replaces anything, and once more
+  if another hold goes on with the request. A request that does not name it is refused once the app goes by its records;
+  an archive's history is its own, and is not asked. A request that waits until collection took the transaction is
+  refused too. The request is a form of its own (`wasmkeep-restore 5`), behind the gate of 6.
 
 **6. One gate.** The planner's filter, the anchor, the stamps of 4 and the reader's test turn on together, per app:
 its upgrade floor is at this release **and** every live node of it has said that it can, as for witnesses. Until then

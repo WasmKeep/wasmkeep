@@ -229,6 +229,10 @@ defaults to 120 seconds (maximum 3000).
 In an app that [goes by its ownership
 records](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is), a provisional history is
 refused: a live one until it is settled, one in a run without `--accept-provisional`.
+The request for a live one also says which transaction was read, by its generation, number and
+checksum, and the owner looks for it in the history that it has. If it is not there, since a node
+that was lost had written it and the app went on without it, the restore is refused and nothing is
+replaced. So is a request from before the app went by its records: ask for the restore again.
 
 Finish upgrading every node of the app before restoring an actor.
 Just after an upgrade, or a start of the actor's node, the

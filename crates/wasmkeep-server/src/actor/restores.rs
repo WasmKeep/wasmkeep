@@ -1,7 +1,7 @@
 //! Live single-actor replacement: a new owner-fenced write, never a history edit.
 use super::*;
 use wasmkeep_cluster::{
-    actor_restore::{Hold, Moment, Request as RestoreRequest, replay},
+    actor_restore::{Hold, LIVE, Moment, Origin, Request as RestoreRequest, replay},
     control::RestoreIntent,
     lease::Version,
     replication::SegmentId,
@@ -121,9 +121,20 @@ struct Prepared {
     // For a restore to a moment: that moment, and the head that nothing of before it
     // may follow. The one that was looked at, then this hold's fence.
     moment: Option<Moment>,
+    source: Source,
     // Closed before its directory goes. Together: whoever has the one has the
     // other, also a thread that outlives the job.
     built: Option<(ActorDb, Scratch)>,
+}
+
+/// Where the staged database is of, by its request.
+struct Source {
+    /// The live history, not an archive.
+    live: bool,
+    origin: Option<Origin>,
+    /// The hold, by its generation, that found it of its own history: what that one writes
+    /// goes on from there. Another one looks again.
+    of: Option<u64>,
 }
 
 /// What this node keeps of a request across its rounds, until it goes.
@@ -236,6 +247,15 @@ const BROKEN_CURRENT: &str = "the app's `current` cannot be read: it is not one 
 const MISSED: &str = "the actor has a write from before that moment which was not in the bucket \
      when the restore was asked for: a witness had it. It is there now: ask for the restore \
      again";
+
+/// Why one is not carried out whose source the actor's history does not have.
+const OTHER_HISTORY: &str = "what was staged is not of the history that the actor has now, or \
+     is too old to be in it still: a hold that ended had written it, and nobody built on it. \
+     Ask for the restore again";
+
+/// Why one is not that does not say where in the history its source is.
+const SOURCE_NOT_SAID: &str = "the app goes by its ownership records now, and the restore was \
+     asked for before that, or does not say which transaction was read: ask for the restore again";
 
 /// Why a restore is not carried out after a change of its map.
 const MAP_CHANGED: &str = "this part of the map was in a change since the restore was asked for: \
@@ -369,6 +389,36 @@ impl ActorState {
         match missed {
             Ok(false) => None,
             Ok(true) => Some(Restored::End("refused", MISSED.into())),
+            Err(ReplicaError::Bucket(_)) => Some(Restored::Retry),
+            Err(e) => Some(Restored::End("refused", e.to_string())),
+        }
+    }
+
+    /// Whether what was staged of the live history is of another than the one that this
+    /// hold has (ADR 0068, section 5): of a hold that nobody built on, say, as the listing
+    /// had it for whoever staged it.
+    async fn source_ends(&mut self, source: &mut Source) -> Option<Restored> {
+        if !source.live {
+            return None;
+        }
+        let Some(slot) = self.replica().cloned() else {
+            return Some(Restored::Retry);
+        };
+        let replica = slot.lock().await;
+        let hold = replica.generation();
+        if source.of == Some(hold) {
+            return None;
+        }
+        let Some(origin) = &source.origin else {
+            let refused = || Restored::End("refused", SOURCE_NOT_SAID.into());
+            return replica.by_record().then(refused);
+        };
+        match replica.is_of_history(origin).await {
+            Ok(true) => {
+                source.of = Some(hold);
+                None
+            }
+            Ok(false) => Some(Restored::End("refused", OTHER_HISTORY.into())),
             Err(ReplicaError::Bucket(_)) => Some(Restored::Retry),
             Err(e) => Some(Restored::End("refused", e.to_string())),
         }
@@ -622,6 +672,14 @@ impl ActorState {
         if let Some(ended) = self.moment_ends(request.moment.as_ref()).await {
             return ended;
         }
+        let mut source = Source {
+            live: request.source.starts_with(LIVE),
+            origin: request.origin,
+            of: None,
+        };
+        if let Some(ended) = self.source_ends(&mut source).await {
+            return ended;
+        }
         let cap = self.storage.config().max_db_bytes;
         if request.size > cap.saturating_mul(2) {
             return Restored::End("refused", "staged object exceeds limit".into());
@@ -723,6 +781,7 @@ impl ActorState {
                 app: request.app.clone(),
                 hold: request.hold.clone(),
                 moment: request.moment.map(|m| Moment { last: head, ..m }),
+                source,
                 built: Some(built),
             }),
             state,
@@ -808,6 +867,10 @@ impl ActorState {
         // What was written while the sockets closed can be of before the moment too, by
         // a clock that was behind.
         if let Some(ended) = self.moment_ends(prepared.moment.as_ref()).await {
+            return ended;
+        }
+        // The hold can be another than the one that looked, before the sockets closed.
+        if let Some(ended) = self.source_ends(&mut prepared.source).await {
             return ended;
         }
         // Validate both fences before any externally visible disruption. They
