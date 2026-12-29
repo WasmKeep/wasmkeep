@@ -3,6 +3,19 @@
 //! key derived per app. A token allows one method on one file of one
 //! namespace, of one app and epoch, until it expires: every field is under
 //! the MAC, and nothing in it is read before the MAC is checked.
+//!
+//! **Two forms.** Form 1 is under a key derived from `cluster/secret`, which
+//! lies in the bucket in the clear: whoever can read the bucket can make one.
+//! That gives away nothing of an app whose files lie there in the clear too.
+//! Of an app whose files are encrypted (ADR 0063) it would give the files,
+//! so such an app has form 2 alone ([`Sealed`]): under keys derived from the
+//! node's secrets keys, which the bucket never holds. The record is the same
+//! but for its first byte; one tag follows it for each secrets key that the
+//! signing node holds, and then their count. A node takes one whose record
+//! any of its own secrets keys signed, so that a change of the secrets key,
+//! which goes node by node, refuses no link. Which form a token has is read
+//! from its first byte before any MAC: that byte chooses the keys, and is
+//! under the MAC of either.
 
 use ring::hmac;
 
@@ -11,11 +24,18 @@ const VERSION: u8 = 1;
 /// What the MAC covers before the record, so that no other use of the key
 /// could produce a valid token.
 const DOMAIN: &[u8] = b"wasmkeep blob link v1\0";
+/// The record's version in a token of an app whose files are encrypted.
+const SEALED_VERSION: u8 = 2;
+/// What the MAC of such a token covers before the record.
+const SEALED_DOMAIN: &[u8] = b"wasmkeep blob link v2\0";
+/// The tags that such a token has at most: one for each of the first secrets
+/// keys of the node that signs.
+pub(crate) const MAX_TAGS: usize = 8;
 const TAG: usize = 32;
 /// The longest record (a 512-byte key, a 256-byte type or a 255-byte name,
 /// and the rest), and the longest token's spelling: checked before decoding.
 const MAX_RECORD: usize = 2_048;
-pub(crate) const MAX_TOKEN: usize = (MAX_RECORD + TAG).div_ceil(3) * 4;
+pub(crate) const MAX_TOKEN: usize = (MAX_RECORD + MAX_TAGS * TAG + 1).div_ceil(3) * 4;
 
 /// What a link allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,9 +92,46 @@ fn field(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(&s[..usize::from(n)]);
 }
 
+/// The keys of the links of an app whose files are encrypted: one for each secrets key that
+/// the node holds, in the order in which it was given them. `Debug` shows how many.
+pub(crate) struct Sealed(Vec<hmac::Key>);
+
+impl std::fmt::Debug for Sealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Sealed").field(&self.0.len()).finish()
+    }
+}
+
+impl Sealed {
+    pub(crate) fn new(keys: Vec<hmac::Key>) -> Self {
+        Self(keys)
+    }
+
+    /// Whether the node holds no secrets key: it neither makes nor takes such a link.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Whether `s` spells a token of the form that only an app with encrypted files has. It
+/// proves nothing: it says which keys to check it under.
+pub(crate) fn is_sealed_form(s: &str) -> bool {
+    // The first byte is the first six bits of the first character and two of the second.
+    let value = |c: &u8| ALPHABET.iter().position(|a| a == c);
+    let mut first = s.as_bytes().iter().map(value);
+    match (first.next().flatten(), first.next().flatten()) {
+        (Some(a), Some(b)) => (a << 2 | b >> 4) == usize::from(SEALED_VERSION),
+        _ => false,
+    }
+}
+
 impl Token {
     fn record(&self) -> Vec<u8> {
-        let mut out = vec![VERSION];
+        self.record_of(VERSION)
+    }
+
+    fn record_of(&self, version: u8) -> Vec<u8> {
+        let mut out = vec![version];
         match &self.grant {
             Grant::Download { .. } => out.push(0),
             Grant::Upload { .. } => out.push(1),
@@ -131,7 +188,51 @@ impl Token {
         let mut msg = DOMAIN.to_vec();
         msg.extend_from_slice(record);
         hmac::verify(key, &msg, tag).map_err(|_| Refused::BadToken)?;
-        parse(record).ok_or(Refused::BadToken)
+        parse(record, VERSION).ok_or(Refused::BadToken)
+    }
+
+    /// The token's spelling for an app whose files are encrypted: signed under each of
+    /// `keys`, [`MAX_TAGS`] of them at most. `None` without a key.
+    pub(crate) fn seal_under(&self, keys: &Sealed) -> Option<String> {
+        let keys = &keys.0[..keys.0.len().min(MAX_TAGS)];
+        let mut all = self.record_of(SEALED_VERSION);
+        let mut msg = SEALED_DOMAIN.to_vec();
+        msg.extend_from_slice(&all);
+        for key in keys {
+            all.extend_from_slice(hmac::sign(key, &msg).as_ref());
+        }
+        all.push(u8::try_from(keys.len()).ok().filter(|n| *n > 0)?);
+        Some(base64url(&all))
+    }
+
+    /// The token spelled `s`, if one of `keys` signed its record. Every tag is compared
+    /// under every key, in constant time each; nothing of the record is read before.
+    pub(crate) fn open_under(s: &str, keys: &Sealed) -> Result<Self, Refused> {
+        if s.len() > MAX_TOKEN {
+            return Err(Refused::BadToken);
+        }
+        let all = unbase64url(s).ok_or(Refused::BadToken)?;
+        let (&count, all) = all.split_last().ok_or(Refused::BadToken)?;
+        let tags = usize::from(count) * TAG;
+        if count == 0 || usize::from(count) > MAX_TAGS || all.len() <= tags {
+            return Err(Refused::BadToken);
+        }
+        let (record, tags) = all.split_at(all.len() - tags);
+        if record.len() > MAX_RECORD {
+            return Err(Refused::BadToken);
+        }
+        let mut msg = SEALED_DOMAIN.to_vec();
+        msg.extend_from_slice(record);
+        let mut signed = false;
+        for key in &keys.0 {
+            for tag in tags.as_chunks::<TAG>().0 {
+                signed |= hmac::verify(key, &msg, tag).is_ok();
+            }
+        }
+        if !signed {
+            return Err(Refused::BadToken);
+        }
+        parse(record, SEALED_VERSION).ok_or(Refused::BadToken)
     }
 }
 
@@ -166,9 +267,9 @@ impl Reader<'_> {
     }
 }
 
-fn parse(record: &[u8]) -> Option<Token> {
+fn parse(record: &[u8], version: u8) -> Option<Token> {
     let mut r = Reader(record);
-    if r.u8()? != VERSION {
+    if r.u8()? != version {
         return None;
     }
     let method = r.u8()?;
@@ -288,6 +389,45 @@ mod tests {
             },
             ..download()
         }
+    }
+
+    #[test]
+    fn a_token_of_the_second_form_opens_under_any_key_that_signed_it() {
+        let keys = |apps: &[&str]| Sealed::new(apps.iter().map(|app| key(app)).collect());
+        for t in [download(), upload()] {
+            let s = t.seal_under(&keys(&["a", "b"])).unwrap();
+            assert!(is_sealed_form(&s));
+            assert!(!is_sealed_form(&t.seal(&key("a"))));
+            for held in [&["a"][..], &["b"], &["c", "b"], &["a", "b"]] {
+                assert_eq!(Token::open_under(&s, &keys(held)), Ok(t.clone()));
+            }
+            for held in [&[][..], &["c"]] {
+                assert_eq!(Token::open_under(&s, &keys(held)), Err(Refused::BadToken));
+            }
+            // Neither form opens as the other, under the same key.
+            assert_eq!(Token::open(&s, &key("a")), Err(Refused::BadToken));
+            let first = t.seal(&key("a"));
+            assert_eq!(
+                Token::open_under(&first, &keys(&["a"])),
+                Err(Refused::BadToken)
+            );
+            // No byte of it changes unseen, the count of its tags included: of one with a
+            // single tag. With two, a changed tag leaves the other, over the same record.
+            let one = t.seal_under(&keys(&["a"])).unwrap();
+            let all = unbase64url(&one).unwrap();
+            for i in 0..all.len() {
+                let mut other = all.clone();
+                other[i] ^= 1;
+                let opened = Token::open_under(&base64url(&other), &keys(&["a", "b"]));
+                assert_eq!(opened, Err(Refused::BadToken), "byte {i}");
+            }
+        }
+        // No more tags than a token may have, and none without a key.
+        let many: Vec<&str> = vec!["a"; MAX_TAGS + 3];
+        let s = download().seal_under(&keys(&many)).unwrap();
+        assert!(s.len() <= MAX_TOKEN);
+        assert_eq!(*unbase64url(&s).unwrap().last().unwrap() as usize, MAX_TAGS);
+        assert_eq!(download().seal_under(&keys(&[])), None);
     }
 
     #[test]

@@ -71,6 +71,21 @@
 
 ### Fixed
 
+- **Security: a header `x_wasmkeep_caller`, with `_` for `-`, reached an actor and the front** on
+  `--listen`, in a process of one app, since 0.1.0. The node removed only `x-wasmkeep-…`. Some
+  libraries read both spellings as one, so a client behind a proxy that lets such headers
+  through could pass for another actor to a guest that uses one. Both spellings are removed now,
+  on every port, and from what a guest sends with `actors.call` (but the SDKs' five names, as
+  they are spelled). The SDKs of WasmKeep read the exact name and were not concerned.
+
+- **A link to a file of an app whose files are encrypted is signed under the secrets key.** Links
+  to a node were signed under a key from `cluster/secret` alone, which lies in the bucket: with it,
+  whoever can read the bucket and reach a node could have made a link, and had the node open any
+  file. No release encrypted files, so nothing that was given out changes; for every other app
+  links stay as they are, and [what a reader of the bucket can do with one](../security.md#configuration-and-secrets)
+  is written down. `webhook.verify` is named in the security model as host work that no budget
+  counts.
+
 - **`backup prune` with the wrong prefix could delete another app's backups.** Of a `--from` that holds
   no archive, it took the folder `data/` for one and removed everything in it that was older than a day.
   It now removes nothing unless it finds an archive there, and refuses one with

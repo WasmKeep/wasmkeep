@@ -17,6 +17,7 @@ use super::super::{Blobs, DEFAULT_MAX_FILE, links, serve, token};
 use super::*;
 use crate::sealed::DataKeyId;
 use crate::sealed::file::{CHUNK, seal_file};
+use crate::secrets::SecretsKey;
 use wasmtime_wasi::p2::StreamError;
 
 #[allow(clippy::duplicate_mod)] // the connector's tests have it too
@@ -290,8 +291,31 @@ struct App {
     stands: Arc<Stands>,
 }
 
+/// The secrets key of the node in these tests.
+fn secrets_key() -> &'static SecretsKey {
+    static KEY: std::sync::OnceLock<SecretsKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| SecretsKey::generate().unwrap())
+}
+
+/// The keys that a node with `secrets` signs the links of this app's encrypted files under.
+fn link_keys(secrets: &[&SecretsKey]) -> token::Sealed {
+    let place = crate::secrets::Place::new("p/", "acme", "shop");
+    let keys = secrets.iter().map(|key| key.link_key(&place).unwrap());
+    token::Sealed::new(keys.collect())
+}
+
 /// An app on `store`, whose links lead to the bucket if `presigned`.
 fn app_on(store: Arc<dyn ObjectStore>, files: Files, presigned: bool) -> App {
+    app_of(store, files, presigned, &[secrets_key()])
+}
+
+/// The same on a node that holds `secrets`, in that order.
+fn app_of(
+    store: Arc<dyn ObjectStore>,
+    files: Files,
+    presigned: bool,
+    secrets: &[&SecretsKey],
+) -> App {
     let tmp = tempfile::tempdir().unwrap();
     let stands = Arc::new(Stands(Mutex::new((files, 4))));
     let presigner = presigned.then(|| {
@@ -311,16 +335,19 @@ fn app_on(store: Arc<dyn ObjectStore>, files: Files, presigned: bool) -> App {
         tmp.path().join("spool"),
         DEFAULT_MAX_FILE,
     )
-    .with_links(links::Links::new(
-        "acme",
-        "shop",
-        "00112233aabbccdd",
-        links::LinkSettings {
-            presigner,
-            base: Some("https://shop.example.com".into()),
-        },
-        links::MacSource::Key(token::mac_key(b"k", "acme", "shop").unwrap()),
-    ));
+    .with_links(
+        links::Links::new(
+            "acme",
+            "shop",
+            "00112233aabbccdd",
+            links::LinkSettings {
+                presigner,
+                base: Some("https://shop.example.com".into()),
+            },
+            links::MacSource::Key(token::mac_key(b"k", "acme", "shop").unwrap()),
+        )
+        .with_sealed(link_keys(secrets)),
+    );
     blobs.reads_with(root(), Arc::clone(&stands) as _);
     App {
         _tmp: tmp,
@@ -1044,4 +1071,186 @@ async fn links_lead_to_the_bucket_only_before_files_are_encrypted() {
         let leads = url.starts_with("https://shop.example.com/");
         assert_eq!(leads, node, "{files:?}: {url}");
     }
+}
+
+/// A token as whoever reads the bucket can make one: under the key that is derived from
+/// `cluster/secret`, which lies there in the clear.
+fn forged(grant: token::Grant, key: &str) -> String {
+    let token = token::Token {
+        tenant: "acme".into(),
+        app: "shop".into(),
+        epoch: "00112233aabbccdd".into(),
+        namespace: ns().rel().to_owned(),
+        key: key.to_owned(),
+        expires_at_ms: super::super::now_ms() + 60_000,
+        grant,
+    };
+    let spelled = token.seal(&token::mac_key(b"k", "acme", "shop").unwrap());
+    format!("{}{spelled}", links::NODE_LINK_PATH)
+}
+
+/// Nobody gets a file of an app that encrypts its files, nor writes one, with a link signed
+/// under what the bucket holds: such an app's links are signed under the secrets keys alone.
+#[tokio::test]
+async fn a_link_signed_with_what_the_bucket_holds_opens_no_encrypted_file() {
+    for (files, got, put) in [
+        (Files::Plain, StatusCode::OK, StatusCode::CREATED),
+        (Files::Sealed, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+        (Files::Only, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+    ] {
+        let app = app_on(Arc::new(InMemory::new()), files, false);
+        app.put(KEY, sealed(b"file")).await;
+        let download = token::Grant::Download {
+            inline: false,
+            filename: None,
+        };
+        let request = hyper::Request::builder()
+            .uri(forged(download, KEY))
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let answer = serve::serve(&app.blobs, false, request).await;
+        assert_eq!(answer.status(), got, "a download, {files:?}");
+        let upload = token::Grant::Upload {
+            size: 4,
+            content_type: KIND.into(),
+        };
+        let request = hyper::Request::builder()
+            .method("PUT")
+            .uri(forged(upload, "a/new.png"))
+            .header("content-length", 4)
+            .header("content-type", KIND)
+            .body(http_body_util::Full::new(Bytes::from_static(b"file")))
+            .unwrap();
+        let answer = serve::serve(&app.blobs, false, request).await;
+        assert_eq!(answer.status(), put, "an upload, {files:?}");
+    }
+}
+
+/// The path of a link of a node to `key`, as `app` makes it.
+async fn link_of(app: &App, key: &str) -> String {
+    let ns = ns();
+    let url = app.blobs.link_download(&ns, key, false, None, 60);
+    let url = url.await.unwrap();
+    url.strip_prefix("https://shop.example.com")
+        .unwrap()
+        .to_owned()
+}
+
+async fn asked(app: &App, path: &str) -> StatusCode {
+    let request = hyper::Request::builder()
+        .uri(path)
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    serve::serve(&app.blobs, false, request).await.status()
+}
+
+/// A change of the secrets key goes node by node: the new one is added everywhere, then the
+/// old one removed everywhere. At each step a link from any node is good on every other;
+/// once the old key is off a node, nothing that it alone signed opens anything there.
+#[tokio::test]
+async fn a_link_stays_good_on_every_node_through_a_change_of_the_secrets_key() {
+    let (old, new) = (
+        SecretsKey::generate().unwrap(),
+        SecretsKey::generate().unwrap(),
+    );
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let node = |secrets: &[&SecretsKey]| app_of(Arc::clone(&store), Files::Only, false, secrets);
+    let before = node(&[&old]);
+    before.put(KEY, sealed(b"file")).await;
+    // In whatever order a node was given the two.
+    let both = [node(&[&old, &new]), node(&[&new, &old])];
+    let after = node(&[&new]);
+    let good = StatusCode::OK;
+    for both in &both {
+        // The new key is being added.
+        assert_eq!(asked(both, &link_of(&before, KEY).await).await, good);
+        assert_eq!(asked(&before, &link_of(both, KEY).await).await, good);
+        // The old key is being removed.
+        assert_eq!(asked(both, &link_of(&after, KEY).await).await, good);
+        assert_eq!(asked(&after, &link_of(both, KEY).await).await, good);
+    }
+    assert_eq!(asked(&both[0], &link_of(&both[1], KEY).await).await, good);
+    // Never over the whole change: no node holds one key while another holds only the other.
+    let refused = StatusCode::FORBIDDEN;
+    assert_eq!(asked(&after, &link_of(&before, KEY).await).await, refused);
+    assert_eq!(asked(&before, &link_of(&after, KEY).await).await, refused);
+}
+
+/// A node without a secrets key makes no link to an encrypted file and takes none; one of an
+/// app whose files are in the clear goes on as it did.
+#[tokio::test]
+async fn a_node_without_a_secrets_key_neither_makes_nor_takes_a_link_to_an_encrypted_file() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let with = app_of(Arc::clone(&store), Files::Only, false, &[secrets_key()]);
+    let without = app_of(Arc::clone(&store), Files::Only, false, &[]);
+    with.put(KEY, sealed(b"file")).await;
+    let made = without
+        .blobs
+        .link_download(&ns(), KEY, false, None, 60)
+        .await;
+    let Err(BlobError::Unavailable(why)) = made else {
+        panic!("{made:?}");
+    };
+    assert!(why.contains("--secrets-key"), "{why}");
+    let upload = without
+        .blobs
+        .link_upload(&ns(), "a/new.png", 4, KIND, 60)
+        .await;
+    assert!(
+        matches!(upload, Err(BlobError::Unavailable(_))),
+        "{upload:?}"
+    );
+    let path = link_of(&with, KEY).await;
+    assert_eq!(asked(&without, &path).await, StatusCode::FORBIDDEN);
+    assert_eq!(asked(&with, &path).await, StatusCode::OK);
+    let plain = app_of(Arc::new(InMemory::new()), Files::Plain, false, &[]);
+    plain.put(KEY, b"file".to_vec()).await;
+    assert_eq!(
+        asked(&plain, &link_of(&plain, KEY).await).await,
+        StatusCode::OK
+    );
+}
+
+/// A link is of the app, the bucket prefix and the epoch that it was made for, and of the
+/// moment: one made while the files were in the clear is refused once they are encrypted.
+#[tokio::test]
+async fn a_link_follows_how_the_files_stand_and_is_of_one_app() {
+    let app = app_on(Arc::new(InMemory::new()), Files::Plain, false);
+    app.put(KEY, sealed(b"file")).await;
+    let early = link_of(&app, KEY).await;
+    assert_eq!(asked(&app, &early).await, StatusCode::OK);
+    app.stands.0.lock().unwrap().0 = Files::Only;
+    assert_eq!(asked(&app, &early).await, StatusCode::FORBIDDEN);
+    let late = link_of(&app, KEY).await;
+    assert_ne!(early.len(), late.len());
+    assert_eq!(asked(&app, &late).await, StatusCode::OK);
+    // The same record under the key of another app, or of another prefix, of the same
+    // secrets key: refused.
+    let record = token::Token {
+        tenant: "acme".into(),
+        app: "shop".into(),
+        epoch: "00112233aabbccdd".into(),
+        namespace: ns().rel().to_owned(),
+        key: KEY.to_owned(),
+        expires_at_ms: super::super::now_ms() + 60_000,
+        grant: token::Grant::Download {
+            inline: false,
+            filename: None,
+        },
+    };
+    for (prefix, name) in [("p/", "blog"), ("q/", "shop")] {
+        let place = crate::secrets::Place::new(prefix, "acme", name);
+        let other = token::Sealed::new(vec![secrets_key().link_key(&place).unwrap()]);
+        let spelled = record.seal_under(&other).unwrap();
+        let path = format!("{}{spelled}", links::NODE_LINK_PATH);
+        assert_eq!(asked(&app, &path).await, StatusCode::FORBIDDEN, "{name}");
+    }
+    // Another epoch, as after a restore or `deploy --recreate`, under the right key.
+    let record = token::Token {
+        epoch: "ffeeddccbbaa0099".into(),
+        ..record
+    };
+    let spelled = record.seal_under(&link_keys(&[secrets_key()])).unwrap();
+    let path = format!("{}{spelled}", links::NODE_LINK_PATH);
+    assert_eq!(asked(&app, &path).await, StatusCode::FORBIDDEN);
 }

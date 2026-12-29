@@ -910,6 +910,11 @@ impl Sealing {
         self.said_in(epoch)
     }
 
+    /// The secrets keys that the node was given, in that order.
+    pub(crate) fn secrets_keys(&self) -> &[SecretsKey] {
+        &self.config.secrets
+    }
+
     fn ids(&self) -> Vec<String> {
         let ids = self.config.secrets.iter().map(|key| key.id().to_owned());
         ids.collect()

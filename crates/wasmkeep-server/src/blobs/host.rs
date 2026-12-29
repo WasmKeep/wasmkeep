@@ -386,7 +386,7 @@ impl Caller {
 
     /// A link a browser uploads one new file to: a write, so it needs the
     /// hold as `put` does.
-    pub(crate) fn link_upload(
+    pub(crate) async fn link_upload(
         &mut self,
         key: String,
         options: UploadOptions,
@@ -396,8 +396,8 @@ impl Caller {
         let blobs = self.blobs()?;
         self.may_write()?;
         self.count_link()?;
-        let (url, expires_at_ms) =
-            blobs.link_upload(&self.ns, &key, options.size, &options.content_type, secs)?;
+        let link = blobs.link_upload(&self.ns, &key, options.size, &options.content_type, secs);
+        let (url, expires_at_ms) = link.await?;
         Ok(UploadLink {
             url,
             method: "PUT".into(),
@@ -560,7 +560,7 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
-                Ok(self.blob.link_upload(key, options))
+                Ok(self.blob.link_upload(key, options).await)
             }
         }
     };

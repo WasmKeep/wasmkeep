@@ -973,6 +973,7 @@ async fn presigned_downloads_override_every_stored_header() {
                 expires_in_secs: None,
             },
         )
+        .await
         .unwrap();
     assert!(
         up.url
@@ -1000,7 +1001,7 @@ async fn links_need_what_writes_need_and_stop_at_1000_an_event() {
         Gate::Unheld,
     );
     assert!(matches!(
-        c.link_upload("u".into(), upload(1)),
+        c.link_upload("u".into(), upload(1)).await,
         Err(BlobError::NotAllowed(_))
     ));
     // A download is a read: no hold needed.
@@ -1011,7 +1012,8 @@ async fn links_need_what_writes_need_and_stop_at_1000_an_event() {
     assert!(url.starts_with("https://shop.example.com/_wasmkeep/blobs/v1/"));
     c.new_event(Gate::Free);
     assert!(matches!(
-        c.link_upload("u".into(), upload(DEFAULT_MAX_FILE + 1)),
+        c.link_upload("u".into(), upload(DEFAULT_MAX_FILE + 1))
+            .await,
         Err(BlobError::TooLarge)
     ));
     for _ in 0..999 {
@@ -1033,10 +1035,12 @@ async fn links_need_what_writes_need_and_stop_at_1000_an_event() {
     let (_t, blobs) = with_links(bucket(), false);
     let mut c = Caller::new(Some(blobs), Namespace::front(), Gate::Free);
     assert!(matches!(
-        c.link_upload("u".into(), upload(MAX_BUFFERED + 1)),
+        c.link_upload("u".into(), upload(MAX_BUFFERED + 1)).await,
         Err(BlobError::TooLarge)
     ));
-    c.link_upload("u".into(), upload(MAX_BUFFERED)).unwrap();
+    c.link_upload("u".into(), upload(MAX_BUFFERED))
+        .await
+        .unwrap();
 }
 
 fn with_quota(f: Fixture, limit: u64) -> Fixture {
@@ -1080,7 +1084,8 @@ async fn the_hourly_count_sums_the_current_epoch_and_the_quota_follows_it() {
                     content_type: "image/png".into(),
                     expires_in_secs: None,
                 }
-            ),
+            )
+            .await,
             Err(BlobError::QuotaExceeded)
         ));
         // A delete frees nothing until the next count.
@@ -1145,9 +1150,10 @@ fn spooling(app: u64, node: &Arc<streams::Budget>) -> (tempfile::TempDir, Arc<Bl
 }
 
 /// An upload link's path for `size` bytes at `key`.
-fn upload_path(blobs: &Blobs, key: &str, size: u64) -> String {
+async fn upload_path(blobs: &Blobs, key: &str, size: u64) -> String {
     let (url, _) = blobs
         .link_upload(&Namespace::front(), key, size, "image/png", 60)
+        .await
         .unwrap();
     url.strip_prefix("https://shop.example.com")
         .unwrap()
@@ -1237,7 +1243,7 @@ async fn an_upload_link_sent_again_while_its_body_arrives_is_refused() {
     let (tmp, blobs) = spooling(1 << 30, &node);
     let tmp_dir = tmp.path().join("blobs/00112233aabbccdd/_front/main/0/tmp");
     let spools = || std::fs::read_dir(&tmp_dir).map_or(0, |d| d.count());
-    let path = upload_path(&blobs, "u/1", 1_000);
+    let path = upload_path(&blobs, "u/1", 1_000).await;
     let first = stalled(&blobs, &path, 1_000, &node).await;
     let replays =
         futures_util::future::join_all((0..8).map(|_| send(&blobs, put(&path, 1_000)))).await;
@@ -1276,15 +1282,15 @@ async fn the_spool_budgets_refuse_past_their_limit_and_recover() {
     let node = Arc::new(streams::Budget::new(1_500));
     let (_a, one) = spooling(1 << 30, &node);
     let (_b, two) = spooling(1 << 30, &node);
-    let first = stalled(&one, &upload_path(&one, "a", 1_000), 1_000, &node).await;
-    let other = upload_path(&two, "b", 1_000);
+    let first = stalled(&one, &upload_path(&one, "a", 1_000).await, 1_000, &node).await;
+    let other = upload_path(&two, "b", 1_000).await;
     assert_eq!(
         send(&two, put(&other, 1_000)).await,
         hyper::StatusCode::SERVICE_UNAVAILABLE,
         "past the node's budget, before any byte is read"
     );
     assert_eq!(
-        send(&two, put(&upload_path(&two, "c", 400), 400)).await,
+        send(&two, put(&upload_path(&two, "c", 400).await, 400)).await,
         hyper::StatusCode::CREATED,
         "what fits is taken"
     );
@@ -1299,9 +1305,9 @@ async fn the_spool_budgets_refuse_past_their_limit_and_recover() {
     // An app's share, under a node budget with room.
     let node = Arc::new(streams::Budget::new(1 << 30));
     let (_c, app) = spooling(1_500, &node);
-    let first = stalled(&app, &upload_path(&app, "a", 1_000), 1_000, &node).await;
+    let first = stalled(&app, &upload_path(&app, "a", 1_000).await, 1_000, &node).await;
     assert_eq!(
-        send(&app, put(&upload_path(&app, "b", 1_000), 1_000)).await,
+        send(&app, put(&upload_path(&app, "b", 1_000).await, 1_000)).await,
         hyper::StatusCode::SERVICE_UNAVAILABLE
     );
     first.abort();
@@ -1422,7 +1428,7 @@ async fn a_trickling_upload_is_aborted_and_gives_its_budget_back() {
     let status = send(
         &blobs,
         put_paced(
-            &upload_path(&blobs, "slow", size),
+            &upload_path(&blobs, "slow", size).await,
             size,
             1,
             std::time::Duration::from_secs(59),
@@ -1447,7 +1453,7 @@ async fn a_slow_but_steady_upload_completes() {
     let status = send(
         &blobs,
         put_paced(
-            &upload_path(&blobs, "steady", size),
+            &upload_path(&blobs, "steady", size).await,
             size,
             20 * 1024,
             std::time::Duration::from_secs(1),
@@ -1471,7 +1477,7 @@ async fn an_upload_body_that_stops_is_aborted_after_60_s() {
     let start = tokio::time::Instant::now();
     let status = send(
         &blobs,
-        request(&upload_path(&blobs, "stops", size), size, stream),
+        request(&upload_path(&blobs, "stops", size).await, size, stream),
     )
     .await;
     assert_eq!(status, hyper::StatusCode::REQUEST_TIMEOUT);
@@ -1489,16 +1495,16 @@ async fn one_app_cannot_take_the_whole_node_budget() {
     let (_a, one) = sharing(&node, 1_000);
     let (_b, two) = sharing(&node, 1_000);
     // The first app's links take its share, half the node's.
-    let first = stalled(&one, &upload_path(&one, "a", 1_000), 1_000, &node).await;
-    let second = stalled(&one, &upload_path(&one, "b", 1_000), 1_000, &node).await;
+    let first = stalled(&one, &upload_path(&one, "a", 1_000).await, 1_000, &node).await;
+    let second = stalled(&one, &upload_path(&one, "b", 1_000).await, 1_000, &node).await;
     assert_eq!(
-        send(&one, put(&upload_path(&one, "c", 1_000), 1_000)).await,
+        send(&one, put(&upload_path(&one, "c", 1_000).await, 1_000)).await,
         hyper::StatusCode::SERVICE_UNAVAILABLE,
         "past the app's share"
     );
     // The other app still has the rest.
     assert_eq!(
-        send(&two, put(&upload_path(&two, "a", 1_000), 1_000)).await,
+        send(&two, put(&upload_path(&two, "a", 1_000).await, 1_000)).await,
         hyper::StatusCode::CREATED
     );
     for t in [first, second] {
@@ -1509,10 +1515,10 @@ async fn one_app_cannot_take_the_whole_node_budget() {
     // A node budget below twice an app's largest file is raised to it.
     let node = Arc::new(streams::Budget::new(10));
     let (_c, big) = sharing(&node, 1_000);
-    let first = stalled(&big, &upload_path(&big, "a", 1_000), 1_000, &node).await;
+    let first = stalled(&big, &upload_path(&big, "a", 1_000).await, 1_000, &node).await;
     let (_d, other) = sharing(&node, 1_000);
     assert_eq!(
-        send(&other, put(&upload_path(&other, "a", 1_000), 1_000)).await,
+        send(&other, put(&upload_path(&other, "a", 1_000).await, 1_000)).await,
         hyper::StatusCode::CREATED
     );
     first.abort();

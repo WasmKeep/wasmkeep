@@ -37,6 +37,17 @@ impl ClusterFiles {
     }
 }
 
+impl Cluster {
+    /// The keys of the links to the app's files, for when they are encrypted: one for each
+    /// secrets key that this node was given, in that order. None without a secrets key.
+    pub(crate) fn link_keys(&self) -> crate::blobs::token::Sealed {
+        let root = &self.root;
+        let place = crate::secrets::Place::new(root.prefix(), root.tenant(), root.app());
+        let keys = self.sealing.secrets_keys().iter();
+        crate::blobs::token::Sealed::new(keys.filter_map(|key| key.link_key(&place)).collect())
+    }
+}
+
 #[wasmtime_wasi::async_trait]
 impl FileKeys for ClusterFiles {
     async fn stand(&self) -> Result<Stand, String> {

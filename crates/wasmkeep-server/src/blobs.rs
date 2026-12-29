@@ -390,12 +390,27 @@ impl Blobs {
             inline,
             filename: (!inline).then_some(name),
         };
-        links.node_link(ns, key, secs, grant).map(|(url, _)| url)
+        let encrypted = self.files_encrypted().await?;
+        let link = links.node_link(ns, key, secs, grant, encrypted);
+        link.map(|(url, _)| url)
+    }
+
+    /// Whether the app's files are encrypted in the bucket (ADR 0063), as its nodes read
+    /// it now: then a link is signed, and checked, under the secrets keys alone.
+    ///
+    /// # Errors
+    /// Nobody can say now: no link is made, and none is taken, until somebody can.
+    pub(crate) async fn files_encrypted(&self) -> Result<bool, BlobError> {
+        match &self.backend {
+            Backend::Bucket(b) => Ok(!b.holds_files().await?),
+            Backend::Disk(_) => Ok(false),
+            Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
+        }
     }
 
     /// An upload link creating `key`: exactly `size` bytes of
     /// `content_type` (checked), always a node link.
-    pub(crate) fn link_upload(
+    pub(crate) async fn link_upload(
         &self,
         ns: &Namespace,
         key: &str,
@@ -413,7 +428,8 @@ impl Blobs {
         }
         self.quota()?;
         let grant = token::Grant::Upload { size, content_type };
-        let r = links.node_link(ns, key, secs, grant);
+        let encrypted = self.files_encrypted().await?;
+        let r = links.node_link(ns, key, secs, grant, encrypted);
         if r.is_ok() {
             crate::metrics::blob_link(&self.labels, "upload");
         }

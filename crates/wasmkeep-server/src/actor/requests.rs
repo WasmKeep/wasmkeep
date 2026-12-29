@@ -1087,6 +1087,47 @@ impl ActorService {
 }
 
 #[cfg(test)]
+mod spellings {
+    #![allow(clippy::unwrap_used)] // test code
+
+    /// Every place that removes the host's headers from what came from outside removes
+    /// both spellings: many a library reads `x_wasmkeep_caller` as `x-wasmkeep-caller`,
+    /// and a client must not say who is calling on any port.
+    #[test]
+    fn both_spellings_of_the_hosts_headers_are_removed_everywhere() {
+        type Strip = fn(&mut hyper::HeaderMap);
+        let strips: [(&str, Strip); 3] = [
+            ("an actor's request", super::strip_outside_headers),
+            ("the front's request", crate::front::strip_wasmkeep_headers),
+            (
+                "the HTTPS port, and several apps",
+                crate::http::apps::strip_node_headers,
+            ),
+        ];
+        for (where_, strip) in strips {
+            let mut headers = hyper::HeaderMap::new();
+            for name in [
+                "x-wasmkeep-caller",
+                "x_wasmkeep_caller",
+                "x_wasmkeep-caller",
+                "x-wasmkeep_kv-expect",
+                "X_Wasmkeep_Chain",
+                "x-wasmkeeper",
+                "x_other",
+                "accept",
+            ] {
+                let name = hyper::header::HeaderName::from_bytes(name.as_bytes()).unwrap();
+                headers.append(name, hyper::header::HeaderValue::from_static("v"));
+            }
+            strip(&mut headers);
+            let mut left: Vec<_> = headers.keys().map(|n| n.as_str().to_owned()).collect();
+            left.sort();
+            assert_eq!(left, ["accept", "x-wasmkeeper", "x_other"], "{where_}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 

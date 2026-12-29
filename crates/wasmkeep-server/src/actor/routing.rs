@@ -1082,10 +1082,17 @@ pub(super) fn build_request(
     Ok(req)
 }
 
-/// Whether `name` is in the host's `x-wasmkeep-` range (any case).
+/// Whether `name` is in the host's `x-wasmkeep-` range, in any case and with `_` for any
+/// `-` of the prefix: many a library reads `x_wasmkeep_caller` as `x-wasmkeep-caller`, so
+/// what is removed from a request is removed in both spellings, on every port.
 pub(crate) fn is_wasmkeep_header(name: &str) -> bool {
-    name.get(..WASMKEEP_PREFIX.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(WASMKEEP_PREFIX))
+    let prefix = WASMKEEP_PREFIX.as_bytes();
+    name.as_bytes().get(..prefix.len()).is_some_and(|given| {
+        let same = |(given, own): (&u8, &u8)| {
+            given.eq_ignore_ascii_case(own) || (*own == b'-' && *given == b'_')
+        };
+        given.iter().zip(prefix).all(same)
+    })
 }
 
 /// The names in the `x-wasmkeep-` range that guests send each other on

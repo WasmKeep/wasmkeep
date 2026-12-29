@@ -559,6 +559,13 @@ never from the command line, and are never printed or logged.
   `--cluster-plaintext accept`. With `refuse` (the default) node calls
   are honoured only on the mutual-TLS cluster port, whose peers are
   pinned in their heartbeats.
+- The same secret signs [links to a node](files.md) for an app's files,
+  so a bucket reader who reaches a node can make one, in either mode:
+  it downloads what the bucket shows already, or uploads a new file
+  where none is (never over one). Not for an app whose
+  [files are encrypted](deploy/encrypting-an-app.md#a-new-app-with-its-files):
+  its links are signed under the secrets key, and a link signed under
+  `cluster/secret` is refused.
 
 Access rules travel with the deployed version too: a node following an app
 applies the version's rules, decided with the class each event takes, so
@@ -748,7 +755,11 @@ app admission runs.
   `accept` mode later, so each node's flags are what count.
 - Host work other than SQL (encoding sends and HTTP, WebSocket frames) is
   not charged to any CPU budget; it is small per call, and the wall clock
-  bounds it.
+  bounds it. One call is not small: `webhook.verify` hashes its body once
+  for each secret, up to 8 times 16 MiB (some tenths of a second), on a
+  thread of its own, as often as an event calls it within its wall clock.
+  An app that does so on many actors at once takes threads that SQLite
+  and name lookups of the other apps wait for.
 - In a cluster, a deleted actor of an `existing` class can be woken from
   outside (as an empty actor) until its ownership record is removed, a day
   after its last write by default (`--ended-record-age-secs`).
