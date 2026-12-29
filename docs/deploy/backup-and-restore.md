@@ -443,6 +443,9 @@ clear. The command says so before it changes anything. Restore it into another p
 **`backup verify --deep`** checks every file digest and opens sealed files with
 the run's data keys. It checks the name and every chunk. It names a file that
 does not open, and one in the clear in an app that takes none.
+It gives no verdict, and exits 2, when a file begins as an encrypted one does and the
+run does not say how its app was encrypted: it could not open that file. A run made by
+0.26 or later says it. Make a new one in place of an older one.
 The report gives the number opened in `sealed_files_opened`. Use `--deep`
 without `--sample`, `--skip-file-bodies` or `--digests-only`.
 
@@ -471,8 +474,9 @@ to check all the chunks before a restore.
   encrypted is verified in full, with that flag too.
 - **An encrypted object that nothing accounts for ends the run**: its data key
   is gone, or what says that the app is encrypted is. No run is completed, and
-  `latest` stays. This holds for objects that an earlier run archived and this
-  one does not read again. An object that is damaged fails its actor, as in any
+  `latest` stays. This holds for files too, and for objects that an earlier run archived
+  and this one does not read again. The error names the data key, and the file that needs it.
+  Bring the key back from an earlier backup, or delete that file: nothing else opens it. An object that is damaged fails its actor, as in any
   app.
 - **The credentials for the live bucket** need GET and LIST on
   `formats/<tenant>/<app>/state-keys/` too. Without them an app that is not
@@ -546,7 +550,7 @@ to check all the chunks before a restore.
   a secrets key that `secrets rotate-key --finish` gave up for the target. That
   last one is known only where it ran: an app that is not encrypted yet, or is new,
   has no such mark, so check that the key you give is one that your nodes hold.
-- **What a run cannot bring back**: history whose data key is gone from the
+- **What a run cannot bring back**: history or a file whose data key is gone from the
   bucket before the run was made (no run is completed then), and anything at all
   once the secrets key is lost.
 - `actor restore --from` takes the same two flags. It writes an actor of an

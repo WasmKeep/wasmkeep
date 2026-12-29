@@ -3,6 +3,7 @@
 //! into the archive's `data/<sha-256>`, `backup restore` writes back the
 //! files of the incarnation each restored database names under the
 //! target's new epoch. Assets travel with the deploys (`app_metadata`).
+use super::reading::FileKeys;
 use super::*;
 use bytes::Bytes;
 use object_store::{
@@ -11,6 +12,7 @@ use object_store::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use wasmkeep_server::StateRoot;
 use wasmkeep_server::sealed::file::{self, FileForm, Opening, SealedFile};
+use wasmkeep_server::sealed::{Form, PEEK_LEN, SealedError};
 use wasmkeep_server::state_keys::{FilesUse, OfFiles};
 
 /// A file larger than this is spooled to disk while its digest is
@@ -20,10 +22,19 @@ const SPOOL_FROM: usize = 16 << 20;
 const PER_CHUNK: usize = 1000;
 /// The front's namespace, which comes back whole.
 const FRONT: &str = "_front/main/0";
-/// Of a file's entry in a run: by its first [`MARK`] bytes it is in the clear. Entries from before
-/// this have none.
+/// Of a file's entry in a run: by its first bytes it is in the clear. Entries from before 0.26 have
+/// none. What an encrypted one is under is beside it, as it is of an object of history
+/// ([`reading::form_of`]).
 const PLAIN: &str = "plain";
-const MARK: usize = 8;
+
+/// Whether a file begins as an encrypted one does, of this form or of a later one, whole or not. An
+/// app that takes none may have such a file too.
+fn is_marked(first: &[u8]) -> bool {
+    matches!(
+        file::form(first),
+        Ok(FileForm::Sealed { .. }) | Err(SealedError::LaterForm(_) | SealedError::CutShort(_))
+    )
+}
 /// Of a file's entry in a run: when the file was written (Unix ms), by its bucket. Entries from
 /// before 0.26 have none, and older versions pass over it.
 const WRITTEN: &str = "written_ms";
@@ -193,11 +204,10 @@ fn included(wanted: &BTreeSet<String>, rel: &str) -> bool {
 /// Copy every file of the app's current epoch into the archive. A file
 /// whose size, `ETag` and version match `previous` (the last compatible
 /// run's entries, by source key) is carried over without a read; one gone
-/// between listing and read is left out. Returns the record's fields, and one
-/// that begins as an encrypted one does.
+/// between listing and read is left out.
 ///
-/// `sealed_only`: the app takes no file in the clear. One that is there all the same is not the
-/// app's own: it is copied, and said, each time.
+/// `seals`: what the app's line says of its files; of an app that takes no file in the clear, one
+/// that is there all the same is not the app's own: it is copied, and said, each time.
 ///
 /// `began`: when the run did, by the clock of the archive's bucket.
 ///
@@ -220,10 +230,10 @@ pub(super) async fn copy_app(
     cache: Option<&std::path::Path>,
     epoch: Option<&str>,
     known: Option<&Known>,
-    sealed_only: bool,
+    seals: Seals,
     began: i64,
     lanes: &Lanes,
-) -> anyhow::Result<(Value, Option<String>)> {
+) -> anyhow::Result<Copied> {
     // A restore's undo run copies the epoch from before that restore wrote
     // `restored` (its journal recorded it); every other run the current one.
     let epoch = match epoch {
@@ -250,8 +260,9 @@ pub(super) async fn copy_app(
                     .with_context(|| format!("backing up the file {rel}"))?,
                 None => None,
             };
-            if let Some(old) = old
+            if let Some(mut old) = old
                 && carried_over(dest, dp, &old, known, lanes).await?
+                && (seals == Seals::No || says_form(dest, dp, &mut old, lanes).await?)
             {
                 lanes.did(0, 1);
                 return Ok(Some(old));
@@ -276,9 +287,13 @@ pub(super) async fn copy_app(
     let mut chunks = Vec::new();
     let mut count = 0u64;
     let mut marked = None;
+    let mut plain = true;
+    let mut under = FileKeys::new();
     while let Some(entry) = copying.try_next().await? {
         let Some(entry) = entry else { continue };
-        if sealed_only && entry[PLAIN] == true {
+        note_form(&mut under, &entry)?;
+        plain &= entry[PLAIN] == true;
+        if seals == Seals::Only && entry[PLAIN] == true {
             eprintln!(
                 "WARNING: {tenant}/{app}: the file {} is in the clear, and the app takes encrypted \
                  files only. Its nodes refuse it, so something else wrote it. It is in the backup \
@@ -298,8 +313,78 @@ pub(super) async fn copy_app(
     if !chunk.is_empty() {
         chunks.push(flush(dest, run_base, tenant, app, chunks.len(), &mut chunk).await?);
     }
-    let fields = json!({"blob_epoch":epoch,"files":chunks,"file_count":count});
-    Ok((fields, marked))
+    Ok(Copied {
+        fields: json!({"blob_epoch":epoch,"files":chunks,"file_count":count}),
+        marked,
+        plain,
+        under,
+        looked: seals != Seals::No,
+    })
+}
+
+/// What an app's line says of its files before they are copied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Seals {
+    /// None is encrypted.
+    No,
+    /// Some may be, or the line was not read.
+    Some,
+    /// It takes no other.
+    Only,
+}
+
+/// The files of an app in a run.
+pub(super) struct Copied {
+    /// Those of the app's record.
+    pub(super) fields: Value,
+    /// One that begins as an encrypted one does.
+    pub(super) marked: Option<String>,
+    /// Each file says that it does not.
+    pub(super) plain: bool,
+    /// The data keys they need, if they are of an app that takes encrypted files.
+    pub(super) under: FileKeys,
+    /// Whether `under` is of each file. Of an app that takes none that is encrypted, those of an
+    /// earlier run are not looked at.
+    pub(super) looked: bool,
+}
+
+/// Adds what the file of `entry` is encrypted under, if the entry says so.
+fn note_form(under: &mut FileKeys, entry: &Value) -> anyhow::Result<()> {
+    if let Form::Sealed { number, id } = reading::form_of(entry)? {
+        let rel = text(entry, "rel")?;
+        let of = under.entry((number, id.to_string()));
+        of.or_insert_with(|| rel.to_owned());
+    }
+    Ok(())
+}
+
+/// Has the entry of a file that an earlier run copied say what it is encrypted under: one that does
+/// not is from a version before, and the archive's copy is asked once. `false`: that is not there.
+async fn says_form(
+    dest: &Store,
+    dp: &str,
+    entry: &mut Value,
+    lanes: &Lanes,
+) -> anyhow::Result<bool> {
+    if entry[PLAIN] == true || reading::form_of(entry)? != Form::Plain {
+        return Ok(true);
+    }
+    let read = lanes
+        .carry(PEEK_LEN as u64, async || {
+            match reading::first_bytes(dest, dp, entry).await {
+                Err(e) if !e.is::<history::Error>() => Ok(None),
+                first => first.map(Some),
+            }
+        })
+        .await?;
+    let Some(first) = read else {
+        return Ok(false);
+    };
+    entry[PLAIN] = json!(!is_marked(&first));
+    if let Some(form) = file::under(&first) {
+        reading::say_form(entry, form);
+    }
+    Ok(true)
 }
 
 /// When a file was written, for its entry: the next run need not ask for its content type, if that
@@ -359,7 +444,8 @@ async fn carried_over(
         return Ok(true);
     };
     let path = Key::from(key(dp, &format!("data/{hash}")));
-    match verify_body(dest, &path, hash, number(old, "size")?, lanes, None).await {
+    let size = number(old, "size")?;
+    match verify_body(dest, &path, hash, size, lanes, None).await {
         Ok(_) => {
             known.add(hash);
             Ok(true)
@@ -427,7 +513,7 @@ async fn copy_in(
             Err(e) => return Err(e.into()),
         };
         hasher.update(&part);
-        first.extend_from_slice(&part[..part.len().min(MARK - first.len())]);
+        first.extend_from_slice(&part[..part.len().min(PEEK_LEN - first.len())]);
         size += part.len() as u64;
         fits(meta.location.as_ref(), size)?;
         if spool.is_none() && memory.len() + part.len() > SPOOL_FROM {
@@ -458,15 +544,19 @@ async fn copy_in(
     if let Some(known) = known {
         known.add(&hash);
     }
-    Ok(Some(json!({
+    let mut entry = json!({
         "sha256": hash,
         "size": size,
         "etag": read_meta.e_tag,
         "version": read_meta.version,
         "content_type": content_type,
         WRITTEN: written_ms(&read_meta, began),
-        PLAIN: !file::is_sealed(&first),
-    })))
+        PLAIN: !is_marked(&first),
+    });
+    if let Some(form) = file::under(&first) {
+        reading::say_form(&mut entry, form);
+    }
+    Ok(Some(entry))
 }
 
 async fn upload_spooled(
@@ -570,12 +660,22 @@ impl Needs {
 }
 
 /// The files a verification found, and how many it read.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(super) struct Checked {
     pub(super) files: u64,
     pub(super) read: u64,
     pub(super) opened: u64,
+    /// The data keys that they need: of each that the run says it of, and of each that was read.
+    pub(super) under: FileKeys,
+    /// One that begins as an encrypted one does, in a run that says nothing of how its app is
+    /// encrypted: whether it is one is not known, and it was not opened.
+    pub(super) unknown: Option<String>,
 }
+
+/// The field of an app record that says that nothing of the app is encrypted, by what the bucket
+/// said at the time. Only a run that may have a file which begins as an encrypted one does says it,
+/// and not one from before 0.26, or whose maker could not look.
+pub(super) const ENCRYPTED: &str = "encrypted";
 
 /// Every file entry's object is in the archive with its size, and those
 /// `bodies` says have the digest the manifest took of them when they were
@@ -596,7 +696,11 @@ pub(super) async fn verify(
     } else {
         None
     };
-    let checked = verify_entries(store, dp, &entries, bodies, &known, lanes, deep.as_ref()).await?;
+    let checked = verify_entries(store, dp, &entries, bodies, &known, lanes, deep.as_ref()).await;
+    let mut checked = checked?;
+    if app[ENCRYPTED] == false || reading::carried(app)?.is_some() {
+        checked.unknown = None;
+    }
     let needs = match (deep, wanted) {
         (Some(deep), _) => deep.needs.into_inner().unwrap_or_else(|e| e.into_inner()),
         // An app that was not encrypted at all.
@@ -641,7 +745,13 @@ async fn verify_entries(
 ) -> anyhow::Result<Checked> {
     let opened = AtomicU64::new(0);
     let mut objects = BTreeMap::new();
+    let mut under = FileKeys::new();
+    let mut unknown = None;
     for entry in entries {
+        note_form(&mut under, entry)?;
+        if unknown.is_none() && entry[PLAIN] == false {
+            unknown = Some(text(entry, "rel")?.to_owned());
+        }
         let (hash, size) = (text(entry, "sha256")?, number(entry, "size")?);
         ensure!(
             hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -652,11 +762,12 @@ async fn verify_entries(
         names.push(text(entry, "rel")?);
     }
     let read = drawn(&objects, bodies)?;
+    let found = std::sync::Mutex::new((under, unknown));
     lanes.step("verifying the backup's files", 0, objects.len() as u64);
     lanes.step_bytes(read.iter().map(|hash| objects[hash].0).sum());
     lanes
         .each(&objects, |(hash, (size, names))| {
-            let (read, opened) = (&read, &opened);
+            let (read, opened, found) = (&read, &opened, &found);
             async move {
                 let path = Key::from(key(dp, &format!("data/{hash}")));
                 let rel = names[0];
@@ -666,10 +777,19 @@ async fn verify_entries(
                 };
                 if read.contains(hash) {
                     let check = deep.map(|deep| (deep, names.as_slice()));
-                    let sealed = verify_body(store, &path, hash, *size, lanes, check)
+                    let body = verify_body(store, &path, hash, *size, lanes, check)
                         .await
                         .with_context(named)?;
-                    opened.fetch_add(u64::from(sealed), Ordering::Relaxed);
+                    opened.fetch_add(u64::from(body.opened), Ordering::Relaxed);
+                    let mut found = found.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(Form::Sealed { number, id }) = body.under {
+                        let of = found.0.entry((number, id.to_string()));
+                        of.or_insert_with(|| rel.to_owned());
+                    }
+                    if body.marked && found.1.is_none() {
+                        found.1 = Some(rel.to_owned());
+                    }
+                    drop(found);
                     known.add(hash);
                 } else if let Some(deep) = deep
                     && names.iter().any(|rel| deep.wants(rel))
@@ -697,7 +817,10 @@ async fn verify_entries(
             }
         })
         .await?;
+    let (under, unknown) = found.into_inner().unwrap_or_else(|p| p.into_inner());
     Ok(Checked {
+        under,
+        unknown,
         files: entries.len() as u64,
         read: read.iter().map(|hash| objects[hash].1.len() as u64).sum(),
         opened: opened.into_inner(),
@@ -892,6 +1015,16 @@ impl Chunks<'_> {
     }
 }
 
+/// A file's object that is what its name says.
+struct Body {
+    /// Each chunk of it was opened.
+    opened: bool,
+    /// What it is encrypted under, by its first bytes.
+    under: Option<Form>,
+    /// See [`is_marked`].
+    marked: bool,
+}
+
 /// Reads one file's object and compares its digest, a part of at most
 /// [`SPOOL_FROM`] in memory at a time. Each part is a request of its own, so
 /// one given up is read again alone, and not the file from its start.
@@ -905,7 +1038,7 @@ async fn verify_body(
     size: u64,
     lanes: &Lanes,
     deep: Option<(&Deep<'_>, &[&str])>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Body> {
     let mut chunks = Chunks {
         first: deep,
         ..Default::default()
@@ -927,6 +1060,7 @@ async fn verify_body(
         }
     }
     let mut hasher = Sha256::new();
+    let (mut under, mut marked) = (None, false);
     let mut at = 0;
     loop {
         let end = size.min(at + SPOOL_FROM as u64);
@@ -954,6 +1088,10 @@ async fn verify_body(
             return Err(damaged("corrupt"));
         }
         hasher.update(&part);
+        if at == 0 {
+            under = file::under(&part);
+            marked = is_marked(&part);
+        }
         chunks.push(part, size).await?;
         lanes.did_bytes(end - at);
         at = end;
@@ -961,9 +1099,13 @@ async fn verify_body(
             break;
         }
     }
-    let sealed = chunks.end()?;
+    let opened = chunks.end()?;
     if format!("{:x}", hasher.finalize()) == hash {
-        return Ok(sealed);
+        return Ok(Body {
+            opened,
+            under,
+            marked,
+        });
     }
     let why = "its content is not what was backed up";
     Err(Damaged(format!("corrupt file object {hash}: {why}")).into())
