@@ -870,7 +870,15 @@ hand; what is stored has what that needs (section 2).
       back what it had said, and whether the whole app was restored since, which may have
       brought objects behind where the reading was (the id in `restored-to`, read at 3
       too). If so it begins again at 2, three times at most;
-   6. the line, on the condition that it is still the one of 1.
+   6. the line, on the condition that it is still the one of 1;
+   7. whether a restore of the whole app began between 5 and 6. The fence of a restore is
+      another object than the line, so no condition covers both. Each of the two looks
+      after its own write instead: the command for the fence and for `restored-to`, and
+      `backup restore` for the line, as its last step before it takes the fence away. If
+      the line was written first, the restore finds another one than it began with, keeps
+      the fence and fails. Otherwise the command finds the restore and fails, though the
+      line stays: it only goes forward. **Not covered:** the write gets no answer, the
+      command is killed, and the write lands after the restore ended.
 
    So `rotate-key --finish` can end a rotation while plain objects are left, which need no
    key; it says how many, and that whoever can write to the bucket needs none either until

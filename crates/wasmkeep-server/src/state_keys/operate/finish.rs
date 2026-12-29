@@ -13,7 +13,11 @@
 //! 5. so 1 and 3 are asked again, whether a node began since, or took back what it said,
 //!    and whether the whole app was restored since, from begin to end: what that brought may
 //!    lie behind where the reading was. Then all begins again at 2;
-//! 6. the line, on the condition that it is still the one of 1.
+//! 6. the line, on the condition that it is still the one of 1;
+//! 7. whether a restore of the whole app began between 5 and 6. The line cannot be taken
+//!    back, so this never ends as if all were well then. That restore asks for the line
+//!    again as its last step before it opens the app: whichever of the two wrote first,
+//!    the other sees it.
 //!
 //! It deletes nothing, and no data key. What a witness holds under an older key is sealed
 //! again by whoever brings it home, and holds nothing up.
@@ -41,8 +45,9 @@ use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::was_restored::{self, WasRestored};
 
 use super::estimate::span;
-use super::{OperateError, Operator, Wait};
+use super::{Beside, OperateError, Operator, Wait};
 use crate::actor::resealing::{Unowned, is_history, only_collects, unowned};
+use crate::apps::AppRef;
 use crate::cluster::sealing::Goal;
 use crate::secrets::SecretsKey;
 use crate::state_keys::{Current, History, Use, bucket, form_of};
@@ -305,7 +310,14 @@ impl Operator {
                 continue;
             }
             self.check_no_ask(to).await?;
-            self.keys.advance(secrets, line, to).await?;
+            let written = self.keys.advance(secrets, line, to).await;
+            // Also after a write without an answer: it may have landed.
+            if let Some(what) = self.restored_beside(restored.as_ref()).await
+                && (written.is_ok() || !matches!(what, Beside::Unknown(_)))
+            {
+                return Err(OperateError::BesideRestore { line: to, what });
+            }
+            written?;
             self.sweep_asks(to).await;
             return Ok(Finished {
                 current: to,
@@ -343,6 +355,28 @@ impl Operator {
         let key = restored_to::key(&self.root());
         let read = restored_to::read(&self.bucket(), &key).await;
         read.map_err(|e| OperateError::App(e.to_string()))
+    }
+
+    /// The restore of the whole app that is under way, or that ended since `before` was
+    /// read. The fence first: a restore says that it ended before it takes that away.
+    async fn restored_beside(&self, before: Option<&RestoredTo>) -> Option<Beside> {
+        let app = AppRef::new(
+            Arc::clone(&self.store),
+            &self.prefix,
+            &self.tenant,
+            &self.app,
+        );
+        match app.is_restoring().await {
+            Ok(true) => return Some(Beside::Going),
+            Ok(false) => {}
+            Err(e) => return Some(Beside::Unknown(e.to_string())),
+        }
+        match self.restored().await {
+            Ok(now) if now.as_ref() == before => None,
+            Ok(now) => Some(Beside::Ended(now.map(|restored| restored.id))),
+            Err(OperateError::App(why)) => Some(Beside::Unknown(why)),
+            Err(e) => Some(Beside::Unknown(e.to_string())),
+        }
     }
 
     /// What an operator said of an earlier one.
