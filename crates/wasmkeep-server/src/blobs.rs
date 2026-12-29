@@ -240,17 +240,14 @@ impl Blobs {
     }
 
     /// The same files, read as those of the app of `root`, whose files may be encrypted.
-    /// Nothing says so of an app yet: tests do.
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub(crate) fn with_file_keys(
-        self,
+    pub(crate) fn reads_with(
+        &self,
         root: wasmkeep_cluster::state_root::StateRoot,
         keys: Arc<dyn sealed::FileKeys>,
-    ) -> Self {
+    ) {
         if let Backend::Bucket(b) = &self.backend {
             b.reading.get_or_init(|| sealed::Reading::new(root, keys));
         }
-        self
     }
 
     /// The same files, with links made and checked by `links`.

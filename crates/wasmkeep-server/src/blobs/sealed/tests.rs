@@ -78,6 +78,11 @@ impl FileKeys for Stands {
             _ => Err(NoKey::None(format!("there is no data key {number}"))),
         }
     }
+
+    async fn seals(&self) -> Result<Option<Arc<DataKey>>, String> {
+        let files = self.0.lock().unwrap().0;
+        Ok((files >= Files::Sealed).then(|| Arc::new(data_key(5))))
+    }
 }
 
 /// One read as the bucket saw it: the object's head alone, the bytes asked for, the version
@@ -278,7 +283,6 @@ fn app_on(store: Arc<dyn ObjectStore>, files: Files, presigned: bool) -> App {
         tmp.path().join("spool"),
         DEFAULT_MAX_FILE,
     )
-    .with_file_keys(root(), Arc::clone(&stands) as _)
     .with_links(links::Links::new(
         "acme",
         "shop",
@@ -289,6 +293,7 @@ fn app_on(store: Arc<dyn ObjectStore>, files: Files, presigned: bool) -> App {
         },
         links::MacSource::Key(token::mac_key(b"k", "acme", "shop").unwrap()),
     ));
+    blobs.reads_with(root(), Arc::clone(&stands) as _);
     App {
         _tmp: tmp,
         blobs,

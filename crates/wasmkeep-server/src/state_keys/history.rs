@@ -172,6 +172,42 @@ impl StateKeys {
 }
 
 impl StateKeys {
+    /// The first of the app's files that is there encrypted, by its first bytes; `None`: none is.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(super) async fn sealed_file(&self) -> Result<Option<String>, StateKeyError> {
+        let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
+        let folder = StorePath::from(format!("{}{}blobs", root.prefix(), root.bucket()));
+        let at = folder.to_string();
+        let mut looked = self
+            .store
+            .list(Some(&folder))
+            .map_err(bucket("list", &at))
+            .map_ok(|meta| {
+                let store = Arc::clone(&self.store);
+                let read = async move {
+                    let first = store.get_range(&meta.location, 0..8).await;
+                    match first {
+                        Ok(first) => Ok(crate::sealed::file::is_sealed(&first)
+                            .then(|| meta.location.to_string())),
+                        // Gone since, or empty.
+                        Err(object_store::Error::NotFound { .. }) => Ok(None),
+                        Err(_) if meta.size == 0 => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                };
+                read.map_err(bucket("read", &at))
+            })
+            .try_buffer_unordered(AT_ONCE);
+        while let Some(found) = looked.try_next().await? {
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
     /// One object of the app's history, by its first bytes, for an app that
     /// nothing says is sealed: the newest of the first actor listed, as far as
     /// one page of the listing goes. The newest, since an app is sealed from

@@ -87,6 +87,7 @@ impl Cluster {
             number: 0,
             oldest: 0,
             used,
+            files: None,
         });
         app.advance(keys, from, to).await.unwrap();
         app

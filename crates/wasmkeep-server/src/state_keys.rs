@@ -55,7 +55,7 @@ use zeroize::Zeroizing;
 use crate::sealed::{DataKey, DataKeyId, KEY_LEN};
 use crate::secret_store::{bucket_description, is_denied_delete};
 pub use wasmkeep_cluster::sealed_state::standing::Marked;
-pub use wasmkeep_cluster::sealed_state::{Current, Use};
+pub use wasmkeep_cluster::sealed_state::{Current, FilesUse, OfFiles, Use};
 
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
 
@@ -695,13 +695,48 @@ pub enum Glance {
     Stands(Current),
 }
 
-/// What becomes of the oldest number taken when a data key is drawn.
+/// What a data key is drawn for, and so what the line says beside its number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Oldest<'a> {
-    /// It stays: what is there is still read.
-    Stays,
-    /// It is the one that is drawn, for the new life of the app that this tombstone deleted.
-    Drawn { tombstone: &'a str },
+enum Next<'a> {
+    /// The rest stays: what is there is still read.
+    Rotated,
+    /// The new life of the app that this tombstone deleted: nothing older is taken, neither
+    /// of its state nor of its files.
+    Anew { tombstone: &'a str },
+    /// The same of an app that holds nothing, which is encrypted from now on, with its files.
+    Encrypted,
+}
+
+impl Next<'_> {
+    fn line(self, number: u64, before: Option<Current>) -> Current {
+        let before = before.unwrap_or(Current {
+            number,
+            oldest: 0,
+            used: Use::Unused,
+            files: None,
+        });
+        match self {
+            Self::Rotated => Current { number, ..before },
+            Self::Anew { .. } => Current {
+                number,
+                oldest: number,
+                used: before.used,
+                files: before.files.map(|files| OfFiles {
+                    oldest: number,
+                    ..files
+                }),
+            },
+            Self::Encrypted => Current {
+                number,
+                oldest: number,
+                used: before.used.max(Use::Sealed),
+                files: Some(OfFiles {
+                    used: before.files.map_or(FilesUse::Sealed, |files| files.used),
+                    oldest: number,
+                }),
+            },
+        }
+    }
 }
 
 /// How an app stands, and the data key that its line names, or why that does
@@ -1094,7 +1129,7 @@ impl StateKeys {
     /// Nothing that was current before is changed by a failure.
     pub async fn first(&self, keys: &[SecretsKey]) -> Result<DataKey, StateKeyError> {
         if self.current().await?.is_none() {
-            match self.draw(keys, None, Oldest::Stays).await {
+            match self.draw(keys, None, Next::Rotated).await {
                 Err(StateKeyError::Moved(Some(_))) => {}
                 drawn => return drawn,
             }
@@ -1119,7 +1154,7 @@ impl StateKeys {
     /// current key stays as it was, but after a failed announcement, which
     /// says so.
     pub async fn rotate(&self, keys: &[SecretsKey], from: u64) -> Result<DataKey, StateKeyError> {
-        self.draw(keys, Some(from), Oldest::Stays).await
+        self.draw(keys, Some(from), Next::Rotated).await
     }
 
     /// [`Self::rotate`], and nothing under number `from`, or an older one, is taken any more:
@@ -1135,8 +1170,22 @@ impl StateKeys {
         from: u64,
         tombstone: &str,
     ) -> Result<DataKey, StateKeyError> {
-        let oldest = Oldest::Drawn { tombstone };
-        self.draw(keys, Some(from), oldest).await
+        self.draw(keys, Some(from), Next::Anew { tombstone }).await
+    }
+
+    /// Encrypts an app that holds nothing yet, its files too (ADR 0063): draws its data key, in
+    /// place of number `from` if it has one, and says so in the same write. It then takes
+    /// nothing under an older number, and still what is in the clear: a deploy that did not
+    /// ask for this may be done first, and its app lose nothing.
+    ///
+    /// # Errors
+    /// Those of [`Self::rotate`].
+    pub(crate) async fn begin_encrypted(
+        &self,
+        keys: &[SecretsKey],
+        from: Option<u64>,
+    ) -> Result<DataKey, StateKeyError> {
+        self.draw(keys, from, Next::Encrypted).await
     }
 
     /// Whether `key` is the data key that [`Self::begin_anew`] drew for the app that `tombstone`
@@ -1168,7 +1217,7 @@ impl StateKeys {
         &self,
         keys: &[SecretsKey],
         from: Option<u64>,
-        oldest: Oldest<'_>,
+        becomes: Next<'_>,
     ) -> Result<DataKey, StateKeyError> {
         if keys.is_empty() {
             return Err(StateKeyError::NoSecretsKey);
@@ -1221,17 +1270,9 @@ impl StateKeys {
             // every number under another secrets key either sees it, or is
             // seen here.
             covered(&self.list().await?, keys, current)?;
-            let next = Current {
-                number,
-                oldest: match (oldest, stands) {
-                    (Oldest::Drawn { .. }, _) => number,
-                    (Oldest::Stays, Some(stands)) => stands.oldest,
-                    (Oldest::Stays, None) => 0,
-                },
-                used: stands.map_or(Use::Unused, |stands| stands.used),
-            };
+            let next = becomes.line(number, stands);
             let key = data_key(number, &plain);
-            if let Oldest::Drawn { tombstone } = oldest {
+            if let Next::Anew { tombstone } = becomes {
                 let signer = key.mac_key(ANEW_MAC.as_bytes());
                 let signer = signer.map_err(|_| StateKeyError::Cipher)?;
                 let mac = hmac::sign(&signer, &anew_of(&self.place(), number, tombstone));

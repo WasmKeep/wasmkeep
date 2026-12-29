@@ -636,6 +636,16 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[crate::sealed_state::WORD]),
         "a_wrapped_key_of_a_later_form_is_refused",
     ),
+    // A file sealed for an app that is encrypted from its first deploy (ADR 0063), and the
+    // field of `state-keys/current` that says so. Every node of `since` reads and writes both,
+    // so no word is needed beside the floor; one from before refuses the line, and does not
+    // start under the floor that comes before it.
+    row(
+        "wasmkeep-sealed 2",
+        FILES_SEALING_RELEASE,
+        Rule::Gate(&[crate::sealed_state::WORD]),
+        "the_known_files_still_open_and_seal_the_same",
+    ),
     // The furthest `state-keys/current` this node saw of an encrypted app, in
     // its data directory (ADR 0051, section 8). An older binary does not read
     // it; one that a node cannot read refuses the app until the operator
@@ -660,6 +670,13 @@ pub const STATE_SEALING_BUILT: bool = true;
 /// since floors are minor versions. Every reader and every writer is in it. What a person
 /// reads says [`sealing_release`].
 pub const STATE_SEALING_RELEASE: Minor = m(0, 22);
+
+/// Whether this build lets an app begin with its files encrypted (ADR 0063): every reader and
+/// every writer of a file does it, and backups and restores too.
+pub const FILES_SEALING_BUILT: bool = false;
+
+/// The release that does: the `since` of the row `wasmkeep-sealed 2`.
+pub const FILES_SEALING_RELEASE: Minor = m(0, 26);
 
 /// The first version that backs up a sealed app and verifies such a backup, given
 /// its key: before the one that lets an app be sealed. An older `wasmkeep backup`

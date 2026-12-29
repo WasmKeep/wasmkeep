@@ -1223,6 +1223,7 @@ async fn a_sweep_does_not_count_what_the_app_takes_no_more() {
         number: 0,
         oldest: 0,
         used,
+        files: None,
     };
     let sealed = line(Use::Sealed);
     keys.advance(&secrets, line(Use::Unused), sealed)
