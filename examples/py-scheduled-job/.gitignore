@@ -1,0 +1,2 @@
+*.wasm
+__pycache__/

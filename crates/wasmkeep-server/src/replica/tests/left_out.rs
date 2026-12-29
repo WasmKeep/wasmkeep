@@ -43,6 +43,7 @@ const fn line(number: u64, oldest: u64, used: Use) -> Current {
         number,
         oldest,
         used,
+        files: None,
     }
 }
 

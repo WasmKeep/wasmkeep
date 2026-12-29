@@ -294,9 +294,8 @@ impl Caller {
                 Self::Outside
             };
         }
-        // A class starts with a lowercase letter; anything else is not an
-        // actor the host would name.
-        if !class.starts_with(|c: char| c.is_ascii_lowercase()) {
+        // The scheduler is the only platform actor that calls app actors.
+        if class != "_jobs" && !class.starts_with(|c: char| c.is_ascii_lowercase()) {
             return Self::Outside;
         }
         // The host names no actor with a NUL, at which a C string would end.

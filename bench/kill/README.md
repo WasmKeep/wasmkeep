@@ -29,6 +29,11 @@ run on 0.18.2, are in
   about starts: `tenures.py` makes the load, the deaths, the clean stops and the
   starts, and `tenures_check.py` judges. `pairs.sh` runs the rounds of `pairs.py` as
   a cell.
+- `apps.sh` runs the cell of two apps that begin with the version under test, one of them
+  encrypted: `apps.py` deploys nothing, but writes their project files, makes the load, the kills and
+  the readings, and searches every object of the bucket for text in the clear;
+  `apps_check.py` judges. Their component is `bench/keeper`.
+- `pause.py` sets the pause after each kill of many deaths beside that of an earlier run.
 - `leftover.py` looks at what a clean stop leaves on a witness when the bucket is slow,
   and `deletes.py` at how long the bucket takes to delete. Neither has gates.
 - `end.sh` is the end that every cell has: every actor read from the bucket and
@@ -43,8 +48,8 @@ run on 0.18.2, are in
 ## Run
 
 1. Build `ledgerload`, the harness (`cargo test --release --no-run -p
-   wasmkeep-cli --test soak`) and three guests (`bench/ledger`, `bench/room`
-   and the server's test actor) from the tag under test, so that they use its
+   wasmkeep-cli --test soak`) and four guests (`bench/ledger`, `bench/room`,
+   `bench/keeper` and the server's test actor) from the tag under test, so that they use its
    interface.
 2. On a new bucket prefix, before any node: `wasmkeep app format --enable
    --app kill/held`; deploy `kill/main` with `t` and `tb` (the test actor),

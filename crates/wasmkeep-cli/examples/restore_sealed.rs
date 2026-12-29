@@ -171,6 +171,7 @@ async fn main() -> anyhow::Result<()> {
                     number: 0,
                     oldest: 0,
                     used,
+                    files: None,
                 });
                 keys.advance(own, from, to).await?;
             }

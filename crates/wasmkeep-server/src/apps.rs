@@ -6,7 +6,7 @@
 //! apps/<tenant>/<app>/<version>/<class>.config plain configuration, immutable
 //! apps/<tenant>/<app>/<version>/_front.wasm    the front (ADR 0023), immutable
 //! apps/<tenant>/<app>/<version>/_front.config  its plain configuration, immutable
-//! apps/<tenant>/<app>/<version>/manifest       previous, classes, rules, config digests
+//! apps/<tenant>/<app>/<version>/manifest       previous, classes, rules, config digests, jobs
 //! apps/<tenant>/<app>/current                  "<version> <seq>"; If-Match only
 //! ```
 //!
@@ -20,6 +20,7 @@
 //! actor's database records the highest `seq` that ran an event on it, and a
 //! node behind that refuses the actor instead of running older code.
 
+pub mod jobs;
 pub mod limits;
 
 use std::collections::BTreeMap;
@@ -39,6 +40,7 @@ mod collect;
 mod delete;
 mod deploy;
 mod diff;
+mod encrypt;
 mod follow;
 pub mod hold;
 mod lost;
@@ -56,10 +58,10 @@ pub use diff::Diff;
 pub use follow::{AppReads, change_marker_fallback, slow_follower_compiles};
 pub use manifest::{
     AllowConnection, CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL,
-    DEFAULT_TRANSACTION_TIMEOUT_MS, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES, MAX_CONNECTIONS,
-    MAX_MASTER_NAME, MAX_POOL, MAX_POOL_TOTAL, MAX_ROWS, MAX_TRANSACTION_TIMEOUT_MS, Manifest,
-    Part, Pooler, RedisMode, Version, VersionFront, allow_connection_from_text,
-    allow_connection_text, format_config,
+    DEFAULT_TRANSACTION_TIMEOUT_MS, DeployedVersion, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES,
+    MAX_CONNECTIONS, MAX_MASTER_NAME, MAX_POOL, MAX_POOL_TOTAL, MAX_ROWS,
+    MAX_TRANSACTION_TIMEOUT_MS, Manifest, Part, Pooler, RedisMode, StartupSnapshot, Version,
+    VersionFront, allow_connection_from_text, allow_connection_text, format_config,
 };
 pub use readers::{Readers, RestoreCheck, live_nodes};
 
@@ -233,6 +235,15 @@ fn stamp_ms(meta: &object_store::ObjectMeta) -> u64 {
 pub struct AppRef {
     recorder: Option<Arc<dyn crate::operator::Recorder>>,
     recreate_on_deploy: bool,
+    /// See [`AppRef::with_secrets_keys`].
+    secrets_keys: Vec<crate::secrets::SecretsKey>,
+    /// See [`AppRef::that_is_encrypted`].
+    encrypts: bool,
+    copy: Option<crate::secrets::SecretsKey>,
+    /// Whether this build lets an app begin with encrypted files.
+    seals_files: bool,
+    /// [`encrypt::QUIET`]. Tests have none.
+    quiet: Duration,
     store: Arc<dyn ObjectStore>,
     /// `<prefix>apps/<tenant>/<app>/`
     base: String,
@@ -386,6 +397,11 @@ impl AppRef {
         Self {
             recorder: None,
             recreate_on_deploy: false,
+            secrets_keys: Vec::new(),
+            encrypts: false,
+            copy: None,
+            seals_files: wasmkeep_cluster::upgrade::FILES_SEALING_BUILT,
+            quiet: encrypt::QUIET,
             deletes: Arc::clone(&store),
             store,
             base: format!("{prefix}apps/{tenant}/{app}/"),
@@ -407,6 +423,32 @@ impl AppRef {
     ) -> Self {
         self.recorder = Some(recorder);
         self.recreate_on_deploy = recreate;
+        self
+    }
+
+    /// The same app, with the secrets keys that open its data keys: what [`Self::recreate`]
+    /// takes for one that was encrypted.
+    #[must_use]
+    pub fn with_secrets_keys(mut self, keys: Vec<crate::secrets::SecretsKey>) -> Self {
+        self.secrets_keys = keys;
+        self
+    }
+
+    /// The same app, whose first deploy encrypts it, state and files, before any node runs it
+    /// (ADR 0063), under [the secrets keys given](Self::with_secrets_keys). `copy`: a copy of
+    /// one of them that is kept elsewhere, and has to open the app's data key too. A later deploy
+    /// needs neither.
+    #[must_use]
+    pub fn that_is_encrypted(mut self, copy: Option<crate::secrets::SecretsKey>) -> Self {
+        (self.encrypts, self.copy) = (true, copy);
+        self
+    }
+
+    /// The same, in a build whose gate is not open yet, and without a time to wait: for tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn that_seals_files(mut self) -> Self {
+        (self.seals_files, self.quiet) = (true, Duration::ZERO);
         self
     }
 
@@ -658,6 +700,7 @@ impl AppRef {
             .map_err(|why| {
                 DeployError::Refused(format!("{}: {why}; the tombstone is kept", self.name()))
             })?;
+        self.check_encrypted(&readers).await?;
         // A collection pass sends no delete once it can read the tombstone
         // (#563), and a delete it sent before lands within `late` of it.
         // When the tombstone's write landed, on the bucket's clock: its
@@ -700,6 +743,126 @@ impl AppRef {
         Ok(Some((body, seen)))
     }
 
+    /// How a deleted app that was encrypted stands, whose data keys the keys given open;
+    /// `None`: it was not encrypted. Reads only.
+    async fn check_encrypted(
+        &self,
+        readers: &Readers,
+    ) -> Result<Option<(crate::state_keys::Current, crate::sealed::DataKey)>, DeployError> {
+        use crate::state_keys::{Marked, NoAnswer, StateKeyError, Unread, Use};
+        let app = self.name();
+        let refused = |why: String| DeployError::Refused(format!("{app}: {why}. Nothing changed"));
+        let keys = self.state_keys();
+        let line = match keys.current().await {
+            Ok(line) => line,
+            // Credentials that never needed to read there: its floor tells whether it was.
+            Err(StateKeyError::Bucket(NoAnswer::Denied { .. })) => {
+                return match keys.unread().await.map_err(|e| refused(e.to_string()))? {
+                    Unread::Never(_) => Ok(None),
+                    Unread::Sealed(why) | Unread::Unknown(why) => Err(refused(why)),
+                };
+            }
+            Err(e) => return Err(refused(e.to_string())),
+        };
+        let mut seen = readers.live().filter_map(crate::state_keys::seen);
+        if let Some(seen) = seen.find(|seen| line.is_none_or(|line| line.is_behind(seen))) {
+            return Err(refused(format!(
+                "a live node saw its state-keys/current say `{}`, and what is there now is older: \
+                 `wasmkeep state status` says what there is",
+                seen.shown()
+            )));
+        }
+        // A line that says that it was not encrypted may have been put back. Its floor says so
+        // for good.
+        if line.is_none_or(|line| line.used == Use::Unused) {
+            let marked = keys.marked().await.map_err(|e| refused(e.to_string()))?;
+            match (marked, line) {
+                (Marked::Never | Marked::Unclear, _) => return Ok(None),
+                (Marked::Sealed, Some(_)) => {}
+                (Marked::Sealed, None) => {
+                    return Err(refused(format!(
+                        "its upgrade floor says that it was encrypted, and {}current is not \
+                         there: no node would serve the app that you create again. Bring that \
+                         folder back, from a backup or from versions the bucket kept, or use \
+                         another name",
+                        keys.folder()
+                    )));
+                }
+            }
+        }
+        if self.secrets_keys.is_empty() {
+            return Err(refused(format!(
+                "it was encrypted, and so is the app that you create again. So that nothing of \
+                 the deleted one opens in it, it gets a new data key, which takes the secrets key: \
+                 add `--secrets-key FILE`, as in `wasmkeep deploy --app {app} --recreate \
+                 --secrets-key FILE ...`, with the file that its nodes have"
+            )));
+        }
+        // Its MAC, and that a key opens it.
+        let read = keys.read_current(&self.secrets_keys).await;
+        read.map_err(|e| refused(e.to_string()))
+    }
+
+    /// Gives a deleted app that was encrypted a data key of its own for its new life, and
+    /// takes nothing under an older one from then on (ADR 0051, section 8, rule 1); once for
+    /// each tombstone. `false`: `seen`, the tombstone, is there no more.
+    ///
+    /// Another command may do the same at the same time, and be done with it, and the new app
+    /// may have written: whatever that is under must stay taken. So, in this order:
+    ///
+    /// 1. the line is read;
+    /// 2. the tombstone, `body`, is still there: whoever takes it away has given the app its
+    ///    data key before, so the line of 1 is from before that, or names that data key;
+    /// 3. a data key that was drawn for this tombstone stays. Else the next one is drawn, on the
+    ///    condition that the line still names that of 1.
+    async fn begin_anew(
+        &self,
+        body: &str,
+        seen: &object_store::ObjectMeta,
+    ) -> Result<bool, DeployError> {
+        let Some((line, key)) = self.check_encrypted(&self.readers().await?).await? else {
+            return Ok(true);
+        };
+        let keys = self.state_keys();
+        let refused = |e| {
+            DeployError::Refused(format!(
+                "{} was encrypted, and a new data key could not be drawn: {e}. It is still \
+                 deleted; run this again",
+                self.name()
+            ))
+        };
+        let anew = keys.is_anew(&key, body).await.map_err(refused)?;
+        if !self.is_still(seen).await? {
+            return Ok(false);
+        }
+        if anew && line.oldest == line.number && (!self.encrypts || line.files.is_some()) {
+            return Ok(true);
+        }
+        if self.encrypts {
+            self.raise_for_files().await?;
+        }
+        let drawn = keys
+            .begin_anew(&self.secrets_keys, line.number, body, self.encrypts)
+            .await;
+        drawn.map_err(refused)?;
+        Ok(true)
+    }
+
+    /// Whether the tombstone is the one that was `seen`; `false`: there is none any more.
+    async fn is_still(&self, seen: &object_store::ObjectMeta) -> Result<bool, DeployError> {
+        match self.store.head(&self.path(TOMBSTONE)).await {
+            Ok(meta) if meta.e_tag == seen.e_tag && meta.last_modified == seen.last_modified => {
+                Ok(true)
+            }
+            Ok(_) => Err(DeployError::Refused(format!(
+                "{}'s tombstone changed while --recreate checked it; run it again",
+                self.name()
+            ))),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(provider(e)),
+        }
+    }
+
     /// `deploy --recreate` (ADR 0028): removes the tombstone, only once
     /// nothing else is left under the app's two prefixes, and leaves the
     /// marker nodes compare their local files with
@@ -712,13 +875,18 @@ impl AppRef {
     /// elapsed since it was read; no machine's clock is compared with
     /// another's.
     ///
+    /// An app that was encrypted gets a new data key first, and takes nothing under an older
+    /// one any more ([`Self::begin_anew`]). The name is not usable before that is
+    /// done: a node that had the app stopped it at the tombstone, and one that starts it reads
+    /// the line first. Stopped in
+    /// between, the app is deleted as before: run again, this goes on with that data key.
+    ///
     /// # Errors
     /// Something is left (run `app delete` again), too soon, or the bucket.
     pub async fn recreate(&self, late: Duration) -> Result<bool, DeployError> {
         let Some((body, seen)) = self.check_recreate(late).await? else {
             return Ok(false);
         };
-        let served = self.name();
         // The old life's floor, or none, stays under `formats/`, and leases of
         // its nodes may too: the new app is not to be taken for an old one that
         // no node of this version starts on (ADR 0043, section 5). Stopped after
@@ -733,17 +901,13 @@ impl AppRef {
         floor::raise(&keys, &floor, lowest)
             .await
             .map_err(|e| DeployError::Refused(format!("{}: {e}", self.name())))?;
+        if !self.begin_anew(&body, &seen).await? {
+            return Ok(false);
+        }
         // The tombstone the wait was timed from is still the one there:
         // another `app delete` since would have to be waited out anew.
-        match self.store.head(&self.path(TOMBSTONE)).await {
-            Ok(meta) if meta.e_tag == seen.e_tag && meta.last_modified == seen.last_modified => {}
-            Ok(_) => {
-                return Err(DeployError::Refused(format!(
-                    "{served}'s tombstone changed while --recreate checked it; run it again"
-                )));
-            }
-            Err(object_store::Error::NotFound { .. }) => return Ok(false),
-            Err(e) => return Err(provider(e)),
+        if !self.is_still(&seen).await? {
+            return Ok(false);
         }
         self.store
             .put(&self.path(RECREATED), PutPayload::from(body.into_bytes()))
@@ -1058,8 +1222,18 @@ impl AppRef {
                 .ok_or(DeployError::Corrupt(format!(
                     "{version}/manifest (missing)"
                 )))?;
-        Manifest::parse(&String::from_utf8_lossy(&bytes))
-            .ok_or_else(|| DeployError::Corrupt(format!("{version}/manifest")))
+        Manifest::decode(&bytes)
+            .map_err(|why| DeployError::Corrupt(format!("{version}/manifest ({why})")))
+    }
+
+    /// Load a manifest that this build can run or use as the base of a deploy.
+    /// Treat unsupported jobs like an unknown format, including on a follower.
+    pub async fn runnable_manifest(&self, version: &str) -> Result<Manifest, DeployError> {
+        let manifest = self.manifest(version).await?;
+        manifest
+            .require_support()
+            .map_err(|why| DeployError::Corrupt(format!("{version}/manifest ({why})")))?;
+        Ok(manifest)
     }
 
     /// Which holds of sharded maps `version` lifted on purpose, a line for each class.
@@ -1106,8 +1280,39 @@ impl AppRef {
     /// configuration, each checked against the manifest's digests. Errors
     /// name objects and lines, never a configuration value.
     pub async fn version(&self, version: &str) -> Result<Version, DeployError> {
-        let manifest = self.manifest(version).await?;
+        let manifest = self.runnable_manifest(version).await?;
         self.version_from_manifest(version, &manifest).await
+    }
+
+    /// Load the already selected deploy without rereading `current`. Its sequence
+    /// remains paired with the manifest and components in that version directory.
+    pub async fn deployed_version(&self, current: Current) -> Result<DeployedVersion, DeployError> {
+        let version = self.version(&current.version).await?;
+        version
+            .manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
+        Ok(DeployedVersion { current, version })
+    }
+
+    // Isolated scheduler tests use the same verified loader. Production keeps
+    // the runnable-manifest gate above until this build can advertise jobs.
+    #[cfg(test)]
+    pub(crate) async fn scheduler_startup_for_test(
+        &self,
+        current: Current,
+    ) -> Result<DeployedVersion, DeployError> {
+        let manifest = self.manifest(&current.version).await?;
+        manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
+        manifest
+            .check_schedules()
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
+        let version = self
+            .version_from_manifest(&current.version, &manifest)
+            .await?;
+        Ok(DeployedVersion { current, version })
     }
 
     async fn version_from_manifest(
@@ -1170,6 +1375,7 @@ impl AppRef {
             None => None,
         };
         Ok(Version {
+            manifest: Arc::new(manifest.clone()),
             assets,
             classes,
             access,

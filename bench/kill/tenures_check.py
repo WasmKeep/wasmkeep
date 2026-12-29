@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Judges one cell of tenures.py from its directory (bench/kill/PLAN.md).
 
-    tenures_check.py RUN_DIR [--retention SECS] [--deaths N] [--quick-starts N]
+    tenures_check.py RUN_DIR [--retention SECS] [--deaths N] [--quick-starts N] [--soon N]
 
 RUN_DIR holds what tenures.sh leaves, and each node's events-[abc].jsonl and
 node-[abc].log. --retention judges whether the tenures were old: at each kill, and
 at the clean stop, at least 10 actors of each write mode held for longer than that,
 with a snapshot taken in the tenure and nothing left of its first minute.
---quick-starts asks for at least N clean stops that were complete. Prints a line per gate, validity condition and number, as
+--quick-starts asks for at least N clean stops that were complete, --soon for N of
+those within 40 s of the node's start: such a stop that was not complete fails the cell,
+unless the node's log says that the bucket lost an answer just before. Prints a line per gate, validity condition and number, as
 check.py does. Exit 0: every gate passed and the cell is valid; 1: a gate failed;
 3: no gate failed, but the cell is void. Standard library only.
 """
@@ -17,6 +19,7 @@ import collections
 import datetime
 import json
 import pathlib
+import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -30,6 +33,8 @@ BEFORE = "before this node started"  # why a node refuses a call signed before i
 WAITED = 10  # seconds: a start that waited out a lease took longer than this
 LEASE = 15_000  # ms: a lease's ttl plus grace
 SKEW = 1_000  # ms: how far two clocks may be apart
+SOON = 40  # seconds: for that long a request without an answer keeps a stop from being complete
+LOST = re.compile("answer lost|landed unanswered|landed without its answer|timed out; retrying|upload stalled|did not land|given up|no answer|went unanswered")
 
 
 def rows(path):
@@ -174,7 +179,7 @@ def successions(run):
     return out
 
 
-def judge_starts(verdict, run, actions, quick):
+def judge_starts(verdict, run, actions, quick, soon=0):
     """Line 6 of the gates: a start waits when it must, by the lease in the bucket;
     and only then, by the wait that the node logs."""
     checks, ready = collections.defaultdict(list), collections.defaultdict(list)
@@ -212,23 +217,37 @@ def judge_starts(verdict, run, actions, quick):
     # Of the machine's stops, both apps' leases must say so.
     stops = whole = 0
     seen = rows(run / "leases.jsonl")
+    started, asked, young = {}, {}, []
     for a in actions:
+        if a["what"] in ("start", "stop"):
+            (started if a["what"] == "start" else asked)[a["node"]] = a["at_ms"] / 1000
         if a["what"] == "stop done":
             stops += 1
             last = {}
             for s in seen:
                 if s["node"] in (a["node"], f"held-{a['node']}") and s["at_ms"] <= a["at_ms"] + 1500 and s["state"] == "released":
                     last[s["node"]] = s
-            whole += len(last) == 2 and all(s["complete"] for s in last.values())
+            good = len(last) == 2 and all(s["complete"] for s in last.values())
+            whole += good
+            at = asked[a["node"]] if a["node"] in asked else a["at_ms"] / 1000
+            if at - started.get(a["node"], -SOON) < SOON:
+                young.append((a["node"], at, good))
     if quick:
         verdict.valid("complete stops", whole >= quick, f"{whole} of {stops}, {quick} wanted")
+    if soon:
+        lost = [(n, moment(line.split()[0])) for n, line in check.logged(run, " ") if LOST.search(line) and "witness" not in line]
+        excused = [(n, round(at)) for n, at, good in young if not good and any(m == n and at - SOON <= t <= at + 8 for m, t in lost)]
+        bad = [(n, round(at)) for n, at, good in young if not good and (n, round(at)) not in excused]
+        verdict.gate("a stop soon after a start is complete", not bad,
+                     f"not complete, and no answer lost: {bad}" if bad else f"{sum(good for *_, good in young)} of {len(young)} within {SOON} s of a start, {len(excused)} after a lost answer")
+        verdict.valid("complete stops soon after a start", sum(good for *_, good in young) >= soon, f"{sum(good for *_, good in young)}, {soon} wanted")
     took = [max(a["seconds"].values()) for a in actions if a["what"] == "ready"]
     print(f"from the start command to ready, s: {', '.join(map(str, took))}")
     metric("tenures/start_to_ready_max", round(max(took, default=0) * 1e9), "ns")
     metric("tenures/complete_stops", whole)
 
 
-def judge(run, retention, deaths, quick):
+def judge(run, retention, deaths, quick, soon=0):
     verdict = check.Verdict()
     read = run / "read"
     folders = {"nodes a": read / "nodes/a", "nodes b": read / "nodes/b", "nodes c": read / "nodes/c",
@@ -291,8 +310,10 @@ def judge(run, retention, deaths, quick):
     verdict.gate("every start ready within 120 s", not late, str(late) if late else "all")
     verdict.valid("run not cut short", not (run / "stopped").exists(), "whole" if not (run / "stopped").exists() else (run / "stopped").read_text(encoding="utf-8").strip())
 
-    starts = judge_starts if (run / "leases.jsonl").exists() else judge_starts_by_the_clock
-    starts(verdict, run, actions, quick)
+    if (run / "leases.jsonl").exists():
+        judge_starts(verdict, run, actions, quick, soon)
+    else:
+        judge_starts_by_the_clock(verdict, run, actions, quick)
 
     calls = rows(run / "calls.jsonl") if (run / "calls.jsonl").exists() else []
     before = sum(BEFORE in c["body"] for c in calls if not c["after"])
@@ -330,8 +351,9 @@ def main():
     parser.add_argument("--retention", type=float)
     parser.add_argument("--deaths", type=int, required=True, help="the SIGKILLs the cell was meant to have")
     parser.add_argument("--quick-starts", type=int, default=0)
+    parser.add_argument("--soon", type=int, default=0)
     args = parser.parse_args()
-    verdict = judge(args.run, args.retention, args.deaths, args.quick_starts)
+    verdict = judge(args.run, args.retention, args.deaths, args.quick_starts, args.soon)
     if verdict.failed:
         print(f"RESULT FAIL: {', '.join(verdict.failed)}" + (f" (and void: {', '.join(verdict.void)})" if verdict.void else ""))
         return 1

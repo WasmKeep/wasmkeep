@@ -105,6 +105,11 @@ pub(super) struct Reading {
     /// The data keys a run carries, of the apps that are read.
     held: BTreeMap<String, Held>,
     digests_asked: bool,
+    // Only during a whole-app restore. Each replay checks the row in
+    // the verified database, including actors without an alarm.
+    pub(super) restoring: Option<String>,
+    pub(super) job_sequence: std::sync::atomic::AtomicU64,
+    scheduler_rows: std::sync::Mutex<BTreeMap<String, super::SchedulerState>>,
     /// Where databases are replayed; the system's directory without one.
     scratch: Option<Arc<Scratch>>,
 }
@@ -113,7 +118,7 @@ pub(super) struct Reading {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Address {
     pub(super) app: String,
-    class: String,
+    pub(super) class: String,
     encoded: String,
 }
 
@@ -156,6 +161,50 @@ pub(super) fn of_the_app(e: &anyhow::Error) -> bool {
 }
 
 impl Reading {
+    pub(super) fn record_scheduler(
+        &self,
+        name: String,
+        state: super::SchedulerState,
+    ) -> anyhow::Result<()> {
+        let mut rows = self
+            .scheduler_rows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Compact summaries share the existing index-size bound. Historical
+        // removed names may exceed the current manifest's 256-job limit.
+        ensure!(
+            rows.contains_key(&name) || rows.len() < (super::INDEX_MAX / 256) as usize,
+            "restore scheduler summaries exceed the index limit"
+        );
+        self.job_sequence
+            .fetch_max(state.required_deploy, std::sync::atomic::Ordering::Relaxed);
+        if let Some(old) = rows.get(&name) {
+            ensure!(old == &state, "conflicting scheduler identities in backup");
+        } else {
+            rows.insert(name, state);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_schedulers(
+        &self,
+        manifest: &wasmkeep_server::apps::Manifest,
+        sequence: u64,
+    ) -> anyhow::Result<()> {
+        manifest
+            .check_job_sequence(sequence)
+            .map_err(anyhow::Error::msg)?;
+        for (name, state) in self
+            .scheduler_rows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+        {
+            state.check(name, manifest, sequence)?;
+        }
+        Ok(())
+    }
+
     /// Of an app without data keys, in an empty bucket.
     #[cfg(test)]
     pub(super) fn of_plain_app(app: &str) -> Self {

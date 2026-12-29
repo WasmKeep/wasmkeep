@@ -5,6 +5,9 @@
 //!   "held" only once its file and directory are synced; "no room" past
 //!   the store's bound; refused after a seal of that tenure.
 //! - [`Store::landed`] drops what the bucket now holds.
+//! - Both that and a seal are written on a full disk too, if the adapter kept
+//!   room for them ([`Disk::stage_kept`]); while none is kept, no new segment
+//!   is held.
 //! - [`Store::seal`] fences a tenure for good (durable before it answers)
 //!   and returns what it holds above the head given.
 //! - The store's id is drawn once, when its directory is created, and is
@@ -163,6 +166,20 @@ pub trait Disk {
     fn sync_file(&mut self, key: &str) -> Result<(), Error>;
     fn sync_directory(&mut self) -> Result<(), Error>;
     fn remove(&mut self, key: &str) -> Result<(), Error>;
+
+    /// [`Self::stage`] for a landing or a seal, the two writes that a full disk must not
+    /// refuse: what is held can go only after the one, and a takeover goes on only after the
+    /// other. An adapter that keeps some room for them gives it back here.
+    fn stage_kept(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.stage(key, bytes)
+    }
+
+    /// Whether room is kept for those two, asked before a segment is held that was not held
+    /// before, and when a store that holds some is opened. An adapter may take the room aside
+    /// now, if there is any.
+    fn keeps_room(&mut self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +494,11 @@ impl<D: Disk> Store<D> {
                 _ => newest = Some((actor, *generation)),
             }
         }
+        // What is held needs its landing: whoever looks learns now, not at the next append,
+        // that there is no room for it. A store on a full disk opens all the same.
+        if store.bytes > 0 {
+            store.disk.keeps_room();
+        }
         Ok(store)
     }
 
@@ -688,13 +710,26 @@ impl<D: Disk> Store<D> {
     }
 
     fn persist(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.persist_as(key, bytes, false)
+    }
+
+    /// [`Self::persist`] of a landing or a seal ([`Disk::stage_kept`]).
+    fn persist_kept(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.persist_as(key, bytes, true)
+    }
+
+    fn persist_as(&mut self, key: &str, bytes: &[u8], kept: bool) -> Result<(), Error> {
         #[cfg(test)]
         if self.mutation == Mutation::HeldBeforeSync && key.contains("/wal/") {
             return self.disk.stage(key, bytes);
         }
         // A key the disk cannot stage installs nothing: that call fails, and
         // the store, which may hold other actors' writes, goes on.
-        self.disk.stage(key, bytes)?;
+        if kept {
+            self.disk.stage_kept(key, bytes)?;
+        } else {
+            self.disk.stage(key, bytes)?;
+        }
         let result = self
             .disk
             .sync_file(key)
@@ -749,6 +784,10 @@ impl<D: Disk> Store<D> {
             }
         }
         if a.bytes.len() > ACTOR_BYTES || a.bytes.len() > self.capacity.saturating_sub(self.bytes) {
+            return Ok(Answer::NoRoom);
+        }
+        // Not on a disk that could not take its landing then.
+        if !self.disk.keeps_room() {
             return Ok(Answer::NoRoom);
         }
         let prefix = prefix(&a.actor, a.generation);
@@ -847,7 +886,7 @@ impl<D: Disk> Store<D> {
             .map(|(_, a)| a.clone())
             .collect();
         let prefix = prefix(actor, generation);
-        self.persist(&format!("{prefix}/landed"), &encode_position(at))?;
+        self.persist_kept(&format!("{prefix}/landed"), &encode_position(at))?;
         for a in &removed {
             let result = self
                 .disk
@@ -1020,7 +1059,7 @@ impl<D: Disk> Store<D> {
             return Err(Error::Gap);
         }
         if !self.tenures.contains_key(&key) {
-            self.persist(&format!("{prefix}/base"), &encode_position(head))?;
+            self.persist_kept(&format!("{prefix}/base"), &encode_position(head))?;
             self.serials += 1;
             self.tenures.insert(
                 key.clone(),
@@ -1053,7 +1092,7 @@ impl<D: Disk> Store<D> {
         }
         let above = if earlier { t.base.txid } else { head.txid };
         if !t.sealed {
-            self.persist(&format!("{prefix}/sealed"), &[])?;
+            self.persist_kept(&format!("{prefix}/sealed"), &[])?;
             if let Some(t) = self.tenures.get_mut(&key) {
                 t.sealed = true;
             }

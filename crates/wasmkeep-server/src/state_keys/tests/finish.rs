@@ -648,7 +648,7 @@ async fn nothing_ends_beside_what_maps_are_asked_in_the_clear() {
     let app = sealed().await;
     node_with(&app.app, "n1", serving(&app.keys, Some(SEALED))).await;
     let id = "0123456789abcdef";
-    let call = Call {
+    let call = Call::Map {
         map: "users".into(),
         op: "check".into(),
         body: Vec::new(),

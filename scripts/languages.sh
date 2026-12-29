@@ -57,6 +57,7 @@ rust_examples=(
   'jobs/kv|jobs_kv|actor'
   'jobs/queue|jobs_queue|actor'
   'jobs/app|jobs_app|actor'
+  'scheduled-job||actor'
   'sharded-kv/kv|sharded_kv_kv|actor'
   'sharded-kv/directory|sharded_kv_directory|actor'
   'sharded-kv/operator|sharded_kv_operator|actor'
@@ -152,6 +153,7 @@ crates/wasmkeep-server/tests/guests/c-stack/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/c-front'
 crates/wasmkeep-server/tests/guests/c-front/build.sh
 for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm examples/c-order-steps/order_steps.wasm \
+  examples/c-scheduled-job/scheduled-job.wasm \
   examples/c-sharded-kv/sharded_kv.wasm examples/c-todo-front/front.wasm crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm; do
   # Print first: a failed print stops the script (set -e), and only grep's no-match is tolerated.
   printed=$(wasm-tools print "$wasm")
@@ -191,6 +193,7 @@ if command -v "${COMPONENTIZE_GO:-componentize-go}" >/dev/null 2>&1; then
   echo '-- crates/wasmkeep-server/tests/guests/go-front, examples/go-todo-front (standard Go)'
   crates/wasmkeep-server/tests/guests/go-front/build-std.sh
   examples/go-todo-front/build-std.sh
+  examples/go-scheduled-job/build-std.sh
   echo '-- crates/wasmkeep-server/tests/guests/go-patterns (standard Go)'
   crates/wasmkeep-server/tests/guests/go-patterns/build-std.sh
 else
@@ -240,6 +243,9 @@ python3 -I scripts/check-call-stack.py examples/{c,d,zig}-*/*.wasm crates/wasmke
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \
   --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test workflow_steps --test fetch_langs --test db_langs --test room_langs --test front_langs --test big_room "${threads[@]}"
+echo '-- scheduled report contracts in every language'
+WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --lib \
+  -E "test(/scheduler_examples::/) and ($tests)" "${threads[@]}"
 echo '-- what each language was told is saved, on two nodes, and its files'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test cluster -E "(test(/^saved_langs/) | test(/^https::scheme_/) | test(/sdk_keeps_files/)) and ($tests)" "${threads[@]}"
 echo '-- the connectors from every language (WASMKEEP_TEST_POSTGRES_URL, _MYSQL_URL, _REDIS_URL, _NATS_URL; nothing without)'

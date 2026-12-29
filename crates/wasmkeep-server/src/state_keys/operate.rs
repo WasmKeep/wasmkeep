@@ -25,8 +25,8 @@ use wasmkeep_cluster::sealed_state::{LATE_MS, SealedState};
 use wasmkeep_cluster::upgrade::{self, Blocked, STATE_SEALING_BUILT, this_minor};
 
 use super::{
-    CURRENT, Current, History, Line, NONE, PAUSE, Proven as _, Report, SENDS, Standing,
-    StateKeyError, StateKeys, Tried, Use, answered,
+    CURRENT, Current, FilesUse, History, Line, NONE, OfFiles, PAUSE, Proven as _, Report, SENDS,
+    Standing, StateKeyError, StateKeys, Tried, Use, answered,
 };
 use crate::apps::{AppRef, DeployError, Readers};
 use crate::sealed::DataKey;
@@ -40,6 +40,7 @@ mod was_restored;
 pub use estimate::Estimate;
 pub use finish::{Finish, Finished, Left};
 pub use nodes::Wait;
+pub(crate) use nodes::seen;
 pub use was_restored::WithoutARecord;
 
 /// Objects looked at before a first key is drawn: see [`Operator::seal`].
@@ -285,6 +286,15 @@ pub enum OperateError {
          be refused. Write the line without it. Nothing written"
     )]
     PlainObjects(u64),
+    /// Its files are encrypted, and nobody says so.
+    #[error(
+        "the app has encrypted files ({0} is one), and neither a live node nor you say so. A line \
+         without that would have nodes write files in the clear, and hand out encrypted ones as \
+         they lie there. Give --files-oldest N, the oldest data key number that a file may be \
+         under: 0 for an app that was encrypted at its first deploy and not created again since. \
+         Nothing written"
+    )]
+    FilesEncrypted(String),
     /// The bucket or a data key.
     #[error(transparent)]
     Keys(#[from] StateKeyError),
@@ -313,6 +323,8 @@ impl From<DeployError> for OperateError {
 /// later that the mark is gone.
 pub(crate) const MARK_BACK_WITHIN: Duration = Duration::from_secs(30);
 const MARK_AGAIN: Duration = Duration::from_secs(1);
+// Bound the whole read/CAS attempt independently of bucket-client timeouts.
+const MARK_ATTEMPT: Duration = Duration::from_secs(5);
 
 /// What [`Operator::seal`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +364,8 @@ pub struct Rewrite {
     pub never_used: Vec<u64>,
     /// What live nodes saw, the furthest of each field; `None`: none said.
     pub seen: Option<Current>,
+    /// One of the app's files that is there encrypted.
+    pub file: Option<String>,
     /// The object there now, to write on that condition; `None`: absent.
     version: Option<UpdateVersion>,
 }
@@ -366,6 +380,9 @@ pub struct Lost {
     pub give_up_older: bool,
     /// It said `sealed-only`: plain history is refused.
     pub sealed_only: bool,
+    /// It said that the app's files are encrypted, and this is the oldest data key number that
+    /// one may be under.
+    pub files: Option<u64>,
 }
 
 /// An operator of one app's data keys.
@@ -757,10 +774,10 @@ impl Operator {
         };
         // Once whatever happens, however long the rest took: then for as long as there is time.
         // Nodes wait longer before they believe that the mark is gone.
-        let mut back = self.keys.mark().await;
+        let mut back = super::within(MARK_ATTEMPT, 1, self.keys.mark()).await;
         while back.is_err() && began.elapsed() + MARK_AGAIN < MARK_BACK_WITHIN {
             tokio::time::sleep(MARK_AGAIN).await;
-            back = self.keys.mark().await;
+            back = super::within(MARK_ATTEMPT, 1, self.keys.mark()).await;
         }
         match (back, unmarked) {
             (Ok(()), Ok(())) => Err(why),
@@ -875,6 +892,7 @@ impl Operator {
         // First: the write is refused if anything changes from here on.
         let version = self.keys.version_of_current().await?;
         let history = self.keys.history(None).await?;
+        let file = self.keys.sealed_file().await?;
         let report = self
             .keys
             .report(secrets, Some(history.clone()), now_ms)
@@ -953,6 +971,7 @@ impl Operator {
                     .map(|(n, _)| *n)
                     .collect(),
                 seen,
+                file,
                 report,
                 history,
                 version,
@@ -976,6 +995,7 @@ impl Operator {
             number: highest,
             never_used,
             seen,
+            file,
             report,
             history,
             version,
@@ -1003,6 +1023,7 @@ impl Operator {
             number: plan.number,
             oldest: lost.oldest,
             used: plan.used(lost.sealed_only),
+            files: plan.files(lost.files),
         };
         let version = plan.version.clone();
         self.keys.write_again(secrets, current, version).await?;
@@ -1031,6 +1052,13 @@ impl Rewrite {
         if objects > 0 && !lost.give_up_older {
             return Err(OperateError::OlderObjects { oldest, objects });
         }
+        if let Some(oldest) = lost.files.filter(|oldest| *oldest > self.number) {
+            let number = self.number;
+            return Err(OperateError::OldestTooHigh { oldest, number });
+        }
+        if let (Some(file), None) = (&self.file, self.files(lost.files)) {
+            return Err(OperateError::FilesEncrypted(file.clone()));
+        }
         let plain = self.history.plain + self.history.unreadable;
         // What the nodes saw stands, whatever was put there since.
         if lost.sealed_only && !self.sealed_only() && plain > 0 {
@@ -1042,6 +1070,23 @@ impl Rewrite {
     /// Live nodes saw it say `sealed-only`.
     fn sealed_only(&self) -> bool {
         self.seen.is_some_and(|seen| seen.used == Use::SealedOnly)
+    }
+
+    /// What the line will say of the app's files: what live nodes saw, and what the operator says
+    /// that it said, whichever is stricter.
+    fn files(&self, oldest: Option<u64>) -> Option<OfFiles> {
+        let said = oldest.map(|oldest| OfFiles {
+            used: FilesUse::SealedOnly,
+            oldest,
+        });
+        let seen = self.seen.and_then(|seen| seen.files);
+        match (seen, said) {
+            (Some(seen), Some(said)) => Some(OfFiles {
+                used: seen.used.max(said.used),
+                oldest: seen.oldest.max(said.oldest),
+            }),
+            (files, None) | (None, files) => files,
+        }
     }
 
     /// What the line will say of the app. `only`: the operator says `sealed-only`.
@@ -1093,6 +1138,7 @@ impl Rewrite {
             "It will say `sealed`: plain history is read again, whatever the lost line said. If \
              you are sure that it said `sealed-only`, pass --sealed-only."
         );
+        out.push_str("If its files were encrypted, say so with --files-oldest N.\n");
         out.push_str(
             "No live node of the app says what it saw. A stopped node cannot be \
              asked. If its data directory remembers a later line than \

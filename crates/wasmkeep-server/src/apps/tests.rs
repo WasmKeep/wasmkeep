@@ -4,6 +4,9 @@ use super::*;
 
 fn two_classes() -> Manifest {
     Manifest {
+        zones: BTreeMap::new(),
+        jobs: BTreeMap::new(),
+        job_continuity: BTreeMap::new(),
         assets: None,
         previous: Some("abc".into()),
         classes: BTreeMap::from([
@@ -160,6 +163,7 @@ fn config_objects_are_canonical_and_read_back_unchanged() {
 #[test]
 fn version_debug_shows_no_value() {
     let v = Version {
+        manifest: Arc::new(two_classes()),
         assets: None,
         classes: vec![("c".into(), vec![0; 3])],
         access: AccessRules::default(),
@@ -703,6 +707,9 @@ fn a_front_makes_format_3_and_a_new_version() {
     assert_ne!(none.format(), m.format());
     // A front alone, no class.
     let alone = Manifest {
+        zones: BTreeMap::new(),
+        jobs: BTreeMap::new(),
+        job_continuity: BTreeMap::new(),
         assets: None,
         previous: None,
         classes: BTreeMap::new(),
@@ -1361,4 +1368,707 @@ fn s3_connection_options_survive_deploy() {
     assert!(
         Manifest::parse(&text.replace("s3 5 10000 16777216", "redis 5 10000 8388608")).is_none()
     );
+}
+
+const ELEVEN: &str = include_str!("../../../../scripts/mixed-version/manifest-11");
+const TEN: &str = include_str!("../../../../scripts/mixed-version/manifest-10");
+
+#[tokio::test]
+async fn startup_version_keeps_the_selected_current_and_exact_manifest() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let component = b"the verified component bytes";
+    let manifest = format!(
+        "wasmkeep-manifest 1\nclass worker {}\n",
+        hex(&Sha256::digest(component))
+    );
+    store
+        .put(&app.path("one/worker.wasm"), component.as_slice().into())
+        .await
+        .unwrap();
+    store
+        .put(&app.path("one/manifest"), manifest.clone().into())
+        .await
+        .unwrap();
+    store
+        .put(&app.path("current"), "one 7 3\n".into())
+        .await
+        .unwrap();
+    let selected = app.current().await.unwrap().unwrap();
+    // The new current has no objects here. Refetching would fail or mix
+    // sequence 8 with the component/manifest selected at sequence 7.
+    store
+        .put(&app.path("current"), "two 8 3\n".into())
+        .await
+        .unwrap();
+    let loaded = app.deployed_version(selected.clone()).await.unwrap();
+    assert_eq!(loaded.current, selected);
+    assert_eq!(loaded.version.manifest.format(), manifest);
+    assert_eq!(loaded.version.classes[0].1, component);
+    let copied = loaded.clone();
+    assert!(Arc::ptr_eq(
+        &copied.version.manifest,
+        &loaded.version.manifest
+    ));
+}
+
+#[test]
+fn mixed_version_manifest_fixtures() {
+    assert_eq!(Manifest::parse(TEN).unwrap().format(), TEN);
+    let parsed = Manifest::parse(ELEVEN);
+    assert!(
+        parsed.is_some(),
+        "reader returned {parsed:?} for manifest 11"
+    );
+    assert_eq!(parsed.unwrap().format(), ELEVEN);
+}
+
+#[test]
+fn versions_without_jobs_keep_the_bytes_of_formats_1_to_10() {
+    let mut m = two_classes();
+    let mut lines = vec![m.format()];
+    m.access.insert("chat".into(), "internal".into());
+    lines.push(m.format());
+    m.front = Some("33".into());
+    lines.push(m.format());
+    m.expire.insert("chat".into(), 3600);
+    lines.push(m.format());
+    m.batched.insert("chat".into());
+    lines.push(m.format());
+    m.limits.insert(
+        "login".into(),
+        limits::Policy::parse("POST /login", "ip", None, "5/s", 10).unwrap(),
+    );
+    lines.push(m.format());
+    m.assets = Some("a".repeat(64));
+    lines.push(m.format());
+    m.placing.apart.insert("chat".into(), "counter".into());
+    lines.push(m.format());
+    m.peer_held.insert("counter".into());
+    lines.push(m.format());
+    m.connections
+        .insert("main".into(), connection("postgres", &["counter", "chat"]));
+    lines.push(m.format());
+    assert_eq!(lines.join("\n"), include_str!("manifest-1-to-10.txt"));
+    for text in lines {
+        assert_eq!(Manifest::parse(&text).unwrap().format(), text);
+    }
+}
+
+#[tokio::test]
+async fn malformed_job_lines_name_the_job() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let job = ELEVEN.lines().last().unwrap();
+    for bad in [
+        ELEVEN.replace("job nightly", "unknown nightly"),
+        format!("{ELEVEN}unknown nightly\n"),
+        format!("{ELEVEN}{job}\n"),
+        format!("{}{job}\n", ELEVEN.replace("nightly", "weekly")),
+        ELEVEN.replace("MCAzICogKiAq", "!"),
+        ELEVEN.replace("Etc/GMT+5 counter", "../outside counter"),
+        ELEVEN.replace(" counter bWF", " absent bWF"),
+        ELEVEN.replace("internal", "open"),
+        ELEVEN.replace("internal", "existing"),
+        ELEVEN.replace("access counter internal\n", ""),
+        ELEVEN
+            .replace("access counter", "front main 33\naccess counter")
+            .replace(" counter bWF", " _front bWF"),
+        ELEVEN.replace("bWFpbg==", &STANDARD.encode("a/b")),
+        ELEVEN.replace("/daily", "//host"),
+        ELEVEN.replace("job nightly", "job nightly extra"),
+    ] {
+        assert!(Manifest::parse(&bad).is_none());
+        store
+            .put(&app.path("v/manifest"), bad.into_bytes().into())
+            .await
+            .unwrap();
+        let error = app.manifest("v").await.unwrap_err().to_string();
+        assert!(error.contains("nightly"), "{error}");
+    }
+}
+
+#[test]
+fn zone_lines_check_the_encoding_size_and_digest_before_execution() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let zone = ELEVEN
+        .lines()
+        .find(|line| line.starts_with("zone "))
+        .unwrap();
+    let rules = zone.split(' ').next_back().unwrap();
+    let digest = zone.split(' ').nth(2).unwrap();
+    let with_rules = |bytes: &[u8]| {
+        ELEVEN
+            .replace(rules, &STANDARD.encode(bytes))
+            .replace(digest, &hex(&Sha256::digest(bytes)))
+    };
+    for bad in [
+        ELEVEN.replace("Etc/GMT+5", "../outside"),
+        ELEVEN.replace("Etc/GMT+5", "UTC"),
+        ELEVEN.replace(digest, &"0".repeat(64)),
+        ELEVEN.replace(rules, "!"),
+        with_rules(&vec![0; 128 * 1024 + 1]),
+    ] {
+        let err = Manifest::decode(bad.as_bytes()).unwrap_err();
+        assert!(err.starts_with("zone "), "{err}");
+    }
+    for bytes in [b"not TZif".as_slice(), &vec![0; 128 * 1024]] {
+        let text = with_rules(bytes);
+        let m = Manifest::decode(text.as_bytes()).unwrap();
+        assert_eq!(m.format(), text);
+        assert!(m.check_schedules().unwrap_err().contains("Etc/GMT+5"));
+    }
+}
+
+#[test]
+fn a_damaged_field_does_not_hide_the_job_or_print_control_characters() {
+    for field in ["MCAzICogKiAq", "Etc/GMT+5", "/daily"] {
+        let mut damaged = ELEVEN.as_bytes().to_vec();
+        damaged[ELEVEN.rfind(field).unwrap()] = 0xff;
+        let error = Manifest::decode(&damaged).unwrap_err();
+        assert!(error.contains("nightly"), "{error}");
+    }
+    let damaged = ELEVEN.replace("nightly", "nightly\x1b");
+    let error = Manifest::decode(damaged.as_bytes()).unwrap_err();
+    assert!(
+        error.contains("nightly") && !error.contains('\x1b'),
+        "{error}"
+    );
+}
+
+#[test]
+fn only_a_version_with_jobs_can_use_11() {
+    for head in [
+        "wasmkeep-manifest 11",
+        "wasmkeep-manifest 11\r\nclass x 22\r\n",
+        "wasmkeep-manifest 11\nclass x 22\n",
+    ] {
+        assert_eq!(
+            Manifest::decode(head.as_bytes()).unwrap_err(),
+            "manifest 11 needs at least one job",
+            "{head:?}"
+        );
+    }
+    for n in (1..=10).chain([12, 99]) {
+        assert!(
+            Manifest::parse(&ELEVEN.replace("manifest 11", &format!("manifest {n}"))).is_none()
+        );
+    }
+}
+
+#[test]
+fn jobs_round_trip_in_name_order_with_every_earlier_field() {
+    let mut m = Manifest::parse(
+        include_str!("manifest-1-to-10.txt")
+            .rsplit("\n\n")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let old = m.identity();
+    let mut fixture = Manifest::parse(ELEVEN).unwrap();
+    m.zones = fixture.zones;
+    let mut job = fixture.jobs.remove("nightly").unwrap();
+    job.class = "chat".into();
+    job.actor = "main office".into();
+    job.cron = "0 4 * * MON".into();
+    m.jobs.insert("second".into(), job.clone());
+    job.timezone = "UTC".into();
+    m.jobs.insert("first".into(), job);
+    m.assign_job_continuity(None, 1);
+    let text = m.format();
+    assert!(text.starts_with("wasmkeep-manifest 11\n"));
+    assert!(text.find("job first ").unwrap() < text.find("job second ").unwrap());
+    assert_eq!(Manifest::parse(&text), Some(m.clone()));
+    assert_ne!(old, m.identity());
+    m.jobs.clear();
+    m.job_continuity.clear();
+    m.zones.clear();
+    assert_eq!(old, m.identity());
+    assert_eq!(m.format_number(), 10);
+}
+
+#[test]
+fn manifest_decoding_is_total_and_an_accepted_11_has_one_spelling() {
+    let check = |bytes: &[u8]| {
+        if let Ok(m) = Manifest::decode(bytes)
+            && bytes.starts_with(b"wasmkeep-manifest 11")
+        {
+            assert_eq!(m.format_number(), 11);
+            assert_eq!(m.format().as_bytes(), bytes);
+            let _ = m.check_schedules();
+        }
+    };
+    // Cut every field short and replace bytes throughout a valid manifest.
+    let mut bytes = ELEVEN.as_bytes().to_vec();
+    for i in 0..bytes.len() {
+        check(&bytes[..i]);
+        let saved = bytes[i];
+        for b in [0, b' ', b'\n', b'\r', b'=', 0x80, 0xff] {
+            bytes[i] = b;
+            check(&bytes);
+        }
+        bytes[i] = saved;
+    }
+    // Arbitrary bytes, also behind a correct header and a matching digest
+    // so that malformed rule tables reach the zone parser.
+    let mut state = 42_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+    };
+    let mut m = Manifest::parse(ELEVEN).unwrap();
+    let rules = m.zones["Etc/GMT+5"].clone();
+    for _ in 0..2048 {
+        let n = usize::from(next());
+        let junk = (0..n).map(|_| next()).collect::<Vec<_>>();
+        check(&junk);
+        check(&[b"wasmkeep-manifest 11\n".as_slice(), &junk].concat());
+        let mut changed = rules.to_vec();
+        changed[usize::from(next()) % rules.len()] = next();
+        m.zones.insert("Etc/GMT+5".into(), changed.into());
+        check(m.format().as_bytes());
+    }
+    assert!(Manifest::decode(&[ELEVEN.as_bytes(), &vec![b'a'; MAX_MANIFEST]].concat()).is_err());
+}
+
+#[tokio::test]
+async fn a_pre_jobs_floor_refuses_manifest_11_publish_and_restore() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let minor = Minor {
+        major: 0,
+        minor: 25,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(minor);
+    let manifest = Manifest::parse(ELEVEN).unwrap();
+    store
+        .put(
+            &"formats/default/shop/floor".into(),
+            floor::encode(minor).into(),
+        )
+        .await
+        .unwrap();
+    let error = app.check_readers(&manifest).await.unwrap_err().to_string();
+    assert!(error.contains("wasmkeep-manifest 11"), "{error}");
+    for begun in [true, false] {
+        let manifests = [two_classes(), manifest.clone()];
+        let error = app
+            .check_restore(Some(minor), &manifests, begun)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("wasmkeep-manifest 11"), "{error}");
+    }
+}
+
+#[test]
+fn manifest_11_contract() {
+    for case in include_str!("manifest-11.txt").trim_end().split("\n\n") {
+        let (verdict, body) = case.split_once('\n').unwrap();
+        let text = format!("{body}\n");
+        let result = Manifest::decode(text.as_bytes());
+        match verdict {
+            "accept" => assert_eq!(result.unwrap().format(), text),
+            "refuse" => assert!(result.is_err(), "{body}"),
+            _ => unreachable!("unknown verdict {verdict}"),
+        }
+    }
+}
+
+#[test]
+fn generic_membership_does_not_advertise_jobs_without_a_prepared_service() {
+    use wasmkeep_cluster::{membership::Membership, object_store::ObjectStoreBucket};
+    let bucket = ObjectStoreBucket::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        String::new(),
+    );
+    let m = Membership::new(
+        bucket,
+        crate::cluster::SystemClock,
+        "n",
+        "http://n",
+        9_000,
+        1_000,
+    )
+    .unwrap();
+    let payload = String::from_utf8(m.lease_payload()).unwrap();
+    let said = payload.split_whitespace().any(|word| word == "jobs");
+    let manifest = Manifest::decode(ELEVEN.as_bytes()).unwrap();
+    manifest.require_support().unwrap();
+    assert!(!said, "generic membership has no service readiness source");
+}
+
+#[tokio::test]
+async fn tzif1_is_readable_but_cannot_start_or_deploy() {
+    let text = include_str!("../../../../scripts/mixed-version/manifest-11-tzif1");
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    store
+        .put(&app.path("v/manifest"), text.into())
+        .await
+        .unwrap();
+    store
+        .put(&app.path("current"), "v 1 3\n".into())
+        .await
+        .unwrap();
+    let m = app.manifest("v").await.unwrap();
+    assert_eq!(m.format(), text);
+    let why = m.check_schedules().unwrap_err();
+    assert!(
+        why.contains("Etc/GMT+5") && why.contains("TZif version"),
+        "{why}"
+    );
+    for error in [
+        app.version("v").await.unwrap_err().to_string(),
+        app.deploy(&crate::test_runtime(), vec![])
+            .await
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(
+            error.contains("Etc/GMT+5") && error.contains("TZif version"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn cron_meaning_is_checked_only_for_execution() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    for cron in ["72 4 * * *", "0 4 31 2 *"] {
+        let text = ELEVEN.replace("MCAzICogKiAq", &STANDARD.encode(cron));
+        let err = Manifest::decode(text.as_bytes())
+            .unwrap()
+            .check_schedules()
+            .unwrap_err();
+        assert!(err.contains("nightly") && err.contains("cron"), "{err}");
+    }
+}
+
+#[test]
+fn cron_text_has_a_single_spelling_and_a_size_limit() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    for cron in [
+        "0\r4 * * *",
+        "0\t4 * * *",
+        "0  4 * * *",
+        " 0 4 * * *",
+        "0 4 * * * ",
+        &format!("{} 4 * * *", "0".repeat(249)),
+    ] {
+        let text = ELEVEN.replace("MCAzICogKiAq", &STANDARD.encode(cron));
+        assert!(Manifest::parse(&text).is_none(), "{cron:?}");
+    }
+}
+
+#[test]
+fn job_count_is_bounded() {
+    let (head, fields) = ELEVEN.split_once("job nightly ").unwrap();
+    let mut text = head.to_owned();
+    for i in 0..256 {
+        text.push_str(&format!("job a{i:03} {fields}"));
+    }
+    assert_eq!(Manifest::decode(text.as_bytes()).unwrap().jobs.len(), 256);
+    text.push_str(&format!("job last {fields}"));
+    assert!(
+        Manifest::decode(text.as_bytes())
+            .unwrap_err()
+            .contains("256")
+    );
+}
+
+#[test]
+fn job_paths_have_their_own_ascii_grammar() {
+    for (path, valid) in [
+        ("/a?b=c", true),
+        ("/|{}<>", true),
+        ("/é", false),
+        ("/a#b", false),
+        ("//a", false),
+        ("/ x", false),
+        ("/\x7f", false),
+        (&format!("/{}", "x".repeat(1023)), true),
+        (&format!("/{}", "x".repeat(1024)), false),
+    ] {
+        assert_eq!(
+            Manifest::parse(&ELEVEN.replace("/daily", path)).is_some(),
+            valid,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn table_errors_do_not_name_a_job() {
+    for bad in [
+        ELEVEN.replace("access counter", "unknown line\naccess counter"),
+        ELEVEN.replace("access counter", "access counter open\naccess counter"),
+    ] {
+        let why = Manifest::decode(bad.as_bytes()).unwrap_err();
+        assert!(why.contains("table") && !why.contains("nightly"), "{why}");
+    }
+}
+
+#[test]
+fn one_zone_per_name_no_matter_how_many_jobs() {
+    let mut m = Manifest::parse(ELEVEN).unwrap();
+    m.jobs.insert("weekly".into(), m.jobs["nightly"].clone());
+    m.assign_job_continuity(None, 1);
+    let text = m.format();
+    assert_eq!(text.matches("zone Etc/GMT+5 ").count(), 1);
+    assert_eq!(Manifest::decode(text.as_bytes()).unwrap(), m);
+    let zone = include_str!("../../../../scripts/mixed-version/manifest-11-tzif1")
+        .lines()
+        .find(|l| l.starts_with("zone "))
+        .unwrap();
+    for extra in [zone.to_owned(), zone.replace("Etc/GMT+5", "Etc/Unused")] {
+        let bad = text.replace("job nightly", &format!("{extra}\njob nightly"));
+        assert!(Manifest::parse(&bad).is_none());
+    }
+}
+
+#[test]
+fn job_timeout_is_checked_for_execution() {
+    for seconds in [26, 3600] {
+        let text = ELEVEN.replace("12 25", &format!("12 {seconds}"));
+        let manifest = Manifest::decode(text.as_bytes()).unwrap();
+        assert_eq!(manifest.format(), text);
+        let err = manifest.check_schedules().unwrap_err();
+        assert!(
+            err.contains("nightly") && err.contains("timeout_seconds"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn scheduler_is_outside_the_class_grammar() {
+    let manifest = Manifest::decode(ELEVEN.replace("counter", "wk-jobs").as_bytes()).unwrap();
+    manifest.check_schedules().unwrap();
+    assert!(Manifest::parse(&ELEVEN.replace("counter", "_jobs")).is_none());
+    assert!(Manifest::parse("wasmkeep-manifest 1\nclass _jobs a\n").is_none());
+    let mut empty = manifest;
+    empty.jobs.clear();
+    empty.job_continuity.clear();
+    empty.zones.clear();
+    empty.require_support().unwrap();
+}
+
+#[test]
+fn schedule_deploy_keeps_exact_rules_or_replaces_the_entire_set() {
+    use jobs::ScheduleSet;
+    let original = Manifest::parse(ELEVEN).unwrap();
+    let kept = ScheduleSet::select(None, Some(&original));
+    assert_eq!(kept.jobs, original.jobs);
+    assert_eq!(kept.zones, original.zones);
+    let mut next = original.clone();
+    next.jobs = kept.jobs;
+    next.zones = kept.zones;
+    next.check_written_schedules().unwrap();
+    assert_eq!(next.format(), original.format());
+
+    let mut replacement = ScheduleSet::select(None, Some(&original));
+    replacement.jobs.get_mut("nightly").unwrap().timezone = "UTC".into();
+    replacement.zones.clear();
+    let replacement = ScheduleSet::select(Some(replacement), Some(&original));
+    next.jobs = replacement.jobs;
+    next.zones = replacement.zones;
+    next.check_written_schedules().unwrap();
+    assert_eq!(next.jobs["nightly"].timezone, "UTC");
+    assert!(next.zones.is_empty());
+
+    let empty = ScheduleSet::select(Some(ScheduleSet::default()), Some(&original));
+    next.jobs = empty.jobs;
+    next.zones = empty.zones;
+    next.assign_job_continuity(Some(&original), 2);
+    next.check_written_schedules().unwrap();
+    let decoded = Manifest::decode(next.format().as_bytes()).unwrap();
+    assert!(decoded.jobs.is_empty());
+    assert!(decoded.zones.is_empty());
+    assert!(!next.format().starts_with("wasmkeep-manifest 11\n"));
+    assert!(
+        Changes::whole(None, vec![])
+            .schedules
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
+}
+
+#[test]
+fn schedule_deploy_revalidates_kept_targets_and_typed_definitions() {
+    let original = Manifest::parse(ELEVEN).unwrap();
+    for fault in 0..7 {
+        let mut next = original.clone();
+        match fault {
+            0 => {
+                next.classes.remove("counter");
+            }
+            1 => {
+                next.access.insert("counter".into(), "open".into());
+            }
+            2 => next.zones.clear(),
+            3 => next.jobs.get_mut("nightly").unwrap().cron = "99 3 * * *".into(),
+            4 => next.jobs.get_mut("nightly").unwrap().path = "/bad\npath".into(),
+            5 => {
+                next.zones.insert(
+                    "Unused/Zone".into(),
+                    original.zones.values().next().unwrap().clone(),
+                );
+            }
+            6 => next.jobs.clear(),
+            _ => unreachable!(),
+        }
+        assert!(next.check_written_schedules().is_err(), "fault {fault}");
+    }
+}
+
+#[test]
+fn schedule_deploy_plan_reports_timezone_changes_and_removal() {
+    let before = Manifest::parse(ELEVEN).unwrap();
+    let mut after = before.clone();
+    let settings = Settings::default();
+    assert!(
+        Diff::between(Some((&before, &settings)), (&after, &settings))
+            .jobs
+            .is_empty()
+    );
+    let zone = after.zones.values_mut().next().unwrap();
+    let mut rules = zone.to_vec();
+    let position = rules
+        .windows(4)
+        .rposition(|bytes| bytes == b"EST5")
+        .unwrap();
+    rules[position + 3] = b'6';
+    *zone = rules.into();
+    after.check_written_schedules().unwrap();
+    let diff = Diff::between(Some((&before, &settings)), (&after, &settings));
+    assert_eq!(diff.jobs, ["nightly: changed"]);
+    assert!(diff.lines().contains(&"job nightly: changed".into()));
+    after.jobs.clear();
+    after.zones.clear();
+    assert_eq!(
+        Diff::between(Some((&before, &settings)), (&after, &settings)).jobs,
+        ["nightly: removed"]
+    );
+    assert_eq!(
+        Diff::between(None, (&before, &settings)).jobs,
+        ["nightly: added"]
+    );
+}
+
+#[tokio::test]
+async fn schedule_deploy_before_jobs_floor_leaves_the_bucket_untouched() {
+    use futures_util::TryStreamExt;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(store.clone(), "", "default", "shop").as_version(
+        wasmkeep_cluster::app_format::floor::Minor {
+            major: 0,
+            minor: 25,
+        },
+    );
+    let manifest = Manifest::parse(ELEVEN).unwrap();
+    let wasm = crate::guests::build_guest("tests/guests/job-target", "job_target");
+    let changes = Changes {
+        classes: Some(vec![("counter".into(), wasm)]),
+        access: vec![("counter".into(), "internal".into())],
+        schedules: Some(jobs::ScheduleSet::select(None, Some(&manifest))),
+        ..Default::default()
+    };
+    let error = app
+        .deploy_changes(&crate::test_runtime(), changes)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("wasmkeep-manifest 11"), "{error}");
+    let keys: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert!(
+        keys.is_empty(),
+        "refusal must precede every write: {keys:?}"
+    );
+}
+
+#[test]
+fn schedule_continuity_follows_current_content_across_readd_and_rollback() {
+    let first = Manifest::parse(ELEVEN).unwrap();
+    let mut unchanged = first.clone();
+    unchanged.assign_job_continuity(Some(&first), 2);
+    assert_eq!(unchanged.identity(), first.identity());
+    let mut absent = first.clone();
+    absent.jobs.clear();
+    absent.zones.clear();
+    absent.assign_job_continuity(Some(&first), 2);
+    absent.check_job_sequence(2).unwrap();
+    let mut readded = first.clone();
+    readded.assign_job_continuity(Some(&absent), 3);
+    assert_eq!(readded.job_continuity["nightly"], 3);
+    assert_ne!(readded.identity(), first.identity());
+    let mut rollback = first.clone();
+    rollback.assign_job_continuity(Some(&readded), 4);
+    assert_eq!(rollback.job_continuity["nightly"], 3);
+    let mut changed = readded.clone();
+    changed.jobs.get_mut("nightly").unwrap().path = "/different".into();
+    changed.assign_job_continuity(Some(&readded), 4);
+    assert_eq!(changed.job_continuity["nightly"], 4);
+    rollback.assign_job_continuity(Some(&changed), 5);
+    assert_eq!(rollback.job_continuity["nightly"], 5);
+    let mut zone_changed = first.clone();
+    let rules = zone_changed.zones.values_mut().next().unwrap();
+    let mut bytes = rules.to_vec();
+    let position = bytes.windows(4).rposition(|b| b == b"EST5").unwrap();
+    bytes[position + 3] = b'6';
+    *rules = bytes.into();
+    zone_changed.assign_job_continuity(Some(&first), 2);
+    assert_eq!(zone_changed.job_continuity["nightly"], 2);
+}
+
+#[test]
+fn schedule_continuity_requires_exact_names_and_selected_sequence_bounds() {
+    let original = Manifest::parse(ELEVEN).unwrap();
+    original.check_job_sequence(1).unwrap();
+    let job_line = ELEVEN
+        .lines()
+        .find(|line| line.starts_with("job "))
+        .unwrap();
+    let fields = job_line.rsplit_once(' ').unwrap().0;
+    for suffix in ["", " 0", " 01", " +1", " 18446744073709551616"] {
+        let invalid = ELEVEN.replace(job_line, &format!("{fields}{suffix}"));
+        assert!(Manifest::decode(invalid.as_bytes()).is_err(), "{suffix:?}");
+    }
+    for fault in 0..4 {
+        let mut manifest = original.clone();
+        match fault {
+            0 => manifest.job_continuity.clear(),
+            1 => {
+                manifest.job_continuity.insert("missing".into(), 1);
+            }
+            2 => {
+                manifest.job_continuity.insert("nightly".into(), 0);
+            }
+            3 => {
+                manifest.job_continuity.insert("nightly".into(), 2);
+            }
+            _ => unreachable!(),
+        }
+        assert!(manifest.check_job_sequence(1).is_err(), "fault {fault}");
+    }
+}
+
+#[tokio::test]
+async fn startup_rejects_a_job_continuity_ahead_of_its_selected_current() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let mut manifest = Manifest::parse(ELEVEN).unwrap();
+    manifest.job_continuity.insert("nightly".into(), 2);
+    store
+        .put(&app.path("one/manifest"), manifest.format().into())
+        .await
+        .unwrap();
+    let current = Current::parse(b"one 1 3\n").unwrap();
+    let error = app.scheduler_startup_for_test(current).await.unwrap_err();
+    assert!(error.to_string().contains("exceeds deploy 1"), "{error}");
 }

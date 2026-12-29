@@ -63,6 +63,15 @@ async fn start(data: &Path, wasm: &[u8]) -> Server {
 /// [`start`], with these classes and this front; they may call servers on
 /// loopback.
 async fn start_with(data: &Path, classes: &[(&str, &[u8])], front: Option<&[u8]>) -> Server {
+    configured(data, classes, front, |_| {}).await
+}
+
+async fn configured(
+    data: &Path,
+    classes: &[(&str, &[u8])],
+    front: Option<&[u8]>,
+    setup: impl FnOnce(&mut ActorConfig),
+) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
         // What is asked here is what an SDK answers, not how fast: 2,000 queries in one
@@ -72,6 +81,7 @@ async fn start_with(data: &Path, classes: &[(&str, &[u8])], front: Option<&[u8]>
     })
     .unwrap();
     let mut config = ActorConfig::new(data);
+    setup(&mut config);
     config.egress = EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
     config.mailbox.idle_timeout = Duration::from_millis(100);
     let classes = classes
@@ -231,6 +241,41 @@ async fn counter_contract(lang: &str, wasm: &[u8]) {
         (200, "3".into()),
         "{lang}: after a restart"
     );
+    server.stop().await;
+
+    // A refused POST must not reach any language's counter.
+    let server = configured(data.path(), &[("counter", wasm)], None, |config| {
+        config.app_limits.set_request_rate(1, 1).unwrap();
+    })
+    .await;
+    let path = "/actor/counter/a";
+    assert_eq!(send(server.addr, "GET", path).await, (200, "3".into()));
+    let reply = ask(server.addr, "POST", path, "", &[]).await;
+    assert_eq!(reply.status, 429, "{lang}");
+    assert_eq!(reply.all("retry-after"), ["1"], "{lang}");
+    assert_eq!(reply.body, b"app request limit exceeded\n", "{lang}");
+    server.stop().await;
+    let server = start(data.path(), wasm).await;
+    assert_eq!(send(server.addr, "GET", path).await, (200, "3".into()));
+    server.stop().await;
+
+    // The same guest can read and write through a single SQLite slot.
+    let server = configured(data.path(), &[("counter", wasm)], None, |config| {
+        config.app_limits.sql_cpu = Some(Duration::from_millis(100));
+        config.app_limits.set_max_sql_in_flight(1).unwrap();
+    })
+    .await;
+    assert_eq!(
+        send(server.addr, "POST", path).await,
+        (200, "4".into()),
+        "{lang}"
+    );
+    assert_eq!(
+        send(server.addr, "GET", path).await,
+        (200, "4".into()),
+        "{lang}"
+    );
+    server.stop().await;
 }
 
 /// An SDK, as the behaviour script asks its guest.
@@ -983,4 +1028,31 @@ async fn go_standard() {
 #[tokio::test(flavor = "multi_thread")]
 async fn go_standard_sdk() {
     behaviour_of(&GO_STANDARD, "go-fetch/go_fetch-std.wasm").await;
+}
+
+#[tokio::test]
+async fn no_operator_limits_keep_replies_and_usage() {
+    let wasm = guests::build_guest("../../examples/counter", "counter");
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &wasm).await;
+    let usage = || wasmkeep_server::metrics::usage_snapshot("default", "default")[0];
+    let before = usage();
+    for (method, path, status, body) in [
+        ("GET", "/_wasmkeep/health", 200, "ok\n"),
+        ("GET", "/_wasmkeep/ready", 200, "ready\n"),
+        ("POST", "/actor/counter/x", 200, "1\n"),
+        ("GET", "/actor/counter/x", 200, "1\n"),
+        ("GET", "/missing", 404, "not found\n"),
+        ("GET", "/actor/bad", 400, "bad actor path\n"),
+    ] {
+        let r = ask(server.addr, method, path, "", &[]).await;
+        assert_eq!(
+            (r.status, r.body.as_slice()),
+            (status, body.as_bytes()),
+            "{path}"
+        );
+        assert!(r.all("retry-after").is_empty());
+    }
+    assert_eq!(usage() - before, 4);
+    server.stop().await;
 }

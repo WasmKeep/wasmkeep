@@ -17,6 +17,7 @@ use crate::state_keys::{NoAnswer, StateKeyError};
 const NODE: Node = Node {
     asks: true,
     serves: true,
+    serves_files: true,
     stale_ms: 10,
 };
 
@@ -25,6 +26,7 @@ const fn line(number: u64, used: Use) -> Current {
         number,
         oldest: 0,
         used,
+        files: None,
     }
 }
 const UNUSED: Current = line(0, Use::Unused);

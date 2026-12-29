@@ -172,6 +172,7 @@ impl App {
             number,
             oldest,
             used,
+            files: None,
         };
         self.keys.advance(&self.own(), from, to).await.unwrap();
     }

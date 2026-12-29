@@ -166,6 +166,7 @@ impl AppRef {
         let changes = Changes {
             classes: Some(classes),
             front: FrontChange::Remove,
+            schedules: Some(Default::default()),
             ..Changes::default()
         };
         let set = Settings {
@@ -278,6 +279,7 @@ impl AppRef {
         if recreate && read.is_some() {
             return Err(DeployError::Conflict);
         }
+        self.check_encrypts(read.is_some()).await?;
         if let Some(seq) = changes.only_on
             && read.as_ref().is_none_or(|(current, _)| current.seq != seq)
         {
@@ -296,7 +298,10 @@ impl AppRef {
         let base = match &read {
             Some((current, _)) => {
                 let read = async {
-                    let manifest = self.manifest(&current.version).await?;
+                    let manifest = self.runnable_manifest(&current.version).await?;
+                    manifest.check_job_sequence(current.seq).map_err(|why| {
+                        DeployError::Corrupt(format!("{}/manifest ({why})", current.version))
+                    })?;
                     // Kept from it unless the whole set is given, so it must be
                     // readable then: a deploy never drops rules it could not read.
                     let settings = match self.settings(&current.version, &manifest).await {
@@ -731,7 +736,14 @@ impl AppRef {
                 }
             }
         }
+        let schedules = super::jobs::ScheduleSet::select(
+            changes.schedules.take(),
+            base.as_ref().map(|(_, manifest, _)| manifest),
+        );
         let mut manifest = Manifest {
+            zones: schedules.zones,
+            jobs: schedules.jobs,
+            job_continuity: BTreeMap::new(),
             assets,
             previous: None,
             classes: table,
@@ -806,6 +818,18 @@ impl AppRef {
             let lifted = super::hold::lifted(before, &set);
             uploads.extend(lifted.map(|text| (super::hold::LIFTED.to_owned(), text)));
         }
+        let sequence = next_sequence(read.as_ref().map(|(current, _)| current))?;
+        manifest.assign_job_continuity(base.as_ref().map(|(_, manifest, _)| manifest), sequence);
+        manifest
+            .check_job_sequence(sequence)
+            .map_err(DeployError::Refused)?;
+        // Recreating a deleted app changes its tombstone before the full
+        // reader check. Reject locally unsupported schedules before even
+        // proposing or recording that operation or evaluating its calendar.
+        manifest.require_support().map_err(DeployError::Refused)?;
+        manifest
+            .check_written_schedules()
+            .map_err(DeployError::Refused)?;
         let mut diff = Diff::between(base.as_ref().map(|(_, m, s)| (m, s)), (&manifest, &set));
         let replaced = (!lost_notes.is_empty())
             .then(|| read.as_ref().map(|(current, _)| current.version.clone()))
@@ -832,6 +856,9 @@ impl AppRef {
         if !unchanged && !recreate {
             self.check_readers(&manifest).await?;
             self.check_imports(&imports, &kept).await?;
+        } else if recreate && !manifest.jobs.is_empty() {
+            // Refuse form 11 before recording intent or lifting the tombstone.
+            self.check_recreated_readers(&manifest).await?;
         }
         if !unchanged && !plan(&diff) {
             return Err(DeployError::Stopped);
@@ -851,6 +878,19 @@ impl AppRef {
         // Accepted, and before it writes anything of the app: a fresh app is
         // born finalized (ADR 0043, section 3).
         self.born_finalized().await?;
+        let encrypted = match &read {
+            None => self.begin_encrypted(&version).await?,
+            Some((current, _)) => {
+                match self.ends_encrypted(current).await {
+                    Ok(None) => {}
+                    Ok(Some(why)) => eprintln!("warning: {}: {why}", self.name()),
+                    Err(e) => {
+                        eprintln!("warning: whether it still takes files in the clear: {e}");
+                    }
+                }
+                None
+            }
+        };
         let supplied = match &changes.assets {
             crate::assets::Change::Set(b) => Some(b),
             _ => None,
@@ -913,6 +953,15 @@ impl AppRef {
         } else {
             publish(None).await?
         };
+        if let Some(line) = encrypted
+            && let Err(e) = self.end_encrypted(line).await
+        {
+            eprintln!(
+                "warning: the app is deployed and encrypted, but still takes state and files in \
+                 the clear, which somebody who may write to the bucket could put there: {e}. \
+                 Deploy once more with the same flags: that ends it"
+            );
+        }
         if let Some(version) = replaced
             && let Err(e) = self.remove_replaced(&version, &done.current).await
         {
@@ -936,7 +985,7 @@ impl AppRef {
             Some(c) if unchanged => (c.version.clone(), c.seq),
             _ => (
                 wasmkeep_cluster::control::new_request_id(),
-                from.map_or(1, |c| c.seq + 1),
+                next_sequence(from)?,
             ),
         };
         if let Some(recorder) = &self.recorder {
@@ -1042,7 +1091,7 @@ impl AppRef {
             if first && self.recreated().await? != recreated {
                 return Err(DeployError::Conflict);
             }
-            let seq = read.as_ref().map_or(1, |(c, _)| c.seq + 1);
+            let seq = next_sequence(read.as_ref().map(|(current, _)| current))?;
             if let Some(marker) = marker {
                 marker.check()?;
                 marker.switching(&version, seq);
@@ -1299,15 +1348,24 @@ impl AppRef {
             .read_current()
             .await?
             .ok_or(DeployError::Nothing("nothing is deployed"))?;
-        let manifest = match self.manifest(&current.version).await {
+        let manifest = match self.runnable_manifest(&current.version).await {
             Ok(manifest) => manifest,
             Err(e) => return Err(self.or_lost(&current, e).await),
         };
+        manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
         let previous = manifest
             .previous
             .clone()
             .ok_or(DeployError::Nothing("no previous version to roll back to"))?;
-        let back = self.manifest(&previous).await?;
+        let mut back = self.manifest(&previous).await?;
+        let sequence = next_sequence(Some(&current))?;
+        back.assign_job_continuity(Some(&manifest), sequence);
+        back.check_job_sequence(sequence)
+            .map_err(DeployError::Refused)?;
+        back.check_written_schedules()
+            .map_err(DeployError::Refused)?;
         if let Some(hash) = &back.assets {
             self.read_assets_index(hash).await?;
         }
@@ -1374,6 +1432,13 @@ impl AppRef {
             newly_marked: !was.marked,
         })
     }
+}
+
+fn next_sequence(current: Option<&Current>) -> Result<u64, DeployError> {
+    current
+        .map_or(0, |current| current.seq)
+        .checked_add(1)
+        .ok_or_else(|| DeployError::Refused("deployment sequence exhausted".into()))
 }
 
 /// `read`, tried again twice: what a command reads after it switched

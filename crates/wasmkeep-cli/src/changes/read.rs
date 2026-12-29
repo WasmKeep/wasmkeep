@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::{Context as _, ensure};
 use chrono::{NaiveDate, SecondsFormat};
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 
 const GAP: &str =
@@ -85,6 +86,43 @@ async fn list(
     } else {
         base.clone()
     };
+    records(bucket, base, folder, args.cluster, range, false).await
+}
+
+/// Newest first. The inspector only needs a short window, including a
+/// little more history to identify the deployment behind later commands.
+pub async fn recent(
+    bucket: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    app: Option<(&str, &str)>,
+    at: DateTime<Utc>,
+) -> anyhow::Result<Vec<Value>> {
+    let base = root(prefix);
+    let scope = app.map_or_else(|| CLUSTER.to_owned(), |(t, a)| app_scope(t, a));
+    let folder = Path::parse(format!("{base}/{scope}"))?;
+    let start = at
+        .checked_sub_months(Months::new(13))
+        .context("invalid date")?;
+    records(
+        bucket,
+        base,
+        folder,
+        app.is_none(),
+        start.timestamp_millis()..=at.timestamp_millis(),
+        true,
+    )
+    .await
+}
+
+async fn records(
+    bucket: &Arc<dyn ObjectStore>,
+    base: Path,
+    folder: Path,
+    cluster: bool,
+    range: std::ops::RangeInclusive<i64>,
+    bounded: bool,
+) -> anyhow::Result<Vec<Value>> {
+    let mut count = 0;
     let mut keys = Vec::new();
     let mut listed = bucket.list(Some(&folder));
     while let Some(item) = listed
@@ -92,6 +130,11 @@ async fn list(
         .await
         .map_err(|_| anyhow::anyhow!("cannot list changes/. Need ListBucket"))?
     {
+        count += 1;
+        ensure!(
+            !bounded || count <= 10_000,
+            "Incomplete change list. More than 10,000 objects."
+        );
         let Some((scope, file)) = item
             .location
             .as_ref()
@@ -101,7 +144,7 @@ async fn list(
         else {
             continue;
         };
-        if (scope == CLUSTER) == args.cluster
+        if (scope == CLUSTER) == cluster
             && let Some((ms, id)) = key_parts(file)
             && range.contains(&ms)
             && let Some(name) = app_name(scope)
@@ -111,41 +154,59 @@ async fn list(
     }
     keys.sort_unstable_by(|a, b| b.cmp(a));
     let mut rows = Vec::new();
-    for (ms, id, scope, name, path) in keys {
-        let Some(intent) = get(bucket, &path).await? else {
-            continue;
-        };
-        let unreadable = |key: &Path| {
-            json!({
-                "outcome": "unreadable", "key": key.as_ref(), "request": id,
-                "time": timestamp(ms),
-            })
-        };
-        let mut row = if let Some(mut row) = parse(&intent, ms, &id, &scope) {
-            let key = Path::parse(format!("{path}.end"))?;
-            match get(bucket, &key).await? {
-                None => row["outcome"] = json!(UNANSWERED),
-                Some(end) => {
-                    let mut result = json!({});
-                    if outcome(&end, &mut result).is_none() {
-                        result = json!({"outcome":"unreadable","key":key.as_ref()});
-                    }
-                    if let (Value::Object(fields), Value::Object(extra)) = (&mut row, result) {
-                        fields.extend(extra);
+    let limit = if bounded {
+        if cluster { 10 } else { 30 }
+    } else {
+        usize::MAX
+    };
+    let cap = if bounded { 64 << 10 } else { LIMIT };
+    // Preserve order and the command's sequential reads. Bound the latency
+    // of a page with many recent changes by reading eight pairs at once.
+    let mut reads = futures_util::stream::iter(keys.into_iter().take(limit))
+        .map(|(ms, id, scope, name, path)| async move {
+            let Some(intent) = get(bucket, &path, cap).await? else {
+                ensure!(!bounded, "Change disappeared during read");
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let unreadable = |key: &Path| {
+                json!({
+                    "outcome": "unreadable", "key": key.as_ref(), "request": id,
+                    "time": timestamp(ms),
+                })
+            };
+            let mut row = if let Some(mut row) = parse(&intent, ms, &id, &scope) {
+                let key = Path::parse(format!("{path}.end"))?;
+                match get(bucket, &key, cap).await? {
+                    None => row["outcome"] = json!(UNANSWERED),
+                    Some(end) => {
+                        let mut result = json!({});
+                        if outcome(&end, &mut result).is_none() {
+                            result = json!({"outcome":"unreadable","key":key.as_ref()});
+                        }
+                        if let (Value::Object(fields), Value::Object(extra)) = (&mut row, result) {
+                            fields.extend(extra);
+                        }
                     }
                 }
-            }
-            row
-        } else {
-            unreadable(&path)
-        };
-        row["app"] = Value::String(name);
-        rows.push(row);
+                row
+            } else {
+                unreadable(&path)
+            };
+            row["app"] = Value::String(name);
+            Ok(Some(row))
+        })
+        .buffered(if bounded { 8 } else { 1 });
+    while let Some(row) = reads.try_next().await? {
+        rows.extend(row);
     }
     Ok(rows)
 }
 
-async fn get(bucket: &Arc<dyn ObjectStore>, path: &Path) -> anyhow::Result<Option<String>> {
+async fn get(
+    bucket: &Arc<dyn ObjectStore>,
+    path: &Path,
+    cap: usize,
+) -> anyhow::Result<Option<String>> {
     let failed = || anyhow::anyhow!("cannot read changes/. Need GetObject");
     let mut stream = match bucket.get(path).await {
         Err(object_store::Error::NotFound { .. }) => return Ok(None),
@@ -156,7 +217,7 @@ async fn get(bucket: &Arc<dyn ObjectStore>, path: &Path) -> anyhow::Result<Optio
     while let Some(chunk) = stream.try_next().await.map_err(|_| failed())? {
         // Empty text fails the header check. A malformed object still
         // has a key, unlike one removed while the reader was listing.
-        if bytes.len() + chunk.len() > LIMIT {
+        if bytes.len() + chunk.len() > cap {
             return Ok(Some(String::new()));
         }
         bytes.extend_from_slice(&chunk);

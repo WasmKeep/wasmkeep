@@ -1223,6 +1223,7 @@ async fn a_sweep_does_not_count_what_the_app_takes_no_more() {
         number: 0,
         oldest: 0,
         used,
+        files: None,
     };
     let sealed = line(Use::Sealed);
     keys.advance(&secrets, line(Use::Unused), sealed)
@@ -2745,4 +2746,322 @@ async fn a_start_without_its_store_leaves_no_lease_task() {
     c.witness_not_opened();
     let ended = tokio::time::timeout(Duration::from_secs(60), done.wait_for(|d| *d));
     assert!(ended.await.unwrap().is_ok());
+}
+
+/// A disk that is made to be full.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Full {
+    /// Until the room kept on it is given back.
+    ButKept,
+    /// Somebody else takes that too.
+    Quite,
+    /// As `ButKept`, and found out only when a file is synced: with this error.
+    AtTheSync(std::io::ErrorKind),
+}
+static FULL: Mutex<BTreeMap<PathBuf, Full>> = Mutex::new(BTreeMap::new());
+
+/// Whether the disk of the data directory `data` was made full.
+pub(super) fn full(data: &Path) -> Option<Full> {
+    let how = FULL.lock().unwrap().get(data).copied();
+    how.filter(|how| !matches!(how, Full::AtTheSync(_)))
+}
+
+/// What a write of the store in `root` meets.
+pub(super) fn refuses(root: &Path) -> Option<std::io::Error> {
+    let data = root.parent()?;
+    let refuses = match full(data)? {
+        Full::ButKept => data.join(reserve::FILE).exists(),
+        Full::Quite => true,
+        Full::AtTheSync(_) => false,
+    };
+    refuses.then(|| std::io::ErrorKind::StorageFull.into())
+}
+
+/// What the sync of a file of the store in `root` meets.
+pub(super) fn refuses_sync(root: &Path) -> Option<std::io::Error> {
+    let data = root.parent()?;
+    match FULL.lock().unwrap().get(data)? {
+        Full::AtTheSync(kind) if data.join(reserve::FILE).exists() => Some((*kind).into()),
+        _ => None,
+    }
+}
+
+fn fill(data: &Path, how: Option<Full>) {
+    let data = fs::canonicalize(data).unwrap();
+    let mut all = FULL.lock().unwrap();
+    match how {
+        Some(how) => all.insert(data, how),
+        None => all.remove(&data),
+    };
+}
+
+fn seal(id: StoreId, actor: &str, generation: u64) -> Message {
+    Message::Seal {
+        store: id,
+        actor: actor.into(),
+        generation,
+        head: Position::default(),
+    }
+}
+
+/// What a disk that is full does, `more` making it full in the way it is given and `less`
+/// not any more: held writes land, a tenure is sealed and gives its tail, one never seen is
+/// fenced; new writes wait for the bucket, of every app, until there is room again.
+fn full_disk(data: &Path, more: impl Fn(), less: impl Fn()) {
+    let w = Witness::open(data, "t/shop").unwrap();
+    let other = Witness::open(data, "t/blog").unwrap();
+    let id = w.id();
+    let held = Ok(Message::Held { store: id });
+    let reserve = data.join(reserve::FILE);
+    assert!(!reserve.exists(), "nothing before the first write");
+    for txid in 1..=3 {
+        assert_eq!(w.apply(held_segment(id, "counter/a", txid, 7), None), held);
+    }
+    assert_eq!(w.apply(held_segment(id, "counter/b", 1, 7), None), held);
+    assert_eq!(fs::metadata(&reserve).unwrap().len(), reserve::SIZE);
+
+    more();
+    assert_eq!(
+        w.apply(landed(id, "counter/a", 1, 2), None),
+        Ok(Message::LandedOk { store: id })
+    );
+    assert!(!reserve.exists(), "given back");
+    assert_eq!(reserve::missing(), 1);
+    for (w, actor) in [(&w, "counter/b"), (&other, "counter/x")] {
+        let txid = if actor == "counter/b" { 2 } else { 1 };
+        assert_eq!(
+            w.apply(held_segment(id, actor, txid, 7), None),
+            Ok(Message::NoRoom { store: id })
+        );
+    }
+    // One that is held already is said to be.
+    assert_eq!(w.apply(held_segment(id, "counter/a", 3, 7), None), held);
+    let Ok(Message::Tail { entries, .. }) = w.apply(seal(id, "counter/b", 1), None) else {
+        panic!("no tail")
+    };
+    assert_eq!(entries.len(), 1);
+    let never = w.apply(seal(id, "counter/never", 1), None);
+    assert!(matches!(never, Ok(Message::Tail { entries, .. }) if entries.is_empty()));
+
+    // A start on the full disk opens what is there, and counts at once what it lacks.
+    drop((w, other));
+    assert_eq!(reserve::missing(), 0);
+    let w = Witness::open(data, "t/shop").unwrap();
+    assert_eq!((w.id(), reserve::missing()), (id, 1));
+    for actor in ["counter/b", "counter/never"] {
+        assert_eq!(
+            w.apply(held_segment(id, actor, 1, 7), None),
+            Ok(Message::Failed { store: id }),
+            "{actor} is sealed"
+        );
+    }
+    assert_eq!(
+        w.apply(held_segment(id, "counter/a", 4, 7), None),
+        Ok(Message::NoRoom { store: id })
+    );
+    less();
+    assert_eq!(w.apply(held_segment(id, "counter/a", 4, 7), None), held);
+    assert_eq!(fs::metadata(&reserve).unwrap().len(), reserve::SIZE);
+    assert_eq!(reserve::missing(), 0);
+    assert_eq!(w.node.state().store.bytes(), {
+        let a = held_segment(id, "counter/a", 3, 7);
+        let Message::Append { append, .. } = a else {
+            unreachable!()
+        };
+        3 * append.bytes.len()
+    });
+}
+
+#[test]
+fn a_full_disk_still_lands_and_seals() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    full_disk(
+        data,
+        || fill(data, Some(Full::ButKept)),
+        || fill(data, None),
+    );
+}
+
+/// The same on a disk that really is full: a small one of its own, in memory, which needs no
+/// root where a user may have a namespace of its own. The test runs itself again in there.
+#[test]
+#[ignore = "by hand: it needs a user namespace, which some systems refuse"]
+fn a_disk_that_is_really_full_still_lands_and_seals() {
+    const AT: &str = "WASMKEEP_TEST_FULL_DISK";
+    if let Some(data) = std::env::var_os(AT) {
+        let data = PathBuf::from(data);
+        let filler = data.join("somebody-elses");
+        let more = || {
+            let mut file = File::create(&filler).unwrap();
+            while file.write_all(&[7; 4096]).is_ok() {}
+        };
+        return full_disk(&data, more, || fs::remove_file(&filler).unwrap());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let run = "mount -t tmpfs -o size=4m tmpfs \"$WASMKEEP_TEST_FULL_DISK\" && exec \"$0\" \
+               --ignored --exact cluster::witness::tests::a_disk_that_is_really_full_still_lands_and_seals";
+    let ran = std::process::Command::new("unshare")
+        .args(["-Urm", "sh", "-c", run])
+        .arg(std::env::current_exe().unwrap())
+        .env(AT, dir.path())
+        .status();
+    assert!(ran.unwrap().success());
+}
+
+/// On a disk that is almost full nothing is kept, and a store that holds something says so
+/// once: at its start, and not again with each write, until it had room in between.
+#[test]
+fn a_disk_with_no_room_to_keep_is_said_once() {
+    #[derive(Clone, Default)]
+    struct Said(std::sync::Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Said {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (said, dir) = (Said::default(), tempfile::tempdir().unwrap());
+    let writer = said.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let lines = || {
+        let text = String::from_utf8(said.0.lock().unwrap().clone()).unwrap();
+        text.matches("the disk is almost full").count()
+    };
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    let id = w.id();
+    let mut txid = 0;
+    let mut append = |w: &Witness| {
+        txid += 1;
+        let answer = w.apply(held_segment(id, "counter/a", txid, 7), None);
+        let held = answer == Ok(Message::Held { store: id });
+        txid -= u64::from(!held);
+        held
+    };
+    assert!(append(&w));
+    drop(w);
+    // As a store of 0.25 leaves it: segments, and no room kept.
+    fs::remove_file(dir.path().join(reserve::FILE)).unwrap();
+    for round in 1..=2 {
+        fill(dir.path(), Some(Full::ButKept));
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!((lines(), reserve::missing()), (round, 1));
+        assert!(!append(&w) && !append(&w));
+        assert_eq!(lines(), round);
+        fill(dir.path(), None);
+        assert!(append(&w));
+        assert_eq!(reserve::missing(), 0);
+        fs::remove_file(dir.path().join(reserve::FILE)).unwrap();
+        drop(w);
+    }
+    // With room again a start takes it by itself, before any write.
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    assert!(dir.path().join(reserve::FILE).exists());
+    assert_eq!((lines(), reserve::missing()), (2, 0));
+    drop(w);
+}
+
+/// Where somebody else takes the room that was given back, the call fails and nothing is
+/// lost: what was held is, no tail is said to be empty, and the store goes on by itself
+/// once there is room.
+#[test]
+fn room_that_somebody_else_takes_loses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    let id = w.id();
+    let failed = Ok(Message::Failed { store: id });
+    let first = held_segment(id, "counter/a", 1, 7);
+    w.apply(first.clone(), None).unwrap();
+    fill(dir.path(), Some(Full::Quite));
+    for _ in 0..2 {
+        assert_eq!(w.apply(landed(id, "counter/a", 1, 1), None), failed);
+        assert_eq!(w.apply(seal(id, "counter/a", 1), None), failed);
+        assert_eq!(w.apply(seal(id, "counter/never", 1), None), failed);
+    }
+    assert_eq!(w.apply(first, None), Ok(Message::Held { store: id }));
+    fill(dir.path(), None);
+    let tail = w.apply(seal(id, "counter/a", 1), None);
+    assert!(matches!(tail, Ok(Message::Tail { entries, .. }) if entries.len() == 1));
+}
+
+/// Some file systems find out at the sync that they are full: then too the room is given back
+/// and the landing written. Any other error there closes the store until the next start, as
+/// it does for every file: what is on that disk is not known any more.
+#[test]
+fn only_a_full_disk_is_forgiven_at_the_sync() {
+    use std::io::ErrorKind;
+    for (kind, goes_on) in [
+        (ErrorKind::StorageFull, true),
+        (ErrorKind::QuotaExceeded, true),
+        (ErrorKind::Other, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        for txid in 1..=2 {
+            w.apply(held_segment(id, "counter/a", txid, 7), None)
+                .unwrap();
+        }
+        fill(dir.path(), Some(Full::AtTheSync(kind)));
+        let said = w.apply(landed(id, "counter/a", 1, 1), None);
+        assert_eq!(
+            said == Ok(Message::LandedOk { store: id }),
+            goes_on,
+            "{kind}"
+        );
+        assert_eq!(dir.path().join(reserve::FILE).exists(), !goes_on);
+        fill(dir.path(), None);
+        let next = w.apply(held_segment(id, "counter/b", 1, 7), None);
+        assert_eq!(next == Ok(Message::Held { store: id }), goes_on, "{kind}");
+        drop(w);
+        // One landed and one came, or neither: every other byte is there at the next start.
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!(w.node.state().store.bytes(), 2 * 32, "{kind}");
+    }
+}
+
+/// Only the two writes spend it: not a segment, nor another error of the disk. A start takes
+/// over what is whole, and makes anew what is cut or has holes.
+#[test]
+fn the_room_is_kept_for_landings_and_seals_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let reserve = dir.path().join(reserve::FILE);
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    let id = w.id();
+    let failed = Ok(Message::Failed { store: id });
+    w.apply(held_segment(id, "counter/a", 1, 7), None).unwrap();
+    fill(dir.path(), Some(Full::ButKept));
+    assert_eq!(w.apply(held_segment(id, "counter/a", 2, 7), None), failed);
+    assert_eq!(w.apply(held_segment(id, "counter/new", 1, 7), None), failed);
+    assert!(reserve.exists());
+    fill(dir.path(), None);
+    // A folder where a seal's file is written.
+    let odd = "witness/tenures/t/shop/counter/a@0000000000000001/.pending";
+    fs::create_dir(dir.path().join(odd)).unwrap();
+    assert_eq!(w.apply(seal(id, "counter/a", 1), None), failed);
+    assert!(reserve.exists());
+    fs::remove_dir(dir.path().join(odd)).unwrap();
+    let mut before = fs::read(&reserve).unwrap();
+    drop(w);
+    let starts = [(None, true), (Some(false), false), (Some(true), false)];
+    for (n, (spoil, same)) in starts.into_iter().enumerate() {
+        if let Some(holes) = spoil {
+            let file = File::create(&reserve).unwrap();
+            file.set_len(if holes { reserve::SIZE } else { 9 }).unwrap();
+        }
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let actor = format!("counter/n{n}");
+        let held = w.apply(held_segment(id, &actor, 1, 7), None);
+        assert_eq!(held, Ok(Message::Held { store: id }));
+        let now = fs::read(&reserve).unwrap();
+        assert_eq!(now.len() as u64, reserve::SIZE);
+        assert_eq!(now == before, same, "{spoil:?}");
+        before = now;
+    }
 }

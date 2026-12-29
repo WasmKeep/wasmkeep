@@ -5,6 +5,8 @@
 //! ```text
 //! formats/<tenant>/<app>/state-keys/<n:016x>.id                # who drew key n: "<data key id>\n"
 //! formats/<tenant>/<app>/state-keys/<n:016x>.<secrets key id>  # key n, wrapped under that secrets key
+//! formats/<tenant>/<app>/state-keys/<n:016x>.first             # the version of the first deploy, that drew key n
+//! formats/<tenant>/<app>/state-keys/<n:016x>.anew              # key n was drawn as the deleted app was created again
 //! formats/<tenant>/<app>/state-keys/current                    # how the app stands ([`Current`]), or "none\n"
 //! formats/<tenant>/<app>/state-keys-retired/<secrets key id>   # that secrets key was given up; it stays for good
 //! ```
@@ -54,7 +56,7 @@ use zeroize::Zeroizing;
 use crate::sealed::{DataKey, DataKeyId, KEY_LEN};
 use crate::secret_store::{bucket_description, is_denied_delete};
 pub use wasmkeep_cluster::sealed_state::standing::Marked;
-pub use wasmkeep_cluster::sealed_state::{Current, Use};
+pub use wasmkeep_cluster::sealed_state::{Current, FilesUse, OfFiles, Use};
 
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
 
@@ -70,11 +72,11 @@ mod rights;
 pub use carry::{Adoption, Bring, Carried};
 pub use copies::Tried;
 pub use history::{History, Under};
-pub(crate) use operate::MARK_BACK_WITHIN;
 pub use operate::{
     Estimate, Finish, Finished, Left, Lost, OperateError, Operator, Rewrite, Rotated, Sealed, Wait,
     WithoutARecord,
 };
+pub(crate) use operate::{MARK_BACK_WITHIN, seen};
 pub use report::{Copy, Number, Report, Standing};
 pub use retire::{Kept, Retired, apps_with_data_keys};
 pub use rights::{Right, Rights, Unread};
@@ -106,6 +108,12 @@ const NONCE_INFO: &[u8] = b"wasmkeep-state nonce 1";
 const NONE: &[u8] = b"none\n";
 /// The reservation's suffix. No secrets key id is spelled so.
 const RESERVATION: &str = "id";
+/// The suffix of the note which version an app's first deploy, that encrypts it, publishes.
+const FIRST: &str = "first";
+/// The suffix of what [`StateKeys::is_anew`] reads. No secrets key id is spelled so.
+const ANEW: &str = "anew";
+/// What the key of its MAC is derived from a data key for, and the first field that covers.
+const ANEW_MAC: &str = "wasmkeep-state anew 1";
 /// Where the objects go that a bucket is tried with, each under a name of its
 /// own: several commands may run at once.
 const PROBES: &str = "probe/state-keys";
@@ -598,6 +606,18 @@ impl Proven for Current {
     }
 }
 
+/// What the MAC of [`ANEW`] covers.
+fn anew_of(place: &Place<'_>, number: u64, tombstone: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    push_field(&mut data, ANEW_MAC.as_bytes());
+    for field in place.fields() {
+        push_field(&mut data, field.as_bytes());
+    }
+    push_field(&mut data, object_name(number).as_bytes());
+    push_field(&mut data, tombstone.as_bytes());
+    data
+}
+
 fn mac_key(key: &DataKey) -> Result<hmac::Key, StateKeyError> {
     key.mac_key(CURRENT_MAC.as_bytes())
         .map_err(|_| StateKeyError::Cipher)
@@ -676,6 +696,50 @@ pub enum Glance {
     NoKey,
     /// How the app stands, as written.
     Stands(Current),
+}
+
+/// What a data key is drawn for, and so what the line says beside its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next<'a> {
+    /// The rest stays: what is there is still read.
+    Rotated,
+    /// The new life of the app that this tombstone deleted: nothing older is taken, neither
+    /// of its state nor of its files. `files`: as [`Self::Encrypted`] beside that.
+    Anew { tombstone: &'a str, files: bool },
+    /// The same of an app that holds nothing, which is encrypted from now on, with its files.
+    Encrypted,
+}
+
+impl Next<'_> {
+    fn line(self, number: u64, before: Option<Current>) -> Current {
+        let before = before.unwrap_or(Current {
+            number,
+            oldest: 0,
+            used: Use::Unused,
+            files: None,
+        });
+        match self {
+            Self::Rotated => Current { number, ..before },
+            Self::Anew { files: false, .. } => Current {
+                number,
+                oldest: number,
+                used: before.used,
+                files: before.files.map(|files| OfFiles {
+                    oldest: number,
+                    ..files
+                }),
+            },
+            Self::Anew { files: true, .. } | Self::Encrypted => Current {
+                number,
+                oldest: number,
+                used: before.used.max(Use::Sealed),
+                files: Some(OfFiles {
+                    used: before.files.map_or(FilesUse::Sealed, |files| files.used),
+                    oldest: number,
+                }),
+            },
+        }
+    }
 }
 
 /// How an app stands, and the data key that its line names, or why that does
@@ -774,6 +838,18 @@ impl StateKeys {
                 decode_current(&body)?.map_or(Glance::NoKey, |line| Glance::Stands(line.current))
             }
         })
+    }
+
+    /// When the line was written, by the bucket's clock (Unix ms); `None`: there is none.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(crate) async fn current_written_ms(&self) -> Result<Option<u64>, StateKeyError> {
+        match self.store.head(&self.path(CURRENT)).await {
+            Ok(meta) => Ok(u64::try_from(meta.last_modified.timestamp_millis()).ok()),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(self.failed("read")(e)),
+        }
     }
 
     /// What the record of the app's upgrade floor says of its encryption
@@ -1068,7 +1144,7 @@ impl StateKeys {
     /// Nothing that was current before is changed by a failure.
     pub async fn first(&self, keys: &[SecretsKey]) -> Result<DataKey, StateKeyError> {
         if self.current().await?.is_none() {
-            match self.draw(keys, None).await {
+            match self.draw(keys, None, Next::Rotated).await {
                 Err(StateKeyError::Moved(Some(_))) => {}
                 drawn => return drawn,
             }
@@ -1093,10 +1169,95 @@ impl StateKeys {
     /// current key stays as it was, but after a failed announcement, which
     /// says so.
     pub async fn rotate(&self, keys: &[SecretsKey], from: u64) -> Result<DataKey, StateKeyError> {
-        self.draw(keys, Some(from)).await
+        self.draw(keys, Some(from), Next::Rotated).await
     }
 
-    async fn draw(&self, keys: &[SecretsKey], from: Option<u64>) -> Result<DataKey, StateKeyError> {
+    /// [`Self::rotate`], and nothing under number `from`, or an older one, is taken any more:
+    /// for an app of which nothing is left, before its name is used again
+    /// ([`crate::apps::AppRef::recreate`]). In one write, so that no reader sees the one
+    /// without the other. `files`: its new life begins encrypted with its files, and the same
+    /// write says so: a line of that data key that does not would be as authentic, and whoever
+    /// put it back would have nodes write files in the clear.
+    ///
+    /// # Errors
+    /// Those of [`Self::rotate`].
+    pub(crate) async fn begin_anew(
+        &self,
+        keys: &[SecretsKey],
+        from: u64,
+        tombstone: &str,
+        files: bool,
+    ) -> Result<DataKey, StateKeyError> {
+        let becomes = Next::Anew { tombstone, files };
+        self.draw(keys, Some(from), becomes).await
+    }
+
+    /// Encrypts an app that holds nothing yet, its files too (ADR 0063): draws its data key, in
+    /// place of number `from` if it has one, and says so in the same write. It then takes
+    /// nothing under an older number, and still what is in the clear: a deploy that did not
+    /// ask for this may be done first, and its app lose nothing.
+    ///
+    /// # Errors
+    /// Those of [`Self::rotate`].
+    pub(crate) async fn begin_encrypted(
+        &self,
+        keys: &[SecretsKey],
+        from: Option<u64>,
+    ) -> Result<DataKey, StateKeyError> {
+        self.draw(keys, from, Next::Encrypted).await
+    }
+
+    /// Whether `key` is the data key that [`Self::begin_anew`] drew for the app that `tombstone`
+    /// deleted. It says so beside the key, before the line names it, by a MAC that takes the key:
+    /// whoever may write to the bucket can put back what is there for an earlier tombstone, and
+    /// make none for this one.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(crate) async fn is_anew(
+        &self,
+        key: &DataKey,
+        tombstone: &str,
+    ) -> Result<bool, StateKeyError> {
+        let found = self.fetch(&copy_name(key.number(), ANEW)).await?;
+        let Some(mac) = found
+            .and_then(|(body, _)| String::from_utf8(body).ok())
+            .and_then(|body| unhex(body.strip_suffix('\n')?))
+        else {
+            return Ok(false);
+        };
+        let signer = key.mac_key(ANEW_MAC.as_bytes());
+        let signer = signer.map_err(|_| StateKeyError::Cipher)?;
+        let of = anew_of(&self.place(), key.number(), tombstone);
+        Ok(hmac::verify(&signer, &of, &mac).is_ok())
+    }
+
+    /// Notes beside data key `number` which version the deploy that encrypts the app is about to
+    /// publish as its first. The last note counts.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(crate) async fn note_first(&self, number: u64, version: &str) -> Result<(), StateKeyError> {
+        let (name, body) = (copy_name(number, FIRST), format!("{version}\n"));
+        self.put(&name, body.as_bytes(), PutMode::Overwrite).await
+    }
+
+    /// Whether `version` is the one that was noted. Whoever writes to the bucket can note
+    /// another: what follows from it is only that the app takes less.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(crate) async fn is_first(&self, number: u64, version: &str) -> Result<bool, StateKeyError> {
+        let found = self.fetch(&copy_name(number, FIRST)).await?;
+        Ok(found.is_some_and(|(body, _)| body == format!("{version}\n").as_bytes()))
+    }
+
+    async fn draw(
+        &self,
+        keys: &[SecretsKey],
+        from: Option<u64>,
+        becomes: Next<'_>,
+    ) -> Result<DataKey, StateKeyError> {
         if keys.is_empty() {
             return Err(StateKeyError::NoSecretsKey);
         }
@@ -1148,12 +1309,16 @@ impl StateKeys {
             // every number under another secrets key either sees it, or is
             // seen here.
             covered(&self.list().await?, keys, current)?;
-            let next = Current {
-                number,
-                oldest: stands.map_or(0, |stands| stands.oldest),
-                used: stands.map_or(Use::Unused, |stands| stands.used),
-            };
+            let next = becomes.line(number, stands);
             let key = data_key(number, &plain);
+            if let Next::Anew { tombstone, .. } = becomes {
+                let signer = key.mac_key(ANEW_MAC.as_bytes());
+                let signer = signer.map_err(|_| StateKeyError::Cipher)?;
+                let mac = hmac::sign(&signer, &anew_of(&self.place(), number, tombstone));
+                let body = format!("{}\n", hex(mac.as_ref()));
+                self.create(&copy_name(number, ANEW), body.as_bytes())
+                    .await?;
+            }
             let next = next.sign(&key, &self.place())?;
             self.replace_current(before, version, next).await?;
             self.announce().await?;

@@ -55,6 +55,7 @@ mod deploys;
 mod disk;
 mod drain;
 mod expiry;
+pub(crate) use disk::{disk_is_low, disk_space};
 pub(crate) use expiry::DeletedRecords;
 mod held;
 mod host;
@@ -73,6 +74,7 @@ pub(crate) mod resealing;
 mod restore_wait;
 mod restores;
 mod routing;
+mod scheduler;
 mod slow_routes;
 mod socket_owners;
 mod sockets;
@@ -220,6 +222,8 @@ pub struct ActorConfig {
     pub placing: wasmkeep_cluster::placement::Asked,
     /// Public ingress rate limits for this app.
     pub limits: crate::apps::limits::Policies,
+    /// Node settings, independent of the deployed client rules.
+    pub app_limits: crate::AppLimits,
     /// `--max-unsent-age` (ADR 0034, section 3): how long a committed write
     /// of a batched actor may wait unsent behind the segment in flight
     /// before the actor stops starting events. 500 ms; kept within 100 ms
@@ -330,6 +334,7 @@ impl std::fmt::Debug for ActorConfig {
             peer_held,
             placing,
             limits,
+            app_limits,
             max_unsent_age,
             access,
             deploy_seq,
@@ -389,6 +394,7 @@ impl std::fmt::Debug for ActorConfig {
             .field("peer_held", peer_held)
             .field("placing", placing)
             .field("limits", limits)
+            .field("app_limits", app_limits)
             .field("max_unsent_age", max_unsent_age)
             .field("access", access)
             .field("deploy_seq", deploy_seq)
@@ -446,6 +452,7 @@ impl ActorConfig {
             peer_held: std::collections::BTreeSet::new(),
             placing: Default::default(),
             limits: Default::default(),
+            app_limits: Default::default(),
             max_unsent_age: DEFAULT_UNSENT_AGE,
             access: crate::access::AccessRules::default(),
             deploy_seq: 0,
@@ -501,6 +508,9 @@ impl Drop for Starting {
 }
 
 struct ServiceInner {
+    /// The isolated scheduler reads a single deploy snapshot.
+    scheduler: Option<std::sync::RwLock<Arc<scheduler::Version>>>,
+    scheduler_reconcile: Option<scheduler::Reconciler>,
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     app_labels: Arc<str>,
     usage: Arc<crate::metrics::usage::Usage>,
@@ -550,6 +560,7 @@ struct ServiceInner {
     assets: std::sync::RwLock<Arc<crate::assets::State>>,
     limits: std::sync::RwLock<crate::apps::limits::Policies>,
     rate_limiter: crate::rate_limit::Limiter,
+    app_limits: crate::AppLimits,
     /// The log lines of events this node cannot run now, one per cause a
     /// minute (#663).
     not_now_warns: Arc<crate::warn_limit::WarnLimit>,
@@ -849,6 +860,9 @@ impl ActorService {
     async fn stop_actors(&self, limit: Duration, flush: bool, code: u16, reason: &str) {
         let started = tokio::time::Instant::now();
         let deadline = started + limit;
+        if let Some(reconcile) = &self.inner.scheduler_reconcile {
+            reconcile.stopped().await;
+        }
         let resident = self.inner.mailboxes.resident();
         // Batched holds' events end at the deadline and their waits stop
         // there, so the steps count what they drop before the releases
@@ -1805,6 +1819,9 @@ impl ActorService {
         self.inner
             .shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(reconcile) = &self.inner.scheduler_reconcile {
+            reconcile.stop();
+        }
         // Requests kept for a takeover are answered now. From here the
         // node takes no actor: the gates that refuse a peer's take, a
         // placed wake-up and a claim of its own read
@@ -1926,6 +1943,7 @@ fn capacity_response() -> Response<HyperOutgoingBody> {
 
 /// Store data for an actor instance.
 pub(crate) struct ActorHost {
+    sql_queue: Option<Arc<crate::sql_queue::SqlQueue>>,
     /// The deploy sequence this instance last recorded in the database.
     checked_seq: Option<u64>,
     /// The component version this instance knows `on-init` has run for.
@@ -2078,3 +2096,6 @@ mod batched_state_tests;
 mod idle_state_tests;
 #[cfg(test)]
 mod peer_state_tests;
+
+#[cfg(test)]
+mod scheduler_tests;

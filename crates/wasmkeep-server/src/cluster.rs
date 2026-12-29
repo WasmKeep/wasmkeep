@@ -37,6 +37,7 @@ mod forwarding;
 mod handoff;
 mod hello;
 pub(crate) mod identity;
+mod job_dispatch;
 mod lease_hold;
 mod lease_removal_task;
 mod node_lease_task;
@@ -46,6 +47,7 @@ pub(crate) mod pool_claims;
 mod process;
 pub(crate) mod removing;
 pub(crate) mod sealing;
+pub(crate) use job_dispatch::{JOB_DISPATCH, JobDispatch, is_job_not_sent, job_not_sent};
 mod signing;
 mod view;
 pub(crate) mod witness;
@@ -144,7 +146,7 @@ pub(crate) const APP: &str = "x-wasmkeep-app";
 /// the request (a call, or a WebSocket's open): the signature, the
 /// sender's proof (ADR 0038), the caller and chain it vouches for, and a
 /// hand-off's upgrade mark.
-pub(crate) const HOP_PROOFS: [&str; 8] = [
+pub(crate) const HOP_PROOFS: [&str; 9] = [
     INTERNAL,
     SENDER,
     CALLER,
@@ -153,6 +155,7 @@ pub(crate) const HOP_PROOFS: [&str; 8] = [
     CHAIN,
     UPGRADE_MARK,
     PLACED,
+    JOB_DISPATCH,
 ];
 /// The app name of nodes given classes on the command line (`serve
 /// --actor`, `dev`): with their tenant, `default`, the implicit app
@@ -644,6 +647,8 @@ pub(crate) struct Cluster {
     /// Live nodes by id, with their addresses; refreshed with every
     /// listing of the heartbeats.
     peers: RwLock<HashMap<String, Peer>>,
+    #[cfg(test)]
+    scheduler_fixture_peers: Mutex<std::collections::HashSet<String>>,
     /// The process's TLS identity, trust table, clients to other nodes
     /// and listing of `nodes/` (ADR 0038, section 2).
     transport: Arc<process::Transport>,
@@ -995,6 +1000,8 @@ pub(crate) struct Peer {
     /// It has moves by load on (heartbeat line 11, `load-moves`, ADR 0057,
     /// section 10).
     pub(crate) can_load_moves: bool,
+    /// It understands scheduled attempt admission (heartbeat `jobs`).
+    pub(crate) can_run_jobs: bool,
     /// Until when (this node's clock, ms) its heartbeat may be believed:
     /// the horizon after it was written.
     pub(crate) believed_until_ms: u64,
@@ -1104,6 +1111,7 @@ impl Peer {
             instance: node.instance.clone(),
             can_place: node.can_place,
             can_load_moves: node.can_load_moves,
+            can_run_jobs: node.can_run_jobs,
             believed_until_ms: node.written_at_ms.saturating_add(horizon_ms),
             pool_claims: node.pool_claims.clone(),
             traces: node.can_trace,
@@ -1363,6 +1371,8 @@ impl Cluster {
             judged: std::sync::Mutex::default(),
             membership,
             peers: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            scheduler_fixture_peers: Mutex::default(),
             heartbeat_horizon_ms: heartbeat_horizon_ms(config.heartbeat, &config.lease),
             place: config.placement,
             rebalance: config.placement && config.rebalance,
@@ -2518,8 +2528,28 @@ impl Cluster {
         );
         *req.uri_mut() = uri.parse().map_err(|e| format!("bad address: {e}"))?;
         let secret = self.secret().await?.to_owned();
+        let dispatch = req.extensions().get::<JobDispatch>().cloned();
+        if dispatch.is_some()
+            && !self
+                .peers
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(owner)
+                .is_some_and(|p| p.can_run_jobs)
+        {
+            return Err(CallFailure::Other(wasmkeep_sdk::jobs::JOB_NOT_SENT.into()));
+        }
         let method = req.method().clone();
         let headers = req.headers_mut();
+        headers.remove(JOB_DISPATCH);
+        if let Some(dispatch) = dispatch {
+            headers.insert(
+                JOB_DISPATCH,
+                dispatch
+                    .header()
+                    .map_err(|_| wasmkeep_sdk::jobs::JOB_NOT_SENT.to_owned())?,
+            );
+        }
         headers.insert(FORWARDED, hyper::header::HeaderValue::from_static("1"));
         // Signed below with the rest (ADR 0022).
         headers.insert(APP, self.app_header()?);
@@ -2789,6 +2819,30 @@ impl Cluster {
         id != self.node_id && self.eligible_peers().iter().any(|p| p == id) && self.reaches(id)
     }
 
+    /// Add scheduler-capable node ids for isolated lifecycle fixtures.
+    /// The override is additive and simulates their scheduler advertisement.
+    /// This changes neither their live membership nor leases, and proves routing
+    /// under that simulated capability, not production scheduler readiness.
+    #[cfg(test)]
+    pub(crate) fn scheduler_peers_for_test(&self, ids: &[&str]) {
+        let ids: std::collections::HashSet<String> =
+            ids.iter().map(|id| (*id).to_owned()).collect();
+        self.scheduler_fixture_peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(ids.iter().cloned());
+        for (id, peer) in self
+            .peers
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
+            if ids.contains(id) {
+                peer.can_run_jobs = true;
+            }
+        }
+    }
+
     /// Tests: `id` in the view, a live peer of this app, `serving`, that
     /// answers take calls ([`Self::can_take`]).
     #[cfg(test)]
@@ -2801,6 +2855,7 @@ impl Cluster {
             instance: None,
             can_place: false,
             can_load_moves: false,
+            can_run_jobs: false,
             believed_until_ms: u64::MAX,
             renewed: true,
             pool_claims: std::collections::BTreeMap::new(),

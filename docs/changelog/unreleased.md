@@ -6,6 +6,20 @@
 
 ### Added
 
+- [Schedule a backup](../deploy/backup-and-restore.md#schedule-a-backup)
+  daily or every few hours. The timer checks the full copy in the archive
+  and reports the last verified time. Retention is optional.
+
+- Operators can [limit each app](../deploy/several-apps.md) on a node.
+  Set its request rate and burst, guest and SQLite CPU per event, and the
+  number of SQLite calls at once. Metrics show limits, refusals and waits.
+
+- **[Scheduled jobs](../scheduled-jobs.md)** call an internal actor on a cron
+  schedule, with saved retries and run IDs for deduplication. `app jobs` lists,
+  inspects, pauses, resumes and starts runs. Jobs require a versioned app,
+  upgrade floor 0.26 and support on every live node; local `wasmkeep dev` does
+  not run them. Examples cover Rust, TypeScript, Go, Python, C and Zig.
+
 - Nodes and commands [prefer fast bucket connections](../deploy/buckets.md#connection-choice)
   and close idle ones that stay slow. Busy lanes never hold up a request.
   Set `WASMKEEP_BUCKET_PREFER_FAST=0`
@@ -27,8 +41,18 @@
   and [when a proxy is less work](../deploy/https.md#https-without-a-proxy).
 
 - A node says how far its **clock is off** from the other nodes', and warns from 1 s on. `cluster
-  status` and `wasmkeep_clock_offset_milliseconds` show it. Nothing else changes: it is for
-  you to set the clock ([details](../protocols/leases.md#a-clock-that-is-off)).
+  status` and `wasmkeep_clock_offset_milliseconds` show it, and the alert `WasmKeepClockOff` tells you
+  after five minutes. Nothing else changes: it is for you to set the clock
+  ([details](../protocols/leases.md#a-clock-that-is-off)).
+
+- **An app can be encrypted in the bucket from its first deploy on, with its files:**
+  `wasmkeep deploy --encrypt --secrets-key FILE --key-is-backed-up COPY`, or `encrypt = true` in the
+  project file, on the first deploy or with `--recreate`. What its actors store and what it writes
+  as files is then encrypted before it leaves a node, in the bucket and so in your backups, and it
+  takes nothing in the clear. The app's code does not change. Every download goes through a node,
+  and a file that is written again gets another `etag` each time, also with the same content. For
+  good, and only for an app that begins so: the files of one that is there cannot be encrypted yet.
+  [How, and what it costs](../deploy/encrypting-an-app.md#a-new-app-with-its-files).
 
 ### Changed
 
@@ -47,15 +71,51 @@
 
 ### Fixed
 
+- A node whose **disk is full** can now free what it holds for other nodes, and hand over the
+  writes of a node that died. Both had to write a few bytes first, so actors with `writes = "peer-held"`
+  could stay down until somebody made room (#1154). The node keeps 4 MiB for this, and
+  `wasmkeep_witness_reserve_missing` says when they are used ([details](../protocols/witnesses.md#a-full-disk)).
+  **A node on an almost full disk now holds no new writes for others,** where one of 0.25 did until the
+  disk was full. Those writes wait for the bucket. The node logs it once.
+
 - A **stop within 40 s after a start** was never complete, on a bucket that honours `If-Match`
   on a delete, so the next start waited about 15 s. A delete that the bucket refused counted as one
   that may still land, and each start of 0.21.0 and later sends one to find out what the bucket
   honours.
 
+- Successfully loaded compiled components refresh their cache timestamp,
+  so unchanged components reused by deployments are not always the first
+  evicted when the cache reaches its size or entry limit (#1122).
+
+- Lease reads that cross a fence write are distinguished from older bucket
+  copies in logs and monitoring guidance, without changing lease decisions
+  or aggregate read counters (#1136).
+
+- A failed command-marker read preserves pending operator-command retries,
+  so the next successful read can retry even when the marker is unchanged.
+
+- A node still checking its app during startup leaves `map check` requests
+  available for a ready node, or for retry within the command's time limit,
+  instead of claiming them and immediately reporting "not checked" (#1134).
+
+- `state give-up-sealing` bounds each attempt to restore the encryption marker
+  when sealing finishes concurrently. A silent bucket now leads to an explicit
+  warning that the marker may be off, even with the bucket client's timeout
+  disabled, rather than leaving the command stuck (#1142).
+
+- `app usage` no longer warns just because the latest run has not ended.
+  In the current reporting period it warns once samples are more than two
+  sampling intervals overdue. Unfinished earlier runs and past periods remain
+  visible, as do gaps while peers were writing.
+
 - A sharded-map repair waits for a restored target to resolve its closed range
   before finishing. If the target cannot answer in time, the repair asks to be
   continued with the map held; its final report includes any older rows that
   block the incoming copy.
+
+- A file that a guest was writing in parts when its node crashed stayed on that node's disk, if
+  the app moved away and did not start there again. Any start on that data directory
+  removes it now. While it is written, only the node's own user can read it.
 
 - The guide for [three nodes behind one DNS name with Caddy](../deploy/front-door.md#dns-round-robin-with-caddy)
   said that each node gets a certificate of its own. That can fail, at the first one or weeks later at the
@@ -68,3 +128,12 @@
 - A node whose **clock was set back** while the bucket did not answer kept its actors for
   longer than its lease allowed, and another node could take them meanwhile. Its lease now
   also ends by a clock that nobody can set.
+
+- **An app whose state was encrypted, deleted and created again under the same name, still
+  opened the old app's state** if somebody with write access to the bucket had kept a copy and put
+  it back. Our record of the encryption said that it does not. `deploy --recreate` now gives such an
+  app a new data key and takes nothing under an older one. For that it needs the
+  secrets key: `wasmkeep deploy --recreate --secrets-key FILE`. Without it, it refuses and
+  changes nothing. Use the command of 0.26 for it: an older one still creates the app without a
+  new data key. Did you do this with 0.22 to 0.25?
+  [Two commands close it](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again).

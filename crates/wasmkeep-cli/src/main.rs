@@ -14,6 +14,7 @@ use wasmkeep_cli::backup;
 use wasmkeep_cli::changes::{Operation, Recording};
 use wasmkeep_cli::{open_bucket_unchecked, parse_app, parse_bucket};
 mod actor_cmd;
+mod app_operator;
 mod assets;
 mod build_cmd;
 mod cluster_cmd;
@@ -23,6 +24,8 @@ mod dev;
 mod dev_project;
 mod diagnose;
 mod edge;
+mod jobs_cmd;
+mod logs;
 mod map_cmd;
 mod map_operator;
 mod needs;
@@ -82,6 +85,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Read one app's system journal on this machine or across SSH hosts.
+    Logs(logs::Args),
     /// Open a local, read-only bucket inspector.
     Inspect(inspect::Args),
     /// Collect unused static assets and expired versions from an app's bucket.
@@ -203,6 +208,10 @@ fn assets_collect_in(
 
 #[derive(Debug, Subcommand)]
 enum AppCommand {
+    /// Inspect or control scheduled jobs through the app bucket.
+    #[command(subcommand)]
+    Jobs(jobs_cmd::JobsCommand),
+
     /// Sum saved usage by app for a UTC day or month (default this month).
     Usage(app_usage::Args),
     /// Read operator changes, newest first. Older commands leave gaps.
@@ -816,16 +825,26 @@ fn main() -> anyhow::Result<()> {
     wasmkeep_server::note_panics();
     // All commands reserve stdout for their output (including JSON).
     // Logs go to stderr, with plain text when it is a file or a pipe.
-    tracing_subscriber::fmt()
+    let builder = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_ansi(log_colours(
-            std::io::IsTerminal::is_terminal(&std::io::stderr()),
-            std::env::var_os("NO_COLOR"),
-        ))
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+        );
+    if let Command::Serve(args) = &cli.command
+        && matches!(args.log_format, logs::Format::Json)
+    {
+        builder
+            .with_ansi(false)
+            .event_format(logs::Json(args.node_id.clone()))
+            .init();
+    } else {
+        builder
+            .with_ansi(log_colours(
+                std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                std::env::var_os("NO_COLOR"),
+            ))
+            .init();
+    }
 
     if cfg!(all(target_os = "linux", target_env = "gnu")) && !arena_configured {
         anyhow::bail!("glibc rejected --malloc-arena-max {}", cli.malloc_arena_max);
@@ -834,7 +853,17 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Inspect(args) => inspect::run(args),
         Command::Assets(AssetsCommand::Collect(args)) => args.record.report(assets_collect(&args)),
-        Command::Serve(args) => serve(*args),
+        Command::Logs(args) => logs::run(args),
+        Command::Serve(args) => {
+            let json = matches!(args.log_format, logs::Format::Json);
+            match serve(*args) {
+                Err(error) if json => {
+                    tracing::error!("{error:#}");
+                    std::process::exit(1);
+                }
+                result => result,
+            }
+        }
         Command::TestKit(args) => test_kit_cmd::run(args),
         Command::TestKitNode(args) => serve_for_the_test_kit(*args),
         Command::Deploy(args) => {
@@ -902,6 +931,7 @@ fn main() -> anyhow::Result<()> {
         Command::App(AppCommand::Delete(args)) => args.record.report(app_delete::run(&args)),
         Command::App(AppCommand::Format(args)) => args.record.report(app_format_cmd::run(&args)),
         Command::Map(command) => map_cmd::run(&command),
+        Command::App(AppCommand::Jobs(command)) => jobs_cmd::run(&command),
         Command::Secrets(command) => secrets_cmd::run(command),
         Command::State(command) => state_cmd::run(command),
         Command::Dev(args) => dev(args),

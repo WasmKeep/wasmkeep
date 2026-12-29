@@ -172,6 +172,12 @@ pub(crate) struct SealArgs {
     /// while the history holds a plain object.
     #[arg(long, requires = "oldest")]
     sealed_only: bool,
+    /// Say that the lost object said that the app's files are encrypted, and the oldest data key
+    /// number that one may be under: 0, or for an app that was created again with `deploy
+    /// --recreate` the number that was drawn then. No rotation raises it, so too high a number gives
+    /// up files that are the app's own. Required if one is there encrypted and no live node says it.
+    #[arg(long, value_name = "NUMBER", requires = "oldest")]
+    files_oldest: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -229,7 +235,7 @@ pub(crate) struct GiveUpArgs {
     yes: bool,
 }
 
-fn load_keys(paths: &[PathBuf]) -> anyhow::Result<Vec<SecretsKey>> {
+pub(crate) fn load_keys(paths: &[PathBuf]) -> anyhow::Result<Vec<SecretsKey>> {
     let mut keys: Vec<SecretsKey> = Vec::new();
     for path in paths {
         let key = SecretsKey::load(path)?;
@@ -430,6 +436,7 @@ fn rewrite(
         oldest,
         give_up_older: args.give_up_older_objects,
         sealed_only: args.sealed_only,
+        files: args.files_oldest,
     };
     plan.check(lost)?;
     let line =
@@ -690,7 +697,7 @@ fn finished((tenant, app): &(String, String), what: Finish, done: &Finished) -> 
 /// The copy of the secrets key that `--key-is-backed-up` names, and what to say of it:
 /// refused without one, and unless that is another file than those given that holds one of
 /// their keys. `paths` are the files of `keys`.
-fn key_is_backed_up(
+pub(crate) fn key_is_backed_up(
     keys: &[SecretsKey],
     paths: &[PathBuf],
     copy: Option<&Path>,
@@ -875,6 +882,7 @@ mod tests {
                 number: 2,
                 oldest: 2,
                 used: Use::Sealed,
+                files: None,
             },
             already,
             history: History {

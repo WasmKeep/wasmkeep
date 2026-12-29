@@ -91,7 +91,7 @@ def change(path, old, new):
 
 
 class TenuresCheck(unittest.TestCase):
-    def judged(self, *changes, remove=None):
+    def judged(self, *changes, remove=None, soon=0):
         """(gates failed, conditions not met) of the cell after these changes."""
         with tempfile.TemporaryDirectory() as folder:
             run = pathlib.Path(folder)
@@ -101,7 +101,7 @@ class TenuresCheck(unittest.TestCase):
             if remove:
                 (run / remove).unlink()
             with contextlib.redirect_stdout(io.StringIO()):
-                verdict = tenures_check.judge(run, 300, 1, 1)
+                verdict = tenures_check.judge(run, 300, 1, 1, soon)
             return verdict.failed, verdict.void
 
     def test_the_contract_kept_passes(self):
@@ -171,6 +171,21 @@ class TenuresCheck(unittest.TestCase):
         self.assertEqual((failed, void), (["no lease taken before the one before it ran out"], ["complete stops"]))
         _, void = self.judged(("leases.jsonl", f'"before_ms": {KILL * 1000 + 15000}', f'"before_ms": {KILL * 1000 + 9000}'))
         self.assertEqual(void, ["the leases were read all the time"])
+
+    def test_a_stop_soon_after_a_start_has_to_be_complete(self):
+        first = json.dumps({"at_ms": KILL * 1000, "what": "begin", "action": "kill a"})
+        young = ("actions.jsonl", first, json.dumps({"at_ms": (KILL - 25) * 1000, "what": "start", "node": "b"}) + "\n" + first)
+        old = (young[0], first, young[2].replace(str(KILL - 25), str(KILL - 65)))
+        self.assertEqual(self.judged(young, soon=1), ([], []))
+        self.assertEqual(self.judged(old, soon=1), ([], ["complete stops soon after a start"]))
+        stop = json.dumps(lease("b", "released", "bbbb", KILL * 1000 + 3000, KILL * 1000 + 5000, True))
+        cut = ("leases.jsonl", stop, stop.replace("true", "false"))
+        self.assertIn("a stop soon after a start is complete", self.judged(young, cut, soon=1)[0])
+        # What the bucket did not answer may still land: such a stop has to say so.
+        said = ("node-b.log", "wait_ms=0", f"wait_ms=0\n{iso(KILL)} WARN app=kill/main a request got no answer")
+        failed, void = self.judged(young, cut, said, soon=1)
+        self.assertNotIn("a stop soon after a start is complete", failed)
+        self.assertIn("complete stops soon after a start", void)
 
     def test_a_ready_node_that_refuses_a_call(self):
         failed, void = self.judged(("calls.jsonl", "200:2", "err:503 signature made before this node started"))

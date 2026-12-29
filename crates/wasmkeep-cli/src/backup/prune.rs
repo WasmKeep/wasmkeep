@@ -46,6 +46,24 @@ pub(super) async fn execute(
     keep: usize,
     now: u128,
 ) -> anyhow::Result<()> {
+    prune(store, prefix, Keep::Runs(keep), now).await
+}
+
+enum Keep<'a> {
+    Runs(usize),
+    Days { days: u32, verified: &'a str },
+}
+
+pub(super) async fn scheduled(
+    store: &Store,
+    prefix: &str,
+    days: u32,
+    verified: &str,
+) -> anyhow::Result<()> {
+    prune(store, prefix, Keep::Days { days, verified }, now_ms()?).await
+}
+
+async fn prune(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyhow::Result<()> {
     let lock = key(prefix, "prune-lock");
     let (version, nonce) = restore::acquire_lock(store, &lock, &json!({"operation":"prune"}))
         .await
@@ -62,6 +80,15 @@ pub(super) async fn execute(
             false,
         )
         .await?;
+        // Compare bucket timestamps with the bucket clock. A runner whose
+        // clock jumped ahead must not age out recent runs.
+        let now = match keep {
+            Keep::Runs(_) => now,
+            Keep::Days { .. } => {
+                let marker = Key::parse(key(prefix, &format!("prunes/{nonce}")))?;
+                u128::try_from(store.head(&marker).await?.last_modified.timestamp_millis())?
+            }
+        };
         collect(store, prefix, keep, now).await?;
         Ok(())
     }
@@ -105,7 +132,7 @@ pub(super) async fn execute(
     Ok(())
 }
 
-async fn collect(store: &Store, prefix: &str, keep: usize, now: u128) -> anyhow::Result<()> {
+async fn collect(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyhow::Result<()> {
     let root = format!("{}/", key(prefix, "runs"));
     let listed = list_bounded(store, &root).await?;
     let mut runs = BTreeSet::new();
@@ -144,7 +171,29 @@ async fn collect(store: &Store, prefix: &str, keep: usize, now: u128) -> anyhow:
             }
         }
     }
-    protected.extend(complete.iter().rev().take(keep).cloned());
+    match keep {
+        Keep::Runs(n) => protected.extend(complete.iter().rev().take(n).cloned()),
+        Keep::Days { days, verified } => {
+            ensure!(complete.contains(verified), "verified run is missing");
+            protected.insert(verified.to_owned());
+            for id in &runs {
+                let started = listed
+                    .get(&format!("{id}/started"))
+                    .context("missing run start")?;
+                let stamp = u128::try_from(started.last_modified.timestamp_millis())?;
+                if now.saturating_sub(stamp) <= u128::from(days) * DAY_MS || !complete.contains(id)
+                {
+                    protected.insert(id.clone());
+                } else if !protected.contains(id) {
+                    // Only manual prune may remove a partial run.
+                    let run = load(store, prefix, id).await?;
+                    if !array(&run.complete, "failed")?.is_empty() {
+                        protected.insert(id.clone());
+                    }
+                }
+            }
+        }
+    }
     // A missing protected run may be a failed pin handshake. Its remaining
     // fragments are retained conservatively; it is never made restorable.
     let mut hashes = BTreeSet::new();

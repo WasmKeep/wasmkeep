@@ -475,3 +475,20 @@ fn a_failure_under_the_classes_before_a_deploy_does_not_wait_its_pause() {
     timer.apply(Cmd::BackOff(addr(), 300_000, 2), 0);
     assert_eq!(timer.by_address[&addr()].wake, Some(300_000));
 }
+
+#[test]
+fn a_scheduler_behind_the_deploy_fence_keeps_the_hint_until_catchup() {
+    let address = ActorAddress::new("t", "_jobs", "daily").unwrap();
+    let mut timer = Timer::default();
+    timer.apply(Cmd::AfterDeploy(address.clone(), 50, 1), 100);
+    timer.apply(Cmd::Sweep(address.clone(), 50, 0), 1000);
+    // A secrets refresh announces the same deploy again.
+    timer.apply(Cmd::Deployed(1), 1000);
+    assert!(timer.pop_due(500_000).is_none());
+    assert_eq!(timer.by_address[&address].wake, Some(50));
+    timer.apply(Cmd::Deployed(2), 500_000);
+    assert_eq!(timer.pop_due(500_000).unwrap().1.hint, 50);
+    // The deploy can also win the race with the failed delivery.
+    timer.apply(Cmd::AfterDeploy(address, 50, 1), 500_000);
+    assert_eq!(timer.pop_due(500_000).unwrap().1.hint, 50);
+}

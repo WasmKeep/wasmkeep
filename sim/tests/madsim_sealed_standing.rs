@@ -294,6 +294,7 @@ fn tells(answer: &Answer<&'static str>) -> bool {
 const NODE: Node = Node {
     asks: true,
     serves: true,
+    serves_files: true,
     stale_ms: STALE,
 };
 
@@ -802,6 +803,7 @@ impl World {
                 number: 0,
                 oldest: 0,
                 used: Use::Unused,
+                files: None,
             },
             Some(line) if line.used == Use::Unused => {
                 if !ready {
@@ -851,6 +853,7 @@ impl World {
                 number: self.rng.below(3),
                 oldest: 0,
                 used: Use::Sealed,
+                files: None,
             }),
             _ => Shown::True,
         };

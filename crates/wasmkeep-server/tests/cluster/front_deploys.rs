@@ -40,6 +40,16 @@ pub(super) async fn front_app_node(
     store: &Arc<dyn ObjectStore>,
     secrets: Option<&SecretsKey>,
 ) -> Node {
+    configured_node(id, data, store, secrets, None).await
+}
+
+pub(super) async fn configured_node(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    secrets: Option<&SecretsKey>,
+    burst: Option<usize>,
+) -> Node {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let runtime = Runtime::new(&RuntimeConfig {
@@ -72,6 +82,10 @@ pub(super) async fn front_app_node(
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);
     cluster.app = "default/shop".into();
+    if let Some(burst) = burst {
+        config.app_limits.set_request_rate(1, burst).unwrap();
+        cluster.cluster_plaintext = wasmkeep_server::ClusterPlaintext::Refuse;
+    }
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
     let cluster_addr = listening_on(&cluster_port);

@@ -169,6 +169,15 @@ async fn http_authentication_covers_page_api_and_assets() {
                 .await
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK);
+            let refused = client
+                .post(format!("{base}/api"))
+                .bearer_auth(secret)
+                .header("Content-Type", "application/json")
+                .body(r#"{"op":"drain","node":"a","class":"room","actor":"one"}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
             server.abort();
         })
         .await;
@@ -210,8 +219,20 @@ async fn bucket_listing_pages_are_scoped_to_app_and_class() {
         .await
         .unwrap()
     };
+    state
+        .store
+        .put(
+            &Key::from("state/t/a/actors/_jobs/nightly/wal/1-1-0.ltx"),
+            Bytes::new().into(),
+        )
+        .await
+        .unwrap();
     let classes = call(json!({"op":"classes"})).await;
-    assert_eq!(classes["items"], json!(["room"]));
+    assert_eq!(classes["items"], json!(["_jobs", "room"]));
+    assert_eq!(
+        call(json!({"op":"actors","class":"_jobs"})).await["items"],
+        json!(["nightly"])
+    );
     let first = call(json!({"op":"actors","class":"room"})).await;
     let second = call(json!({"op":"actors","class":"room","after":first["next"]})).await;
     let third = call(json!({"op":"actors","class":"room","after":second["next"]})).await;
@@ -246,16 +267,18 @@ async fn sql_and_history_use_verified_bucket_replay() {
             generation: 1,
             txid: 1,
         });
-    store
-        .put(
-            &Key::from(format!(
-                "{}/{snapshot_key}",
-                root.bucket_key(Family::History, "room/a%25%20b")
-            )),
-            snapshot.into(),
-        )
-        .await
-        .unwrap();
+    for address in ["room/a%25%20b", "_jobs/nightly"] {
+        store
+            .put(
+                &Key::from(format!(
+                    "{}/{snapshot_key}",
+                    root.bucket_key(Family::History, address)
+                )),
+                snapshot.clone().into(),
+            )
+            .await
+            .unwrap();
+    }
     let state = State {
         store,
         prefix: "prefix".into(),
@@ -276,6 +299,15 @@ async fn sql_and_history_use_verified_bucket_replay() {
         )
         .await
     };
+    let job = call(json!({"op":"history","class":"_jobs","actor":"nightly"}))
+        .await
+        .unwrap();
+    assert_eq!(job["head"]["txid"], 1);
+    let rows =
+        call(json!({"op":"sql","class":"_jobs","actor":"nightly","sql":"SELECT n FROM items"}))
+            .await
+            .unwrap();
+    assert_eq!(rows["rows"], json!([["42"]]));
     let actors = call(json!({"op":"actors","class":"room"})).await.unwrap();
     assert_eq!(actors["items"], json!(["a%25%20b"]));
     let history = call(json!({"op":"history","class":"room","actor":"a%25%20b"}))
@@ -628,6 +660,8 @@ async fn a_sealed_app_is_queried_with_its_key_alone() {
         let permit = state.work.clone().acquire_owned().await.unwrap();
         api(state, asked, permit).await
     };
+    let overview = ask(&state, "status").await.unwrap();
+    assert_eq!(overview["apps"][0]["encryption"], "Encrypted");
     for given in [vec![], vec![other]] {
         state.keys = given;
         let e = ask(&state, "sql").await.unwrap_err().to_string();
@@ -647,4 +681,154 @@ async fn a_sealed_app_is_queried_with_its_key_alone() {
     state.store.put(&at, body.into()).await.unwrap();
     let e = ask(&state, "sql").await.unwrap_err().to_string();
     assert!(e.contains("corrupt history") && e.contains(&object), "{e}");
+}
+
+#[tokio::test]
+async fn overview_pairs_deploy_and_bounds_history() {
+    use object_store::ObjectStoreExt;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let state = State {
+        store: wasmkeep_cli::verify::read_only(store.clone()),
+        prefix: "p".into(),
+        bucket: "memory".into(),
+        app: ("acme".into(), "shop".into()),
+        keys: Vec::new(),
+        token: Token::new().unwrap(),
+        bootstrap: std::sync::Mutex::new(None),
+        address: "127.0.0.1:1".parse().unwrap(),
+        work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
+    };
+    let put = async |key: &str, body: String| {
+        store
+            .put(&Key::from(format!("p/{key}")), body.into())
+            .await
+            .unwrap();
+    };
+    let now = crate::status::now_ms();
+    for (id, age, process) in [("a", 0, "one"), ("b", 47000, "two"), ("c", 0, "one")] {
+        let heartbeat = format!(
+            "wasmkeep-node 3\nlive beef\n{}\n{id}\nhttp://{id}\n0.26.0\nacme/shop\n\n\nserving\n\n\
+             take multi-app process={process}\n",
+            now - age
+        );
+        put(&format!("nodes/{id}"), heartbeat).await;
+    }
+    put("apps/acme/shop/current", "v1 1 3\n".into()).await;
+    put(
+        "apps/acme/shop/v1/manifest",
+        include_str!("../../../../scripts/mixed-version/manifest-11-tzif1").into(),
+    )
+    .await;
+    for i in 0..12 {
+        let ms = now - 100 + i;
+        let id = format!("{i:016x}");
+        let key = format!("changes/acme/shop/{ms:020}-{id}");
+        let (who, outcome) = if i == 10 {
+            ("mia", "ok")
+        } else {
+            ("lee", "failed")
+        };
+        let intent = format!(
+            "wasmkeep-change 1\ntime {ms}\nrequest {id}\napp acme/shop\noperator {who}\n\
+             machine local\ncli 0.26\nsource flag\noperation deploy\nversion_to v1\nsequence_to 1\n"
+        );
+        put(&key, intent).await;
+        put(
+            &format!("{key}.end"),
+            format!("wasmkeep-change 1\ntime {ms}\noutcome {outcome}\n"),
+        )
+        .await;
+    }
+    let read = async || {
+        api(
+            &state,
+            json!({"op":"status"}),
+            state.work.clone().acquire_owned().await.unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+    let report = read().await;
+    assert_eq!(report["summary"]["live"], 2);
+    assert_eq!(report["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(report["cards"][0]["nodes"][0]["condition"], "Silent");
+    let app = &report["apps"][0];
+    assert_eq!(app["changes"].as_array().unwrap().len(), 10);
+    assert_eq!(app["changes"][0]["outcome"], "failed");
+    assert_eq!(app["deployment"]["operator"], "mia");
+    assert_eq!(app["jobs"][0]["name"], "nightly");
+    assert!(app["jobs"][0]["error"].is_string());
+    assert_eq!(app["encryption"], "Plain");
+    assert!(app["usage"]["requests"].is_null());
+    let day = chrono::DateTime::from_timestamp_millis(now as i64)
+        .unwrap()
+        .date_naive();
+    let start = day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    let mut usage =
+        format!("wasmkeep-usage 1\nstart {start}\ninterval 300\nclosed 1\nsample {start}\n");
+    for field in wasmkeep_server::metrics::USAGE_FIELDS {
+        usage.push_str(&format!("{field} 17\n"));
+    }
+    put(&format!("usage/acme/shop/{day}/a-{:032x}", 1), usage).await;
+    put(
+        &format!("usage/acme/shop/{day}/b-{:032x}", 2),
+        "broken".into(),
+    )
+    .await;
+    scheduler(&store).await;
+    let after = read().await;
+    let app = &after["apps"][0];
+    assert_eq!(app["usage"]["requests"], "17");
+    assert_eq!(app["usage"]["partial"], true);
+    assert_eq!(app["jobs"][0]["saved"]["status"], "204");
+    assert_eq!(app["jobs"][0]["saved"]["next"], "1798531200000");
+    put("apps/acme/shop/current", "v1 2 3\n".into()).await;
+    let next = read().await;
+    assert!(next["apps"][0]["deployment"].is_null());
+    assert!(next["apps"][0]["jobs"][0]["saved"].is_null());
+}
+
+async fn scheduler(store: &Arc<dyn ObjectStore>) {
+    use object_store::ObjectStoreExt;
+    use wasmkeep_server::apps::{Manifest, jobs};
+    use wasmkeep_storage::{SqlValue, StateDir, Storage, StorageConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(
+        StorageConfig::new(dir.path()),
+        StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "acme".into(),
+        },
+    );
+    let mut db = storage.open("_jobs", "nightly").unwrap();
+    let m = Manifest::decode(include_bytes!(
+        "../../../../scripts/mixed-version/manifest-11-tzif1"
+    ))
+    .unwrap();
+    let digest = jobs::definition_digest(Some((1, &m.jobs["nightly"], &m.zones["Etc/GMT+5"])));
+    db.exec(
+        "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT,
+        encoding INTEGER, digest BLOB, paused INTEGER, next_ms INTEGER, last_kind TEXT,
+        last_status INTEGER, last_finished_ms INTEGER, last_failed INTEGER)",
+        &[],
+    )
+    .unwrap();
+    db.exec("INSERT INTO scheduler VALUES(1,1,'shop','1',?,?,0,1798531200000,'success',204,1798502400123,0)",
+        &[SqlValue::Integer(jobs::DIGEST_ENCODING),SqlValue::Blob(digest)]).unwrap();
+    db.start_capture().unwrap();
+    let snapshot = db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    let key =
+        wasmkeep_cluster::replication::snapshot_key(wasmkeep_cluster::replication::SegmentId {
+            generation: 1,
+            txid: 1,
+        });
+    store
+        .put(
+            &Key::from(format!("p/state/acme/shop/actors/_jobs/nightly/{key}")),
+            snapshot.into(),
+        )
+        .await
+        .unwrap();
 }

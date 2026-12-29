@@ -64,6 +64,11 @@ then. Any other change, a single line of code or a hand edit beside the
 bump, gets the rule above. The push still runs the commit's full suite;
 nothing waits for it.
 
+Refreshing the checked-in scheduler component also changes its binary and
+provenance. Such a release is deliberately outside the version-only shortcut:
+it waits for its own full suite, including the artifact reproducibility check.
+The shortcut is not extended to trust generated binary changes.
+
 A test that needs a component built before, a server or a program passes
 without it, and says so to CI: `full suite` fails when a test did all of its
 work in no job (`scripts/check-skips.py`). `scripts/skips.txt` holds the
@@ -90,6 +95,11 @@ latest attempt.
 
 `scripts/release.sh` needs `git`, `gh` (logged in), Python 3.11
 or later, `cargo` (for `prepare`), `jq`, `curl`, `sha256sum` and `npm` (for `verify`).
+Preparing a branch with the embedded scheduler also needs the pinned Rust target
+and `wasm-tools` documented in
+[the component build instructions](../crates/wasmkeep-server/components/scheduler/README.md).
+`WASM_TOOLS` may point to an isolated installation; no global tool replacement
+is needed.
 Install cosign 3 on your `PATH` before running `tag`, `verify` or
 `scripts/mixed-version.sh`. All three verify the signature on `SHA256SUMS`.
 The release script refuses a working tree with
@@ -116,7 +126,9 @@ and goes on from there.
    something not built (`STATE_SEALING_RELEASE`). It
    fails if a lockfile changed anywhere but in WasmKeep's own package
    versions (a dependency that drifted is fixed on `main` first), runs
-   `scripts/check-versions.py`, commits `release: X.Y.Z` and opens the pull
+   `scripts/build-scheduler.py refresh` and its input check when the branch
+   contains the embedded scheduler, then `scripts/check-versions.py`, commits
+   `release: X.Y.Z` and opens the pull
    request titled exactly `release: X.Y.Z`. That title is the convention
    the CI concurrency group and `release.sh tag` rely on: never reuse it
    for another change.

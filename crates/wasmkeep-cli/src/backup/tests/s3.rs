@@ -35,12 +35,14 @@ struct Log {
     now: usize,
     /// The next deletion is answered 503.
     slow_delete: bool,
+    ages: HashMap<String, i64>,
     /// The next PUT under this prefix takes 3 s.
     slow_put: Option<String>,
     /// Every PUT under this prefix waits to be let go.
     hold: Option<String>,
     /// The same, but each has landed: its answer waits.
     hold_answers: Option<String>,
+    hold_suffix: Option<String>,
     /// How many wait, and how many times those that did were let go.
     held: usize,
     let_go: u64,
@@ -81,6 +83,7 @@ pub struct S3 {
     /// What the bucket holds, without the server.
     pub store: Arc<dyn ObjectStore>,
     log: Mutex<Log>,
+    prune_account: std::sync::OnceLock<(String, String)>,
     said: std::sync::OnceLock<fn(&str) -> Option<String>>,
 }
 
@@ -112,6 +115,7 @@ impl S3 {
             version: Mutex::default(),
             store: Arc::new(object_store::memory::InMemory::new()),
             log: Mutex::default(),
+            prune_account: Default::default(),
             said: std::sync::OnceLock::new(),
         });
         for (listener, late) in [(listener, false), (late, true)] {
@@ -241,6 +245,12 @@ impl S3 {
     pub fn hold_answers(&self, prefix: Option<&str>) {
         let mut log = self.log.lock().unwrap();
         log.hold_answers = prefix.map(str::to_owned);
+        log.held = 0;
+    }
+    /// Hold an answer after a write to a run whose ID is not known in advance.
+    pub fn hold_suffix(&self, suffix: Option<&str>) {
+        let mut log = self.log.lock().unwrap();
+        log.hold_suffix = suffix.map(str::to_owned);
         log.held = 0;
     }
     /// Holds every PUT under `prefix` from now on: [`Self::held`],
@@ -392,7 +402,13 @@ impl S3 {
     async fn landed_and_waits(&self, method: &str, key: Option<&str>) {
         let names = |log: &Log| {
             let hold = log.hold_answers.as_ref().zip(key);
-            method == "PUT" && hold.is_some_and(|(prefix, key)| key.starts_with(prefix))
+            method == "PUT"
+                && (hold.is_some_and(|(prefix, key)| key.starts_with(prefix))
+                    || log
+                        .hold_suffix
+                        .as_ref()
+                        .zip(key)
+                        .is_some_and(|(suffix, key)| key.ends_with(suffix)))
         };
         {
             let mut log = self.log.lock().unwrap();
@@ -629,7 +645,10 @@ impl S3 {
                     _ => true,
                 }
             })
-            .map(|meta| {
+            .map(|mut meta| {
+                if let Some(days) = self.log.lock().unwrap().ages.get(meta.location.as_ref()) {
+                    meta.last_modified -= chrono::Duration::days(*days);
+                }
                 format!(
                     "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified><ETag>{}</ETag></Contents>",
                     meta.location,
@@ -669,6 +688,17 @@ impl S3 {
         ("200 OK", String::new(), result.into_bytes())
     }
 
+    /// Make a key look this many days older in a listing.
+    pub fn age(&self, key: String, days: i64) {
+        self.log.lock().unwrap().ages.insert(key, days);
+    }
+
+    pub fn prune_account(&self, id: &str, secret: &str) {
+        self.prune_account
+            .set((id.to_owned(), secret.to_owned()))
+            .unwrap();
+    }
+
     /// Whether the request carries this bucket's own SigV4 signature.
     fn signed(
         &self,
@@ -689,7 +719,19 @@ impl S3 {
             return false;
         };
         let scope = format!("{day}/{}/s3/aws4_request", self.region);
-        if field("Credential") != format!("{}/{scope}", self.key_id) {
+        let (id, secret) = match self.prune_account.get() {
+            Some((id, secret))
+                if path.contains("/prunes/")
+                    || path.contains("/prune-done/")
+                    || method == "DELETE"
+                    || query.starts_with("delete")
+                    || field("Credential") == format!("{id}/{scope}") =>
+            {
+                (id, secret)
+            }
+            _ => (&self.key_id, &self.secret),
+        };
+        if field("Credential") != format!("{id}/{scope}") {
             return false;
         }
         let names = field("SignedHeaders");
@@ -719,7 +761,7 @@ impl S3 {
         );
         let key = [day, self.region, "s3", "aws4_request"]
             .iter()
-            .fold(format!("AWS4{}", self.secret).into_bytes(), |key, part| {
+            .fold(format!("AWS4{secret}").into_bytes(), |key, part| {
                 hmac(&key, part.as_bytes())
             });
         let expected: String = hmac(&key, to_sign.as_bytes())

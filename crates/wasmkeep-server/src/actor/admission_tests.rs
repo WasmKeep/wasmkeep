@@ -1296,7 +1296,7 @@ async fn a_host_call_limit_under_the_hosts_own_limits_is_refused() {
 
 /// Log lines written while a [`capture_logs`] guard lives.
 #[derive(Clone, Default)]
-struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Logs {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -1310,7 +1310,7 @@ impl std::io::Write for Logs {
 
 impl Logs {
     /// The lines that contain `message`.
-    fn lines(&self, message: &str) -> Vec<String> {
+    pub(super) fn lines(&self, message: &str) -> Vec<String> {
         String::from_utf8_lossy(&self.0.lock().unwrap())
             .lines()
             .filter(|l| l.contains(message))
@@ -1321,7 +1321,7 @@ impl Logs {
 
 /// Captures this thread's lines at INFO and above (a current-thread
 /// runtime's tasks included) until the guard drops.
-fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
     let logs = Logs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -1760,4 +1760,269 @@ async fn an_interrupted_call_is_not_logged_as_retryable() {
     let lines = logs.lines("cause=stopping");
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("refused, retryable"), "{}", lines[0]);
+}
+
+fn one_slot(host: &mut ActorHost) -> Arc<tokio::sync::Semaphore> {
+    let queue = Arc::new(crate::sql_queue::SqlQueue::new(1));
+    let slots = Arc::clone(&queue.slots);
+    host.sql_queue = Some(queue);
+    slots
+}
+
+#[tokio::test]
+async fn sql_queue_cut_before_dispatch_keeps_the_database_in_the_host() {
+    let f = fixture(Duration::from_secs(60));
+    f.mailboxes
+        .submit(&address("queued"), |host| {
+            Box::pin(async move {
+                let slots = one_slot(host);
+                let occupied = slots.acquire().await.unwrap();
+                let (started, mut seen) = oneshot::channel();
+                let mut call = host.with_guest_db(move |_| {
+                    let _ = started.send(());
+                });
+                assert!(futures_util::poll!(&mut call).is_pending());
+                drop(call);
+                assert!(host.pending_db.is_none(), "dispatched without a slot");
+                // Host cleanup needs no slot, even when this app has none left.
+                within(host.with_db(|db| db.end_event()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(occupied);
+                assert!(seen.try_recv().is_err());
+                assert_eq!(slots.available_permits(), 1);
+            })
+        })
+        .await
+        .unwrap();
+}
+
+#[test]
+fn sql_queue_cut_in_the_blocking_pool_skips_the_job() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let f = fixture(Duration::from_secs(60));
+        f.mailboxes
+            .submit(&address("pool"), |host| {
+                Box::pin(async move {
+                    let slots = one_slot(host);
+                    let (release, wait) = mpsc::channel::<()>();
+                    let blocker = tokio::task::spawn_blocking(move || wait.recv());
+                    let (started, seen) = oneshot::channel();
+                    let mut call = host.with_guest_db(move |_| {
+                        let _ = started.send(());
+                    });
+                    assert!(futures_util::poll!(&mut call).is_pending());
+                    drop(call);
+                    assert!(host.pending_db.is_some());
+                    release.send(()).unwrap();
+                    blocker.await.unwrap().unwrap();
+                    within(host.drain_db()).await.unwrap();
+                    assert!(seen.await.is_err(), "a cancelled worker began the call");
+                    assert_eq!(slots.available_permits(), 1);
+                })
+            })
+            .await
+            .unwrap();
+    });
+}
+
+async fn cut_sql_at(point: &'static str) {
+    let f = fixture(Duration::from_secs(60));
+    f.mailboxes
+        .submit(&address("writer"), move |host| {
+            Box::pin(cut_sql_worker(host, point))
+        })
+        .await
+        .unwrap();
+}
+
+async fn cut_sql_worker(host: &mut ActorHost, point: &'static str) {
+    use wasmkeep_storage::SqlValue::Integer;
+    use wasmkeep_storage::faults::{held, hold_next, release};
+    let slots = one_slot(host);
+    host.with_db(|db| {
+        db.exec("CREATE TABLE t(x)", &[]).unwrap();
+        db.start_capture().unwrap();
+        db.exec("INSERT INTO t VALUES(1)", &[]).unwrap();
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES(2)", &[]).unwrap();
+    })
+    .await
+    .unwrap();
+    hold_next(point);
+    let mut call = Box::pin(async {
+        if point == "commit" {
+            let _ = host
+                .exec_durable_untimed("COMMIT".into(), vec![])
+                .await
+                .unwrap();
+        } else {
+            let _ = host
+                .with_guest_db(|db| db.query("INSERT INTO t VALUES(3) RETURNING x", &[]))
+                .await
+                .unwrap();
+        }
+    });
+    tokio::select! {
+        () = &mut call => panic!("missed {point}"),
+        () = within(async { while !held(point) { tokio::task::yield_now().await; } }) => {}
+    }
+    drop(call);
+    let reused = slots.try_acquire().is_ok();
+    release(point);
+    within(host.drain_db()).await.unwrap();
+    assert_eq!(slots.available_permits(), 1);
+    host.with_db(|db| {
+        db.end_event().unwrap();
+        assert!(!db.in_transaction());
+        assert!(db.take_changes().unwrap().is_some());
+    })
+    .await
+    .unwrap();
+    let rows = host
+        .with_guest_db(|db| db.query("SELECT x FROM t ORDER BY x", &[]))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut expected = vec![vec![Integer(1)]];
+    if point == "commit" {
+        expected.push(vec![Integer(2)]);
+    }
+    assert_eq!(rows.values, expected);
+    assert!(!reused, "slot reused before the worker left {point}");
+}
+
+#[tokio::test]
+async fn sql_queue_cut_during_a_write_rolls_back_the_open_transaction() {
+    cut_sql_at("returning:release").await;
+}
+
+#[tokio::test]
+async fn sql_queue_cut_at_commit_keeps_exactly_one_commit() {
+    cut_sql_at("commit").await;
+}
+
+#[tokio::test]
+async fn sql_queue_detached_worker_keeps_its_slot_after_sql_returns() {
+    let f = fixture(Duration::from_secs(60));
+    f.mailboxes
+        .submit(&address("held"), |host| {
+            Box::pin(async move {
+                let slots = one_slot(host);
+                let (done, ready) = oneshot::channel();
+                let (release, wait) = mpsc::channel();
+                let mut call = host.with_guest_db(move |db| {
+                    db.query("SELECT 1", &[]).unwrap();
+                    done.send(()).unwrap();
+                    let _ = wait.recv();
+                });
+                tokio::select! {
+                    _ = &mut call => panic!("worker left early"),
+                    r = within(ready) => r.unwrap()
+                }
+                drop(call);
+                let reused = slots.try_acquire().is_ok();
+                release.send(()).unwrap();
+                within(host.drain_db()).await.unwrap();
+                assert!(!reused, "the cut returned the worker's slot");
+                assert_eq!(slots.available_permits(), 1);
+            })
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn sql_queue_wait_ends_with_the_event_and_counts_only_wall_timeouts() {
+    use super::host::{Cut, limit};
+    let mut limits = crate::AppLimits::default();
+    limits.set_max_sql_in_flight(1).unwrap();
+    let queue = limits.sql_queue.as_ref().unwrap();
+    let slot = queue.acquire().await.unwrap();
+    let usage = crate::metrics::usage::usage("default", "default");
+    usage.set_limits(
+        &limits,
+        Duration::from_millis(50),
+        Duration::from_millis(40),
+    );
+    let page = || crate::metrics::render_for(Default::default(), &Default::default());
+    let sample = |key: &str, value: &str| {
+        assert!(
+            page().contains(&format!(
+                "wasmkeep_app_sql_{key}{{tenant=\"default\",app=\"default\"}} {value}\n"
+            )),
+            "{key}"
+        );
+    };
+    sample("cpu_budget_seconds", "0.04");
+    sample("slots", "1");
+    sample("slots_in_use", "1");
+    let restarted = limits.clone();
+    let same = restarted.sql_queue.unwrap();
+    let wall = Duration::from_millis(100);
+    let mut cancelled = Box::pin(limit(wall, None, same.acquire()));
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    let cut = limit(wall, None, same.acquire()).await;
+    assert!(matches!(cut, Err(Cut::Wall(_))));
+    sample("waits_total", "2");
+    sample("wait_seconds_total", "0.1");
+    sample("wait_timeouts_total", "1");
+    drop(slot);
+    sample("slots_in_use", "0");
+    assert_eq!(usage.sql_ns.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sql_queue_grant_at_the_deadline_starts_nothing() {
+    let queue = crate::sql_queue::SqlQueue::new(1);
+    let slot = queue.acquire().await.unwrap();
+    let wall = Duration::from_millis(10);
+    let mut event = Box::pin(super::host::limit(wall, None, queue.acquire()));
+    assert!(futures_util::poll!(&mut event).is_pending());
+    tokio::time::advance(wall).await;
+    drop(slot);
+    assert!(matches!(event.await, Err(super::host::Cut::Wall(_))));
+    assert_eq!(queue.slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn sql_queue_skips_cancelled_waiters_in_order() {
+    let queue = crate::sql_queue::SqlQueue::new(1);
+    let slot = queue.acquire().await.unwrap();
+    let mut first = Box::pin(queue.acquire());
+    let mut middle = Box::pin(queue.acquire());
+    let mut last = Box::pin(queue.acquire());
+    for wait in [&mut first, &mut middle, &mut last] {
+        assert!(futures_util::poll!(wait).is_pending());
+    }
+    drop(middle);
+    drop(slot);
+    assert!(futures_util::poll!(&mut last).is_pending());
+    drop(within(first).await.unwrap());
+    drop(within(last).await.unwrap());
+    assert_eq!(queue.slots.available_permits(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_cluster_a_forward_header_cannot_skip_the_request_rate() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service_with(data.path(), 8, &[], |config| {
+        config.app_limits.set_request_rate(1, 1).unwrap();
+    });
+    let mut request = hyper::Request::builder()
+        .uri("/actor/test/a")
+        .header(crate::cluster::FORWARDED, "1")
+        .header(crate::cluster::APP, "default/default")
+        .body(())
+        .unwrap();
+    assert!(service.prepare_ingress(&mut request).is_none());
+    assert!(!request.headers().contains_key(crate::cluster::FORWARDED));
+    assert_eq!(service.prepare_ingress(&mut request).unwrap().status(), 429);
 }

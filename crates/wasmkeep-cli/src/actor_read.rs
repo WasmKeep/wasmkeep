@@ -126,7 +126,7 @@ impl Opening {
         let (_, class, name) = crate::move_target(&source.actor, Some(&source.app))?;
         let actor = wasmkeep_runtime::ActorAddress::new(tenant, class, name)?;
         // Validate the app identifier with the same grammar as a tenant/class.
-        wasmkeep_runtime::ActorAddress::new(tenant, app, "validation")?;
+        wasmkeep_runtime::ActorAddress::application(tenant, app, "validation")?;
         let point = if let Some(at) = &source.at {
             Point::At(parse_at(at)?)
         } else if let Some(txid) = source.txid {

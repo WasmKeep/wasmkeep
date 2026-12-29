@@ -317,12 +317,21 @@ pub fn backup_alarm(path: &Path) -> Result<(Option<i64>, Option<String>), SqlErr
 
 /// Original address recorded by the host, including names shortened in keys.
 pub fn backup_address(path: &Path) -> Result<Option<String>, SqlError> {
+    backup_meta(path, "address")
+}
+
+/// Last deploy recorded by the host before running the actor (ADR 0008).
+pub fn backup_deploy_seq(path: &Path) -> Result<Option<String>, SqlError> {
+    backup_meta(path, "deploy_seq")
+}
+
+fn backup_meta(path: &Path, key: &str) -> Result<Option<String>, SqlError> {
     use rusqlite::OptionalExtension;
     let conn = verification_connection(path)?;
     Ok(conn
         .query_row(
-            "SELECT value FROM _wasmkeep_meta WHERE key='address'",
-            [],
+            "SELECT value FROM _wasmkeep_meta WHERE key=?1",
+            [key],
             |r| r.get(0),
         )
         .optional()?)

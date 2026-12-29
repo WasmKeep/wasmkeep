@@ -163,6 +163,26 @@ pub(super) struct DeployArgs {
     #[arg(long, conflicts_with = "rollback")]
     recreate: bool,
 
+    /// The secrets key file of an app that is encrypted: with --encrypt, and with --recreate for
+    /// one that was. That one gets a new data key, so that nothing of the deleted app opens in the
+    /// new one. Repeatable, during a change of secrets key.
+    #[arg(long = "secrets-key", value_name = "FILE")]
+    secrets_keys: Vec<PathBuf>,
+
+    /// Encrypt the app in the bucket from its first deploy on: what its actors store and its files
+    /// (`wasmkeep:actor/blobs`), for good. Not its static assets, nor names and sizes. Every
+    /// download then goes through a node. Only on an app's first deploy, or with --recreate; a
+    /// later deploy may repeat it, and needs no key then. The first needs --secrets-key and
+    /// --key-is-backed-up. The same as `encrypt = true` under `[app]` in the project file.
+    #[arg(long, conflicts_with = "rollback")]
+    encrypt: bool,
+
+    /// With --encrypt, a copy of the secrets key file, brought back from where it is kept, away
+    /// from the nodes and from the bucket. Whoever loses that key loses the app and every
+    /// backup of it, for good. It is checked that this copy opens the app's data key.
+    #[arg(long, value_name = "COPY", requires = "secrets_keys")]
+    key_is_backed_up: Option<PathBuf>,
+
     /// Deploy over a current version whose manifest, or a configuration, is
     /// gone from the bucket, which refuses every other deploy and rollback.
     /// The app keeps its actors and files. Without the manifest, nothing of
@@ -414,12 +434,27 @@ pub(super) fn deploy(
         Some(p) => {
             project::refuse_flags(p, &version_flags(&args))?;
             let app = project::app(p, args.app.as_ref())?;
+            let root = std::path::Path::new("/usr/share/zoneinfo");
+            let refusal = "This version does not run scheduled jobs yet.";
+            let schedules = project::jobs::resolve(p, root).context("resolving scheduled jobs")?;
+            if !p.jobs.is_empty() {
+                // The preview uses the exact rules selected for the writer.
+                // Validate before builds or bucket access.
+                let now = crate::restore_guard::now_ms();
+                for line in schedules.plan(now).context("planning scheduled jobs")? {
+                    println!("{line}");
+                }
+                anyhow::ensure!(
+                    wasmkeep_cluster::membership::RUNS_JOBS,
+                    "{refusal} Remove the jobs to deploy."
+                );
+            }
             if !args.rollback {
                 if !args.no_build {
                     project::run_builds(p)?;
                 }
                 let parts = project::read_parts(p, &mut |w| eprintln!("warning: {w}"))?;
-                let mut changes = project::to_changes(p, parts);
+                let mut changes = project::to_changes(p, parts, schedules.into_schedules());
                 if let Some(assets) = &p.assets {
                     // The [dev] env and connections files are never
                     // published, under any name.
@@ -474,10 +509,33 @@ pub(super) fn deploy(
     } else {
         Operation::Deploy
     };
+    let encrypts = !args.rollback && (args.encrypt || project.as_ref().is_some_and(|p| p.encrypt));
+    anyhow::ensure!(
+        args.secrets_keys.is_empty() || args.recreate || encrypts,
+        "--secrets-key goes with --encrypt (or `encrypt = true` in the project file) or --recreate"
+    );
+    anyhow::ensure!(
+        args.key_is_backed_up.is_none() || encrypts,
+        "--key-is-backed-up goes with --encrypt, or `encrypt = true` in the project file"
+    );
+    let secrets_keys = state_cmd::load_keys(&args.secrets_keys)?;
+    let copy = match &args.key_is_backed_up {
+        Some(copy) => {
+            let (copy, says) =
+                state_cmd::key_is_backed_up(&secrets_keys, &args.secrets_keys, Some(copy))?;
+            println!("{says}");
+            Some(copy)
+        }
+        None => None,
+    };
     let change = recording.change(&store, &prefix, Some((tenant, name)), operation);
-    let app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name)
+    let mut app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name)
         .with_collector_store(deletes)
+        .with_secrets_keys(secrets_keys)
         .for_operator(change.clone(), args.recreate);
+    if encrypts {
+        app_ref = app_ref.that_is_encrypted(copy);
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -570,6 +628,8 @@ pub(super) fn deploy(
             }
         };
         let changes = wasmkeep_server::apps::Changes {
+            // Flag-only updates retain the deployed jobs and exact zone bytes.
+            schedules: None,
             // Kept: only the project file sets them (`apart-from`,
             // `spread`).
             apart: Vec::new(),
@@ -633,6 +693,18 @@ pub(super) fn deploy(
     rt.block_on(change.finish(&result));
     if change.recreated() {
         println!("{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew");
+        // Not done by itself: a backup from before the encryption may be restored first.
+        if let Ok(Some(line)) = rt.block_on(app_ref.state_keys().current())
+            && line.used == wasmkeep_server::state_keys::Use::Sealed
+        {
+            println!(
+                "{tenant}/{name} is encrypted from its first write, and still takes state in the \
+                 clear. Unless you restore a backup from before it was encrypted, end that once \
+                 its nodes run: `wasmkeep state seal --finish --app {tenant}/{name} --bucket {} \
+                 --secrets-key FILE`",
+                args.bucket
+            );
+        }
     }
     if (again || change.recreated())
         && let Ok(Some(older)) = rt.block_on(app_ref.left_below_the_floor())

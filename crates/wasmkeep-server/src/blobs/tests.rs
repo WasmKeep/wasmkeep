@@ -40,7 +40,8 @@ fn bucket_with(store: Arc<dyn ObjectStore>, max: u64) -> Fixture {
         "00112233aabbccdd",
         tmp.path().join("spool"),
         max,
-    );
+    )
+    .in_the_clear();
     Fixture {
         _tmp: tmp,
         blobs: Arc::new(blobs),
@@ -442,14 +443,17 @@ async fn namespaces_and_apps_never_meet() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let tmp = tempfile::tempdir().unwrap();
     let app = |app: &str, epoch: &str| {
-        Arc::new(Blobs::on_bucket(
-            Arc::clone(&store),
-            "p/",
-            &format!("state/acme/{app}/"),
-            epoch,
-            tmp.path().join(app).join(epoch),
-            DEFAULT_MAX_FILE,
-        ))
+        Arc::new(
+            Blobs::on_bucket(
+                Arc::clone(&store),
+                "p/",
+                &format!("state/acme/{app}/"),
+                epoch,
+                tmp.path().join(app).join(epoch),
+                DEFAULT_MAX_FILE,
+            )
+            .in_the_clear(),
+        )
     };
     let (shop, blog, shop_again) = (app("shop", "e1"), app("blog", "e1"), app("shop", "e2"));
     let callers = [
@@ -515,7 +519,8 @@ async fn a_bucket_prefix_past_200_bytes_keeps_no_files() {
         "e",
         tmp.path().join("spool"),
         DEFAULT_MAX_FILE,
-    );
+    )
+    .in_the_clear();
     let c = Caller::new(Some(Arc::new(blobs)), Namespace::front(), Gate::Free);
     assert!(matches!(
         c.head("a".into()).await,
@@ -766,7 +771,8 @@ async fn files_sit_under_the_root_the_rest_of_the_state_spells() {
         "e",
         tmp.path().join("spool"),
         DEFAULT_MAX_FILE,
-    );
+    )
+    .in_the_clear();
     let c = Caller::new(Some(Arc::new(blobs)), Namespace::front(), Gate::Free);
     c.put("a~b".into(), b"x".to_vec(), any()).await.unwrap();
     // Listed under the app's root as the rest of its state builds it.

@@ -9,10 +9,10 @@ design is [ADR 0030](adr/0030-files-and-static-assets.md); static files
 served as they are deployed are [static assets](static-assets.md), a
 separate feature.
 
-**Files are not encrypted in the bucket,** also not those of an app whose state is
-[encrypted](deploy/encrypting-an-app.md): whoever can read the bucket can read them
-([#967](https://github.com/WasmKeep/wasmkeep/issues/967)). Encrypt what must not be read
-before you write it.
+**Files are encrypted in the bucket only in an app that
+[begins so](deploy/encrypting-an-app.md#a-new-app-with-its-files),** from 0.26. In every other
+one, also one whose state is encrypted, whoever can read the bucket can read them: encrypt what
+must not be read before you write it. Names and sizes are never hidden.
 
 ## Writing and reading
 
@@ -97,6 +97,11 @@ segments that are not empty, `.` or `..`. A write takes a content type
 condition that does not hold answers `conflict`. Every file has a size,
 a content type, an `etag` and a modified time; `list` returns them in
 key order, 1,000 at most per page.
+
+**An `etag` names one write, not the content.** Most buckets give the same content the same
+`etag`, so writing it again may not change it. In an app whose files are
+[encrypted in the bucket](adr/0063-files-encrypted-in-the-bucket.md) it always changes. To
+find out whether two files are the same, keep a hash of your own.
 
 ## Larger files, in parts
 
@@ -452,18 +457,35 @@ the bucket allowing `GET` from the app's origin.
 wasmkeep app files --app acme/shop --bucket s3://acme-wasmkeep/prod
 ```
 
-It prints how many files the app has and their bytes, how many are over
-16 MiB, and how many requests it takes to write every file once more. It also
-counts files that begin with the bytes `WKSEAL` and a zero, which mark sealed
-state in the bucket. An app may store such a file like any other. Files left
-by an earlier life of the app (before a recreation or a restore) are counted
-apart.
+The command counts the app's files and their stored bytes. It gives totals
+for plain files and for sealed files by data key number. It also counts files
+over 16 MiB and the requests to write every file again. Files left by an
+earlier life of the app are counted apart.
 
-The command reads the first bytes of every file, one request each, and
-changes nothing. With `--probe` it also asks the bucket whether the last
+It names up to ten files of each kind below. Use `--json` for every name.
+
+- Plain files that begin with `WKSEAL` and a zero.
+- Plain files that would exceed 5 GiB once sealed, including their content type.
+- Files of a later form, or under a number the app does not have.
+- Headers that do not open.
+
+In an app whose files are not encrypted every file counts as plain, whatever it
+begins with. In one whose files are
+[encrypted](deploy/encrypting-an-app.md#a-new-app-with-its-files) the counts go by
+the header, and a plain file is named: its nodes refuse it, so something else wrote it.
+Give `--secrets-key secrets.key` to check the headers that fit in 1,024 bytes.
+The command says how many it opened. It does not check the rest of the file.
+
+The command prints the request cost to stderr before it starts. It reads two
+markers and how the app is encrypted, and lists the files. For each file of the current epoch at least seven
+bytes long it reads up to the first 1,024 bytes in one request. Checking
+headers reads the current key and each earlier key needed. Use
+`--concurrency 8` to read up to eight files at once. The default is 16.
+
+With `--probe` the command makes up to nine more requests. It asks the bucket whether the last
 request of a write in parts takes a condition
 ([why that matters](#writing-over-a-file)): this writes one small object
-under `probe/` and deletes it. `--json` is for scripts. A server without a
+under `probe/` and deletes it. Without `--probe` it changes nothing. A server without a
 bucket keeps its files on its own disk, which the command does not read.
 
 ## Several apps, backups, metrics

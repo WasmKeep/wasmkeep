@@ -172,6 +172,68 @@ impl StateKeys {
 }
 
 impl StateKeys {
+    /// Every file of the app, as its key in the bucket, and whether it is encrypted, by its first
+    /// bytes. One that goes away meanwhile is not there.
+    fn file_forms(
+        &self,
+    ) -> impl futures_util::Stream<Item = Result<(String, bool), StateKeyError>> {
+        let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
+        let folder = StorePath::from(format!("{}{}blobs", root.prefix(), root.bucket()));
+        let at = folder.to_string();
+        let (listed, store) = (self.store.list(Some(&folder)), Arc::clone(&self.store));
+        let listed = listed.map_err(bucket("list", at.clone()));
+        listed
+            .map_ok(move |meta| {
+                let (store, at) = (Arc::clone(&store), at.clone());
+                async move {
+                    let key = meta.location.to_string();
+                    // No first byte to ask for.
+                    if meta.size == 0 {
+                        return Ok(Some((key, false)));
+                    }
+                    match store.get_range(&meta.location, 0..8).await {
+                        Ok(first) => Ok(Some((key, crate::sealed::file::is_sealed(&first)))),
+                        Err(object_store::Error::NotFound { .. }) => Ok(None),
+                        Err(e) => Err(bucket("read", at)(e)),
+                    }
+                }
+            })
+            .try_buffer_unordered(AT_ONCE)
+            .try_filter_map(|found| std::future::ready(Ok(found)))
+    }
+
+    /// The first of the app's files that is there encrypted; `None`: none is.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(super) async fn sealed_file(&self) -> Result<Option<String>, StateKeyError> {
+        let mut files = std::pin::pin!(self.file_forms());
+        while let Some((key, sealed)) = files.try_next().await? {
+            if sealed {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
+    }
+
+    /// How many of the app's files are in the clear, and some of them.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(crate) async fn plain_files(&self) -> Result<(u64, Vec<String>), StateKeyError> {
+        let (mut count, mut named) = (0, Vec::new());
+        let mut files = std::pin::pin!(self.file_forms());
+        while let Some((key, sealed)) = files.try_next().await? {
+            if !sealed {
+                count += 1;
+                if named.len() < NAMED {
+                    named.push(key);
+                }
+            }
+        }
+        Ok((count, named))
+    }
+
     /// One object of the app's history, by its first bytes, for an app that
     /// nothing says is sealed: the newest of the first actor listed, as far as
     /// one page of the listing goes. The newest, since an app is sealed from

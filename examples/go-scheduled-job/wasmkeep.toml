@@ -1,0 +1,16 @@
+# Needs an app whose upgrade floor is 0.26: docs/scheduled-jobs.md.
+[app]
+tenant = "acme"
+name = "scheduled-demo"
+
+[classes.reports]
+component = "scheduled-job.wasm"
+build = "./build.sh"
+watch = ["main.go"]
+access = "internal"
+
+[jobs.nightly]
+cron = "0 3 * * *"
+timezone = "UTC"
+actor = "reports/main"
+path = "/daily"

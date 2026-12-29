@@ -81,11 +81,14 @@ fi
 cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-cluster --test s3 --locked
 cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-cli --locked --no-capture \
   --test failover --test cluster_tls --test cluster_status --test deploy_config --test cluster_diagnose \
-  --test actor_list --test state_keys --test sealed_readers --test sealed_backup --test serve_project --test https
+  --test actor_list --test state_keys --test sealed_readers --test sealed_backup --test serve_project \
+  --test recreate_encrypted --test https
 
 cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --test cluster --locked -E 'test(::s3_)'
 # The connector's own client, on an app's bucket.
 cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --lib --locked -E 'test(/connect::s3::tests::s3_/)'
+# An app's encrypted files, read and written with the ranges, conditions and parts of a real client.
+cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --lib --locked -E 'test(/blobs::sealed::tests::(writing::)?s3_/)'
 
 # Policies, last and one at a time: moto then checks every request of its
 # server.

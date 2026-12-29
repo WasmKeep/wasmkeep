@@ -24,8 +24,8 @@ In this order. Each release has one theme, and nothing new enters it once it is 
 | Release | Theme | In it |
 | --- | --- | --- |
 | **0.25** | Running it | who changed what; what each app uses; 21 alerts; a node put back from an older disk finds that out |
-| **0.26** | Faster | quick connections to the bucket ([#1153](https://github.com/WasmKeep/wasmkeep/issues/1153)); a shorter pause when a server dies; durable writes of one busy actor that share an upload ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)); scheduled jobs; HTTPS built in |
-| **0.27** | Encrypted files | an app's files encrypted in the bucket, if you turn it on ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)) |
+| **0.26** | Faster | quick connections to the bucket ([#1153](https://github.com/WasmKeep/wasmkeep/issues/1153)); a shorter pause when a server dies; durable writes of one busy actor that share an upload ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)); scheduled jobs; HTTPS built in; a new app can begin with its state and files encrypted ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)) |
+| **0.27** | Encrypted files | the files of an app that is there already encrypted too, those that it has included ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)) |
 | **0.28** | Safe to share | limits per app; long SQL of one app that weighs less on the others; old local copies cleaned up ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)); room to finish on a full disk ([#1154](https://github.com/WasmKeep/wasmkeep/issues/1154)); a built-in backup schedule |
 | **0.29** | Comfortable to run | a trial copy of an app with its own data; an app's logs with one command; deploys from GitHub; a web page to manage nodes and apps; deleting everything about one person |
 

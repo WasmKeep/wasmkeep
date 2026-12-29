@@ -11,6 +11,7 @@ mod support;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use wasmkeep_runtime::{ComponentCache, Runtime, RuntimeConfig};
 
 #[path = "../src/backup/tests/s3.rs"]
 mod s3;
@@ -43,27 +44,27 @@ fn deploy(live: &S3, wasm: &Path) {
     assert!(output.status.success(), "{said}");
 }
 
-fn compiled(cache: &Path) -> usize {
-    let entries = std::fs::read_dir(cache).unwrap();
-    entries
-        .filter(|e| {
-            let path = e.as_ref().unwrap().path();
-            path.extension().is_some_and(|x| x == "cwasm")
-        })
-        .count()
-}
-
 async fn a_deployed_version_is_cached(serve: impl FnOnce(&Path) -> Vec<String>) {
     let live = S3::start("live", "us-east-1").await;
     let dir = tempfile::tempdir().unwrap();
     let first = prebuilt::guest("examples/counter", "counter");
     // Another component to the cache: the same, with a custom section `v2` after it.
     let second = dir.path().join("second.wasm");
-    let bytes = [&std::fs::read(&first).unwrap()[..], b"\x00\x03\x02v2"].concat();
-    std::fs::write(&second, bytes).unwrap();
+    let first_bytes = std::fs::read(&first).unwrap();
+    let second_bytes = [&first_bytes[..], b"\x00\x03\x02v2"].concat();
+    std::fs::write(&second, &second_bytes).unwrap();
 
     deploy(&live, &first);
     let (cache, log) = (dir.path().join("cache"), dir.path().join("log"));
+    // These serve invocations use the default runtime settings. Derive only
+    // the artifact names here: the node must compile both actor versions.
+    // Its cache also holds internal components such as the scheduler.
+    let (first_cached, second_cached) = {
+        let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+        let cache = ComponentCache::new(runtime, &cache).unwrap();
+        (cache.path_for(&first_bytes), cache.path_for(&second_bytes))
+    };
+    assert_ne!(first_cached, second_cached);
     let mut node = Killed(
         command(&live)
             .args(["serve", "--bucket", "s3://live/prod"])
@@ -89,15 +90,21 @@ async fn a_deployed_version_is_cached(serve: impl FnOnce(&Path) -> Vec<String>) 
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    until("the start compiled nothing", &|_| compiled(&cache) == 1);
+    until("the start did not cache the initial actor", &|_| {
+        first_cached.is_file()
+    });
+    assert!(
+        !second_cached.exists(),
+        "the second version is not deployed yet"
+    );
     deploy(&live, &second);
     until("the node never followed the deploy", &|said| {
         said.contains("now running the deployed version")
     });
-    assert_eq!(
-        compiled(&cache),
-        2,
-        "the next start would compile the deployed version again"
+    assert!(
+        second_cached.is_file(),
+        "the next start would compile the deployed version again: {}",
+        second_cached.display()
     );
 }
 

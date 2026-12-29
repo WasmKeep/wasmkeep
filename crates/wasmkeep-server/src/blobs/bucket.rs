@@ -18,6 +18,7 @@ use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 use super::host::Gate;
 use super::keys::{DEFAULT_CONTENT_TYPE, check_key};
 use super::late::{Claim, Claims, Ended, FileRequests, Waiting, ask};
+use super::sealed::{CHANGED, writing};
 use super::streams::{Source, Spooled};
 use super::{MAX_BUFFERED, Namespace, Write, now_ms, random_id, unavailable};
 use crate::settle::Only;
@@ -36,7 +37,7 @@ const REMEMBERED: usize = 4_096;
 /// How long an upload that is given up is waited for to end.
 const ABORT: std::time::Duration = std::time::Duration::from_secs(10);
 /// A multipart upload's part size.
-const PART: usize = 8 * 1024 * 1024;
+pub(super) const PART: usize = 8 * 1024 * 1024;
 
 pub(super) struct Bucket {
     pub(super) store: Arc<dyn ObjectStore>,
@@ -57,6 +58,12 @@ pub(super) struct Bucket {
     claims: Arc<Claims>,
     /// The app's metric labels.
     labels: std::sync::OnceLock<Arc<str>>,
+    /// How files are read and written that may be encrypted; `None` inside: this app's cannot
+    /// be. Until somebody said which, nothing is read nor written.
+    pub(super) reading: std::sync::OnceLock<Option<super::sealed::Reading>>,
+    /// A test's in place of [`super::MAX_FILE_CEILING`].
+    #[cfg(test)]
+    most: std::sync::OnceLock<u64>,
 }
 
 impl std::fmt::Debug for Bucket {
@@ -65,7 +72,7 @@ impl std::fmt::Debug for Bucket {
     }
 }
 
-fn bucket_error(e: object_store::Error) -> BlobError {
+pub(super) fn bucket_error(e: object_store::Error) -> BlobError {
     unavailable(format!("the bucket: {e}"))
 }
 
@@ -93,7 +100,7 @@ pub(super) fn page(mut rows: Vec<BlobInfo>, limit: u32) -> (Vec<BlobInfo>, Optio
     }
 }
 
-fn info(key: &str, meta: &ObjectMeta, attributes: Option<&Attributes>) -> BlobInfo {
+pub(super) fn info(key: &str, meta: &ObjectMeta, attributes: Option<&Attributes>) -> BlobInfo {
     let content_type = attributes
         .and_then(|a| a.get(&Attribute::ContentType))
         .map_or(DEFAULT_CONTENT_TYPE, |v| v.as_ref())
@@ -136,11 +143,28 @@ impl Bucket {
             requests,
             claims: Arc::default(),
             labels: std::sync::OnceLock::new(),
+            reading: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            most: std::sync::OnceLock::new(),
         })
     }
 
     pub(super) fn label(&self, labels: &Arc<str>) {
         let _ = self.labels.set(Arc::clone(labels));
+    }
+
+    /// The largest object that a file is stored as: what a backup takes, and one PUT.
+    pub(super) fn largest_object(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(most) = self.most.get() {
+            return *most;
+        }
+        super::MAX_FILE_CEILING
+    }
+
+    #[cfg(test)]
+    pub(super) fn takes_objects_of(&self, most: u64) {
+        self.most.set(most).unwrap();
     }
 
     fn labels(&self) -> Arc<str> {
@@ -157,7 +181,8 @@ impl Bucket {
         Path::parse(format!("{}{key}", self.ns_base(ns))).map_err(unavailable)
     }
 
-    pub(super) async fn head(
+    /// What a request for the object's head says of it.
+    pub(super) async fn head_object(
         &self,
         ns: &Namespace,
         key: &str,
@@ -174,7 +199,8 @@ impl Bucket {
         }
     }
 
-    pub(super) async fn get(
+    /// The object, whole.
+    pub(super) async fn get_object(
         &self,
         ns: &Namespace,
         key: &str,
@@ -200,34 +226,47 @@ impl Bucket {
         key: &str,
         range: Option<(u64, u64)>,
     ) -> Result<Option<(BlobInfo, Source)>, BlobError> {
-        let path = self.path(ns, key)?;
         let Some(range) = range else {
-            return match self.store.get_opts(&path, GetOptions::default()).await {
-                Ok(r) => {
-                    let i = info(key, &r.meta, Some(&r.attributes));
-                    Ok(Some((i, Source::Bucket(r.into_stream()))))
-                }
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(e) => Err(bucket_error(e)),
-            };
+            return self.stream_whole(ns, key).await;
         };
         // A range is checked against the file's size first, then read from
         // that very version of the file.
-        let Some(i) = self.head(ns, key).await? else {
+        let Some(found) = self.look(ns, key).await? else {
             return Ok(None);
         };
-        let (start, length) = clamp(Some(range), i.size)?;
-        let source = self.open_part(ns, key, &i.etag, start, length).await?;
-        Ok(source.map(|source| (i, source)))
+        let info = found.info.clone();
+        let (start, length) = clamp(Some(range), info.size)?;
+        let source = self.stream_part(ns, found, start, length).await?;
+        Ok(source.map(|source| (info, source)))
     }
 
-    /// The bytes `[start, start + length)`, within the file, of its version `etag`. Nothing
+    /// The object as a stream.
+    pub(super) async fn stream_object(
+        &self,
+        ns: &Namespace,
+        key: &str,
+    ) -> Result<Option<(BlobInfo, Source)>, BlobError> {
+        let path = self.path(ns, key)?;
+        match self.store.get_opts(&path, GetOptions::default()).await {
+            Ok(r) => {
+                let i = info(key, &r.meta, Some(&r.attributes));
+                Ok(Some((i, Source::Bucket(r.into_stream()))))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(bucket_error(e)),
+        }
+    }
+
+    /// The bytes `[start, start + length)`, within the object, of its version `etag`. With
+    /// `size`, what the object had then, the answer is looked at too: some stores give the
+    /// version that is there now. Nothing
     /// else is asked of the bucket. `None`: there is no file any more.
     pub(super) async fn open_part(
         &self,
         ns: &Namespace,
         key: &str,
         etag: &str,
+        size: Option<u64>,
         start: u64,
         length: u64,
     ) -> Result<Option<Source>, BlobError> {
@@ -240,11 +279,16 @@ impl Bucket {
             ..GetOptions::default()
         };
         match self.store.get_opts(&self.path(ns, key)?, options).await {
+            Ok(r)
+                if size.is_some_and(|size| {
+                    r.meta.size != size || r.meta.e_tag.as_deref().unwrap_or_default() != etag
+                }) =>
+            {
+                Err(unavailable(CHANGED))
+            }
             Ok(r) => Ok(Some(Source::Bucket(r.into_stream()))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(object_store::Error::Precondition { .. }) => {
-                Err(unavailable("the file changed while it was opened"))
-            }
+            Err(object_store::Error::Precondition { .. }) => Err(unavailable(CHANGED)),
             Err(e) => Err(bucket_error(e)),
         }
     }
@@ -258,12 +302,17 @@ impl Bucket {
         gate: &Gate,
     ) -> Result<BlobInfo, BlobError> {
         let path = self.path(ns, key)?;
-        self.claims.free(&path).await?;
         let size = body.len() as u64;
+        // What is sent, again too if no answer comes, is sealed once.
+        let (body, stored) = match self.seal(ns, key).await? {
+            Some(seal) => (seal.whole(body, write).await?, writing::stored(write)),
+            None => (body, write.clone()),
+        };
+        self.claims.free(&path).await?;
         let mode = match &write.condition {
             Condition::Any => {
                 let r = self
-                    .replace(&path, PutPayload::from(body), write, gate)
+                    .replace(&path, PutPayload::from(body), &stored, gate)
                     .await?;
                 return Ok(written(key, size, write, r));
             }
@@ -273,7 +322,7 @@ impl Bucket {
         // The client may send it again after an error for an answer. Refused then, it may
         // be for what the first one wrote.
         let doubt = crate::settle::Doubt::default();
-        let mut options = options(write, mode);
+        let mut options = options(&stored, mode);
         options.extensions.insert(doubt.clone());
         let refused = || {
             if doubt.raised() {
@@ -413,6 +462,8 @@ impl Bucket {
     /// upload, whose completion says which version it replaces if the bucket is known to
     /// honour that ([`FileRequests`]). The caller's own condition is not taken there: a
     /// larger body with one is `too-large` rather than written without it.
+    ///
+    /// For an app whose files are encrypted both send the sealed form ([`writing`]).
     pub(super) async fn commit(
         self: &Arc<Self>,
         ns: &Namespace,
@@ -434,7 +485,16 @@ impl Bucket {
             return Err(BlobError::TooLarge);
         }
         let path = self.path(ns, key)?;
-        let mut upload = self.upload(&path, &spooled, write, gate).await?;
+        // Its salt first: it takes a while, and nothing has to be given up if that fails.
+        let file = std::fs::File::open(&spooled.path).map_err(unavailable)?;
+        let (parts, stored) = match self.seal(ns, key).await? {
+            Some(seal) => {
+                let begun = seal.begin(file, spooled.size, write, self.largest_object());
+                (begun.await?, writing::stored(write))
+            }
+            None => (writing::Parts::plain(file, spooled.size), write.clone()),
+        };
+        let mut upload = self.upload(&path, parts, &stored, gate).await?;
         // Looked at last: a write that comes between this and the completion is seen.
         let ready = async {
             let conditional = self.requests.proven().await.completion;
@@ -466,7 +526,7 @@ impl Bucket {
     async fn upload(
         &self,
         path: &Path,
-        spooled: &Spooled,
+        parts: writing::Parts,
         write: &Write,
         gate: &Gate,
     ) -> Result<Box<dyn MultipartUpload>, BlobError> {
@@ -479,28 +539,16 @@ impl Bucket {
         // One part at a time, in order: a part is read from the spool file
         // only once the one before it was acknowledged.
         let sent = async {
-            let mut file = Some(std::fs::File::open(&spooled.path).map_err(unavailable)?);
-            let mut left = spooled.size;
-            while left > 0 {
-                let f = file
-                    .take()
-                    .ok_or_else(|| unavailable("the spool file is gone"))?;
-                let want = (left as usize).min(PART);
-                let (f, chunk) = tokio::task::spawn_blocking(move || {
-                    use std::io::Read as _;
-                    let mut f = f;
-                    let mut buf = vec![0u8; want];
-                    f.read_exact(&mut buf).map(|()| (f, buf))
-                })
-                .await
-                .map_err(unavailable)?
-                .map_err(unavailable)?;
-                file = Some(f);
-                left -= chunk.len() as u64;
-                let part = upload.put_part(PutPayload::from(chunk));
+            let mut parts = parts;
+            loop {
+                let (rest, part) = parts.next().await?;
+                let Some(part) = part else {
+                    return Ok(());
+                };
+                parts = rest;
+                let part = upload.put_part(PutPayload::from(part));
                 gate.send(part).await?.map_err(bucket_error)?;
             }
-            Ok(())
         }
         .await;
         if let Err(e) = sent {
@@ -688,8 +736,14 @@ impl Bucket {
         });
         // A listing has no types: each entry's comes from its own head. A
         // file deleted since it was listed is left out.
+        let looks = !self.holds_files().await?;
         let entries: Vec<Option<BlobInfo>> = futures_util::stream::iter(found)
             .map(|(key, meta)| async move {
+                if looks {
+                    // One that does not open is an error with its name: left out, nobody
+                    // would know of it.
+                    return Ok(self.look(ns, &key).await?.map(|found| found.info));
+                }
                 let options = GetOptions {
                     head: true,
                     ..GetOptions::default()

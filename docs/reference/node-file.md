@@ -140,6 +140,10 @@ app of the file.
 | `allow-connection` | `--allow-connection`: what this app's connections may reach beyond public addresses ([ADR 0032](../adr/0032-external-databases-and-brokers.md)) |
 | `no-alarms` | `--no-alarms` |
 | `max-front-requests`, `front-cpu-budget-ms` | the front limits |
+| `requests-per-second`, `request-burst` | Tokens earned per second and the most the app can hold on this node. Set both or neither. |
+| `actor-cpu-budget-ms` | Guest CPU per actor event in milliseconds. Defaults to `--cpu-budget-ms` (50). |
+| `sql-cpu-budget-ms` | CPU time for all guest SQLite statements in one event. Defaults to `--sql-cpu-budget-ms` (2000). |
+| `max-sql-in-flight` | Guest SQLite calls at once for this app in this process. No cap by default. |
 | `max-sockets` | `--max-sockets-per-app` |
 | `min-resident`, `max-resident` | (none): the app's floor and cap in the process's resident pool |
 | `data-dir` | `--data-dir`, for this app alone |
@@ -149,6 +153,47 @@ app of the file.
 `--max-blob-bytes`, `--max-open-downloads`, `--blob-links` and
 `--blob-link-endpoint` stay on
 the command line: they are the process's, shared by every app.
+
+## Request and actor limits
+
+These settings take positive integers. The actor budget cannot exceed
+`--cpu-budget-ms`. It works with any listener. With `node-id`, the rate pair
+requires a separate cluster listener with mutual TLS and refuses
+`--cluster-plaintext accept`. Without `node-id` there is no cluster.
+The public port strips forward headers and charges the request.
+
+Each `tenant/app` starts with `request-burst` tokens. The public node
+spends one after routing to a running app, before client rules, owner or
+asset lookups and body reads. This covers fronts, assets, direct actors,
+node links and WebSocket upgrades. Each channel subscription costs
+another token. Other frames, probes, verified forwards, actor calls and
+alarms cost none. A move never costs a second token.
+
+An empty bucket gives HTTP 429 and `Retry-After: 1`. A channel gets
+`refused` with `s` set to 429 and `a` to 1. A later refusal still costs
+the attempt. The [project rules](../project-file.md) spend their own
+tokens only when all matching rules pass.
+
+The actor budget applies where the event runs, including calls and
+alarms. The front keeps its own budget. A CPU trap still discards the
+instance and gives 500 if the actor has yet to answer.
+
+Set either SQLite limit on its own or both together. The SQL budget
+cannot exceed `--sql-cpu-budget-ms`. Failed statements count too. A
+statement that spends the budget gets `quota-exceeded`.
+
+A busy app waits for its own next free slot in arrival order. Waiting
+uses event wall time and no SQL CPU. A deploy or app restart keeps
+the queue. Neither limit reserves memory. See [ADR 0065](../adr/0065-sqlite-work-per-app.md).
+
+Omit the rate pair for no app request cap. On a shared node startup
+names each app without one. A deploy or an app restart keeps the credit.
+A process restart refills it. A node without the keys can send a request
+to a capped owner without a rate check. Upgrade all nodes before adding
+the keys and remove them before a downgrade. Older readers reject them.
+
+See [Several apps on one node](../deploy/several-apps.md) for a complete
+example and the numbers for three nodes.
 
 ## Several apps in one process
 

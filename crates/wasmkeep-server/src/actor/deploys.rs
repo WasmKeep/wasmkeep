@@ -171,6 +171,7 @@ impl ActorService {
             front,
             limits,
             None,
+            None,
         )
     }
 
@@ -192,7 +193,34 @@ impl ActorService {
         front: Option<&crate::front::DeployedFront>,
         limits: &crate::apps::limits::Policies,
         connections: Option<std::collections::BTreeMap<String, crate::apps::Connection>>,
+        manifest: Option<&crate::apps::Manifest>,
     ) -> Result<(), (String, Error)> {
+        use wasmkeep_sdk::jobs::SCHEDULER_CLASS;
+        let scheduler_version = if self.inner.scheduler.is_some() {
+            let manifest = manifest.ok_or_else(|| {
+                (
+                    SCHEDULER_CLASS.into(),
+                    Error::InvalidClass(SCHEDULER_CLASS.into(), "missing job snapshot".into()),
+                )
+            })?;
+            manifest.check_job_sequence(seq).map_err(|why| {
+                (
+                    SCHEDULER_CLASS.into(),
+                    Error::InvalidClass(SCHEDULER_CLASS.into(), why),
+                )
+            })?;
+            Some(Arc::new(scheduler::Version {
+                seq,
+                manifest: manifest.clone(),
+            }))
+        } else if manifest.is_some_and(|m| !m.jobs.is_empty()) {
+            return Err((
+                SCHEDULER_CLASS.into(),
+                Error::Config("scheduler unavailable for this deploy".into()),
+            ));
+        } else {
+            None
+        };
         crate::apps::limits::validate(limits)
             .map_err(|e| (FRONT_CLASS.to_owned(), Error::NotAFront(e)))?;
         // Linking is slow: done before taking the lock, the front's too.
@@ -208,7 +236,11 @@ impl ActorService {
             )),
             None => None,
         };
-        let rules = Arc::new(rules.clone());
+        let mut rules = rules.clone();
+        if scheduler_version.is_some() {
+            rules.set(SCHEDULER_CLASS, crate::Access::Internal);
+        }
+        let rules = Arc::new(rules);
         // Linking is slow: done before taking the lock.
         let mut linked = Vec::with_capacity(classes.len());
         for (name, component, bytes) in classes {
@@ -260,11 +292,37 @@ impl ActorService {
                 }),
             );
         }
+        // The platform class survives removal of the last job: its actors
+        // must still read absence and drain any unanswered attempt.
+        if scheduler_version.is_some() {
+            let class = map.get(SCHEDULER_CLASS).ok_or_else(|| {
+                (
+                    SCHEDULER_CLASS.into(),
+                    Error::InvalidClass(SCHEDULER_CLASS.into(), "missing scheduler class".into()),
+                )
+            })?;
+            built.insert(
+                SCHEDULER_CLASS.into(),
+                Arc::new(ActorClass {
+                    seq,
+                    rules: Arc::clone(&rules),
+                    ..(**class).clone()
+                }),
+            );
+        }
         let assets = Arc::new(
             read_lock(&self.inner.assets)
                 .switched(assets)
                 .map_err(|e| ("_assets".into(), Error::NotAFront(e.to_string())))?,
         );
+        // Lock order is classes, then snapshot. After the last fallible
+        // step, keep the snapshot locked through the sequence store:
+        // job_version must not observe half of this publication.
+        let mut scheduler = self
+            .inner
+            .scheduler
+            .as_ref()
+            .map(|slot| slot.write().unwrap_or_else(|p| p.into_inner()));
         *self.inner.assets.write().unwrap_or_else(|p| p.into_inner()) = assets.clone();
         assets.prefetch();
         // The version's bindings, after the last step that may fail and
@@ -275,6 +333,9 @@ impl ActorService {
             self.inner.connectors.set_bindings(connections);
         }
         *map = built;
+        if let Some((current, version)) = scheduler.as_mut().zip(scheduler_version) {
+            **current = version;
+        }
         // Under the class lock: before an event takes one of them.
         self.inner.alarms.deployed(seq);
         self.inner
@@ -299,6 +360,10 @@ impl ActorService {
         self.inner
             .deploy_seq
             .store(seq, std::sync::atomic::Ordering::SeqCst);
+        drop(scheduler);
+        if let Some(reconcile) = &self.inner.scheduler_reconcile {
+            reconcile.request(seq);
+        }
         Ok(())
     }
 
@@ -388,6 +453,42 @@ impl ActorService {
         tracing::info!(classes_changed = changed, front_changed, "secrets applied");
     }
 
+    /// One public attempt. Never set the signed client-rule bit here.
+    fn refuse_app_request(&self) -> bool {
+        if self.inner.app_limits.take() {
+            return false;
+        }
+        crate::metrics::inc(&self.usage().rate_refusals);
+        true
+    }
+
+    pub(crate) fn refuse_subscription(&self) -> bool {
+        if !self.inner.app_limits.limits_requests() {
+            return false;
+        }
+        crate::metrics::inc(&self.usage().requests);
+        self.refuse_app_request()
+    }
+
+    fn app_rate_limit(
+        &self,
+    ) -> Option<hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>> {
+        if !self.refuse_app_request() {
+            return None;
+        }
+        let mut response = crate::http::text_response(
+            hyper::StatusCode::TOO_MANY_REQUESTS,
+            "app request limit exceeded\n",
+        );
+        // The rate is a positive integer per second. One token always
+        // takes at most a second to earn, rounded up for Retry-After.
+        response.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from_static("1"),
+        );
+        Some(response)
+    }
+
     /// Preserve ingress metadata through read-only routing. Admission must
     /// finish before a local mailbox is created, woken or reserved.
     pub(crate) fn prepare_ingress<B>(
@@ -403,6 +504,9 @@ impl ActorService {
             .is_none_or(|cluster| cluster.no_node_sends_here(req))
         {
             crate::cluster::strip_forward_marks(req.headers_mut());
+            if let Some(response) = self.app_rate_limit() {
+                return Some(response);
+            }
         }
         {
             let _classes = read_lock(&self.inner.classes);
@@ -472,6 +576,9 @@ impl ActorService {
         &self,
         req: &hyper::Request<B>,
     ) -> Option<hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>> {
+        if let Some(response) = self.app_rate_limit() {
+            return Some(response);
+        }
         let _classes = read_lock(&self.inner.classes);
         let limits = read_lock(&self.inner.limits);
         let pending = self
@@ -885,6 +992,7 @@ mod binding_swap_tests {
                     None,
                     &Default::default(),
                     Some(bindings(u16::try_from(seq).unwrap())),
+                    None,
                 )
                 .unwrap();
         }
@@ -936,6 +1044,7 @@ mod rate_review_tests {
                 &Default::default(),
                 None,
                 &Default::default(),
+                None,
                 None,
             )
             .unwrap();

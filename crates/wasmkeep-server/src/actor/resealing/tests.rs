@@ -171,6 +171,7 @@ impl App {
             number: 0,
             oldest: 0,
             used,
+            files: None,
         });
         keys.advance(secrets, from, to).await.unwrap();
         cluster.sealing().read_again(cluster.lease_epoch()).await;

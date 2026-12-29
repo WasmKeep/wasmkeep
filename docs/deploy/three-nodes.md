@@ -292,6 +292,7 @@ it exits with 1 if no node is live. See
   not have yet ([writes held by a peer](../what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
 - **Logs**: each node logs to the journal; `RUST_LOG=wasmkeep_server=debug`
   shows leases, forwarding and replication decisions.
+  [Read one app’s logs](../monitoring.md#read-one-apps-logs) across all three nodes with `wasmkeep logs`.
 - **Backups**: the bucket is the durable copy (with `peer-held` classes, the
   newest writes can still be on another node's disk only). Copy it somewhere the
   nodes cannot write, and restore that copy once before you need it (see

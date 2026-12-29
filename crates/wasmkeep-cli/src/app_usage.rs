@@ -13,7 +13,7 @@ use wasmkeep_server::metrics::USAGE_FIELDS as FIELDS;
 
 mod report;
 mod writer;
-pub(crate) use report::{Args, run};
+pub(crate) use report::{Args, run, today};
 pub(crate) use writer::Writer;
 
 type Store = Arc<dyn ObjectStore>;

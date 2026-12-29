@@ -82,7 +82,9 @@ pub(super) async fn limit<F: std::future::Future>(
             None => std::future::pending().await,
         }
     };
-    limit_with_failure(wall, may_act, lease_gone, flag, f).await?
+    let deadline = tokio::time::Instant::now().checked_add(wall);
+    let guest = crate::sql_queue::DEADLINE.scope(deadline, f);
+    limit_with_failure(wall, may_act, lease_gone, flag, guest).await?
 }
 
 /// What ends the guest is looked at before the guest, each time the event is
@@ -203,6 +205,13 @@ pub(super) async fn with_db<T: Send + 'static>(
     store.data_mut().with_db(f).await
 }
 
+type SqlSlot = Option<tokio::sync::OwnedSemaphorePermit>;
+
+enum DbWork {
+    Host,
+    Guest(SqlSlot),
+}
+
 type ResponseResult =
     Result<Response<HyperOutgoingBody>, wasmtime_wasi_http::p2::bindings::http::types::ErrorCode>;
 
@@ -275,6 +284,7 @@ impl ActorHost {
         // the commit is not fsynced locally as well. A node trusts a local
         // file again only if it is exactly the bucket's head
         // (`Replica::restore`), so nothing rests on what the disk kept.
+        let permit = self.sql_slot().await?;
         let mut replica = slot.lock().await;
         if let Some(reason) = replica.failed() {
             // The local database may be ahead of the bucket: run nothing
@@ -284,26 +294,27 @@ impl ActorHost {
                 message: format!("replication stopped ({reason}); retry"),
             }));
         }
-        let outcome = self
-            .with_guest_db(move |db| {
-                // Inside a transaction this runs only a COMMIT (refusing
-                // anything else before it runs): nothing in a transaction is
-                // durable before then. Either way no transaction is open
-                // past this point, so what follows uploads committed state.
-                let changed = db.exec_commit(&sql, &params).map_err(from_db_error)?;
-                debug_assert!(!db.in_transaction());
-                let alarm = db.alarm().map_err(from_db_error)?;
-                let indexed = db
-                    .meta(ALARM_INDEXED_KEY)
-                    .map_err(from_db_error)?
-                    .as_deref()
-                    .and_then(alarm_index::parse_meta);
-                Ok((changed, alarm, indexed))
-            })
-            .await?;
-        let (changed, alarm, indexed) = match outcome {
-            Ok(v) => v,
-            Err(e) => return Ok(Err(e)),
+        // A transaction allows only COMMIT here. Read the host's alarm
+        // rows after the guest worker has returned its slot.
+        let changed = match self
+            .guest_with_slot(permit, move |db| db.exec_commit(&sql, &params))
+            .await?
+        {
+            Ok(n) => n,
+            Err(e) => return Ok(Err(from_db_error(e))),
+        };
+        let db = self
+            .db
+            .as_mut()
+            .ok_or_else(|| wasmtime::format_err!("actor database unavailable"))?;
+        debug_assert!(!db.in_transaction());
+        let alarm = match db.alarm() {
+            Ok(alarm) => alarm,
+            Err(e) => return Ok(Err(from_db_error(e))),
+        };
+        let indexed = match db.meta(ALARM_INDEXED_KEY) {
+            Ok(meta) => meta.as_deref().and_then(alarm_index::parse_meta),
+            Err(e) => return Ok(Err(from_db_error(e))),
         };
         // The upload carries every change of the event so far, a pending
         // alarm included: list it in the bucket's index first (as `finish`
@@ -543,6 +554,7 @@ impl ActorHost {
             table: crate::guest_tables::resource_table(),
             db: Some(db),
             pending_db: None,
+            sql_queue: None,
             delete_requested: false,
             deleted: None,
             delete_retry: false,
@@ -569,6 +581,14 @@ impl ActorHost {
         &mut self,
         f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
     ) -> wasmtime::Result<T> {
+        self.dispatch_db(DbWork::Host, f).await
+    }
+
+    async fn dispatch_db<T: Send + 'static>(
+        &mut self,
+        kind: DbWork,
+        f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
+    ) -> wasmtime::Result<T> {
         self.drain_db().await?;
         let db = self
             .db
@@ -581,12 +601,27 @@ impl ActorHost {
         let work = Unrun::new(db);
         self.pending_db = Some(tokio::task::spawn_blocking(move || {
             let mut db = work.run();
+            // Cancellation can win after dispatch but before this thread
+            // starts. Host cleanup must still run. A running guest keeps
+            // its slot through the last instruction of the job.
+            let _slot = match kind {
+                DbWork::Guest(_) if result.is_closed() => return db,
+                DbWork::Guest(slot) => slot,
+                DbWork::Host => None,
+            };
             let out = crate::traces::with_context(context, || f(&mut db));
             let _ = result.send(out);
             db
         }));
         self.drain_db().await?;
         Ok(received.await?)
+    }
+
+    async fn sql_slot(&mut self) -> wasmtime::Result<SqlSlot> {
+        match &self.sql_queue {
+            Some(queue) => Ok(Some(queue.acquire().await?)),
+            None => Ok(None),
+        }
     }
 
     /// [`Self::with_db`] for a call that runs the guest's SQL: cancelled (its
@@ -599,15 +634,24 @@ impl ActorHost {
         f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
     ) -> futures_util::future::BoxFuture<'_, wasmtime::Result<T>> {
         Box::pin(async move {
-            self.drain_db().await?;
-            // Dropped with this future, it stops the statement.
-            let cut = self.db.as_mut().map(|db| db.statement_cut());
-            let out = self.with_db(f).await;
-            if let Some(cut) = cut {
-                cut.finished();
-            }
-            out
+            let slot = self.sql_slot().await?;
+            self.guest_with_slot(slot, f).await
         })
+    }
+
+    async fn guest_with_slot<T: Send + 'static>(
+        &mut self,
+        slot: SqlSlot,
+        f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
+    ) -> wasmtime::Result<T> {
+        self.drain_db().await?;
+        // Dropped with this future, it stops the statement.
+        let cut = self.db.as_mut().map(|db| db.statement_cut());
+        let out = self.dispatch_db(DbWork::Guest(slot), f).await;
+        if let Some(cut) = cut {
+            cut.finished();
+        }
+        out
     }
 
     /// Captures what was committed since the last capture, a capture that
@@ -1176,6 +1220,12 @@ impl env::Host for ActorHost {
         // The host's own, before the class's values, which every actor of the
         // class shares (ADR 0058, section 1.1).
         if name.starts_with(crate::env::HOST_PREFIX) {
+            if name == wasmkeep_sdk::jobs::HOST_JOB {
+                return Ok(self
+                    .call
+                    .as_ref()
+                    .and_then(|ctx| ctx.service.as_ref()?.upgrade()?.current_job(&ctx.me)));
+            }
             let incarnation = self.call.as_ref().and_then(|c| c.incarnation.as_deref());
             return Ok(incarnation
                 .filter(|_| name == crate::env::HOST_INCARNATION)

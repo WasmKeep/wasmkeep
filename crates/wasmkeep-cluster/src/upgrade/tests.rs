@@ -1401,8 +1401,8 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
         "format constants with no row in wasmkeep_cluster::upgrade::FORMATS (ADR 0043, \
          section 2): {missing:#?}"
     );
-    // The manifest's writer formats its number: 1 to 10 are its decoder's.
-    for number in 1..=10 {
+    // The manifest's writer formats its number: 1 to 11 are its decoder's.
+    for number in 1..=11 {
         assert!(seen.contains(&format!("wasmkeep-manifest {number}")));
     }
     for row in FORMATS {
@@ -1704,4 +1704,24 @@ fn witness_calls_require_the_floor_and_every_live_nodes_word() {
     let local = format("wasmkeep-witness-store 1").unwrap();
     assert_eq!(local.rule, Rule::Local);
     assert_eq!(local.since, v(0, 12));
+}
+
+#[test]
+fn manifest_11_needs_the_floor_and_every_node_to_run_jobs() {
+    let eleven = manifest_format(11).unwrap();
+    let ready = node("ready", "0.26.0", "live", "jobs");
+    let preview = node("preview", "0.26.0", "live", "witness");
+    let old = node("old", "0.25.0", "live", "jobs");
+    let floor = Ok(Some(v(0, 26)));
+    assert!(matches!(
+        gate(eleven, Ok(Some(v(0, 25))), [&ready]),
+        Err(Blocked::Floor { .. })
+    ));
+    assert!(matches!(
+        gate(eleven, floor.clone(), [&old]),
+        Err(Blocked::OlderNodes { .. })
+    ));
+    assert!(matches!(gate(eleven, floor.clone(), [&ready, &preview]),
+        Err(Blocked::Nodes { word: "jobs", nodes, .. }) if nodes == ["preview"]));
+    gate(eleven, floor, [&ready]).unwrap();
 }

@@ -259,8 +259,18 @@ pub(super) fn build_class(
     component: &Component,
     bytes: &[u8],
 ) -> Result<ActorClass, Error> {
-    ActorAddress::new(tenant, name, "x")
+    ActorAddress::application(tenant, name, "x")
         .map_err(|e| Error::InvalidClass(name.to_owned(), e.to_string()))?;
+    link_class(runtime, linker, name, component, bytes)
+}
+
+pub(super) fn link_class(
+    runtime: &Runtime,
+    linker: &Linker<ActorHost>,
+    name: &str,
+    component: &Component,
+    bytes: &[u8],
+) -> Result<ActorClass, Error> {
     // The world is chosen from the component alone (ADR 0048, section 1).
     let wasi3 = super::wasi3::targets(runtime.engine(), component);
     let wasi3_linker;

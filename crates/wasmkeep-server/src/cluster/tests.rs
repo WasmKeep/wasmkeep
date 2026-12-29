@@ -96,6 +96,7 @@ fn only_nodes_of_the_version_before_are_refused() {
         can_place: false,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -501,6 +502,106 @@ fn fast_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
     // The client's request budget scaled to these timings.
     config.after_removal_wait = Some(Duration::from_millis(2_500));
     Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
+}
+
+/// A live lease is not enough to take a command's one shared claim: the
+/// app's tombstone check must have passed too. Hold that barrier explicitly,
+/// without depending on how quickly the startup tasks happen to run.
+#[tokio::test]
+async fn an_unready_node_leaves_command_claims_for_ready_nodes() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let (a, b) = (fast_node("a", &store), fast_node("b", &store));
+    let (first, second) = tokio::join!(a.identity(), b.identity());
+    first.unwrap();
+    second.unwrap();
+    wait_lease_valid(&a).await;
+    wait_lease_valid(&b).await;
+    assert_eq!(a.not_ready(), None);
+    assert_eq!(b.not_ready(), None);
+
+    a.expect_app_check();
+    let why = "this node has not yet checked whether its app was deleted";
+    assert_eq!(a.not_ready(), Some(why));
+    let root = StateRoot::new("", "t", "default");
+    let key = crate::asks::key(&root, &wasmkeep_cluster::control::new_ordered_request_id());
+    assert_eq!(a.claim_ask(&key).await, Err(why.to_owned()));
+    let claimed = StorePath::from(crate::asks::claim_key(&key));
+    assert!(matches!(
+        store.head(&claimed).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert!(b.claim_ask(&key).await.unwrap());
+    let body = store.get(&claimed).await.unwrap().bytes().await.unwrap();
+    assert_eq!(&body[..], b"b\n");
+
+    // A separate request can wait for this same node to become ready.
+    let key = crate::asks::key(&root, &wasmkeep_cluster::control::new_ordered_request_id());
+    assert_eq!(a.claim_ask(&key).await, Err(why.to_owned()));
+    a.app_checked();
+    assert_eq!(a.not_ready(), None);
+    assert!(a.claim_ask(&key).await.unwrap());
+    assert!(
+        !b.claim_ask(&key).await.unwrap(),
+        "one node alone claims it"
+    );
+}
+
+/// A transient marker read must not consume a retry requested after a command
+/// could not be answered. The next unchanged marker still relists that request.
+#[tokio::test]
+async fn a_failed_marker_read_preserves_the_command_retry() {
+    let store = Arc::new(SlowNodeReads::default());
+    // Its startup check stays pending, so only these explicit passes list asks.
+    let node = quiet_node(&store);
+    let root = StateRoot::new("", "t", "default");
+    let key = crate::asks::key(&root, &control::new_ordered_request_id());
+    let ask = crate::asks::Ask {
+        run: "retry-after-marker-error".into(),
+        deploy: 1,
+        within_ms: 10_000,
+        held: Vec::new(),
+        call: None,
+    };
+    store
+        .put(&StorePath::from(key.clone()), ask.encode().into())
+        .await
+        .unwrap();
+    store
+        .put(
+            &StorePath::from(control::CHANGED),
+            bytes::Bytes::from_static(b"unchanged").into(),
+        )
+        .await
+        .unwrap();
+    let mut watch = control::ControlWatch::new();
+    let mut asked_with = None;
+    let marker = node.refresh_control_if_changed(&mut watch).await;
+    let unchanged = marker.clone();
+    node.list_asks_if_changed(marker, &mut asked_with).await;
+    assert_eq!(node.take_asks(), vec![key.clone()]);
+
+    node.look_for_asks_again();
+    *store.fail.lock().unwrap() = Some(control::CHANGED.into());
+    let marker = node.refresh_control_if_changed(&mut watch).await;
+    assert_eq!(marker, None, "the injected marker read failed");
+    node.list_asks_if_changed(marker, &mut asked_with).await;
+    assert!(node.take_asks().is_empty());
+
+    *store.fail.lock().unwrap() = None;
+    let marker = node.refresh_control_if_changed(&mut watch).await;
+    assert_eq!(marker, unchanged, "no new command announcement");
+    node.list_asks_if_changed(marker.clone(), &mut asked_with)
+        .await;
+    assert_eq!(
+        node.take_asks(),
+        vec![key],
+        "the unanswered command is retried"
+    );
+    node.list_asks_if_changed(marker, &mut asked_with).await;
+    assert!(
+        node.take_asks().is_empty(),
+        "a successful listing consumed the retry"
+    );
 }
 
 /// A [`fast_node`] whose lease outlasts a stalled runtime, for every test that
@@ -993,6 +1094,7 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
         instance: None,
         can_place: false,
         can_load_moves: false,
+        can_run_jobs: false,
         believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
@@ -1076,6 +1178,7 @@ async fn a_rewrite_sends_nothing_to_a_node_that_gave_the_witness_up() {
         instance: None,
         can_place: false,
         can_load_moves: false,
+        can_run_jobs: false,
         believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
@@ -1164,6 +1267,7 @@ async fn only_nodes_that_deliver_this_apps_alarms_share_the_sweep() {
         instance: None,
         can_place: false,
         can_load_moves: false,
+        can_run_jobs: false,
         believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
@@ -1226,6 +1330,7 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
             instance: None,
             can_place: false,
             can_load_moves: false,
+            can_run_jobs: false,
             believed_until_ms: u64::MAX,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
@@ -1309,6 +1414,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     instance: None,
                     can_place: false,
                     can_load_moves: false,
+                    can_run_jobs: false,
                     believed_until_ms: u64::MAX,
                     pool_claims: std::collections::BTreeMap::new(),
                     traces: false,
@@ -1331,6 +1437,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     instance: None,
                     can_place: false,
                     can_load_moves: false,
+                    can_run_jobs: false,
                     believed_until_ms: u64::MAX,
                     pool_claims: std::collections::BTreeMap::new(),
                     traces: false,
@@ -1353,6 +1460,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     instance: None,
                     can_place: false,
                     can_load_moves: false,
+                    can_run_jobs: false,
                     believed_until_ms: u64::MAX,
                     pool_claims: std::collections::BTreeMap::new(),
                     traces: false,
@@ -1629,6 +1737,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 instance: None,
                 can_place: false,
                 can_load_moves: false,
+                can_run_jobs: false,
                 believed_until_ms: u64::MAX,
                 pool_claims: std::collections::BTreeMap::new(),
                 traces: false,
@@ -1651,6 +1760,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 instance: None,
                 can_place: false,
                 can_load_moves: false,
+                can_run_jobs: false,
                 believed_until_ms: u64::MAX,
                 pool_claims: std::collections::BTreeMap::new(),
                 traces: false,
@@ -4560,6 +4670,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         can_place: false,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -4732,6 +4843,7 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         can_place: false,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -7682,6 +7794,7 @@ async fn a_peer_vouches_for_a_line_once_it_is_known_to_live() {
     let mut state = SealedState {
         keys: vec![0],
         seen: Some(Seen {
+            files: None,
             number: 0,
             oldest: 0,
             used: "unused".into(),
@@ -7759,6 +7872,7 @@ pub(super) fn node_info(id: &str) -> NodeInfo {
         can_place: false,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -10687,6 +10801,7 @@ async fn a_witness_whose_process_stops_is_away_not_leaving() {
         instance: None,
         can_place: false,
         can_load_moves: false,
+        can_run_jobs: false,
         believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,

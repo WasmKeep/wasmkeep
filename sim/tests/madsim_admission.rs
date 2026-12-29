@@ -129,3 +129,45 @@ fn admission_stays_bounded_until_detached_resources_close() {
 fn an_admission_schedule_replays_with_the_same_seed() {
     assert_eq!(simulate(73), simulate(73));
 }
+
+#[allow(unreachable_pub)]
+#[path = "../../crates/wasmkeep-server/src/app_limits.rs"]
+mod app_limits;
+
+/// Calls made before a restart can still be waiting for an owner when
+/// another runtime starts. The order in which lookups finish must not
+/// affect the burst. The TLS test exercises the actual forward and move.
+#[test]
+fn overlapping_runtimes_spend_one_burst_before_their_lookups() {
+    for seed in 0..wasmkeep_sim::seeds() {
+        let runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+        runtime.block_on(async move {
+            let mut limits = app_limits::AppLimits::default();
+            limits.set_request_rate(100, 20).unwrap();
+            assert!(limits.configured());
+            assert_eq!(limits.request_caps(), Some((100, 20)));
+            let mut rng = Rng::new(seed);
+            let mut attempts = Vec::new();
+            for _ in 0..40 {
+                let runtime = limits.clone();
+                let arrival = Duration::from_micros(rng.below(4_000));
+                let lookup = Duration::from_millis(1 + rng.below(20));
+                attempts.push(madsim::task::spawn(async move {
+                    sleep(arrival).await;
+                    if !runtime.take() {
+                        return 0;
+                    }
+                    sleep(lookup).await;
+                    1
+                }));
+            }
+            let mut admitted = 0;
+            for task in attempts {
+                admitted += task.await.unwrap();
+            }
+            assert_eq!(admitted, 20, "seed {seed}");
+            sleep(Duration::from_millis(10)).await;
+            assert!(limits.take(), "seed {seed}");
+        });
+    }
+}

@@ -1,0 +1,222 @@
+accept
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 1
+
+accept
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+zone Etc/One 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed b25l
+job daily MCAzICogKiAq Etc/One worker bWFpbg== /daily?day=1 12 25 1
+job hourly MCAzICogKiAq Etc/One worker bWFpbg== /daily?day=1 12 25 1
+
+accept
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+zone Etc/One 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed b25l
+zone Etc/Two 3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3 dHdv
+job daily MCAzICogKiAq Etc/One worker bWFpbg== /daily?day=1 12 25 1
+job hourly MCAzICogKiAq Etc/Two worker bWFpbg== /daily?day=1 12 25 1
+
+accept
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily NzIgNCAqICogKg== UTC worker bWFpbg== /daily?day=1 100 1 1
+
+accept
+wasmkeep-manifest 11
+class counter 24eaf3439a60c96764c4f2c92a0a81b52bd4fe5d5b91f090184a0f6486b1bf29
+access counter internal
+zone Etc/GMT+5 0b1b6ca32ab1957745cee14eb96148ad0894aa38a639648f3a1ebdc7f34d10b9 VFppZgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAT//7mwAABFU1QA
+job nightly MCAzICogKiAq Etc/GMT+5 counter bWFpbg== /daily 12 25 1
+
+accept
+wasmkeep-manifest 11
+class counter 24eaf3439a60c96764c4f2c92a0a81b52bd4fe5d5b91f090184a0f6486b1bf29
+access counter internal
+zone Etc/GMT+5 b8a13f54f29fc46c9812ccaa57f0dd136316e79becfea522a0e7489f91a8a1b7 VFppZjIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAT//7mwAABFU1QAVFppZjIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAT//7mwAABFU1QACkVTVDUK
+job nightly MCAzICogKiAq Etc/GMT+5 counter bWFpbg== /daily 12 25 1
+
+accept
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /|{}<> 1 1 1
+
+refuse
+wasmkeep-manifest 11
+class counter 24eaf3439a60c96764c4f2c92a0a81b52bd4fe5d5b91f090184a0f6486b1bf29
+access counter internal
+job nightly MCAzICogKiAq Etc/GMT+5 b8a13f54f29fc46c9812ccaa57f0dd136316e79becfea522a0e7489f91a8a1b7 counter bWFpbg== /daily VFppZjIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAT//7mwAABFU1QAVFppZjIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAT//7mwAABFU1QACkVTVDUK 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 025 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 +12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 body 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAgMyAqICogKg== UTC worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== //host 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker open
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker YS9i /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job weekly MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 1
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+zone Etc/One 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed b25l
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq Etc/One worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+zone UTC 52d47a49560530e63b703272a1fd2c3c116af04605fb40d610c40ffaa1dbc65e VVRDMA==
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+zone Etc/One 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed b25l
+zone Etc/One 3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3 dHdv
+job daily MCAzICogKiAq Etc/One worker bWFpbg== /daily?day=1 12 25 1
+job hourly MCAzICogKiAq Etc/One worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+zone Etc/Two 3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3 dHdv
+zone Etc/One 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed b25l
+job daily MCAzICogKiAq Etc/One worker bWFpbg== /daily?day=1 12 25 1
+job hourly MCAzICogKiAq Etc/Two worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq Etc/One worker bWFpbg== /daily?day=1 12 25 1
+zone Etc/One 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed b25l
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+zone Etc/One 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed dHdv
+job daily MCAzICogKiAq Etc/One worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 012 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 0 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 101 25 1
+
+accept
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 26 1
+
+accept
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 3600 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 3601 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 0 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MA0zICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily#day 12 25 1
+
+refuse
+wasmkeep-manifest 11
+class worker aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access worker internal
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 1
+job daily MCAzICogKiAq UTC worker bWFpbg== /daily?day=1 12 25 1

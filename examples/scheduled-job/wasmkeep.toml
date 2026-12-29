@@ -1,0 +1,16 @@
+# Needs an app whose upgrade floor is 0.26: docs/scheduled-jobs.md.
+[app]
+tenant = "acme"
+name = "scheduled-demo"
+
+[classes.reports]
+component = "target/wasm32-wasip2/release/scheduled_job.wasm"
+build = "cargo build --release --locked --target wasm32-wasip2"
+watch = ["src", "Cargo.toml"]
+access = "internal"
+
+[jobs.nightly]
+cron = "0 3 * * *"
+timezone = "UTC"
+actor = "reports/main"
+path = "/daily"

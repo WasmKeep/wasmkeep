@@ -53,6 +53,7 @@ use wasmkeep_cluster::replication::{
 };
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::{alarm_index, app_format, blob_sweep};
+use wasmkeep_server::file_inventory::file_epoch;
 use wasmkeep_server::history;
 use wasmkeep_server::sealed::{Form, SealedError};
 use wasmkeep_server::secrets::SecretsKey;
@@ -62,6 +63,11 @@ use crate::actor_groups::group_listing;
 use crate::waiting::{self, Heard, Waiting};
 
 type Store = Arc<dyn ObjectStore>;
+
+/// Refuse mutations before they reach the inspector's bucket.
+pub fn read_only(store: Store) -> Store {
+    store::ReadOnly::wrap(store).0
+}
 type Objects = BTreeMap<String, ObjectMeta>;
 
 /// Actors, records and entries checked at once.
@@ -1665,13 +1671,16 @@ impl Run {
                 return None;
             }
         };
-        let Some(manifest) = std::str::from_utf8(&body).ok().and_then(Manifest::parse) else {
-            problems.push(problem(
-                spelled(&key),
-                "deploy",
-                "the manifest does not parse (a newer WasmKeep's, or damaged)",
-            ));
-            return None;
+        let manifest = match Manifest::decode(&body) {
+            Ok(manifest) => manifest,
+            Err(why) => {
+                problems.push(problem(
+                    spelled(&key),
+                    "deploy",
+                    format!("the manifest does not parse (a newer WasmKeep's, or damaged): {why}"),
+                ));
+                return None;
+            }
         };
         let mut named: Vec<(String, &str, u64)> = Vec::new();
         for (class, digest) in &manifest.classes {
@@ -2823,23 +2832,6 @@ impl Run {
         report.notes.sort();
         Ok(())
     }
-}
-
-/// The epoch of a file's key under `blobs/`,
-/// `<epoch>/<class>/<name id>/<incarnation>/<key>` or
-/// `<epoch>/_front/main/0/<key>`; `None` for any other key.
-pub(crate) fn file_epoch(rel: &str) -> Option<&str> {
-    let mut parts = rel.splitn(5, '/');
-    let (epoch, class, id, incarnation, key) = (
-        parts.next()?,
-        parts.next()?,
-        parts.next()?,
-        parts.next()?,
-        parts.next()?,
-    );
-    let front = (class, id, incarnation) == ("_front", "main", "0");
-    let actor = blob_sweep::parse_key(&format!("{class}/{id}/{incarnation}")).is_some();
-    (blob_sweep::is_epoch(epoch) && (front || actor) && !key.is_empty()).then_some(epoch)
 }
 
 fn tally(report: &mut AppReport, actor: &Actor) {

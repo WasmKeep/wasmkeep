@@ -469,3 +469,61 @@ tests:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 90m
         exp_samples: []
+
+  - name: A node whose clock is off from the others'
+    interval: 30s
+    input_series:
+      # Behind for 80 minutes, then set right.
+      - series: wasmkeep_clock_offset_milliseconds{job="wasmkeep",instance="behind",to="nodes"}
+        values: '-4200x160 30x160'
+      # Set by a time service within a few minutes: nothing to do.
+      - series: wasmkeep_clock_offset_milliseconds{job="wasmkeep",instance="soon",to="nodes"}
+        values: '100x38 1500x4 100x280'
+      # Within what the leases allow.
+      - series: wasmkeep_clock_offset_milliseconds{job="wasmkeep",instance="near",to="nodes"}
+        values: '900x320'
+      # The bucket's clock is the wrong one, and the nodes agree.
+      - series: wasmkeep_clock_offset_milliseconds{job="wasmkeep",instance="near",to="bucket"}
+        values: '60000x320'
+    alert_rule_test:
+      - alertname: WasmKeepClockOff
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: WasmKeepClockOff
+        eval_time: 21m
+        exp_alerts:
+          - exp_labels: {"job": "wasmkeep", "instance": "behind", "to": "nodes", "severity": "warning"}
+            exp_annotations:
+              summary: "The clock of behind is 4200 ms off from the other nodes'"
+              description: "The nodes' leases allow for one second. From seven seconds apart on, a node that loses the bucket can act for an actor that another one has taken. Look at the time service of this machine (timedatectl, chronyc tracking) and have it set the clock. If two nodes name each other, either clock may be the wrong one: compare both with a third."
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 90m
+        exp_samples: []
+
+  - name: The backup timer stopped or its textfile disappeared
+    interval: 1m
+    input_series:
+      - series: wasmkeep_backup_last_verified_timestamp_seconds{instance="runner",tenant="acme",app="shop"}
+        values: '_ 60x14'
+      - series: wasmkeep_backup_alert_after_seconds{instance="runner",tenant="acme",app="shop"}
+        values: '300x15'
+      - series: wasmkeep_backup_last_verified_timestamp_seconds{instance="runner",tenant="acme",app="lost"}
+        values: '_ 60 stale'
+      - series: wasmkeep_backup_alert_after_seconds{instance="runner",tenant="acme",app="lost"}
+        values: '_ 93600 stale'
+    alert_rule_test:
+      - alertname: WasmKeepBackupStale
+        eval_time: 6m
+        exp_alerts: []
+      - alertname: WasmKeepBackupStale
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels: {instance: runner, tenant: acme, app: shop, severity: warning}
+            exp_annotations:
+              summary: Check backups for acme/shop on runner
+              description: The last verified backup is overdue or its time is missing or invalid. Check the timer journal, clock and node_exporter textfile.
+          - exp_labels: {instance: runner, tenant: acme, app: lost, severity: warning}
+            exp_annotations:
+              summary: Check backups for acme/lost on runner
+              description: The last verified backup is overdue or its time is missing or invalid. Check the timer journal, clock and node_exporter textfile.

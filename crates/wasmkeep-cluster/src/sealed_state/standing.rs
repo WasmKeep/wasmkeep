@@ -21,7 +21,7 @@
 //!
 //! [ADR 0051]: ../../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 
-use super::{Current, HALF_WAY, SealedState, Seen, Use};
+use super::{Current, HALF_WAY, OfFiles, SealedState, Seen, Use};
 
 /// What the record of the app's upgrade floor says of its encryption, for a node that may
 /// not read its data keys.
@@ -236,6 +236,8 @@ pub struct Node {
     pub asks: bool,
     /// It serves such an app.
     pub serves: bool,
+    /// Also one whose files are encrypted.
+    pub serves_files: bool,
     /// For how long it goes on once the data key in use cannot be read, or the line may
     /// not be (ms).
     pub stale_ms: u64,
@@ -463,6 +465,19 @@ impl<W: Clone + PartialEq> Standing<W> {
         match self.stands {
             Stands::Sealed(line) => Some(line),
             Stands::NotAsked | Stands::Unread | Stands::Plain => None,
+        }
+    }
+
+    /// How the app's files are encrypted; `Some(None)`: they are in the clear. `None`: this
+    /// node has to look first. An app gets encrypted files at its first deploy alone, before a
+    /// node runs it, so one that is known to run without stays so.
+    #[must_use]
+    pub fn files(&self) -> Option<Option<OfFiles>> {
+        match self.stands {
+            Stands::NotAsked => Some(None),
+            Stands::Plain if !self.must_look() => Some(None),
+            Stands::Sealed(line) => Some(line.files),
+            Stands::Plain | Stands::Unread => None,
         }
     }
 
@@ -822,7 +837,12 @@ impl<W: Clone + PartialEq> Standing<W> {
                 self.waiting = None;
                 self.stands = stands;
                 self.furthest = checked.or(self.furthest);
-                let unserved = matches!(stands, Stands::Sealed(_)) && !self.node.serves;
+                let unserved = match stands {
+                    Stands::Sealed(line) => {
+                        !self.node.serves || (line.files.is_some() && !self.node.serves_files)
+                    }
+                    Stands::NotAsked | Stands::Unread | Stands::Plain => false,
+                };
                 self.reason = unserved.then_some(Reason::Version);
             }
             Kind::Refuse(reason) => {
@@ -879,6 +899,7 @@ impl<W: Clone + PartialEq> Standing<W> {
                 number: line.number,
                 oldest: line.oldest,
                 used: line.used.word().into(),
+                files: line.files.map(OfFiles::said),
             }),
             refused: reason.map(|reason| reason.word().to_owned()),
             lacks: match reason {
@@ -917,6 +938,7 @@ mod tests {
     const NODE: Node = Node {
         asks: true,
         serves: true,
+        serves_files: true,
         stale_ms: 10,
     };
 
@@ -925,6 +947,7 @@ mod tests {
             number,
             oldest: 0,
             used,
+            files: None,
         }
     }
 
@@ -1193,6 +1216,7 @@ mod tests {
         let node = Node {
             asks: false,
             serves: false,
+            serves_files: false,
             ..NODE
         };
         let mut standing: Standing<&'static str> = Standing::new(node);

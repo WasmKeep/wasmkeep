@@ -4,6 +4,8 @@
 //! `wasmkeep deploy` and `wasmkeep dev`; the deployed app is what the file
 //! says.
 
+pub(crate) mod jobs;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -24,10 +26,13 @@ pub(crate) struct Project {
     pub(crate) dir: PathBuf,
     pub(crate) tenant: String,
     pub(crate) name: String,
+    /// `encrypt`: the app is encrypted from its first deploy on (ADR 0063).
+    pub(crate) encrypt: bool,
     /// `[front]`, if any.
     pub(crate) front: Option<Item>,
     /// `[classes.<name>]`, by name.
     pub(crate) classes: BTreeMap<String, Class>,
+    pub(crate) jobs: BTreeMap<String, jobs::Job>,
     pub(crate) dev: Dev,
     pub(crate) limits: wasmkeep_server::apps::limits::Policies,
     /// `[connections.<binding>]` (ADR 0032, section 3), by binding name:
@@ -110,8 +115,10 @@ const TOP: &[&str] = &[
     "limits",
     "assets",
     "connections",
+    "jobs",
 ];
-const APP: &[&str] = &["tenant", "name"];
+const APP: &[&str] = &["tenant", "name", ENCRYPT];
+const ENCRYPT: &str = "encrypt";
 const FRONT: &[&str] = &["component", "build", "config", "requires", "watch"];
 const CLASS: &[&str] = &[
     "component",
@@ -463,7 +470,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
     let app_at = get(root, "app").map_or(0..0, |(k, _)| k.span());
     known_keys(&src, app, "[app]", APP)?;
     let mut names = Vec::new();
-    for key in APP {
+    for key in APP.iter().filter(|key| **key != ENCRYPT) {
         let value = string(&src, app, key, "[app]")?
             .ok_or_else(|| format!("{}: [app] {key} is required", src.at(app_at.clone())))?;
         if !wasmkeep_runtime::is_identifier(&value) {
@@ -477,6 +484,21 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
         }
         names.push(value);
     }
+    let encrypt = match get(app, ENCRYPT) {
+        None => false,
+        Some((_, v)) => match v.get_ref() {
+            DeValue::Boolean(encrypt) => *encrypt,
+            other => {
+                return src.err(
+                    v.span(),
+                    format!(
+                        "[app] encrypt: expected true or false, got {}",
+                        other.type_str()
+                    ),
+                );
+            }
+        },
+    };
     if app_only {
         let mut names = names.into_iter();
         return Ok(Project {
@@ -485,8 +507,10 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
             dir: dir.clone(),
             tenant: names.next().unwrap_or_default(),
             name: names.next().unwrap_or_default(),
+            encrypt,
             front: None,
             classes: BTreeMap::new(),
+            jobs: BTreeMap::new(),
             limits: Default::default(),
             dev: Dev {
                 env: dir.join(".env.local"),
@@ -683,6 +707,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
     } else {
         None
     };
+    let jobs = jobs::parse(&src, root, &classes)?;
     let connections = connections(&src, root, front.is_some(), &classes)?;
     if front.is_none() && classes.is_empty() && assets.is_none() {
         return Err(format!(
@@ -801,8 +826,10 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
         dir,
         tenant: names.next().unwrap_or_default(),
         name: names.next().unwrap_or_default(),
+        encrypt,
         front,
         classes,
+        jobs,
         limits,
         dev,
         connections,
@@ -1329,7 +1356,11 @@ pub(crate) fn read_parts(project: &Project, warn: &mut dyn FnMut(String)) -> any
 /// What a deploy from the file asks of the bucket: exactly the file, every
 /// rule written, values and required names removed where the file has
 /// none, the front set or removed (ADR 0026).
-pub(crate) fn to_changes(project: &Project, parts: Parts) -> wasmkeep_server::apps::Changes {
+pub(crate) fn to_changes(
+    project: &Project,
+    parts: Parts,
+    schedules: wasmkeep_server::apps::jobs::ScheduleSet,
+) -> wasmkeep_server::apps::Changes {
     use wasmkeep_server::apps::{Changes, Part};
     let Parts {
         front,
@@ -1365,6 +1396,8 @@ pub(crate) fn to_changes(project: &Project, parts: Parts) -> wasmkeep_server::ap
         _ => None,
     };
     let mut changes = Changes::whole(front, classes);
+    // The project replaces the complete schedule set; an empty set removes it.
+    changes.schedules = Some(schedules);
     changes.limits = Some(project.limits.clone());
     changes.connections = Some(project.connections.clone());
     changes

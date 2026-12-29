@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use super::{
-    Current, History, Plain, RESERVATION, StateKeyError, StateKeys, Use, age, answered, copy_name,
-    created_ms, id_of, parse_copy, unwrap_copy,
+    Current, FilesUse, History, Plain, RESERVATION, StateKeyError, StateKeys, Use, age, answered,
+    copy_name, created_ms, id_of, parse_copy, unwrap_copy,
 };
 use wasmkeep_cluster::sealed_state::standing::Marked;
 use wasmkeep_cluster::state_root::StateRoot;
@@ -326,11 +326,21 @@ impl Report {
             Standing::Line { .. } | Standing::NoKeys => {}
         }
         if self.sealed() == Some(true) {
-            self.notes.push(
-                "only actors' state is encrypted: files (`wasmkeep:actor/blobs`), static assets, \
-                 names and sizes are not"
+            let files = line.and_then(|line| line.files);
+            self.notes.push(match files.map(|files| files.used) {
+                None => "only actors' state is encrypted: files (`wasmkeep:actor/blobs`), static \
+                         assets, names and sizes are not"
                     .into(),
-            );
+                Some(FilesUse::SealedOnly) => "files are encrypted too, and one in the clear is \
+                                               refused. Static assets, names and sizes are not \
+                                               encrypted"
+                    .into(),
+                Some(FilesUse::Sealed) => "files are encrypted too, but one in the clear is still \
+                                           read: the deploy that began it was cut off, or another \
+                                           came first. Static assets, names and sizes are not \
+                                           encrypted"
+                    .into(),
+            });
         }
         let sealed = self.sealed() == Some(true);
         for (id, _) in self.tried.iter().filter(|(_, at)| sealed && at.is_none()) {
@@ -677,6 +687,10 @@ impl Report {
                 "data_key": line.number,
                 "oldest_accepted": line.oldest,
                 "use": line.used.word(),
+                "files": line.files.map(|files| json!({
+                    "use": files.used.word(),
+                    "oldest_accepted": files.oldest,
+                })),
                 "authentic": match &self.standing {
                     Standing::Broken { .. } => Some(false),
                     _ => checked.then_some(true),

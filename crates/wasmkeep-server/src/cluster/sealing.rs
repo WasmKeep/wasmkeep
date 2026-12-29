@@ -43,7 +43,7 @@ use wasmkeep_cluster::sealed_state::standing::{
     Answer, Found, KeyFault, Node, Peers, Reason, Since, Standing, Told, Verdict,
 };
 use wasmkeep_cluster::sealed_state::{Pass, SealedState, Writing};
-use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
+use wasmkeep_cluster::upgrade::{FILES_SEALING_BUILT, STATE_SEALING_BUILT};
 
 use super::*;
 use crate::sealed::{self, Accept, DataKey, Form, ObjectName, SealedError};
@@ -52,7 +52,9 @@ use crate::state_keys::{
     Current, Glance, Marked, NoAnswer, Stand, StateKeyError, StateKeys, Use, denied_warning, within,
 };
 
+mod files;
 mod object;
+pub(crate) use files::ClusterFiles;
 use object::SEALS_HISTORY;
 #[cfg(feature = "test-hooks")]
 pub use object::history_writers;
@@ -104,6 +106,9 @@ pub struct SealingConfig {
     /// sealed, whatever it can do. Tests turn it on, to be a later one.
     #[doc(hidden)]
     pub serves: bool,
+    /// The same of an app whose files are encrypted (ADR 0063).
+    #[doc(hidden)]
+    pub files: bool,
     /// How long the app is still served once its current data key cannot be
     /// read: [`crate::secret_store::STALE_AFTER`]. Tests shorten it.
     #[doc(hidden)]
@@ -127,6 +132,7 @@ impl Default for SealingConfig {
             secrets: Vec::new(),
             on: STATE_SEALING_BUILT,
             serves: STATE_SEALING_BUILT && SEALS_HISTORY,
+            files: FILES_SEALING_BUILT,
             stale_after: crate::secret_store::STALE_AFTER,
             reseals: true,
             reseal_every: Duration::from_secs(10 * 60),
@@ -504,6 +510,7 @@ impl Sealing {
                 standing: Standing::new(Node {
                     asks: config.on,
                     serves: config.serves,
+                    serves_files: config.files,
                     stale_ms: u64::try_from(config.stale_after.as_millis()).unwrap_or(u64::MAX),
                 }),
                 held: BTreeMap::new(),
@@ -1268,6 +1275,12 @@ impl Sealing {
             Reason::NoKey { number, under } => self.lacks(*number, under),
             Reason::KeyMissing(why) => self.broken(why),
             Reason::Broken(why) => self.broken(why),
+            Reason::Version if self.config.serves => format!(
+                "{app} has encrypted files, and this version ({}) does not serve such an app: it \
+                 needs WasmKeep {}",
+                crate::VERSION,
+                wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE
+            ),
             Reason::Version => {
                 format!(
                     "{app} is encrypted in the bucket, and this version ({}) does not serve such \

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{ROOTED_TOKEN, Writes, limits};
 use crate::access::AccessRules;
@@ -76,6 +77,10 @@ impl Current {
 /// What `wasmkeep deploy` changes (ADR 0013).
 #[derive(Default)]
 pub struct Changes {
+    /// The complete job and embedded timezone set: `None` preserves it,
+    /// `Some(Default::default())` removes it, and `Some(set)` replaces it.
+    /// Targets are validated against the resulting classes and access rules.
+    pub schedules: Option<super::jobs::ScheduleSet>,
     /// Keep, replace, or remove the static assets index.
     pub assets: crate::assets::Change,
     /// Read contents back as well as checking their sizes.
@@ -189,6 +194,7 @@ impl Changes {
     pub fn whole(front: Option<Part>, classes: Vec<(String, String, Part)>) -> Self {
         let mut changes = Self {
             classes: Some(Vec::new()),
+            schedules: Some(Default::default()),
             every_rule: true,
             assets: crate::assets::Change::Remove,
             limits: Some(Default::default()),
@@ -266,10 +272,49 @@ impl std::fmt::Debug for Changes {
     }
 }
 
+/// One selected deploy and the version loaded from its immutable directory.
+#[derive(Clone, Debug)]
+pub struct DeployedVersion {
+    /// The selected pointer; loading never rereads `current`.
+    pub current: Current,
+    /// The data belonging to `current.version`.
+    pub version: Version,
+}
+
+/// The immutable deployment selected for a service start. Constructed from the
+/// loaded version before its component and configuration fields are consumed.
+#[derive(Clone)]
+pub struct StartupSnapshot {
+    pub(crate) current: Current,
+    pub(crate) manifest: Arc<Manifest>,
+}
+
+impl std::fmt::Debug for StartupSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartupSnapshot")
+            .field("current", &self.current)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeployedVersion {
+    /// Preserve the selected pointer and exact loaded manifest without reading
+    /// the bucket again, even if `current` advances while components compile.
+    pub fn startup_snapshot(&self) -> StartupSnapshot {
+        StartupSnapshot {
+            current: self.current.clone(),
+            manifest: Arc::clone(&self.version.manifest),
+        }
+    }
+}
+
 /// What a node runs for one version (ADR 0013). Its `Debug` shows names
 /// and sizes, never a configuration value.
 #[derive(Clone)]
 pub struct Version {
+    /// The exact manifest used to load this version, including embedded zone rules.
+    /// Shared by clones and deliberately omitted from `Debug`.
+    pub manifest: Arc<Manifest>,
     /// Verified static assets of this version.
     pub assets: Option<crate::assets::Deployed>,
     /// Each class's component bytes.
@@ -376,6 +421,12 @@ pub(super) fn parse_config(bytes: &[u8]) -> Result<Vars, String> {
 /// configuration digests, and the version before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
+    /// One file per named zone. UTC has no file (ADR 0062).
+    pub zones: BTreeMap<String, std::sync::Arc<[u8]>>,
+    /// Scheduled jobs in name order.
+    pub jobs: BTreeMap<String, super::jobs::Job>,
+    /// Publication sequence at the start of each continuous job definition.
+    pub job_continuity: BTreeMap<String, u64>,
     /// SHA-256 of the canonical static assets index (format 7).
     pub assets: Option<String>,
     /// The version that was current when this one was deployed.
@@ -985,10 +1036,10 @@ impl Manifest {
             .collect()
     }
 
-    /// The lines that make the version: classes, then rules, then
-    /// configuration digests. Without rules or configuration, exactly the
-    /// class table, so versions deployed before ADR 0013 keep their id.
-    pub(super) fn identity(&self) -> String {
+    /// Compare the contents of two versions, including job lines and their
+    /// rule bytes. The previous version and directory id do not count.
+    #[must_use]
+    pub fn identity(&self) -> String {
         let mut out = Self::table(&self.classes);
         if let Some(digest) = &self.front {
             out.push_str(&format!("front main {digest}\n"));
@@ -1029,9 +1080,20 @@ impl Manifest {
         for (binding, connection) in &self.connections {
             out.push_str(&connection.line(binding));
         }
+        for (name, rules) in &self.zones {
+            out.push_str(&super::jobs::zone_line(name, rules));
+        }
+        for (name, job) in &self.jobs {
+            out.push_str(&super::jobs::line(
+                job,
+                name,
+                self.job_continuity.get(name).copied().unwrap_or(0),
+            ));
+        }
         out
     }
 
+    /// 11 with a scheduled job (ADR 0062),
     /// 10 with a connection (ADR 0032, section 3); 9 with a `peer-held`
     /// class (ADR 0046); 8 with a per-class placement
     /// key (ADR 0043, section 2), the first number behind the upgrade
@@ -1043,7 +1105,9 @@ impl Manifest {
     /// ADR 0013, kept as the minimal one), else 2.
     #[must_use]
     pub fn format_number(&self) -> u8 {
-        if !self.connections.is_empty() {
+        if !self.jobs.is_empty() {
+            11
+        } else if !self.connections.is_empty() {
             10
         } else if !self.peer_held.is_empty() {
             9
@@ -1077,6 +1141,23 @@ impl Manifest {
 
     /// Decode a deploy manifest without contacting or mutating the app.
     pub fn parse(text: &str) -> Option<Self> {
+        Self::decode(text.as_bytes()).ok()
+    }
+
+    /// Read stored bytes for inspection or backup. A job error names the job.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| super::jobs::utf8_error(&bytes[..e.valid_up_to()]))?;
+        if text.lines().next() == Some("wasmkeep-manifest 11") {
+            if bytes.len() > super::MAX_MANIFEST {
+                return Err("manifest 11 exceeds 1 MiB".into());
+            }
+            return super::jobs::parse(text);
+        }
+        Self::parse_table(text).ok_or_else(|| "invalid manifest".into())
+    }
+
+    pub(super) fn parse_table(text: &str) -> Option<Self> {
         let mut lines = text.lines();
         let format = match lines.next()? {
             "wasmkeep-manifest 1" => 1,
@@ -1089,9 +1170,13 @@ impl Manifest {
             "wasmkeep-manifest 8" => 8,
             "wasmkeep-manifest 9" => 9,
             "wasmkeep-manifest 10" => 10,
+            "wasmkeep-manifest 11" => 11,
             _ => return None,
         };
         let mut manifest = Self {
+            zones: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            job_continuity: BTreeMap::new(),
             assets: None,
             previous: None,
             classes: BTreeMap::new(),
@@ -1155,9 +1240,8 @@ impl Manifest {
                     manifest.assets = Some(d.into());
                 }
                 (Some("previous"), Some(v), None, None) => manifest.previous = Some(v.to_owned()),
-                // `_front` is never a class (no class of that name ever
-                // linked, in any format): it names the front.
-                (Some("class"), Some(n), Some(d), None) if n != FRONT => {
+                // Only app classes can supply components.
+                (Some("class"), Some(n), Some(d), None) if wasmkeep_runtime::is_identifier(n) => {
                     manifest.classes.insert(n.to_owned(), d.to_owned());
                 }
                 // At most one front, named `main`.

@@ -1,13 +1,141 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>WasmKeep inspector</title>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WasmKeep inspector</title>
 <style>
-:root{color-scheme:light dark;font:16px/1.5 system-ui,sans-serif}body{max-width:1100px;margin:2rem auto;padding:0 1rem}h1,h2{line-height:1.2}section{border:1px solid #8888;border-radius:.5rem;padding:1rem;margin:1rem 0}label{display:block;font-weight:600;margin-top:.6rem}button,select,textarea,input{font:inherit;padding:.5rem;max-width:100%}button{cursor:pointer;margin:.4rem .4rem .4rem 0}button:disabled{cursor:default}textarea{box-sizing:border-box;width:100%;min-height:7rem}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:28rem;overflow:auto} :focus-visible{outline:3px solid #3688ec;outline-offset:3px}#message{min-height:1.5rem}svg{width:1.2rem;height:1.2rem;vertical-align:middle}table{border-collapse:collapse}th,td{border:1px solid #8888;text-align:left;padding:.4rem;white-space:pre-wrap;overflow-wrap:anywhere}.scroll{overflow:auto;max-height:35rem}.note{max-width:85ch}
+:root {
+  color-scheme:light dark; font:16px/1.5 system-ui,sans-serif;
+  --paper:#f5f7fb; --panel:#fff; --ink:#182336; --quiet:#516178; --line:#dbe2ec;
+  --brand:#5044bb; --soft:#efedff; --ok:#09654c; --tint:#dcf7ec;
+  --warn:#913306; --wash:#fff0dc; --edge:#d46219;
+}
+@media(prefers-color-scheme:dark) {
+  :root {
+    --paper:#0e1420; --panel:#182130; --ink:#eff3fc; --quiet:#b0bfd3; --line:#324056;
+    --brand:#beb6ff; --soft:#302c51; --ok:#83ebc6; --tint:#153f39;
+    --warn:#ffbf88; --wash:#402819; --edge:#ff9e56;
+  }
+}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--paper);color:var(--ink);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+header{background:var(--panel);border-bottom:1px solid var(--line)}
+main,nav{width:min(92%,74rem);margin:auto}
+nav,.row,.group,button{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap}
+nav,.row{justify-content:space-between}
+nav{padding:.9rem 0;font-size:.9rem}
+nav strong{font-size:1.13rem;letter-spacing:-.04em}
+nav svg{color:var(--brand);width:1.8rem;height:1.8rem}
+a,summary{color:var(--brand);font-weight:600;text-underline-offset:.23em}
+main{padding:1.6rem 0 4rem}
+h1,h2,h3,h4,p,dl,dd,ol{margin:0}
+h1,h2,h3,h4{line-height:1.25;letter-spacing:-.025em}
+h1{font-size:clamp(1.7rem,4vw,2.35rem)}
+h2{font-size:1.28rem;margin:1.5rem 0 .8rem}
+h3{font-size:1.1rem}
+h4{margin:1rem 0 .5rem}
+svg{width:1.15rem;height:1.15rem;flex:none}
+small,dt,.note,.meta{color:var(--quiet);font-size:.88rem}
+.meta{font-weight:600}
+.note{margin-top:.65rem}
+.panel,details{background:var(--panel);border:1px solid var(--line);border-radius:1rem;padding:1.15rem;box-shadow:0 2px 3px #17234206}
+.panel + .panel,details{margin-top:.8rem}
+.hero{margin-top:1rem;display:grid;grid-template-columns:1fr 1.4fr;gap:1rem}
+.hero strong{display:block;font-size:1.18rem;letter-spacing:-.02em}
+#health{font-size:1.65rem;color:var(--ok)}
+.hero>div+div{border-left:1px solid var(--line);padding-left:1.5rem}
+#issues:not(:empty),#failure:not(:empty){background:var(--wash);color:var(--warn);padding:.85rem 1rem;margin-top:1rem;border-left:4px solid var(--edge);border-radius:.5rem}
+#issues p+p{margin-top:.45rem}
+.warn,#health.warn{color:var(--warn)}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem;align-items:start}
+.grid .panel{margin:0}
+.panel.trouble{border-color:var(--edge)}
+.process{color:var(--brand)}
+.node{margin-top:.75rem;padding-top:.8rem;border-top:1px solid var(--line)}
+.node .row{gap:.25rem}
+.badge{font-weight:650;font-size:.84rem;padding:.2rem .62rem;border-radius:1rem;background:var(--tint);color:var(--ok)}
+.trouble .badge.warn{background:var(--wash);color:var(--warn)}
+dl{display:grid;gap:.55rem 1rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,10.4rem),1fr));margin-top:1rem}
+dl.pairs{grid-template-columns:auto 1fr;gap:.36rem .8rem;font-size:.92rem;align-items:baseline}
+.pairs dd{text-align:right}
+dd{font-weight:550}
+code{font: .9em ui-monospace,monospace}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);background:var(--paper);padding:.65rem .8rem;border-radius:.6rem;gap:.4rem}
+.metrics dd{font-size:1.08rem}
+.store{display:block;margin-top:.6rem}
+.store code{display:block;color:var(--ink);user-select:all}
+ol{list-style:none;padding:0}
+li{display:grid;grid-template-columns:1.2fr 2fr 1.25fr 1.25fr;gap:.4rem .9rem;align-items:baseline;border-top:1px solid var(--line);padding:.58rem 0;font-size:.93rem}
+li:last-child{padding-bottom:0}
+li small,.sub{display:block}
+.job{display:grid;grid-template-columns:repeat(3,1fr);gap:.5rem;border-top:1px solid var(--line);padding:.65rem 0}
+summary{cursor:pointer}
+label{display:block;font-weight:600;margin:.8rem 0 .25rem}
+button,select,textarea{font:inherit;padding:.55rem .85rem;max-width:100%;border:1px solid var(--line);border-radius:.55rem;background:var(--paper);color:inherit}
+button{display:inline-flex;cursor:pointer;background:var(--panel);font-weight:600;font-size:.92rem;color:var(--brand)}
+button:hover{background:var(--soft)}
+button:disabled{cursor:default;color:var(--quiet)}
+details button{margin:.35rem 0}
+textarea{width:100%;min-height:7rem}
+pre{white-space:pre-wrap;max-height:28rem;overflow:auto}
+:focus-visible{outline:3px solid var(--brand);outline-offset:3px}
+table{border-collapse:collapse}
+th,td{border:1px solid var(--line);text-align:left;padding:.4rem;white-space:pre-wrap}
+.scroll{overflow:auto;max-height:35rem}
+@media(max-width:61rem) {
+  .grid{gap:.65rem}
+  .panel{padding:.9rem}
+  .metrics{grid-template-columns:repeat(2,1fr)}
+  .metrics div:last-child{grid-column:1/-1}
+  .pairs dt,.pairs dd{font-size:.86rem}
+  dl.pairs{gap:.38rem}
+}
+@media(max-width:44rem) {
+  main{padding-top:1.1rem}
+  .grid,.hero,.job{grid-template-columns:1fr}
+  .hero{gap:.6rem}
+  .hero>div+div{border:0;border-top:1px solid var(--line);padding:.65rem 0 0}
+  .metrics{grid-template-columns:repeat(3,1fr)}
+  .metrics div:last-child{grid-column:auto}
+  dl{grid-template-columns:1fr 1fr}
+  li{grid-template-columns:1fr 1fr}
+  li>*:nth-child(even){text-align:right}
+  nav .meta{display:none}
+}
 </style>
-<body><main><h1>WasmKeep inspector</h1><p class="note">Read-only bucket view. No node is contacted or actor awakened. Reads can include unacknowledged uploads; owner hints are not proof of a settled head. Listings can change between pages.</p>
-<p id="message" role="status" aria-live="polite"></p>
-<section aria-labelledby="cluster-title"><h2 id="cluster-title">Cluster status</h2><button id="refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2"/></svg> Refresh status</button><pre id="status" tabindex="0" aria-label="Nodes, processes and apps"></pre></section>
-<section aria-labelledby="actors-title"><h2 id="actors-title">Classes and actors</h2><label for="classes">Class</label><select id="classes"><option value="">Select a class</option></select><button id="classes-next" disabled>More classes</button><label for="actors">Actor (encoded bucket name)</label><select id="actors"><option value="">Select an actor</option></select><button id="actors-next" disabled>More actors</button><button id="history">Read actor history</button><pre id="details" tabindex="0" aria-label="Actor head, history and recent segments"></pre></section>
-<section aria-labelledby="sql-title"><h2 id="sql-title">Read-only SQL</h2><p>One statement against a verified private copy of the selected actor. Writes, host tables, schema tables and PRAGMAs are refused. Limits: 5 seconds or 10 million VM instructions; 10,000 rows; 16 MiB of results; 1 MiB per value. Replay limit: 2 GiB. Integers are displayed as decimal strings to preserve precision.</p><label for="sql">SQL statement</label><textarea id="sql" spellcheck="false">SELECT 1</textarea><button id="query">Run read-only query</button><pre id="query-head" tabindex="0" aria-label="Query head"></pre><div class="scroll" tabindex="0" aria-label="Query results"><table id="results"></table></div></section></main>
+<header><nav aria-label="Inspector">
+  <div class="group"><svg viewBox="0 0 28 28" aria-hidden="true"><path fill="currentColor" d="M2 3h5v5h4V3h6v5h4V3h5v13l-12 10L2 16z"/><path fill="var(--panel)" d="M11 13h6v6l-3 2.5-3-2.5z"/></svg><strong>WasmKeep</strong><span class="meta">Local inspector</span></div>
+  <div class="group"><a href="#apps">Apps</a><a href="#actors">Actors &amp; SQL</a></div>
+</nav></header>
+<main>
+<div class="row">
+  <div><h1 id="name">Cluster overview</h1><p id="stamp" class="note">Reading the bucket…</p></div>
+  <button id="refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2"/></svg>Refresh</button>
+</div>
+<p id="failure" role="status"></p>
+<div id="issues" role="status"></div>
+<div id="overview" hidden>
+  <div class="panel hero">
+    <div><span class="meta">Cluster heartbeat</span><strong id="health" role="status"></strong><small id="peers"></small></div>
+    <div><span class="meta">Last recorded change</span><strong id="latest"></strong><small id="by"></small></div>
+  </div>
+  <section aria-labelledby="processes">
+    <h2 id="processes">Processes</h2>
+    <div id="cards" class="grid"></div>
+    <p class="note">The bucket cannot confirm readiness or which deploy each node loaded. Check <code>GET /_wasmkeep/ready</code> on each node before maintenance. This page only reads the bucket.</p>
+  </section>
+  <section aria-labelledby="apps">
+    <h2 id="apps">Apps</h2><div id="deploys"></div>
+    <h2>Cluster changes</h2><div class="panel" id="cluster"></div>
+    <p class="note">Times are UTC. Each list shows up to ten changes in the last 13 months. Operators supply their own names. Records can be missing.</p>
+  </section>
+</div>
+<h2 id="actors">Actors and SQL</h2>
+<p class="note">Only for <strong id="target"></strong>. Reads can include unacknowledged uploads. Owner hints do not prove a settled head. Listings can change between pages.</p>
+<p id="message" role="status"></p>
+<details id="tools"><summary>Classes and actors</summary>
+<label for="classes">Class</label><select id="classes"><option value="">Select a class</option></select><button id="classes-next" disabled>More classes</button><label for="actors">Actor (encoded bucket name)</label><select id="actors"><option value="">Select an actor</option></select><button id="actors-next" disabled>More actors</button><button id="history">Read actor history</button><pre id="details" tabindex="0" aria-label="Actor head, history and recent segments"></pre></details>
+<details><summary>Read-only SQL</summary><p>One statement against a verified private copy of the selected actor. Writes, host tables, schema tables and PRAGMAs are refused. Limits are 5 seconds or 10 million VM instructions, 10,000 rows, 16 MiB of results and 1 MiB per value. Replay stops at 2 GiB. Integers are displayed as decimal strings to preserve precision.</p><label for="sql">SQL statement</label><textarea id="sql" spellcheck="false">SELECT 1</textarea><button id="query">Run read-only query</button><pre id="query-head" tabindex="0" aria-label="Query head"></pre><div class="scroll" tabindex="0" aria-label="Query results"><table id="results"></table></div></details></main>
 <script>
 'use strict';
 let bootstrap=new URL(location.href).searchParams.get('token');
@@ -17,17 +145,223 @@ async function authenticate(){const res=await fetch('/bootstrap',{method:'POST',
 const el=id=>document.getElementById(id);
 let classNext=null,actorNext=null,busy=false;
 async function api(input){const res=await fetch('/api',{method:'POST',credentials:'omit',headers:{'Content-Type':'application/json',Authorization:'Bearer '+bearer},body:JSON.stringify(input),cache:'no-store'});if(!res.ok)throw new Error(await res.text());return res.json()}
-async function task(fn){if(busy)return;busy=true;el('message').textContent='Reading from the bucket…';try{await fn();el('message').textContent='Read completed.'}catch(e){el('message').textContent=e.message}finally{busy=false}}
+function text(tag,value,style) {
+  const node=document.createElement(tag);
+  node.textContent=value??'Unknown';
+  if(style)node.className=style;
+  return node;
+}
+function fields(entries,style='') {
+  const list=text('dl','',style);
+  for(const [key,value] of entries) {
+    const pair=style==='pairs'?list:text('div','');
+    pair.append(text('dt',key),text('dd',value));
+    if(pair!==list)list.append(pair);
+  }
+  return list;
+}
+function time(value) {
+  if(value==null)return 'Unknown';
+  const date=new Date(typeof value==='string' && /^\d+$/.test(value)?Number(value):value);
+  return Number.isFinite(date.getTime())?date.toISOString().slice(0,19).replace('T',' '):'Unknown';
+}
+function card(group) {
+  const box=text('article','','panel');
+  const heading=text('h3',group.name,'group process');
+  const icon=document.createElementNS(el('refresh').firstElementChild.namespaceURI,'svg');
+  icon.setAttribute('viewBox','0 0 24 24');
+  icon.setAttribute('aria-hidden','true');
+  const path=document.createElementNS(icon.namespaceURI,'path');
+  path.setAttribute('d','M3 3h18v7H3zM3 14h18v7H3zM6 6.5h3M6 17.5h3');
+  path.setAttribute('stroke','currentColor');
+  path.setAttribute('stroke-width','1.8');
+  path.setAttribute('fill','none');
+  icon.append(path);
+  heading.prepend(icon);
+  box.append(heading);
+  if(group.unnamed)box.append(text('small','Process unknown'));
+  for(const n of group.nodes) {
+    const node=text('div','','node'), top=text('div','','row');
+    const problem=n.condition!=='Live';
+    if(problem)box.classList.add('trouble');
+    const status=(problem && n.live?'Live · ':'')+n.condition+' · '+n.age;
+    top.append(text('strong',n.id),text('span',status,problem?'badge warn':'badge'));
+    node.append(top,text('small',n.app||'App unknown'));
+    node.append(fields([['Actors',n.actors],['Sockets',n.sockets],['Version',n.version||null]],'metrics'));
+    const clock=n.clock_ms==null?null:(n.clock_ms>0?'+':'')+n.clock_ms+' ms';
+    node.append(fields([
+      ...(n.live&&n.sealed_state?.refused?[['Encrypted state','Refused']]:[]),
+      ['Drain',n.state],['Cluster TLS',n.tls?'On':'Off'],['Clock offset',clock],
+      ['HTTPS ends',n.https_ends_at==null?null:time(n.https_ends_at*1000)]
+    ],'pairs'));
+    const store=text('small','Witness store','store');
+    store.append(text('code',n.witness));
+    node.append(store);
+    for(const id of n.witness_older)node.append(text('small','Older copy · '+id,'warn sub'));
+    box.append(node);
+  }
+  return box;
+}
+function action(r) {
+  if(r.class==='_jobs' && r.actor)return [r.operation?.replace('job-','Job '),r.actor].join(' · ');
+  const target=r.nodes?.join(', ')||[r.class,r.actor].filter(Boolean).join('/')||r.version_to;
+  const operation=r.operation?.replaceAll('-',' ')||'Unreadable record';
+  return [operation[0].toUpperCase()+operation.slice(1),target].filter(Boolean).join(' · ');
+}
+function historyList(rows) {
+  if(!rows)return text('p','Changes unavailable','warn');
+  if(!rows.length)return text('p','No changes recorded.','note');
+  const list=text('ol','');
+  for(const r of rows) {
+    const item=text('li','');
+    item.append(text('small',time(r.time)),text('strong',action(r)),text('span',r.operator),text('span',r.outcome));
+    list.append(item);
+  }
+  return list;
+}
+function jobLine(j) {
+  const line=text('div','','job'), title=text('div',''), s=j.saved;
+  title.append(text('strong',j.name),text('small',j.cron+' · '+j.zone,'sub'));
+  line.append(title);
+  if(!s)line.append(text('span','Next run unknown'),text('span',j.error,'warn'));
+  else {
+    const result=s.kind?[s.failed?'Failed':null,s.kind,s.status].filter(Boolean).join(' '):'No result yet';
+    const last=text('span','Last · '+result,s.failed?'warn':'');
+    if(s.finished)last.append(text('small',time(s.finished),'sub'));
+    line.append(text('span',s.paused?'Paused':'Next · '+time(s.next)),last);
+  }
+  return line;
+}
+function appPanel(a,upgrade) {
+  const panel=text('article','','panel'), title=text('div','','row');
+  title.append(text('h3',a.app),text('span',a.seq?'Deploy '+a.seq:a.error?'Deploy unknown':'No current deploy','meta'));
+  panel.append(title);
+  const u=a.usage, r=a.deployment;
+  const requests=u?.requests==null?(u?.partial?'Unknown':'No samples'):BigInt(u.requests).toLocaleString('en');
+  const period=u?.day && u.day!==time(Date.now()).slice(0,10)?u.day:'today';
+  panel.append(fields([
+    ['Version',a.version],['Previous',r?.version_from],['Deployed (UTC)',time(a.listed_ms??r?.outcome_time)],
+    ['Operator',r?.operator],['Requests '+period,u?requests:null],
+    ['SQLite '+period,u?.sql_ns==null?null:(Number(u.sql_ns)/1e9).toLocaleString('en',{maximumFractionDigits:6})+' s'],
+    ['Actor state',a.encryption],['Files',a.files],['Floor',upgrade?.floor_in_force],['Upgrade',upgrade?.state]
+  ]));
+  if(upgrade?.detail)panel.append(text('p',upgrade.detail,'note'));
+  for(const warning of a.skipped||u?.warnings||[])panel.append(text('p',warning,'note warn'));
+  panel.append(text('h4','Scheduled jobs'));
+  if(a.jobs?.length)panel.append(...a.jobs.map(jobLine));
+  else panel.append(text('p',a.manifest_format?'None':'Unknown','meta'));
+  panel.append(text('h4','Recorded changes'),historyList(a.changes));
+  return panel;
+}
+
+// Keep independent reads separate. Never show a cached job under another deployment.
+let previous=new Map(), lastRead=null, lastIssues='';
+function retain(v) {
+  const next=new Map(), issues=[...v.notices,...v.warnings];
+  function keep(key,object,fields,error) {
+    const prior=previous.get(key);
+    if(error) {
+      const age=prior?Math.max(0,Math.floor((v.read_at_ms-prior.at)/1000)):0;
+      issues.push(error+(prior?' Stale · '+age+'s old at last read.':''));
+      if(prior) {
+        Object.assign(object,prior.values);
+        next.set(key,prior);
+      }
+    } else {
+      const values=Object.fromEntries(fields.map(f=>[f,object[f]]));
+      next.set(key,{at:v.read_at_ms,values});
+    }
+  }
+  keep('cluster',v,['changes'],v.changes_error);
+  for(const a of v.apps) {
+    const name=a.app, key=name+' ';
+    keep(key+'keys',a,['encryption','files'],a.encryption_error && name+' · '+a.encryption_error);
+    const usageError=a.usage_error || (a.usage?.partial && 'Incomplete usage. Check unreadable records.');
+    if(a.usage?.partial)a.skipped=a.usage.warnings;
+    keep(key+'usage',a,['usage'],usageError && name+' · '+usageError);
+    keep(key+'history',a,['changes'],a.changes_error && name+' · '+a.changes_error);
+    const deploy=JSON.stringify([name,a.seq,a.version]);
+    if(!a.error) {
+      keep(deploy+'operator',a,['deployment'],a.changes_error && name+' · Cannot confirm the operator.');
+      if(a.version && !a.manifest_format) {
+        keep(deploy+'jobs',a,['jobs'],name+' has an unreadable manifest. Check GET access.');
+      } else {
+        for(const j of a.jobs||[])keep(deploy+'job '+j.name,j,['saved'],j.error && name+' · '+j.name+' · '+j.error);
+        keep(deploy+'jobs',a,['jobs']);
+      }
+    }
+    keep(key+'deploy',a,['seq','version','deployment','listed_ms','jobs','manifest_format'],a.error && name+' has an unreadable deploy. Check current.');
+  }
+  previous=next;
+  return issues;
+}
+function render(v) {
+  const issues=retain(v), {live,nodes}=v.summary;
+  const peers=v.cards.flatMap(c=>c.nodes).filter(n=>n.app===v.selected&&n.live);
+  if(live && !peers.length)issues.push('No live heartbeat for '+v.selected+'. Check the app and node settings.');
+  const warnings=el('issues');
+  // Time changes alone should not interrupt a screen reader on each poll.
+  const signature=issues.join('\n').replace(/\d+(?:\.\d+)?(?:ms|[smhd])\b/g,'');
+  warnings.setAttribute('aria-live',lastIssues===signature?'off':'polite');
+  lastIssues=signature;
+  if(warnings.textContent!==issues.join(''))warnings.replaceChildren(...issues.map(i=>text('p',i)));
+  el('name').textContent=el('target').textContent=v.selected;
+  const health=live+' of '+nodes+' nodes live';
+  if(el('health').textContent!==health)el('health').textContent=health;
+  el('health').classList.toggle('warn',issues.length>0||live<nodes);
+  el('peers').textContent='Live for this app · '+(peers.map(n=>n.id).join(', ')||'None');
+  const last=[...(v.changes||[]),...v.apps.flatMap(a=>a.changes||[])].sort((a,b)=>Date.parse(b.time)-Date.parse(a.time))[0];
+  el('latest').textContent=last?action(last)+' · '+last.outcome:'No record found';
+  el('by').textContent=last?[last.app==='_cluster'?'Cluster':last.app,last.operator,time(last.time)+' UTC'].filter(Boolean).join(' · '):'';
+  el('cards').replaceChildren(...v.cards.map(card));
+  const apps=v.apps.map(a=>appPanel(a,v.upgrade.find(u=>u.app===a.app)));
+  el('deploys').replaceChildren(...apps);
+  el('cluster').replaceChildren(historyList(v.changes));
+  el('overview').hidden=false;
+  lastRead=v.read_at_ms;
+  el('failure').textContent='';
+}
+function stamp() {
+  if(lastRead==null)return;
+  const age=Math.max(0,Math.floor((Date.now()-lastRead)/1000));
+  el('stamp').textContent='Read '+time(lastRead)+' UTC · '+age+'s ago · 5s refresh';
+}
+let polling=null;
+async function refresh() {
+  if(!bearer||busy||polling||document.hidden)return;
+  polling=api({op:'status'});
+  try {render(await polling)}
+  catch {
+    el('failure').textContent=lastRead==null?'Read failed. Check bucket access. Retrying.':'Stale data. The last read failed. Retrying.';
+    if(lastRead==null)el('stamp').textContent='No successful read yet.';
+  } finally {polling=null;stamp()}
+}
+async function task(fn) {
+  if(busy)return;
+  busy=true;
+  el('message').textContent='Reading from the bucket…';
+  try {
+    if(polling)await polling.catch(()=>{});
+    await fn();
+    el('message').textContent='Read completed.';
+  } catch(e) {el('message').textContent=e.message}
+  finally {busy=false}
+}
 function options(id,names,reset){const select=el(id);if(reset)select.replaceChildren(new Option(id==='classes'?'Select a class':'Select an actor',''));for(const name of names)select.add(new Option(name,name))}
 async function classes(more=false){const p=await api({op:'classes',after:more?classNext:null});options('classes',p.items,!more);classNext=p.next;el('classes-next').disabled=!p.next}
 async function actors(more=false){if(!el('classes').value)return;const p=await api({op:'actors',class:el('classes').value,after:more?actorNext:null});options('actors',p.items,!more);actorNext=p.next;el('actors-next').disabled=!p.next}
 function selected(){const cls=el('classes').value,actor=el('actors').value;if(!cls||!actor)throw new Error('Select a class and an actor first.');return {class:cls,actor}}
-async function status(){el('status').textContent=JSON.stringify(await api({op:'status'}),null,2)}
-el('refresh').onclick=()=>task(status);
 el('classes-next').onclick=()=>task(()=>classes(true));
 el('actors-next').onclick=()=>task(()=>actors(true));
 el('classes').onchange=()=>task(async()=>{options('actors',[],true);el('details').textContent='';el('results').replaceChildren();await actors()});
 el('history').onclick=()=>task(async()=>{el('details').textContent=JSON.stringify(await api({op:'history',...selected()}),null,2)});
 el('query').onclick=()=>task(async()=>{el('results').replaceChildren();el('query-head').textContent='';const result=await api({op:'sql',...selected(),sql:el('sql').value});el('query-head').textContent=JSON.stringify(result.head,null,2);const head=document.createElement('thead'),hr=document.createElement('tr');for(const col of result.columns){const th=document.createElement('th');th.scope='col';th.textContent=col;hr.append(th)}head.append(hr);const body=document.createElement('tbody');for(const row of result.rows){const tr=document.createElement('tr');for(const value of row){const td=document.createElement('td');td.textContent=value===null?'NULL':typeof value==='object'?JSON.stringify(value):String(value);tr.append(td)}body.append(tr)}el('results').append(head,body)});
-task(async()=>{await authenticate();await status();await classes()});
+el('refresh').onclick=refresh;
+el('tools').ontoggle=()=>{if(el('tools').open && el('classes').length===1)task(()=>classes())};
+authenticate().then(()=>{
+  refresh();
+  document.addEventListener('visibilitychange',refresh);
+  setInterval(refresh,5000);
+  setInterval(()=>{if(!document.hidden)stamp()},1000);
+}).catch(()=>{el('stamp').textContent='Sign-in failed. Restart the inspector for a new link.'});
 </script></body></html>

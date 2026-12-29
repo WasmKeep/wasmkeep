@@ -12,6 +12,7 @@ mod moved;
 mod parallel;
 mod s3;
 mod sealed;
+mod sealed_files;
 mod sealed_restore;
 mod sealed_run;
 mod state_keys;
@@ -2650,6 +2651,7 @@ fn node_lease_of(
         can_place: false,
         can_witness: false,
         can_wasi3: false,
+        can_run_jobs: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -4584,6 +4586,8 @@ async fn a_second_run_reads_no_unchanged_file_and_verify_needs_every_file() {
     let counting = Arc::new(CountBlobGets {
         inner: f.source.clone(),
         gets: Default::default(),
+        oversized: false,
+        listings: Default::default(),
         late_change: None,
     });
     let source: Store = counting.clone();
@@ -4788,6 +4792,8 @@ struct CountBlobGets {
     inner: Store,
     gets: std::sync::atomic::AtomicUsize,
     late_change: Option<(Store, String, Arc<std::sync::atomic::AtomicBool>)>,
+    oversized: bool,
+    listings: std::sync::atomic::AtomicUsize,
 }
 impl std::fmt::Display for CountBlobGets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4825,7 +4831,21 @@ impl ObjectStore for CountBlobGets {
         &self,
         prefix: Option<&Key>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if self.oversized {
+            return self
+                .inner
+                .list(prefix)
+                .map_ok(|mut meta| {
+                    if meta.location.as_ref().ends_with("/too-big") {
+                        meta.size = wasmkeep_server::blobs::MAX_FILE_CEILING + 1;
+                    }
+                    meta
+                })
+                .boxed();
+        }
         if prefix.is_some_and(|p| p.as_ref().contains("/blobs/"))
+            // The size check comes first. Change the file at the copy listing.
+            && self.listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
             && let Some((archive, copied, changed)) = self.late_change.clone()
         {
             let inner = self.inner.clone();
@@ -4908,6 +4928,8 @@ async fn file_changed_after_actor_copy_restores_newer_than_its_row() {
     let source: Store = Arc::new(CountBlobGets {
         inner: f.source.clone(),
         gets: Default::default(),
+        oversized: false,
+        listings: Default::default(),
         late_change: Some((
             f.dest.clone(),
             format!("data/{}", digest(&snapshot)),
@@ -5012,25 +5034,7 @@ async fn legacy_backup_with_blob_imports_restores_successfully() {
     .await
     .unwrap();
     let id = f.create().await;
-    let run = load(&f.dest, "", &id).await.unwrap();
-    let mut app = run.apps[0].clone();
-    for field in ["files", "file_count", "blob_epoch"] {
-        app.as_object_mut().unwrap().remove(field);
-    }
-    let mut complete = run.complete.clone();
-    let app_key = complete["apps"][0]["key"].as_str().unwrap().to_owned();
-    complete["apps"][0]["sha256"] = json!(json_put(&f.dest, &app_key, &app, true).await.unwrap());
-    let hash = json_put(&f.dest, &format!("runs/{id}/complete"), &complete, true)
-        .await
-        .unwrap();
-    json_put(
-        &f.dest,
-        &format!("runs/{id}/root"),
-        &json!({"run":id,"sha256":hash}),
-        true,
-    )
-    .await
-    .unwrap();
+    let app = archive_before_files(&f, &id).await;
     let target: Store = Arc::new(object_store::memory::InMemory::new());
     let imported = restore::imports_blobs(
         &f.dest,
@@ -5443,6 +5447,15 @@ async fn restore_with_deploy_keep_still_carries_the_floor() {
         "{text}"
     );
     assert_eq!(keys_of(&target).await, ["apps/acme/shop/current"]);
+    // A kept version must be readable before the restore can proceed.
+    put(
+        &target,
+        "apps/acme/shop/v1/manifest",
+        b"wasmkeep-manifest 1\n".to_vec(),
+        false,
+    )
+    .await
+    .unwrap();
     keep(NINETEEN).await.unwrap();
     assert_eq!(floor_at(&target).await, Some(NINETEEN));
     assert_eq!(
@@ -6699,5 +6712,575 @@ async fn a_run_says_when_it_began_by_the_clock_of_the_bucket() {
     assert_eq!(began_ms(id, &json!({})), by_its_id);
     for not_one in ["", "20261220", "x0261220T030000Z-1f0c2d3e"] {
         assert_eq!(began_ms(not_one, &json!({})), None);
+    }
+}
+
+const JOB_MANIFEST: &[u8] = include_bytes!("../../../../scripts/mixed-version/manifest-11");
+
+async fn with_scheduled_job(f: &Fixture) {
+    set_floor(
+        &f.source,
+        Minor {
+            major: 0,
+            minor: 26,
+        },
+    )
+    .await;
+    put(
+        &f.source,
+        "apps/acme/shop/v1/counter.wasm",
+        b"\0asm\r\0\x01\0".to_vec(),
+        false,
+    )
+    .await
+    .unwrap();
+    put(
+        &f.source,
+        "apps/acme/shop/v1/manifest",
+        JOB_MANIFEST.to_vec(),
+        true,
+    )
+    .await
+    .unwrap();
+}
+
+// Backup preserves decodable schedules even when this build cannot run them.
+// Keep the ordinary manifest supported; refusal tests need a future timeout.
+fn unsupported_job_manifest() -> Vec<u8> {
+    let bytes = std::str::from_utf8(JOB_MANIFEST)
+        .unwrap()
+        .replacen("12 25", "12 3600", 1)
+        .into_bytes();
+    let manifest = wasmkeep_server::apps::Manifest::decode(&bytes).unwrap();
+    let job = &manifest.jobs["nightly"];
+    assert_eq!(job.timeout_seconds, 3600);
+    assert!(!job.supported_timeout());
+    bytes
+}
+
+async fn with_unsupported_scheduled_job(f: &Fixture) -> Vec<u8> {
+    with_scheduled_job(f).await;
+    let manifest = unsupported_job_manifest();
+    put(
+        &f.source,
+        "apps/acme/shop/v1/manifest",
+        manifest.clone(),
+        true,
+    )
+    .await
+    .unwrap();
+    manifest
+}
+
+#[tokio::test]
+async fn backup_preserves_unsupported_job_rules_and_restore_refuses_before_writing() {
+    let f = Fixture::new().await;
+    let manifest = with_unsupported_scheduled_job(&f).await;
+    let id = f.create().await;
+    verify_now(&f.dest, "", &id, None).await.unwrap();
+    assert_eq!(
+        read(&f.dest, &format!("data/{}", digest(&manifest)), MAX)
+            .await
+            .unwrap(),
+        manifest
+    );
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    let mut args = restore_args(&id, false);
+    args.writer = Some(Minor {
+        major: 0,
+        minor: 26,
+    });
+    let err = restore::execute(&args, &f.dest, "", &target, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("job nightly: this build supports timeout_seconds"),
+        "{err:#}"
+    );
+    assert!(history::list_objects(&target, "").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn backup_keeps_a_timeout_beyond_this_build() {
+    let f = Fixture::new().await;
+    let manifest = with_unsupported_scheduled_job(&f).await;
+    let id = f.create().await;
+    verify_now(&f.dest, "", &id, None).await.unwrap();
+    assert_eq!(
+        read(&f.dest, &format!("data/{}", digest(&manifest)), MAX)
+            .await
+            .unwrap(),
+        manifest
+    );
+}
+
+#[tokio::test]
+async fn prune_keeps_job_rules_of_a_retained_previous_deploy() {
+    let f = Fixture::new().await;
+    with_scheduled_job(&f).await;
+    let old = f.create().await;
+    put(
+        &f.source,
+        "apps/acme/shop/v2/manifest",
+        b"wasmkeep-manifest 1\nprevious v1\n".to_vec(),
+        false,
+    )
+    .await
+    .unwrap();
+    put(
+        &f.source,
+        "apps/acme/shop/current",
+        b"v2 2 3\n".to_vec(),
+        true,
+    )
+    .await
+    .unwrap();
+    let kept = f.create().await;
+    prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
+    assert!(load(&f.dest, "", &old).await.is_err());
+    verify_now(&f.dest, "", &kept, None).await.unwrap();
+    assert_eq!(
+        read(&f.dest, &format!("data/{}", digest(JOB_MANIFEST)), MAX)
+            .await
+            .unwrap(),
+        JOB_MANIFEST
+    );
+}
+
+#[tokio::test]
+async fn restore_cannot_keep_a_deploy_with_an_unsupported_job() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    with_unsupported_scheduled_job(&f).await;
+    let before = history::list_objects(&f.source, "").await.unwrap();
+    let mut args = restore_args(&id, true);
+    args.writer = Some(Minor {
+        major: 0,
+        minor: 26,
+    });
+    let err = restore::execute(&args, &f.dest, "", &f.source, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("job nightly: this build supports timeout_seconds"),
+        "{err:#}"
+    );
+    assert_eq!(history::list_objects(&f.source, "").await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn resume_in_clear_names_the_pinned_undo_if_keep_cannot_run() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    with_unsupported_scheduled_job(&f).await;
+    let nonce = wasmkeep_cluster::control::new_request_id();
+    let fence = "apps/acme/shop/restoring";
+    let journal = json!({
+        "phase":"clear", "nonce":nonce, "run":id, "before_restore":"saved-run",
+        "binding":{"in_place":true, "deploy":"Keep"}
+    });
+    json_put(&f.source, fence, &journal, false).await.unwrap();
+    let mut args = restore_args(&id, true);
+    args.resume = Some(nonce);
+    args.writer = Some(Minor {
+        major: 0,
+        minor: 26,
+    });
+    let err = restore::execute(&args, &f.dest, "", &f.source, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    let message = format!("{err:#}");
+    for part in [
+        "job nightly: this build supports timeout_seconds",
+        "clear",
+        "before_restore",
+        "--run saved-run",
+        "--in-place --deploy backup",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!message.contains("--abort"), "{message}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&read(&f.source, fence, META_MAX).await.unwrap()).unwrap(),
+        journal
+    );
+}
+
+#[tokio::test]
+async fn backup_and_prune_preserve_tzif1() {
+    let f = Fixture::new().await;
+    with_scheduled_job(&f).await;
+    let body = include_bytes!("../../../../scripts/mixed-version/manifest-11-tzif1");
+    put(&f.source, "apps/acme/shop/v1/manifest", body.to_vec(), true)
+        .await
+        .unwrap();
+    let id = f.create().await;
+    prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
+    verify_now(&f.dest, "", &id, None).await.unwrap();
+    assert_eq!(
+        read(&f.dest, &format!("data/{}", digest(body)), MAX)
+            .await
+            .unwrap(),
+        body
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_deploy_with_an_unsupported_job_leaves_keep_abortable() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let mut args = restore_args(&id, true);
+    args.writer = Some(Minor {
+        major: 0,
+        minor: 26,
+    });
+    args.force = true; // Wait for late writes even with no nodes.
+    let late = wasmkeep_server::apps::LATE_WRITES;
+    let fence = "apps/acme/shop/restoring";
+    let current = "apps/acme/shop/current";
+    let err = {
+        let restore = restore::execute(&args, &f.dest, "", &f.source, "", late);
+        tokio::pin!(restore);
+        while optional(&f.source, fence).await.unwrap().is_none() {
+            tokio::select! {
+                result = &mut restore => panic!("restore ended before the fence: {result:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+            }
+        }
+        put(
+            &f.source,
+            "apps/acme/shop/v2/counter.wasm",
+            b"\0asm\r\0\x01\0".to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+        put(
+            &f.source,
+            "apps/acme/shop/v2/manifest",
+            unsupported_job_manifest(),
+            false,
+        )
+        .await
+        .unwrap();
+        put(&f.source, current, b"v2 2 3\n".to_vec(), true)
+            .await
+            .unwrap();
+        restore.await.unwrap_err()
+    };
+    assert!(
+        format!("{err:#}").contains("job nightly: this build supports timeout_seconds"),
+        "{err:#}"
+    );
+    let journal: Value =
+        serde_json::from_slice(&read(&f.source, fence, META_MAX).await.unwrap()).unwrap();
+    assert_eq!(journal["phase"], "prepare");
+    args.abort = true;
+    restore::execute(&args, &f.dest, "", &f.source, "", late)
+        .await
+        .unwrap();
+    assert!(optional(&f.source, fence).await.unwrap().is_none());
+    assert_eq!(read(&f.source, current, MAX).await.unwrap(), b"v2 2 3\n");
+}
+
+async fn archive_before_files(f: &Fixture, id: &str) -> Value {
+    let run = load(&f.dest, "", id).await.unwrap();
+    let mut app = run.apps[0].clone();
+    for field in ["files", "file_count", "blob_epoch"] {
+        app.as_object_mut().unwrap().remove(field);
+    }
+    let mut complete = run.complete.clone();
+    let app_key = complete["apps"][0]["key"].as_str().unwrap().to_owned();
+    complete["apps"][0]["sha256"] = json!(json_put(&f.dest, &app_key, &app, true).await.unwrap());
+    let hash = json_put(&f.dest, &format!("runs/{id}/complete"), &complete, true)
+        .await
+        .unwrap();
+    json_put(
+        &f.dest,
+        &format!("runs/{id}/root"),
+        &json!({"run":id,"sha256":hash}),
+        true,
+    )
+    .await
+    .unwrap();
+    app
+}
+
+#[tokio::test]
+async fn keep_needs_a_deploy_before_checking_the_restore_floor() {
+    let f = Fixture::new().await;
+    set_floor(&f.source, NINETEEN).await;
+    let id = f.create().await;
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    let mut args = restore_args(&id, false);
+    args.deploy = Some(DeployChoice::Keep);
+    args.writer = Some(upgrade_floor::ABSENT);
+    let error = restore::execute(&args, &f.dest, "", &target, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "--deploy keep needs an existing deploy");
+    assert!(keys_of(&target).await.is_empty());
+}
+
+#[tokio::test]
+async fn keep_needs_a_deploy_even_before_reading_imports() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    archive_before_files(&f, &id).await;
+    let mut args = restore_args(&id, true);
+    args.deploy = Some(DeployChoice::Keep);
+    let err = restore::execute(&args, &f.dest, "", &target, "", std::time::Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "--deploy keep needs an existing deploy");
+}
+
+#[tokio::test]
+async fn scheduler_history_and_alarm_require_a_matching_or_newer_deploy() {
+    let f = Fixture::new().await;
+    let storage = Storage::new(
+        StorageConfig::new(f._dir.path()),
+        StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "acme".into(),
+        },
+    );
+    let mut db = storage.open("_jobs", "digest").unwrap();
+    db.exec(
+        "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT, encoding INTEGER, digest BLOB)",
+        &[],
+    )
+    .unwrap();
+    db.exec(
+        "INSERT INTO scheduler VALUES(1,1,'shop','7',2,zeroblob(32))",
+        &[],
+    )
+    .unwrap();
+    // A later deploy can have opened this actor before it saved a row.
+    db.set_meta("deploy_seq", "8").unwrap();
+    db.set_alarm(123456).unwrap();
+    db.start_capture().unwrap();
+    let bytes = db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    let key = format!(
+        "state/acme/shop/actors/_jobs/digest/{}",
+        snapshot_key(SegmentId {
+            generation: 1,
+            txid: 1
+        })
+    );
+    put(&f.source, &key, bytes, false).await.unwrap();
+    // A deleted job can retain host metadata with no guest tables.
+    let mut deleted = storage.open("_jobs", "deleted").unwrap();
+    deleted.set_meta("deploy_seq", "1").unwrap();
+    deleted.start_capture().unwrap();
+    let boundary = deleted.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    put(
+        &f.source,
+        &key.replace("/digest/", "/deleted/"),
+        boundary,
+        false,
+    )
+    .await
+    .unwrap();
+    let behind = f.create().await;
+    let empty: Store = Arc::new(object_store::memory::InMemory::new());
+    let err = restore::execute(
+        &restore_args(&behind, false),
+        &f.dest,
+        "",
+        &empty,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("sequence 8"), "{err:#}");
+    assert!(optional(&empty, &key).await.unwrap().is_none());
+    put(
+        &f.source,
+        "apps/acme/shop/current",
+        b"v1 8 3\n".to_vec(),
+        true,
+    )
+    .await
+    .unwrap();
+    let id = f.create().await;
+    let older = Fixture::new().await;
+    let err = restore::execute(
+        &restore_args(&id, true),
+        &f.dest,
+        "",
+        &older.source,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("sequence 8"), "{err:#}");
+    assert!(
+        optional(&older.source, "apps/acme/shop/restoring")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    restore::execute(
+        &restore_args(&id, false),
+        &f.dest,
+        "",
+        &target,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(optional(&target, &key).await.unwrap().is_some());
+    let alarms = list_bounded(&target, "state/acme/shop/alarms/")
+        .await
+        .unwrap();
+    assert!(
+        alarms
+            .keys()
+            .filter_map(|k| wasmkeep_cluster::alarm_index::parse_listed(k))
+            .any(|a| a.class == "_jobs" && a.name == "digest" && a.entry.at == 123456),
+        "{alarms:?}"
+    );
+}
+
+#[test]
+fn scheduler_restore_identity_uses_row_sequence_separately_from_host_fence() {
+    let manifest = wasmkeep_server::apps::Manifest::parse("wasmkeep-manifest 3\n").unwrap();
+    let state = SchedulerState {
+        required_deploy: 8,
+        row: Some(SchedulerRow {
+            seq: 7,
+            digest: vec![1; 32],
+        }),
+    };
+    state.check("nightly", &manifest, 8).unwrap();
+    assert!(
+        state
+            .check("nightly", &manifest, 7)
+            .unwrap_err()
+            .to_string()
+            .contains("sequence 8")
+    );
+    let equal = SchedulerState {
+        required_deploy: 8,
+        row: Some(SchedulerRow {
+            seq: 8,
+            digest: vec![1; 32],
+        }),
+    };
+    assert!(
+        equal
+            .check("nightly", &manifest, 8)
+            .unwrap_err()
+            .to_string()
+            .contains("same sequence")
+    );
+    let absent = SchedulerState {
+        required_deploy: 8,
+        row: Some(SchedulerRow {
+            seq: 8,
+            digest: Vec::new(),
+        }),
+    };
+    absent.check("nightly", &manifest, 8).unwrap();
+    let deleted = SchedulerState {
+        required_deploy: 8,
+        row: None,
+    };
+    deleted.check("nightly", &manifest, 8).unwrap();
+    let mut present = wasmkeep_server::apps::Manifest::decode(JOB_MANIFEST).unwrap();
+    let job = &present.jobs["nightly"];
+    let digest = wasmkeep_server::apps::jobs::definition_digest(Some((
+        present.job_continuity["nightly"],
+        job,
+        &present.zones[&job.timezone],
+    )));
+    let matching = SchedulerState {
+        required_deploy: 8,
+        row: Some(SchedulerRow { seq: 8, digest }),
+    };
+    matching.check("nightly", &present, 8).unwrap();
+    present.job_continuity.insert("nightly".into(), 8);
+    assert!(
+        matching
+            .check("nightly", &present, 8)
+            .unwrap_err()
+            .to_string()
+            .contains("same sequence")
+    );
+    matching.check("nightly", &present, 9).unwrap();
+    present.job_continuity.insert("nightly".into(), 10);
+    assert!(
+        matching
+            .check("nightly", &present, 9)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds deploy 9")
+    );
+
+    let reading = Reading::of_plain_app("acme/shop");
+    reading
+        .record_scheduler("nightly".into(), state.clone())
+        .unwrap();
+    reading.record_scheduler("nightly".into(), state).unwrap();
+    assert!(
+        reading
+            .record_scheduler("nightly".into(), equal)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting")
+    );
+}
+
+#[tokio::test]
+async fn scheduler_same_sequence_identity_is_refused_before_restore_mutation() {
+    let f = Fixture::new().await;
+    let storage = Storage::new(
+        StorageConfig::new(f._dir.path()),
+        StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "acme".into(),
+        },
+    );
+    let mut db = storage.open("_jobs", "nightly").unwrap();
+    db.exec("CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT, encoding INTEGER, digest BLOB)", &[]).unwrap();
+    db.exec(
+        "INSERT INTO scheduler VALUES(1,1,'shop','1',2,zeroblob(32))",
+        &[],
+    )
+    .unwrap();
+    db.start_capture().unwrap();
+    let bytes = db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    let key = format!(
+        "state/acme/shop/actors/_jobs/nightly/{}",
+        snapshot_key(SegmentId {
+            generation: 1,
+            txid: 1
+        })
+    );
+    put(&f.source, &key, bytes, false).await.unwrap();
+    let id = f.create().await;
+    for keep in [false, true] {
+        let target = Fixture::new().await;
+        let before = list_bounded(&target.source, "").await.unwrap();
+        let error = restore::execute(
+            &restore_args(&id, keep),
+            &f.dest,
+            "",
+            &target.source,
+            "",
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("same sequence"), "{error:#}");
+        assert_eq!(list_bounded(&target.source, "").await.unwrap(), before);
     }
 }

@@ -310,6 +310,10 @@ impl Node {
     fn state(&self) -> Option<DrainState> {
         self.info.drain.filter(|_| self.live)
     }
+
+    pub(crate) fn stuck(&self) -> bool {
+        self.state() == Some(DrainState::Stuck)
+    }
 }
 
 /// One app's deploy: `Ok(None)` when it has uploads but no `current` yet.
@@ -328,6 +332,10 @@ pub(crate) struct App {
     /// several classes share it (a part is then at least 2) and whether it
     /// lists `_front` (a drained node then counts).
     pub(crate) pool_totals: Vec<PoolTotal>,
+    /// Inspector only. Keep the stamp from LIST and the job definitions
+    /// from the same manifest used for this report.
+    pub(crate) listed_ms: Option<i64>,
+    pub(crate) jobs: Option<Arc<wasmkeep_server::apps::Manifest>>,
 }
 
 /// A binding with a pool total, as the deployed manifest states it.
@@ -530,9 +538,15 @@ async fn read_apps(
     } else {
         StorePath::from(format!("{prefix}/apps"))
     };
+    let mut stamps = std::collections::BTreeMap::new();
     let names: std::collections::BTreeSet<String> = if max.is_some() {
-        list_objects(store, root.as_ref(), max)
-            .await?
+        let objects = list_objects(store, root.as_ref(), max).await?;
+        for (key, meta) in &objects {
+            if let Some(app) = key.strip_suffix("/current") {
+                stamps.insert(app.to_owned(), meta.last_modified.timestamp_millis());
+            }
+        }
+        objects
             .keys()
             .filter_map(|key| {
                 let mut parts = key.split('/');
@@ -563,6 +577,7 @@ async fn read_apps(
             .collect()
     };
     let mut apps: Vec<_> = futures_util::stream::iter(names.into_iter().map(|name| {
+        let listed_ms = stamps.get(&name).copied();
         let app = name
             .split('/')
             .fold(root.clone(), |path, part| path.join(part));
@@ -596,6 +611,10 @@ async fn read_apps(
                 front,
                 manifest_format,
                 pool_totals,
+                listed_ms,
+                jobs: manifest
+                    .filter(|m| max.is_some() && !m.jobs.is_empty())
+                    .map(Arc::new),
             }
         }
     }))
@@ -831,7 +850,7 @@ impl Report {
         }
         let stuck: Vec<&str> = self
             .live()
-            .filter(|n| n.info.drain == Some(DrainState::Stuck))
+            .filter(|n| n.stuck())
             .map(|n| n.info.id.as_str())
             .collect();
         if !stuck.is_empty() {
@@ -1883,6 +1902,8 @@ mod tests {
             current: Ok(None),
             front: None,
             manifest_format: None,
+            jobs: None,
+            listed_ms: None,
             pool_totals: vec![PoolTotal {
                 binding: "main".into(),
                 total: 2,
@@ -3152,8 +3173,8 @@ pub(crate) async fn manifest(
     version: &str,
 ) -> anyhow::Result<wasmkeep_server::apps::Manifest> {
     let body = metadata(store, &app.clone().join(version).join("manifest")).await?;
-    wasmkeep_server::apps::Manifest::parse(std::str::from_utf8(&body)?)
-        .ok_or_else(|| anyhow::anyhow!("unreadable manifest"))
+    wasmkeep_server::apps::Manifest::decode(&body)
+        .map_err(|why| anyhow::anyhow!("unreadable manifest: {why}"))
 }
 
 #[cfg(test)]
@@ -3606,4 +3627,34 @@ mod discovery_requests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn status_reports_manifest_11_with_tzif1() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let manifest = include_bytes!("../../../scripts/mixed-version/manifest-11-tzif1");
+    store
+        .put(&StorePath::from("apps/t/a/current"), "v1 1 3\n".into())
+        .await
+        .unwrap();
+    store
+        .put(
+            &StorePath::from("apps/t/a/v1/manifest"),
+            manifest.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            &StorePath::from("state/t/a/actors/_jobs/nightly/wal/1-1-0.ltx"),
+            "data".into(),
+        )
+        .await
+        .unwrap();
+    let report = read(store.clone(), "", "memory", 100, 100).await.unwrap();
+    assert_eq!(report.apps.len(), 1);
+    assert_eq!(report.apps[0].name, "t/a");
+    let apps = read_apps(&store, "", "memory", None).await.unwrap();
+    assert_eq!(apps[0].manifest_format, Some(11));
 }

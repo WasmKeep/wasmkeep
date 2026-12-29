@@ -17,6 +17,8 @@ use wasmkeep_cluster::{
 };
 use wasmkeep_server::history;
 
+mod overview;
+
 const PAGE: &str = include_str!("page.html");
 const PAGE_SIZE: usize = 50;
 
@@ -84,7 +86,7 @@ struct State {
 pub(crate) fn run(args: Args) -> anyhow::Result<()> {
     let address = SocketAddr::new(args.bind, args.port);
     check_bind(address)?;
-    wasmkeep_runtime::ActorAddress::new(&args.app.0, &args.app.1, "validation")?;
+    wasmkeep_runtime::ActorAddress::application(&args.app.0, &args.app.1, "validation")?;
     let bucket = args
         .bucket
         .or_else(|| std::env::var("WASMKEEP_BUCKET").ok())
@@ -97,7 +99,7 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
         let bootstrap = Token::new()?;
         let _launch = announce_inspector(address, &bootstrap, std::io::stdout().lock())?;
         let state = Arc::new(State {
-            store,
+            store: wasmkeep_cli::verify::read_only(store),
             prefix,
             bucket,
             app: args.app,
@@ -341,20 +343,7 @@ async fn api(
     let root = StateRoot::new(&state.prefix, &state.app.0, &state.app.1);
     let op = input["op"].as_str().context("Missing operation")?;
     if op == "status" {
-        let horizon = wasmkeep_server::heartbeat_horizon_ms(
-            wasmkeep_server::DEFAULT_HEARTBEAT,
-            &wasmkeep_cluster::lease::LeaseConfig::default_safe(),
-        );
-        return Ok(crate::status::read_bounded(
-            state.store.clone(),
-            &state.prefix,
-            &state.bucket,
-            crate::status::now_ms(),
-            horizon,
-            MAX_LIST_OBJECTS,
-        )
-        .await?
-        .to_json());
+        return overview::read(state, Arc::new(permit)).await;
     }
     if op == "classes" || op == "actors" {
         let class = input["class"].as_str().unwrap_or_default();

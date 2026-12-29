@@ -531,3 +531,46 @@ fn what_is_missing_is_said_with_what_to_type() {
     let rust = "Rust is not installed (1.97 or later). Type:\n  curl ";
     assert!(out.contains(rust), "{out}");
 }
+
+#[test]
+fn jobs_are_planned_before_build_or_component_validation() {
+    for extra in [vec![], vec!["--no-build"], vec!["--recreate"]] {
+        let dir = project(&format!(
+            "{APP}[classes.c]\ncomponent = 'c.wasm'\nbuild = 'touch built; exit 17'\n\
+             [jobs.summary]\ncron = '5 8 * * MON'\nactor = 'c/one'\npath = '/summary'\n"
+        ));
+        let no_build = extra.contains(&"--no-build");
+        let mut args = vec!["deploy", "--bucket", NO_BUCKET];
+        args.extend(extra);
+        let (ok, out) = wasmkeep(dir.path(), &args);
+        assert!(!ok, "{out}");
+        assert!(!out.contains("does not run scheduled jobs yet"), "{out}");
+        assert!(out.contains("summary") && out.contains("c/one"), "{out}");
+        assert_eq!(out.matches("08:05:00Z").count(), 3, "{out}");
+        assert_eq!(dir.path().join("built").exists(), !no_build, "{out}");
+        assert!(!out.contains("unreachable.invalid"), "{out}");
+    }
+}
+
+#[test]
+fn dev_builds_a_project_with_jobs_without_loading_zone_files() {
+    let wasm = counter_wasm();
+    let dir = project(&format!(
+        "{APP}[classes.c]\ncomponent = 'c.wasm'\nbuild = \"cp '{}' c.wasm\"\n\
+         [jobs.audit]\ncron = '* * * * *'\nactor = 'c/one'\npath = '/audit'\n\
+         timezone = 'Example/Unavailable'\n",
+        wasm.display()
+    ));
+    let path = dir.path().to_path_buf();
+    let dev = support::start_dev(dir, path, 50, Duration::from_secs(60));
+    assert!(
+        dev.log()
+            .contains("Local development does not run scheduled jobs"),
+        "{}",
+        dev.log()
+    );
+    assert_eq!(
+        request(dev.addr, "GET", "/actor/c/x", "", "").unwrap().0,
+        403
+    );
+}

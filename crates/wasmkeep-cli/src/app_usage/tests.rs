@@ -138,6 +138,49 @@ async fn kill_loses_only_unsaved_work_and_restart_does_not_double_count() {
 }
 
 #[tokio::test]
+async fn a_recent_open_record_warns_only_after_two_sample_intervals() {
+    let store = bucket();
+    let last = at("2026-12-27T04:05:00Z");
+    let mut a = app(1, "2026-12-27T04:00:00Z");
+    a.sample(last, totals(7), false);
+    a.flush(&store, &root("")).await.unwrap();
+    for (seconds, warn) in [(0, false), (360, false), (600, false), (601, true)] {
+        let text = report::read(
+            &args(&["--all", "--data-dir", "d", "--json"]),
+            &store,
+            "",
+            last + chrono::Duration::seconds(seconds),
+        )
+        .await
+        .unwrap();
+        let result: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(result["apps"][0]["requests"], 7);
+        assert_eq!(
+            !result["warnings"].as_array().unwrap().is_empty(),
+            warn,
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_past_period_still_warns_about_a_recent_unfinished_record() {
+    let store = bucket();
+    let mut a = app(1, "2026-12-27T23:50:00Z");
+    a.sample(at("2026-12-27T23:55:00Z"), totals(7), false);
+    a.flush(&store, &root("")).await.unwrap();
+    let text = report::read(
+        &args(&["--all", "--data-dir", "d", "--day", "2026-12-27"]),
+        &store,
+        "",
+        at("2026-12-28T00:01:00Z"),
+    )
+    .await
+    .unwrap();
+    assert!(text.contains("has no end"), "{text}");
+}
+
+#[tokio::test]
 async fn midnight_seals_the_old_total_and_an_idle_day_writes_nothing() {
     let store = bucket();
     let base = root("");

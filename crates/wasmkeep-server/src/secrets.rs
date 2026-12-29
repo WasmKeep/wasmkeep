@@ -596,7 +596,7 @@ fn check_entry(class: &str, name: &str, value: &str) -> Result<(), SecretsError>
     }
     // The same rule as actor addresses' classes, or the front's scope
     // (ADR 0023), which no class can be.
-    if class != FRONT_SCOPE && wasmkeep_runtime::ActorAddress::new("t", class, "x").is_err() {
+    if class != FRONT_SCOPE && !wasmkeep_runtime::is_identifier(class) {
         return Err(SecretsError::BadSet(format!(
             "invalid class {class:?}: use [a-z][a-z0-9-]{{0,63}}, {FRONT_SCOPE} for the front, \
              or {CONNECTION_SCOPE} for a connection's URL"
