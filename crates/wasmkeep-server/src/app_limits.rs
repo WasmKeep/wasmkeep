@@ -47,10 +47,30 @@ impl Bucket {
 pub struct AppLimits {
     /// Guest CPU time for each actor event. Defaults to the runtime budget.
     pub actor_cpu: Option<Duration>,
+    /// Total CPU of guest SQLite statements in one event.
+    pub sql_cpu: Option<Duration>,
+    #[cfg(not(madsim))]
+    pub(crate) sql_queue: Option<Arc<crate::sql_queue::SqlQueue>>,
     requests: Option<Arc<Bucket>>,
 }
 
 impl AppLimits {
+    /// Make a FIFO queue shared by all clones of this app's limits.
+    #[cfg(not(madsim))]
+    pub fn set_max_sql_in_flight(&mut self, slots: usize) -> Result<(), &'static str> {
+        if slots == 0 || slots > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err("max-sql-in-flight must be positive and fit the semaphore");
+        }
+        self.sql_queue = Some(Arc::new(crate::sql_queue::SqlQueue::new(slots)));
+        Ok(())
+    }
+
+    /// Number of guest SQLite calls admitted at once, if capped.
+    #[cfg(not(madsim))]
+    pub fn max_sql_in_flight(&self) -> Option<usize> {
+        self.sql_queue.as_ref().map(|q| q.limit)
+    }
+
     /// Start a full bucket, shared by all clients and paths.
     pub fn set_request_rate(
         &mut self,
@@ -81,7 +101,11 @@ impl AppLimits {
 
     /// Whether any of the node file keys is set.
     pub fn configured(&self) -> bool {
-        self.actor_cpu.is_some() || self.limits_requests()
+        #[cfg(not(madsim))]
+        if self.sql_queue.is_some() {
+            return true;
+        }
+        self.sql_cpu.is_some() || self.actor_cpu.is_some() || self.limits_requests()
     }
 
     /// Whether this app has an operator request limit.

@@ -479,7 +479,18 @@ that has run out. See [the node file](reference/node-file.md#request-and-actor-l
 | `wasmkeep_app_requests_per_second{tenant,app}` | gauge | Tokens earned per second on this node. |
 | `wasmkeep_app_request_burst{tenant,app}` | gauge | Maximum tokens, also the starting balance. |
 | `wasmkeep_app_actor_cpu_budget_seconds{tenant,app}` | gauge | Effective guest CPU budget per actor event, including the node default. |
+| `wasmkeep_app_sql_cpu_budget_seconds{tenant,app}` | gauge | Effective CPU budget for SQLite per actor event. |
+| `wasmkeep_app_sql_slots{tenant,app}` | gauge | Maximum guest SQLite calls at once. |
+| `wasmkeep_app_sql_slots_in_use{tenant,app}` | gauge | Slots held now, including work waiting for a worker or the replica lock. |
+| `wasmkeep_app_sql_waits_total{tenant,app}` | counter | Calls that had to wait for a slot. |
+| `wasmkeep_app_sql_wait_seconds_total{tenant,app}` | counter | Time in the queue, counted when each wait ends, even on cancellation. |
+| `wasmkeep_app_sql_wait_timeouts_total{tenant,app}` | counter | Waits that reached the event deadline. |
 | `wasmkeep_app_limit_refusals_total{tenant,app,reason}` | counter | An empty app bucket (`reason="request_rate"`) refused an HTTP request, an upgrade or a subscription. |
+
+Slots and waits appear for apps with `max-sql-in-flight`. Compare
+waits with `wasmkeep_app_sql_seconds_total` and
+`wasmkeep_runtime_schedule_lag_seconds`. A slot timeout cuts the event.
+A SQL CPU refusal alone does not count as a timeout.
 
 The rate, burst and refusal series appear for apps with a rate limit.
 CPU traps still count in `wasmkeep_cpu_budget_exceeded_total`. The

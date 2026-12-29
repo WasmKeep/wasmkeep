@@ -42,6 +42,7 @@ pub mod metrics;
 pub mod operator;
 mod own_addresses;
 mod rate_limit;
+mod sql_queue;
 pub use app_limits::AppLimits;
 mod replica;
 mod scratch;

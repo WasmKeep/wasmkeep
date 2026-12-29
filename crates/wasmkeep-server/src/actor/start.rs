@@ -24,14 +24,25 @@ impl ActorService {
                 "actor-cpu-budget-ms must be positive and within the node budget",
             )));
         }
-        if config.app_limits.configured()
+        let sql_cpu = config
+            .app_limits
+            .sql_cpu
+            .unwrap_or(config.storage.max_sql_cpu_per_event);
+        if config.app_limits.sql_cpu.is_some()
+            && (sql_cpu.is_zero() || sql_cpu > config.storage.max_sql_cpu_per_event)
+        {
+            return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
+                "sql-cpu-budget-ms must be positive and within the node budget",
+            )));
+        }
+        if config.app_limits.limits_requests()
             && config
                 .cluster
                 .as_ref()
                 .is_some_and(|c| c.cluster_plaintext == crate::ClusterPlaintext::Accept)
         {
             return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
-                "app limits require a separate cluster port with mutual TLS",
+                "app request limits require a separate cluster port with mutual TLS",
             )));
         }
         // A call the host takes must be lifted whole before the host's own
@@ -171,7 +182,8 @@ impl ActorService {
         // Its work is recorded under its app (ADR 0038, section 9).
         let app_labels = crate::metrics::app_labels(root.tenant(), root.app());
         let usage = crate::metrics::usage::usage(root.tenant(), root.app());
-        usage.set_limits(config.app_limits.request_caps(), cpu);
+        usage.set_limits(&config.app_limits, cpu, sql_cpu);
+        let factory_queue = config.app_limits.sql_queue.clone();
         let factory_usage = Arc::clone(&usage);
         let connect_labels = Arc::clone(&app_labels);
         let factory_app_labels = Arc::clone(&app_labels);
@@ -190,6 +202,7 @@ impl ActorService {
         // A guest statement runs on a blocking thread, which does not stop
         // when its event is cut: stop the statement no later than that.
         let mut storage_config = config.storage.clone();
+        storage_config.max_sql_cpu_per_event = sql_cpu;
         storage_config.max_statement_time =
             storage_config.max_statement_time.min(config.wall_per_event);
         let data_dir = storage_config.data_dir.clone();
@@ -290,6 +303,7 @@ impl ActorService {
                 let factory_epoch = Arc::clone(&factory_epoch);
                 let factory_app_labels = Arc::clone(&factory_app_labels);
                 let usage = Arc::clone(&factory_usage);
+                let sql_queue = factory_queue.clone();
                 let factory_app_name = Arc::clone(&factory_app_name);
                 async move {
                     let class = class.ok_or_else(|| -> BoxError {
@@ -313,6 +327,7 @@ impl ActorService {
                         class,
                         runtime,
                         storage,
+                        sql_queue,
                         limits,
                         alarms,
                         alarm_failures: 0,

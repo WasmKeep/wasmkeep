@@ -7,8 +7,8 @@
 ### Added
 
 - Operators can [limit each app](../deploy/several-apps.md) on a node.
-  Set its request rate, burst and CPU time per actor event. Metrics show
-  the limits and refusals.
+  Set its request rate and burst, guest and SQLite CPU per event, and the
+  number of SQLite calls at once. Metrics show limits, refusals and waits.
 
 - Nodes and commands [prefer fast bucket connections](../deploy/buckets.md#connection-choice)
   and close idle ones that stay slow. Busy lanes never hold up a request.

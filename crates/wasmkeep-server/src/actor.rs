@@ -1932,6 +1932,7 @@ fn capacity_response() -> Response<HyperOutgoingBody> {
 
 /// Store data for an actor instance.
 pub(crate) struct ActorHost {
+    sql_queue: Option<Arc<crate::sql_queue::SqlQueue>>,
     /// The deploy sequence this instance last recorded in the database.
     checked_seq: Option<u64>,
     /// The component version this instance knows `on-init` has run for.
