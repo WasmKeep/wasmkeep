@@ -580,7 +580,10 @@ fn old_objects_go_after_the_window_and_the_one_before_current_stays() {
         // Within the window: nothing goes.
         assert_eq!(app.delete_old_at(now, RETENTION).await.unwrap(), 0);
         // Past it: 1 and 2 go; 3 (before current) and 4 (current) stay.
-        assert_eq!(app.delete_old_at(now + 7_200_000, RETENTION).await.unwrap(), 2);
+        assert_eq!(
+            app.delete_old_at(now + 7_200_000, RETENTION).await.unwrap(),
+            2
+        );
         let left: Vec<u64> = app.list().await.unwrap().iter().map(|l| l.seq).collect();
         assert_eq!(left, [3, 4]);
         assert_eq!(app.read_current(keys).await.unwrap().0, Some(4));
@@ -640,7 +643,8 @@ impl ObjectStore for Behind {
     fn list(
         &self,
         p: Option<&StorePath>,
-    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
         use futures_util::StreamExt as _;
         self.0.list(p).map(|meta| meta.map(earlier)).boxed()
     }
