@@ -839,8 +839,10 @@ apart, 7 s at the defaults. No node enforces that. It only tells you, long befor
   second, or that a cache kept, does not count.
 - **It compares with the other nodes.** The middle of all of them is taken as right, so the
   bucket's clock may be wrong. Only between two nodes, or two halves, the bucket decides.
-- **From the skew on, 1 s, it warns** in its log. `wasmkeep_clock_offset_milliseconds` and
-  `wasmkeep cluster status` show every node's clock, and `unknown` where the bucket gives no
+- **From 1.5 s on, it warns** in its log: the skew and half a second. The bucket dates its
+  answers in whole seconds, so two right clocks can be measured a second apart. One that is
+  2.5 s off is always told of, or 3.5 s where each answer takes close to a second.
+  `wasmkeep_clock_offset_milliseconds` and `wasmkeep cluster status` show every node's clock, and `unknown` where the bucket gives no
   date or the node runs an older version.
 
 **Nothing goes by it.** The node takes actors, fences and serves as if it had not measured.
