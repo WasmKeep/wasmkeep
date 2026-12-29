@@ -115,6 +115,8 @@ enum Restored {
 // Retain the validated image and exact precondition across socket draining.
 // Close callbacks may write, which must conflict with a conditional restore.
 struct Prepared {
+    // The app that it was asked for.
+    app: Option<String>,
     hold: Option<Hold>,
     // For a restore to a moment: that moment, and the head that nothing of before it
     // may follow. The one that was looked at, then this hold's fence.
@@ -248,6 +250,21 @@ fn deploy_ends(hold: HoldNow) -> Option<Restored> {
         HoldNow::Lifted => Some(Restored::End("refused", ANOTHER_DEPLOY.into())),
         HoldNow::Broken => Some(Restored::End("refused", BROKEN_CURRENT.into())),
         HoldNow::Unread => Some(Restored::Retry),
+    }
+}
+
+/// Why a restore of an actor of another app is not carried out.
+const ANOTHER_APP: &str = "the app was deleted and created again, or restored as a whole, since \
+     this restore was asked for: ask for it again if it is still needed";
+
+/// How a restore ends, or waits, by the app that its actor was read of; `None`: it goes
+/// on. While the app is deleted or restored it waits: what comes after is another one.
+async fn app_ends(cluster: &Cluster, app: Option<&str>) -> Option<Restored> {
+    let app = app?;
+    match cluster.fresh_app_epoch().await {
+        Ok(now) if now == app => None,
+        Ok(_) => Some(Restored::End("refused", ANOTHER_APP.into())),
+        Err(_) => Some(Restored::Retry),
     }
 }
 
@@ -578,7 +595,10 @@ impl ActorState {
             Err(_) => return Restored::Retry,
         };
         let head = slot.lock().await.head();
-        // Asked again just before the replacement; here before anything is closed.
+        // Both asked again just before the replacement; here before anything is closed.
+        if let Some(ended) = app_ends(&cluster, request.app.as_deref()).await {
+            return ended;
+        }
         if let Some(ended) = self.hold_ends(&cluster, request.hold.as_ref()).await {
             return ended;
         }
@@ -693,6 +713,7 @@ impl ActorState {
         self.finish_restore(
             intent,
             Box::new(Prepared {
+                app: request.app.clone(),
                 hold: request.hold.clone(),
                 moment: request.moment.map(|m| Moment { last: head, ..m }),
                 built: Some(built),
@@ -942,7 +963,11 @@ impl ActorState {
         // Claimed before it is looked for: a word that lands from now on that it did
         // not happen is refused, and whoever ends it later finds the claim.
         let mut claim = None;
-        let stops = match self.hold_ends(&cluster, prepared.hold.as_ref()).await {
+        let ends = match app_ends(&cluster, prepared.app.as_deref()).await {
+            None => self.hold_ends(&cluster, prepared.hold.as_ref()).await,
+            ended => ended,
+        };
+        let stops = match ends {
             None => {
                 let claimed = RestoreState::Claimed {
                     generation,

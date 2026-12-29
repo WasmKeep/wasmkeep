@@ -1049,6 +1049,7 @@ pub(crate) async fn restored(bed: &Bed, name: &str) -> Observed {
         page_size: all.page_size,
         checksum: all.post_apply.value(),
         if_head: None,
+        app: None,
         hold: None,
         moment: None,
     };
