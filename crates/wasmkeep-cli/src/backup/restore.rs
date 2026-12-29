@@ -1113,8 +1113,13 @@ async fn execute_in(
             "operation {id} was aborted: {name} was not restored; nothing changed"
         );
         ensure!(
+            journal["undoes"].as_str() != Some(id),
+            "operation {id} is being undone, by operation {}; nothing changed",
+            journal["nonce"].as_str().unwrap_or("unknown")
+        );
+        ensure!(
             journal["nonce"].as_str() == Some(id),
-            "operation {id} is unknown or no longer active; nothing changed"
+            "operation {id} is unknown or no longer active: it never began, or it was undone, or {name} was restored again since; nothing changed"
         );
     }
     if let Some(id) = journal["nonce"].as_str() {
@@ -1628,6 +1633,10 @@ async fn execute_in(
             journal["run"] = json!(id);
             journal["phase"] = json!("clear");
             journal["undoing"] = json!(true);
+            // An operation of its own: else who asks for the one that it undoes is told that
+            // it was done. Once per undo, since a retry finds its run in the journal.
+            journal["undoes"] = journal["nonce"].take();
+            journal["nonce"] = json!(wasmkeep_cluster::control::new_request_id());
             save_journal(target, &fence, &journal).await?;
         }
         if existing.is_none() {
