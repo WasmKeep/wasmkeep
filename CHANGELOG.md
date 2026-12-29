@@ -6,11 +6,15 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.26.1 (2026-12-29)
+
 - **Restores that touch the wrong thing are refused:** a restore of one actor no longer lands in an app that was deleted and created again meanwhile, and `backup restore` goes by the bucket's clock, so a machine whose clock is ahead no longer takes a running node for a stopped one.
 - **Encrypted apps:** `state seal --finish` or `state rotate-key --finish` beside a `backup restore` could leave actors that no node opens. Each now waits for the other or refuses.
 - **A node opens on the newest deploy it knows of, with that deploy's secrets,** also after a lapse of its lease. `secrets` commands no longer make a change twice when the bucket does not answer.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.26.1.md)
 
 ## 0.26.0 (2026-12-29)
 
@@ -173,16 +177,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.18.4.md)
 
-## 0.18.3 (2026-12-24)
-
-- Act now if a class of a sharded map has `expire-after-idle`: since 0.12.0, that limit deletes parts of the map that nobody used for a while, with their rows and without an error. Take the limit off with a deploy, then upgrade.
-- `wasmkeep actor restore --from` finds an actor whatever its name, and puts back the directory and the keeper of a sharded map. Before, it refused them from any backup.
-- `Admin::clear_aside` deletes no more rows than you say, and on macOS the command that `wasmkeep feed` prints works.
-
-[Full notes](docs/changelog/0.18.3.md)
-
 ## Older versions
 
+- [0.18.3](docs/changelog/0.18.3.md) (2026-12-24): Act now if a class of a sharded map has `expire-after-idle`: since 0.12.0, that limit deletes parts of the map that nobody used for a while, with their rows and without an error. Take the limit off with a deploy, then upgrade.
 - [0.18.2](docs/changelog/0.18.2.md) (2026-12-24): Upgrade soon if you restored a shard of a sharded key-value map: since 0.17.0, `check` could say clean while that shard served old rows. The fix is in the SDKs, so build and deploy your app again.
 - [0.18.1](docs/changelog/0.18.1.md) (2026-12-23): Upgrade soon if your actors write with `RETURNING`: since 0.1.0, such a write could answer an error and be there all the same, so trying again could write twice.
 - [0.18.0](docs/changelog/0.18.0.md) (2026-12-23, breaking): Make each `--connection` file private before you upgrade. A node does not start with one that others can open, which is how Kubernetes and Docker Swarm mount a secret by default. Restoring many small objects is 10 to 30 times faster. Cancelling a restore in place with 0.18 no longer loses the app's files. Run `wasmkeep backup verify` again on an archive you count on: it now reads the files too.
