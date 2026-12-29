@@ -111,6 +111,17 @@ less than 7 s apart.
   `wasmkeep cluster status`, and the metric `wasmkeep_clock_offset_milliseconds`. It does nothing else about it
   ([details](../protocols/leases.md#a-clock-that-is-off)). Nodes of 0.25 say nothing, so it is complete once all run 0.26.
 
+### A witness on an almost full disk
+
+This is for apps with `writes = "peer-held"`. A node keeps 4 MiB beside what it holds for other nodes, so that it can still
+let go of it, and hand it over, when its disk is full. Until it has them it holds nothing new, and a write waits for the
+bucket: in [our kill test of 0.25.0](../../bench/results/2026-12-28-v0.25.0-kill-test/verdict-starts.txt) that took 92 ms in
+the median, in place of 7. A node of 0.25 went on until the disk was full.
+
+**So look at the disk of each node before you upgrade.** With less than 1 GiB free, or a twentieth of the disk if that is less, a
+node keeps nothing. It then logs so once, and `wasmkeep_witness_reserve_missing` is 1
+([details](../protocols/witnesses.md#a-full-disk)).
+
 ### Creating an encrypted app again
 
 An app whose state was encrypted, deleted and created again under the same name, still opened the old app's state, if

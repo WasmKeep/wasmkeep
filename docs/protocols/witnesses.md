@@ -132,11 +132,16 @@ So the store keeps 4 MiB for them, in the file `<data_dir>/witness-reserve`:
 - **It is made again** before the next append, once the disk is not
   [almost full](../troubleshooting.md#node-not-ready) with it.
 - **A start does not need it.** A store on a full disk opens, and lands and seals with what an
-  earlier process kept.
+  earlier process kept. If it holds segments and has no such file, it makes one then, or logs that it cannot.
 
 **Another program can take the freed room first,** or the file system can be out of inodes.
 Then the call fails, the takeover waits, and nothing is lost. Make room on that volume, and
 delete no actor or witness files.
+
+**Removing the file may free nothing.** Where its blocks belong to a snapshot of the volume or to
+a copy that shares them (a reflink), they stay in use. With thin storage the volume itself can be out of
+blocks while the file system still counts some as free. Leave more room than 4 MiB there, and watch the
+pool under it too.
 
 ### An older copy of the disk
 

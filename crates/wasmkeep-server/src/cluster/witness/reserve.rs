@@ -51,6 +51,8 @@ pub(super) struct Reserve {
     tried: Option<Instant>,
     /// Counted in [`MISSING`].
     missing: bool,
+    /// The log has said so since it was last kept.
+    said: bool,
 }
 
 impl Reserve {
@@ -63,6 +65,7 @@ impl Reserve {
             kept: fs::metadata(data.join(FILE)).is_ok_and(|m| whole(&m)),
             tried: None,
             missing: false,
+            said: false,
         }
     }
 
@@ -80,6 +83,7 @@ impl Reserve {
         let path = self.data.join(FILE);
         let gone = fs::remove_file(&path).and_then(|()| sync(&self.data));
         self.kept = false;
+        self.said = true;
         self.lacks(true);
         let path = path.display();
         match gone {
@@ -102,7 +106,7 @@ impl Reserve {
         if self.tried.is_some_and(|at| at.elapsed() < AGAIN) {
             return false;
         }
-        let first = self.tried.replace(Instant::now()).is_none();
+        self.tried = Some(Instant::now());
         // Where nothing tells how much there is, the write does.
         let spare = space(&self.data).is_none_or(|(free, total)| {
             free.checked_sub(SIZE)
@@ -114,10 +118,12 @@ impl Reserve {
             tracing::info!("this node's witness store has room again, and holds new writes");
         }
         self.lacks(!self.kept);
-        if let Some(Err(error)) = &taken
-            && first
-        {
-            tracing::warn!(data = %self.data.display(), %error, "no room could be kept for this node's witness store: it holds no new writes until it can (tried again every few seconds)");
+        if !std::mem::replace(&mut self.said, !self.kept) && !self.kept {
+            let why = match taken {
+                Some(Err(error)) => error.to_string(),
+                _ => "the disk is almost full".to_owned(),
+            };
+            tracing::warn!(data = %self.data.display(), %why, "this node's witness store has no room kept for landings and takeovers: it holds no new writes until there is some, so their owners wait for the bucket. Make room on this volume, and delete no actor or witness files");
         }
         self.kept
     }

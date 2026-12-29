@@ -175,7 +175,8 @@ pub trait Disk {
     }
 
     /// Whether room is kept for those two, asked before a segment is held that was not held
-    /// before. An adapter may take the room aside now, if there is any.
+    /// before, and when a store that holds some is opened. An adapter may take the room aside
+    /// now, if there is any.
     fn keeps_room(&mut self) -> bool {
         true
     }
@@ -492,6 +493,11 @@ impl<D: Disk> Store<D> {
                 }
                 _ => newest = Some((actor, *generation)),
             }
+        }
+        // What is held needs its landing: whoever looks learns now, not at the next append,
+        // that there is no room for it. A store on a full disk opens all the same.
+        if store.bytes > 0 {
+            store.disk.keeps_room();
         }
         Ok(store)
     }
