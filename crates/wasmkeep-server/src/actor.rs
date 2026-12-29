@@ -1049,11 +1049,22 @@ impl ActorService {
         &self.inner.local_app_dir
     }
 
-    /// A check for the tombstone made while the lease was valid found none.
-    pub fn app_checked(&self) {
-        if let Some(c) = &self.inner.cluster {
-            c.app_checked();
+    /// The epoch of the node lease if it is valid now (always, and the
+    /// same one, outside a cluster): what a check of the app is made under.
+    pub fn lease_epoch_if_valid(&self) -> Option<u64> {
+        match &self.inner.cluster {
+            Some(c) => c.lease_epoch_if_valid(),
+            None => Some(0),
         }
+    }
+
+    /// A check for the tombstone that began under the lease of `epoch` found
+    /// none; whether the node is open by it (not if that lease is over).
+    pub fn app_checked_in(&self, epoch: u64) -> bool {
+        self.inner
+            .cluster
+            .as_ref()
+            .is_none_or(|c| c.app_checked_in(epoch))
     }
 
     /// Whether this node would send to the node `node` now: in its view of

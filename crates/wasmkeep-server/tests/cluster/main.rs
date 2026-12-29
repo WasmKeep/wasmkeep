@@ -2865,7 +2865,18 @@ async fn node_app_adjusted(
 ) -> (Node, ActorService) {
     let app = AppRef::new(Arc::clone(store), "", "default", "shop");
     let current = app.current().await.unwrap().expect("something is deployed");
-    node_app_at(id, data, store, idle, follow, lease, adjust, current).await
+    node_app_at(
+        id,
+        data,
+        store,
+        idle,
+        follow,
+        lease,
+        adjust,
+        current,
+        |_| {},
+    )
+    .await
 }
 
 /// [`node_app_adjusted`], started with the deploy that `current` names: the
@@ -2880,6 +2891,7 @@ async fn node_app_at(
     lease: LeaseConfig,
     adjust: impl FnOnce(&mut ActorConfig),
     current: wasmkeep_server::apps::Current,
+    started: impl FnOnce(&ActorService),
 ) -> (Node, ActorService) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2915,6 +2927,8 @@ async fn node_app_at(
     let cluster_addr = listening_on(&cluster_port);
     let service = ActorService::new(runtime, config, classes).unwrap();
     service.set_deploy_seq(current.seq);
+    // As `serve --app`: what else follows the app is there before its deploys are.
+    started(&service);
     tokio::spawn(app.follow(service.clone(), follow));
     let (stop, stopped) = oneshot::channel::<()>();
     let served = spawn_serve(listener, cluster_port, service.clone(), async {

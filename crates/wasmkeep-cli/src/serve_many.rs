@@ -523,9 +523,8 @@ async fn start_runtime(
         "{}.",
         wasmkeep_server::older_nodes_advice(&older)
     );
-    let mut tasks = vec![tokio::spawn(
-        app_ref.follow(service.clone(), DEPLOY_CHECK_EVERY),
-    )];
+    // The secrets first: a deploy taken before the node opens waits for them.
+    let mut tasks = Vec::new();
     if let Some((secrets, keys, opened)) = follow_secrets {
         tasks.push(tokio::spawn(secrets.follow(
             service.clone(),
@@ -535,6 +534,9 @@ async fn start_runtime(
             wasmkeep_server::secret_store::STALE_AFTER,
         )));
     }
+    tasks.push(tokio::spawn(
+        app_ref.follow(service.clone(), DEPLOY_CHECK_EVERY),
+    ));
     let front = HttpComponent::deployed(&service)
         .with_egress(egress)
         .with_guest_log(shared.guest_log.clone())

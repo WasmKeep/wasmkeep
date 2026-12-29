@@ -2819,6 +2819,7 @@ async fn a_node_that_read_an_older_deploy_takes_the_current_one_before_it_serves
         node_lease(),
         |config| config.cluster.as_mut().unwrap().follows_app = true,
         read,
+        |_| {},
     )
     .await;
     opened(&service).await;
@@ -2838,6 +2839,28 @@ struct NoCurrent {
     inner: Arc<dyn ObjectStore>,
     held: AtomicBool,
     asked: AtomicUsize,
+    /// How long a read of `current` that is answered takes.
+    slow: Duration,
+    /// Each read of the app's `restored`, the last of a check of the app, takes one
+    /// of these when given, and waits for it.
+    restored: Option<tokio::sync::Semaphore>,
+    waits: AtomicUsize,
+    /// No write is answered.
+    cut: AtomicBool,
+}
+
+impl NoCurrent {
+    fn over(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            held: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
+            slow: Duration::ZERO,
+            restored: None,
+            waits: AtomicUsize::new(0),
+            cut: AtomicBool::new(false),
+        }
+    }
 }
 
 impl std::fmt::Display for NoCurrent {
@@ -2854,6 +2877,12 @@ impl ObjectStore for NoCurrent {
         b: object_store::PutPayload,
         o: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        if self.cut.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "no-current",
+                source: "cut".into(),
+            });
+        }
         self.inner.put_opts(p, b, o).await
     }
     async fn put_multipart_opts(
@@ -2868,9 +2897,18 @@ impl ObjectStore for NoCurrent {
         p: &object_store::path::Path,
         o: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if p.as_ref() == "apps/default/shop/current" && self.held.load(Ordering::SeqCst) {
-            self.asked.fetch_add(1, Ordering::SeqCst);
-            std::future::pending::<()>().await;
+        if p.as_ref() == "apps/default/shop/current" {
+            if self.held.load(Ordering::SeqCst) {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(self.slow).await;
+        }
+        if let Some(restored) = &self.restored
+            && p.as_ref() == "apps/default/shop/restored"
+        {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+            restored.acquire().await.unwrap().forget();
         }
         self.inner.get_opts(p, o).await
     }
@@ -2904,8 +2942,8 @@ impl ObjectStore for NoCurrent {
     }
 }
 
-/// The look for a newer deploy is given no time of its own: a bucket that
-/// has no answer for `current` holds a start back no longer than before.
+/// The look for a newer deploy has a short time of its own and no more: a bucket
+/// that has no answer for `current` does not hold a start back for ever.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_does_not_wait_for_a_bucket_that_is_silent_about_current() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2918,9 +2956,8 @@ async fn a_start_does_not_wait_for_a_bucket_that_is_silent_about_current() {
     .unwrap();
     let read = app.current().await.unwrap().unwrap();
     let silent = Arc::new(NoCurrent {
-        inner,
         held: AtomicBool::new(true),
-        asked: AtomicUsize::new(0),
+        ..NoCurrent::over(inner)
     });
     let store: Arc<dyn ObjectStore> = silent.clone();
     let dir = tempfile::tempdir().unwrap();
@@ -2933,6 +2970,7 @@ async fn a_start_does_not_wait_for_a_bucket_that_is_silent_about_current() {
         node_lease(),
         |config| config.cluster.as_mut().unwrap().follows_app = true,
         read,
+        |_| {},
     )
     .await;
     opened(&service).await;
@@ -2943,4 +2981,214 @@ async fn a_start_does_not_wait_for_a_bucket_that_is_silent_about_current() {
     assert_eq!(service.deploy_seq(), 1);
     let r = send_runnable(a.addr, "POST", "/actor/c/x", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// Until `what` holds, for at most `within`.
+async fn until(within: Duration, why: &str, what: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !what() {
+        assert!(started.elapsed() < within, "{why}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A deploy that lands while the node builds the one before is taken too before
+/// the node opens: it stays closed while it knows of a newer one that it did
+/// not try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_that_lands_during_the_opening_build_is_taken_before_the_node_serves() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let rt = deploy_runtime();
+    app.deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+        .await
+        .unwrap();
+    let read = app.current().await.unwrap().unwrap();
+    app.deploy(&rt, vec![("c".into(), test_actor_wasm().to_vec())])
+        .await
+        .unwrap();
+    let _slow =
+        wasmkeep_server::apps::slow_follower_compiles("default/shop", Duration::from_secs(3));
+    let dir = tempfile::tempdir().unwrap();
+    let (_a, service) = node_app_at(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_millis(200),
+        Duration::from_secs(60),
+        node_lease(),
+        |config| config.cluster.as_mut().unwrap().follows_app = true,
+        read,
+        |_| {},
+    )
+    .await;
+    // The node builds the second by now, or is about to.
+    assert!(service.app_unchecked());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    app.deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+        .await
+        .unwrap();
+    assert!(service.app_unchecked(), "too slow to tell");
+    opened(&service).await;
+    assert_eq!(service.deploy_seq(), 3);
+}
+
+/// A read of `current` that is only later than the check of the app is waited
+/// for, for a short time: the node does not open under the deploy before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_answer_about_current_is_waited_for_before_the_node_serves() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&inner), "", "default", "shop");
+    let rt = deploy_runtime();
+    app.deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+        .await
+        .unwrap();
+    let read = app.current().await.unwrap().unwrap();
+    app.deploy(&rt, vec![("c".into(), test_actor_wasm().to_vec())])
+        .await
+        .unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(NoCurrent {
+        slow: Duration::from_millis(300),
+        ..NoCurrent::over(inner)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (_a, service) = node_app_at(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_millis(200),
+        Duration::from_secs(60),
+        node_lease(),
+        |config| config.cluster.as_mut().unwrap().follows_app = true,
+        read,
+        |_| {},
+    )
+    .await;
+    opened(&service).await;
+    assert_eq!(service.deploy_seq(), 2);
+}
+
+/// A check of the app that began under one lease does not open the node under
+/// the next: the lease lapsed in between, and nothing was read since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_from_before_a_lapse_does_not_open_the_node() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&inner), "", "default", "shop");
+    app.deploy(
+        &deploy_runtime(),
+        vec![("c".into(), counter_wasm().to_vec())],
+    )
+    .await
+    .unwrap();
+    let read = app.current().await.unwrap().unwrap();
+    let held = Arc::new(NoCurrent {
+        restored: Some(tokio::sync::Semaphore::new(0)),
+        ..NoCurrent::over(inner)
+    });
+    let store: Arc<dyn ObjectStore> = held.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let (a, service) = node_app_at(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_millis(200),
+        Duration::from_secs(60),
+        node_lease(),
+        |config| config.cluster.as_mut().unwrap().follows_app = true,
+        read,
+        |_| {},
+    )
+    .await;
+    let within = Duration::from_secs(20);
+    until(within, "no check of the app began", || {
+        held.waits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    held.cut.store(true, Ordering::SeqCst);
+    until(within, "the lease did not lapse", || {
+        !service.lease_valid_now()
+    })
+    .await;
+    held.cut.store(false, Ordering::SeqCst);
+    until(within, "the lease did not come back", || {
+        service.lease_valid_now()
+    })
+    .await;
+    // The answer of the check from before the lapse, and only that one.
+    held.restored.as_ref().unwrap().add_permits(1);
+    until(within, "no check was made under the new lease", || {
+        held.waits.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert!(
+        service.app_unchecked(),
+        "the check from before the lapse opened the node"
+    );
+    held.restored.as_ref().unwrap().add_permits(100);
+    opened(&service).await;
+    let r = send_runnable(a.addr, "POST", "/actor/c/x", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// The deploy that a node takes before it opens waits for the secrets as any
+/// other: a value set before a deploy that requires it is there at the first
+/// event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_taken_before_the_node_serves_has_its_secrets() {
+    use wasmkeep_server::apps::Changes;
+    use wasmkeep_server::secret_store::SecretStore;
+    use wasmkeep_server::secrets::{SecretSet, SecretsKey};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let rt = deploy_runtime();
+    app.deploy(&rt, vec![("c".into(), test_actor_wasm().to_vec())])
+        .await
+        .unwrap();
+    let read = app.current().await.unwrap().unwrap();
+    let key = SecretsKey::generate().unwrap();
+    SecretStore::new(Arc::clone(&store), "", "default", "shop")
+        .change(std::slice::from_ref(&key), &key, |s: &mut SecretSet| {
+            s.set("c", "TOKEN", "open")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    app.deploy_changes(
+        &rt,
+        Changes {
+            requires: vec![("c".into(), ["TOKEN".to_owned()].into())],
+            ..Changes::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Its reads of `secrets/current` take longer than the build.
+    let slow = super::change_marker::Watched::slow_secrets(&store, Duration::from_millis(1_000));
+    let secrets = SecretStore::new(slow, "", "default", "shop");
+    let dir = tempfile::tempdir().unwrap();
+    let (a, service) = node_app_at(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_millis(200),
+        Duration::from_secs(60),
+        node_lease(),
+        |config| config.cluster.as_mut().unwrap().follows_app = true,
+        read,
+        |service| {
+            tokio::spawn(secrets.follow(
+                service.clone(),
+                vec![key.clone()],
+                None,
+                Duration::from_secs(60),
+                wasmkeep_server::secret_store::STALE_AFTER,
+            ));
+        },
+    )
+    .await;
+    opened(&service).await;
+    assert_eq!(service.deploy_seq(), 2);
+    let r = send_runnable(a.addr, "GET", "/actor/c/x/env?name=TOKEN", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.starts_with("open"), "{}", r.body);
 }
