@@ -12,6 +12,7 @@
 - Date: 2026-11-02
 - Milestone: [M2](../../ROADMAP.md#m2-cluster-and-durability)
 - Amended by [ADR 0035](0035-a-recorded-head-on-hand-over.md) (2026-11-17, per app once enabled): a release records the acknowledged head in the ownership record, and a restore must prove it (the exact position on the selected chain, a later generation on it, or a listed floor the snapshot base links back to) before activation; a miss is listed again within a bound, then refused with 503. Strongly consistent listing remains the contract for crash recovery.
+- Amended 2026-12-29: a hold tells nobody what it restored before that is the state for good. See the amendment at the end.
 
 ## Context
 
@@ -355,3 +356,26 @@ of the dead ones, collection beside the listing, each page at a moment of its ow
 Listing from the newest snapshot on is caught, and so are ranges that do not meet and
 a last range with an end. On real nodes:
 `a_long_history_is_restored_whole`.
+
+## Amendment of 2026-12-29: what a hold restored is anchored before it is told
+
+**What was wrong.** A restore takes the newest object of the highest generation. Three holds
+in a row: the first two each die with an upload on its way, the second built without the
+first. The first upload lands, the third hold restores it and answers a read. Then the
+second upload lands: of a later hold, so the next restore takes it, and what was read never
+was. No acknowledged write is lost, but an answer is taken back.
+
+**The rule.** A hold runs no event before what it restored is anchored
+(`wasmkeep_cluster::replication::anchored`): the history is empty, or ends in this hold's own
+upload, or in an upload of the hold just before, or the record was unwritten for 30 minutes
+by the bucket's clock. Otherwise it first uploads one row of the host, the fence that a
+delete and the alarm index already use; if that fails the event is not run (`503`, retry). A
+tenure with a witness has the row held there, which is enough. An actor that ended gets no
+row: one above its delete would make it look written since (ADR 0054).
+
+**The cost.** One small upload, once per hold, before the first event of a hold whose
+predecessor uploaded nothing: every second cold start of an actor that only reads. An
+ordinary acquisition reads no stamp of the record, so the 30 minutes do not spare it yet. A
+word in the record for "ended clean and anchored" would leave the cost to takeovers after a
+crash; it is not written yet. On real nodes:
+`a_read_of_a_restored_history_is_not_taken_back_by_a_late_upload`.

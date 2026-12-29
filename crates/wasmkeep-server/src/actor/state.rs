@@ -206,6 +206,12 @@ pub(super) struct ActorState {
     pub(super) behind_deploy: bool,
     /// Instantiation was interrupted; callers may retry in a fresh mailbox.
     pub(super) activation_interrupted: bool,
+    /// The generation of the hold whose restored history is the actor's state for
+    /// good ([`Self::anchor`]): asked once per hold.
+    pub(super) anchored: Option<u64>,
+    /// The generation of the hold whose restore found the actor ended (a delete's
+    /// reset, or its fence): nothing is written for it before the guest writes.
+    pub(super) woke_ended: Option<u64>,
     /// The last `ensure_ready` failed because the actor was restored and
     /// must still wait this long before it runs (`restore_wait.rs`).
     pub(super) waiting: Option<Duration>,
@@ -2200,7 +2206,65 @@ impl ActorState {
                 && db.only_delete_fence(head.generation).unwrap_or(false))
         {
             cluster.note_woke_ended(&cluster.owner_key(&self.address), generation);
+            self.woke_ended = Some(generation);
         }
+        Ok(())
+    }
+
+    /// Before the first event of a hold runs the guest: what this hold restored is
+    /// made the actor's state for good, if it is not yet
+    /// ([`wasmkeep_cluster::replication::anchored`]). An upload of a hold in between,
+    /// landing late, would otherwise take the place of the history that this event
+    /// reads, and of every answer that it gives: a reply, a message to a socket, the
+    /// answer to another actor's call, what it sends out itself. One row of the host
+    /// ([`Self::fence`]) is uploaded for it, once per hold. A tenure with a witness
+    /// has it held there first, which is enough: the next taker lands it.
+    ///
+    /// Before the event and not when its answer leaves: an answer leaves while the
+    /// guest still runs, and has the database. So an event that would have written
+    /// anyway pays the row too, on the holds that are not anchored.
+    ///
+    /// Nothing is written for an actor that ended (a fence above a delete's reset
+    /// makes it look written since, ADR 0054), nor for one with no history (it would
+    /// be created). When the record went quiet is not known here (`None`): the
+    /// acquisition reads no stamp.
+    ///
+    /// # Errors
+    /// The row could not be uploaded: the event does not run, and is to be sent
+    /// again (the activation counts as interrupted).
+    pub(super) async fn anchor(&mut self) -> Result<(), String> {
+        let Some(generation) = self.hold_generation() else {
+            return Ok(());
+        };
+        if self.anchored == Some(generation) {
+            return Ok(());
+        }
+        let Some(slot) = self.replica().cloned() else {
+            return Ok(());
+        };
+        let end = {
+            let replica = slot.lock().await;
+            (!replica.needs_snapshot()).then(|| replica.head_generation())
+        };
+        let anchored = self.woke_ended == Some(generation)
+            || wasmkeep_cluster::replication::anchored(
+                end,
+                generation,
+                None,
+                wasmkeep_cluster::blob_sweep::QUIET_MS,
+            );
+        if !anchored {
+            tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), generation, end = ?end, "the restored history does not end in the hold before this one: one row is uploaded before the first event");
+            if !self.fence().await {
+                self.activation_interrupted = true;
+                return Err(
+                    "what this node restored could not be made the actor's state yet (its \
+                     upload failed); retry"
+                        .into(),
+                );
+            }
+        }
+        self.anchored = Some(generation);
         Ok(())
     }
 
@@ -2627,7 +2691,9 @@ impl ActorState {
             return Err(e);
         }
         self.begin_life_after_uncounted().await?;
-
+        // Last of what the host does before the guest: whatever it wrote and
+        // uploaded for this hold above has anchored it already.
+        self.anchor().await?;
         self.install_call_context().await;
         let live = self.live.as_mut().ok_or("actor not ready")?;
         // Known for this instance: on-init already ran (or was found done)

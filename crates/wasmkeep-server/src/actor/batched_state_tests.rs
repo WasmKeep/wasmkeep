@@ -98,6 +98,8 @@ pub(super) fn state(
         owner_hint: None,
         behind_deploy: false,
         activation_interrupted: false,
+        anchored: None,
+        woke_ended: None,
         waiting: None,
         egress: Arc::default(),
         guest_log: crate::guest_log::GuestLog::default(),
@@ -1368,4 +1370,85 @@ async fn sql_queue_a_durable_wait_never_holds_the_replica_lock() {
         })
         .await
         .unwrap();
+}
+
+/// A hold anchors what it restored before its first event (ADR 0007, amendment of
+/// 2026-12-29): with one row, if the history ends neither in its own upload nor in
+/// one of the hold just before; once; and never for an actor that it found ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_anchors_what_it_restored_with_one_row_at_most() {
+    use futures_util::StreamExt as _;
+    for writes in [crate::apps::Writes::Strict, crate::apps::Writes::Batched] {
+        let f = fixture().await;
+        let address = ActorAddress::new("t", "c", "anchored").unwrap();
+        let segments = async || {
+            let all: Vec<_> = f.cluster.store.list(None).collect().await;
+            all.into_iter()
+                .filter(|m| {
+                    m.as_ref()
+                        .is_ok_and(|m| m.location.as_ref().contains("/anchored/wal/"))
+                })
+                .count()
+        };
+        // One hold each: what it does once its database is open and replicated.
+        let hold = async |ended: bool, writes_first: bool| {
+            f.mailboxes
+                .submit(&address, move |s: &mut ActorState| {
+                    Box::pin(async move {
+                        Arc::get_mut(&mut s.class).unwrap().writes = writes;
+                        s.ensure_owner().await.unwrap();
+                        let db = s.storage.open(s.address.class(), s.address.name()).unwrap();
+                        let db = s.residency.retain(db);
+                        s.db = Some(s.start_replication(db).await.unwrap());
+                        if writes_first {
+                            assert!(
+                                s.write_host_meta(INIT_VERSION_KEY, "v".into(), "a test")
+                                    .await
+                            );
+                        }
+                        if ended {
+                            // As its restore says of an actor that ended.
+                            s.woke_ended = s.hold_generation();
+                        }
+                        s.anchor().await.unwrap();
+                        s.anchor().await.unwrap();
+                    })
+                })
+                .await
+                .unwrap();
+            f.mailboxes.hibernate(&address);
+            let started = std::time::Instant::now();
+            while f.cluster.holds_here(&address) {
+                assert!(started.elapsed() < Duration::from_secs(5), "never dropped");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            segments().await
+        };
+        let written = hold(false, true).await;
+        assert_eq!(
+            hold(false, false).await,
+            written,
+            "{writes:?}: just behind the writer"
+        );
+        assert_eq!(
+            hold(false, false).await,
+            written + 1,
+            "{writes:?}: a hold in between wrote nothing: one row, once"
+        );
+        assert_eq!(
+            hold(false, false).await,
+            written + 1,
+            "{writes:?}: just behind that row"
+        );
+        assert_eq!(
+            hold(true, false).await,
+            written + 1,
+            "{writes:?}: nothing above a delete's end"
+        );
+        assert_eq!(
+            hold(false, false).await,
+            written + 2,
+            "{writes:?}: a row again"
+        );
+    }
 }
