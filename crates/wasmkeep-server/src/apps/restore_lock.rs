@@ -1,6 +1,7 @@
 //! The lock of a restore of the whole app, `apps/<t>/<a>/restore-lock`, as `state seal
-//! --finish` and `state rotate-key --finish` take it: neither line may be written while a
-//! restore is at work, whose objects the app would take no more (ADR 0051, section 7).
+//! --finish`, `state rotate-key --finish` and the last two steps of `state seal --files` take it:
+//! none of these lines may be written while a restore is at work, whose objects the app would take
+//! no more (ADR 0051, section 7; ADR 0063, section 8).
 //!
 //! Every `backup restore` creates the lock, or replaces one that says `unlocked`, on a
 //! condition, before it writes anything else, and lets it go once the app is open again. It

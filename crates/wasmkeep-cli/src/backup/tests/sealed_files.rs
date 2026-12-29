@@ -560,6 +560,12 @@ async fn how_a_file_of_an_older_run_begins_is_read_where_files_are_encrypted() {
                 continue;
             }
             restored.unwrap();
+            // What it brought in the clear is looked for at once by the nodes that encrypt it.
+            let marker = super::read(&target, "apps/acme/shop/changed", MAX)
+                .await
+                .unwrap();
+            let asks = wasmkeep_cluster::app_changed::asks_to_look_again(&marker);
+            assert_eq!(asks, takes.is_some());
             // The copy reads it too. An empty one has no beginning to ask for.
             let looks = usize::from(takes.is_some() && !body.is_empty());
             assert_eq!(read, 1 + looks, "{body:?}, {takes:?}");

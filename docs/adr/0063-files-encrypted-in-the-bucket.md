@@ -491,12 +491,26 @@ file in the clear (section 1).
 Steps 1 and 2 look at the files too, for one that begins as a sealed one does: from step 1 on none
 is stored any more, and at step 2 there must be none.
 
-**A restore of the whole app brings files that nobody looked at.** Steps 2 and 3 refuse beside one,
-before and after their look. A restore from before the encryption has files in the clear, and one of
-them can begin as a sealed one does: into an app whose files are encrypted that one is not restored. A
-backup from before 0.26 does not say how a file begins. For an app at `sealed` the restore then reads
-the first 32 bytes of each file in the archive, before it writes anything. For any other app it reads
-nothing more.
+**A restore of the whole app brings files that nobody looked at.** Its fence and the line are two
+objects, so no condition covers both. Steps 2 and 3 take the lock of a restore, `restore-lock`, as the
+end of the state's conversion does ([ADR 0051](0051-actor-state-encrypted-in-the-bucket.md), section 7).
+They look at the files first, without it, since that can take hours. Right before they ask for the lock
+they read the line and the nodes again, and at step 2 try the kept copy of the secrets key. Under it
+they ask whether a restore left its fence, or ended since they began to look, and write. In the second
+case they look at the files again. What is asked under the lock is a few requests, however many nodes
+and data keys the app has: it holds for 20 seconds, and a command that needs longer writes nothing more.
+So nothing of a command that is long dead lands after a restore. Step 1, taking it back and the moment
+since when all go by a step change nothing that a restore is judged by, and take no lock.
+
+A restore still reads the line as its last step before it opens the app, and keeps it closed if what the
+app takes has changed: a version from before 0.26.1 takes no lock at the end of the state's conversion.
+When it opens an app at `sealed` it asks the nodes to look for files in the clear at once, and not a day
+after they last found none.
+
+A restore from before the encryption has files in the clear, and one of them can begin as a sealed one
+does: into an app whose files are encrypted that one is not restored. A backup from before 0.26 does not
+say how a file begins. For an app at `sealed` the restore then reads the first 32 bytes of each file in
+the archive, before it writes anything. For any other app it reads nothing more.
 
 A deploy with `--encrypt` leaves such an app to `--finish`. It ends only what a first deploy began,
 which it knows by the version noted beside the data key (section 7).
