@@ -9,9 +9,11 @@ use wasmkeep_server::state_keys::{StateKeys, Use};
 
 const FRONT: &str = "_front/main/0";
 
-/// The version that serves an app whose files are encrypted.
+/// The first version that serves an app whose files are encrypted, or this build's own once that is
+/// a later one: the floor of a new app begins there, and an older `wasmkeep` is refused.
 fn release() -> wasmkeep_cluster::app_format::floor::Minor {
-    wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    this.max(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE)
 }
 
 /// An app that began encrypted, with its files.

@@ -43,8 +43,27 @@ fn wasm(name: &str) -> Vec<u8> {
 
 /// A node with the example's classes; `orders` gets `env` (its timings).
 async fn start(data: &Path, env: &str) -> (SocketAddr, oneshot::Sender<()>) {
+    start_with(data, env, RuntimeConfig::default().cpu_budget).await
+}
+
+/// For an input as large as it may be, whose every run searches it more than once: that alone is
+/// the default budget's 50 ms on a slow machine, and the run is then stopped each time.
+const CPU_FOR_LARGE: Duration = Duration::from_secs(2);
+
+/// The same, each event with `cpu_budget`.
+async fn start_with(
+    data: &Path,
+    env: &str,
+    cpu_budget: Duration,
+) -> (SocketAddr, oneshot::Sender<()>) {
+    // Why a run failed is in the server's log only: seen with a test that fails.
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .try_init();
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 32,
+        cpu_budget,
         ..RuntimeConfig::default()
     })
     .unwrap();
@@ -418,7 +437,7 @@ async fn an_event_sent_before_its_wait_is_kept_for_it() {
 async fn workflow_input_replays_after_restart_at_the_sql_limit() {
     let data = tempfile::tempdir().unwrap();
     seed_input(data.path());
-    let (addr, _stop) = start(data.path(), FAST).await;
+    let (addr, _stop) = start_with(data.path(), FAST, CPU_FOR_LARGE).await;
     // Retry start to rearm the alarm after reopening. The original input wins.
     let (status, body) = request(addr, "POST", &format!("{APP}/orders/large"), "item=wrong").await;
     assert_eq!(status, 200, "{body}");
@@ -470,6 +489,7 @@ async fn typescript_workflow_input_replays_and_both_runners_enforce_the_limit() 
     assert!(built.success());
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
+        cpu_budget: CPU_FOR_LARGE,
         ..RuntimeConfig::default()
     })
     .unwrap();

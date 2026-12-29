@@ -105,6 +105,8 @@
 
 # Changelog
 
+- [0.26.0](changelog/0.26.0.md)
+  - [0.26.0, part 2](changelog/0.26.0-2.md)
 - [0.25.0](changelog/0.25.0.md)
 - [0.24.0](changelog/0.24.0.md)
 - [0.23.1](changelog/0.23.1.md)
