@@ -422,7 +422,7 @@ pub(super) async fn verify_now(
         prefix,
         id,
         sample,
-        false,
+        files::Bodies::selected(sample, false, false),
         &Default::default(),
         &lanes,
     )

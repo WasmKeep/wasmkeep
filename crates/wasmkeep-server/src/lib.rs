@@ -27,6 +27,7 @@ pub mod egress;
 pub mod env;
 mod error;
 pub mod fds;
+pub mod file_inventory;
 mod front;
 pub mod guest_log;
 mod guest_tables;

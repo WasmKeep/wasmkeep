@@ -29,7 +29,7 @@ async fn verify_with(
         "",
         id,
         sample,
-        skip,
+        files::Bodies::selected(sample, skip, false),
         &Default::default(),
         &Lanes::many(Settle::new()),
     )
@@ -136,7 +136,16 @@ async fn a_sample_reads_a_sample_of_the_files() {
 /// The last line names what was not read.
 #[test]
 fn the_last_line_says_what_was_read_of_the_files() {
-    let note = |files, read, verifying| file_note(files::Checked { files, read }, verifying);
+    let note = |files, read, verifying| {
+        file_note(
+            files::Checked {
+                files,
+                read,
+                opened: 0,
+            },
+            verifying,
+        )
+    };
     assert_eq!(note(0, 0, true), "");
     assert_eq!(note(3, 3, true), "; content of 3 files checked");
     assert!(note(3, 2, true).contains("2/3 files checked, the others by size only"));

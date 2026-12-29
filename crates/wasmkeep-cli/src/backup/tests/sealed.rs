@@ -104,7 +104,16 @@ impl App {
         keys: reading::Keys<'_>,
     ) -> anyhow::Result<Value> {
         let lanes = Lanes::many(Settle::new());
-        verify(&self.f.dest, "", id, None, false, &keys, &lanes).await?;
+        verify(
+            &self.f.dest,
+            "",
+            id,
+            None,
+            files::Bodies::All,
+            &keys,
+            &lanes,
+        )
+        .await?;
         Ok(self.report(id).await)
     }
 

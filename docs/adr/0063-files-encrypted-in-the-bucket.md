@@ -158,6 +158,9 @@ own in `state-keys/current`, with an oldest number that is taken, beside the one
   that the bucket has. A sealed file goes through it unchanged, and `restore` writes it
   under the new epoch, where it opens, since the epoch is not bound. A run of an app whose
   state is encrypted carries the data keys already.
+  `backup verify --deep` checks every name and every chunk with those keys.
+  Restore checks which keys the files need before changing the app. It refuses
+  a target that cannot keep one of them.
 - **An older release does not meet one by accident.** How an app stands with its files is a
   new field in `state-keys/current`. 0.25.0 takes such a line for corrupt and refuses the
   app: a node that runs hands its actors over and answers 503, one that starts does not
@@ -178,7 +181,9 @@ own in `state-keys/current`, with an oldest number that is taken, beside the one
   - The last step does not finish while there is one, and names it. Nothing is passed over
     in silence.
 - **`cluster verify`** counts files and does not look into them. **`app files`** counts
-  those that begin with the seven bytes, sealed or not, until it can tell them apart.
+  plain files and sealed files by header and key number. It reads at most the first
+  1,024 bytes. With the secrets key it checks the headers that fit. It names files
+  of a later form and files under a number the app does not have.
 
 ## 5. Reading
 

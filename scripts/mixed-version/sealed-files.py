@@ -124,6 +124,9 @@ def known_files():
 class Old:
     def __init__(self, args, work, store):
         self.bin, self.work, self.guest = args.old, work, args.guest
+        self.path = '/actor/counter/alice' + ('/durable' if args.test_actor else '')
+        self.port = args.port
+        self.new = args.new
         self.base = f'sealed-files-{os.getpid()}'
         self.live = f's3://{args.bucket}/{self.base}/live'
         self.archive = f's3://{args.bucket}/{self.base}/archive'
@@ -139,9 +142,9 @@ class Old:
     def at(self, tail):
         return f'{self.base}/live/{tail}'
 
-    def run(self, *args, timeout=120):
+    def run(self, *args, timeout=120, binary=None):
         """The exit code, and all that was said."""
-        out = subprocess.run([self.bin, *args], env=self.env, text=True, timeout=timeout,
+        out = subprocess.run([binary or self.bin, *args], env=self.env, text=True, timeout=timeout,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         return out.returncode, re.sub(r'\x1b\[[0-9;]*m', '', out.stdout)
 
@@ -156,20 +159,20 @@ class Old:
         self.log = self.work / f'{name}.log'
         for d in ('data', 'cache'):
             (self.work / d).mkdir(mode=0o700, exist_ok=True)
-        port = 18080 + os.getpid() % 1000
+        port = self.port or 18080 + os.getpid() % 1000
         self.http = f'http://127.0.0.1:{port}'
         self.node = subprocess.Popen(
             [self.bin, 'serve', '--app', APP, '--bucket', self.live, '--node-id', 'a',
              '--listen', f'127.0.0.1:{port}', '--advertise', self.http,
-             '--cluster-listen', f'127.0.0.1:{port + 1000}',
-             '--cluster-advertise', f'https://127.0.0.1:{port + 1000}',
+             '--cluster-listen', f'127.0.0.1:{port + 1}',
+             '--cluster-advertise', f'https://127.0.0.1:{port + 1}',
              '--data-dir', self.work / 'data', '--cache-dir', self.work / 'cache',
              '--secrets-key', self.key],
             env=self.env, stdout=open(self.log, 'w'), stderr=subprocess.STDOUT)
 
-    def ask(self, method='POST', path='/actor/counter/alice'):
+    def ask(self, method='POST'):
         try:
-            request = urllib.request.Request(self.http + path, b'' if method == 'POST' else None,
+            request = urllib.request.Request(self.http + self.path, b'' if method == 'POST' else None,
                                              method=method)
             with urllib.request.urlopen(request, timeout=30) as r:
                 return r.status, r.read().decode()
@@ -214,6 +217,9 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ('old', 'endpoint', 'bucket', 'guest', 'work'):
         parser.add_argument(f'--{name}', required=True)
+    parser.add_argument('--new', help='also check the archive with this binary')
+    parser.add_argument('--test-actor', action='store_true', help="use the test actor's durable counter")
+    parser.add_argument('--port', type=int, help='first of two ports on localhost')
     args = parser.parse_args()
     work = pathlib.Path(args.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -266,6 +272,14 @@ def drive(old, store):
     old.must('backup', 'create', '--bucket', old.live, '--to', old.archive, '--app', APP, *keys)
     code, text = old.run('backup', 'verify', *archive, *keys)
     check('`backup verify` finds the run whole', code == 0, text)
+    if old.new:
+        code, text = old.run('backup', 'verify', *archive, *keys, binary=old.new)
+        check('the new CLI reads the released run and its digests', code == 0, text)
+        # The known files have their own keys. None belongs to the app the
+        # release just made. Their digests alone cannot tell that.
+        code, text = old.run('backup', 'verify', *archive, *keys, '--deep', binary=old.new)
+        check('the new CLI names a file that the keys of the released run cannot open',
+              code == 1 and any(rel in text for rel in files), text)
     old.stop()
     for rel in files:
         store.delete(old.at(f'state/{APP}/blobs/{epoch}/{rel}'))

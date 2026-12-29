@@ -457,18 +457,35 @@ the bucket allowing `GET` from the app's origin.
 wasmkeep app files --app acme/shop --bucket s3://acme-wasmkeep/prod
 ```
 
-It prints how many files the app has and their bytes, how many are over
-16 MiB, and how many requests it takes to write every file once more. It also
-counts files that begin with the bytes `WKSEAL` and a zero, which mark sealed
-state in the bucket. An app may store such a file like any other. Files left
-by an earlier life of the app (before a recreation or a restore) are counted
-apart.
+The command counts the app's files and their stored bytes. It gives totals
+for plain files and for sealed files by data key number. It also counts files
+over 16 MiB and the requests to write every file again. Files left by an
+earlier life of the app are counted apart.
 
-The command reads the first bytes of every file, one request each, and
-changes nothing. With `--probe` it also asks the bucket whether the last
+It names up to ten files of each kind below. Use `--json` for every name.
+
+- Plain files that begin with `WKSEAL` and a zero.
+- Plain files that would exceed 5 GiB once sealed, including their content type.
+- Files of a later form, or under a number the app does not have.
+- Headers that do not open.
+
+An app without an active state key has plain files. Where the app has a key,
+the counts go by the header. Ordinary data can look like a header. Give
+`--secrets-key secrets.key` to check the headers that fit in 1,024 bytes.
+The command says how many it opened. It does not check the rest of the file.
+An app does not yet seal new files.
+
+The command prints the request cost to stderr before it starts. It reads two
+markers and lists the files. For each file of the current epoch at least seven
+bytes long it reads up to the first 1,024 bytes in one request. A marked file
+can also require the app's key record and a listing of its keys. Checking
+headers reads the current key and each earlier key needed. Use
+`--concurrency 8` to read up to eight files at once. The default is 16.
+
+With `--probe` the command makes up to nine more requests. It asks the bucket whether the last
 request of a write in parts takes a condition
 ([why that matters](#writing-over-a-file)): this writes one small object
-under `probe/` and deletes it. `--json` is for scripts. A server without a
+under `probe/` and deletes it. Without `--probe` it changes nothing. A server without a
 bucket keeps its files on its own disk, which the command does not read.
 
 ## Several apps, backups, metrics

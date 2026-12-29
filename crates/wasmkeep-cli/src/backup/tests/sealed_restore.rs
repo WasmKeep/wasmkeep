@@ -652,9 +652,17 @@ async fn runs_under_a_rotated_data_key_are_restored() {
             ..Default::default()
         };
         let lanes = Lanes::one();
-        verify(&app.archive(), "", run, None, false, &keys, &lanes)
-            .await
-            .unwrap();
+        verify(
+            &app.archive(),
+            "",
+            run,
+            None,
+            files::Bodies::All,
+            &keys,
+            &lanes,
+        )
+        .await
+        .unwrap();
     }
 }
 

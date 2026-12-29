@@ -17,7 +17,11 @@ use object_store::{ObjectStore, ObjectStoreExt as _, path::Path as Key};
 use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
-use wasmkeep_server::sealed::{Form, peek};
+use wasmkeep_server::sealed::{
+    Form, ObjectName,
+    file::{SealedFile, seal_file},
+    peek,
+};
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{StateKeys, Use};
 use wasmkeep_storage::{SqlValue, StateDir, Storage, StorageConfig};
@@ -165,7 +169,54 @@ async fn restored(
     let (from, to) = (url(&live), url(&archive));
     let create = ["create", "--bucket", &from, "--to", &to];
     let create = [&create[..], &["--app", "acme/shop", "--secrets-key", file]].concat();
+    let root = StateRoot::new(&live, "acme", "shop");
+    let keys = StateKeys::new(store.clone(), &live, "acme", "shop");
+    sealed_app::seal_files(&keys, key).await;
+    let data = keys.read(std::slice::from_ref(key), 0).await.unwrap();
+    let name = ObjectName::file(&root, "_front/main/0", "dir/a~b");
+    let sealed = seal_file(&data, &name, "text/plain", MARKER.as_bytes()).unwrap();
+    let epoch = wasmkeep_server::blobs::epoch(None, None);
+    let at = Key::parse(format!(
+        "{live}/state/acme/shop/blobs/{epoch}/_front/main/0/dir/a~b"
+    ))
+    .unwrap();
+    store.put(&at, sealed.clone().into()).await.unwrap();
     run(&create, &live, &archive).await.unwrap();
+    if bucket.is_some() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keyed = ["--secrets-key", file];
+        let inventory = [
+            "app",
+            "files",
+            "--bucket",
+            &from,
+            "--app",
+            "acme/shop",
+            "--concurrency",
+            "2",
+            "--json",
+        ];
+        for (extra, checked) in [(&[][..], 0), (&keyed[..], 1)] {
+            let (out, text) = wasmkeep(tmp.path(), &[&inventory[..], extra].concat());
+            assert!(out.status.success(), "{text}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("range request"),
+                "{text}"
+            );
+            let found: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(found["by_key"]["0"]["files"], 1);
+            assert_eq!(found["by_key"]["0"]["bytes"], sealed.len());
+            assert_eq!(found["headers_checked"], checked);
+        }
+        let verify = ["backup", "verify", "--deep", "--from", &to];
+        let (out, text) = wasmkeep(tmp.path(), &[&verify[..], &keyed].concat());
+        assert!(
+            out.status.success() && text.contains("Opened 1 sealed file"),
+            "{text}"
+        );
+        let (out, text) = wasmkeep(tmp.path(), &verify);
+        assert_eq!(out.status.code(), Some(2), "{text}");
+    }
     // Another prefix is a copy, which draws a data key of its own. Where the run
     // was made, by what the two commands read of the environment, none is drawn.
     for (target, in_place, number) in [(&copy, false, 1), (&live, true, 0)] {
@@ -191,6 +242,21 @@ async fn restored(
         assert_eq!((stands.number, stands.used), (number, Use::SealedOnly));
         let numbers: Vec<_> = keys.list().await.unwrap().into_keys().collect();
         assert_eq!(numbers, (0..=number).collect::<Vec<_>>(), "{target}");
+        let files = objects(store, &format!("{target}/state/acme/shop/blobs")).await;
+        assert_eq!(files.len(), 1);
+        let (path, bytes) = &files[0];
+        assert!(!path.as_ref().contains(&epoch));
+        assert!(path.as_ref().ends_with("/_front/main/0/dir/a~b"));
+        assert_eq!(bytes, &sealed);
+        let brought = keys.read(std::slice::from_ref(key), 0).await.unwrap();
+        let opened = SealedFile::open([&brought], &name, bytes, bytes.len() as u64, 0).unwrap();
+        let span = opened.span(0, opened.size()).unwrap().unwrap();
+        let chunks = bytes[span.object.start as usize..].to_vec();
+        let mut reader = opened.read(span);
+        reader.push(chunks.into());
+        assert_eq!(reader.next().unwrap().unwrap(), MARKER);
+        assert!(reader.next().unwrap().is_none());
+        reader.end().unwrap();
         let history = keys.history(None).await.unwrap();
         assert_eq!((history.plain, history.total()), (0, ACTORS as u64));
         for (at, body) in objects(store, target).await {

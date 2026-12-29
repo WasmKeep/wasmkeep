@@ -13,6 +13,7 @@ use std::{
 };
 use wasmkeep_cluster::replication::{Listing, plan_restore};
 use wasmkeep_server::history;
+use wasmkeep_server::state_keys::{FilesUse, StateKeys};
 
 const MAX: u64 = 2 << 30;
 /// The most one history object holds: a database of [`MAX`], and its framing.
@@ -209,6 +210,9 @@ pub struct Verify {
     /// Do not download the files' content: only check that each is there, with its size. The report says so.
     #[arg(long)]
     skip_file_bodies: bool,
+    /// Also open sealed files with the data keys in the run. Check every chunk and name.
+    #[arg(long, conflicts_with_all = ["skip_file_bodies", "sample", "digests_only"])]
+    deep: bool,
     /// Accept that the encrypted history of a run is not opened: check that its
     /// objects are the ones archived, and exit 0. Without this and without the
     /// key there is no verdict on such a run (exit code 2). A run of apps that
@@ -954,7 +958,7 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                         &prefix,
                         id.trim(),
                         args.sample,
-                        args.skip_file_bodies,
+                        files::Bodies::selected(args.sample, args.skip_file_bodies, args.deep),
                         &keys,
                         &lanes,
                     ))
@@ -997,6 +1001,8 @@ async fn latest(store: &Store, prefix: &str) -> anyhow::Result<Option<String>> {
     Ok(Some(id.to_owned()))
 }
 struct Run {
+    /// Only on restore: what its files need of the target.
+    files: files::Needs,
     complete: Value,
     actors: Vec<PathBuf>,
     _spool: tempfile::TempDir,
@@ -1256,6 +1262,7 @@ async fn load_with_budget(
     );
     array(&complete, "failed")?;
     Ok(Run {
+        files: files::Needs::default(),
         complete,
         _spool: spool,
         actors,
@@ -1694,15 +1701,10 @@ async fn verify(
     prefix: &str,
     id: &str,
     sample: Option<u64>,
-    skip_file_bodies: bool,
+    bodies: files::Bodies<'_>,
     keys: &reading::Keys<'_>,
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
-    let bodies = match sample {
-        _ if skip_file_bodies => files::Bodies::Unread,
-        Some(n) => files::Bodies::Sample(n),
-        None => files::Bodies::All,
-    };
     // First, so that it is said of a run that is refused below, too.
     if let Some(writer) = writer_of(store, prefix, id).await {
         println!("{id}: {writer}");
@@ -1887,7 +1889,7 @@ fn sealed_note(sealed: u64, unopened: u64) -> String {
 
 /// What the last line says of a run's files, if it has any.
 fn file_note(files: files::Checked, verifying: bool) -> String {
-    let files::Checked { files, read } = files;
+    let files::Checked { files, read, .. } = files;
     if files == 0 {
         String::new()
     } else if verifying && read == files {
@@ -1914,9 +1916,9 @@ async fn verify_read(
     store: &Store,
     prefix: &str,
     id: &str,
-    run: Run,
+    mut run: Run,
     sample: Option<u64>,
-    bodies: files::Bodies,
+    bodies: files::Bodies<'_>,
     check: Check,
     lanes: &Lanes,
 ) -> anyhow::Result<Run> {
@@ -1940,6 +1942,7 @@ async fn verify_read(
         );
         let mut members = BTreeMap::new();
         let mut under = BTreeSet::new();
+        let mut wanted = (bodies == files::Bodies::Restore(app_name)).then(BTreeSet::new);
         for path in &run.actors {
             let actor = disk_actor(path)?;
             let address = text(&actor, "prefix")?;
@@ -1948,6 +1951,11 @@ async fn verify_read(
                     covered.insert(address.to_owned()),
                     "actor belongs to duplicate app records"
                 );
+                if let Some(names) = &mut wanted
+                    && let Some(namespace) = actor["blob_namespace"].as_str()
+                {
+                    names.insert(namespace.to_owned());
+                }
                 members.insert(address.to_owned(), actor["status"].clone());
                 under.append(&mut reading::sealed_under(&actor)?);
                 objects += actor["objects"].as_object().map_or(0, |o| o.len() as u64);
@@ -1959,7 +1967,13 @@ async fn verify_read(
             "app actor count mismatch"
         );
         reading.has_keys(app, &under).await?;
-        let checked = verify_app(store, prefix, source_prefix, app, bodies, lanes).await?;
+        verify_app(store, prefix, source_prefix, app, lanes).await?;
+        let (checked, needs) =
+            files::verify(store, prefix, app, bodies, reading, wanted.as_ref(), lanes).await?;
+        if wanted.is_some() {
+            run.files = needs;
+        }
+        files.opened += checked.opened;
         files.files += checked.files;
         files.read += checked.read;
     }
@@ -2012,6 +2026,14 @@ async fn verify_read(
         .await?;
     let count = count.into_inner();
     let (sealed, unopened) = (sealed.into_inner(), unopened.into_inner());
+    if bodies == files::Bodies::Deep
+        && let Some(why) = reading.why_closed()
+    {
+        return Err(NoVerdict(format!(
+            "cannot open this backup. {why}. Give its key with --secrets-key"
+        ))
+        .into());
+    }
     let no_verdict = unopened > 0 && !reading.digests_asked();
     if scheduled {
         ensure!(
@@ -2025,6 +2047,9 @@ async fn verify_read(
     if record && !no_verdict {
         let mut report = json!({"checked":count,"digests_only":unopened,"total":run.actors.len(),"sample":sample,"at_ms":now_ms()?,
             "files":files.files,"file_bodies":files.read});
+        if bodies == files::Bodies::Deep {
+            report["sealed_files_opened"] = json!(files.opened);
+        }
         if unopened > 0 {
             report["verdict"] = json!("digests only");
         }
@@ -2049,6 +2074,10 @@ async fn verify_read(
             sealed_note(sealed, unopened),
             file_note(files, record)
         );
+    }
+    if bodies == files::Bodies::Deep && !scheduled {
+        let noun = if files.opened == 1 { "file" } else { "files" };
+        println!("Opened {} sealed {noun}.", files.opened);
     }
     if no_verdict {
         return Err(NoVerdict(format!(
@@ -2962,6 +2991,9 @@ async fn create_run(
             .map(str::to_owned),
         None => None,
     };
+    for (t, a) in &apps {
+        files::check_sizes(source, sp, t, a, files_epoch.as_deref()).await?;
+    }
     let prunes = prune::markers(dest, dp).await?;
     let started = key(&base, "started");
     let started_hash = json_put(
@@ -3146,6 +3178,14 @@ async fn create_run(
                 }
             }
         }
+        // Whoever may not read that is told of nothing: the copy is the same.
+        let line = StateKeys::new(Arc::clone(source), sp, &t, &a)
+            .current()
+            .await;
+        let sealed_only = line.ok().flatten().is_some_and(|line| {
+            let files = line.files.map(|files| files.used);
+            files == Some(FilesUse::SealedOnly)
+        });
         let copied_files = files::copy_app(
             source,
             sp,
@@ -3158,6 +3198,7 @@ async fn create_run(
             args.cache.as_deref(),
             files_epoch.as_deref(),
             known,
+            sealed_only,
             lanes,
         )
         .await?;
@@ -3376,9 +3417,13 @@ fn encrypted_note(app: &Value) -> anyhow::Result<Option<String>> {
         .as_array()
         .is_some_and(|files| !files.is_empty())
     {
-        note.push_str(&format!(
-            " {name}'s files are NOT encrypted, here or in the bucket."
-        ));
+        let line = carried.get("current");
+        let sealed = line.is_some_and(|line| line.contains(" files="));
+        note.push_str(&if sealed {
+            " Its files are encrypted too: `wasmkeep backup verify --deep` opens each.".to_owned()
+        } else {
+            format!(" {name}'s files are NOT encrypted, here or in the bucket.")
+        });
     }
     Ok(Some(note))
 }
@@ -3390,9 +3435,8 @@ async fn verify_app(
     dp: &str,
     sp: &str,
     app: &Value,
-    bodies: files::Bodies,
     lanes: &Lanes,
-) -> anyhow::Result<files::Checked> {
+) -> anyhow::Result<()> {
     use wasmkeep_server::apps::{Current, Manifest};
     let base = key(sp, &format!("apps/{}", text(app, "app")?));
     let mut objects = BTreeMap::new();
@@ -3522,7 +3566,7 @@ async fn verify_app(
             "sealed secrets missing"
         );
     }
-    files::verify(store, dp, app, bodies, lanes).await
+    Ok(())
 }
 
 #[cfg(test)]

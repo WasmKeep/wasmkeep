@@ -531,7 +531,9 @@ async fn verify_run(
     let reading = Reading::of_run(keys, sp, &run.apps, lanes.scratch()).await;
     let mut reading = reading.map_err(|e| reading::of_the_run(id, e))?;
     reading.restoring = keys.only.map(|only| only.app.to_owned());
-    let bodies = files::Bodies::Unread;
+    let bodies = keys.only.map_or(files::Bodies::Unread, |only| {
+        files::Bodies::Restore(only.app)
+    });
     let run = verify_read(
         &reading,
         archive,
@@ -1488,7 +1490,7 @@ async fn execute_in(
             .map(|of_it| of_it.map(|(_, actor)| actor))
             .transpose()
     });
-    let plan = Plan::new(&into, &reading, &id, places, actors)?;
+    let plan = Plan::new(&into, &reading, &id, places, actors, &run.files)?;
     let adoption = plan.check().await.map_err(unchanged)?;
     plan.gate(&gated, checked.raise).await.map_err(unchanged)?;
     for note in plan.notes(adoption.as_ref()) {
@@ -1519,7 +1521,18 @@ async fn execute_in(
         && (existing.is_none() || journal["phase"] == "prepare")
     {
         let wanted = blob_namespaces(&run, &source_root)?;
-        Some(files::check_first(archive, ap, app, wanted, existing.is_some(), lanes).await?)
+        Some(
+            files::check_first(
+                archive,
+                ap,
+                app,
+                &reading,
+                wanted,
+                existing.is_some(),
+                lanes,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -1842,7 +1855,7 @@ async fn execute_in(
         // Then the files of the incarnation each restored database names,
         // and the front's, under the epoch `restored` just gave the app.
         let namespaces = blob_namespaces(&run, &source_root)?;
-        let files = files::restore_app(archive, ap, app, namespaces, target, &base, &state, lanes).await?;
+        let files = files::restore_app(archive, ap, app, &reading, namespaces, target, &base, &state, lanes).await?;
         if files > 0 { println!("Restored {files} files of {name}; each written after its actor's row, so a file may be newer than the rows that name it."); }
         nodes(args, target, tp).await?;
         if choice == DeployChoice::Backup {
