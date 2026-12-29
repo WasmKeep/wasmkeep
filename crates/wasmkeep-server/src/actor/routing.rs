@@ -83,23 +83,39 @@ pub(crate) const TOO_MANY: &str = "too many calls: at most 16 in one call-many";
 /// ([`BodyBudget::one`]), or shared by the entries of a batch, so that a
 /// batch buffers no more than one call (ADR 0025).
 #[derive(Debug)]
-pub(crate) struct BodyBudget(std::sync::atomic::AtomicUsize);
+pub(crate) struct BodyBudget {
+    remaining: std::sync::atomic::AtomicUsize,
+    status_only: bool,
+}
 
 impl BodyBudget {
     /// [`MAX_CALL_BODY`], for one call or one batch.
     pub(crate) fn one() -> Self {
-        Self(std::sync::atomic::AtomicUsize::new(MAX_CALL_BODY))
+        Self {
+            remaining: std::sync::atomic::AtomicUsize::new(MAX_CALL_BODY),
+            status_only: false,
+        }
+    }
+
+    fn job() -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicUsize::new(4096),
+            status_only: true,
+        }
     }
 
     /// Takes `n` bytes, or nothing and `false` if fewer are left.
     fn take(&self, n: usize) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        let mut left = self.0.load(Acquire);
+        let mut left = self.remaining.load(Acquire);
         loop {
             let Some(rest) = left.checked_sub(n) else {
                 return false;
             };
-            match self.0.compare_exchange_weak(left, rest, AcqRel, Acquire) {
+            match self
+                .remaining
+                .compare_exchange_weak(left, rest, AcqRel, Acquire)
+            {
                 Ok(_) => return true,
                 Err(now) => left = now,
             }
@@ -108,12 +124,13 @@ impl BodyBudget {
 
     /// The bytes left.
     fn left(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.remaining.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Gives back `n` bytes taken by a response that was dropped.
     fn give(&self, n: usize) {
-        self.0.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+        self.remaining
+            .fetch_add(n, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -530,6 +547,54 @@ impl ServiceInner {
             Caller::Actor(me, ..) => Some(me),
             Caller::Front | Caller::Command => None,
         };
+        use wasmkeep_sdk::jobs::{JOB_NOT_SENT, SCHEDULER_CLASS, SEQUENCE_HEADER};
+        if self.scheduler.is_some()
+            && target.class() == SCHEDULER_CLASS
+            && (!wasmkeep_runtime::is_identifier(target.name())
+                || !matches!(caller, Caller::Command))
+        {
+            return Err(CallError::Failed("scheduler is private".into()));
+        }
+        // Check again after the actor's durable write. A deploy could
+        // have landed meanwhile. build_request drops the private header.
+        let job_budget;
+        let mut dispatch = None;
+        let (limit, budget) = if self.scheduler.is_some()
+            && let Some(me) = me.filter(|a| a.class() == SCHEDULER_CLASS)
+        {
+            let version = self
+                .job_version()
+                .ok_or_else(|| CallError::Failed(JOB_NOT_SENT.into()))?;
+            let seq = request
+                .headers
+                .iter()
+                .find(|(key, _)| key == SEQUENCE_HEADER)
+                .and_then(|(_, s)| s.parse::<u64>().ok());
+            let job = version
+                .manifest
+                .jobs
+                .get(me.name())
+                .filter(|job| {
+                    seq == Some(version.seq)
+                        && request.method.eq_ignore_ascii_case("POST")
+                        && job.class == target.class()
+                        && job.actor == target.name()
+                        && job.path == request.path
+                        && job.supported_timeout()
+                })
+                .ok_or_else(|| CallError::Failed(JOB_NOT_SENT.into()))?;
+            dispatch = Some(crate::cluster::JobDispatch {
+                sequence: version.seq,
+                name: me.name().into(),
+            });
+            job_budget = BodyBudget::job();
+            (
+                limit.min(Duration::from_secs(job.timeout_seconds.into())),
+                &job_budget,
+            )
+        } else {
+            (limit, budget)
+        };
         if me == Some(&target) || chain.contains(&target) {
             return Err(CallError::Reentrant);
         }
@@ -548,7 +613,7 @@ impl ServiceInner {
         let mut span = crate::traces::call(target.class(), target.name());
         let traced = span.recording();
         let answer = span
-            .run(self.call_traced(caller, chain, target, request, limit, budget))
+            .run(self.call_traced(caller, chain, target, request, limit, budget, dispatch))
             .await;
         if traced {
             match &answer {
@@ -563,6 +628,7 @@ impl ServiceInner {
         answer
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_traced(
         self: Arc<Self>,
         caller: &Caller,
@@ -571,6 +637,7 @@ impl ServiceInner {
         request: CallRequest,
         limit: Duration,
         budget: &BodyBudget,
+        dispatch: Option<crate::cluster::JobDispatch>,
     ) -> Result<CallResponse, CallError> {
         let me = match caller {
             Caller::Actor(me, ..) => Some(me),
@@ -578,6 +645,9 @@ impl ServiceInner {
         };
         let head = request.method.eq_ignore_ascii_case("HEAD");
         let mut req = build_request(caller, &target, request)?;
+        if let Some(dispatch) = dispatch {
+            req.extensions_mut().insert(dispatch);
+        }
         // Checked where the call starts, here or once it is signed for
         // another node: not sent, nor run, once this node lost its caller.
         if let Caller::Actor(_, _, Some(hold)) = caller {
@@ -759,8 +829,13 @@ impl ServiceInner {
                             Err(CallError::Failed(refused.why))
                         }
                         ended => {
+                            let trap = budget.status_only
+                                && matches!(ended, Ok(Ok(Some(Ended::Trapped(_)))));
                             let refused = unanswered(ended, self.mailboxes.is_closed());
                             self.not_now(&target, &refused, "call");
+                            if trap {
+                                return Err(CallError::Failed("target trapped".into()));
+                            }
                             Err(CallError::Failed(format!(
                                 "callee unavailable: {}",
                                 refused.why
@@ -857,6 +932,9 @@ fn copy_request(
     }
     if let Some(hold) = req.extensions().get::<crate::cluster::CallerHold>() {
         copy.extensions_mut().insert(hold.clone());
+    }
+    if let Some(dispatch) = req.extensions().get::<crate::cluster::JobDispatch>() {
+        copy.extensions_mut().insert(dispatch.clone());
     }
     copy
 }
@@ -1036,6 +1114,9 @@ pub(super) async fn collect_hop_response(
     budget: &BodyBudget,
     head: bool,
 ) -> Result<CallResponse, CallError> {
+    if budget.status_only && crate::cluster::is_job_not_sent(&response) {
+        return Err(CallError::Failed(wasmkeep_sdk::jobs::JOB_NOT_SENT.into()));
+    }
     let headers = response.headers();
     let unknown = !headers.contains_key(SERVED_BY)
         && headers
@@ -1059,6 +1140,25 @@ pub(super) async fn collect_response(
 ) -> Result<CallResponse, CallError> {
     use http_body_util::BodyExt;
     let (parts, mut body) = response.into_parts();
+    if budget.status_only {
+        // Poll only up to the first 4 KiB. Drop the rest of the final
+        // frame and the stream. No body bytes or headers enter the guest.
+        let mut left = budget.left();
+        while left > 0 {
+            let Some(frame) = body.frame().await else {
+                break;
+            };
+            let frame = frame.map_err(|_| CallError::Failed("answer cut off".into()))?;
+            if let Ok(data) = frame.into_data() {
+                left = left.saturating_sub(data.len());
+            }
+        }
+        return Ok(CallResponse {
+            status: parts.status.as_u16(),
+            headers: vec![],
+            body: vec![],
+        });
+    }
     // An answer that says it is larger than what is left fails before
     // taking anything, so it cannot push a sibling's answer out. An answer
     // known to have no body (a HEAD's, a 1xx, 204 or 304) may still give
@@ -1134,6 +1234,29 @@ mod budget_tests {
                 .insert(hyper::header::CONTENT_LENGTH, n.into());
         }
         response
+    }
+
+    #[tokio::test]
+    async fn a_job_stops_after_four_kib_and_keeps_only_status() {
+        use http_body_util::{BodyExt, StreamBody};
+        let mut frames = 0;
+        let data = futures_util::stream::poll_fn(move |_| {
+            frames += 1;
+            assert!(frames <= 2, "read past the bound");
+            let bytes = bytes::Bytes::from(vec![b'x'; 2048]);
+            std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))))
+        });
+        let body: HyperOutgoingBody = StreamBody::new(data).boxed_unsync();
+        let response = Response::builder()
+            .status(201)
+            .header("content-length", MAX_CALL_BODY + 1)
+            .body(body)
+            .unwrap();
+        let reply = collect_response(response, &BodyBudget::job(), false)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 201);
+        assert!(reply.body.is_empty() && reply.headers.is_empty());
     }
 
     #[tokio::test]
@@ -1318,6 +1441,45 @@ mod peer_answer_tests {
                 [&("x-wasmkeep-steps".to_string(), "1;input=65536".to_string())]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_remote_hosts_unsent_answer_does_not_count_as_a_job_attempt() {
+        use wasmkeep_sdk::jobs;
+        let response = crate::cluster::job_not_sent();
+        let answer = collect_hop_response(response, &BodyBudget::job(), false).await;
+        assert!(matches!(answer, Err(CallError::Failed(why)) if why == jobs::JOB_NOT_SENT));
+        let mut guest = crate::cluster::job_not_sent();
+        guest
+            .headers_mut()
+            .insert(crate::cluster::SERVED_BY, "b".parse().unwrap());
+        assert_eq!(
+            collect_hop_response(guest, &BodyBudget::job(), false)
+                .await
+                .unwrap()
+                .status,
+            503
+        );
+        // Ordinary callers retain the existing status response.
+        assert_eq!(
+            collect_hop_response(crate::cluster::job_not_sent(), &BodyBudget::one(), false)
+                .await
+                .unwrap()
+                .status,
+            503
+        );
+        let mut unknown =
+            crate::http::text_response(hyper::StatusCode::SERVICE_UNAVAILABLE, "unknown");
+        unknown
+            .headers_mut()
+            .insert(crate::cluster::OUTCOME, "unknown".parse().unwrap());
+        assert_eq!(
+            collect_hop_response(unknown, &BodyBudget::job(), false)
+                .await
+                .unwrap()
+                .status,
+            503
+        );
     }
 
     /// ADR 0023, amendment of 2026-12-17: a hop's answer the host made to

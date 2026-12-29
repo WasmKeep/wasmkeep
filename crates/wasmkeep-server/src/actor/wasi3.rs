@@ -200,6 +200,7 @@ impl ActorState {
         B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
         B::Error: Into<wasmtime_wasi_http::Error>,
     {
+        let admission = self.job_guard(&req);
         let Some(live) = self.live.as_mut() else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
@@ -208,18 +209,28 @@ impl ActorState {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
         };
-        let outcome = serve(&mut live.store, service, req);
+        let outcome = async {
+            // This future starts after the limiter's replica-lock wait.
+            if let Some(refused) = admission.and_then(|check| check.refusal()) {
+                return Err(refused);
+            }
+            Ok(serve(&mut live.store, service, req).await)
+        };
         let mut ended = None;
         let result = match limit(self.limits.wall, self.held.as_ref(), outcome).await {
-            Ok(Ok(response)) => {
+            Ok(Ok(Ok(response))) => {
                 let _ = response_tx.send(Outcome::Served(response));
                 Ok(())
             }
-            Ok(Err(e)) => {
+            Ok(Ok(Err(e))) => {
                 log_table_full(&self.app_name, &self.address, "fetch", &e);
                 let e = format!("{e:#}");
                 let _ = response_tx.send(Outcome::Failed(e.clone()));
                 Err(e)
+            }
+            Ok(Err(refused)) => {
+                let _ = response_tx.send(Outcome::Refused(refused));
+                Ok(())
             }
             // Its sender is dropped unanswered: the caller learns why from
             // what this returns (#814).

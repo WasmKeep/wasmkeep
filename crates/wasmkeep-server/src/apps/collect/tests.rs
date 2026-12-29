@@ -36,6 +36,9 @@ async fn lineage(n: usize) -> (Arc<dyn ObjectStore>, AppRef) {
     };
     for i in 0..n {
         let manifest = Manifest {
+            zones: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            job_continuity: BTreeMap::new(),
             assets: None,
             previous: (i > 0).then(|| format!("v{}", i - 1)),
             classes: BTreeMap::from([("counter".into(), format!("{i:02}"))]),
@@ -196,6 +199,9 @@ async fn a_previous_that_is_not_a_version_id_ends_the_walk() {
     // address the whole app. The walk stops there instead.
     let (store, app) = lineage(8).await;
     let manifest = Manifest {
+        zones: BTreeMap::new(),
+        jobs: BTreeMap::new(),
+        job_continuity: BTreeMap::new(),
         assets: None,
         previous: Some("/".into()),
         classes: BTreeMap::from([("counter".into(), "01".into())]),
@@ -278,6 +284,9 @@ async fn version_dir(store: &Arc<dyn ObjectStore>, id: &str, previous: Option<Op
     put(store, &format!("apps/acme/shop/{id}/counter.wasm"), "wasm").await;
     if let Some(previous) = previous {
         let manifest = Manifest {
+            zones: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            job_continuity: BTreeMap::new(),
             assets: None,
             previous: previous.map(str::to_owned),
             classes: BTreeMap::from([("counter".into(), "ff".into())]),
@@ -1060,4 +1069,14 @@ fn only_generated_ids_are_collected_outside_the_lineage() {
     ] {
         assert!(!is_generated_id(bad), "{bad:?}");
     }
+}
+
+#[tokio::test]
+async fn collecting_old_versions_keeps_a_previous_versions_job_rules() {
+    let (store, app) = lineage(3).await;
+    let fixture = include_str!("../../../../../scripts/mixed-version/manifest-11");
+    let previous = fixture.replace("class counter", "previous v0\nclass counter");
+    put(&store, "apps/acme/shop/v1/manifest", &previous).await;
+    assert_eq!(app.collect_versions(1, Duration::ZERO).await.unwrap(), 1);
+    assert_eq!(app.manifest("v1").await.unwrap().format(), previous);
 }

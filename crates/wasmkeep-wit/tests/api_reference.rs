@@ -882,6 +882,7 @@ const MODULES: &[(&str, &str, &str)] = &[
     ("TypeScript", "browser", "for a browser, whose language is JavaScript"),
     ("TypeScript", "react", "for a browser, whose language is JavaScript"),
     ("TypeScript", "channels-client", "for a browser, whose language is JavaScript"),
+    ("Rust", "jobs", "the calendar that the command and the scheduler share, not for an app: jobs are declared in the project file, the same for every language"),
     ("TypeScript", "test-kit", "the names of the row Tests in which a node dies, for Node and not for a component"),
     ("Python", "front", "the helpers of the row Fronts, which `wasmkeep` has too"),
     ("Python", "headers", "the type of a request's headers, which each SDK has beside its requests"),

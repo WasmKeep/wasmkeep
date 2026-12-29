@@ -68,8 +68,8 @@ counts = {}
 licenses = {key: value for key, value in licenses.items() if value[1]}
 for name, crates in licenses.values():
     counts[name] = counts.get(name, 0) + len(crates)
-lines = ["Third-party notices for the example components", "",
-         "The example components of a release, built for wasm32-wasip2 from",
+lines = ["Third-party notices for the Wasm components", "",
+         "The Wasm components, built for wasm32-wasip2 from",
          *[f"  {d}" for d in dirs],
          "include the open-source crates listed below. Each license text is",
          "followed by the crates distributed under it, with their versions.",
@@ -132,4 +132,11 @@ with out.open("a") as w:
                 w.write(f"\n{name} {version}, {fname}:\n\n{body}\n")
 print(f"{len(listed)} crates; {len(licenses)} license file(s) and {len(notices)} NOTICE file(s) appended", file=sys.stderr)
 ' "$out" "$work/metadata.json"
+if [ ${#components[@]} -eq 0 ]; then
+  # The embedded guest has its own lockfile and target-specific dependencies.
+  # Its notices must travel with the native binary, not only example downloads.
+  "$0" --components "$work/scheduler.txt" crates/wasmkeep-server/components/scheduler
+  printf '\nEmbedded platform scheduler\n\n' >> "$out"
+  cat "$work/scheduler.txt" >> "$out"
+fi
 echo "wrote $out"

@@ -277,6 +277,16 @@ async fn execute_in(
             None,
         )
     };
+    let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
+    if class == wasmkeep_server::apps::jobs::SCHEDULER_CLASS {
+        let state = wasmkeep_cli::backup::scheduler_state(&path, &export.verification, &app)?;
+        let current = app_ref
+            .current()
+            .await?
+            .context("scheduler restore needs a deployed version")?;
+        let manifest = app_ref.manifest(&current.version).await?;
+        state.check(&name, &manifest, current.seq)?;
+    }
     let (bytes, page_size, checksum, member) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let mut db = storage.open(&class, &name)?;
@@ -293,7 +303,6 @@ async fn execute_in(
             ))
         })
         .await??;
-    let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
     // Before anything is written. The staged copy on disk is done with.
     drop(temp);
     let of = || {
@@ -1159,6 +1168,111 @@ mod tests {
         let key = Path::from(format!("state/t/a/actors/{class}/{name}/{file}"));
         live.put(&key, ltx.into()).await.unwrap();
     }
+
+    #[test]
+    fn scheduler_history_can_be_listed_and_deleted_by_address() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let live = rt.block_on(small_app());
+        rt.block_on(put_actor(
+            &live,
+            "_jobs",
+            "digest",
+            &["CREATE TABLE scheduler(id INTEGER)"],
+            false,
+        ));
+        let folder = "state/t/a/actors/_jobs/";
+        let listing = rt
+            .block_on(history::list_with_delimiter(
+                &live,
+                &object_store::path::Path::from(folder),
+            ))
+            .unwrap();
+        let prefixes = listing.common_prefixes.iter().map(|key| format!("{key}/"));
+        assert_eq!(
+            crate::actor_list::names_in(folder, prefixes).unwrap(),
+            ["digest"]
+        );
+
+        let crate::Command::Actor(crate::ActorCommand::Delete(args)) = crate::Cli::parse_from([
+            "wasmkeep",
+            "actor",
+            "delete",
+            "_jobs/digest",
+            "--app",
+            "t/a",
+            "--bucket",
+            "s3://b",
+            "--no-wait",
+        ])
+        .command
+        else {
+            unreachable!()
+        };
+        crate::actor_delete_on(
+            &args,
+            || Ok((live.clone(), String::new())),
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live, "");
+        assert!(
+            !rt.block_on(keys.list_keys("state/t/a/deletes/_jobs/646967657374/"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_history_cannot_run_ahead_of_the_deploy() {
+        for seq in [1, 2] {
+            let live = small_app().await;
+            put_actor(&live, "_jobs", "digest", &[
+                "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT, encoding INTEGER, digest BLOB)",
+                &format!("INSERT INTO scheduler VALUES(1,1,'a','{seq}',2,X'')")
+            ],false).await;
+            let archive: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+            back_up(&live, &archive, None).await;
+            let result = restore_part(
+                &live,
+                Some(&archive),
+                ("_jobs", "digest"),
+                (Point::Head, None),
+                &[],
+            )
+            .await;
+            if seq == 1 {
+                result.unwrap();
+                assert!(staged(&live).await[0].0.starts_with("_jobs/646967657374/"));
+            } else {
+                let err = result.unwrap_err();
+                assert!(format!("{err:#}").contains("sequence 2"), "{err:#}");
+                assert!(staged(&live).await.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduler_same_sequence_identity_is_refused_before_staging() {
+        let live = small_app().await;
+        put_actor(&live, "_jobs", "digest", &[
+            "CREATE TABLE scheduler(id INTEGER PRIMARY KEY, form INTEGER, app TEXT, seq TEXT, encoding INTEGER, digest BLOB)",
+            "INSERT INTO scheduler VALUES(1,1,'a','1',2,zeroblob(32))"
+        ], false).await;
+        let archive: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        back_up(&live, &archive, None).await;
+        let error = restore_part(
+            &live,
+            Some(&archive),
+            ("_jobs", "digest"),
+            (Point::Head, None),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("same sequence"), "{error:#}");
+        assert!(staged(&live).await.is_empty());
+    }
+
     /// The rules for a restore are followed.
     const LIFE: [&str; 2] = [
         "CREATE TABLE wasmkeep_shard_life (id INTEGER PRIMARY KEY, own TEXT)",

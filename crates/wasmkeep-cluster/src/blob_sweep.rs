@@ -111,10 +111,11 @@ pub fn is_epoch(s: &str) -> bool {
 }
 
 fn is_class(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    s == "_jobs"
+        || !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// A record's key under `blob-sweeps/`, `<class>/<name id>/<incarnation>`,
@@ -469,6 +470,17 @@ mod tests {
             outcome(Action::Finish, Some(Judged::Deleted), 0, ages),
             Outcome::Sweep(None)
         );
+    }
+
+    #[test]
+    fn scheduler_history_has_its_own_namespace() {
+        let tail = format!("_jobs/{ID}/0");
+        assert_eq!(parse_key(&tail), Some(("_jobs", ID, "0")));
+        assert_eq!(
+            namespace_folder("6e340b9cffb37a98", "_jobs", ID, "0").unwrap(),
+            format!("6e340b9cffb37a98/{tail}/")
+        );
+        assert!(parse_key(&format!("_other/{ID}/0")).is_none());
     }
 
     #[test]

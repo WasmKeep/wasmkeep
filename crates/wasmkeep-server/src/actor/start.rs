@@ -3,6 +3,26 @@
 
 use super::*;
 
+// A later deploy can add schedules only if this node advertises support.
+fn prepared<T>(
+    result: Result<T, Error>,
+    manifest: &crate::apps::Manifest,
+) -> Result<Option<T>, Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if manifest.jobs.is_empty() => {
+            let reason = match error {
+                Error::NotAnActor(_, cause) => cause.to_string(),
+                Error::Wasi03Refused(_, reason) => reason,
+                other => other.to_string(),
+            };
+            tracing::warn!(%reason, "scheduler unavailable. Starting without schedule support");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl ActorService {
     /// The tenant, app and node id this node's metrics page names
     /// ([`crate::metrics::render_for`]).
@@ -18,6 +38,88 @@ impl ActorService {
         config: ActorConfig,
         classes: Vec<(String, Component, Vec<u8>)>,
     ) -> Result<Self, Error> {
+        Self::with_scheduler(runtime, config, classes, None, false)
+    }
+
+    /// Start one already loaded deployment. The selected sequence and manifest
+    /// stay paired while the embedded platform component compiles through the
+    /// configured cache. Unversioned services use [`Self::new`].
+    ///
+    /// A versioned app tries to install the scheduler even before the first
+    /// job. If preparation fails, only an app without jobs can start.
+    pub async fn new_deployed(
+        runtime: Runtime,
+        config: ActorConfig,
+        classes: Vec<(String, Component, Vec<u8>)>,
+        snapshot: crate::apps::StartupSnapshot,
+    ) -> Result<Self, Error> {
+        Self::from_deployed(
+            runtime,
+            config,
+            classes,
+            snapshot,
+            wasmkeep_cluster::membership::RUNS_JOBS.then(scheduler::component_bytes),
+        )
+        .await
+    }
+
+    // The public entry point alone selects the production gate. Isolation
+    // tests exercise the same preparation without a public enable override.
+    pub(super) async fn from_deployed(
+        runtime: Runtime,
+        mut config: ActorConfig,
+        classes: Vec<(String, Component, Vec<u8>)>,
+        snapshot: crate::apps::StartupSnapshot,
+        scheduler_bytes: Option<&'static [u8]>,
+    ) -> Result<Self, Error> {
+        snapshot
+            .manifest
+            .check_job_sequence(snapshot.current.seq)
+            .map_err(Error::Config)?;
+        config.deploy_seq = snapshot.current.seq;
+        let scheduler = if let Some(bytes) = scheduler_bytes {
+            let compiled = match config.component_cache.clone() {
+                Some(cache) => tokio::task::spawn_blocking(move || cache.get_or_compile(bytes))
+                    .await
+                    .map_err(|e| Error::Config(format!("compiling the platform scheduler: {e}")))
+                    .and_then(|result| result.map_err(Error::from)),
+                None => Err(Error::Config(
+                    "a deployed scheduler requires a component cache".into(),
+                )),
+            };
+            prepared(compiled, &snapshot.manifest)?.map(|component| {
+                (
+                    component,
+                    bytes.to_vec(),
+                    scheduler::Version {
+                        seq: snapshot.current.seq,
+                        manifest: (*snapshot.manifest).clone(),
+                    },
+                )
+            })
+        } else {
+            None
+        };
+        Self::with_scheduler(runtime, config, classes, scheduler, true)
+    }
+
+    // The gated deployment path and isolation tests supply the platform
+    // scheduler. No deployed class opts in by choosing its name.
+    pub(super) fn with_scheduler(
+        runtime: Runtime,
+        mut config: ActorConfig,
+        classes: Vec<(String, Component, Vec<u8>)>,
+        scheduler: Option<(Component, Vec<u8>, scheduler::Version)>,
+        reconcile_jobs: bool,
+    ) -> Result<Self, Error> {
+        use wasmkeep_sdk::jobs::SCHEDULER_CLASS as CLASS;
+        if let Some((_, _, version)) = &scheduler {
+            version
+                .manifest
+                .check_job_sequence(version.seq)
+                .map_err(Error::Config)?;
+            config.deploy_seq = version.seq;
+        }
         let cpu = config.app_limits.actor_cpu.unwrap_or(runtime.cpu_budget());
         if config.app_limits.actor_cpu.is_some() && (cpu.is_zero() || cpu > runtime.cpu_budget()) {
             return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
@@ -60,6 +162,18 @@ impl ActorService {
             )));
         }
         let linker = actor_linker(&runtime)?;
+        let scheduler = if let Some((component, bytes, version)) = scheduler {
+            ActorAddress::new(&config.tenant, CLASS, "x")
+                .map_err(|e| Error::InvalidClass(CLASS.into(), e.to_string()))?;
+            let linked = link_class(&runtime, &linker, CLASS, &component, &bytes);
+            prepared(linked, &version.manifest)?.map(|class| {
+                config.access.set(CLASS, crate::Access::Internal);
+                config.expire_after_idle.remove(CLASS);
+                (class, version)
+            })
+        } else {
+            None
+        };
 
         let mut map = HashMap::new();
         let rules = Arc::new(config.access.clone());
@@ -93,6 +207,20 @@ impl ActorService {
                 }),
             );
         }
+        let scheduler = if let Some((class, version)) = scheduler {
+            map.insert(
+                CLASS.into(),
+                Arc::new(ActorClass {
+                    seq: version.seq,
+                    rules: Arc::clone(&rules),
+                    writes: crate::apps::Writes::Strict,
+                    ..class
+                }),
+            );
+            Some(std::sync::RwLock::new(Arc::new(version)))
+        } else {
+            None
+        };
         let classes: Classes = Arc::new(std::sync::RwLock::new(map));
         // The deployed version's front, linked like its classes: one that
         // does not link stops the start.
@@ -449,8 +577,12 @@ impl ActorService {
             let keys = crate::cluster::sealing::ClusterFiles(Arc::clone(cluster));
             blobs.reads_with(root.clone(), Arc::new(keys));
         }
+        let scheduler_reconcile = (reconcile_jobs && scheduler.is_some())
+            .then(|| scheduler::Reconciler::new(config.deploy_seq));
         let service = Self {
             inner: Arc::new(ServiceInner {
+                scheduler,
+                scheduler_reconcile,
                 codeless,
                 blobs,
                 assets: std::sync::RwLock::new(assets),
@@ -545,6 +677,9 @@ impl ActorService {
             std::time::Instant::now(),
         );
         let _ = fire_to.set(Arc::downgrade(&service.inner));
+        if let Some(reconcile) = &service.inner.scheduler_reconcile {
+            reconcile.start(Arc::downgrade(&service.inner));
+        }
         tokio::spawn(sample_disk(Arc::downgrade(&service.inner), data_dir));
         memory::spawn(
             Arc::downgrade(&service.inner),
@@ -695,6 +830,13 @@ impl ActorService {
                 Arc::downgrade(&service.inner),
                 config.blob_count_every,
             ));
+        }
+
+        // Cluster membership starts earlier than ServiceInner. Only now, after
+        // linkage, assets and controller preparation, can its next lease say
+        // jobs. The weak source also withdraws it when this service stops.
+        if let Some(cluster) = &service.inner.cluster {
+            cluster.set_jobs_source(scheduler::jobs_source(Arc::downgrade(&service.inner)));
         }
 
         // Re-arm alarms persisted before a restart or crash (not with

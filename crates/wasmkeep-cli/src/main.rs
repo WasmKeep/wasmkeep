@@ -14,6 +14,7 @@ use wasmkeep_cli::backup;
 use wasmkeep_cli::changes::{Operation, Recording};
 use wasmkeep_cli::{open_bucket_unchecked, parse_app, parse_bucket};
 mod actor_cmd;
+mod app_operator;
 mod assets;
 mod build_cmd;
 mod cluster_cmd;
@@ -23,6 +24,7 @@ mod dev;
 mod dev_project;
 mod diagnose;
 mod edge;
+mod jobs_cmd;
 mod map_cmd;
 mod map_operator;
 mod needs;
@@ -203,6 +205,10 @@ fn assets_collect_in(
 
 #[derive(Debug, Subcommand)]
 enum AppCommand {
+    /// Inspect or control scheduled jobs through the app bucket.
+    #[command(subcommand)]
+    Jobs(jobs_cmd::JobsCommand),
+
     /// Sum saved usage by app for a UTC day or month (default this month).
     Usage(app_usage::Args),
     /// Read operator changes, newest first. Older commands leave gaps.
@@ -902,6 +908,7 @@ fn main() -> anyhow::Result<()> {
         Command::App(AppCommand::Delete(args)) => args.record.report(app_delete::run(&args)),
         Command::App(AppCommand::Format(args)) => args.record.report(app_format_cmd::run(&args)),
         Command::Map(command) => map_cmd::run(&command),
+        Command::App(AppCommand::Jobs(command)) => jobs_cmd::run(&command),
         Command::Secrets(command) => secrets_cmd::run(command),
         Command::State(command) => state_cmd::run(command),
         Command::Dev(args) => dev(args),

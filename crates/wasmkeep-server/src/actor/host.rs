@@ -1220,6 +1220,12 @@ impl env::Host for ActorHost {
         // The host's own, before the class's values, which every actor of the
         // class shares (ADR 0058, section 1.1).
         if name.starts_with(crate::env::HOST_PREFIX) {
+            if name == wasmkeep_sdk::jobs::HOST_JOB {
+                return Ok(self
+                    .call
+                    .as_ref()
+                    .and_then(|ctx| ctx.service.as_ref()?.upgrade()?.current_job(&ctx.me)));
+            }
             let incarnation = self.call.as_ref().and_then(|c| c.incarnation.as_deref());
             return Ok(incarnation
                 .filter(|_| name == crate::env::HOST_INCARNATION)

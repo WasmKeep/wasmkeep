@@ -402,3 +402,12 @@ async fn the_shop_checks_webhooks_before_saving_them() {
     }
     assert_eq!(send("GET", "/count", vec![], b"").await.body, b"1");
 }
+
+#[test]
+fn job_timeout_matches_the_default_actor_call_deadline() {
+    let wall = ActorConfig::new(".").wall_per_event;
+    assert_eq!(
+        wall - call_margin(wall),
+        Duration::from_secs(u64::from(crate::apps::jobs::MAX_TIMEOUT_SECONDS))
+    );
+}

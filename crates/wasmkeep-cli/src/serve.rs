@@ -851,6 +851,7 @@ fn serve_on(
         // With --app: whether rules were ever deployed (ADR 0013), and the
         // version's own.
         let mut deployed_rules = None;
+        let mut startup_snapshot = None;
         config.egress = egress.clone();
         config.connect = connect.clone();
         config.connection_urls = connection_urls.clone();
@@ -913,7 +914,7 @@ fn serve_on(
             )?;
             // Before the first deploy: wait for one, as a running node
             // waits for the next (nothing below can start without it).
-            let Some((current, deployed)) = rt.block_on(async {
+            let Some(loaded) = rt.block_on(async {
                 let Some(current) = first_deploy(
                     &app_ref,
                     &format!("{tenant}/{name}"),
@@ -925,15 +926,21 @@ fn serve_on(
                 else {
                     return anyhow::Ok(None);
                 };
-                let Some(deployed) = stop.or(app_ref.version(&current.version)).await else {
+                let Some(deployed) = stop.or(app_ref.deployed_version(current)).await else {
                     return anyhow::Ok(None);
                 };
-                anyhow::Ok(Some((current, deployed?)))
+                let deployed = deployed?;
+                anyhow::Ok(Some(deployed))
             })?
             else {
                 tracing::info!("shutting down");
                 return Ok(());
             };
+            startup_snapshot = Some(loaded.startup_snapshot());
+            let wasmkeep_server::apps::DeployedVersion {
+                current,
+                version: deployed,
+            } = loaded;
             // The start check's first read, beside the compiling: its wait counts from
             // there.
             first_read = args.node_id.as_ref().map(|node| {
@@ -1169,7 +1176,21 @@ fn serve_on(
             tracing::info!("shutting down");
             return Ok(());
         }
-        let service = ActorService::new(runtime.clone(), config, classes)?;
+        let service = match startup_snapshot {
+            Some(snapshot) => {
+                let Some(service) = rt.block_on(stop.or(ActorService::new_deployed(
+                    runtime.clone(),
+                    config,
+                    classes,
+                    snapshot,
+                ))) else {
+                    tracing::info!("shutting down");
+                    return Ok(());
+                };
+                service?
+            }
+            None => ActorService::new(runtime.clone(), config, classes)?,
+        };
         // Leases name their holder by node id: a second process with this
         // id could run the same actors as the first. The check waits a
         // lease ttl after an unclean stop: a stop meanwhile ends it.

@@ -131,7 +131,8 @@ wk_caller wk_caller_parse(const char *value, char **mem) {
     if (strcmp(name + 1, "main") == 0) out.from = WK_FROM_FRONT;
     return out;
   }
-  if (class_name[1] < 'a' || class_name[1] > 'z') return outside;
+  bool scheduler = class_len == 5 && memcmp(class_name + 1, "_jobs", 5) == 0;
+  if (!scheduler && (class_name[1] < 'a' || class_name[1] > 'z')) return outside;
   char *all = malloc(strlen(value) + 1);
   if (!all) abort();
   strcpy(all, value);

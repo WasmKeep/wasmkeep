@@ -587,7 +587,10 @@ Reusing an app name adds to the same report. With no bucket, read the
 server's data directory. A bare component or `--actor` uses `default/default`.
 
 A start without a final sample leaves the time after the last write
-unconfirmed. The process may still be running. When peers wrote, the
+unconfirmed. While reading the current period, the latest run does not
+warn until its last sample is more than twice its sampling interval old
+(ten minutes with five-minute samples). A later run or a past reporting
+period still exposes an unfinished record. When peers wrote, the
 command warns about gaps longer than twice the larger sampling interval
 at the two ends. That is ten minutes for two five-minute intervals.
 The node may have been idle or absent. The command prints UTC intervals

@@ -1665,13 +1665,16 @@ impl Run {
                 return None;
             }
         };
-        let Some(manifest) = std::str::from_utf8(&body).ok().and_then(Manifest::parse) else {
-            problems.push(problem(
-                spelled(&key),
-                "deploy",
-                "the manifest does not parse (a newer WasmKeep's, or damaged)",
-            ));
-            return None;
+        let manifest = match Manifest::decode(&body) {
+            Ok(manifest) => manifest,
+            Err(why) => {
+                problems.push(problem(
+                    spelled(&key),
+                    "deploy",
+                    format!("the manifest does not parse (a newer WasmKeep's, or damaged): {why}"),
+                ));
+                return None;
+            }
         };
         let mut named: Vec<(String, &str, u64)> = Vec::new();
         for (class, digest) in &manifest.classes {

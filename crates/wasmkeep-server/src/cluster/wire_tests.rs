@@ -237,6 +237,7 @@ async fn sender(base: &str) -> Arc<Cluster> {
             instance: None,
             can_place: false,
             can_load_moves: false,
+            can_run_jobs: false,
             believed_until_ms: u64::MAX,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
@@ -1025,4 +1026,52 @@ fn witness_bodies_use_the_unchanged_v4_signed_set() {
         ),
         hmac_hex(SECRET, &expected)
     );
+}
+
+/// Job context is optional authenticated metadata, sent only to a capable peer.
+#[tokio::test]
+async fn a_job_dispatch_uses_the_existing_authenticated_call() {
+    let (base, captured) = recorder().await;
+    let me = sender(&base).await;
+    let target = ActorAddress::new("t", "worker", "main").unwrap();
+    let dispatch = JobDispatch {
+        sequence: 7,
+        name: "digest".into(),
+    };
+    let request = || {
+        let mut req = Request::post("/ok")
+            .header(CALLER, "t/_jobs/digest")
+            .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                b"payload",
+            )))
+            .unwrap();
+        req.extensions_mut().insert(dispatch.clone());
+        req
+    };
+    assert_eq!(
+        me.call("owner", &target, &[], request()).await.unwrap_err(),
+        wasmkeep_sdk::jobs::JOB_NOT_SENT
+    );
+    assert!(captured.0.lock().unwrap().is_empty());
+    me.peers
+        .write()
+        .unwrap()
+        .get_mut("owner")
+        .unwrap()
+        .can_run_jobs = true;
+    me.call("owner", &target, &[], request()).await.unwrap();
+    let raw = captured.take();
+    assert_eq!(header(&raw, JOB_DISPATCH), "7 digest");
+    let (ts, nonce, hash, mac) = fields(header(&raw, INTERNAL));
+    let msg = format!(
+        "wasmkeep-call v4\n{ts}\n{nonce}\nowner\nPOST\n/actor/worker/main/ok\n{hash}\nx-wasmkeep-caller:t/_jobs/digest\nx-wasmkeep-app:t/default\nx-wasmkeep-job-dispatch:7 digest\n"
+    );
+    assert_eq!(mac, hmac_hex(SECRET, &msg));
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(CALLER, "t/_jobs/digest".parse().unwrap());
+    headers.insert(JOB_DISPATCH, dispatch.header().unwrap());
+    assert_eq!(JobDispatch::read(&headers, "t"), Ok(Some(dispatch)));
+    assert!(JobDispatch::read(&headers, "another").is_err());
+    headers.append(JOB_DISPATCH, "7 digest".parse().unwrap());
+    assert!(JobDispatch::read(&headers, "t").is_err());
 }

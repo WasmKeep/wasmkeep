@@ -1153,6 +1153,7 @@ jobs:
             crates/wasmkeep-server/tests/{languages,chat,sharded_kv}.rs \
             crates/wasmkeep-server/tests/{patterns,jobs,workflows,fetch,db,room,front,connect}_langs.rs \
             crates/wasmkeep-server/tests/{workflows_ts,workflow_steps,connect_examples,connect_redis}.rs \
+            crates/wasmkeep-server/src/actor/scheduler_examples_tests.rs \
             crates/wasmkeep-server/tests/cluster/{main,saved_langs,blobs,https}.rs \
             crates/wasmkeep-cli/tests/{sharded_examples,todo_front}.rs
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
@@ -1179,6 +1180,7 @@ jobs:
           crates/wasmkeep-server/tests/guests/go-front/build.sh
           crates/wasmkeep-server/tests/guests/go-front/build-std.sh
           examples/go-todo-front/build-std.sh
+          examples/go-scheduled-job/build-std.sh
           crates/wasmkeep-server/tests/guests/go-patterns/build.sh
           crates/wasmkeep-server/tests/guests/go-patterns/build-std.sh
           (cd crates/wasmkeep-server/tests/guests/ts-fetch && npm ci && npm run build && npm run build:starlingmonkey)
@@ -1192,6 +1194,7 @@ jobs:
       - name: C components carry no WASI 0.1 adapter
         run: |
           for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm examples/c-order-steps/order_steps.wasm \
+            examples/c-scheduled-job/scheduled-job.wasm \
             examples/c-sharded-kv/sharded_kv.wasm crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm; do
             wasm-tools validate "$wasm"
             # Print first: a failed print stops the step (an assignment keeps the
@@ -1232,6 +1235,8 @@ jobs:
           cp "$RUNNER_TEMP/python-package/counter.wasm" examples/py-counter/counter.wasm
       - name: the counter contract and the chat suite, against every language
         run: cargo nextest run -p wasmkeep-server --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test workflow_steps --test fetch_langs --test db_langs --test room_langs --test front_langs --locked
+      - name: scheduled report contracts in every language
+        run: cargo nextest run -p wasmkeep-server --lib --locked -E 'test(/scheduler_examples::/)'
       # `flush` and the durable delete of each language: written on one node,
       # the node killed, read on the other.
       - name: what each language was told is saved, on two nodes, and its files
@@ -1451,6 +1456,17 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151,wasm-tools@1.264.0
+      - name: Rebuild the embedded scheduler and compare its bytes and provenance
+        id: scheduler-rebuild
+        run: python3 -I scripts/build-scheduler.py check --diagnostics-dir "$RUNNER_TEMP/scheduler-rebuild"
+      - name: Keep the differing scheduler and provenance
+        if: ${{ failure() && steps.scheduler-rebuild.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scheduler-rebuild-diagnostics
+          path: ${{ runner.temp }}/scheduler-rebuild
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Format, lint, build and validate each example
         run: ./scripts/languages.sh --rust-examples
       # The Rust SDK as a registry would receive it, and a consumer built

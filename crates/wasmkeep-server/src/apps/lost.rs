@@ -71,7 +71,7 @@ impl AppRef {
         if !self.exists(&format!("{version}/manifest")).await? {
             return Ok(Some(Lost::Manifest));
         }
-        let Ok(manifest) = self.manifest(version).await else {
+        let Ok(manifest) = self.runnable_manifest(version).await else {
             return Ok(None);
         };
         let mut lost = Vec::new();

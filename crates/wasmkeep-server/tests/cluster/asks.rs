@@ -3,10 +3,10 @@ use super::app_delete::{app_node_following, app_ref};
 use super::*;
 use wasmkeep_cluster::control::{self, Keys as _};
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
-use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried, Terms};
+use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried, JobCall, Terms};
 
 /// Files the request, and gives what these nodes answer.
-async fn answers(
+pub(super) async fn answers(
     keys: &ObjectStoreBucket,
     root: &wasmkeep_server::StateRoot,
     ask: &Ask,
@@ -55,12 +55,12 @@ async fn every_node_answers_a_command_and_one_makes_its_call() {
 
     let keys = ObjectStoreBucket::new(Arc::clone(&store), String::new());
     let root = wasmkeep_server::StateRoot::new("", "default", "shop");
-    let ask = async |deploy: u64, within_ms: u64, op: &str| -> Vec<Option<Called>> {
-        let call = Call {
-            map: "users".into(),
-            op: op.into(),
-            body: b"hello".to_vec(),
-        };
+    let map = |op: &str| Call::Map {
+        map: "users".into(),
+        op: op.into(),
+        body: b"hello".to_vec(),
+    };
+    let ask = async |deploy: u64, within_ms: u64, call: Call| -> Vec<Option<Called>> {
         let ask = Ask {
             run: "test".into(),
             deploy,
@@ -92,19 +92,51 @@ async fn every_node_answers_a_command_and_one_makes_its_call() {
         first
     };
     // The operator's answer, whatever it is: this one is no operator.
-    let called = the_call(ask(deploy, 60_000, "check").await);
+    let called = the_call(ask(deploy, 60_000, map("check")).await);
     assert!(matches!(called, Called::Answered(..)), "{called:?}");
-    let Called::Failed(why) = the_call(ask(deploy, 60_000, "clear-aside").await) else {
+    let Called::Failed(why) = the_call(ask(deploy, 60_000, map("clear-aside")).await) else {
         panic!("it was made");
     };
     assert!(why.contains("knows no call \"clear-aside\""), "{why}");
-    let Called::Failed(why) = the_call(ask(deploy, 0, "check").await) else {
+    let Called::Failed(why) = the_call(ask(deploy, 0, map("check")).await) else {
         panic!("it was made late");
     };
     assert!(why.contains("too late"), "{why}");
-    for other in [deploy - 1, deploy + 1] {
-        assert_eq!(ask(other, 60_000, "check").await, [None, None]);
+    let job = || {
+        Call::Job(JobCall::Show {
+            name: "nightly".into(),
+        })
+    };
+    for within in [0, 60_000] {
+        let called = ask(deploy, within, job()).await;
+        if wasmkeep_cluster::membership::RUNS_JOBS {
+            // Versioned empty apps install the scheduler too. Exactly one
+            // eligible node claims the request, even for an absent job.
+            let Called::Failed(why) = the_call(called) else {
+                panic!("there is no nightly job");
+            };
+            if within == 0 {
+                assert!(why.contains("too late"), "{why}");
+            } else {
+                assert_eq!(why, "missing job");
+            }
+        } else {
+            let unsupported = Some(Called::Failed(
+                "this service does not run scheduled jobs".into(),
+            ));
+            assert_eq!(called, [unsupported.clone(), unsupported]);
+        }
     }
+    for other in [deploy - 1, deploy + 1] {
+        assert_eq!(ask(other, 60_000, map("check")).await, [None, None]);
+        assert_eq!(ask(other, 60_000, job()).await, [None, None]);
+    }
+    assert!(
+        keys.list_keys(&asks::folder(&root))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A node says that nothing of before a hold runs on it only once that is so: an event
@@ -232,7 +264,7 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
     let keys = ObjectStoreBucket::new(Arc::clone(&store), String::new());
     let at = wasmkeep_server::StateRoot::new("", "default", "shop");
     let row = "alice@example.org";
-    let call = || Call {
+    let call = || Call::Map {
         map: "users".into(),
         op: "check".into(),
         body: row.into(),
@@ -305,8 +337,8 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
         assert!(why.contains("run the command again"), "{why}");
     }
 
-    let made = async |of: &str| {
-        let sealed = asker.carry(of, call(), terms).await.unwrap();
+    let made = async |of: &str, call: Call| {
+        let sealed = asker.carry(of, call, terms).await.unwrap();
         assert!(matches!(sealed, Carried::Sealed(_)));
         let called = ask(of, sealed.clone(), true).await;
         let nodes = ["node-a", "node-b"].into_iter().zip(called);
@@ -316,8 +348,32 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
         assert!(matches!(called, Carried::Sealed(_)), "{called:?}");
         asker.read(of, node, &sealed, called).await
     };
-    let said = made(&key()).await;
+    let said = made(&key(), call()).await;
     assert!(matches!(said, Called::Answered(..)), "{said:?}");
+    // The same sealed envelope carries a manual id, without interpreting it
+    // as a map or actor call. Empty versioned apps have no nightly job.
+    let job = Call::Job(JobCall::Run {
+        name: "nightly".into(),
+        request_id: row.into(),
+    });
+    let job_key = key();
+    let carried = asker.carry(&job_key, job, terms).await.unwrap();
+    let replies = ask(&job_key, carried.clone(), true).await;
+    let mut decoded = Vec::new();
+    for (node, reply) in ["node-a", "node-b"].into_iter().zip(replies) {
+        let Some(reply) = reply else { continue };
+        assert!(
+            matches!(reply, Carried::Sealed(_)),
+            "job failure must be sealed"
+        );
+        decoded.push(asker.read(&job_key, node, &carried, reply).await);
+    }
+    if wasmkeep_cluster::membership::RUNS_JOBS {
+        assert_eq!(decoded, [Called::Failed("missing job".into())]);
+    } else {
+        let unsupported = Called::Failed("this service does not run scheduled jobs".into());
+        assert_eq!(decoded, [unsupported.clone(), unsupported]);
+    }
     // One that was sealed for another deploy, and one that is put back later than its id
     // says: neither is made, though each opens.
     let changed = key();
@@ -359,5 +415,64 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
         };
         assert!(why.contains("rotated since"), "{why}");
     }
-    assert!(matches!(made(&key()).await, Called::Answered(..)));
+    assert!(matches!(made(&key(), call()).await, Called::Answered(..)));
+}
+
+/// `serve --actor` uses the unversioned constructor even in a jobs-capable
+/// build. It must leave the job claim alone and report unsupported.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unversioned_node_still_refuses_job_commands() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let deploy = app_ref(&store)
+        .deploy(
+            &deploy_runtime(),
+            vec![("operator".into(), test_actor_wasm().to_vec())],
+        )
+        .await
+        .unwrap()
+        .seq;
+    let dir = tempfile::tempdir().unwrap();
+    let node = node_configured(
+        "unversioned",
+        dir.path(),
+        &store,
+        Duration::from_secs(30),
+        &["operator"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| {
+            config.cluster.as_mut().unwrap().app = "default/shop".into();
+            config.deploy_seq = deploy;
+        },
+    )
+    .await;
+    eventually("the unversioned node is ready", async || {
+        send(node.addr, "GET", "/_wasmkeep/ready", "").await.status == 200
+    })
+    .await;
+    let keys = ObjectStoreBucket::new(Arc::clone(&store), String::new());
+    let root = wasmkeep_server::StateRoot::new("", "default", "shop");
+    let ask = Ask {
+        run: "unversioned-job-refusal".into(),
+        deploy,
+        within_ms: 60_000,
+        held: Vec::new(),
+        call: Some(Carried::Plain(Call::Job(JobCall::Show {
+            name: "nightly".into(),
+        }))),
+    };
+    let [answer] = &answers(&keys, &root, &ask, &["unversioned"]).await[..] else {
+        panic!("one node");
+    };
+    assert_eq!(answer.deploy, deploy);
+    assert_eq!(
+        answer.called,
+        Some(Carried::Plain(Called::Failed(
+            "this service does not run scheduled jobs".into(),
+        )))
+    );
+    node.service.shutdown(Duration::from_secs(5)).await;
+    stop_listening(node).await;
+    after_stopped(dir.path()).await;
 }

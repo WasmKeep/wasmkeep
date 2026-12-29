@@ -35,6 +35,7 @@
 - [Files](files.md)
 - [When a node dies, and how it scales](failover-and-scaling.md)
 - [Key-value and queues](kv-and-queues.md)
+- [Scheduled jobs (not yet enabled)](scheduled-jobs.md)
 - [Workflows](workflows.md)
   - [Workflows with named steps](named-steps.md)
 - [A database kept by one actor](database.md)
@@ -265,7 +266,7 @@ are designs, not available capabilities. -->
 - [0059 Saved app usage](adr/0059-saved-app-usage.md)
 - [0060 Operator changes (0.25)](adr/0060-operator-changes.md)
 - [0061 Prefer fast bucket connections (0.26)](adr/0061-bucket-connections.md)
-- [0063 An app's files encrypted in the bucket (0.27)](adr/0063-files-encrypted-in-the-bucket.md)
-
+- [0062 Scheduled jobs in a version](adr/0062-scheduled-jobs-in-a-version.md)
+- [0063 An app's files encrypted in the bucket (0.26)](adr/0063-files-encrypted-in-the-bucket.md)
 - [0064 Operator limits per app](adr/0064-operator-limits-per-app.md)
 - [0065 SQLite work per app](adr/0065-sqlite-work-per-app.md)

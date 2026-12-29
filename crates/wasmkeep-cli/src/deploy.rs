@@ -433,12 +433,27 @@ pub(super) fn deploy(
         Some(p) => {
             project::refuse_flags(p, &version_flags(&args))?;
             let app = project::app(p, args.app.as_ref())?;
+            let root = std::path::Path::new("/usr/share/zoneinfo");
+            let refusal = "This version does not run scheduled jobs yet.";
+            let schedules = project::jobs::resolve(p, root).context("resolving scheduled jobs")?;
+            if !p.jobs.is_empty() {
+                // The preview uses the exact rules selected for the writer.
+                // Validate before builds or bucket access.
+                let now = crate::restore_guard::now_ms();
+                for line in schedules.plan(now).context("planning scheduled jobs")? {
+                    println!("{line}");
+                }
+                anyhow::ensure!(
+                    wasmkeep_cluster::membership::RUNS_JOBS,
+                    "{refusal} Remove the jobs to deploy."
+                );
+            }
             if !args.rollback {
                 if !args.no_build {
                     project::run_builds(p)?;
                 }
                 let parts = project::read_parts(p, &mut |w| eprintln!("warning: {w}"))?;
-                let mut changes = project::to_changes(p, parts);
+                let mut changes = project::to_changes(p, parts, schedules.into_schedules());
                 if let Some(assets) = &p.assets {
                     // The [dev] env and connections files are never
                     // published, under any name.
@@ -608,6 +623,8 @@ pub(super) fn deploy(
             }
         };
         let changes = wasmkeep_server::apps::Changes {
+            // Flag-only updates retain the deployed jobs and exact zone bytes.
+            schedules: None,
             // Kept: only the project file sets them (`apart-from`,
             // `spread`).
             apart: Vec::new(),

@@ -73,6 +73,7 @@ pub(crate) mod resealing;
 mod restore_wait;
 mod restores;
 mod routing;
+mod scheduler;
 mod slow_routes;
 mod socket_owners;
 mod sockets;
@@ -506,6 +507,9 @@ impl Drop for Starting {
 }
 
 struct ServiceInner {
+    /// The isolated scheduler reads a single deploy snapshot.
+    scheduler: Option<std::sync::RwLock<Arc<scheduler::Version>>>,
+    scheduler_reconcile: Option<scheduler::Reconciler>,
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     app_labels: Arc<str>,
     usage: Arc<crate::metrics::usage::Usage>,
@@ -855,6 +859,9 @@ impl ActorService {
     async fn stop_actors(&self, limit: Duration, flush: bool, code: u16, reason: &str) {
         let started = tokio::time::Instant::now();
         let deadline = started + limit;
+        if let Some(reconcile) = &self.inner.scheduler_reconcile {
+            reconcile.stopped().await;
+        }
         let resident = self.inner.mailboxes.resident();
         // Batched holds' events end at the deadline and their waits stop
         // there, so the steps count what they drop before the releases
@@ -1811,6 +1818,9 @@ impl ActorService {
         self.inner
             .shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(reconcile) = &self.inner.scheduler_reconcile {
+            reconcile.stop();
+        }
         // Requests kept for a takeover are answered now. From here the
         // node takes no actor: the gates that refuse a peer's take, a
         // placed wake-up and a claim of its own read
@@ -2085,3 +2095,6 @@ mod batched_state_tests;
 mod idle_state_tests;
 #[cfg(test)]
 mod peer_state_tests;
+
+#[cfg(test)]
+mod scheduler_tests;

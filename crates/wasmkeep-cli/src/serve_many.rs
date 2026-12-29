@@ -183,7 +183,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         let build: wasmkeep_server::BuildRuntime = Arc::new(move || {
             let (shared, args) = (Arc::clone(&shared), Arc::clone(&args));
             Box::pin(async move {
-                start_runtime(&shared, &args, floors)
+                Box::pin(start_runtime(&shared, &args, floors))
                     .await
                     .map_err(|e| format!("{e:#}"))
             })
@@ -301,7 +301,12 @@ async fn start_runtime(
         .current()
         .await?
         .with_context(|| format!("{tenant}/{name} is not deployed yet"))?;
-    let deployed = app_ref.version(&current.version).await?;
+    let loaded = app_ref.deployed_version(current).await?;
+    let startup_snapshot = loaded.startup_snapshot();
+    let wasmkeep_server::apps::DeployedVersion {
+        current,
+        version: deployed,
+    } = loaded;
     require_rooted(&current, &tenant, &name, &shared.bucket)?;
     let mut config = ActorConfig::new(&args.data_dir);
     config.app_limits = args.app_limits.clone();
@@ -482,7 +487,9 @@ async fn start_runtime(
     cluster.process = Some(Arc::clone(&shared.process));
     config.cluster = Some(cluster);
     config.deploy_seq = current.seq;
-    let service = ActorService::new(shared.runtime.clone(), config, classes)?;
+    let service =
+        ActorService::new_deployed(shared.runtime.clone(), config, classes, startup_snapshot)
+            .await?;
     // Until it is returned, a failed step below stops this runtime and
     // frees its node id's place in the process for the next try (#815).
     let starting = service.starting();

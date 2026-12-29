@@ -1200,14 +1200,14 @@ async fn a_node_that_begins_half_way_is_let_in_by_one_that_serves_the_app() {
 /// for a while. It takes no write until it has: a saw the later line.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_was_away_for_the_conversion_writes_nothing_beside_an_older_line() {
-    away_for_the_conversion(false).await;
+    Box::pin(away_for_the_conversion(false)).await;
 }
 
 /// The same after the app's whole prefix was put back as it was before: its floor says no more
 /// that anybody began to encrypt the app.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_was_away_for_the_conversion_writes_nothing_beside_an_older_floor() {
-    away_for_the_conversion(true).await;
+    Box::pin(away_for_the_conversion(true)).await;
 }
 
 async fn away_for_the_conversion(floor_too: bool) {
@@ -2001,12 +2001,12 @@ async fn a_first_deploy_in_the_clear_at_the_same_time_loses_nothing() {
 /// another node reads them, whole, in part and by a link. In the bucket nothing of it can be read.
 #[tokio::test(flavor = "multi_thread")]
 async fn files_of_an_encrypted_app_are_written_by_one_node_and_read_by_another() {
-    files_end_to_end(Arc::new(InMemory::new())).await;
+    Box::pin(files_end_to_end(Arc::new(InMemory::new()))).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_files_of_an_encrypted_app_are_written_by_one_node_and_read_by_another() {
-    super::s3::run("encrypted-files", files_end_to_end).await;
+    Box::pin(super::s3::run("encrypted-files", files_end_to_end)).await;
 }
 
 async fn files_end_to_end(store: Arc<dyn ObjectStore>) {

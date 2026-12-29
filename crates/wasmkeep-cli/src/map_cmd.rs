@@ -8,13 +8,11 @@ use anyhow::Context as _;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use object_store::path::Path as Key;
 use serde_json::json;
-use wasmkeep_cluster::control;
-use wasmkeep_cluster::object_store::ObjectStoreBucket;
-use wasmkeep_cluster::state_root::{Family, StateRoot};
+use wasmkeep_cluster::state_root::Family;
 use wasmkeep_runtime::ActorAddress;
-use wasmkeep_server::apps::AppRef;
 use wasmkeep_storage::{ActorDb, SqlValue};
 
+use crate::app_operator::App;
 use crate::delete_guard::Bucket;
 use nodes::{Answers, Asked, Said};
 
@@ -107,51 +105,7 @@ impl Map {
     }
 }
 
-/// The app, in its bucket.
-struct App {
-    /// `TENANT/APP`.
-    named: String,
-    /// The bucket, as it was given.
-    url: String,
-    store: Arc<dyn object_store::ObjectStore>,
-    keys: ObjectStoreBucket,
-    root: StateRoot,
-    app_ref: AppRef,
-    opener: Arc<wasmkeep_server::history::Opener>,
-    asker: wasmkeep_server::asks::Asker,
-}
 impl App {
-    async fn open(
-        (tenant, app): &(String, String),
-        bucket: &str,
-        secrets: &wasmkeep_cli::SecretsKeyArgs,
-    ) -> anyhow::Result<Self> {
-        let (store, prefix) = wasmkeep_cli::open_bucket_unchecked(bucket)?;
-        crate::answers_async(bucket, &store, &prefix).await?;
-        crate::refuse_deleted_async(&store, &prefix, tenant, app).await?;
-        // It writes what a node of the app reads: as every command that writes, not below
-        // the app's upgrade floor.
-        let readers =
-            wasmkeep_server::apps::Readers::read(Arc::clone(&store), &prefix, tenant, app);
-        let readers = readers.await?;
-        wasmkeep_cluster::upgrade::this_minor()
-            .and_then(|this| readers.writer(this))
-            .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}. Nothing was asked"))?;
-        let root = StateRoot::new(&prefix, tenant, app);
-        let secrets = secrets.load()?;
-        let asker = wasmkeep_server::asks::Asker::new(&store, &root, secrets.clone());
-        let opener = wasmkeep_cli::history_opener(&store, &root, secrets).await?;
-        Ok(Self {
-            named: format!("{tenant}/{app}"),
-            url: bucket.to_owned(),
-            keys: ObjectStoreBucket::new(Arc::clone(&store), prefix.clone()),
-            app_ref: AppRef::new(Arc::clone(&store), &prefix, tenant, app),
-            store,
-            root,
-            opener: Arc::new(opener),
-            asker,
-        })
-    }
     fn bucket(&self) -> Bucket<'_> {
         Bucket {
             store: &self.store,
@@ -165,16 +119,6 @@ impl App {
             find(&self.bucket()).await
         } else {
             named_maps(&self.bucket(), named).await
-        }
-    }
-    fn asked(&self) -> Asked<'_> {
-        Asked {
-            keys: &self.keys,
-            root: &self.root,
-            run: control::new_request_id(),
-            app: &self.named,
-            bucket: &self.url,
-            asker: &self.asker,
         }
     }
 }

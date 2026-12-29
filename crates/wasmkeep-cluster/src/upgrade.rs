@@ -390,6 +390,13 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
+    // ADR 0062. Only a node that runs scheduled jobs may say this word.
+    row(
+        "wasmkeep-manifest 11",
+        m(0, 26),
+        Rule::Gate(&["jobs"]),
+        "malformed_job_lines_name_the_job",
+    ),
     row(
         "current",
         m(0, 4),
@@ -698,7 +705,7 @@ pub fn format(name: &str) -> Option<&'static Format> {
     FORMATS.iter().find(|f| f.name == name)
 }
 
-/// The deploy manifest's row for format `number` (1 to 10 today).
+/// The deploy manifest's row for format `number` (1 to 11 today).
 pub fn manifest_format(number: u8) -> Option<&'static Format> {
     format(&format!("wasmkeep-manifest {number}"))
 }

@@ -23,6 +23,10 @@ use crate::node_lease::{NodeLeaseObject, NodeState};
 use crate::sealed_state::SealedState;
 use crate::witness::beat::{self, Says};
 
+/// Build activation gate for scheduled jobs (ADR 0062). Membership additionally
+/// needs the app service's readiness source; this constant alone advertises nothing.
+pub const RUNS_JOBS: bool = true;
+
 /// Listing heartbeats (and, in tests, writing them unconditionally).
 #[allow(async_fn_in_trait)]
 pub trait Directory {
@@ -112,6 +116,9 @@ pub struct NodeInfo {
     /// component is deployed only while every live node of the app
     /// announces it. Withheld by a node without the opt-in.
     pub can_wasi3: bool,
+    /// The peer runs scheduled jobs (ADR 0062). Reading the manifest alone
+    /// does not qualify a node.
+    pub can_run_jobs: bool,
     /// Its claims, by binding (heartbeat line 11, `pool:<binding>=<claim>`,
     /// ADR 0055, section 2): the most connections it may hold for each
     /// binding with a total in the version it runs. Empty from a node that
@@ -443,6 +450,7 @@ impl NodeInfo {
             can_sealed_state: words.can_sealed_state,
             can_witness: words.can_witness,
             can_wasi3: words.can_wasi3,
+            can_run_jobs: words.can_run_jobs,
             pool_claims: words.pool_claims,
             witness_store: words.witness_store,
             witness_says: words.witness_says,
@@ -478,6 +486,7 @@ impl NodeInfo {
             (self.can_witness, "witness"),
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
+            (self.can_run_jobs, "jobs"),
             (self.can_load_moves, crate::rebalance::by_load::WORD),
             (self.can_sealed_state, crate::sealed_state::WORD),
         ]
@@ -516,6 +525,7 @@ impl NodeInfo {
             can_sealed_state: words.contains(&crate::sealed_state::WORD),
             can_witness: words.contains(&"witness"),
             can_wasi3: words.contains(&"wasi3"),
+            can_run_jobs: words.contains(&"jobs"),
             pool_claims: crate::pool_total::claims(words.iter().copied()),
             witness_store: words
                 .iter()
@@ -592,6 +602,18 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Whether this app service has prepared its scheduler and live controller.
+/// No source means unsupported, independently of the binary's build gate.
+pub type JobsSource = Box<dyn Fn() -> bool + Send + Sync>;
+
+struct JobsFn(JobsSource);
+
+impl std::fmt::Debug for JobsFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JobsFn")
+    }
+}
+
 /// Reads this node's load as a heartbeat is built
 /// ([`Membership::set_load_source`]).
 pub type LoadSource = Box<dyn Fn() -> Load + Send + Sync>;
@@ -666,6 +688,7 @@ pub struct Membership<D, C> {
     /// from `load_source` as each payload is built (the last read kept).
     load: std::sync::Mutex<Option<Load>>,
     load_source: std::sync::OnceLock<LoadFn>,
+    jobs_source: std::sync::OnceLock<JobsFn>,
     /// The word and the payload line `sealed-state` (ADR 0051), as read.
     sealed_source: std::sync::OnceLock<SealedFn>,
     /// Published on line 11 as `place` (ADR 0041, section 9).
@@ -714,6 +737,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             process: None,
             load: std::sync::Mutex::new(None),
             load_source: std::sync::OnceLock::new(),
+            jobs_source: std::sync::OnceLock::new(),
             sealed_source: std::sync::OnceLock::new(),
             pool_claims: std::sync::Mutex::default(),
             place: false,
@@ -727,6 +751,12 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             ttl_ms,
             max_skew_ms,
         })
+    }
+
+    /// Read this app service's scheduler readiness for each lease payload.
+    /// The first source set stays. Until then, the node never announces jobs.
+    pub fn set_jobs_source(&self, source: JobsSource) {
+        let _ = self.jobs_source.set(JobsFn(source));
     }
 
     /// Reads from `source`, as each heartbeat is built, when the first certificate of this
@@ -974,6 +1004,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // ADR 0046: announced once the whole feature is built.
             can_witness: self.witness_enabled(),
             can_wasi3: self.wasi3,
+            can_run_jobs: self.jobs_source.get().is_some_and(|source| (source.0)()),
             pool_claims: self.pool_claims(),
             witness_store,
             witness_says,

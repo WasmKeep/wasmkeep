@@ -10,6 +10,12 @@
   Set its request rate and burst, guest and SQLite CPU per event, and the
   number of SQLite calls at once. Metrics show limits, refusals and waits.
 
+- **[Scheduled jobs](../scheduled-jobs.md)** call an internal actor on a cron
+  schedule, with saved retries and run IDs for deduplication. `app jobs` lists,
+  inspects, pauses, resumes and starts runs. Jobs require a versioned app,
+  upgrade floor 0.26 and support on every live node; local `wasmkeep dev` does
+  not run them. Examples cover Rust, TypeScript, Go, Python, C and Zig.
+
 - Nodes and commands [prefer fast bucket connections](../deploy/buckets.md#connection-choice)
   and close idle ones that stay slow. Busy lanes never hold up a request.
   Set `WASMKEEP_BUCKET_PREFER_FAST=0`
@@ -58,6 +64,11 @@
   on a delete, so the next start waited about 15 s. A delete that the bucket refused counted as one
   that may still land, and each start of 0.21.0 and later sends one to find out what the bucket
   honours.
+
+- `app usage` no longer warns just because the latest run has not ended.
+  In the current reporting period it warns once samples are more than two
+  sampling intervals overdue. Unfinished earlier runs and past periods remain
+  visible, as do gaps while peers were writing.
 
 - A sharded-map repair waits for a restored target to resolve its closed range
   before finishing. If the target cannot answer in time, the repair asks to be

@@ -89,6 +89,10 @@ pub mod directory;
 pub mod front;
 pub mod headers;
 pub mod http;
+// Shared by the command and the scheduler. Not an interface for apps.
+#[cfg(feature = "jobs")]
+#[doc(hidden)]
+pub mod jobs;
 mod json;
 pub mod kv;
 pub(crate) mod life;

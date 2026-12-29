@@ -6,7 +6,7 @@
 //! apps/<tenant>/<app>/<version>/<class>.config plain configuration, immutable
 //! apps/<tenant>/<app>/<version>/_front.wasm    the front (ADR 0023), immutable
 //! apps/<tenant>/<app>/<version>/_front.config  its plain configuration, immutable
-//! apps/<tenant>/<app>/<version>/manifest       previous, classes, rules, config digests
+//! apps/<tenant>/<app>/<version>/manifest       previous, classes, rules, config digests, jobs
 //! apps/<tenant>/<app>/current                  "<version> <seq>"; If-Match only
 //! ```
 //!
@@ -20,6 +20,7 @@
 //! actor's database records the highest `seq` that ran an event on it, and a
 //! node behind that refuses the actor instead of running older code.
 
+pub mod jobs;
 pub mod limits;
 
 use std::collections::BTreeMap;
@@ -57,10 +58,10 @@ pub use diff::Diff;
 pub use follow::{AppReads, change_marker_fallback, slow_follower_compiles};
 pub use manifest::{
     AllowConnection, CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL,
-    DEFAULT_TRANSACTION_TIMEOUT_MS, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES, MAX_CONNECTIONS,
-    MAX_MASTER_NAME, MAX_POOL, MAX_POOL_TOTAL, MAX_ROWS, MAX_TRANSACTION_TIMEOUT_MS, Manifest,
-    Part, Pooler, RedisMode, Version, VersionFront, allow_connection_from_text,
-    allow_connection_text, format_config,
+    DEFAULT_TRANSACTION_TIMEOUT_MS, DeployedVersion, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES,
+    MAX_CONNECTIONS, MAX_MASTER_NAME, MAX_POOL, MAX_POOL_TOTAL, MAX_ROWS,
+    MAX_TRANSACTION_TIMEOUT_MS, Manifest, Part, Pooler, RedisMode, StartupSnapshot, Version,
+    VersionFront, allow_connection_from_text, allow_connection_text, format_config,
 };
 pub use readers::{Readers, RestoreCheck, live_nodes};
 
@@ -1210,8 +1211,18 @@ impl AppRef {
                 .ok_or(DeployError::Corrupt(format!(
                     "{version}/manifest (missing)"
                 )))?;
-        Manifest::parse(&String::from_utf8_lossy(&bytes))
-            .ok_or_else(|| DeployError::Corrupt(format!("{version}/manifest")))
+        Manifest::decode(&bytes)
+            .map_err(|why| DeployError::Corrupt(format!("{version}/manifest ({why})")))
+    }
+
+    /// Load a manifest that this build can run or use as the base of a deploy.
+    /// Treat unsupported jobs like an unknown format, including on a follower.
+    pub async fn runnable_manifest(&self, version: &str) -> Result<Manifest, DeployError> {
+        let manifest = self.manifest(version).await?;
+        manifest
+            .require_support()
+            .map_err(|why| DeployError::Corrupt(format!("{version}/manifest ({why})")))?;
+        Ok(manifest)
     }
 
     /// Which holds of sharded maps `version` lifted on purpose, a line for each class.
@@ -1258,8 +1269,39 @@ impl AppRef {
     /// configuration, each checked against the manifest's digests. Errors
     /// name objects and lines, never a configuration value.
     pub async fn version(&self, version: &str) -> Result<Version, DeployError> {
-        let manifest = self.manifest(version).await?;
+        let manifest = self.runnable_manifest(version).await?;
         self.version_from_manifest(version, &manifest).await
+    }
+
+    /// Load the already selected deploy without rereading `current`. Its sequence
+    /// remains paired with the manifest and components in that version directory.
+    pub async fn deployed_version(&self, current: Current) -> Result<DeployedVersion, DeployError> {
+        let version = self.version(&current.version).await?;
+        version
+            .manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
+        Ok(DeployedVersion { current, version })
+    }
+
+    // Isolated scheduler tests use the same verified loader. Production keeps
+    // the runnable-manifest gate above until this build can advertise jobs.
+    #[cfg(test)]
+    pub(crate) async fn scheduler_startup_for_test(
+        &self,
+        current: Current,
+    ) -> Result<DeployedVersion, DeployError> {
+        let manifest = self.manifest(&current.version).await?;
+        manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
+        manifest
+            .check_schedules()
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
+        let version = self
+            .version_from_manifest(&current.version, &manifest)
+            .await?;
+        Ok(DeployedVersion { current, version })
     }
 
     async fn version_from_manifest(
@@ -1322,6 +1364,7 @@ impl AppRef {
             None => None,
         };
         Ok(Version {
+            manifest: Arc::new(manifest.clone()),
             assets,
             classes,
             access,

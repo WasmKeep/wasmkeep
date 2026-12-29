@@ -529,7 +529,8 @@ async fn verify_run(
 ) -> anyhow::Result<(Run, Reading)> {
     let (_, sp) = crate::parse_bucket(text(&run.complete, "source")?)?;
     let reading = Reading::of_run(keys, sp, &run.apps, lanes.scratch()).await;
-    let reading = reading.map_err(|e| reading::of_the_run(id, e))?;
+    let mut reading = reading.map_err(|e| reading::of_the_run(id, e))?;
+    reading.restoring = keys.only.map(|only| only.app.to_owned());
     let bodies = files::Bodies::Unread;
     let run = verify_read(
         &reading, archive, ap, id, run, None, bodies, partial, false, lanes,
@@ -1305,9 +1306,14 @@ async fn execute_in(
     // deploy, before anything is written.
     let archived_floor = archived_floor(app)?;
     let mut manifests = Vec::new();
+    let mut manifest_versions = Vec::new();
     // The backup's components built for WASI 0.3, as (version, class), and
     // the version its `current` names: what the restored app serves.
     let mut wasi3 = Vec::new();
+    let required = reading
+        .job_sequence
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let mut archived_seq = 0;
     let mut served_version = None;
     if choice == DeployChoice::Backup {
         let mut judged = Vec::new();
@@ -1325,10 +1331,13 @@ async fn execute_in(
             let bytes = blob(&near, ap, object).await?;
             if tail == "current" {
                 let current = apps::Current::parse(&bytes).context("invalid current in backup")?;
+                archived_seq = current.seq;
                 served_version = Some(current.version);
             } else if tail.split('/').count() == 2 && tail.ends_with("/manifest") {
+                manifest_versions.push(tail.trim_end_matches("/manifest").to_owned());
                 manifests.push(
-                    apps::Manifest::parse(std::str::from_utf8(&bytes)?)
+                    apps::Manifest::decode(&bytes)
+                        .map_err(anyhow::Error::msg)
                         .with_context(|| format!("invalid manifest {tail} in backup"))?,
                 );
             } else if let Some((_, file)) = tail.split_once('/')
@@ -1353,6 +1362,14 @@ async fn execute_in(
                     wasi3.push((version.to_owned(), class.to_owned()));
                 }
             }
+        }
+        check_scheduler_sequence(required, archived_seq)?;
+        if let Some(served) = &served_version {
+            let index = manifest_versions
+                .iter()
+                .position(|version| version == served)
+                .context("current manifest is missing from backup")?;
+            reading.check_schedulers(&manifests[index], archived_seq)?;
         }
     }
     let wasi3: Vec<String> = wasi3
@@ -1414,6 +1431,32 @@ async fn execute_in(
     } else {
         checked?
     };
+    let check_kept = async |journal: &Value| -> anyhow::Result<()> {
+        if choice == DeployChoice::Keep {
+            let current = gated
+                .current()
+                .await?
+                .context("--deploy keep needs an existing deploy")?;
+            check_scheduler_sequence(required, current.seq)?;
+            let kept = async {
+                let manifest = gated.runnable_manifest(&current.version).await?;
+                reading.check_schedulers(&manifest, current.seq)?;
+                Ok::<_, anyhow::Error>(manifest)
+            }
+            .await;
+            if begun(journal) && journal["binding"]["in_place"] == true {
+                kept.with_context(|| format!(
+                    "The kept deploy cannot run during {}. Keep nodes stopped. Resume with a build that can run it. To undo, restore the pinned before_restore run with --run {} --in-place --deploy backup using a build that supports that backup",
+                    journal["phase"].as_str().unwrap_or_default(),
+                    journal["before_restore"].as_str().unwrap_or("BEFORE_RESTORE_RUN_ID")
+                ))?;
+            } else {
+                kept?;
+            }
+        }
+        Ok(())
+    };
+    check_kept(&journal).await?;
     if let (Some(floor), Some(note)) = (checked.raise, floor_note(&checked)) {
         eprintln!("WARNING: this restore sets the upgrade floor of {name} to {floor}; {note}.");
     }
@@ -1669,6 +1712,11 @@ async fn execute_in(
             }
             // Once more, while nothing is replaced: the undo backup takes its time.
             plan.check().await?;
+        }
+        // A deploy could have landed before the fence. Check again while
+        // an in-place restore can still be aborted. Check on resume too.
+        check_kept(&journal).await?;
+        if journal["phase"] == "prepare" {
             journal["phase"] = json!(if args.in_place { "clear" } else { "copy" });
             save_journal(target, &fence, &journal).await?;
         }
@@ -1949,10 +1997,8 @@ pub(super) async fn imports_blobs(
         }
     };
     let current = Current::parse(&get("current").await?).context("invalid current")?;
-    let manifest = Manifest::parse(std::str::from_utf8(
-        &get(&format!("{}/manifest", current.version)).await?,
-    )?)
-    .context("invalid manifest")?;
+    let manifest = Manifest::decode(&get(&format!("{}/manifest", current.version)).await?)
+        .map_err(anyhow::Error::msg)?;
     // Reads components of either world, and only compiles to read imports:
     // one instance slot, as the deploy path's throwaway engine (#574).
     let runtime = wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig {

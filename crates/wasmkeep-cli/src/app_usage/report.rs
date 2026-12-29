@@ -80,7 +80,7 @@ fn checkpoints<'a>(records: impl Iterator<Item = &'a Record>) -> BTreeMap<i64, u
 }
 
 impl App {
-    fn warnings(&mut self, app: &str, until: i64, warnings: &mut Vec<String>) {
+    fn warnings(&mut self, app: &str, until: i64, current: bool, warnings: &mut Vec<String>) {
         let all = checkpoints(self.nodes.values().flatten());
         for (node, records) in &mut self.nodes {
             records.sort_by_key(|r| (r.start, r.samples.last().copied(), r.closed));
@@ -88,6 +88,15 @@ impl App {
             for (i, record) in records.iter().enumerate() {
                 if !record.closed {
                     let last = record.samples[record.samples.len() - 1];
+                    // The current run normally has no final sample. Allow
+                    // two sampling intervals, including the delayed PUT,
+                    // without hiding unfinished history or peer gaps.
+                    if current
+                        && i + 1 == records.len()
+                        && (0..=2 * i64::from(record.interval)).contains(&(until - last))
+                    {
+                        continue;
+                    }
                     let end = records.get(i + 1).map_or(until, |r| r.start).max(last);
                     let gap = if last == end {
                         format!("Last sample at {}", stamp(last))
@@ -216,7 +225,12 @@ pub(super) async fn read(
         }
     }
     for (name, app) in &mut apps {
-        app.warnings(name, until, &mut warnings);
+        app.warnings(
+            name,
+            until,
+            (first..after).contains(&at.date_naive()),
+            &mut warnings,
+        );
     }
     if apps.is_empty() {
         warnings.push(format!("No saved usage for {period} UTC"));
