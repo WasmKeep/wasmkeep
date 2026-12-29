@@ -29,38 +29,39 @@ use crate::sealed::file::{self, FileForm, Opening, SealedFile, Span};
 use crate::sealed::{DataKey, ObjectName, SealedError};
 use crate::warn_limit::WarnLimit;
 
+pub(super) mod writing;
+
 type Bytes_ = BoxStream<'static, object_store::Result<Bytes>>;
 
-/// How an app's files stand. Each step takes up what the ones before do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Files {
+/// How an app's files stand: the one answer that reading and writing both go by, so that what a
+/// node writes is what it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stand {
     /// In the clear, and nobody looks at what they begin with.
-    Plain,
-    /// What is written is encrypted; what was there before may be in the clear.
-    Sealed,
-    /// None is in the clear: such a one is refused.
-    Only,
+    InTheClear,
+    /// What is written is encrypted.
+    Encrypted {
+        /// One in the clear is refused.
+        only: bool,
+        /// The lowest data key number that one may be under.
+        oldest: u64,
+        /// The data key number that a new one is sealed under.
+        number: u64,
+    },
 }
 
-/// What reading takes of the app: how its files stand, and its data keys.
+/// What reading and writing take of the app: how its files stand, and its data keys.
 #[wasmtime_wasi::async_trait]
 pub(crate) trait FileKeys: Send + Sync {
-    /// How the files stand, and the lowest data key number that one may be under. It may
-    /// have to be asked of the bucket first.
+    /// How the files stand. It may have to be asked of the bucket first.
     ///
     /// # Errors
-    /// It is not known now, or the node does not serve the app: why.
-    async fn stand(&self) -> Result<(Files, u64), String>;
+    /// It is not known now, or the node does not serve the app: why. Never taken for "in the
+    /// clear": then nothing is read, and nothing is written.
+    async fn stand(&self) -> Result<Stand, String>;
 
     /// The data key of this number.
     async fn key(&self, number: u64) -> Result<Arc<DataKey>, NoKey>;
-
-    /// The data key that a new file is sealed under; `None`: files are written in the clear.
-    /// Asked once for each write, which uses that one to its end.
-    ///
-    /// # Errors
-    /// It is not known now, or the node does not serve the app: why. The file is not written.
-    async fn seals(&self) -> Result<Option<Arc<DataKey>>, String>;
 }
 
 /// Why there is no data key of a number.
@@ -76,8 +77,9 @@ pub(crate) enum NoKey {
 #[derive(Clone, Copy)]
 struct Looks<'a> {
     reading: &'a Reading,
-    files: Files,
+    only: bool,
     oldest: u64,
+    number: u64,
 }
 
 /// Reads the files of one app.
@@ -208,15 +210,26 @@ impl Begun {
 impl Bucket {
     /// How this app's files are read, if somebody has to look at how they begin.
     async fn looks(&self) -> Result<Option<Looks<'_>>, BlobError> {
-        let Some(reading) = self.reading.get() else {
+        let reading = self.reading.get();
+        let reading = reading.ok_or_else(|| {
+            unavailable("nobody said how the app's files are encrypted: this is a fault of ours")
+        })?;
+        let Some(reading) = reading else {
             return Ok(None);
         };
-        let (files, oldest) = reading.keys.stand().await.map_err(unavailable)?;
-        Ok((files >= Files::Sealed).then_some(Looks {
-            reading,
-            files,
-            oldest,
-        }))
+        Ok(match reading.keys.stand().await.map_err(unavailable)? {
+            Stand::InTheClear => None,
+            Stand::Encrypted {
+                only,
+                oldest,
+                number,
+            } => Some(Looks {
+                reading,
+                only,
+                oldest,
+                number,
+            }),
+        })
     }
 
     /// Whether what lies in the bucket are the files, so that a link may lead there.
@@ -235,11 +248,12 @@ impl Bucket {
     ) -> Result<Option<SealedFile>, Failed> {
         let Looks {
             reading,
-            files,
+            only,
             oldest,
+            ..
         } = looks;
         let (header, number) = match file::form(&begun.first)? {
-            FileForm::Plain if files == Files::Only => {
+            FileForm::Plain if only => {
                 return Err(Failed::Not {
                     why: "it is in the clear, and the app takes encrypted files only".into(),
                     again: false,
@@ -319,7 +333,7 @@ impl Bucket {
         if got.meta.size != 0 {
             return None;
         }
-        if looks.files == Files::Only {
+        if looks.only {
             return Some(Err(Failed::Not {
                 why: "it is in the clear, and the app takes encrypted files only".into(),
                 again: false,

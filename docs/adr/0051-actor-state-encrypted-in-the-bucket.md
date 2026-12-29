@@ -1283,7 +1283,8 @@ it seals a run again.
   as sealed refuses it after 30 s of denied reads, and at once at a lease epoch.
   A bucket that does not answer refuses only what is being acquired.
 
-- **Files.** `state seal` refuses an app whose deployed version uses files
+- **Files** stay in the clear, but in an app that is encrypted from its first deploy on
+  ([ADR 0063](0063-files-encrypted-in-the-bucket.md)). `state seal` refuses an app whose deployed version uses files
   unless it is given `--files-stay-plain`, and says what that means.
 - **How far it is** is in the heartbeats: whether a node waits to begin with old history,
   is at it, or looked at the whole of it and found nothing (`pass=waits`, `runs`, `clean`),

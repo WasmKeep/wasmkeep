@@ -534,7 +534,7 @@ where
     }
     // The whole body's size is held from the spool budgets before any of
     // it is read.
-    let spool = match blobs.spool(ns, Some(size)).await {
+    let spool = match blobs.spool(ns, content_type, Some(size)).await {
         Ok(s) => s,
         Err(BlobError::QuotaExceeded) => return over_quota(),
         Err(_) => {

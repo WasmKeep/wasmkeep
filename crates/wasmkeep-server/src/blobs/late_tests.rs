@@ -271,7 +271,8 @@ fn node(store: &Arc<Slow>) -> (tempfile::TempDir, Arc<Blobs>) {
         "e1",
         tmp.path().join("spool"),
         DEFAULT_MAX_FILE,
-    );
+    )
+    .in_the_clear();
     (tmp, Arc::new(blobs))
 }
 

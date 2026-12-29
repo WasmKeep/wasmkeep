@@ -278,7 +278,7 @@ impl Caller {
                     super::MAX_OPEN_WRITES
                 )));
             }
-            let spool = blobs.spool(&self.ns, None).await?;
+            let spool = blobs.spool(&self.ns, &write.content_type, None).await?;
             Ok::<_, BlobError>((write, spool))
         }
         .await;
