@@ -699,11 +699,13 @@ which both SDKs' tests check.
 **How a pattern's tables may change.** Apps go back to an older SDK, and during a rollout an actor can run the new code, then
 the old, then the new again. So a release that changes them follows one of two ways:
 
-- **A column more, with a default, keeps the version.** An SDK that does not know it opens the table, never writes it, and
-  gives new rows the default. So the new code must be right about rows that the old code wrote or changed since. The column
-  goes into `added` in `patterns.json`, and the change needs a test that runs the statements of the release before on the new tables,
-  as [those of the queue of 0.25.0](../conformance/schema/queue-0.25.0.json) are. The queue's `settled_attempt` (0.26) is the first.
-  A new index, or a new table that the old code can do without, is the same case.
+- **A column more, with a default, keeps the version.** An SDK that does not know it opens the table and gives new rows the
+  default. Where its statement is an `INSERT OR REPLACE`, a row that it writes again gets the default too. So the new code
+  must be right about rows that the old code wrote or changed since. The column goes into `added` in `patterns.json`, and the
+  change needs a test that runs the statements of the release before on the new tables, as
+  [those of the queue of 0.25.0](../conformance/schema/queue-0.25.0.json) are. The queue's `settled_attempt` (0.26) is the
+  first. A new index that is not `UNIQUE`, or a new table that the old code can do without, is the same case. The table
+  `wasmkeep_schema` itself gets no column: the SDKs for Go, Python and C fill it by position.
 - **Anything else raises the version:** another type or meaning of a column, one that is gone or renamed, a new table that the old code
   would have to keep up. The init changes the tables and the row in `wasmkeep_schema` in one transaction, and writes the row over an older one.
   Older SDKs then refuse the actor's pattern, so **going back means restoring a backup**: the page on upgrading says so.
@@ -715,8 +717,9 @@ one language. A sharded map, a directory, an aggregation tree and a big room are
 the TypeScript ones wrote ([map](kv-and-queues.md#from-the-typescript-classes-to-the-components),
 [tree](designing-for-hot-actors.md#add-into-an-aggregation-tree),
 [room](designing-for-hot-actors.md#from-typescripts-own-classes)). Not back: TypeScript's pusher refuses
-what the Rust one has written. The other SDKs
-keep no pattern tables of their own.
+what the Rust one has written. Of the other SDKs, those for Go, Python and C
+keep one table, the replies of a [workflow's step handler](workflows.md), in
+the same form and with the same bytes as in Rust.
 
 **The scaling patterns' callers.** The aggregation tree
 ([ADR 0047](adr/0047-aggregation-trees-on-the-directory.md)) and the
