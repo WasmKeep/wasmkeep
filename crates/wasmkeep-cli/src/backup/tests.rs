@@ -3570,7 +3570,7 @@ async fn prune_refuses_running_create_and_collects_abandoned_runs() {
     json_put(
         &f.dest,
         "runs/abandoned/started",
-        &json!({"started_ms":now_ms().unwrap()}),
+        &json!({"started_ms":now_ms().unwrap(),"run":"abandoned"}),
         false,
     )
     .await
@@ -4015,6 +4015,62 @@ async fn prune_leaves_alone_what_is_not_of_an_archive() {
     refused(&f.dest, &other).await;
 }
 
+/// Under `runs/` a folder that no backup began is somebody's own, also where its names could be
+/// those of a run. Prune of either kind leaves it, and what is not of a run's form stops it.
+#[tokio::test]
+async fn prune_removes_no_run_that_no_backup_wrote() {
+    let f = Fixture::new().await;
+    let old = f.create().await;
+    let kept = f.create().await;
+    let theirs = [
+        "runs/team/app/reports/2026",
+        "runs/team/files/reports/2026/00000001",
+        "runs/team/actors/00000001",
+        "runs/other/started",
+        "runs/other/app/reports/2026",
+        "runs/third/complete",
+        "runs/third/verified",
+    ];
+    for path in theirs {
+        put(&f.dest, path, b"the only copy".to_vec(), false)
+            .await
+            .unwrap();
+    }
+    // Another run's start says nothing of this one.
+    let start = read(&f.dest, &format!("runs/{old}/started"), META_MAX).await;
+    put(&f.dest, "runs/copied/started", start.unwrap(), false)
+        .await
+        .unwrap();
+    // `third` is not taken for the newest complete run.
+    prune::execute(&f.dest, "", 1, prune_time()).await.unwrap();
+    prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
+    for path in theirs.iter().chain([&"runs/copied/started"]) {
+        assert!(optional(&f.dest, path).await.unwrap().is_some(), "{path}");
+    }
+    assert!(load(&f.dest, "", &old).await.is_err());
+    verify_now(&f.dest, "", &kept, None).await.unwrap();
+    // A schedule's prune finds no start for some of them, which is no fault of the archive.
+    prune::scheduled(&f.dest, "", 1, &kept).await.unwrap();
+
+    for path in [
+        "runs/team/app/reports/2026/only-copy",
+        "runs/team/app/reports",
+        "runs/team/files/reports/2026",
+        "runs/team/files/reports/2026/first",
+        "runs/team/actors/one",
+        "runs/team/actors/0000001",
+        "runs/team/root/x",
+    ] {
+        put(&f.dest, path, b"x".to_vec(), false).await.unwrap();
+        let before = list_bounded(&f.dest, "").await.unwrap();
+        let e = prune::execute(&f.dest, "", 0, prune_time()).await;
+        let e = format!("{:#}", e.expect_err(path));
+        assert!(e.contains(path) && e.contains("Nothing was removed"), "{e}");
+        assert_eq!(list_bounded(&f.dest, "").await.unwrap(), before);
+        f.dest.delete(&Key::from(path)).await.unwrap();
+    }
+}
+
 /// The first backup of an archive did not end: what it left goes.
 #[tokio::test]
 async fn prune_takes_an_archive_whose_first_backup_did_not_end() {
@@ -4105,7 +4161,8 @@ async fn prune_cannot_enter_between_create_complete_and_latest() {
 async fn prune_exact_age_boundary_preserves_then_collects() {
     let f = Fixture::new().await;
     f.create().await;
-    put(&f.dest, "runs/abandoned/started", b"{}".to_vec(), false)
+    let started = json!({"run":"abandoned"});
+    json_put(&f.dest, "runs/abandoned/started", &started, false)
         .await
         .unwrap();
     let stamp = f
