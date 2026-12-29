@@ -1805,13 +1805,20 @@ async fn a_line_put_back_does_not_hide_that_the_deleted_app_was_encrypted() {
     assert!(refused.to_string().contains("not there"), "{refused}");
 }
 
+/// The release that lets an app begin encrypted, or this build's own once that is a later one: the
+/// floor of a new app begins there, and an older `wasmkeep` is refused.
+fn release() -> floor::Minor {
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    this.max(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE)
+}
+
 /// The app `default/shop` as the `wasmkeep` of the release that lets an app begin encrypted
 /// deploys it, `given` being what it adds.
 async fn deploys(
     store: &Arc<dyn ObjectStore>,
     given: impl FnOnce(wasmkeep_server::apps::AppRef) -> wasmkeep_server::apps::AppRef,
 ) -> Result<(), wasmkeep_server::apps::DeployError> {
-    let release = wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE;
+    let release = release();
     let app = shop(store).that_seals_files().as_version(release);
     let runtime = super::deploy_runtime();
     let wasm = vec![
@@ -1826,7 +1833,7 @@ fn of_the_release(keys: &[SecretsKey]) -> impl FnOnce(&mut ClusterConfig) + use<
     let adjust = seals(keys);
     move |cluster| {
         adjust(cluster);
-        let release = wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE;
+        let release = release();
         cluster.version = Some(format!("{release}.0"));
     }
 }
@@ -1973,7 +1980,7 @@ async fn a_later_deploy_ends_what_the_first_one_left() {
         };
         let store_ = whole(&store);
         let floors = ObjectStoreBucket::new(store_, format!("{PREFIX}/"));
-        let release = wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE;
+        let release = release();
         floor::raise(&floors, &floor::relative_key("default", "shop"), release)
             .await
             .unwrap();
@@ -2070,7 +2077,7 @@ async fn the_new_life_of_an_encrypted_app_begins_with_its_files() {
     deploy(&store).await.unwrap();
     let app = encrypts_state(&store, keys, Use::Sealed).await;
     delete(&store).await.unwrap();
-    let release = wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE;
+    let release = release();
     let again = encrypts(shop(&store).that_seals_files().as_version(release));
     assert!(recreate_when_quiet(&again, Duration::from_millis(500)).await);
     let [begun, ends] = ["sealed files=sealed", "sealed-only files=sealed-only"]

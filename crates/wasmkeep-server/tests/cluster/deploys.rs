@@ -2293,7 +2293,14 @@ mod changes_recorded {
             before,
             "refusal must precede every object creation, rewrite and deletion"
         );
-        assert!(error.contains("wasmkeep-manifest 11"), "{error}");
+        // A build of a later release takes no floor as low as that one.
+        let lowest = wasmkeep_cluster::upgrade::lowest_floor().unwrap();
+        let says = if lowest > minor {
+            "is older than the cluster"
+        } else {
+            "wasmkeep-manifest 11"
+        };
+        assert!(error.contains(says), "{error}");
     }
 
     #[tokio::test]
