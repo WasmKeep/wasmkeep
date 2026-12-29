@@ -11,7 +11,7 @@ said here. New are one cell, one line in another, and that most of it runs side 
 
 - **The published file:** `wasmkeep-0.26.0-x86_64-unknown-linux-gnu.tar.gz`, checked against
   the release's `SHA256SUMS` and its provenance attestation. SHA-256 of the archive
-  `ARCHIVE_OF_0_26_0`, of the `wasmkeep` in it `BINARY_OF_0_26_0`. The guests, `ledgerload`
+  `da87bd3cd7edaef1b8cd75601b7d05e0a5b74684f25a99780a8acfb1f89f7179`, of the `wasmkeep` in it `ecdfb054d3426d94dcd63b15a8695b1ea01774894e174603771e8a672d75b017`. The guests, `ledgerload`
   and the harness are built from the source of the tag.
 - **The version before,** which the nodes of many deaths begin with: the published 0.25.0,
   checked the same way: the archive

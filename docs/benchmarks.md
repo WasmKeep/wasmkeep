@@ -941,6 +941,14 @@ handed out a value twice. Two things they show were not measured again since:
 - **A `batched` class loses more plain writes with a node:** 20 a kill on 0.5.0 and
   14 on 0.6.0, against 2 and 1 in the whole run for `strict` ones.
 
+### Five cells on 0.26.0: all pass
+
+On 2026-12-29, on the same three servers: two hours with 39 kills and an upgrade from 0.25.0 (845,811 acknowledged durable
+writes, none lost, none doubled); two new apps with jobs, files and limits, one of them encrypted, with 12 kills; a node and its
+witness; uploads that hang; and starts, where a stop soon after a start is now complete. After a kill a ledger answered again
+after 16.4 s in the median (17.2 s on 0.25.0) and a room after 18.0 s (20.6 s), on a bucket that was faster this time
+([results](../bench/results/2026-12-29-v0.26.0-kill-test/README.md)).
+
 ### Five cells on 0.25.0: four pass, startup coverage incomplete
 
 On 2026-12-28, the two-hour cell passed with 39 kills and an upgrade from 0.24.0.
