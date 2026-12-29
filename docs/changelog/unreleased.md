@@ -71,6 +71,40 @@
 
 ### Fixed
 
+- **Redis Cluster:** a write that was sent on to another node could run after a later write to the same slot, and
+  win. Such a command now answers `TRYAGAIN` instead.
+
+- **PostgreSQL, MySQL and Redis Sentinel:** work could still go to a server that was no longer the primary, after a
+  failed batch or during a change of primary. The change is now seen before anything is sent.
+
+- A **stalled clean-up of a connection** could turn a confirmed commit, or another complete answer, into a timeout.
+  The answer now stands.
+
+- Calls to databases, message servers and actors that had **run out of time while they waited** could still be sent.
+  The time limit is checked again just before; for a PostgreSQL transaction it includes the wait for a connection.
+
+- NATS, S3, Redis Cluster and PostgreSQL answers with a malformed field are refused instead of read as a default,
+  such as a JetStream message taken for new. A range that S3 refuses inside a file is an error, not an empty file.
+
+- The NATS guide and SDKs called a request without responders **safe to send again**. That holds only if your
+  services never answer a bare 503 themselves ([details](../connect-nats.md)).
+
+- **[Channels](../concepts.md#channels-several-actors-over-one-socket):** a message could arrive before its channel was open; a message sent while the actor
+  moved could end the subscription for good; credit could stay unsent; and the notice before a node stops could be
+  shorter than announced. A message over 1 MiB is now refused to the actor that sends it, and the other channels of
+  the socket stay open.
+
+- Two channel paths with a rate limit on the same header made its value count as sent twice, and the socket was
+  refused.
+
+- A node with several apps started with more `min-resident` places promised than its open-file limit allows. It now
+  says so and does not start.
+
+- With few connection places left, a port that nobody used could hold the last one, and another port took no
+  connection.
+
+- A call in a batch that was given up kept its part of the size limit, so another call could fail as too large.
+
 - **An alarm of a `peer-held` class could stay undelivered after an accepted loss.** An alarm that came due
   just as an event moved or cleared it had its old index entry removed while that event was on the witness
   alone. If owner and witness were then both lost and the loss accepted, the state that came back still had
