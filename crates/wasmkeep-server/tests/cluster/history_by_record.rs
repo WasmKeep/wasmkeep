@@ -1297,6 +1297,41 @@ async fn a_restored_app_opens_without_an_anchor() {
     follow.abort();
 }
 
+/// A node that read the gate as shut a moment ago takes an actor that a restore of the whole
+/// app put back since. What landed late of the history from before goes on from that same
+/// head: the record says that it is not of the history, and the node asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_read_as_shut_is_read_again_for_a_stamp_that_only_an_open_one_leaves() {
+    use object_store::ObjectStoreExt as _;
+    let mut below = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    below.minor -= 1;
+    let mut order = Order::new(below).await;
+    let shared = Arc::clone(&order.shared);
+    let first = order.node("a").await;
+    settle().await;
+    let r = send(first.addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    released_by(&shared, first).await;
+
+    let node = order.node("b").await;
+    settle().await;
+    let r = send(node.addr, "POST", "/actor/t/other/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // It has just read "shut". The app is finalized, and restored.
+    finalize_at(&shared, new_minor()).await;
+    let (head, _, _) = stamped(&shared).await;
+    let mut restored = record(&shared).await.unwrap();
+    restored.generation = 7;
+    restored.recorded.as_mut().unwrap().set_at = 7;
+    let owner = StorePath::from("state/default/default/owners/t/x");
+    shared.put(&owner, restored.encode().into()).await.unwrap();
+    let late = late_upload_on(&shared, 4, head).await;
+    assert_eq!(plan_restore(&listed(&shared).await).unwrap().head(), late);
+
+    let r = poll_get(node.addr, PATH).await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+}
+
 /// `backup restore --in-place` of default/shop, by the version of these tests' nodes.
 async fn restore_in_place(run: &str, archive: &Arc<dyn ObjectStore>, live: &Arc<dyn ObjectStore>) {
     use clap::Parser;

@@ -142,6 +142,12 @@ its upgrade floor is at this release **and** every live node of it has said that
 all of it is the released behaviour. To wait until each node has said so keeps every actor reachable, since a node that
 writes no head serves no record that has one; what was told does not depend on it (the model, below).
 
+A node uses what it read of the gate for 10 s. A hold in that time could take "shut" for an answer after the gate opened,
+and go on from what a restore, an accepted loss or an anchor has just left out. So before it restores, a hold reads the
+gate again if it knows it as shut and its record can be of an open one: it has `in-bucket` or `loss-accepted`, or its stamp
+is of a later hold than its head. Without an answer the event is not run. While an app is not finalized at this release that
+is one read of its upgrade floor, at a wake after a hold that wrote nothing.
+
 **7. Every app has the recorded head.** A new app is born with it. A restored app gets it before its state is
 exposed, and a run says in its format that it needs it, so an older `backup restore` refuses the run. An older app is
 switched while it runs: the floor is raised and confirmed, the setting is published, every live node drains the holds

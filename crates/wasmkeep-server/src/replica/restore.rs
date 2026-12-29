@@ -1286,7 +1286,11 @@ impl Replica {
         let (floor, key) = lease.floor();
         // Asked once for the hold: its tail's resolution, its restore and whether it must be
         // anchored before it tells anything go by one answer.
-        let mut by_record = match cluster.history_by_record().await {
+        let read = match lease.may_be_of_an_open_gate() {
+            true => cluster.history_by_record_now().await,
+            false => cluster.history_by_record().await,
+        };
+        let mut by_record = match read {
             Ok(open) => {
                 if open {
                     lease.goes_by_record();

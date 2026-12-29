@@ -24,13 +24,19 @@ impl HistoryGate {
     /// The answer once a read was tried. The one before stays while there is no newer, but
     /// an "open" only for `horizon`, in which a node counts as live after its last
     /// heartbeat: past it, one that this node never saw may be up and not go by the record.
-    fn answer(&self, horizon: Duration) -> Result<bool, String> {
+    /// And a "shut" only if it was asked for `after` that, if a time is given.
+    fn answer(
+        &self,
+        horizon: Duration,
+        after: Option<tokio::time::Instant>,
+    ) -> Result<bool, String> {
         let why = |failed: &Option<(_, String)>| match failed {
             Some((_, why)) => why.clone(),
             None => "no answer".into(),
         };
         match self.read {
             Some((at, true)) if at.elapsed() > horizon => Err(why(&self.failed)),
+            Some((at, false)) if after.is_some_and(|after| at < after) => Err(why(&self.failed)),
             Some((_, open)) => Ok(open),
             None => Err(why(&self.failed)),
         }
@@ -52,6 +58,20 @@ impl Cluster {
     /// # Errors
     /// There is no answer now, and none from before that still counts.
     pub(crate) async fn history_by_record(&self) -> Result<bool, String> {
+        self.history_gate_asked(false).await
+    }
+
+    /// [`Self::history_by_record`], for a hold whose record may have been written with the
+    /// gate open: an answer "shut" from before this question says nothing of that record,
+    /// and is not used, nor kept while there is no newer.
+    ///
+    /// # Errors
+    /// As there; and if the last answer was "shut" and there is none now.
+    pub(crate) async fn history_by_record_now(&self) -> Result<bool, String> {
+        self.history_gate_asked(true).await
+    }
+
+    async fn history_gate_asked(&self, now: bool) -> Result<bool, String> {
         let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
         let can = self.own_minor.as_ref().is_ok_and(|this| *this >= release);
         if !can || !self.owners.recorded_head() {
@@ -61,6 +81,7 @@ impl Cluster {
         let mut gate = self.history_gate.lock().await;
         if let Some((at, open)) = gate.read
             && at.elapsed() < TTL
+            && (open || !now || at >= asked)
         {
             return Ok(open);
         }
@@ -78,7 +99,8 @@ impl Cluster {
                 Err(why) => gate.failed = Some((tokio::time::Instant::now(), why)),
             }
         }
-        gate.answer(Duration::from_millis(self.heartbeat_horizon_ms))
+        let after = now.then_some(asked);
+        gate.answer(Duration::from_millis(self.heartbeat_horizon_ms), after)
     }
 
     async fn read_history_gate(&self) -> Result<bool, String> {
@@ -117,16 +139,20 @@ mod tests {
     async fn an_open_gate_that_cannot_be_read_again_is_no_answer_after_a_while() {
         let horizon = Duration::from_secs(35);
         let mut gate = HistoryGate::default();
-        assert!(gate.answer(horizon).is_err(), "never read");
+        assert!(gate.answer(horizon, None).is_err(), "never read");
         let at = tokio::time::Instant::now();
         gate.read = Some((at, true));
-        assert_eq!(gate.answer(horizon), Ok(true));
+        assert_eq!(gate.answer(horizon, None), Ok(true));
         tokio::time::advance(horizon).await;
         gate.failed = Some((tokio::time::Instant::now(), "listing the nodes".into()));
-        assert_eq!(gate.answer(horizon), Ok(true), "the last moment");
+        assert_eq!(gate.answer(horizon, None), Ok(true), "the last moment");
         tokio::time::advance(Duration::from_millis(1)).await;
-        assert_eq!(gate.answer(horizon), Err("listing the nodes".into()));
+        assert_eq!(gate.answer(horizon, None), Err("listing the nodes".into()));
         gate.read = Some((at, false));
-        assert_eq!(gate.answer(horizon), Ok(false));
+        assert_eq!(gate.answer(horizon, None), Ok(false));
+        // For a record that may be of an open gate, not one from before the question.
+        assert_eq!(gate.answer(horizon, Some(at)), Ok(false));
+        let after = Some(at + Duration::from_millis(1));
+        assert_eq!(gate.answer(horizon, after), Err("listing the nodes".into()));
     }
 }

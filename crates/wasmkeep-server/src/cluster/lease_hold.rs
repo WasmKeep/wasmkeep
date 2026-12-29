@@ -2909,6 +2909,14 @@ impl LeaseView {
         hold_cell::goes_by_record(&self.cell, self.epoch);
     }
 
+    /// Whether the record that it acquired may be of an open gate
+    /// ([`HoldHead::may_be_of_an_open_gate`](hold_cell::HoldHead::may_be_of_an_open_gate)).
+    pub(crate) fn may_be_of_an_open_gate(&self) -> bool {
+        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        cell.as_ref()
+            .is_some_and(|hold| hold.head.may_be_of_an_open_gate())
+    }
+
     /// Whether it found that the app does.
     pub(crate) fn by_record(&self) -> bool {
         let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());

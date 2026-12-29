@@ -295,6 +295,25 @@ impl HoldHead {
             && (own || self.peers.tail_resolved || passes_on())
     }
 
+    /// Whether whoever wrote the record it acquired may have gone by it, with the gate open
+    /// (ADR 0068, section 6), by what it says: how far a lost witness's history was in the
+    /// bucket, an accepted loss, or a stamp of a hold that did not write the head it names,
+    /// as an anchor is, and what a restore of the whole app leaves. A node that has read the
+    /// gate as shut before that reads it again: it would go on from what is left out.
+    ///
+    /// A hold that only read leaves such a stamp with the gate shut too. The next one then
+    /// asks once for nothing.
+    pub fn may_be_of_an_open_gate(&self) -> bool {
+        self.loss_accepted.is_some()
+            || self.inherited.is_some_and(|found| {
+                let of = match found.head {
+                    Position::Known { generation, .. } => generation,
+                    Position::Empty | Position::Unknown => 0,
+                };
+                found.in_bucket.is_some() || found.set_at > of
+            })
+    }
+
     /// What the hold's release says beside a head at `at` of what the bucket has
     /// ([`Requirement::in_bucket`](crate::local_heads::Requirement::in_bucket)): nothing if
     /// that is `at` itself, or in an app that does not go by its records.
@@ -830,6 +849,33 @@ mod tests {
             txid,
             checksum: txid * 7,
         }
+    }
+
+    /// ADR 0068, section 6: whose record makes a node read a gate again that it knows as shut.
+    #[test]
+    fn a_record_of_an_open_gate_is_told_by_its_stamp_and_its_lines() {
+        use crate::local_heads::Requirement;
+        use crate::recorded_head::Completeness;
+        let of = |found: Option<Requirement>, loss_accepted| {
+            let head = HoldHead {
+                inherited: found,
+                loss_accepted,
+                ..HoldHead::default()
+            };
+            head.may_be_of_an_open_gate()
+        };
+        let wrote = Requirement {
+            head: at(1),
+            set_at: 3,
+            completeness: Completeness::Complete,
+            in_bucket: None,
+        };
+        assert!(!of(None, None));
+        assert!(!of(Some(wrote), None), "its last hold wrote its head");
+        assert!(of(Some(Requirement { set_at: 4, ..wrote }), None));
+        let in_bucket = Some(at(1));
+        assert!(of(Some(Requirement { in_bucket, ..wrote }), None));
+        assert!(of(Some(wrote), Some(3)));
     }
 
     /// ADR 0046, rule 5: "drained" lasts only until the next write is
