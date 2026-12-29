@@ -582,6 +582,9 @@ history and needs no app credentials.
 a run there, or with an object under `runs/` or `data/` that no backup writes,
 prune names what it found, and removes and writes nothing. So do not put one
 archive into a folder `data` or `runs` of another.
+A folder under `runs/` whose names could be those of a run goes only if its
+`started` or `complete` names that run, as a backup writes them. Prune says which
+other folders it leaves alone.
 
 The retention rule keeps the newest N complete runs by run ID (UTC start time,
 with the random suffix breaking ties). It also always keeps `latest`, complete

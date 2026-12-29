@@ -92,6 +92,11 @@
   something else in `data/` or `runs/` ([details](../deploy/backup-and-restore.md#prune-an-online-archive)).
   0.25 and older do this: check the prefix before you prune with one.
 
+- `backup prune` took any folder under `runs/` of an archive for a backup that did not end, and removed
+  it, so **what somebody else had put there was lost**. It now removes a run only if its `started` or
+  `complete` names it, as a backup writes them, and says what it leaves alone. A name that no backup
+  writes stops it, and nothing is removed.
+
 - A backup of an **encrypted app whose data keys could not be read** was made without them if the app
   had encrypted files and no actors, so its files could not be opened. No backup is made now.
   Give the credentials that read `formats/<tenant>/<app>/state-keys/`.
