@@ -1,4 +1,4 @@
-//! Scheduled report target. Production scheduler enablement is still pending.
+//! The target of a scheduled job: one report for each run (docs/scheduled-jobs.md).
 #![forbid(unsafe_code)]
 use wasmkeep_sdk::http::{self, Guest, IncomingRequest, Method, ResponseOutparam};
 use wasmkeep_sdk::{Actor, Caller, SqlError, SqlErrorKind, Value, actors, caller, params, storage};

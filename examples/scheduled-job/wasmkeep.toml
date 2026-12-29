@@ -1,4 +1,4 @@
-# Prepared example: this build still refuses production job deployment.
+# Needs an app whose upgrade floor is 0.26: docs/scheduled-jobs.md.
 [app]
 tenant = "acme"
 name = "scheduled-demo"
