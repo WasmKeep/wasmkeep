@@ -2324,8 +2324,10 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     };
 
     let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+    // The app's floor is this build's version, also once that is a later one.
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
     let operator = Operator::new(whole(&store), PREFIX, "default", "shop")
-        .with_built(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE)
+        .with_built(this.max(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE))
         .beside_this_version()
         .with_pace(
             super::node_lease(),

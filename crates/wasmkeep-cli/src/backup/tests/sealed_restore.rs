@@ -665,7 +665,7 @@ async fn the_end_of_the_files_beside_a_restore_stops_it() {
         began.await.unwrap();
         let target = moves_beside(&app, &live, to).await;
         let mut args = app.args(&app.run, true);
-        args.writer = Some(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE);
+        args.writer = Some(seals().max(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE));
         let restored = app.restore(&args, &target).await;
         assert_eq!(keys.current().await.unwrap(), Some(to));
         if !stops {
