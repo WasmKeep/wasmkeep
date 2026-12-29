@@ -275,11 +275,13 @@ def drive(old, store):
     if old.new:
         code, text = old.run('backup', 'verify', *archive, *keys, binary=old.new)
         check('the new CLI reads the released run and its digests', code == 0, text)
-        # The known files have their own keys. None belongs to the app the
-        # release just made. Their digests alone cannot tell that.
+        # The known files have their own keys, none of them this app's. Its files are
+        # not encrypted, so to it they are files in the clear that begin as an encrypted
+        # one does (ADR 0063: by how the app stands, not by what a file looks like).
         code, text = old.run('backup', 'verify', *archive, *keys, '--deep', binary=old.new)
-        check('the new CLI names a file that the keys of the released run cannot open',
-              code == 1 and any(rel in text for rel in files), text)
+        check('the new CLI takes files that only look encrypted as they are, each by its digest',
+              code == 0 and f'content of {len(files)} files checked' in text
+              and 'Opened 0 sealed files' in text, text)
     old.stop()
     for rel in files:
         store.delete(old.at(f'state/{APP}/blobs/{epoch}/{rel}'))
