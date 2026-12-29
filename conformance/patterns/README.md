@@ -75,3 +75,11 @@ vectors of its routes, the directory's point vectors and the client
 errors. The node classes
 are Rust or TypeScript only ([languages](../../docs/languages.md)); the
 files marked "nodes only" are theirs.
+
+## The key-value store, the queue and workflows
+
+[`helpers-0.25.0.txt`](helpers-0.25.0.txt) has what their clients send and what their classes answer, as 0.25.0 does it and every
+SDK since 0.15 did. The same promise holds: `v1` stands for these bytes ([ADR 0066](../../docs/adr/0066-what-two-sdk-releases-share.md)).
+One difference to the rules above: some SDK, and mostly each of them, refuses bytes after the fields it knows, so nothing is ever added
+to a message. The status of a workflow is the exception: every SDK ignores what follows its positions. It refuses a state that it does not know.
+[`helpers-0.27.0.txt`](helpers-0.27.0.txt) has what 0.27 added: two paths of the queue, and what a class answers to a path that it does not know.

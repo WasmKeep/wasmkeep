@@ -499,6 +499,10 @@ struct DeadLetter {
     ulong failedAt;
     /// Why: attempts exhausted, or the last delivery error.
     const(char)[] reason;
+    /// The body does not fit in a call, and message.body is empty in its
+    /// place: do not send that one again. The queue has it still, and its own
+    /// class reads it.
+    bool bodyOmitted;
 }
 
 private bool readMessage(ref Reader r, ref QueueMessage m) {
@@ -563,24 +567,36 @@ void encodeBodies(K)(ref Writer w, const(K)[] bodies) => encodeKeys(w, bodies);
 
 bool decodeBodies(const(ubyte)[] buf, Alloc alloc, out const(ubyte)[][] bodies) => decodeKeys(buf, alloc, bodies);
 
-void encodeDead(ref Writer w, const(DeadLetter)[] dead) {
+/// The dead letters of a listing, or of a page, which also says of each
+/// whether its body was left out.
+void encodeDead(ref Writer w, const(DeadLetter)[] dead, bool page = false) {
     w.u64(dead.length);
     foreach (ref d; dead) {
         writeMessage(w, d.message);
         w.u64(d.failedAt).bytes(d.reason);
+        if (page) w.u64(d.bodyOmitted);
     }
 }
 
-private bool readDead(ref Reader r, ref DeadLetter d) {
+private bool readDead(bool page)(ref Reader r, ref DeadLetter d) {
     const(ubyte)[] reason;
     // Rust's `String::from_utf8`: invalid UTF-8 is malformed.
     if (!readMessage(r, d.message) || !r.u64(d.failedAt) || !r.bytes(reason) || !utf8Valid(reason)) return false;
     d.reason = cast(const(char)[]) reason;
+    static if (page) {
+        ulong omitted;
+        if (!r.u64(omitted) || omitted > 1) return false;
+        d.bodyOmitted = omitted == 1;
+    } else {
+        // The listing of before has no place for it but the reason.
+        enum leftOut = "too large: ";
+        d.bodyOmitted = d.message.body.length == 0 && d.reason.length >= leftOut.length && d.reason[0 .. leftOut.length] == leftOut;
+    }
     return true;
 }
 
-bool decodeDead(const(ubyte)[] buf, Alloc alloc, out DeadLetter[] dead) =>
-    items!(DeadLetter, readDead)(buf, 40, alloc, dead);
+bool decodeDead(const(ubyte)[] buf, Alloc alloc, out DeadLetter[] dead, bool page = false) => page
+    ? items!(DeadLetter, readDead!true)(buf, 48, alloc, dead) : items!(DeadLetter, readDead!false)(buf, 40, alloc, dead);
 
 // ---------------------------------------------------------------- workflow
 

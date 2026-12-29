@@ -67,9 +67,13 @@ use std::fmt;
 
 #[cfg(feature = "actor")]
 use crate::http::{self, IncomingRequest, Method, ResponseOutparam};
+#[cfg(test)]
+use crate::kv::test_store::{self as alarms, self as storage, now_ms};
 use crate::wire::{self, Reader, Writer};
 #[cfg(feature = "actor")]
-use crate::{SqlError, Value, alarms, now_ms, params, storage};
+use crate::{SqlError, Value, params};
+#[cfg(all(feature = "actor", not(test)))]
+use crate::{alarms, now_ms, storage};
 
 #[cfg(feature = "actor")]
 pub mod steps;
@@ -984,18 +988,61 @@ pub mod store {
     #[cfg(test)]
     mod history_tests;
     #[cfg(test)]
-    use history_tests::query;
+    mod values_tests;
+    #[cfg(test)]
+    use history_tests::{own_name, query, random};
     #[cfg(not(test))]
-    use storage::query;
+    use {crate::wasi::random::random::get_random_bytes as random, storage::query};
+
+    #[cfg(not(test))]
+    fn own_name() -> String {
+        crate::actors::self_address().name
+    }
 
     /// Creates the tables. Call it from `on_init`. Fails when they are in
-    /// a form this SDK does not read (`wasmkeep_schema`).
+    /// a form this SDK does not read (`wasmkeep_schema`), and when the
+    /// instance's values are another SDK's: a class that moves to another
+    /// language takes no running instances with it.
     pub fn init() -> Result<(), SqlError> {
         crate::schema::ensure_sql(&PATTERN)?;
         for t in PATTERN.tables {
             storage::exec(t.ddl, &[])?;
         }
-        Ok(())
+        readable()
+    }
+
+    fn internal(message: String) -> SqlError {
+        SqlError {
+            kind: crate::SqlErrorKind::Internal,
+            message,
+        }
+    }
+
+    /// Fails when the instance's values are another SDK's.
+    fn readable() -> Result<(), SqlError> {
+        crate::schema::workflow_values(&mut crate::schema::Host).map_err(internal)
+    }
+
+    /// Stores the instance, with whose values it has, in one durable write.
+    fn create(input: Vec<u8>, now: u64) -> Result<(), SqlError> {
+        let run_id = wire::hex(&random(16));
+        storage::exec("BEGIN", &[])?;
+        let stored = (|| {
+            // The alarm is a row of this database: it goes with them.
+            alarms::set_alarm(now);
+            crate::schema::mark_workflow_values(&mut crate::schema::Host).map_err(internal)?;
+            storage::exec(
+                "INSERT INTO wasmkeep_wf (id, status, run_id, input, created_at, updated_at) \
+                 VALUES (1, 'running', ?, ?, ?, ?)",
+                &params![run_id, input, as_i64(now), as_i64(now)],
+            )?;
+            storage::exec_durable("COMMIT", &[]).map(drop)
+        })();
+        if stored.is_err() {
+            // A failed COMMIT may leave a transaction open.
+            let _ = storage::exec("ROLLBACK", &[]);
+        }
+        stored
     }
 
     struct Instance {
@@ -1254,6 +1301,11 @@ pub mod store {
             storage::delete_self();
             return Ok(Ok(()));
         };
+        if let Err(e) = readable() {
+            // Only another build can go on with it: look again now and then.
+            alarms::set_alarm(now.saturating_add(config.backoff_max_ms));
+            return Err(e);
+        }
         if instance.status.is_finished() {
             let until = instance
                 .finished_at
@@ -1289,7 +1341,7 @@ pub mod store {
         // The watchdog: from here on, an alarm is always set.
         alarms::set_alarm(now.saturating_add(config.delay(unfinished + 1)));
         let mut run = Run {
-            id: crate::actors::self_address().name,
+            id: own_name(),
             run_id: instance.run_id.clone(),
             config: config.clone(),
             started_ms: now,
@@ -1362,8 +1414,23 @@ pub mod store {
         out: ResponseOutparam,
         allow: impl Fn(&str) -> bool,
     ) {
-        let (status, body) = match wire::caller(&request) {
-            Some(caller) if allow(&caller) => match serve(config, &request) {
+        let (status, body) = answer(config, &wire::Asked::of(&request), allow);
+        let content_type = if status == 200 {
+            "application/octet-stream"
+        } else {
+            "text/plain"
+        };
+        http::respond(out, status, content_type, &body);
+    }
+
+    /// What [`handle_allowing`] answers.
+    pub(crate) fn answer(
+        config: &Config,
+        asked: &wire::Asked,
+        allow: impl Fn(&str) -> bool,
+    ) -> (u16, Vec<u8>) {
+        let (status, body) = match &asked.caller {
+            Some(caller) if allow(caller) => match serve(config, asked) {
                 Ok(answer) => answer,
                 Err(e) => (500, format!("{}\n", e.message).into_bytes()),
             },
@@ -1374,31 +1441,28 @@ pub mod store {
         if status != 200 && matches!(load(), Ok(None)) {
             storage::delete_self();
         }
-        let content_type = if status == 200 {
-            "application/octet-stream"
-        } else {
-            "text/plain"
-        };
-        http::respond(out, status, content_type, &body);
+        (status, body)
     }
 
     fn unknown() -> (u16, Vec<u8>) {
-        // `handle_allowing` deletes the empty actor this call created.
+        // `answer` deletes the empty actor this call created.
         (404, b"no such workflow instance\n".to_vec())
     }
 
-    fn serve(config: &Config, request: &IncomingRequest) -> Result<(u16, Vec<u8>), SqlError> {
-        let path = request.path_with_query().unwrap_or_default();
+    fn serve(config: &Config, asked: &wire::Asked) -> Result<(u16, Vec<u8>), SqlError> {
+        let path = asked.path.as_str();
+        let method = &asked.method;
         let Some(rest) = path.strip_prefix(PREFIX) else {
-            return Ok((404, b"not a workflow path\n".to_vec()));
+            return Ok(wire::no_route("workflow", &http::method_name(method), path));
         };
+        readable()?;
         let route = rest.split('?').next().unwrap_or_default();
         let now = now_ms();
-        Ok(match (request.method(), route) {
+        Ok(match (method, route) {
             (Method::Post, "/start") => {
                 match load()? {
                     None => {
-                        let input = match http::read_body_or_why(request, MAX_INPUT) {
+                        let input = match (asked.body)(MAX_INPUT) {
                             Ok(input) => input,
                             Err(http::NoBody::TooLarge) => {
                                 return Ok((413, b"workflow input too large\n".to_vec()));
@@ -1407,15 +1471,7 @@ pub mod store {
                                 return Ok((400, b"unreadable input\n".to_vec()));
                             }
                         };
-                        // The alarm first: it is a row of this database, so
-                        // the durable write below carries it too.
-                        alarms::set_alarm(now);
-                        let run_id = wire::hex(&crate::wasi::random::random::get_random_bytes(16));
-                        storage::exec_durable(
-                            "INSERT INTO wasmkeep_wf (id, status, run_id, input, created_at, updated_at) \
-                             VALUES (1, 'running', ?, ?, ?, ?)",
-                            &params![run_id, input, as_i64(now), as_i64(now)],
-                        )?;
+                        create(input, now)?;
                     }
                     // A start retried after a lost answer finds the
                     // instance; if the alarm did not survive, arm it again.
@@ -1441,7 +1497,7 @@ pub mod store {
                 if !valid_event_name(&name) {
                     return Ok((400, format!("{INVALID_EVENT_NAME}\n").into_bytes()));
                 }
-                let Some(payload) = http::read_body(request, MAX_BODY) else {
+                let Some(payload) = asked.body(MAX_BODY) else {
                     return Ok((400, b"unreadable payload\n".to_vec()));
                 };
                 match load()? {
@@ -1471,11 +1527,13 @@ pub mod store {
                     (200, encode_status(&status(&instance)?))
                 }
             },
-            _ => (404, b"not a workflow path\n".to_vec()),
+            _ => wire::no_route("workflow", &http::method_name(method), path),
         })
     }
 }
 
+#[cfg(test)]
+mod wire_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

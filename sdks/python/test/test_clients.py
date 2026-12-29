@@ -4,6 +4,7 @@ statuses and failed calls, as the Rust clients do."""
 
 import time
 import unittest
+from pathlib import Path
 
 import host_stub  # noqa: F401 - before wasmkeep
 from host_stub import Response, fail
@@ -398,6 +399,48 @@ class QueueClient(unittest.TestCase):
         )
         host(lambda a, r: ok(encode_counts([1, 2, 3])))
         self.assertQueueError(q.stats, "refused", status=200)
+
+    def test_a_page_of_dead_letters_and_their_deletion(self):
+        path = Path(__file__).parents[3] / "conformance/patterns/helpers-0.27.0.txt"
+        lines = [line.split("|") for line in path.read_text().splitlines() if "|queue." in line]
+        q = queue.Client("queue/jobs")
+
+        def said(dead):
+            m = lambda d: f"{d.message.id}/{d.message.attempt}@{d.message.enqueued_at}:{d.message.body.hex()}"  # noqa: E731
+            return " ".join(f"{m(d)}{'omitted' * d.body_omitted} {d.failed_at} {d.reason}" for d in dead)
+
+        def delete():
+            return " ".join(str(int(f)) for f in q.delete_dead_letters([2, 9, 4]))
+
+        cases = {
+            "queue.dead": lambda: said(q.dead_letters(100)),
+            "queue.dead-page": lambda: said(q.dead_letters_after(9, 2, 100)),
+            "queue.dead-delete": delete,
+        }
+        for kind, case, *v in lines:
+            with self.subTest(kind=kind, case=case, v=v):
+                call = cases[case]
+                answer = Response(503, b"") if kind == "request" else Response(int(v[0]), bytes.fromhex(v[1]))
+                calls = host(lambda a, r: answer)  # noqa: B023
+                if kind == "answer":
+                    self.assertEqual(call(), v[2])
+                    continue
+                with self.assertRaises(queue.QueueError) as raised:
+                    call()
+                if kind == "error":
+                    self.assertEqual([raised.exception.kind, str(raised.exception)], v[2:])
+                elif kind == "other":
+                    self.assertEqual(raised.exception.kind, "refused")
+                    self.assertNotIn("0.27", str(raised.exception))
+                else:
+                    method, path_, body = calls[0][1], calls[0][2], calls[0][-1]
+                    self.assertEqual([f"{method} {path_}", "", bytes(body).hex()], v)
+        self.assertEqual(len(lines), 35)
+        # A page of none would look like the end: the queue is not asked.
+        calls = host(lambda a, r: ok(b""))
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            q.dead_letters_after(0, 0, 0)
+        self.assertEqual(calls, [])
 
 
 class FakeRequest:

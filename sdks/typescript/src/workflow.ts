@@ -41,7 +41,7 @@ import { actors } from "./actors";
 import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
 import { storage } from "./storage";
 import * as wkStorage from "wasmkeep:actor/storage@0.2.0";
-import { ensure, fromStorage } from "./schema";
+import { ensure, fromStorage, markWorkflowValues, workflowValues } from "./schema";
 import { WORKFLOW } from "./forms";
 import { hex, header, toBytes } from "./wire";
 import {
@@ -561,6 +561,13 @@ function runOnce(config: Settings, workflow: Workflow): void {
     storage.deleteSelf();
     return;
   }
+  try {
+    readable();
+  } catch (e) {
+    // Only another build can go on with it: look again now and then.
+    alarms.set(t + config.backoffMaxMs);
+    throw e;
+  }
   if (isFinished(instance.status)) {
     const until = (instance.finishedAt ?? t) + config.retentionMs;
     if (t >= until) {
@@ -631,9 +638,55 @@ export function onAlarm(config: Config, workflow: Workflow): void {
   }
 }
 
+/** Fails when the instance's values are another SDK's. */
+function readable(): void {
+  workflowValues(fromStorage(wkStorage));
+}
+
+/** Stores the instance, with whose values it has, in one durable write. */
+function create(input: Uint8Array, t: number): void {
+  const runId = hex(crypto_random(16));
+  storage.exec("BEGIN");
+  try {
+    // The alarm is a row of this database: it goes with them.
+    alarms.set(t);
+    markWorkflowValues(fromStorage(wkStorage));
+    storage.exec(
+      "INSERT INTO wasmkeep_wf (id, status, run_id, input, created_at, updated_at) VALUES (1, 'running', ?, ?, ?, ?)",
+      runId,
+      input,
+      t,
+      t,
+    );
+    storage.execDurable("COMMIT");
+  } catch (e) {
+    try {
+      storage.exec("ROLLBACK");
+    } catch {
+      // A failed COMMIT may have ended the transaction.
+    }
+    throw e;
+  }
+}
+
+/** The answer to a request that the class has no route for. Under its own
+ * prefix, in any version, it comes from a caller with a later SDK: 501, and
+ * never 404, which says that there is no such instance (docs/adr/0066). */
+function noRoute(method: string, full: string): ActorResponse {
+  const path = full.split("?")[0];
+  if (!path.startsWith("/wasmkeep-workflow/")) return { status: 404, body: "not a workflow path\n" };
+  return {
+    status: 501,
+    body:
+      `this workflow is built with an SDK that does not know ${method} ${path}: ` +
+      "build its class again with the SDK of its caller, or a later one\n",
+  };
+}
+
 function serve(config: Settings, req: ActorRequest): ActorResponse {
   const path = req.path;
-  if (!path.startsWith(PREFIX)) return { status: 404, body: "not a workflow path\n" };
+  if (!path.startsWith(PREFIX)) return noRoute(req.method, path);
+  readable();
   const rest = path.slice(PREFIX.length);
   const route = rest.split("?")[0];
   const t = now();
@@ -647,17 +700,7 @@ function serve(config: Settings, req: ActorRequest): ActorResponse {
     if (!existing) {
       const input = req.bytes(MAX_INPUT);
       if (!input || input.length > MAX_INPUT) return { status: 413, body: "workflow input too large\n" };
-      // The alarm first: it is a row of this database, so the durable
-      // write below carries it too.
-      alarms.set(t);
-      const runId = hex(crypto_random(16));
-      storage.execDurable(
-        "INSERT INTO wasmkeep_wf (id, status, run_id, input, created_at, updated_at) VALUES (1, 'running', ?, ?, ?, ?)",
-        runId,
-        input,
-        t,
-        t,
-      );
+      create(input, t);
     } else if (!isFinished(existing.status) && alarms.get() === undefined) {
       alarms.set(t);
     }
@@ -693,7 +736,7 @@ function serve(config: Settings, req: ActorRequest): ActorResponse {
     }
     return ok(encodeStatus(statusOf(load() ?? i)));
   }
-  return { status: 404, body: "not a workflow path\n" };
+  return noRoute(req.method, path);
 }
 
 /** Serves the client's protocol: call it from `fetch` for paths under
@@ -723,10 +766,14 @@ export function handle(config: Config, req: ActorRequest): ActorResponse {
 }
 
 /** Creates the tables: call it from `init`. Throws when they are in a
- * form this SDK does not read (`wasmkeep_schema`). */
+ * form this SDK does not read (`wasmkeep_schema`), and when the instance's
+ * values are another SDK's: a class that moves to another language takes no
+ * running instances with it. */
 export function init(): void {
-  ensure(fromStorage(wkStorage), WORKFLOW);
+  const db = fromStorage(wkStorage);
+  ensure(db, WORKFLOW);
   for (const t of WORKFLOW.tables) storage.exec(t.ddl);
+  workflowValues(db);
 }
 
 /** A workflow class: the whole actor definition, from the workflow

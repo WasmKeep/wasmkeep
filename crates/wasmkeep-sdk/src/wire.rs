@@ -159,9 +159,31 @@ pub(crate) fn outcome_unknown(headers: &[(String, String)]) -> bool {
 
 /// Queue and KV mutation rejections before execution, after `known`
 /// filtered host failures of unknown outcome. Unmarked 503 means busy
-/// or held. In particular, a storage error (500) can follow a commit.
+/// or held, 501 a class that does not know the operation ([`no_route`]).
+/// In particular, a storage error (500) can follow a commit.
 pub(crate) fn rejected(status: u16) -> bool {
-    matches!(status, 400 | 403 | 404 | 405 | 413 | 503)
+    matches!(status, 400 | 403 | 404 | 405 | 413 | 501 | 503)
+}
+
+/// What a class answers to a request that it has no route for. Under its own
+/// prefix (`/wasmkeep-queue/`, in any version) it comes from a caller with a
+/// later SDK: 501, and never 404, which says something of a key or an instance
+/// (docs/adr/0066).
+pub(crate) fn no_route(what: &str, method: &str, path: &str) -> (u16, Vec<u8>) {
+    let name = if what == "key-value store" {
+        "kv"
+    } else {
+        what
+    };
+    let path = path.split('?').next().unwrap_or_default();
+    if !path.starts_with(&format!("/wasmkeep-{name}/")) {
+        return (404, format!("not a {name} path\n").into_bytes());
+    }
+    let text = format!(
+        "this {what} is built with an SDK that does not know {method} {path}: \
+         build its class again with the SDK of its caller, or a later one\n"
+    );
+    (501, text.into_bytes())
 }
 
 /// An answer of unknown outcome as what it is to a client: a call that
@@ -201,6 +223,55 @@ pub(crate) fn caller(request: &crate::http::IncomingRequest) -> Option<String> {
         .and_then(|v| String::from_utf8(v).ok())
         // Never empty from the host: what it does not send is no caller.
         .filter(|v| !v.is_empty())
+}
+
+/// What a class's handler reads of a request: its tests ask without a host.
+#[cfg(feature = "actor")]
+pub(crate) struct Asked<'a> {
+    pub(crate) caller: Option<String>,
+    pub(crate) method: crate::http::Method,
+    pub(crate) path: String,
+    pub(crate) headers: Vec<(String, String)>,
+    /// The body, up to a limit.
+    #[allow(clippy::type_complexity)]
+    pub(crate) body: Box<dyn Fn(usize) -> Result<Vec<u8>, crate::http::NoBody> + 'a>,
+}
+
+#[cfg(feature = "actor")]
+impl<'a> Asked<'a> {
+    pub(crate) fn of(request: &'a crate::http::IncomingRequest) -> Self {
+        Self {
+            caller: caller(request),
+            method: request.method(),
+            path: request.path_with_query().unwrap_or_default(),
+            headers: request_headers(request),
+            body: Box::new(|limit| crate::http::read_body_or_why(request, limit)),
+        }
+    }
+
+    /// The body, `None` when it is larger than `limit` or broke off.
+    pub(crate) fn body(&self, limit: usize) -> Option<Vec<u8>> {
+        (self.body)(limit).ok()
+    }
+
+    /// One that another actor asks.
+    #[cfg(test)]
+    pub(crate) fn test(line: &str, body: &[u8]) -> Self {
+        use crate::http::Method;
+        let (method, path) = line.split_once(' ').unwrap();
+        let body = body.to_vec();
+        Self {
+            caller: Some("t/app/main".into()),
+            method: match method {
+                "GET" => Method::Get,
+                "POST" => Method::Post,
+                other => Method::Other(other.into()),
+            },
+            path: path.to_owned(),
+            headers: Vec::new(),
+            body: Box::new(move |_| Ok(body.clone())),
+        }
+    }
 }
 
 /// The headers of an incoming request, as pairs (non-UTF-8 values dropped).

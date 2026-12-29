@@ -253,6 +253,7 @@ WitWorld, IncomingHandler = App.exports()
 | `send(body)`, `send_delayed(body, ms)`, `send_batch(bodies)` | Ids, once durable; a batch (up to 1,000) is all or none |
 | `lease(max, visibility_ms)`, `ack(m)`, `retry(m, delay_ms=None)`, `settle(items)` | Pull consumers; `ack` and `retry` are `False` for a stale lease |
 | `stats()`, `dead_letters(limit)` | `Stats` (`ready`, `delayed`, `in_flight`, `dead`) and `DeadLetter`s |
+| `dead_letters_after(failed_at, id, limit)`, `delete_dead_letters(ids)` | The dead letters after that one (`0, 0` begins), and one flag per id |
 | `queue.is_delivery(req)`, `queue.handle_delivery(req, handle)` | Push consumers: `handle(queue, message)` returns `"ack"`, `"retry"` or `queue.RetryAfter(ms)` |
 
 Failures raise `kv.KvError` (`.kind`: conflict, key-too-long, storage, call,

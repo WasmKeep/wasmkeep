@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"strings"
 	"unicode/utf8"
 
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/wire"
@@ -84,6 +85,10 @@ type DeadLetter struct {
 	FailedAt uint64
 	// Reason is why: attempts exhausted, or the last delivery error.
 	Reason string
+	// BodyOmitted: the body does not fit in a call, and Message.Body is empty
+	// in its place. Do not send that one again: the queue has it still, and
+	// its own class reads it.
+	BodyOmitted bool
 }
 
 func readMessage(r *wire.Reader) (Message, bool) {
@@ -220,17 +225,26 @@ func decodeBodies(buf []byte) ([][]byte, bool) {
 	return out, ok
 }
 
-func encodeDead(items []DeadLetter) []byte {
+// encodeDead frames the dead letters of a listing, or of a page, which also
+// says of each whether its body was left out.
+func encodeDead(items []DeadLetter, page bool) []byte {
 	var w wire.Writer
 	w.U64(uint64(len(items)))
 	for _, d := range items {
 		writeMessage(&w, d.Message)
 		w.U64(d.FailedAt).Bytes([]byte(d.Reason))
+		if page {
+			omitted := uint64(0)
+			if d.BodyOmitted {
+				omitted = 1
+			}
+			w.U64(omitted)
+		}
 	}
 	return w.Finish()
 }
 
-func decodeDead(buf []byte) ([]DeadLetter, bool) {
+func decodeDead(buf []byte, page bool) ([]DeadLetter, bool) {
 	out := []DeadLetter{}
 	ok := count(buf, func(r *wire.Reader) bool {
 		m, ok1 := readMessage(r)
@@ -240,7 +254,16 @@ func decodeDead(buf []byte) ([]DeadLetter, bool) {
 		if !ok1 || !ok2 || !ok3 || !utf8.Valid(reason) {
 			return false
 		}
-		out = append(out, DeadLetter{Message: m, FailedAt: failed, Reason: string(reason)})
+		// The listing of before has no place for it but the reason.
+		omitted := len(m.Body) == 0 && strings.HasPrefix(string(reason), "too large: ")
+		if page {
+			flag, ok := r.U64()
+			if !ok || flag > 1 {
+				return false
+			}
+			omitted = flag == 1
+		}
+		out = append(out, DeadLetter{Message: m, FailedAt: failed, Reason: string(reason), BodyOmitted: omitted})
 		return true
 	})
 	return out, ok

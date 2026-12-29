@@ -351,6 +351,52 @@ async fn a_pull_message_leased_past_its_attempts_is_dead_lettered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dead_letters_are_paged_and_deleted() {
+    let data = tempfile::tempdir().unwrap();
+    let (addr, _stop) = start(data.path()).await;
+    let batch = "a\nb\nc\nd\ne\n";
+    request(addr, "POST", &format!("{APP}/inbox/batch"), &[], batch).await;
+    // Three leases that run out at once, then one that finds them exhausted.
+    let lease = format!("{APP}/inbox/lease?visibility_ms=0&max=10");
+    let stats = format!("{APP}/inbox/stats");
+    wait_for("the messages to be dead-lettered", async || {
+        request(addr, "POST", &lease, &[], "").await;
+        request(addr, "GET", &stats, &[], "").await.body == "ready=0 delayed=0 in_flight=0 dead=5\n"
+    })
+    .await;
+    // Every one once, two at a time, each page after the last of the one before.
+    let pages = async || {
+        let (mut ids, mut sizes) = (vec![], vec![]);
+        let (mut failed_at, mut id) = (String::from("0"), String::from("0"));
+        loop {
+            let path = format!("{APP}/inbox/dead/page?failed_at={failed_at}&id={id}&limit=2");
+            let page = request(addr, "GET", &path, &[], "").await;
+            assert_eq!(page.status, 200, "{}", page.body);
+            let lines: Vec<Vec<&str>> = page
+                .body
+                .lines()
+                .map(|l| l.splitn(3, ' ').collect())
+                .collect();
+            let Some(last) = lines.last() else {
+                return (ids, sizes);
+            };
+            (failed_at, id) = (last[0].to_owned(), last[1].to_owned());
+            sizes.push(lines.len());
+            ids.extend(lines.iter().map(|l| l[1].to_owned()));
+        }
+    };
+    let (ids, sizes) = pages().await;
+    assert_eq!(
+        (ids.join(" ").as_str(), sizes),
+        ("1 2 3 4 5", vec![2, 2, 1])
+    );
+    let path = format!("{APP}/inbox/dead?ids=4,9,2");
+    let deleted = request(addr, "DELETE", &path, &[], "").await;
+    assert_eq!(deleted.body, "true\nfalse\ntrue\n");
+    assert_eq!(pages().await.0.join(" "), "1 3 5");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_batch_is_queued_in_one_write_with_ids_in_order() {
     let data = tempfile::tempdir().unwrap();
     let (addr, _stop) = start(data.path()).await;
