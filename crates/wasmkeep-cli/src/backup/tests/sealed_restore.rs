@@ -642,6 +642,48 @@ async fn a_line_that_moves_and_takes_what_was_restored_lets_it_end() {
     assert!(journal(&live).await.is_none());
 }
 
+/// The end of a rotation is written while a restore copies objects under the older key as
+/// they are. Run again, it encrypts these under the current one, in place of its own copies;
+/// what it did not write there is in the way as before.
+#[tokio::test]
+async fn a_rotation_that_ends_while_a_restore_copies_lets_it_end() {
+    let app = App::new(Use::SealedOnly).await;
+    let live = app.moved_on(Use::SealedOnly).await;
+    keys_in(&live, "").rotate(app.own(), 0).await.unwrap();
+    let ended: Store = Arc::new(fork(&live).await);
+    let (from, to) = (line(1, 0, Use::SealedOnly), line(1, 1, Use::SealedOnly));
+    let keys = keys_in(&ended, "");
+    keys.advance(app.own(), from, to).await.unwrap();
+    let at = format!("{FORMATS}state-keys/current");
+    let body = body(&ended, &Key::from(at.as_str())).await;
+    let target: Store = Arc::new(Marking {
+        inner: Arc::clone(&live),
+        at: "/restored-to",
+        app: Arc::clone(&live),
+        writes: (at, body),
+    });
+    let args = app.args(&app.run, true);
+    why(
+        app.restore(&args, &target).await,
+        &["Run the same command again"],
+    );
+    assert_eq!(forms(&live, "").await, (0, BTreeMap::from([(0, 12)])));
+
+    let other: Store = Arc::new(fork(&live).await);
+    let folder = format!("{}{ACTORS}counter/", root("").prefix());
+    let copied = list_bounded(&other, &folder).await.unwrap();
+    let mut paths = copied.values().map(|meta| meta.location.clone());
+    let (one, two) = (paths.next().unwrap(), paths.next().unwrap());
+    let swapped = super::sealed::body(&other, &two).await;
+    other.put(&one, swapped.into()).await.unwrap();
+    why(app.restore(&args, &other).await, &["conflict"]);
+
+    app.restore(&args, &live).await.unwrap();
+    assert_eq!(app.state(&live, "", &app.key).await, run_state());
+    assert_eq!(forms(&live, "").await, (0, BTreeMap::from([(1, 12)])));
+    assert!(journal(&live).await.is_none());
+}
+
 /// In place, an app that was not encrypted is from then on; one restored from
 /// a run that took no plain history takes it again, as the run that undoes this
 /// may hold some.
