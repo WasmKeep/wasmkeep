@@ -998,7 +998,8 @@ impl ActorState {
     /// nothing (an upload still to land may name the entries), or the
     /// fence's own upload failed. `true` otherwise, including when there
     /// was nothing to clear or a removal failed (an entry left over costs
-    /// one wake-up).
+    /// one wake-up), and when a tenure with a witness has writes that the
+    /// bucket does not have yet: nothing is removed then either.
     pub(super) async fn clear_stale_hint(
         &mut self,
         hint: Option<u64>,
@@ -1038,6 +1039,19 @@ impl ActorState {
         if !self.fence().await {
             tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), hint, "not clearing stale alarm entries: no upload of this owner yet");
             return false;
+        }
+        // The fence reads an acknowledged head, and a tenure with a witness
+        // (ADR 0046) acknowledges before the bucket has the write, the fence's
+        // own included. Until the backlog is there, the bucket's state may
+        // name an entry at this time, and an accepted loss brings that state
+        // back: nothing goes, as in [`Self::retirable`]. The entry stays due,
+        // and a later delivery clears it. The hold is kept: `true`.
+        if self.peer_held()
+            && let Some(slot) = self.replica().cloned()
+            && !slot.lock().await.backlog_empty()
+        {
+            tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), hint, "not clearing stale alarm entries: the bucket does not have this hold's last writes yet");
+            return true;
         }
         let Some((cluster, generation)) = self.may_index().await else {
             return true;

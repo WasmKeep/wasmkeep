@@ -71,6 +71,11 @@
 
 ### Fixed
 
+- **An alarm of a `peer-held` class could stay undelivered after an accepted loss.** An alarm that came due
+  just as an event moved or cleared it had its old index entry removed while that event was on the witness
+  alone. If owner and witness were then both lost and the loss accepted, the state that came back still had
+  the old alarm, and nothing listed it. The entry now stays until the bucket has the event.
+
 - **`backup prune` with the wrong prefix could delete another app's backups.** Of a `--from` that holds
   no archive, it took the folder `data/` for one and removed everything in it that was older than a day.
   It now removes nothing unless it finds an archive there, and refuses one with
