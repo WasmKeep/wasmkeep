@@ -1356,8 +1356,8 @@ async fn execute_in(
     let source_root = format!("{}/", key(sp, &format!("state/{name}/actors")));
     // An undo is never refused for that, and a restore that began was accepted then.
     let undo = partial_undo || run.complete[super::standing::UNDO] == true;
-    if existing.is_none() && !undo && !args.accept_provisional {
-        let (mut named, mut of) = (Vec::new(), 0);
+    let (mut named, mut behind, mut of) = (Vec::new(), Vec::new(), 0);
+    if run.complete["format"] == super::RUN_FORMAT_BY_RECORD {
         for path in &run.actors {
             let Some((_, actor)) = app_actor(disk_actor(path)?, &source_root)? else {
                 continue;
@@ -1366,12 +1366,16 @@ async fn execute_in(
             if super::standing::provisional(&actor).is_some() {
                 named.push(super::standing::named(&actor)?);
             }
+            behind.extend(super::standing::behind(&actor)?);
         }
-        ensure!(
-            named.is_empty(),
-            "{}. Nothing was changed",
-            super::standing::refusal(&id, &named, of)
-        );
+    }
+    ensure!(
+        named.is_empty() || existing.is_some() || undo || args.accept_provisional,
+        "{}. Nothing was changed",
+        super::standing::refusal(&id, &named, of)
+    );
+    if let Some(note) = super::standing::restored_behind(&id, &behind, of) {
+        eprintln!("Warning: {note}");
     }
     let state = format!("{}/", key(tp, &format!("state/{name}")));
     let choice = args.deploy.unwrap_or(if args.in_place {

@@ -2,7 +2,10 @@
 //! each actor's history, and what a restore makes of that.
 
 use super::*;
-use wasmkeep_cluster::recorded_head::{Completeness, Position, RecordedHead};
+use wasmkeep_cluster::node_lease::OwnerRecord;
+use wasmkeep_cluster::recorded_head::{
+    Completeness, NodeName, Position, RecordedHead, StoreId, Tail,
+};
 
 const TWENTY_EIGHT: Minor = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
 const OWNER: &str = "state/acme/shop/owners/counter/alice";
@@ -17,7 +20,7 @@ async fn goes_by_records(store: &Store) {
 
 /// The record of hold `generation`, which nobody has now: hold `set_at` took `head`.
 fn record(generation: u64, head: (u64, u64), set_at: u64) -> Vec<u8> {
-    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+    let record = OwnerRecord {
         holder: None,
         generation,
         recorded: Some(RecordedHead {
@@ -169,6 +172,73 @@ async fn from_run(f: &Fixture, id: &str, output: &std::path::Path) -> ActorExpor
     )
     .await
     .unwrap()
+}
+
+/// Released by hold 1 with a tail on `node-b`: the last write that it acknowledged is `head`,
+/// or no more is known than that it reached that.
+fn left_on_a_witness(head: (u64, u64), completeness: Completeness) -> OwnerRecord {
+    let mut left = OwnerRecord::decode(&record(1, head, 1)).unwrap();
+    let recorded = left.recorded.as_mut().unwrap();
+    recorded.completeness = completeness;
+    let there = OwnerRecord::decode(&record(1, (1, 2), 1)).unwrap();
+    let there = there.recorded.unwrap().head;
+    recorded.in_bucket = (there != recorded.head).then_some(there);
+    recorded.tail = Some(Tail {
+        node: NodeName::new("node-b").unwrap(),
+        store: StoreId([7; 16]),
+        generation: 1,
+    });
+    left
+}
+
+/// Its history is not in doubt, so nothing refuses it; but the bucket does not have its last
+/// writes, and nobody keeps silent about that.
+#[tokio::test]
+async fn an_actor_with_its_last_writes_on_a_witness_is_certified_and_counted_apart() {
+    let mut f = Fixture::new().await;
+    goes_by_records(&f.source).await;
+    f.increment().await;
+    let left = left_on_a_witness((1, 4), Completeness::Complete);
+    own(&f.source, left.encode()).await;
+    // The second run asks nothing of the actor, and says the same.
+    for _ in 0..2 {
+        let id = f.create().await;
+        verify_now(&f.dest, "", &id, None).await.unwrap();
+        let run = load(&f.dest, "", &id).await.unwrap();
+        assert_eq!(run.complete["provisional"], 0);
+        assert_eq!(run.complete["on_witness"], 1);
+        let actor = only_actor(&f, &id).await;
+        assert!(actor.get("provisional").is_none(), "{actor}");
+        assert_eq!(actor["on_witness"], "node-b");
+
+        let dir = tempfile::tempdir().unwrap();
+        let from = from_run(&f, &id, &dir.path().join("alice.db")).await;
+        assert_eq!(from.on_witness.as_deref(), Some("node-b"));
+        restore(&f, &restoring(&id, false), &empty()).await.unwrap();
+    }
+
+    // What the witness had was given up: nobody waits for it any more.
+    let folder = "state/acme/shop/actors/counter/alice/";
+    let keys = keys_of(&f.source).await;
+    let names = keys.iter().filter_map(|key| key.strip_prefix(folder));
+    let listing = Listing::from_keys(names);
+    let given_up = wasmkeep_cluster::takeover::loss_accepted_by_record(&left, &listing);
+    let (given_up, _) = given_up.unwrap().unwrap();
+    for (record, counted) in [
+        (given_up, 0),
+        // It reached the bucket after the release.
+        (left_on_a_witness((1, 2), Completeness::Complete), 0),
+        // The record of a hold that died: what it acknowledged after this head it did not say.
+        (left_on_a_witness((1, 2), Completeness::LowerBound), 1),
+    ] {
+        own(&f.source, record.encode()).await;
+        let id = f.create().await;
+        let run = load(&f.dest, "", &id).await.unwrap();
+        assert_eq!(run.complete["on_witness"], counted, "{record:?}");
+        assert_eq!(run.complete["provisional"], 0, "{record:?}");
+        let marked = only_actor(&f, &id).await.get("on_witness").is_some();
+        assert_eq!(marked, counted == 1, "{record:?}");
+    }
 }
 
 /// An archive of `--history all` holds what the app left out too, and is read as the app is:
@@ -485,10 +555,10 @@ async fn a_restore_writes_no_record_while_the_gate_is_shut() {
     let id = f.create().await;
     let run = load(&f.dest, "", &id).await.unwrap();
     assert_eq!(run.complete["format"], 2);
-    for field in ["provisional", "undo"] {
+    for field in ["provisional", "on_witness", "undo"] {
         assert!(run.complete.get(field).is_none(), "{field}");
     }
-    for field in ["provisional", "read_by", "record_etag"] {
+    for field in ["provisional", "on_witness", "read_by", "record_etag"] {
         assert!(only_actor(&f, &id).await.get(field).is_none(), "{field}");
     }
     let target = empty();

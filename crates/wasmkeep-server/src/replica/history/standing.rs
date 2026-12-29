@@ -14,6 +14,7 @@ use wasmkeep_cluster::ancestry::{self, Stamp};
 use wasmkeep_cluster::app_format::{self, AppFormat, floor};
 use wasmkeep_cluster::local_heads::Requirement;
 use wasmkeep_cluster::node_lease::OwnerRecord;
+use wasmkeep_cluster::recorded_head::{Completeness, NodeName, Position};
 use wasmkeep_cluster::replication::{Listing, SegmentId, segment_key, snapshot_key};
 use wasmkeep_cluster::restored_to::{self, RestoredTo};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
@@ -258,6 +259,25 @@ impl Looked {
         } else {
             Standing::Provisional(Why::NotSaid)
         }
+    }
+
+    /// The witness that may have acknowledged writes of the actor which the bucket lacks,
+    /// where a plan of [`Looked::objects`] ends at `end`: an earlier hold left them with it,
+    /// and no hold has fetched them since. None if the record says that `end` has them.
+    ///
+    /// Not the witness of a hold that goes on: how far behind that one's history is, nothing
+    /// in the bucket tells.
+    pub fn on_witness(&self, end: SegmentId) -> Option<NodeName> {
+        let recorded = self.record.as_ref()?.recorded.as_ref()?;
+        let tail = recorded.tail?;
+        // A lower bound is no more than what that hold began from.
+        let all = recorded.completeness == Completeness::Complete;
+        let reached = matches!(
+            recorded.head,
+            Position::Known { generation, txid, .. }
+                if (end.generation, end.txid) >= (generation, txid)
+        );
+        (!(all && reached)).then_some(tail.node)
     }
 }
 

@@ -291,7 +291,8 @@ reads that record too, in an app that is finalized at 0.28, whose records carry 
 whose nodes all say that they go by it. Each actor in the run is then one of two:
 
 - **Certified:** the record says that the actor's history ends where the copy does. In a
-  `peer-held` class it can still lack writes that only the witness has, as said above.
+  `peer-held` class it can still lack writes that only the witness has, as said above
+  and below.
 - **Provisional:** nothing says so yet. The copy may lack the last writes that a node had
   told somebody, or hold a branch that the app left out. The run says why.
 
@@ -303,12 +304,21 @@ finalized at 0.28 a short time ago, until it was called once. Credentials that m
 
 `create` reads each provisional actor once more before it copies the app's files. Then it says how many are
 left and names the first ten. It still ends with 0: the run is whole. `backup list` and `backup verify` give
-the number, and so does the schedule's log line (`verified actors=900 provisional=2`).
+the number, and so does the schedule's log line (`verified actors=900 provisional=2 on_witness=1`).
 
 `backup restore` refuses a run in which actors of the app are provisional, before it changes
 anything, and names them. Take another run, or give `--accept-provisional` to restore
 them as they are. `actor restore --from` asks for the same flag, for its one actor only. A
 restore of an undo run never asks: that run was made while no node could have told anything.
+
+A node can let go of a `peer-held` actor whose last writes are only on its witness, when the bucket does not
+answer it for example. If the witness is down then, the bucket lacks these writes until it is back. Such an
+actor stays certified, since its history is not in doubt, and nothing refuses it. But `create` counts these
+actors apart, names the first ten with their witness, and keeps the number in the run. `backup list`,
+`backup verify`, `backup restore` and `actor restore --from` say it again. To have the writes in the archive,
+bring the witness back, call the actor once, and make another run. An actor whose writes were given up with
+`actor accept-loss` is not counted: nobody has them. Nor is one that a node holds now, or held when it died:
+the bucket does not tell how far behind that one is.
 
 With `--history all` a run also keeps the objects that the app left out. It says by which
 record each history was read, and whoever reads the archive leaves the same objects out.

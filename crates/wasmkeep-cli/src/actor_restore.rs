@@ -286,6 +286,16 @@ async fn execute_in(
                 from.run
             );
         }
+        // Whoever asks for an earlier moment does not miss them.
+        if let Some(node) = from.on_witness.filter(|_| matches!(point, Point::Head)) {
+            eprintln!(
+                "Warning: {}/{} in backup {} may lack its last writes: only its witness, {node}, \
+                 had them when the run was made",
+                address.class(),
+                address.name(),
+                from.run
+            );
+        }
         (
             from.export,
             format!("backup {}", from.run),

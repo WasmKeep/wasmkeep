@@ -944,12 +944,18 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                     safe_id(id)?;
                     match load(&store, &prefix, id).await {
                         Ok(run) => println!(
-                            "{id}: complete ({} actors, {} failed{}), {}",
+                            "{id}: complete ({} actors, {} failed{}{}), {}",
                             run.actors.len(),
                             array(&run.complete, "failed")?.len(),
                             run.complete[standing::COUNT]
                                 .as_u64()
                                 .map_or_else(String::new, |n| format!(", {n} provisional")),
+                            run.complete[standing::BEHIND]
+                                .as_u64()
+                                .filter(|n| *n > 0)
+                                .map_or_else(String::new, |n| format!(
+                                    ", {n} behind their witness"
+                                )),
                             written_by(&run.complete)
                         ),
                         Err(e) => println!("{id}: incomplete or invalid ({e})"),
@@ -1212,7 +1218,7 @@ async fn load_with_budget(
     );
     let mut addresses = BTreeSet::new();
     let mut failures = Vec::new();
-    let mut provisional = 0u64;
+    let (mut provisional, mut behind) = (0u64, 0u64);
     for path in &actors {
         let actor = disk_actor(path)?;
         ensure!(
@@ -1220,6 +1226,7 @@ async fn load_with_budget(
             "duplicate actor"
         );
         provisional += u64::from(standing::provisional(&actor).is_some());
+        behind += u64::from(standing::on_witness(&actor).is_some());
         if actor["status"] == "failed" {
             charge(
                 &mut index_bytes,
@@ -1232,7 +1239,8 @@ async fn load_with_budget(
     }
     ensure!(
         complete["format"] != RUN_FORMAT_BY_RECORD
-            || number(&complete, standing::COUNT)? == provisional,
+            || (number(&complete, standing::COUNT)? == provisional
+                && number(&complete, standing::BEHIND)? == behind),
         "provisional membership mismatch"
     );
     ensure!(
@@ -2131,6 +2139,15 @@ async fn verify_read(
         println!(
             "{count} of the actors in {id} are provisional: a restore of it asks for \
              --accept-provisional."
+        );
+    }
+    if record
+        && !scheduled
+        && let Some(count) = run.complete[standing::BEHIND].as_u64().filter(|n| *n > 0)
+    {
+        println!(
+            "{count} of the actors in {id} may lack their last writes, which only a witness had \
+             when the run was made."
         );
     }
     if bodies == files::Bodies::Deep && !scheduled {
@@ -3249,7 +3266,7 @@ async fn create_run(
     let mut format = RUN_FORMAT;
     let mut sealed = false;
     // Of the apps that go by their ownership records, by name.
-    let mut provisional = Vec::new();
+    let (mut provisional, mut behind) = (Vec::new(), Vec::new());
     let mut key_notes = Vec::new();
     let mut run_index_bytes = 0;
     charge(
@@ -3412,6 +3429,7 @@ async fn create_run(
                 if standing::provisional(&actor).is_some() {
                     provisional.push(standing::named(&actor)?);
                 }
+                behind.extend(standing::behind(&actor)?);
                 members.insert(actor_prefix, actor["status"].clone());
                 under.append(&mut reading::sealed_under(&actor)?);
                 actor_count += 1;
@@ -3571,6 +3589,7 @@ async fn create_run(
     }
     if format == RUN_FORMAT_BY_RECORD {
         complete[standing::COUNT] = json!(provisional.len());
+        complete[standing::BEHIND] = json!(behind.len());
         // Made behind the fence of a restore, with no node live: what is provisional in it is
         // as the app had it, and it may be put back as it is.
         if undo_fence.is_some() {
@@ -3618,6 +3637,9 @@ async fn create_run(
         if let Some(note) = standing::said(&provisional, actor_count)
             && undo_fence.is_none()
         {
+            println!("{note}");
+        }
+        if let Some(note) = standing::said_behind(&behind, actor_count) {
             println!("{note}");
         }
         if let Some(note) = needs_newer_note(format, previous_format.as_ref()) {
@@ -3970,6 +3992,9 @@ pub struct ActorExport {
     pub began_ms: Option<i64>,
     /// Why the run marks the actor as provisional, if it does (ADR 0068).
     pub provisional: Option<String>,
+    /// The witness that may have writes of the actor which the run lacks, if one does (ADR
+    /// 0068): its node.
+    pub on_witness: Option<String>,
     /// Whether its app is encrypted in the run: what was exported is not, and
     /// goes nowhere that an encrypted app would not put it.
     pub encrypted: bool,
@@ -4099,6 +4124,7 @@ async fn export_actor_in(
             export,
             began_ms: began_ms(&id, &run.complete),
             provisional: standing::provisional(&actor).map(str::to_owned),
+            on_witness: standing::on_witness(&actor).map(str::to_owned),
             run: id,
             encrypted,
         });

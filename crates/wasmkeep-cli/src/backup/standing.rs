@@ -6,6 +6,8 @@
 //!   `--history all` a run holds the objects that were left out too, so an archive is read as
 //!   the bucket is: by the decision, never by the names of its objects alone.
 //! - `provisional`: why nothing certified it. Without it, it is certified.
+//! - `on_witness`: of a certified one, the node that may have acknowledged writes of it which
+//!   the bucket lacks, so the run does too. Its history is not in doubt: nothing refuses it.
 //! - `record_etag`: the record's own, of a certified one. While the bucket lists the record
 //!   with the same, and the history as it was, the next run says the same without a request.
 
@@ -29,9 +31,13 @@ pub(super) const BY_RECORD: &str = "history_by_record";
 pub(super) const UNDO: &str = "undo";
 /// The field of a run's `complete` that says how many of its actors are provisional.
 pub(super) const COUNT: &str = "provisional";
+/// The field of a run's `complete` that says how many of its actors may lack writes that a
+/// witness has.
+pub(super) const BEHIND: &str = "on_witness";
 
 const READ_BY: &str = "read_by";
 const PROVISIONAL: &str = "provisional";
+const ON_WITNESS: &str = "on_witness";
 const RECORD_ETAG: &str = "record_etag";
 
 /// Whether the run of the app record `app` says so of the app.
@@ -59,7 +65,7 @@ pub(super) fn mark(actor: &mut Value, looked: &Looked) -> anyhow::Result<bool> {
     let end = head(actor)?;
     let entry = actor.as_object_mut().context("invalid actor entry")?;
     let mut said = false;
-    for field in [READ_BY, PROVISIONAL, RECORD_ETAG] {
+    for field in [READ_BY, PROVISIONAL, ON_WITNESS, RECORD_ETAG] {
         said |= entry.remove(field).is_some();
     }
     let standing = looked.standing(end);
@@ -72,8 +78,13 @@ pub(super) fn mark(actor: &mut Value, looked: &Looked) -> anyhow::Result<bool> {
     }
     if let Some(why) = standing.why() {
         entry.insert(PROVISIONAL.into(), json!(why.to_string()));
-    } else if let Some(etag) = &looked.record_etag {
-        entry.insert(RECORD_ETAG.into(), json!(etag));
+    } else {
+        if let Some(node) = looked.on_witness(end) {
+            entry.insert(ON_WITNESS.into(), json!(node.as_str()));
+        }
+        if let Some(etag) = &looked.record_etag {
+            entry.insert(RECORD_ETAG.into(), json!(etag));
+        }
     }
     Ok(true)
 }
@@ -88,6 +99,18 @@ fn head(actor: &Value) -> anyhow::Result<SegmentId> {
 /// Why the entry says that the actor is provisional, if it does.
 pub(super) fn provisional(actor: &Value) -> Option<&str> {
     actor[PROVISIONAL].as_str()
+}
+
+/// The node that may have writes which the entry lacks, if it says so.
+pub(super) fn on_witness(actor: &Value) -> Option<&str> {
+    actor[ON_WITNESS].as_str()
+}
+
+/// The actor of an entry and that node, `CLASS/NAME (NODE)`, if the entry says so.
+pub(super) fn behind(actor: &Value) -> anyhow::Result<Option<String>> {
+    on_witness(actor)
+        .map(|node| Ok(format!("{} ({node})", named(actor)?)))
+        .transpose()
 }
 
 fn read_by(actor: &Value) -> anyhow::Result<Option<Stamp>> {
@@ -184,6 +207,33 @@ pub(super) fn said(named: &[String], of: usize) -> Option<String> {
             "{} of {of} actors are provisional: their ownership record does not say yet that \
              their history ends where it does. The next write of each settles it, or its next \
              sleep after a wake; a restore of this run asks for --accept-provisional:{}",
+            named.len(),
+            first(named)
+        )
+    })
+}
+
+/// What `create` says of the actors `named` of `of`, each with its witness, whose last writes
+/// may not be in the run it made.
+pub(super) fn said_behind(named: &[String], of: usize) -> Option<String> {
+    (!named.is_empty()).then(|| {
+        format!(
+            "{} of {of} actors may lack their last writes: only a witness had them when the \
+             actor was let go, and nobody has fetched them since. A call to the actor does, \
+             once that node answers; the next run then has them:{}",
+            named.len(),
+            first(named)
+        )
+    })
+}
+
+/// What a restore of the run `run` says of the actors `named` of `of`, each with its witness,
+/// whose last writes may not be in it.
+pub(super) fn restored_behind(run: &str, named: &[String], of: usize) -> Option<String> {
+    (!named.is_empty()).then(|| {
+        format!(
+            "{} of the {of} actors in backup {run} may lack their last writes, which only a \
+             witness had when the run was made. They are restored without these:{}",
             named.len(),
             first(named)
         )

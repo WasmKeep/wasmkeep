@@ -105,6 +105,11 @@ one case of no record, below.
   wake. And each actor of an older app, until it is woken once. A nightly run would carry some for months, and the flag be
   typed without a thought. So the idle pass takes such an actor, proves its history, and stamps it once (step 9, and its
   model).
+- **Certified is not complete.** A record with a tail can name writes that its witness alone has. The history that the
+  bucket has is that actor's all the same, and a refusal would come just when a node is down. So nothing is refused, and
+  it is said: a run counts these actors apart (`on_witness`), and each has the witness's node in its entry; `create`
+  names them, and the commands that verify or restore the run say it again. One is counted unless the record's head is
+  complete and the end reaches it. After `accept-loss` there is no tail, so it is not.
 - **A run keeps by which record each actor was read** (its head and stamp), and whether that was certain. An archive of
   `--history all` keeps the objects that were left out too, and whoever reads it asks the same decision. That is format 4
   of a run, written only when an app in it goes by its records. `create` looks at each provisional actor once more before
