@@ -266,6 +266,14 @@ default-filter = 'not (binary(cluster_over_tls) & test(/^suite::(alarms|bucket|d
 # junit.xml, so it stays visible for the testing pass instead of failing
 # the nightly run and blocking a release. A test failing three times in a
 # row still fails. Timeouts are half again as long as the default.
+#
+# The cluster suite runs in the clear only. Its copy over mutual TLS
+# (tests/cluster_over_tls.rs) took more than a quarter of the time of all
+# tests together, and two shards of four reached their 90 minutes. The copy
+# differs only where nodes talk to each other, and nothing there is written
+# for macOS. It runs whole on Linux, on x86_64 and arm64; `cluster_tls` and
+# `revocation`, nodes over mutual TLS too, still run here.
+default-filter = 'not binary(cluster_over_tls)'
 retries = { backoff = "fixed", count = 2, delay = "2s" }
 slow-timeout = { period = "90s", terminate-after = 2 }
 
