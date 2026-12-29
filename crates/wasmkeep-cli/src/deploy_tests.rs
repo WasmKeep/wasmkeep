@@ -170,3 +170,45 @@ fn confined_reads_from_the_directory_that_held_the_project() {
             .contains_key("original")
     );
 }
+
+/// Whoever kills the command while it removes old versions has the result already.
+#[test]
+fn the_result_is_told_before_old_versions_are_removed() {
+    use object_store::ObjectStore as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::copy(
+        prebuilt::guest("examples/counter", "counter"),
+        root.join("counter.wasm"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("wasmkeep.toml"),
+        format!("{APP}[classes.counter]\ncomponent='counter.wasm'\nconfig='settings'"),
+    )
+    .unwrap();
+    let bucket = Arc::new(object_store::memory::InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let versions = || {
+        let app = object_store::path::Path::from("apps/acme/shop");
+        let list = bucket.list_with_delimiter(Some(&app));
+        let found = rt.block_on(list).unwrap().common_prefixes;
+        let version = |p: &&object_store::path::Path| p.filename().unwrap().len() == 16;
+        found.iter().filter(version).count()
+    };
+    let mut told = 0;
+    for n in 0..8 {
+        fs::write(root.join("settings"), format!("MODE={n}")).unwrap();
+        let project = root.to_str().unwrap();
+        let flags = ["--confined", "--json", "--version-retention-secs", "0"];
+        let cli = ["wasmkeep", "deploy", "--bucket", "s3://example"];
+        let cli = cli.into_iter().chain(["--project", project]).chain(flags);
+        let Command::Deploy(args) = Cli::try_parse_from(cli).unwrap().command else {
+            unreachable!()
+        };
+        let open = |_: &str| Ok((bucket.clone() as _, String::new(), bucket.clone() as _));
+        let recording = Recording::Operator(Some("gh-42"));
+        deploy_with(args, recording, open, &mut |_| told = versions()).unwrap();
+    }
+    assert_eq!(told, versions() + 1);
+}

@@ -25,7 +25,7 @@ class Deploy(unittest.TestCase):
         installer = self.root / 'pinned/scripts/install.sh'
         installer.parent.mkdir()
         installer.write_text("""set -eu
-test -z "${AWS_SECRET_ACCESS_KEY:-}"
+test -z "${AWS_SECRET_ACCESS_KEY:-}${AWS_WEB_IDENTITY_TOKEN_FILE:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
 printf '%s\\n' "$@" >> install
 test "$4" = --dir
 if [ -n "${INSTALL_ERROR:-}" ]; then exit 19; fi
@@ -36,6 +36,7 @@ cp fake "$5/wasmkeep"
 set -eu
 test "$AWS_SECRET_ACCESS_KEY" = private-test-credential
 printf '%s\\n' "$@" >> deploy
+printf '%s' "${SAYS:-}" >&2
 printf '%s\\n' "$REPLY"
 exit "$STATUS"
 """)
@@ -48,7 +49,8 @@ exit "$STATUS"
                         GITHUB_EVENT_NAME='push', GITHUB_RUN_ID='42', FORK='false',
                         VERSION='1.2.3', APP='acme/shop', BUCKET='s3://example/prod',
                         PROJECT='out/shop app/wasmkeep.toml', YES='false',
-                        AWS_SECRET_ACCESS_KEY=CREDENTIAL, STATUS='0')
+                        AWS_SECRET_ACCESS_KEY=CREDENTIAL, STATUS='0',
+                        AWS_WEB_IDENTITY_TOKEN_FILE='token', ACTIONS_ID_TOKEN_REQUEST_TOKEN='token')
         self.reply = dict(app='acme/shop', version='abcd0123abcd0123', seq=7,
                           request_id='0123456789abcdef', result='deployed')
 
@@ -59,7 +61,7 @@ exit "$STATUS"
         for name in ('version', 'app', 'bucket', 'project', 'yes'):
             self.assertIn(name.upper() + ': ${{ inputs.' + name + ' }}', action)
         ran = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=self.root,
-                             env=dict(self.env, REPLY=json.dumps(self.reply), **env),
+                             env={**self.env, 'REPLY': json.dumps(self.reply), **env},
                              text=True, capture_output=True)
         self.assertNotIn(CREDENTIAL, ran.stdout + ran.stderr)
         self.assertFalse((self.root / 'executed').exists())
@@ -128,8 +130,34 @@ exit "$STATUS"
 
     def test_output_cannot_add_another_key(self):
         self.reply['version'] += '\nextra=value'
-        self.assertNotEqual(self.step().returncode, 0)
-        self.assertFalse((self.root / 'output').exists())
+        self.unreadable(self.step())
+
+    def unreadable(self, ran):
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn('check app changes', ran.stderr)
+        self.assertEqual((self.root / 'output').read_text().splitlines(),
+                         ['version=', 'seq=', 'request_id=', 'result=uncertain'])
+        (self.root / 'output').unlink()
+
+    def test_a_deploy_that_leaves_no_result_is_uncertain(self):
+        for status in ('0', '137'):
+            for reply in ('', '{"app":', '[]', '{}', json.dumps(dict(self.reply, result=None))):
+                with self.subTest(status=status, reply=reply):
+                    self.unreadable(self.step(STATUS=status, REPLY=reply))
+
+    def test_what_the_deploy_says_is_no_command_of_the_runner(self):
+        said = 'opening \n::add-mask::acme\n::error::no'
+        ran = self.step(SAYS=said, STATUS='1')
+        token = re.match(r'::stop-commands::([0-9a-f]{32})\n', ran.stdout).group(1)
+        inside, after = ran.stdout.split('\n::' + token + '::\n')
+        self.assertIn(said, inside)
+        self.assertNotIn('::', after)
+        self.assertNotIn('::', ran.stderr)
+
+    def test_a_release_without_the_flags_is_refused(self):
+        self.assertIn('0.28.0', self.step(VERSION='0.27.9').stderr)
+        self.assertFalse((self.root / 'install').exists())
+        self.assertEqual(self.step(VERSION='0.28.0').returncode, 0)
 
     def test_example(self):
         workflow = PAGE.read_text().split('```yaml\n')[1].split('```')[0]

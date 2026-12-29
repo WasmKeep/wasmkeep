@@ -52,6 +52,8 @@ runs:
         fi
 
         [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || refuse 'Expected version X.Y.Z'
+        IFS=. read -r major minor _ <<<"$VERSION"
+        (( 10#$major > 0 || 10#$minor >= 28 )) || refuse 'This action needs WasmKeep 0.28.0 or later'
         name='[a-z][a-z0-9-]{0,63}'
         [[ "$APP" =~ ^$name/$name$ ]] || refuse 'Expected app TENANT/APP'
         bucket='^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9](/[A-Za-z0-9_.-]+)*/?$'
@@ -65,28 +67,43 @@ runs:
 
         bin=$(mktemp -d "$RUNNER_TEMP/wasmkeep.XXXXXXXX")
         trap 'rm -rf -- "$bin"' EXIT
-        env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
-          sh "$GITHUB_ACTION_PATH/../../../scripts/install.sh" --version "$VERSION" --require-signature --dir "$bin"
+        (
+          # The installer needs neither the bucket nor a token of this job.
+          for name in $(compgen -e); do
+            case $name in AWS_*|ACTIONS_*) unset "$name" ;; esac
+          done
+          exec sh "$GITHUB_ACTION_PATH/../../../scripts/install.sh" --version "$VERSION" --require-signature --dir "$bin"
+        )
         args=(deploy --project "$PROJECT" --app "$APP" --bucket "$BUCKET"
               --no-build --confined --json --operator "gh-$GITHUB_RUN_ID")
         if [[ "$YES" == true ]]; then args+=(--yes); fi
+        # What it prints can quote the project's files: the runner must take none of it as a
+        # command. On one stream, since the runner does not keep the order of two.
+        token=$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+        printf '::stop-commands::%s\n' "$token"
         status=0
-        "$bin/wasmkeep" "${args[@]}" </dev/null >"$bin/result" || status=$?
+        "$bin/wasmkeep" "${args[@]}" </dev/null 2>&1 >"$bin/result" || status=$?
+        printf '\n::%s::\n' "$token"
         python3 -I - "$bin/result" "$GITHUB_OUTPUT" <<'PY'
         import json, re, sys
-        with open(sys.argv[1]) as source:
-            row = json.load(source)
-        outputs = []
-        for name, pattern in [('version', '[0-9a-f]{16}'), ('seq', '[0-9]+'),
-                              ('request_id', '[0-9a-f]{16}'), ('result', 'deployed|unchanged|refused|uncertain')]:
-            value = row[name]
-            if value is None and name != 'result':
-                value = ''
-            elif not re.fullmatch(pattern, str(value)):
-                sys.exit('Unexpected deploy output')
-            outputs.append(f'{name}={value}')
+        fields = [('version', '[0-9a-f]{16}'), ('seq', '[0-9]+'),
+                  ('request_id', '[0-9a-f]{16}'), ('result', 'deployed|unchanged|refused|uncertain')]
+        problem = None
+        try:
+            with open(sys.argv[1]) as source:
+                row = json.load(source)
+            values = ['' if row[name] is None and name != 'result' else str(row[name]) for name, _ in fields]
+            for value, (name, pattern) in zip(values, fields):
+                if not re.fullmatch(pattern, value) and (value or name == 'result'):
+                    raise ValueError(name)
+        except (ValueError, KeyError, TypeError):
+            # Killed, or it broke off: it may have switched.
+            values = ['', '', '', 'uncertain']
+            problem = 'No result from the deploy: check app changes and cluster status before trying again.'
+        outputs = [f'{name}={value}' for value, (name, _) in zip(values, fields)]
         with open(sys.argv[2], 'a') as out:
             print(*outputs, sep='\n', file=out)
         print(*outputs)
+        sys.exit(problem)
         PY
         exit "$status"
