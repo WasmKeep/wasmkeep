@@ -543,7 +543,10 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[]),
         "the_six_are_read_on_a_change_and_every_minute",
     ),
-    // The CLI's own.
+    // The CLI's own. Of a file a run says since 0.26 how it begins (`plain`), and of an app that
+    // nothing of it is encrypted (`encrypted`): a reader of before passes over both and loses
+    // nothing, since it restores into no app that encrypts its files. A restore reads the beginning
+    // of a file itself where a run does not say it. So neither has a number of its own.
     row(
         "backup run format 1",
         m(0, 6),
@@ -662,6 +665,16 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[crate::sealed_state::WORD]),
         "the_known_files_still_open_and_seal_the_same",
     ),
+    // What the same field says of an app that is there already, whose files are still in the clear
+    // (`files=links:<made>`), and the time beside a step since when every node knows it (ADR 0063,
+    // section 8). A node of before refuses such a line. What a node says of it in its lease, and
+    // keeps of it in `wasmkeep-state-seen 1`, comes after the line, so under this gate too.
+    row(
+        "files of state-keys/current, for an app that has some",
+        OLD_FILES_SEALING_RELEASE,
+        Rule::Gate(&[crate::sealed_state::WORD]),
+        "a_line_says_where_an_app_with_files_is_on_its_way",
+    ),
     // The furthest `state-keys/current` this node saw of an encrypted app, in
     // its data directory (ADR 0051, section 8). An older binary does not read
     // it; one that a node cannot read refuses the app until the operator
@@ -693,6 +706,13 @@ pub const FILES_SEALING_BUILT: bool = true;
 
 /// The release that does: the `since` of the row `wasmkeep-sealed 2`.
 pub const FILES_SEALING_RELEASE: Minor = m(0, 26);
+
+/// Whether this build lets an app that is there already get its files encrypted (ADR 0063,
+/// section 8). Reading such an app's line, and what it says, is in every build that has this.
+pub const OLD_FILES_SEALING_BUILT: bool = true;
+
+/// The release that does: the `since` of the row of that line.
+pub const OLD_FILES_SEALING_RELEASE: Minor = m(0, 27);
 
 /// The first version that backs up a sealed app and verifies such a backup, given
 /// its key: before the one that lets an app be sealed. An older `wasmkeep backup`
@@ -1666,6 +1686,10 @@ pub async fn finalize_write<B: Bucket + Directory>(
             Err(floor::RaiseError::Unreadable { len, .. }) => {
                 return Err(FinalizeRefusal::Unreadable { len });
             }
+            // A raise counts nothing: only a mark can say so.
+            Err(e @ floor::RaiseError::Spent { .. }) => {
+                return Err(FinalizeRefusal::Bucket(e.to_string()));
+            }
             Err(floor::RaiseError::Bucket(e)) => return Err(FinalizeRefusal::Bucket(e)),
         }
     }
@@ -2105,7 +2129,7 @@ pub async fn born_finalized(
     let target = deploy_floor(this, live);
     let body = floor::encode_record(floor::Record {
         floor: target,
-        sealed: found.is_some_and(|record| record.sealed),
+        ..found.unwrap_or(floor::Record::plain(target))
     });
     let written = match &read {
         Some((_, version)) => bucket.replace(&key, body, version).await,

@@ -107,7 +107,7 @@ pub(super) fn check<'a>(
     if let Some(seen) = highest(later.iter().map(|(seen, _)| *seen)) {
         return Err(OperateError::Behind {
             line,
-            seen,
+            seen: Box::new(seen),
             nodes: later.into_iter().map(|(_, id)| id).collect(),
         });
     }

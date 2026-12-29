@@ -18,15 +18,16 @@ Those callers need no Rust toolchain: a release carries the two classes
 of [`examples/jobs`](../examples/jobs) already built, as `kv.wasm` (the
 ready-made shard) and `queue.wasm` (its queue class: three attempts, a
 short backoff, pull-only except `queue/jobs`, which pushes to
-`app/worker`), signed like its other files, with the notices of the
-libraries compiled into them in `THIRD_PARTY_NOTICES-components.txt`.
+`app/worker`), in its archive `wasmkeep-components-<version>.tar.gz`, with the
+notices of the libraries compiled into them.
 [The example's README](../examples/jobs/README.md#run-it) builds them from
 a clone instead.
 
 ```bash
-# $v: the version of your wasmkeep binary
-curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/kv.wasm"
-curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/queue.wasm"
+# $v: the version of your wasmkeep binary, 0.27.0 or later
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/kv.wasm" "$c/queue.wasm"
 wasmkeep serve --actor kv=kv.wasm --actor queue=queue.wasm --actor app=your-app.wasm \
   --access kv=internal --access queue=internal
 ```
@@ -215,15 +216,14 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
 From 0.20 a release carries the map's classes, built from
 [`examples/sharded-kv`](../examples/sharded-kv): `sharded-kv.wasm` (the shards
 and their keeper), `directory.wasm` (the published map) and `map-operator.wasm`
-([its operator](#the-operator-of-a-map)). They are signed like
-its other files, and the notices of the libraries in them are in
-`THIRD_PARTY_NOTICES-components.txt`.
+([its operator](#the-operator-of-a-map)). From 0.27 they are in the archive
+`wasmkeep-components-<version>.tar.gz`, with the notices of the libraries in them.
 
 ```bash
-# $v: the version of your wasmkeep binary, 0.20.0 or later
-for f in sharded-kv.wasm directory.wasm map-operator.wasm; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
-done
+# $v: the version of your wasmkeep binary, 0.27.0 or later
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/sharded-kv.wasm" "$c/directory.wasm" "$c/map-operator.wasm"
 ```
 
 Name them in the app's [`wasmkeep.toml`](project-file.md), beside your own class,
@@ -481,8 +481,45 @@ An SDK before 0.26 stored messages up to almost 16 MiB. One very close to that
 stopped its queue: every lease failed on it, and those behind it waited. Now
 it goes out if it is at least 128 bytes below 16 MiB. A larger one fits in no call. The queue
 moves it to the dead letters without counting an attempt, and goes on. `dead_letters`
-of a client lists it with an empty body and the reason `too large: ... bytes`; the
-queue's own class gets the whole body from `store::dead_letters`.
+of a client lists it with an empty body, `body_omitted` and the reason `too large: ... bytes`; the
+queue's own class gets the whole body from `store::dead_letters`. Of a reason, a listing gives the first 8 KiB.
+
+`dead_letters` starts at the oldest each time. From 0.27, `dead_letters_after` goes on from a
+place, and `delete_dead_letters` deletes the ones that you have dealt with (up to 1,000, in one durable write):
+
+```rust
+let jobs = wasmkeep_sdk::queue::Client::new("queue/jobs");
+let (mut failed_at, mut id) = (0, 0);         // from the oldest
+loop {
+    let page = jobs.dead_letters_after(failed_at, id, 100)?;
+    let Some(last) = page.last() else { break };   // an empty page is the end
+    (failed_at, id) = (last.failed_at, last.message.id);
+    let whole = page.iter().filter(|d| !d.body_omitted);   // see below
+    let done: Vec<u64> = whole.filter(|d| handled(d)).map(|d| d.message.id).collect();
+    jobs.delete_dead_letters(&done)?;         // one flag for each: whether it was there
+}
+```
+
+The place goes over the letters that are there. One that comes meanwhile can be before it, with a smaller id in the same
+millisecond, or after a clock was set back. To follow new ones, start again from `0, 0` each time. A limit of 0 is refused: its
+page would look like the end.
+
+To send one again, `send` its body, then delete it. If the actor stops between the two, it is there twice, so
+nothing is lost.
+
+**Never send one again that has `body_omitted`.** Its body did not fit in the call, and the empty one is only in its place: with
+an empty message sent and the letter deleted, the message is gone. Recover it in the queue's own class first: there
+`store::dead_letters_after(failed_at, id - 1, 1)` has the whole body. Handle it there, or keep it in an object store, or send it in
+parts, as it is too large for one message. Then delete the letter. A message that was sent empty has no body either, and not this flag.
+
+The class makes an index for these pages when it starts. In a database that is full, or with more than 250,000 dead letters or
+512 MiB of them, it goes without. Pages then read every letter, and take longer; near 1 GiB on a slow node one can run out of the
+[time that an event has for SQL](reference/cli.md). The next build that you deploy tries again. If your class has statements of its own in
+`on_init`, put them before `queue::store::init`: the index can use up what is left of that time.
+
+The queue's class needs an SDK from 0.27 too: an older one refuses both calls, and the error says so. The other SDKs have
+the same two: `deadLettersAfter` and `deleteDeadLetters` in TypeScript, Zig and D, `DeadLettersAfter` and `DeleteDeadLetters` in Go,
+`dead_letters_after` and `delete_dead_letters` in Python and MoonBit, `wk_queue_get_dead_letters_after` and `wk_queue_delete_dead_letters` in C.
 
 ## TypeScript
 

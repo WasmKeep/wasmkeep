@@ -16,9 +16,9 @@ if the run later fails or is cancelled.
 
 ## Deploy the engine and a handler
 
-Use `workflow.wasm` from the [release](https://github.com/WasmKeep/wasmkeep/releases)
-that matches your node. Verify it against the signed `SHA256SUMS`.
-Its licenses are in `THIRD_PARTY_NOTICES-components.txt`. The older
+Use `workflow.wasm` from `wasmkeep-components-<version>.tar.gz`, a file of the
+[release](https://github.com/WasmKeep/wasmkeep/releases) that matches your node.
+Verify the archive against the signed `SHA256SUMS`. The licenses are in it. The older
 `workflows-orders.wasm` and `workflows-ledger.wasm` serve the replay example.
 
 To build from source, run these commands from the repository root.

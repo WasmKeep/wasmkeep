@@ -641,16 +641,18 @@ void wk_queue_encode_bodies(wk_writer *w, const wk_bytes *bodies, size_t count) 
 
 bool wk_queue_decode_bodies(const void *p, size_t len, wk_kv_keys *out) { return decode_byte_list(p, len, out); }
 
-void wk_queue_encode_dead(wk_writer *w, const wk_queue_dead_letter *items, size_t count) {
+void wk_queue_encode_dead(wk_writer *w, const wk_queue_dead_letter *items, size_t count, bool page) {
   wk_write_u64(w, count);
   for (size_t i = 0; i < count; i++) {
     write_message(w, &items[i].message);
     wk_write_u64(w, items[i].failed_at);
     wk_write_bytes(w, items[i].reason.ptr, items[i].reason.len);
+    if (page) wk_write_u64(w, items[i].body_omitted);
   }
 }
 
-bool wk_queue_decode_dead(const void *p, size_t len, wk_queue_dead_letters *out) {
+bool wk_queue_decode_dead(const void *p, size_t len, bool page, wk_queue_dead_letters *out) {
+  static const char left_out[] = "too large: ";
   wk_reader r = wk_reader_of(p, len);
   wk_queue_dead_letters list = {NULL, 0};
   size_t cap = 0;
@@ -660,9 +662,10 @@ bool wk_queue_decode_dead(const void *p, size_t len, wk_queue_dead_letters *out)
     wk_queue_dead_letter d;
     const uint8_t *reason;
     size_t reason_len;
+    uint64_t omitted = 0;
     /* The reason must be UTF-8 (Rust: String::from_utf8). */
     if (!read_message(&r, &d.message) || !wk_read_u64(&r, &d.failed_at) || !wk_read_bytes(&r, &reason, &reason_len) ||
-        !wk_utf8_valid(reason, reason_len)) {
+        !wk_utf8_valid(reason, reason_len) || (page && !wk_read_u64(&r, &omitted)) || omitted > 1) {
       wk_queue_dead_letters_free(&list);
       return false;
     }
@@ -672,6 +675,10 @@ bool wk_queue_decode_dead(const void *p, size_t len, wk_queue_dead_letters *out)
     }
     d.message.body = wk_bytes_dup(d.message.body.ptr, d.message.body.len);
     d.reason = wk_bytes_dup(reason, reason_len);
+    /* The listing of before has no place for it but the reason. */
+    d.body_omitted = page ? omitted == 1
+                          : d.message.body.len == 0 && reason_len >= sizeof left_out - 1 &&
+                                memcmp(reason, left_out, sizeof left_out - 1) == 0;
     list.items[list.count++] = d;
   }
   if (!wk_reader_empty(&r)) {

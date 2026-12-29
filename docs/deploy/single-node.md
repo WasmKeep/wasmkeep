@@ -17,32 +17,29 @@ This page serves the project of [your first hour](../tutorials/first-actor.md),
 
 Each [release on GitHub](https://github.com/WasmKeep/wasmkeep/releases)
 carries, for x86_64 and aarch64 Linux (glibc 2.28 or newer: RHEL 8,
-Debian 10, Ubuntu 20.04 and later), a tarball with the binary and its
-third-party notices, a CycloneDX SBOM, `SHA256SUMS`, and a Sigstore bundle
-for each file. CI builds and signs them (`.github/workflows/release.yml`);
-no key is involved, the signature's certificate names the workflow and
-the tag. The example components (`counter.wasm`, the same counter in
-TypeScript, Python, Go, C and Zig as `counter-<lang>.wasm`, and the others)
-are attached too, with `THIRD_PARTY_NOTICES-components.txt`, the notices of
-the libraries and language runtimes compiled into them, and the C and Zig
-SDKs as archives; each
-has its own bundle, checked the same way. To check a download with cosign 3
-(the version that signs them), here for `v0.26.1`:
+Debian 10, Ubuntu 20.04 and later), a tarball with the binary, its
+third-party notices and its CycloneDX SBOM. Beside them are one archive of
+components that are built already (classes for apps in every language, and
+counters to try) and the C and Zig SDKs. `SHA256SUMS` names every file, and it
+is what is signed, in `SHA256SUMS.sigstore.json`. CI builds and signs
+(`.github/workflows/release.yml`); no key is involved, the signature's
+certificate names the workflow and the tag. To check a download with cosign 3
+(the version that signs), here for `v0.26.1`:
 
 ```bash
 f=wasmkeep-0.26.1-x86_64-unknown-linux-gnu.tar.gz
-for file in "$f" "$f.sigstore.json"; do
+for file in "$f" SHA256SUMS SHA256SUMS.sigstore.json; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v0.26.1/$file"
 done
-cosign verify-blob --bundle "$f.sigstore.json" \
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   --certificate-identity https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v0.26.1 \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
-tar xzf "$f" && cd "${f%.tar.gz}" && sudo install -m 755 wasmkeep /usr/local/bin/wasmkeep
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS &&
+  grep "  $f\$" SHA256SUMS | sha256sum -c - &&
+  tar xzf "$f" && cd "${f%.tar.gz}" && sudo install -m 755 wasmkeep /usr/local/bin/wasmkeep
 ```
 
-`SHA256SUMS` lists every file of the release, for tools that check
-checksums; it is signed like the rest, so verify its own bundle the same
-way before trusting it.
+The first `OK` says who made `SHA256SUMS`, the second that your file is the one it
+names. Any other file of the release is checked the same way.
 
 Or build on the server, or on a machine with the same OS and CPU
 architecture:

@@ -11,6 +11,7 @@ use super::*;
 mod asks;
 mod carry;
 mod commands;
+mod files;
 mod finish;
 
 type Stream<T> = futures_util::stream::BoxStream<'static, object_store::Result<T>>;
@@ -541,6 +542,10 @@ const fn current(number: u64, oldest: u64, used: Use) -> Current {
         oldest,
         used,
         files: None,
+        turn: wasmkeep_cluster::sealed_state::Turn {
+            links: None,
+            since: None,
+        },
     }
 }
 

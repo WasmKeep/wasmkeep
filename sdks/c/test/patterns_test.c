@@ -2097,6 +2097,88 @@ static void test_mapped_list_bounded(void) {
   fake_reset(NULL, NULL);
 }
 
+/* ------------------------------------------------ dead letters, by page */
+
+static const char *dead_status, *dead_body;
+static char dead_seen[256];
+
+static void dead_reply(int index, const call_seen *c, reply *r) {
+  (void)index;
+  int n = snprintf(dead_seen, sizeof dead_seen, "%s %s||", c->method, c->path);
+  for (size_t i = 0; i < c->body.len && (size_t)n + 2 < sizeof dead_seen; i++)
+    n += snprintf(dead_seen + n, sizeof dead_seen - (size_t)n, "%02x", c->body.ptr[i]);
+  r->status = (uint16_t)dec(dead_status);
+  for (const char *h = dead_body; h[0] && h[1]; h += 2) {
+    char two[3] = {h[0], h[1], 0};
+    wk_write_u64(&r->body, 0);
+    r->body.len -= 7;
+    r->body.ptr[r->body.len - 1] = (uint8_t)strtoul(two, NULL, 16);
+  }
+}
+
+static void test_dead_letter_vectors(void) {
+  lines v = vectors("../../../conformance/patterns/helpers-0.27.0.txt");
+  size_t seen = 0;
+  for (size_t i = 0; i < v.count; i++) {
+    if (!strstr(v.at[i], "|queue.")) continue;
+    seen++;
+    char *f[6] = {0}, *own, said[512] = "";
+    split(v.at[i], '|', f, 6, &own);
+    bool request = strcmp(f[0], "request") == 0;
+    dead_status = request ? "503" : f[2];
+    dead_body = request ? "" : f[3];
+    fake_reset(dead_reply, NULL);
+    wk_queue q = wk_queue_client("queue/jobs");
+    wk_queue_error err;
+    bool ok;
+    if (strcmp(f[1], "queue.dead-delete") != 0) {
+      wk_queue_dead_letters dead;
+      ok = strcmp(f[1], "queue.dead") == 0 ? wk_queue_get_dead_letters(&q, 100, &dead, &err)
+                                           : wk_queue_get_dead_letters_after(&q, 9, 2, 100, &dead, &err);
+      for (size_t k = 0; ok && k < dead.count; k++) {
+        wk_queue_dead_letter *d = &dead.items[k];
+        CHECK(d->message.body.len == 0 || (d->message.body.len == 4 && memcmp(d->message.body.ptr, "fail", 4) == 0));
+        size_t n = strlen(said);
+        snprintf(said + n, sizeof said - n, "%s%u/%u@%u:%s%s %u %.*s", k ? " " : "", (unsigned)d->message.id,
+                 (unsigned)d->message.attempt, (unsigned)d->message.enqueued_at, d->message.body.len ? "6661696c" : "",
+                 d->body_omitted ? "omitted" : "", (unsigned)d->failed_at, (int)d->reason.len, d->reason.ptr);
+      }
+      if (ok) wk_queue_dead_letters_free(&dead);
+    } else {
+      const uint64_t ids[3] = {2, 9, 4};
+      bool deleted[3];
+      ok = wk_queue_delete_dead_letters(&q, ids, 3, deleted, &err);
+      if (ok) snprintf(said, sizeof said, "%d %d %d", deleted[0], deleted[1], deleted[2]);
+    }
+    if (request) {
+      char want[256];
+      snprintf(want, sizeof want, "%s||%s", f[2], f[4]);
+      CHECK_STR(dead_seen, want, v.at[i]);
+    } else if (strcmp(f[0], "answer") == 0) {
+      CHECK(ok);
+      CHECK_STR(said, f[4], v.at[i]);
+    } else if (strcmp(f[0], "other") == 0) {
+      CHECK(!ok && err.kind == WK_QUEUE_REFUSED && !strstr(err.message, "0.27"));
+    } else {
+      CHECK(!ok);
+      CHECK_STR(err.kind == WK_QUEUE_CALL ? "call" : err.kind == WK_QUEUE_REFUSED ? "refused" : "?", f[4], v.at[i]);
+      CHECK_STR(err.message, f[5], v.at[i]);
+    }
+    free(own);
+  }
+  CHECK(seen == 35);
+  lines_free(&v);
+  /* A page of none would look like the end: the queue is not asked. */
+  dead_seen[0] = 0;
+  fake_reset(dead_reply, NULL);
+  wk_queue q = wk_queue_client("queue/jobs");
+  wk_queue_error err;
+  wk_queue_dead_letters none;
+  CHECK(!wk_queue_get_dead_letters_after(&q, 0, 0, 0, &none, &err) && err.kind == WK_QUEUE_REFUSED && !dead_seen[0]);
+  CHECK_STR(err.message, "queue answered 400: a page of dead letters has a limit of at least 1", "limit 0");
+  fake_reset(NULL, NULL);
+}
+
 /* ---------------------------------- what each client says of an answer */
 
 static const char *said_answer;
@@ -2801,6 +2883,7 @@ int main(void) {
   test_room();
   test_room_disconnect();
   test_mapped_list_failure_and_version();
+  test_dead_letter_vectors();
   test_client_error_vectors();
   test_point_vectors();
   test_directory_map();

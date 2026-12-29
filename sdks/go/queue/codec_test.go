@@ -31,7 +31,7 @@ func TestQueueFramesRoundTrip(t *testing.T) {
 		t.Fatal(got, ok)
 	}
 	dead := []DeadLetter{{Message: messages[0], FailedAt: 9, Reason: "attempts exhausted"}}
-	if got, ok := decodeDead(encodeDead(dead)); !ok || !reflect.DeepEqual(got, dead) {
+	if got, ok := decodeDead(encodeDead(dead, false), false); !ok || !reflect.DeepEqual(got, dead) {
 		t.Fatal(got, ok)
 	}
 	// Golden bytes: a message as Rust frames it.
@@ -96,7 +96,7 @@ func TestMalformedFramesAreRefused(t *testing.T) {
 	}
 	// A dead letter's reason must be UTF-8 (Rust: `String::from_utf8`).
 	var d wire.Writer
-	if _, ok := decodeDead(d.U64(1).U64(1).U64(1).U64(0).Bytes([]byte("x")).U64(9).Bytes([]byte{0xff}).Finish()); ok {
+	if _, ok := decodeDead(d.U64(1).U64(1).U64(1).U64(0).Bytes([]byte("x")).U64(9).Bytes([]byte{0xff}).Finish(), false); ok {
 		t.Fatal("reason")
 	}
 	// A huge count with no items fails rather than allocating.

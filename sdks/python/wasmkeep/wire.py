@@ -376,6 +376,10 @@ class DeadLetter:
     """When it was dead-lettered (ms since the Unix epoch)."""
     reason: str
     """Why: attempts exhausted, or the last delivery error."""
+    body_omitted: bool = False
+    """The body does not fit in a call, and `message.body` is empty in its
+    place: do not send that one again. The queue has it still, and its own class
+    reads it."""
 
 
 T = TypeVar("T")
@@ -483,14 +487,18 @@ def decode_bodies(buf: bytes) -> Optional[List[bytes]]:
     return _list(buf, lambda r: r.bytes())
 
 
-def encode_dead(items: Sequence[DeadLetter]) -> bytes:
+def encode_dead(items: Sequence[DeadLetter], page: bool = False) -> bytes:
+    """The dead letters of a listing, or of a `page`, which also says of each
+    whether its body was left out."""
     w = Writer().u64(len(items))
     for d in items:
         _write_message(w, d.message).u64(d.failed_at).bytes(d.reason.encode())
+        if page:
+            w.u64(int(d.body_omitted))
     return w.finish()
 
 
-def _read_dead(r: Reader) -> Optional[DeadLetter]:
+def _read_dead(r: Reader, page: bool) -> Optional[DeadLetter]:
     message = _read_message(r)
     failed_at = r.u64()
     reason = r.bytes()
@@ -498,13 +506,18 @@ def _read_dead(r: Reader) -> Optional[DeadLetter]:
         return None
     try:
         # Rust's `String::from_utf8`: invalid UTF-8 is malformed.
-        return DeadLetter(message, failed_at, reason.decode("utf-8"))
+        said = reason.decode("utf-8")
     except UnicodeDecodeError:
         return None
+    if not page:
+        # The listing of before has no place for it but the reason.
+        return DeadLetter(message, failed_at, said, not message.body and said.startswith("too large: "))
+    omitted = r.u64()
+    return None if omitted is None or omitted > 1 else DeadLetter(message, failed_at, said, omitted == 1)
 
 
-def decode_dead(buf: bytes) -> Optional[List[DeadLetter]]:
-    return _list(buf, _read_dead)
+def decode_dead(buf: bytes, page: bool = False) -> Optional[List[DeadLetter]]:
+    return _list(buf, lambda r: _read_dead(r, page))
 
 
 # ----------------------------------------------------------------- workflow

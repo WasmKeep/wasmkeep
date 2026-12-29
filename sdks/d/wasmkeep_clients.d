@@ -115,7 +115,8 @@ private bool callActor(const(char)[] address, const(char)[] method, const(char)[
 
 /// `who answered <status>: <body, trimmed>`.
 private void refused(const(char)* who, ushort status, const(ubyte)[] body, bool mutation = false) {
-    const rejected = status == 400 || status == 403 || status == 404 || status == 405 || status == 413 || status == 503;
+    const rejected = status == 400 || status == 403 || status == 404 || status == 405 || status == 413 || status == 501
+        || status == 503;
     auto text = trimmed(body);
     failWith(mutation && !rejected ? "call" : "refused", "%s answered %u: %.*s", who, cast(uint) status, cast(int) text.length, text.ptr);
 }
@@ -409,6 +410,9 @@ struct QueueStats {
     ulong dead;
 }
 
+private enum before027 = "the queue's class is built with an SDK before 0.27, which cannot do this: "
+    ~ "build it again and deploy it";
+
 /// The queue at address (`class/name`).
 QueueClient queueClient(const(char)[] address) => QueueClient(address);
 
@@ -424,7 +428,11 @@ struct QueueClient {
         CallResponse r;
         if (!callActor(address, method, path, headers, body, r)) return false;
         if (r.status != 200) {
-            refused("queue", r.status, r.body, method == "POST");
+            // What 0.27 added is under /dead/: this is an older class's answer to it.
+            enum added = queuePrefix ~ "/dead/";
+            const old = r.status == 404 && path.length > added.length && path[0 .. added.length] == added
+                && cast(const(char)[]) r.body == "not a queue operation\n";
+            refused("queue", r.status, old ? cast(const(ubyte)[]) before027 : r.body, method == "POST");
             return false;
         }
         reply = r.body;
@@ -487,14 +495,7 @@ struct QueueClient {
         const(ubyte)[] reply;
         const ok = exchange("POST", join(queuePrefix, "/settle"), null, w.data, reply);
         w.release();
-        if (!ok) return false;
-        ulong[] counts;
-        if (!decodeCounts(reply, &arena, counts) || counts.length != items.length) return badReply(true);
-        foreach (c; counts) if (c > 1) return badReply(true);
-        auto flags = (cast(bool*) arena(counts.length))[0 .. counts.length];
-        foreach (i, c; counts) flags[i] = c == 1;
-        current = flags;
-        return true;
+        return ok && flagsOf(reply, items.length, current);
     }
 
     private int settleOne(ulong id, uint attempt, Outcome o) const {
@@ -534,6 +535,48 @@ struct QueueClient {
         DeadLetter[] got;
         if (!decodeDead(reply, &arena, got)) return badReply();
         dead = got;
+        return true;
+    }
+
+    /// The dead letters after the one of (failedAt, id), oldest first: at
+    /// most limit (1 or more), and fewer when their bodies fill a call. From
+    /// 0, 0 they are all there; an empty page is the end. One that comes
+    /// meanwhile can be before the place: to follow new ones, start again from
+    /// 0, 0. A queue whose class is built with an SDK before 0.27 refuses this.
+    bool deadLettersAfter(ulong failedAt, ulong id, uint limit, out const(DeadLetter)[] dead) const {
+        if (limit == 0) { // A page of none would look like the end.
+            failWith("refused", "queue answered 400: a page of dead letters has a limit of at least 1");
+            return false;
+        }
+        const(ubyte)[] reply;
+        auto path = join(queuePrefix, "/dead/page?failed_at=", number(failedAt), "&id=", number(id), "&limit=", number(limit));
+        if (!exchange("GET", path, null, null, reply)) return false;
+        DeadLetter[] got;
+        if (!decodeDead(reply, &arena, got, true)) return badReply();
+        dead = got;
+        return true;
+    }
+
+    /// Deletes dead letters (at most `maxBatch`) in one durable write; one
+    /// flag per id into deleted, true where it was there. A queue whose class
+    /// is built with an SDK before 0.27 refuses this.
+    bool deleteDeadLetters(const(ulong)[] ids, out const(bool)[] deleted) const {
+        Writer w;
+        encodeCounts(w, ids);
+        const(ubyte)[] reply;
+        const ok = exchange("POST", join(queuePrefix, "/dead/delete"), null, w.data, reply);
+        w.release();
+        return ok && flagsOf(reply, ids.length, deleted);
+    }
+
+    // One flag for each of the n items of a call.
+    private static bool flagsOf(const(ubyte)[] reply, size_t n, out const(bool)[] into) {
+        ulong[] counts;
+        if (!decodeCounts(reply, &arena, counts) || counts.length != n) return badReply(true);
+        foreach (c; counts) if (c > 1) return badReply(true);
+        auto flags = (cast(bool*) arena(counts.length))[0 .. counts.length];
+        foreach (i, c; counts) flags[i] = c == 1;
+        into = flags;
         return true;
     }
 }

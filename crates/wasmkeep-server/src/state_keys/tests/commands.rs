@@ -2285,6 +2285,38 @@ async fn giving_up_without_an_answer_says_that_the_mark_may_be_gone() {
     assert_eq!(said_so, 1, "one write is made");
 }
 
+/// From a floor of 0.27 the mark carries a count, and an app that was given up says so. Both
+/// are read as the older lines were, and each command writes a line that was never there:
+/// one that got no answer cannot land on a later one that says the same.
+#[tokio::test]
+async fn from_a_floor_of_0_27_each_mark_is_a_new_line() {
+    let (app, _) = half_way().await;
+    let marked = floor::Record {
+        sealed: true,
+        ..floor::Record::plain(floor::COUNTED)
+    };
+    put_at(&app, FLOOR, &floor::encode_record(marked)).await;
+    let operator =
+        Operator::new(app.store.clone(), "prod", "acme", "shop").with_built(floor::COUNTED);
+    let line = async || {
+        let body = String::from_utf8(body_of_at(&app, FLOOR).await).unwrap();
+        body.lines().nth(2).map(str::to_owned)
+    };
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
+    assert!(operator.give_up().await.unwrap());
+    assert_eq!(line().await.as_deref(), Some("state-unsealed 1"));
+    assert_eq!(app.marked().await, Ok(Marked::Never));
+    assert!(!operator.give_up().await.unwrap());
+    assert_eq!(line().await.as_deref(), Some("state-unsealed 1"));
+    for count in 2..4 {
+        app.mark_for_tests().await;
+        assert_eq!(line().await, Some(format!("state-sealed {count}")));
+        assert_eq!(app.marked().await, Ok(Marked::Sealed));
+    }
+    assert!(operator.give_up().await.unwrap());
+    assert_eq!(line().await.as_deref(), Some("state-unsealed 4"));
+}
+
 /// Not beside a restore, of an actor or of the app; nor if something else than the history
 /// was ever encrypted: a staged restore, or what a map was asked.
 #[tokio::test]

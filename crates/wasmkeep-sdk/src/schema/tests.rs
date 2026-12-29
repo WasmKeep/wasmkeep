@@ -1,6 +1,9 @@
 use super::*;
 use crate::json::{self, Json};
 
+mod release_tests;
+mod values_tests;
+
 /// Every pattern this SDK keeps tables for.
 fn patterns() -> Vec<&'static Pattern> {
     vec![

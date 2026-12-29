@@ -78,6 +78,10 @@ pub enum Operation {
     FinishRotation,
     StateSeal,
     StateSealFinish,
+    StateSealFilesLinks,
+    StateSealFilesGiveUp,
+    StateSealFiles,
+    StateSealFilesFinish,
     StateRewriteCurrent,
     StateRotateKey,
     StateRotateFinish,
@@ -112,6 +116,10 @@ impl Operation {
         match self {
             Self::StateSeal => "state-seal",
             Self::StateSealFinish => "state-seal-finish",
+            Self::StateSealFilesLinks => "state-seal-files-links",
+            Self::StateSealFilesGiveUp => "state-seal-files-give-up",
+            Self::StateSealFiles => "state-seal-files",
+            Self::StateSealFilesFinish => "state-seal-files-finish",
             Self::StateRewriteCurrent => "state-rewrite-current",
             Self::StateRotateKey => "state-rotate-key",
             Self::StateRotateFinish => "state-rotate-finish",
@@ -588,6 +596,7 @@ impl Change {
                         Operation::ClusterDrain(_)
                             | Operation::ActorMove(..)
                             | Operation::StateSeal
+                            | Operation::StateSealFiles
                             | Operation::StateRotateKey
                             | Operation::StateWasRestored(_)
                     ) =>

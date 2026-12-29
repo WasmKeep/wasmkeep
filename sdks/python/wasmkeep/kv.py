@@ -543,7 +543,7 @@ def _written(status: int, body: bytes, *, delete: bool = False, mapped: bool = T
         raise KvError("conflict")
     if status != 200:
         error = _refused(status, body)
-        if status in (400, 403, 404, 405, 413, 503):
+        if status in (400, 403, 404, 405, 413, 501, 503):
             raise error
         raise KvError("call", str(error), status)
     v = Reader(body).u64()

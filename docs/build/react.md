@@ -297,14 +297,14 @@ component, as `wasmkeep dev` does in [your first hour](../tutorials/first-actor.
 
 After each change the actor publishes into a **room** with the list's name, and every open page of that list is told
 at once. Whoever only wants to load the list again needs no more than that. A room's classes come with each release,
-ready to deploy: `big-room.wasm`, for four classes, and `directory.wasm`. Fetch those of your version:
+ready to deploy, in one archive: `big-room.wasm`, for four classes, and `directory.wasm`. Fetch those of your version:
 
 <!-- test: components -->
 ```bash
 v=$(wasmkeep --version | cut -d' ' -f2)
-for f in big-room.wasm directory.wasm; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
-done
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/big-room.wasm" "$c/directory.wasm"
 ```
 
 A page reaches a room through the app's **front**, which says who may read it:

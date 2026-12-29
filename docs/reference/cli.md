@@ -812,7 +812,7 @@ Usage: `wasmkeep secrets reset [OPTIONS] --bucket <BUCKET> --app <APP> --new-key
 
 ### `wasmkeep state`
 
-The state of an app's actors, but not its files, encrypted in the bucket (ADR 0051), and the keys for it
+An app's state and its files, encrypted in the bucket (ADR 0051 and 0063), and the keys for it
 
 Usage: `wasmkeep state [OPTIONS] <COMMAND>`
 
@@ -832,7 +832,7 @@ Usage: `wasmkeep state status [OPTIONS] --bucket <BUCKET> --app <APP>`
 
 #### `wasmkeep state seal`
 
-Encrypt the state of an app's actors, but not its files, in the bucket from now on, for good.
+Encrypt the state of an app's actors in the bucket from now on, for good.
 
 Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-key <FILE>`
 
@@ -849,6 +849,10 @@ Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-ke
 | `--no-estimate` |  | Do not list the app's whole history to say how much that is: it takes minutes for a very large app |
 | `--wait <SECS>` | `600` | How long to wait for the nodes, in seconds. |
 | `--finish` |  | The last step, once the nodes have written all that was there before again: from then on the app takes encrypted objects only, for good. |
+| `--files` |  | The files (`wasmkeep:actor/blobs`) of an app whose state is encrypted already, and that has some in the clear. |
+| `--links-only` |  | The first step: links to files lead to a node from now on, never to the bucket itself, and nodes look at how each file begins. |
+| `--give-up` |  | Take the first step back. |
+| `--node-has-ended <NODE>` |  | Say that this node has stopped for good: its process ended, or its machine is deleted. |
 | `--rewrite-current` |  | Write `state-keys/current` again, once lost or damaged. |
 | `--oldest <NUMBER>` |  | The oldest data key number the app accepts. |
 | `--give-up-older-objects` |  | Give up, for good, the objects of the history that are encrypted under a lower number than `--oldest`: they can never be read again |

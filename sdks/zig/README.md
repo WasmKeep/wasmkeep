@@ -35,7 +35,7 @@ comptime {
 ```
 
 A release carries this SDK as
-`wasmkeep-zig-sdk-<version>.tar.gz`, signed like its other files: the Zig
+`wasmkeep-zig-sdk-<version>.tar.gz`, named in its signed `SHA256SUMS`: the Zig
 files, the C SDK with its bindings already generated, the WIT and the
 componentize script, so building needs no clone and no wit-bindgen. Its
 README has the build command for the extracted directory.

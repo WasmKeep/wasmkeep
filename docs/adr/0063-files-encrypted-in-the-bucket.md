@@ -1,7 +1,7 @@
 # 0063. An app's files encrypted in the bucket
 
-- Status: accepted, built in 0.26 for apps that begin with it (section 7). An app that is
-  there already cannot get there yet (section 8)
+- Status: accepted, built in 0.26 for apps that begin with it (section 7). For an app that is
+  there already, built in 0.27 (section 8)
 - [Issue 967](https://github.com/WasmKeep/wasmkeep/issues/967)
 - Follows [ADR 0030](0030-files-and-static-assets.md) (files) and
   [ADR 0051](0051-actor-state-encrypted-in-the-bucket.md) (state, the data keys, and the
@@ -270,14 +270,17 @@ So, for an app whose files are encrypted:
   one tag each, and takes a link that any of its own keys signed. A change of the secrets key
   goes node by node, twice (the new key added, then the old one removed): at each step every
   node holds a key that every other holds, so a link from any node is good on any other, in
-  whatever order the keys were given. Once the old key is off every node, nothing it signed
-  opens anything. A link lives an hour at most.
+  whatever order the keys were given. A link outlives a step, an hour at most: one that a node
+  signed before it got the new key is good only where the old one is. **So the old key goes from
+  the first node an hour after the last one got the new key.** Once it is off every node, nothing
+  it signed opens anything.
 - **A node without a secrets key** makes no such link (`unavailable`, saying why) and takes
   none (`403`). It cannot open the app's state or files either, and serves nothing of it.
 - **When the answer changes under a running node.** How the files stand is asked for each
-  link that is made and each that is taken, as for a read. From the moment a node reads that
-  the files are encrypted, it signs the second form and refuses the first, the ones it made
-  itself with them. Today that moment is the app's first deploy.
+  link that is made and each that is taken, as for a read. An app that begins encrypted has the
+  second form alone from its first deploy. In one that is there already, a node signs the second
+  form from the moment it reads step 1 of section 8, and refuses the first from the moment it
+  reads step 2, the ones it made itself with them.
 - **A restore, and an app created again,** have another epoch, which is in the record: a link
   from before is refused for that, as it always was. The secrets key may be the same.
 - **What whoever holds a secrets key can do** is what they could before: they open the files
@@ -288,7 +291,7 @@ So, for an app whose files are encrypted:
 that the bucket does not. But whoever can read the bucket and reach a node can write through one:
 a new file under any key that is free, of any actor's, up to the app's limits. They cannot replace
 or delete a file, nor read or change the app's state. This is so for every app whose files are
-not encrypted, and it stays so until such an app can have its files encrypted
+not encrypted, and it stays so until step 2 of section 8
 ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)). An app that takes uploads by links
 should not trust a file for being there.
 
@@ -391,7 +394,162 @@ looks for an encrypted file, and refuses to write a line that says nothing of th
 **What it cannot do yet:** a restore of a backup from before is refused in such an app, since it
 takes nothing in the clear.
 
-## 8. What is still to be written here
+## 8. An app that is there already
 
-How an app that is there already gets there: links to nodes first, then a pass over its old
-files.
+Its state is encrypted already ([ADR 0051](0051-actor-state-encrypted-in-the-bucket.md)). What
+is in the way of its files is what other processes may still do: a link to the bucket that is
+out would give the sealed bytes, and a node that has not read of it writes in the clear. So
+there are three steps. Each is a command, and one write of the app's line, on the condition that
+the line still is the one that was read.
+
+| Step | Command | The line says | Back? |
+| --- | --- | --- | --- |
+| 1. Links | `state seal --files --links-only` | `files=links:<made>` | yes, with `--files --give-up` |
+| 2. Encrypt | `state seal --files --key-is-backed-up COPY --yes` | `files=sealed:<oldest>` | no |
+| 3. The end | `state seal --files --finish` | `files=sealed-only:<oldest>` | no |
+
+`<oldest>` is the data key number in use at step 2: no file is under an older one. Step 1 refuses
+as long as the app's floor or a live node is of a release that does not know `links`.
+An older one takes such a line for corrupt, and refuses the app. `<made>` is when step 1 was made
+(Unix ms, the bucket's clock). It can be taken back and made again, and then the line would be the
+same to the letter: a command that stood still meanwhile could say of the second time what it
+had found of the first.
+
+**What a node does:**
+
+| At | A link | A file it writes | A file it reads |
+| --- | --- | --- | --- |
+| nothing said | as `--blob-links` says | in the clear | is given as it lies there |
+| `links` | leads to a node, whatever `--blob-links` says | in the clear. One that begins with `WKSEAL` and a zero is refused: later nobody could tell it from a sealed one | its beginning is looked at. If it is sealed, the line is read anew: it is opened if files are encrypted by now, else given as it is |
+| `sealed` | leads to a node | sealed | is opened, or given if in the clear |
+| `sealed-only` | leads to a node | sealed | is opened. In the clear, it is refused |
+
+So nodes may read of a step at different times, and none gives out sealed bytes. A node
+without a lease cannot know whether the line it has is the last one. As long as that line says
+that files are in the clear, it gives plain files, refuses one that is sealed, and stores nothing.
+
+**A file is stored in the clear on what the node knows right before the request that stores it,**
+each time that it is sent, and not on what it knew when the write began. A large one is sent in parts
+for hours, and a process can stand still between any two requests. If files are encrypted by then, or
+the node has no lease any more, it is given up.
+
+**Links to nodes change their form at step 1** (section 5). From then on a node signs under the
+secrets keys, also while it has no lease: its links have to be good at step 2, which does not wait for
+such a node. It still takes one of the first form, given out before, for a file in the clear, so no
+link that is out stops working there. A file that turns out to be sealed is not given for such a link, by
+a node that has not heard of step 2 either: whoever reads the bucket can make one. From when a node
+hears of step 2 it refuses the first form, also for an upload whose body began to arrive before: that is
+asked again once the body is there. The hour in between is as long as a link lives.
+
+### An hour between two steps
+
+**A step comes an hour after no process goes by the one before the last any more.** An hour is
+how long a link to the bucket lives, and how long a node may take to store what it began. To it
+comes what a node's clock may be ahead, since the node says when a link ends.
+That no process does is found as for state: each live node says in its lease what it goes by,
+and one that is gone has been so for long enough. The command that sees it writes that moment
+into the line, `files=links:<made>:<ms>` or `files=sealed:<oldest>:<ms>`. So nobody has to keep a command
+running for an hour, and it does not matter which machine runs the next one. A node
+that starts later reads the line before anything else, so what was seen stays true. The next step
+takes the moment out again.
+
+`--wait` that is longer than what is left of the hour waits for it. Else the command says how long
+to wait, and writes nothing more.
+
+### The files from before
+
+After step 2 and that hour the app's collecting node, the one that does old history too, reads
+each file that is in the clear and writes it back sealed, **on the condition that it still is the
+very version that was read.** What the app writes or deletes meanwhile is another version or none,
+and the bucket refuses. That is why the pass waits: an `ETag` names content, and
+two writers in the clear can write the same. Once every writer seals, no two writes have one `ETag`.
+
+- **It needs no lease and no record.** Two nodes at it, or one that goes on after another took over,
+  send requests of which the bucket takes one. After a stop the next round lists
+  all files again, and passes over what is sealed.
+- **A file of up to 16 MiB** goes by one conditional `PUT`. **A larger one** waits on the node's
+  disk within the spool budgets, as every large write, and goes in parts whose last request has the
+  condition. Where the bucket takes none there it is left as it is, and named: written back
+  without, it could undo what the app writes. The app has to write it again itself.
+- **One that is too large to be sealed** (section 4) is left and named too.
+- A round that left nothing is followed by one a day later. One that left something is tried again,
+  at growing intervals up to a day, and at once when a `--finish` found something.
+- **Each file gets another `ETag` and time, once.** A condition with an `ETag` that the app kept
+  from before fails.
+
+`wasmkeep_blob_sealed_again_total` counts what came of each, the node's log names three of each
+round that it left, and `app files` counts what is in the clear.
+
+### The end
+
+**`--finish` reads the first bytes of every file** and refuses while one is in the clear, too large, or
+begins as a sealed one and is not in this form, with up to ten names of each. No node writes in the
+clear since the hour after step 2, so what it saw stays true, but for a machine or a process that
+stood still ([below](#what-it-does-not-cover)). Only from then on does the app refuse a
+file in the clear (section 1).
+
+Steps 1 and 2 look at the files too, for one that begins as a sealed one does: from step 1 on none
+is stored any more, and at step 2 there must be none.
+
+**A restore of the whole app brings files that nobody looked at.** Its fence and the line are two
+objects, so no condition covers both. Steps 2 and 3 take the lock of a restore, `restore-lock`, as the
+end of the state's conversion does ([ADR 0051](0051-actor-state-encrypted-in-the-bucket.md), section 7).
+They look at the files first, without it, since that can take hours. Right before they ask for the lock
+they read the line and the nodes again, and at step 2 try the kept copy of the secrets key. Under it
+they ask whether a restore left its fence, whether one ended since they began to look, and whether the
+app's files are still under the epoch that was read before the look. If one of the last two is not so they
+look at the files again. The epoch is asked for since a restore in place changes it while it prepares, and
+one that is given up puts it back: a look in between finds no file of the app at all. That many objects
+are beside the app's files is no sign of it, since that is so after every restore. What is asked under the lock is a few requests, however many nodes
+and data keys the app has: it holds for 20 seconds, and a command that needs longer writes nothing more.
+So nothing of a command that is long dead lands after a restore. Step 1, taking it back and the moment
+since when all go by a step change nothing that a restore is judged by, and take no lock.
+
+A restore still reads the line as its last step before it opens the app, and keeps it closed if what the
+app takes has changed: a version from before 0.26.1 takes no lock at the end of the state's conversion.
+When it opens an app at `sealed` it asks the nodes to look for files in the clear at once, and not a day
+after they last found none.
+
+A restore from before the encryption has files in the clear, and one of them can begin as a sealed one
+does: into an app whose files are encrypted that one is not restored. A backup from before 0.26 does not
+say how a file begins. For an app at `sealed` the restore then reads the first 32 bytes of each file in
+the archive, before it writes anything. For any other app it reads nothing more.
+
+`sim/tests/madsim_sealed_files.rs` runs the three steps with the rules of the nodes and of the commands,
+beside nodes that hear late or never or come back on an old disk, writes and links of any age,
+restores and their lock, an app created again, and commands that are cut off at any request.
+
+A deploy with `--encrypt` leaves such an app to `--finish`. It ends only what a first deploy began,
+which it knows by the version noted beside the data key (section 7).
+
+### What it does not cover
+
+- **A machine whose clock stood still** for longer than the hour can send a write from before, as for
+  state. A plain file that comes so before step 3 is found by it. One that comes after is refused by
+  every node, and what was there under that name is gone.
+- **A process that stood still between a look and its request,** also with a clock that is right. A
+  node asks right before each request that stores a file in the clear, and nothing comes between. But
+  its machine can be suspended at just that point and wake after more than the hour. Then the request
+  goes out, and ends as the one above. A process that has ended sends nothing more: before
+  `--finish`, end that of each node that does not answer, and delete a suspended machine instead of
+  waking it. `--finish` names those that the bucket shows, and refuses until each is given with
+  `--node-has-ended`: a node whose lease ran out or was fenced, and that had not said that it encrypts. A
+  clean end writes `released`, so the two are not mixed up. It cannot name one whose lease is gone. The
+  other nodes remove it a day after its last write, and a node that starts under the same id replaces it.
+  So steps 1 and 2 name those that they see too. The nodes that answer can stay. One that woke has sent what it held back, and
+  `--finish` finds it if that came before its look. Afterwards `app files` counts a file in the clear.
+- **A command that stood still under the lock.** It asks its clock before each request, and one that
+  was handed to the network right then can go out when its machine wakes. After a minute a restore takes the
+  lock over, and if it leaves the line as it is, the write still lands. So also end a `state seal` or
+  `backup restore` that stood still, and do not wake a suspended machine that ran one.
+- **An old line put back.** Who can write to the bucket can put back the line of step 1, which is
+  authentic. A node that saw a later one refuses it. One that did not gives links to nodes and reads
+  what is sealed; it writes in the clear, as with a line from before the encryption. After a
+  `--give-up` and a second step 1, the line of the first one can bring step 2 too early: then a link to
+  the bucket that is still out gives sealed bytes until it ends, an hour at most.
+- **What was copied before** stays readable: backups, old versions in a bucket that keeps them, and
+  the parts of unfinished uploads. Files of an epoch before (a restore, an app created again) are
+  not looked at either, until the nodes remove them. `--finish` says all this, and counts those. A
+  backup from before is refused by an app at `sealed-only`, as in section 7. A backup that was
+  copying files while `--finish` ended the conversion completes no run, and says to run it again:
+  it could hold a file in the clear beside a line that takes none.

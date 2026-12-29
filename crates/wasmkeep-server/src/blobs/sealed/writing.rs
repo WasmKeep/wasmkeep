@@ -10,12 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
+use wasmkeep_cluster::sealed_state::files::Stores;
 use wasmkeep_wit::wasmkeep::actor::blobs::BlobError;
 
 use super::super::bucket::{Bucket, PART};
 use super::super::keys::DEFAULT_CONTENT_TYPE;
 use super::super::{Namespace, Write, unavailable};
-use super::{NoKey, SealedError, StateRoot};
+use super::{NOT_NOW, NoKey, SealedError, StateRoot};
 use crate::sealed::file::{CHUNK, Salting, Sealer, largest_in, seal_file};
 use crate::sealed::{DataKey, ObjectName};
 
@@ -45,11 +46,30 @@ pub(in super::super) fn stored(write: &Write) -> Write {
 impl Bucket {
     /// The data key that a new file is sealed under, and the app's root; `None`: it is written in
     /// the clear.
-    async fn write_key(&self) -> Result<Option<(Arc<DataKey>, &StateRoot)>, BlobError> {
-        let Some(looks) = self.looks().await? else {
+    pub(super) async fn write_key(&self) -> Result<Option<(Arc<DataKey>, &StateRoot)>, BlobError> {
+        self.key_for(false).await
+    }
+
+    /// The same for one that is `marked`: it begins as an encrypted one does.
+    async fn key_for(&self, marked: bool) -> Result<Option<(Arc<DataKey>, &StateRoot)>, BlobError> {
+        let Some(looks) = self.stands().await? else {
             return Ok(None);
         };
-        let key = looks.reading.keys.key(looks.number).await.map_err(|e| {
+        let number = match looks.stand.stores(marked) {
+            Stores::InTheClear => return Ok(None),
+            Stores::Under(number) => number,
+            Stores::NotNow => {
+                return Err(unavailable(format!("the file was not stored: {NOT_NOW}")));
+            }
+            Stores::Marked => {
+                return Err(BlobError::NotAllowed(
+                    "the file begins with WKSEAL and a zero, as an encrypted one does, and this \
+                     app's files are about to be encrypted: write it again once they are"
+                        .into(),
+                ));
+            }
+        };
+        let key = looks.reading.keys.key(number).await.map_err(|e| {
             let (NoKey::Unasked(why) | NoKey::None(why)) = e;
             unavailable(format!(
                 "the file was not stored: it cannot be encrypted: {why}"
@@ -58,17 +78,42 @@ impl Bucket {
         Ok(Some((key, &looks.reading.root)))
     }
 
-    /// What the file `key` is sealed with; `None`: it is written in the clear.
+    /// What the file `key` that begins as `first` is sealed with; `None`: it is written in the
+    /// clear.
     pub(in super::super) async fn seal(
         &self,
         ns: &Namespace,
         key: &str,
+        first: &[u8],
     ) -> Result<Option<Seal>, BlobError> {
-        let found = self.write_key().await?;
+        let marked = first.starts_with(crate::sealed::MAGIC);
+        let found = self.key_for(marked).await?;
         Ok(found.map(|(data_key, root)| Seal {
             key: data_key,
             name: ObjectName::file(root, ns.rel(), key),
         }))
+    }
+
+    /// Asked right before a request that stores a file in the clear, which begins as `clear`
+    /// (`None`: it is sealed, and that is good at any time). What was known when the write began
+    /// may be hours old: a large file is sent in parts, and a process can stand still between two
+    /// requests. It is stored in the clear while the app's files are, by the same rule on how it
+    /// begins. An hour after the step that encrypts them no such request comes any more, and the
+    /// last step rests on that.
+    pub(in super::super) async fn stays_clear(
+        &self,
+        clear: Option<&[u8]>,
+    ) -> Result<(), BlobError> {
+        let Some(first) = clear else {
+            return Ok(());
+        };
+        let marked = first.starts_with(crate::sealed::MAGIC);
+        match self.key_for(marked).await? {
+            None => Ok(()),
+            Some(_) => Err(unavailable(
+                "the app's files began to be encrypted while this one was written: write it again",
+            )),
+        }
     }
 
     /// The largest file of type `kind` that this app may write, if that is less than a node
@@ -85,6 +130,10 @@ impl Bucket {
 }
 
 impl Seal {
+    pub(super) fn new(key: Arc<DataKey>, name: ObjectName) -> Self {
+        Self { key, name }
+    }
+
     /// The object of the file `body`, which is in memory.
     pub(in super::super) async fn whole(
         self,

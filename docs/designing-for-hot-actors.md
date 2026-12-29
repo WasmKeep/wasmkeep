@@ -388,8 +388,8 @@ CDN.
 Use the SDK broadcast room when one logical stream needs more sockets than
 one actor can hold, with ordered delivery and reconnect recovery. The room
 is still one sequencer; independent streams should use independent rooms.
-From 0.21 a release carries its classes ready to deploy, `big-room.wasm` and
-`directory.wasm`: the app writes the front, which decides who may join and publish.
+From 0.21 a release carries its classes ready to deploy (in
+`wasmkeep-components-<version>.tar.gz`), `big-room.wasm` and `directory.wasm`: the app writes the front, which decides who may join and publish.
 The browser has a client, `@wasmkeep/sdk/room-client`. See the runnable
 [TypeScript room](../examples/ts-big-room/README.md) and
 [ADR 0040](adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md).

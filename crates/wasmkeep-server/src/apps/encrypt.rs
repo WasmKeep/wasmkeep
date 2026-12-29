@@ -34,7 +34,7 @@ use wasmkeep_cluster::state_root::StateRoot;
 use wasmkeep_cluster::upgrade::{self, FILES_SEALING_RELEASE};
 
 use super::*;
-use crate::state_keys::{Current, FilesUse, OfFiles, StateKeyError, Use};
+use crate::state_keys::{Current, FilesUse, OfFiles, StateKeyError, Turn, Use};
 
 /// How long ago the line has to say `sealed` before a look at the files counts: longer than a
 /// node takes to store a file that it began to write in the clear before it read the line.
@@ -64,9 +64,9 @@ impl AppRef {
                 return Ok(());
             }
             return Err(refused(
-                "it is there already, and its files cannot be encrypted yet: only an app that \
-                 begins so has encrypted files. Its state can, with `wasmkeep state seal`. Deploy \
-                 without --encrypt, or `encrypt` in the project file",
+                "it is there already, and only a first deploy encrypts an app by itself. `wasmkeep \
+                 state seal` encrypts its state, and then `wasmkeep state seal --files` its files. \
+                 Deploy without --encrypt, or `encrypt` in the project file",
             ));
         }
         let Some(copy) = self.copy.as_ref().filter(|_| !self.secrets_keys.is_empty()) else {
@@ -199,6 +199,14 @@ impl AppRef {
         else {
             return Ok(None);
         };
+        // Of an app that was there before: what may be on its way, and a restore, are looked at there.
+        if !keys.is_of_a_first(files.oldest).await.map_err(failed)? {
+            return Ok(Some(
+                "its files from before are being encrypted. `wasmkeep app files` counts what is left, \
+                 and `wasmkeep state seal --files --finish` ends it"
+                    .into(),
+            ));
+        }
         if self.secrets_keys.is_empty() {
             return Ok(Some(format!(
                 "{still}: its first deploy was cut off, or another came between. Deploy with \
@@ -260,6 +268,7 @@ impl AppRef {
                 used: FilesUse::SealedOnly,
                 ..files
             }),
+            turn: Turn::default(),
             ..line
         };
         let ended = keys.advance(&self.secrets_keys, line, to).await;

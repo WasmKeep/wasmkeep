@@ -13,11 +13,12 @@ use object_store::{
 };
 
 use super::super::host::{Caller, Gate};
-use super::super::{Blobs, DEFAULT_MAX_FILE, links, serve, token};
+use super::super::{Blobs, DEFAULT_MAX_FILE, Write, links, serve, token};
 use super::*;
 use crate::sealed::DataKeyId;
 use crate::sealed::file::{CHUNK, seal_file};
 use crate::secrets::SecretsKey;
+use wasmkeep_wit::wasmkeep::actor::blobs::Condition;
 use wasmtime_wasi::p2::StreamError;
 
 #[allow(clippy::duplicate_mod)] // the connector's tests have it too
@@ -69,19 +70,44 @@ mod writing;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Files {
     Plain,
+    Links,
+    /// The same, on a node without a lease.
+    LinksUnsure,
+    /// A node without a lease that knows of no step.
+    Unsure,
     Sealed,
     Only,
 }
 
-/// The app's step and its keys, 3 to 7 of them.
-struct Stands(Mutex<(Files, u64)>);
+/// The app's step, as a node was told, and its keys, 3 to 7 of them.
+struct Stands(
+    Mutex<(Files, u64)>,
+    Mutex<Option<Files>>,
+    /// It comes to this step once it was asked so often.
+    Mutex<Option<(usize, Files)>>,
+);
 
 #[wasmtime_wasi::async_trait]
 impl FileKeys for Stands {
     async fn stand(&self) -> Result<Stand, String> {
+        {
+            let mut turns = self.2.lock().unwrap();
+            if let Some((asked, _)) = turns.as_mut().filter(|(asked, _)| *asked > 0) {
+                *asked -= 1;
+            } else if let Some((_, files)) = turns.take() {
+                self.0.lock().unwrap().0 = files;
+            }
+        }
         let (files, oldest) = *self.0.lock().unwrap();
-        if files == Files::Plain {
-            return Ok(Stand::InTheClear);
+        match files {
+            Files::Plain => return Ok(Stand::InTheClear),
+            Files::Links | Files::LinksUnsure | Files::Unsure => {
+                return Ok(Stand::Looks {
+                    sure: files == Files::Links,
+                    links: files != Files::Unsure,
+                });
+            }
+            Files::Sealed | Files::Only => {}
         }
         Ok(Stand::Encrypted {
             only: files == Files::Only,
@@ -89,6 +115,13 @@ impl FileKeys for Stands {
             // A test that has the oldest beyond every key has none to write with.
             number: oldest.max(5),
         })
+    }
+
+    async fn stand_anew(&self) -> Result<Stand, String> {
+        if let Some(now) = self.1.lock().unwrap().take() {
+            self.0.lock().unwrap().0 = now;
+        }
+        self.stand().await
     }
 
     async fn key(&self, number: u64) -> Result<Arc<DataKey>, NoKey> {
@@ -317,7 +350,11 @@ fn app_of(
     secrets: &[&SecretsKey],
 ) -> App {
     let tmp = tempfile::tempdir().unwrap();
-    let stands = Arc::new(Stands(Mutex::new((files, 4))));
+    let stands = Arc::new(Stands(
+        Mutex::new((files, 4)),
+        Mutex::default(),
+        Mutex::default(),
+    ));
     let presigner = presigned.then(|| {
         let s3 = object_store::aws::AmazonS3Builder::new()
             .with_bucket_name("b")
@@ -877,8 +914,8 @@ async fn an_answer_that_the_bucket_breaks_off_breaks() {
     }
 }
 
-/// The file is written again between the two requests of a part: that is said, and never an
-/// altered file, nor parts of two versions. A link looks again, and gives the new one.
+/// The file is written again between the two requests of a part: a guest and a link look again, and
+/// get the new one. Never an altered file, nor parts of two versions.
 #[tokio::test]
 async fn a_file_written_again_between_the_two_requests() {
     let old = content(3 * C);
@@ -890,12 +927,8 @@ async fn a_file_written_again_between_the_two_requests() {
             store.any_version.store(any_version, Ordering::SeqCst);
             app.put(KEY, sealed(&old)).await;
             *store.before.lock().unwrap() = Some((2, sealed(&new)));
-            match app.stream(KEY, Some((9, 9))).await {
-                Err(BlobError::Unavailable(why)) => {
-                    assert_eq!(why, "the file changed while it was opened");
-                }
-                other => panic!("{other:?}"),
-            }
+            let got = app.stream(KEY, Some((9, 9))).await.unwrap();
+            assert!(got == (new[9..18].to_vec(), true));
             app.put(KEY, sealed(&old)).await;
             store.asked();
             *store.before.lock().unwrap() = Some((2, sealed(&new)));
@@ -907,23 +940,22 @@ async fn a_file_written_again_between_the_two_requests() {
     }
 }
 
-/// The same with a file in the clear, which a sealed one replaces: on a bucket that gives
-/// whatever version is there its bytes would pass for the file.
+/// The same with a file in the clear, which a sealed one replaces, as the nodes do to each file from
+/// before: a guest that never wrote it again gets its bytes. On a bucket that gives whatever version
+/// is there the sealed ones would pass for the file.
 #[tokio::test]
 async fn a_sealed_file_never_comes_for_a_part_of_a_plain_one() {
     let old = content(3 * C);
-    // Of the same length, and of another.
-    for new in [content(3 * C - 122 - 3 * 16), content(9)] {
-        let new = sealed(&new);
+    // The same file, an object of the same length, and another.
+    for file in [old.clone(), content(3 * C - 122 - 3 * 16), content(9)] {
+        let new = sealed(&file);
         for any_version in [false, true] {
             let (app, store) = app(Files::Sealed);
             store.any_version.store(any_version, Ordering::SeqCst);
             app.put(KEY, old.clone()).await;
             *store.before.lock().unwrap() = Some((2, new.clone()));
-            match app.stream(KEY, Some((9, 9))).await {
-                Err(BlobError::Unavailable(why)) => assert_eq!(why, CHANGED),
-                other => panic!("{other:?}"),
-            }
+            let got = app.stream(KEY, Some((3, 6))).await.unwrap();
+            assert!(got == (file[3..9].to_vec(), true));
         }
     }
 }
@@ -1095,6 +1127,12 @@ fn forged(grant: token::Grant, key: &str) -> String {
 async fn a_link_signed_with_what_the_bucket_holds_opens_no_encrypted_file() {
     for (files, got, put) in [
         (Files::Plain, StatusCode::OK, StatusCode::CREATED),
+        // The file here begins as an encrypted one does.
+        (
+            Files::Unsure,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
         (Files::Sealed, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
         (Files::Only, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
     ] {
@@ -1253,4 +1291,173 @@ async fn a_link_follows_how_the_files_stand_and_is_of_one_app() {
     let spelled = record.seal_under(&link_keys(&[secrets_key()])).unwrap();
     let path = format!("{}{spelled}", links::NODE_LINK_PATH);
     assert_eq!(asked(&app, &path).await, StatusCode::FORBIDDEN);
+}
+
+/// A link that was given out before links began to lead to nodes is good until it ends, and
+/// opens nothing that is encrypted: not on a node either that hears only then that a file is.
+/// From that step on a node signs under the secrets keys.
+#[tokio::test]
+async fn a_link_from_before_the_first_step_opens_files_in_the_clear_alone() {
+    let app = app_on(Arc::new(InMemory::new()), Files::Plain, false);
+    app.put("clear", content(9)).await;
+    app.put(KEY, sealed(b"file")).await;
+    let (clear, marked) = (link_of(&app, "clear").await, link_of(&app, KEY).await);
+    for files in [Files::Links, Files::LinksUnsure, Files::Unsure] {
+        app.stands.0.lock().unwrap().0 = files;
+        assert_eq!(asked(&app, &clear).await, StatusCode::OK, "{files:?}");
+    }
+    let part = |path: &str| {
+        let request = hyper::Request::builder()
+            .uri(path)
+            .header("range", "bytes=0-1");
+        request.body(http_body_util::Empty::<Bytes>::new()).unwrap()
+    };
+    let head = |path: &str| {
+        let request = hyper::Request::builder().method("HEAD").uri(path);
+        request.body(http_body_util::Empty::<Bytes>::new()).unwrap()
+    };
+    let whole = |path: &str| {
+        let request = hyper::Request::builder().uri(path);
+        request.body(http_body_util::Empty::<Bytes>::new()).unwrap()
+    };
+    // What is refused then is not counted as good.
+    let good = || {
+        let page = crate::metrics::render(crate::metrics::Gauges::default());
+        let of = |line: &&str| {
+            line.starts_with("wasmkeep_blob_node_link_requests_total")
+                && line.contains("outcome=\"ok\"")
+        };
+        page.lines().find(of).unwrap().to_owned()
+    };
+    let before = good();
+    for request in [part(&marked), head(&marked), whole(&marked)] {
+        app.stands.0.lock().unwrap().0 = Files::Links;
+        *app.stands.1.lock().unwrap() = Some(Files::Sealed);
+        let answer = serve::serve(&app.blobs, false, request).await;
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(good(), before);
+    // What a node signs at that step is good now, and once files are encrypted.
+    // Also of one that lost its lease since: the next step may come without it.
+    for signs in [Files::Links, Files::LinksUnsure] {
+        app.stands.0.lock().unwrap().0 = signs;
+        let late = link_of(&app, "clear").await;
+        assert_ne!(clear.len(), late.len(), "{signs:?}");
+        for files in [Files::Plain, Files::Links, Files::Sealed] {
+            app.stands.0.lock().unwrap().0 = files;
+            assert_eq!(asked(&app, &late).await, StatusCode::OK, "{files:?}");
+        }
+    }
+    // One without a lease that knows of no step signs as before.
+    app.stands.0.lock().unwrap().0 = Files::Unsure;
+    assert_eq!(link_of(&app, "clear").await.len(), clear.len());
+}
+
+/// An upload's body can take an hour. One by a link that whoever reads the bucket can make is not
+/// stored if files are encrypted by then; one by a link that a secrets key signed is.
+#[tokio::test]
+async fn an_upload_by_a_link_of_the_first_form_ends_with_the_step_that_encrypts() {
+    let app = app_on(Arc::new(InMemory::new()), Files::Links, false);
+    let grant = token::Grant::Upload {
+        size: 4,
+        content_type: KIND.into(),
+    };
+    let of = ns();
+    let signed = app.blobs.link_upload(&of, "a/signed.png", 4, KIND, 60);
+    let (signed, _) = signed.await.unwrap();
+    let signed = signed.strip_prefix("https://shop.example.com").unwrap();
+    for (path, key, turns, status) in [
+        (
+            forged(grant.clone(), "a/1.png"),
+            "a/1.png",
+            false,
+            StatusCode::CREATED,
+        ),
+        (
+            forged(grant, "a/2.png"),
+            "a/2.png",
+            true,
+            StatusCode::FORBIDDEN,
+        ),
+        (signed.to_owned(), "a/signed.png", true, StatusCode::CREATED),
+    ] {
+        app.at(Files::Links, 0);
+        let stands = Arc::clone(&app.stands);
+        let body = futures_util::stream::once(async move {
+            if turns {
+                stands.0.lock().unwrap().0 = Files::Sealed;
+            }
+            Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(Bytes::from_static(b"file")))
+        });
+        let request = hyper::Request::builder()
+            .method("PUT")
+            .uri(path)
+            .header("content-length", 4)
+            .header("content-type", KIND)
+            .body(http_body_util::StreamBody::new(Box::pin(body)))
+            .unwrap();
+        let answer = serve::serve(&app.blobs, false, request).await;
+        assert_eq!(answer.status(), status, "{key}");
+        let there = app.blobs.head(&ns(), key).await.unwrap().is_some();
+        assert_eq!(there, status == StatusCode::CREATED, "{key}");
+    }
+}
+
+/// Of two nodes one is told first that files are encrypted. What it writes is a file for the other
+/// too, which is still at the step before and finds out; no link of either leads to the bucket.
+/// Until any is told, a file that begins as an encrypted one is what it is.
+#[tokio::test]
+async fn a_node_at_the_step_before_opens_what_another_encrypted() {
+    for told in [true, false] {
+        let app = app_on(Arc::new(InMemory::new()), Files::Links, true);
+        let file = content(C + 9);
+        let object = sealed(&file);
+        app.put(KEY, object.clone()).await;
+        let is = if told { &file } else { &object };
+        let there = || {
+            if told {
+                *app.stands.1.lock().unwrap() = Some(Files::Sealed);
+            }
+            app.at(Files::Links, 0);
+        };
+        // The oldest and the newest number of the line that it is told of.
+        let oldest = |app: &App| app.stands.0.lock().unwrap().1 = 4;
+        there();
+        oldest(&app);
+        let info = app.blobs.head(&ns(), KEY).await.unwrap().unwrap();
+        assert_eq!(info.size, is.len() as u64);
+        there();
+        let (_, got) = app.blobs.get(&ns(), KEY).await.unwrap().unwrap();
+        assert!(got == *is);
+        there();
+        assert!(app.stream(KEY, None).await.unwrap() == (is.clone(), true));
+        there();
+        let part = app.stream(KEY, Some((3, 100))).await.unwrap();
+        assert!(part == (is[3..103].to_vec(), true));
+        there();
+        let listed = app.blobs.list(&ns(), "", None, 9).await.unwrap().0;
+        assert_eq!(listed[0].size, is.len() as u64);
+        there();
+        assert!(app.link("GET", KEY, None).await.body == (is.clone(), true));
+    }
+}
+
+/// Without a lease a node does not hear that files are encrypted now. It gives out one that is
+/// surely in the clear, never one that may be encrypted, and stores none.
+#[tokio::test]
+async fn a_node_without_a_lease_gives_no_sealed_bytes_and_stores_nothing() {
+    let (app, _) = app(Files::Unsure);
+    let file = content(C + 9);
+    app.put("clear", file.clone()).await;
+    assert!(app.stream("clear", None).await.unwrap() == (file.clone(), true));
+    app.put(KEY, sealed(&file)).await;
+    for why in app.refusals(KEY).await {
+        assert!(why.contains("no lease"), "{why}");
+    }
+    let write = Write {
+        content_type: KIND.into(),
+        condition: Condition::Any,
+    };
+    let put = app.blobs.put(&ns(), "new", file, write, &Gate::Free).await;
+    assert!(matches!(put, Err(BlobError::Unavailable(why)) if why.contains("no lease")));
 }

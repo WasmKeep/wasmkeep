@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use wasmkeep_cli::changes::{Change, Operation, RecordArgs};
+use wasmkeep_cluster::upgrade::OLD_FILES_SEALING_BUILT;
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{
-    Finish, Finished, Lost, Operator, StateKeyError, StateKeys, Tried, Use, Wait, WithoutARecord,
+    FilesStep, FilesUse, Finish, Finished, Lost, Operator, StateKeyError, StateKeys, Tried, Use,
+    Wait, WithoutARecord,
 };
 
 #[derive(Debug, Subcommand)]
@@ -24,8 +26,8 @@ pub(crate) enum StateCommand {
     /// what it then could not check. Exits with an error when something is
     /// missing or damaged.
     Status(StatusArgs),
-    /// Encrypt the state of an app's actors, but not its files, in the bucket from now on, for
-    /// good. Files and static assets are not encrypted. Every live node must be able to serve it then; it
+    /// Encrypt the state of an app's actors in the bucket from now on, for good. Its files come
+    /// after that, with `--files`; static assets are not encrypted. Every live node must be able to serve it then; it
     /// waits until each says that all it writes is encrypted. Run again, it goes on from
     /// where it was. `--finish` ends it, once the nodes have written again what was there
     /// before.
@@ -155,6 +157,49 @@ pub(crate) struct SealArgs {
         ]
     )]
     finish: bool,
+    /// The files (`wasmkeep:actor/blobs`) of an app whose state is encrypted already, and that
+    /// has some in the clear. In three steps, each a run of this command: with `--links-only`;
+    /// an hour later without it, for good; and with `--finish` once the nodes have written back
+    /// encrypted what was there before. Each waits for the nodes, and refuses while a file is in
+    /// its way, which it names. `wasmkeep app files` says beforehand which files are, and how
+    /// much is read and written once more.
+    #[arg(
+        long,
+        hide = !OLD_FILES_SEALING_BUILT,
+        conflicts_with_all = ["rewrite_current", "files_stay_plain", "no_estimate"]
+    )]
+    files: bool,
+    /// The first step: links to files lead to a node from now on, never to the bucket itself,
+    /// and nodes look at how each file begins. Nothing is encrypted by it, and `--give-up` takes
+    /// it back.
+    #[arg(
+        long,
+        requires = "files",
+        hide = !OLD_FILES_SEALING_BUILT,
+        conflicts_with_all = ["finish", "key_is_backed_up", "yes"]
+    )]
+    links_only: bool,
+    /// Take the first step back. Once files are encrypted there is no way back.
+    #[arg(
+        long,
+        requires = "files",
+        hide = !OLD_FILES_SEALING_BUILT,
+        conflicts_with_all = [
+            "links_only", "finish", "key_is_backed_up", "backups_are_upgraded", "yes",
+        ]
+    )]
+    give_up: bool,
+    /// Say that this node has stopped for good: its process ended, or its machine is deleted. The
+    /// last step of the files refuses while the bucket names a node that went away without a clean
+    /// end, and names each. Once for every one. A name that the bucket does not show changes nothing.
+    #[arg(
+        long,
+        value_name = "NODE",
+        requires_all = ["files", "finish"],
+        conflicts_with_all = ["links_only", "give_up"],
+        hide = !OLD_FILES_SEALING_BUILT
+    )]
+    node_has_ended: Vec<String>,
     /// Write `state-keys/current` again, once lost or damaged. Refused while it
     /// is there and authentic, and when a higher data key than those that open
     /// was in use. Without `--oldest` it only shows what there is, and
@@ -329,6 +374,9 @@ fn seal(args: &SealArgs) -> anyhow::Result<()> {
             &change(Operation::StateRewriteCurrent),
         );
     }
+    if args.files {
+        return seal_files(args, &operator, &secrets, &change);
+    }
     if args.finish {
         let what = Finish::Conversion;
         return finish(
@@ -343,7 +391,8 @@ fn seal(args: &SealArgs) -> anyhow::Result<()> {
     let backed_up = args.key_is_backed_up.as_deref();
     let (copy, says) = key_is_backed_up(&secrets, &args.secrets_keys, backed_up)?;
     println!("{says}");
-    backups_are_upgraded(&args.of.bucket, args.backups_are_upgraded)?;
+    let release = wasmkeep_cluster::upgrade::BACKS_UP_SEALED;
+    backups_are_upgraded(&args.of.bucket, release, args.backups_are_upgraded)?;
     let rt = runtime()?;
     files_stay_plain(rt.block_on(operator.uses_files())?, args.files_stay_plain)?;
     before(&rt, &operator, &args.again, false)?;
@@ -362,6 +411,152 @@ fn seal(args: &SealArgs) -> anyhow::Result<()> {
         );
     }
     follow(&done.waiting, done.current.number)
+}
+
+/// `state seal --files`: one of its three steps, or the first one back.
+fn seal_files(
+    args: &SealArgs,
+    operator: &Operator,
+    secrets: &[SecretsKey],
+    change: &impl Fn(Operation) -> std::sync::Arc<Change>,
+) -> anyhow::Result<()> {
+    let (tenant, app) = &args.of.app;
+    let app = format!("{tenant}/{app}");
+    let rt = runtime()?;
+    let wait = waiting(&args.again);
+    if args.give_up {
+        let change = change(Operation::StateSealFilesGiveUp);
+        let given = async { Ok(operator.give_links_up(secrets).await?) };
+        match rt.block_on(change.run(given))? {
+            true => println!("{app}: links to files may lead to the bucket itself again."),
+            false => println!("{app}: there is nothing to take back. Nothing written."),
+        }
+        return Ok(());
+    }
+    if args.finish {
+        let change = change(Operation::StateSealFilesFinish);
+        let done = async {
+            Ok(operator
+                .finish_files(secrets, &args.node_has_ended, wait)
+                .await?)
+        };
+        let done = rt.block_on(change.run(done))?;
+        print!("{}", files_finished(&args.of.app, &done));
+        return Ok(());
+    }
+    if args.links_only {
+        let release = wasmkeep_cluster::upgrade::OLD_FILES_SEALING_RELEASE;
+        backups_are_upgraded(&args.of.bucket, release, args.backups_are_upgraded)?;
+        let change = change(Operation::StateSealFilesLinks);
+        let done = async { Ok(operator.links(secrets, wait).await?) };
+        let done = rt.block_on(change.run(done))?;
+        if done.current.files.is_some() {
+            println!("{app}: its files are encrypted already; nothing changed.");
+        } else {
+            println!(
+                "{app}: links to files lead to the nodes from now on. Nothing is encrypted yet, \
+                 and `wasmkeep state seal --files --give-up` takes this back."
+            );
+        }
+        return next_step(
+            &done,
+            "run `wasmkeep state seal --files --key-is-backed-up COPY`",
+        );
+    }
+    let backed_up = args.key_is_backed_up.as_deref();
+    let (copy, says) = key_is_backed_up(secrets, &args.secrets_keys, backed_up)?;
+    println!("{says}");
+    if !args.again.yes {
+        println!(
+            "{app}: files are encrypted from then on, for good. The nodes then read each file that \
+             is there, and write it back encrypted: each gets another ETag and time. `wasmkeep app \
+             files` says how many there are.\nNothing is written. Run it again with --yes to go on."
+        );
+        std::process::exit(2);
+    }
+    let change = change(Operation::StateSealFiles);
+    let done = async { Ok(operator.seal_files(secrets, &copy, wait).await?) };
+    let done = rt.block_on(change.run(done))?;
+    println!(
+        "{app}: {}each file that is written from now on is encrypted, for good. NOT DONE yet: those \
+         that were there before are in the clear in the bucket until the nodes have written them \
+         back, and are read so.",
+        if done.already {
+            "it was so before: "
+        } else {
+            ""
+        }
+    );
+    next_step(
+        &done,
+        "the nodes write back encrypted what was there before. `wasmkeep app files` counts what is \
+         left. Once nothing is, run `wasmkeep state seal --files --finish`",
+    )
+}
+
+/// What an operator should know once no file is in the clear, several lines.
+fn files_finished((tenant, app): &(String, String), done: &FilesStep) -> String {
+    let ended =
+        format!("{tenant}/{app}: every file is encrypted, and the app takes no other from now on.");
+    if done.already {
+        return format!("{ended} It was so before.\n");
+    }
+    let folder = format!("state/{tenant}/{app}/blobs/");
+    let mut out = format!(
+        "{ended}\nWhat was there in the clear before is still in every copy: in backups made before, \
+         and, if the bucket keeps old versions, in those of each file. Parts of unfinished uploads \
+         can be in the clear too. Let rules of the bucket remove old versions and unfinished \
+         uploads under {folder}.\n"
+    );
+    if done.elsewhere > 0 {
+        out.push_str(&format!(
+            "{} objects there are none of the app's files now, as those from before it was restored \
+             or created again. They were not looked at, and can be in the clear. The nodes remove \
+             what the app does not use any more.\n",
+            done.elsewhere
+        ));
+    }
+    out
+}
+
+/// What to do about nodes that went away without a word before `--files --finish` comes.
+fn silent_nodes(nodes: &[String]) -> Option<String> {
+    (!nodes.is_empty()).then(|| {
+        format!(
+            "These nodes went away without a clean end: {}. Before `--files --finish`, end the \
+             process of each, and delete a suspended machine instead of waking it: what it still \
+             had to send could cost a file then.",
+            nodes.join(", ")
+        )
+    })
+}
+
+/// What comes after a step. An error while nodes do not follow, though the step is made.
+fn next_step(done: &FilesStep, next: &str) -> anyhow::Result<()> {
+    if let Some(silent) = silent_nodes(&done.silent) {
+        println!("{silent}");
+    }
+    anyhow::ensure!(
+        done.waiting.is_empty(),
+        "it is done, but it is not known yet that every node follows: {}. Until this command found \
+         that once, nothing goes on. Run the same command again to wait for them: it changes \
+         nothing more",
+        done.waiting.join(", ")
+    );
+    if done
+        .current
+        .files
+        .is_some_and(|files| files.used == FilesUse::SealedOnly)
+    {
+        println!("There is nothing left to do.");
+        return Ok(());
+    }
+    let minutes = done.next_in.as_secs().div_ceil(60);
+    match minutes {
+        0 => println!("Every node follows. Next: {next}."),
+        _ => println!("Every node follows. In {minutes} min: {next}."),
+    }
+    Ok(())
 }
 
 /// Says what the nodes will do once the command is done, and ends it there
@@ -763,8 +958,11 @@ pub(crate) fn key_is_backed_up(
 
 /// What `--backups-are-upgraded` says: refused without it, before anything is
 /// written. A backup that stops is noticed late, so a page is not enough.
-fn backups_are_upgraded(bucket: &str, said: bool) -> anyhow::Result<()> {
-    let release = wasmkeep_cluster::upgrade::BACKS_UP_SEALED;
+fn backups_are_upgraded(
+    bucket: &str,
+    release: wasmkeep_cluster::app_format::floor::Minor,
+    said: bool,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         said,
         "a `wasmkeep backup` older than {release}, or without the app's --secrets-key, refuses an \
@@ -909,6 +1107,7 @@ mod tests {
                 oldest: 2,
                 used: Use::Sealed,
                 files: None,
+                turn: wasmkeep_server::state_keys::Turn::default(),
             },
             already,
             history: History {
@@ -948,6 +1147,61 @@ mod tests {
         let said = finished(&app, Finish::Conversion, &nothing);
         assert_eq!(said.lines().count(), 1, "{said}");
         assert!(said.contains("takes encrypted objects only") && said.contains("before"));
+    }
+
+    /// `--node-has-ended` belongs to the last step of the files, and can come more than once.
+    #[test]
+    fn only_the_end_of_the_files_takes_nodes_that_have_ended() {
+        let of = ["seal", "--secrets-key", "k"];
+        let takes = |more: &[&str]| parse(&[&of[..], more].concat()).is_ok();
+        let nodes = ["--node-has-ended", "n1", "--node-has-ended", "n2"];
+        assert!(takes(&[&["--files", "--finish"][..], &nodes].concat()));
+        for step in [
+            &["--files"][..],
+            &["--finish"],
+            &["--files", "--give-up"],
+            &["--files", "--links-only"],
+        ] {
+            assert!(!takes(&[step, &nodes].concat()), "{step:?}");
+        }
+        let said = silent_nodes(&["n1".to_owned(), "n2".to_owned()]).unwrap();
+        assert!(said.contains("n1, n2") && said.contains("suspended machine"));
+        assert_eq!(silent_nodes(&[]), None);
+    }
+
+    /// A bucket keeps more than the files as they are now, and the end of their conversion does
+    /// not reach it.
+    #[test]
+    fn the_end_of_the_files_says_where_they_are_still_in_the_clear() {
+        let done = |already, elsewhere| FilesStep {
+            current: wasmkeep_server::state_keys::Current {
+                number: 0,
+                oldest: 0,
+                used: Use::Sealed,
+                files: None,
+                turn: wasmkeep_server::state_keys::Turn::default(),
+            },
+            already,
+            waiting: Vec::new(),
+            next_in: std::time::Duration::ZERO,
+            elsewhere,
+            silent: Vec::new(),
+        };
+        let app = ("acme".to_owned(), "shop".to_owned());
+        let said = files_finished(&app, &done(false, 3));
+        for part in [
+            "backups",
+            "old versions",
+            "unfinished uploads",
+            "state/acme/shop/blobs/",
+            "3 objects",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!files_finished(&app, &done(false, 0)).contains("objects"));
+        let said = files_finished(&app, &done(true, 0));
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains("It was so before"));
     }
 
     #[test]
@@ -991,9 +1245,9 @@ mod tests {
     /// what one would do.
     #[test]
     fn the_version_that_makes_the_backups_is_asked_for() {
-        let refused = backups_are_upgraded("s3://b/p", false).unwrap_err();
-        let refused = refused.to_string();
         let release = wasmkeep_cluster::upgrade::BACKS_UP_SEALED;
+        let refused = backups_are_upgraded("s3://b/p", release, false).unwrap_err();
+        let refused = refused.to_string();
         for part in [
             "--backups-are-upgraded",
             "ANY app",
@@ -1005,7 +1259,7 @@ mod tests {
         ] {
             assert!(refused.contains(part), "{part}: {refused}");
         }
-        backups_are_upgraded("s3://b/p", true).unwrap();
+        backups_are_upgraded("s3://b/p", release, true).unwrap();
     }
 
     /// The operator says that the key is backed up, having read what losing it

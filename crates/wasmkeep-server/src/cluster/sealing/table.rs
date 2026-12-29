@@ -27,6 +27,10 @@ const fn line(number: u64, used: Use) -> Current {
         oldest: 0,
         used,
         files: None,
+        turn: wasmkeep_cluster::sealed_state::Turn {
+            links: None,
+            since: None,
+        },
     }
 }
 const UNUSED: Current = line(0, Use::Unused);

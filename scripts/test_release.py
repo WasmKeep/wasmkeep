@@ -315,7 +315,7 @@ class Promises(unittest.TestCase):
     def test_this_repository(self):
         # Written another way, the constants would pass unread.
         found = rb.promises((HERE.parent / rb.UPGRADE).read_text())
-        self.assertEqual(sorted(found), ['FILES_SEALING', 'STATE_SEALING'])
+        self.assertEqual(sorted(found), ['FILES_SEALING', 'OLD_FILES_SEALING', 'STATE_SEALING'])
 
 
 class ReleaseNotes(unittest.TestCase):
@@ -375,9 +375,7 @@ class Assets(unittest.TestCase):
     def assets(self, **changes):
         assets = {
             'wasmkeep-0.13.1-x86_64-unknown-linux-gnu.tar.gz': f'sha256:{self.A}',
-            'wasmkeep-0.13.1-x86_64-unknown-linux-gnu.tar.gz.sigstore.json': 'sha256:' + 'c' * 64,
             'counter.wasm': f'sha256:{self.B}',
-            'counter.wasm.sigstore.json': 'sha256:' + 'd' * 64,
             'SHA256SUMS': 'sha256:' + 'e' * 64,
             'SHA256SUMS.sigstore.json': 'sha256:' + 'f' * 64,
         }
@@ -397,8 +395,6 @@ class Assets(unittest.TestCase):
         self.assertEqual(rb.check_assets(self.SUMS.replace('  counter', ' *counter'), self.assets()), [])
 
     def test_a_missing_bundle(self):
-        errors = rb.check_assets(self.SUMS, self.assets(counter__wasm__sigstore__json=None))
-        self.assertEqual(errors, ['missing: counter.wasm.sigstore.json'])
         self.assertEqual(rb.check_assets(self.SUMS, self.assets(SHA256SUMS__sigstore__json=None)),
                          ['missing: SHA256SUMS.sigstore.json'])
 
@@ -408,6 +404,10 @@ class Assets(unittest.TestCase):
     def test_an_extra_file(self):
         self.assertEqual(rb.check_assets(self.SUMS, self.assets(extra__txt='sha256:' + '0' * 64)),
                          ['not in SHA256SUMS: extra.txt'])
+        # One signature for all: a release page is for people.
+        bundle = {'counter__wasm__sigstore__json': 'sha256:' + '0' * 64}
+        self.assertEqual(rb.check_assets(self.SUMS, self.assets(**bundle)),
+                         ['not in SHA256SUMS: counter.wasm.sigstore.json'])
 
     def test_a_wrong_or_unknown_digest(self):
         errors = rb.check_assets(self.SUMS, self.assets(counter__wasm='sha256:' + '0' * 64))
@@ -1187,8 +1187,10 @@ class ReleaseTag(unittest.TestCase):
         others = set(re.findall(r'counter-[a-z]+\.wasm', text))
         self.assertEqual(built, len(rust) + len(others), (rust, sorted(others)))
         signed = int(re.search(r'ls \| wc -l\)" = (\d+)', text).group(1))
-        # Two targets with a tarball and an SBOM each, the notices, two SDK archives.
-        self.assertEqual(signed, built + 2 * 2 + 1 + 2)
+        # A tarball for each of two targets, the components, two SDK archives.
+        self.assertEqual(signed, 2 + 1 + 2)
+        readme = (root / 'deploy/components/README.md').read_text()
+        self.assertEqual(set(re.findall(r'`([a-z-]+\.wasm)`', readme)), set(rust) | others)
 
     def test_the_workflows_take_a_release_tag_whole(self):
         # Each workflow's own test of the tag, run by bash as there.

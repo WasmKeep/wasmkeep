@@ -116,6 +116,10 @@ A failed command can have changed some of them.
 | `secrets rotate-key --finish` | `secrets-rotate-finish` | `apps` for `--all` |
 | `state seal --yes` | `state-seal` | None |
 | `state seal --finish` | `state-seal-finish` | None |
+| `state seal --files --links-only` | `state-seal-files-links` | None |
+| `state seal --files --give-up` | `state-seal-files-give-up` | None |
+| `state seal --files --yes` | `state-seal-files` | None. The result is `requested`: the nodes go on with it |
+| `state seal --files --finish` | `state-seal-files-finish` | None |
 | `state seal --rewrite-current` | `state-rewrite-current` | None |
 | `state rotate-key --yes` | `state-rotate-key` | None |
 | `state rotate-key --finish` | `state-rotate-finish` | None |

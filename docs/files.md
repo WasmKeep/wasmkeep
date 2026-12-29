@@ -9,10 +9,11 @@ design is [ADR 0030](adr/0030-files-and-static-assets.md); static files
 served as they are deployed are [static assets](static-assets.md), a
 separate feature.
 
-**Files are encrypted in the bucket only in an app that
-[begins so](deploy/encrypting-an-app.md#a-new-app-with-its-files),** from 0.26. In every other
-one, also one whose state is encrypted, whoever can read the bucket can read them: encrypt what
-must not be read before you write it. Names and sizes are never hidden.
+**Files are encrypted in the bucket only if you turn it on,** app by app: for
+[a new app](deploy/encrypting-an-app.md#a-new-app-with-its-files) from 0.26, for
+[one that is there already](deploy/encrypting-an-app.md#the-files-of-an-app-that-is-there-already) from 0.27. In every other
+one, also one of which only the state is encrypted, whoever can read the bucket can read them. Names and
+sizes are never hidden.
 
 ## Writing and reading
 
@@ -167,6 +168,9 @@ defer info.deinit();
 - **A read that breaks off is an error, never a shorter file:** `unavailable`,
   whatever was read until then. Start again from `start` (`openRead(key,
   { start })`) only if the `etag` is the same.
+- **A read of a part is of the file as it is then.** If the file is written again just as the
+  read opens, you get that part of the new version, as with a [link](#parts-of-a-file), and
+  the `etag` says so. If you put parts together, compare it.
 - **A reader and a writer work only within the event that opened them.** Used in
   a later event, they fail (`unavailable`, `not-allowed`).
 - A write past `--max-blob-bytes` is `too-large`. With a condition, 16 MiB is

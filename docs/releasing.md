@@ -10,7 +10,7 @@ starts a CI run by hand for a release.
 
 | Part | Where | Made by |
 | --- | --- | --- |
-| Linux binaries (x86_64, aarch64), SBOMs, prebuilt example components, the C and Zig SDK archives, checksums, Sigstore bundles | the GitHub release | `.github/workflows/release.yml`, on the tag |
+| Seven files: the Linux binaries (x86_64, aarch64; each with its SBOM), the components, the C and Zig SDKs, `SHA256SUMS` and its Sigstore bundle | the GitHub release | `.github/workflows/release.yml`, on the tag |
 | The image, linux/amd64 and linux/arm64, signed | `ghcr.io/wasmkeep/wasmkeep:<version>` | `release.yml` |
 | The [toolchain image](deploy/toolchain.md), linux/amd64 and linux/arm64, signed | `ghcr.io/wasmkeep/toolchain:<version>` | `release.yml` |
 | The Rust SDK | crates.io, `wasmkeep-sdk` | `.github/workflows/publish.yml`, when the release is published |
@@ -293,7 +293,7 @@ how nodes behave in a cluster (step 7 above), and it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from v0.26.0 to this checkout's version
+./scripts/mixed-version.sh            # from v0.26.1 to this checkout's version
 ./scripts/mixed-version.sh v0.18.2    # or OLD_VERSION=v0.18.2
 ```
 

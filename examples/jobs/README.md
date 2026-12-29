@@ -45,6 +45,8 @@ curl $A/kv/job:1                                  # RESIZE 42, once the worker r
 curl -X POST $A/jobs -d 'fail always'             # retried, then dead-lettered
 curl $A/jobs/stats
 curl $A/jobs/dead
+curl "$A/jobs/dead/page?failed_at=0&id=0&limit=100"  # <failed_at> <id> <reason>; next, after the last of them
+curl -X DELETE "$A/jobs/dead?ids=2"               # once you have dealt with it
 
 curl -X POST $A/inbox -d hello                    # a pull queue
 curl -X POST "$A/inbox/lease?visibility_ms=10000" # <id> <attempt> <body>

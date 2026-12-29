@@ -62,9 +62,17 @@ async fn announce(store: &Store, tp: &str, app: &(String, String)) -> anyhow::Re
 
 /// The same after the fence is removed: the restore (or its `--abort`) is
 /// done, and a rerun would start another one. A failure is a warning:
-/// nodes still see the change within a minute (their full read).
-async fn announce_done(store: &Store, tp: &str, app: &(String, String)) {
-    if let Err(e) = announce(store, tp, app).await {
+/// nodes still see the change within a minute (their full read). `looks_again`: they are asked to
+/// look for files in the clear, which the restore may have brought.
+async fn announce_done(store: &Store, tp: &str, app: &(String, String), looks_again: bool) {
+    let announced = if looks_again {
+        apps::ask_to_look_again(store.as_ref(), tp, &app.0, &app.1)
+            .await
+            .context("writing the app's change marker")
+    } else {
+        announce(store, tp, app).await
+    };
+    if let Err(e) = announced {
         eprintln!(
             "warning: {e:#}. The fence is removed and this command is done: do not run it again. Nodes see the change within a minute instead of a period."
         );
@@ -126,7 +134,7 @@ pub(super) async fn acquire_lock(
                     Some(false) => {
                         if !std::mem::replace(&mut said, true) {
                             eprintln!(
-                                "`wasmkeep state seal --finish` or `rotate-key --finish` of the app is at work, or was cut off: waiting for a minute at most"
+                                "`wasmkeep state seal` or `rotate-key --finish` of the app is at work, or was cut off: waiting for a minute at most"
                             );
                         }
                         tokio::time::sleep(restore_lock::LOOK_EVERY).await;
@@ -1201,7 +1209,7 @@ async fn execute_in(
             )
             .await;
             target.delete(&Key::from(fence.as_str())).await?;
-            announce_done(target, tp, &args.app).await;
+            announce_done(target, tp, &args.app, false).await;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -1564,7 +1572,12 @@ async fn execute_in(
             .map(|of_it| of_it.map(|(_, actor)| actor))
             .transpose()
     });
-    let plan = Plan::new(&into, &reading, &id, places, actors, &run.files)?;
+    let from = files::Archive {
+        store: archive,
+        prefix: ap,
+        lanes,
+    };
+    let plan = Plan::new(&into, &reading, &id, places, actors, &run.files, from)?;
     let adoption = plan.check().await.map_err(unchanged)?;
     plan.gate(&gated, checked.raise, now_ms()?)
         .await
@@ -2025,7 +2038,7 @@ async fn execute_in(
         target.delete(&Key::from(fence.as_str())).await?;
         // `current` and `secrets/current` were written above, and the fence
         // is gone: then the marker, so nodes serve the app within a period.
-        announce_done(target, tp, &args.app).await;
+        announce_done(target, tp, &args.app, settled.files_are_converted()).await;
         println!("Restored {name} from {id}; each actor at its own moment. Due alarms may fire again; no ownership or intents restored.");
         for line in says { println!("{line}"); }
         for line in maps_say(&keepers) { println!("{line}"); }

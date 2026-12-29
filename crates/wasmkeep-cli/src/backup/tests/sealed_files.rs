@@ -5,7 +5,7 @@ use wasmkeep_server::sealed::{
     DataKey, DataKeyId, ObjectName,
     file::{SealedFile, seal_file},
 };
-use wasmkeep_server::state_keys::{StateKeys, Use};
+use wasmkeep_server::state_keys::{Current, FilesUse, OfFiles, StateKeys, Use};
 
 const FRONT: &str = "_front/main/0";
 
@@ -467,6 +467,114 @@ async fn a_run_in_the_clear_does_not_go_into_an_app_that_began_encrypted() {
     }
 }
 
+/// While files are in the clear one of them can begin as an encrypted one does. No node would
+/// open it in an app that encrypts its files since.
+#[tokio::test]
+async fn a_file_that_passes_for_an_encrypted_one_does_not_go_into_an_app_that_has_such() {
+    let bodies = [
+        &b"WKSEAL\0 and what the app stored"[..],
+        b"WKSEAL\0\x01 and what the app stored",
+    ];
+    for (state_too, body) in [true, false]
+        .into_iter()
+        .flat_map(|state_too| bodies.map(|body| (state_too, body)))
+    {
+        let app = App::plain().await;
+        set_floor(&app.f.source, release()).await;
+        if state_too {
+            app.seal(Use::Sealed).await;
+        }
+        let id = file_run(&app, "passes", body).await;
+        for encrypts in [false, true] {
+            let target: Store = Arc::new(object_store::memory::InMemory::new());
+            crate::sealed_app::seal_line(&target, &sealed::root(), &app.key, Use::Sealed).await;
+            set_floor(&target, release()).await;
+            if encrypts {
+                files_are(&target, &app.key, FilesUse::Sealed).await;
+                let before = list_bounded(&target, "").await.unwrap();
+                let why = refused(&app, &id, &target).await;
+                assert!(
+                    why.contains("passes") && why.contains("no node would open it"),
+                    "{why}"
+                );
+                assert_eq!(list_bounded(&target, "").await.unwrap(), before);
+                continue;
+            }
+            let mut args = restore_args(&id, false);
+            args.secrets.files.push(app.file.clone());
+            args.writer = Some(release());
+            let restored = parallel::restore_now(&args, &app.f.dest, &target).await;
+            restored.unwrap();
+        }
+    }
+}
+
+/// A run from before 0.26 does not say how a file begins, so a restore into an app whose files are
+/// encrypted reads it: once, of the files that it writes, and before it writes anything. Another app
+/// takes every file, and nothing more is read for it.
+#[tokio::test]
+async fn how_a_file_of_an_older_run_begins_is_read_where_files_are_encrypted() {
+    let bodies = [
+        (&b"WKSEAL\0 and what the app stored"[..], true),
+        // As an object of an encrypted history does. It is no file that a node opens either.
+        (b"WKSEAL\0\x01 and what the app stored", true),
+        (b"WKSEAL\0", true),
+        (b"WKSEAL", false),
+        (b"in the clear", false),
+        (b"", false),
+    ];
+    for (body, marked) in bodies {
+        let app = App::plain().await;
+        set_floor(&app.f.source, release()).await;
+        let id = file_run(&app, "of old", body).await;
+        rewrite(&app, &id, |record, entries| {
+            entries.iter_mut().for_each(as_before);
+            record.as_object_mut().unwrap().remove(files::ENCRYPTED);
+        })
+        .await;
+        let object = format!("data/{}", digest(body));
+        for takes in [None, Some(FilesUse::Sealed), Some(FilesUse::SealedOnly)] {
+            let target: Store = Arc::new(object_store::memory::InMemory::new());
+            crate::sealed_app::seal_line(&target, &sealed::root(), &app.key, Use::Sealed).await;
+            set_floor(&target, release()).await;
+            if let Some(takes) = takes {
+                files_are(&target, &app.key, takes).await;
+            }
+            let before = list_bounded(&target, "").await.unwrap();
+            let reads = before_clear::Reads::of(&app.f.dest);
+            let archive: Store = reads.clone();
+            let mut args = restore_args(&id, false);
+            args.secrets.files.push(app.file.clone());
+            args.writer = Some(release());
+            let restored = parallel::restore_now(&args, &archive, &target).await;
+            let read = reads.count(&object);
+            let refused = match takes {
+                // It refuses each in the clear, whatever it begins with.
+                Some(FilesUse::SealedOnly) => Some(("takes only encrypted files", 0)),
+                Some(FilesUse::Sealed) if marked => Some(("no node would open it", 1)),
+                _ => None,
+            };
+            if let Some((says, looks)) = refused {
+                let why = format!("{:#}", restored.unwrap_err());
+                assert!(why.contains("of old") && why.contains(says), "{why}");
+                assert_eq!(list_bounded(&target, "").await.unwrap(), before);
+                assert_eq!(read, looks, "{body:?}");
+                continue;
+            }
+            restored.unwrap();
+            // What it brought in the clear is looked for at once by the nodes that encrypt it.
+            let marker = super::read(&target, "apps/acme/shop/changed", MAX)
+                .await
+                .unwrap();
+            let asks = wasmkeep_cluster::app_changed::asks_to_look_again(&marker);
+            assert_eq!(asks, takes.is_some());
+            // The copy reads it too. An empty one has no beginning to ask for.
+            let looks = usize::from(takes.is_some() && !body.is_empty());
+            assert_eq!(read, 1 + looks, "{body:?}, {takes:?}");
+        }
+    }
+}
+
 /// Something else writes a file in the clear into such an app. The backup has it and says so, a
 /// deep look names it, and a restore of the rest is not held up by it.
 #[tokio::test]
@@ -491,6 +599,147 @@ async fn a_file_in_the_clear_in_such_an_app_is_named_and_holds_nothing_up() {
         .unwrap();
     let line = StateKeys::new(target, "", "acme", "shop").current().await;
     assert!(line.unwrap().unwrap().files.is_some());
+    // The nodes refuse it there: whoever restores hears which.
+    let keys = reading::Keys {
+        secrets: std::slice::from_ref(&app.key),
+        ..Default::default()
+    };
+    let reading = Reading::of_run(&keys, "", &run.apps, None).await.unwrap();
+    let run = verify_read(
+        &reading,
+        &app.f.dest,
+        "",
+        &id,
+        run,
+        None,
+        files::Bodies::Restore("acme/shop"),
+        Check::Restore { partial: false },
+        &Lanes::one(),
+    )
+    .await
+    .unwrap();
+    let says = run.files.says_refused("acme/shop").unwrap();
+    assert!(
+        says.contains("_front/main/0/planted") && says.contains("refuse"),
+        "{says}"
+    );
+}
+
+/// The app's line, moved on to what `files` says of its files.
+async fn files_are(store: &Store, key: &wasmkeep_server::secrets::SecretsKey, used: FilesUse) {
+    let keys = StateKeys::new(store.clone(), "", "acme", "shop");
+    let line = keys.current().await.unwrap().unwrap();
+    let files = Some(OfFiles {
+        used,
+        oldest: line.oldest,
+    });
+    let to = Current { files, ..line };
+    let moved = keys.advance(std::slice::from_ref(key), line, to).await;
+    moved.unwrap();
+}
+
+/// A bucket in which the one file is encrypted, and `state seal --files --finish` ends that, right
+/// after a backup read it in the clear.
+#[derive(Debug)]
+struct EndsMeanwhile {
+    inner: Store,
+    key: PathBuf,
+    sealed: Vec<u8>,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Display for EndsMeanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for EndsMeanwhile {
+    async fn put_opts(
+        &self,
+        at: &Key,
+        body: object_store::PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(at, body, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        at: &Key,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(at, options).await
+    }
+    async fn get_opts(
+        &self,
+        at: &Key,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let reads = !options.head && at.as_ref().contains("/blobs/");
+        let got = self.inner.get_opts(at, options).await?;
+        if reads && !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let sealed = object_store::PutPayload::from(self.sealed.clone());
+            self.inner
+                .put_opts(at, sealed, PutOptions::default())
+                .await?;
+            let key = wasmkeep_server::secrets::SecretsKey::load(&self.key).unwrap();
+            files_are(&self.inner, &key, FilesUse::SealedOnly).await;
+        }
+        Ok(got)
+    }
+    fn delete_stream(
+        &self,
+        at: futures_util::stream::BoxStream<'static, object_store::Result<Key>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Key>> {
+        self.inner.delete_stream(at)
+    }
+    fn list(
+        &self,
+        prefix: Option<&Key>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Key>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Key,
+        to: &Key,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Such a run would hold files in the clear beside a line that takes none: its restore would bring
+/// files that every node refuses.
+#[tokio::test]
+async fn a_backup_across_the_end_of_the_files_conversion_completes_no_run() {
+    let app = App::sealed(Use::SealedOnly).await;
+    files_are(&app.f.source, &app.key, FilesUse::Sealed).await;
+    let sealed = seal_file(&first_key(&app).await, &name("old"), "a/b", b"old").unwrap();
+    put_file(&app.f.source, &fresh_epoch(), FRONT, "old", b"old", "a/b").await;
+    let source: Store = Arc::new(EndsMeanwhile {
+        inner: app.f.source.clone(),
+        key: app.file.clone(),
+        sealed,
+        done: Default::default(),
+    });
+    let ran = app.create_from(&source, History::All, &[&app.file]).await;
+    let why = format!("{:#}", ran.unwrap_err());
+    assert!(
+        why.contains("_front/main/0/old") && why.contains("Run it again"),
+        "{why}"
+    );
+    assert!(app.runs().await.is_empty());
+    let id = app.create_from(&source, History::All, &[&app.file]).await;
+    let report = deep(&app, &id.unwrap()).await.unwrap();
+    assert_eq!(report["sealed_files_opened"], 1);
 }
 
 #[tokio::test]

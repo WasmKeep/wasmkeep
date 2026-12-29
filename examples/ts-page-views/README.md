@@ -19,15 +19,15 @@ and these routes:
 
 The three classes behind the front are ready components of a release
 ([an aggregation tree](../../docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)): you
-write the front alone. Build it, and fetch them (`$v` is the version of your `wasmkeep`, 0.21.0 or
+write the front alone. Build it, and fetch them (`$v` is the version of your `wasmkeep`, 0.27.0 or
 later):
 
 ```bash
 cd examples/ts-page-views
 (cd ../../sdks/typescript && npm ci) && npm ci && npm run build   # writes front.wasm
-for f in tree.wasm directory.wasm; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
-done
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/tree.wasm" "$c/directory.wasm"
 wasmkeep serve --project .   # wasmkeep.toml names the classes
 ```
 

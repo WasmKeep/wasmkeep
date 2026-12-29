@@ -595,9 +595,9 @@ def check_lock(before, after, old, new):
 def check_assets(sums_text, assets):
     """Errors for a release whose files are not what SHA256SUMS says.
     `assets` maps each attached file's name to its digest ("sha256:...", or
-    empty when GitHub gives none). SHA256SUMS lists every file but itself;
-    each listed file and SHA256SUMS have a `.sigstore.json` bundle; nothing
-    else is attached; each listed file's digest is the one listed."""
+    empty when GitHub gives none). SHA256SUMS lists every file but itself and
+    its `.sigstore.json` bundle, the one signature of a release; nothing else is
+    attached; each listed file's digest is the one listed."""
     sums = {}
     for line in sums_text.splitlines():
         if not line.strip():
@@ -611,8 +611,7 @@ def check_assets(sums_text, assets):
         sums[name] = parts[0]
     if not sums:
         return ['SHA256SUMS lists no file']
-    signed = set(sums) | {'SHA256SUMS'}
-    expected = signed | {name + '.sigstore.json' for name in signed}
+    expected = set(sums) | {'SHA256SUMS', 'SHA256SUMS.sigstore.json'}
     errors = [f'missing: {name}' for name in sorted(expected - set(assets))]
     errors += [f'not in SHA256SUMS: {name}' for name in sorted(set(assets) - expected)]
     for name, digest in sorted(sums.items()):
@@ -725,7 +724,7 @@ def main(argv):
         if errors:
             print('\n'.join(errors), file=sys.stderr)
             return 1
-        print(f'{len(assets)} files, each as SHA256SUMS says, each with its bundle')
+        print(f'{len(assets)} files, each as SHA256SUMS says, and its bundle')
         return 0
     if len(argv) == 3 and argv[0] == 'check-versions-at':
         rev, version = argv[1:]

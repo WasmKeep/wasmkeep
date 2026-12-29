@@ -233,19 +233,22 @@ We want this comparison measured independently too: see the
   && cargo build --release -p wasmkeep-cli`, with [rustup](https://rustup.rs).
 
 To try an actor with no toolchain at all, a release carries the counter example
-already built, signed like its other files:
+already built, in an archive with the ready classes that apps in every language use:
 
 ```bash
 # $v as in "Start here"
-curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/counter.wasm"
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/counter.wasm"
 wasmkeep serve --actor counter=counter.wasm
 ```
 
 It answers at `localhost:8080/actor/counter/<name>`, and keeps its data under
 `.wasmkeep/data/`. The same counter comes in five other languages:
 `counter-typescript.wasm`, `counter-python.wasm`, `counter-go.wasm` (TinyGo),
-`counter-c.wasm` and `counter-zig.wasm`. `THIRD_PARTY_NOTICES-components.txt`
-holds the notices of what is compiled into them.
+`counter-c.wasm` and `counter-zig.wasm`. The archive's README says what else is
+in it, and `THIRD_PARTY_NOTICES-components.txt` there holds the notices of what is
+compiled into them.
 
 `wasmkeep new` writes a project in Rust, TypeScript, Python or Go, and in the first
 two with a front (a page and an API) if you ask for one:

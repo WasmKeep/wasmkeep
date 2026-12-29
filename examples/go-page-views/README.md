@@ -16,14 +16,14 @@ release](../../docs/designing-for-hot-actors.md#add-into-an-aggregation-tree). T
 | `GET /counts` | the root's totals as JSON |
 | `POST /setup` | grows the tree to 8 leaves (once, or to grow it) |
 
-`$v` is the version of your `wasmkeep`, 0.21.0 or later:
+`$v` is the version of your `wasmkeep`, 0.27.0 or later:
 
 ```bash
 cd examples/go-page-views
 ./build.sh   # TinyGo 0.45 (see build.sh)
-for f in tree.wasm directory.wasm; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
-done
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/tree.wasm" "$c/directory.wasm"
 wasmkeep serve \
   --actor app=page-views.wasm \
   --actor leaf=tree.wasm --actor sum=tree.wasm --actor directory=directory.wasm \

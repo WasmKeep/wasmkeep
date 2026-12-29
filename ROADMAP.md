@@ -37,7 +37,7 @@ and [upgrading to 0.26](docs/deploy/upgrading-to-0.26.md).
 
 | Release | Theme | Planned work |
 | --- | --- | --- |
-| **0.27** | Files and writes | Encrypt files that an existing app already holds ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)). Share an upload across durable writes of one busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)). |
+| **0.27** | Files and queues | Encrypt files that an existing app already holds ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)). Dead letters of a queue page by page, in every SDK ([#480](https://github.com/WasmKeep/wasmkeep/issues/480)). Not in it: one upload for the durable writes of several callers of a busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)). It is [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md) and has a model. The code comes after the encrypted files, in 0.28 at the earliest. |
 | **0.28** | Safe to share | Reduce the effect of one app's long SQL calls on other apps. Clean up old local copies ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). |
 | **0.29** | Comfortable to run | Try a copy of an app with its own data, deploy from GitHub, manage nodes and apps on a web page and delete everything about one person. |
 

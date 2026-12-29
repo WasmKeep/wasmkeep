@@ -34,8 +34,8 @@
 //! before ADR 0024, which loses the sockets), and a resolver that ends an
 //! unresolved acquire on its first read of an unchanged record (ADR 0020
 //! before its amendment: a write landing after that read is a leak), or
-//! that waits for one without a bound (an unresolved acquire kept past its
-//! deadline, which would hold a drain forever).
+//! that waits for one without a bound, or never reads for it (an unresolved
+//! acquire kept past its deadline, which would hold a drain forever).
 //!
 //! The scenario (`a_room_wakes_where_its_sockets_are`): without faults, a
 //! room with a socket on n1 is called through n2 and n3 and wakes on n1
@@ -107,6 +107,8 @@ enum Variant {
     ResolverEndsUnchanged,
     /// The resolver waits for an unchanged record without a bound.
     ResolverNeverEnds,
+    /// The resolver never reads for an unresolved acquire.
+    ResolverNeverTries,
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +243,7 @@ async fn run_node(
         unknown_wake_drops_parked: variant == Variant::UnknownWakeDropsParked,
         resolver_ends_unchanged: variant == Variant::ResolverEndsUnchanged,
         resolver_never_ends: variant == Variant::ResolverNeverEnds,
+        resolver_never_tries: variant == Variant::ResolverNeverTries,
         release_before_stop: false,
         act_on_cell_only: false,
         ..Breaks::default()
@@ -305,7 +308,6 @@ async fn run_node(
         let mut held_since = 0u64;
         let mut drain_until: Option<u64> = None;
         let mut leak_suspect: Option<u64> = None;
-        let mut overdue_seen = false;
         let mut next_leak_check = 0u64;
         let gone = |s: &mut Shared| {
             s.running.remove(&i);
@@ -523,18 +525,12 @@ async fn run_node(
             // seen twice at one generation while the lease is valid.
             if hold.is_none() && env.now() >= next_leak_check {
                 next_leak_check = env.now() + 500;
-                // An unresolved acquire still pending well past its
-                // deadline, seen twice while the lease is valid: the
-                // resolver's wait has no bound, and a drain never ends.
+                // An unresolved acquire that the resolver should have
+                // ended: its wait has no bound, and a drain never ends.
                 if node.overdue_unresolved(1_500) {
-                    if overdue_seen {
-                        shared.lock().unwrap().leaks.push(format!(
-                            "at {t}: n{i} keeps an unresolved acquire past its deadline"
-                        ));
-                    }
-                    overdue_seen = true;
-                } else {
-                    overdue_seen = false;
+                    shared.lock().unwrap().leaks.push(format!(
+                        "at {t}: n{i} keeps an unresolved acquire past its deadline"
+                    ));
                 }
                 let idle = !node.is_parked(ACTOR) && node.nothing_pending() && node.lease_valid();
                 let mine = match record(&bucket).await {
@@ -771,7 +767,9 @@ fn seeds() -> u64 {
 #[test]
 fn a_room_keeps_one_home_and_releases_it() {
     let mut totals = [0u64; 7];
-    for seed in 0..seeds() {
+    // At 10608 the bucket stops answering just past the deadline of an
+    // unresolved acquire, for 2.5 s: it stays until the bucket answers again.
+    for seed in (0..seeds()).chain([10_608]) {
         let o = simulate(seed, Variant::Correct, false);
         if let Some(v) = o.violation() {
             panic!("seed {seed}: {v}");
@@ -827,6 +825,7 @@ fn each_broken_variant_is_caught() {
         (Variant::UnknownWakeDropsParked, "unheld", &[7_406]),
         (Variant::ResolverEndsUnchanged, "unheld", &[]),
         (Variant::ResolverNeverEnds, "past its deadline", &[]),
+        (Variant::ResolverNeverTries, "past its deadline", &[]),
     ] {
         // The resolver variants and an unknown wake that drops the parked
         // hold need a rarer fault (an unknown write of a parked room, or

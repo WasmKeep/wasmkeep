@@ -21,23 +21,27 @@ use wasmkeep_cluster::app_format::AppFormat;
 use wasmkeep_cluster::app_format::floor::{self, Minor};
 use wasmkeep_cluster::lease::LeaseConfig;
 use wasmkeep_cluster::membership::NodeInfo;
-use wasmkeep_cluster::sealed_state::{LATE_MS, SealedState};
-use wasmkeep_cluster::upgrade::{self, Blocked, STATE_SEALING_BUILT, this_minor};
+use wasmkeep_cluster::sealed_state::{FILES_QUIET_MS, LATE_MS, SealedState};
+use wasmkeep_cluster::upgrade::{
+    self, Blocked, OLD_FILES_SEALING_BUILT, STATE_SEALING_BUILT, this_minor,
+};
 
 use super::{
     CURRENT, Current, FilesUse, History, Line, NONE, OfFiles, PAUSE, Proven as _, Report, SENDS,
-    Standing, StateKeyError, StateKeys, Tried, Use, answered,
+    Standing, StateKeyError, StateKeys, Tried, Turn, Use, answered,
 };
 use crate::apps::{AppRef, DeployError, Readers};
 use crate::sealed::DataKey;
 use crate::secrets::SecretsKey;
 
 mod estimate;
+mod files;
 mod finish;
 mod nodes;
 mod was_restored;
 
 pub use estimate::Estimate;
+pub use files::{FilesLeft, FilesStep};
 pub use finish::{Finish, Finished, Left};
 pub use nodes::Wait;
 pub(crate) use nodes::seen;
@@ -91,7 +95,7 @@ pub enum OperateError {
         /// What is there.
         line: Option<Current>,
         /// The furthest that a node saw, field by field.
-        seen: Current,
+        seen: Box<Current>,
         /// Who saw a later one.
         nodes: Vec<String>,
     },
@@ -113,7 +117,7 @@ pub enum OperateError {
     NodesMaySend(Vec<String>),
     /// Each time everything was read, nodes had begun meanwhile, or the app was restored.
     #[error(
-        "each time all of the history was read, something had begun meanwhile that may bring \
+        "each time all of it was read, something had begun meanwhile that may bring \
          older objects: {}. Nothing written; run it again once that is over",
         .0.join(", ")
     )]
@@ -307,6 +311,50 @@ pub enum OperateError {
          Nothing written"
     )]
     FilesEncrypted(String),
+    /// This build encrypts files only of an app that begins so.
+    #[error(
+        "encrypting the files of an app that is there already arrives with {}. Nothing was read \
+         or written",
+        files::release()
+    )]
+    FilesNotBuilt,
+    /// The step before was not made.
+    #[error(
+        "links to the app's files may lead to the bucket itself, where a client would get an \
+         encrypted file as it lies there. First run `wasmkeep state seal --files --links-only`: \
+         from then on they lead to the nodes. An hour later this goes on. Nothing written"
+    )]
+    FilesLinksFirst,
+    /// The hour after the step before is not over.
+    #[error(
+        "it can go on in about {}: a link to the bucket that a node gave out before, or a file \
+         that one began to store in the clear, may last until then. Run it again after that, or \
+         give it longer with --wait. Nothing more is written",
+        files::minutes(.0)
+    )]
+    FilesTooEarly(Duration),
+    /// There is nothing to end.
+    #[error(
+        "the app's files are not encrypted: `wasmkeep state seal --files` does that, and this ends \
+         it. Nothing written"
+    )]
+    FilesNotSealed,
+    /// Nodes that went away without a clean end.
+    #[error(
+        "nothing shows that these nodes of the app have stopped: {}. Their leases ran out, or were \
+         fenced, and a process that only stands still can go on later. From this step on it could \
+         put a file in the clear in the place of an encrypted one: every node refuses that, and the \
+         file is lost. End the process of each, and delete a suspended machine instead of waking \
+         it. Then run this again with {}. A node is named here for about a day after its last sign: \
+         make sure of any other that went away since the app's files began to be encrypted. Nothing \
+         written",
+        .0.join(", "),
+        .0.iter().map(|node| format!("--node-has-ended {node}")).collect::<Vec<_>>().join(" ")
+    )]
+    NodesMayWake(Vec<String>),
+    /// Files that are in the way.
+    #[error("the app's files cannot go on to the next step:{0}")]
+    FilesLeft(Box<FilesLeft>),
     /// The bucket or a data key.
     #[error(transparent)]
     Keys(#[from] StateKeyError),
@@ -416,6 +464,10 @@ pub struct Operator {
     lease: LeaseConfig,
     late_ms: u64,
     look_every: Duration,
+    /// Whether this build encrypts the files of an app that is there already.
+    files_built: bool,
+    /// [`FILES_QUIET_MS`].
+    files_quiet: Duration,
     /// How often a long reading says how far it is.
     say_every: Duration,
 }
@@ -435,6 +487,8 @@ impl Operator {
             gated: true,
             lease: LeaseConfig::default_safe(),
             late_ms: LATE_MS,
+            files_built: OLD_FILES_SEALING_BUILT,
+            files_quiet: Duration::from_millis(FILES_QUIET_MS),
             look_every: finish::LOOK_EVERY,
             say_every: finish::SAY_EVERY,
         }
@@ -446,6 +500,7 @@ impl Operator {
     #[must_use]
     pub fn with_built(mut self, minor: Minor) -> Self {
         (self.built, self.this) = (true, Some(minor));
+        self.files_built = true;
         self
     }
 
@@ -454,6 +509,7 @@ impl Operator {
     #[must_use]
     pub fn beside_this_version(mut self) -> Self {
         (self.built, self.gated) = (true, false);
+        self.files_built = true;
         self
     }
 
@@ -466,6 +522,16 @@ impl Operator {
         self.look_every = look_every;
         self.say_every = Duration::ZERO;
         self
+    }
+
+    /// The same, with another time between two steps of the app's files, for tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_files_quiet(self, files_quiet: Duration) -> Self {
+        Self {
+            files_quiet,
+            ..self
+        }
     }
 
     /// Refuses until the release that seals state. It reads nothing.
@@ -1047,6 +1113,7 @@ impl Operator {
             oldest: lost.oldest,
             used: plan.used(lost.sealed_only),
             files: plan.files(lost.files),
+            turn: plan.turn(lost.files),
         };
         let version = plan.version.clone();
         self.keys.write_again(secrets, current, version).await?;
@@ -1109,6 +1176,16 @@ impl Rewrite {
                 oldest: seen.oldest.max(said.oldest),
             }),
             (files, None) | (None, files) => files,
+        }
+    }
+
+    /// Where it was on its way to encrypted files, by what live nodes saw. Since when all of
+    /// them knew is found out anew.
+    fn turn(&self, oldest: Option<u64>) -> Turn {
+        Turn {
+            links: (self.seen.and_then(|seen| seen.turn.links))
+                .filter(|_| self.files(oldest).is_none()),
+            since: None,
         }
     }
 

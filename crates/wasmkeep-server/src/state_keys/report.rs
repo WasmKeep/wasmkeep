@@ -328,6 +328,11 @@ impl Report {
         if self.sealed() == Some(true) {
             let files = line.and_then(|line| line.files);
             self.notes.push(match files.map(|files| files.used) {
+                None if line.is_some_and(|line| line.turn.links.is_some()) => "files are not encrypted yet, \
+                         and about to be: links to them lead to nodes. An hour after every node \
+                         knew that, `wasmkeep state seal --files` can go on; with --give-up it \
+                         takes this back. Static assets, names and sizes are not encrypted"
+                    .into(),
                 None => "only actors' state is encrypted: files (`wasmkeep:actor/blobs`), static \
                          assets, names and sizes are not"
                     .into(),
@@ -335,10 +340,13 @@ impl Report {
                                                refused. Static assets, names and sizes are not \
                                                encrypted"
                     .into(),
-                Some(FilesUse::Sealed) => "files are encrypted too, but one in the clear is still \
-                                           read: the deploy that began it was cut off, or another \
-                                           came first. Static assets, names and sizes are not \
-                                           encrypted"
+                Some(FilesUse::Sealed) => "a file is encrypted when it is written, and one from \
+                                           before that may still be in the clear in the bucket, \
+                                           and is read: of an app that had some before, or whose \
+                                           first deploy was cut off or was not the only one. \
+                                           `wasmkeep app files` counts them, and `wasmkeep state seal \
+                                           --files --finish` ends it. Static assets, names and \
+                                           sizes are not encrypted"
                     .into(),
             });
         }
@@ -691,6 +699,8 @@ impl Report {
                     "use": files.used.word(),
                     "oldest_accepted": files.oldest,
                 })),
+                "files_links_only": line.turn.links.is_some(),
+                "files_step_known_since_ms": line.turn.since,
                 "authentic": match &self.standing {
                     Standing::Broken { .. } => Some(false),
                     _ => checked.then_some(true),
