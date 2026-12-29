@@ -108,6 +108,10 @@ upgrade leaves the floor unchanged. Never lower or delete the floor.
   what to do first: ask with the new `wasmkeep` before the first node.
   `wasmkeep cluster status` prints the same floor and state in one line
   per app.
+- **Before you finalize an app at 0.28, upgrade the `wasmkeep` that makes its backups,**
+  on a machine of its own too: an older one copies what the bucket lists, not what the
+  app's ownership records say, and a restore of such a run is refused without
+  [`--accept-provisional`](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is).
 - **`wasmkeep cluster upgrade finalize --yes`** ends the upgrade: it
   raises the floor to the version of the `wasmkeep` that runs it. It is
   refused, naming them, while a live node of the app is older. After the

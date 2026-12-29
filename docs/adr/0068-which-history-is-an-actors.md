@@ -91,7 +91,14 @@ one case of no record, below.
   says what the flag means.
 - **An undo is not refused, whatever is marked in it.** Its run is listed after the restore's fence is confirmed and every
   lease of the app is over. Nobody can tell anything from then on, and what was told before was acknowledged or came from
-  the bucket: it is in the listing, read by the decision.
+  the bucket: it is in the listing, read by the decision. That holds for the app as a whole: one actor taken out of such
+  a run (`actor restore --from`) goes into an app that ran on, and asks for the flag as from any other run.
+- **A run made by an older command certifies nothing.** It has the floor of the app and who wrote it. If the floor is at
+  this release and the command was below it, or does not say, each actor of the app counts as provisional: it was copied
+  by the listing alone. The other way round, an older command restores nothing into an app at this floor, nor a run that
+  carries it.
+- **Not to know is not provisional.** If a run cannot tell whether an app goes by its records, it is not completed. Else
+  one failed read would write format 4 for an app that never went by them, and lock the older commands out.
 - **A restore of a whole app writes the record of each actor** before the fence goes, if the app goes by its records:
   nobody holds it, its head is what was restored, and both its generation and its stamp are the app's new generation floor.
   That is above every hold of before, so a late upload of one of them is left out, and just below the first hold after,
@@ -100,6 +107,9 @@ one case of no record, below.
 - **An app restored by an older version has no such records.** An actor without one is certified if everything listed is of
   a generation that the restore brought back (`restored-to`), and that marker is the same before and after the listing. No
   hold has read the actor since the restore: each writes a record first. So nothing was told that a backup could contradict.
+  This is weaker than a stamp: after a restore in place, everything from before it is of such a generation, so a write of
+  an old holder that landed after the restore's quiet wait would be certified too. The restore itself stands on that wait,
+  and the first hold would take the same. Where the restore wrote records, their stamp leaves it out.
 - **What stays provisional.** An actor whose hold wrote and died, taken over by one that only read: that one is settled by
   2 and writes no record, so the actor is provisional until it writes or releases, or, if that one dies too, until the next
   wake. And each actor of an older app, until it is woken once. A nightly run would carry some for months, and the flag be
@@ -142,6 +152,7 @@ copy a branch that the app left out. The upgrade page says so; tools are upgrade
 - An object that lands after its actor was removed and created again is under the rules of ADR 0054, as before.
 - After an accepted loss the record has no head if the bucket has neither of the two that it named, or if it was written
   before the gate opened. An upload of an earlier hold that landed at any time before the next hold anchors is taken once.
+  Nothing that had been left out comes back by that: a record from before the gate has no stamp that left anything out.
 - Two readers are consistent with each other only when both are certified.
 
 ## What it costs

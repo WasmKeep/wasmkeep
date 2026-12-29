@@ -17,11 +17,13 @@ use anyhow::{Context, ensure};
 use object_store::{ObjectMeta, path::Path as Key};
 use serde_json::{Value, json};
 use wasmkeep_cluster::ancestry::{Stamp, leave_out_by};
+use wasmkeep_cluster::app_format::floor::Minor;
 use wasmkeep_cluster::replication::{Listing, SegmentId, plan_restore, segment_key, snapshot_key};
+use wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
 use wasmkeep_server::history::standing::Looked;
 use wasmkeep_server::history::{self};
 
-use super::{number, same, text};
+use super::{Run, WRITTEN_BY, archived_floor, number, same, text};
 
 /// The field of an app's record in a run that says that the app goes by its ownership
 /// records: `true`, or absent.
@@ -47,6 +49,43 @@ pub(super) fn by_record(app: &Value) -> anyhow::Result<bool> {
         Some(Value::Bool(true)) => Ok(true),
         Some(_) => anyhow::bail!("invalid {BY_RECORD} in app record"),
     }
+}
+
+/// Why every actor of the app `app` is provisional in a run whose `complete` is `complete`,
+/// if that is so whatever their entries say: a `wasmkeep` from before the records were read
+/// made it, of an app that is finalized above that one. It copied what the listing alone
+/// says, which may be what the app left out.
+pub(super) fn by_the_listing(complete: &Value, app: &Value) -> anyhow::Result<Option<String>> {
+    let Some(floor) = archived_floor(app)?.filter(|floor| *floor >= HISTORY_BY_RECORD_RELEASE)
+    else {
+        return Ok(None);
+    };
+    let by = complete[WRITTEN_BY]
+        .as_str()
+        .and_then(Minor::of_node_version);
+    if by_record(app)? || by.is_some_and(|by| by >= HISTORY_BY_RECORD_RELEASE) {
+        return Ok(None);
+    }
+    let by = by.map_or_else(
+        || "a `wasmkeep` that does not say its version".to_owned(),
+        |by| format!("`wasmkeep` {by}"),
+    );
+    Ok(Some(format!(
+        "{by} made it, which does not read ownership records, and an app finalized at {floor} may \
+         go by them: upgrade the `wasmkeep` that makes the backups to {floor} or later"
+    )))
+}
+
+/// How many actors of `run` are provisional, if anything in it says so: by their entries, or
+/// by who made it.
+pub(super) fn count(run: &Run) -> anyhow::Result<Option<u64>> {
+    let mut count = run.complete[COUNT].as_u64();
+    for app in &run.apps {
+        if by_the_listing(&run.complete, app)?.is_some() {
+            *count.get_or_insert(0) += number(app, "actors")?;
+        }
+    }
+    Ok(count)
 }
 
 /// Where the ownership record of the actor whose history is under `prefix` is, both as a
@@ -240,10 +279,12 @@ pub(super) fn restored_behind(run: &str, named: &[String], of: usize) -> Option<
     })
 }
 
-/// The refusal of a restore of the run `run`, of whose `of` actors `named` are provisional.
-pub(super) fn refusal(run: &str, named: &[String], of: usize) -> String {
+/// The refusal of a restore of the run `run`, of whose `of` actors `named` are provisional;
+/// `why`, if it is so of all of them for one reason.
+pub(super) fn refusal(run: &str, named: &[String], of: usize, why: Option<&str>) -> String {
+    let these = why.map_or_else(|| "these".to_owned(), |why| format!("{why}. These"));
     format!(
-        "{} of the {of} actors in backup {run} are provisional: these may lack the last writes \
+        "{} of the {of} actors in backup {run} are provisional: {these} may lack the last writes \
          that a node had told, or hold a branch that the app left out. Restore another run \
          (`wasmkeep backup list`), or this one all the same with --accept-provisional:{}",
         named.len(),

@@ -233,6 +233,16 @@ impl Looked {
         self.objects.get(name).or_else(|| self.left_out.get(name))
     }
 
+    /// Whether nothing says that the actor is still there: it has no record, or that of a
+    /// removal; or its app does not go by its records, and nobody asked. An actor without any
+    /// history that has one lost it.
+    pub const fn may_be_removed(&self) -> bool {
+        matches!(
+            self.by,
+            By::Listing | By::Restore | By::Nothing(Why::NoRecord)
+        )
+    }
+
     /// The head and the stamp by which objects were left out, if the record has them.
     pub fn stamp(&self) -> Option<Stamp> {
         let recorded = self.record.as_ref().and_then(Requirement::of_record);

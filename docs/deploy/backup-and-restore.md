@@ -300,7 +300,10 @@ An actor is provisional while a node is waking it, for a moment. It stays so for
 when its last node died, and the one that took it over has only answered reads since: until
 the actor's next write, or its next sleep after a wake. So is every actor of an app that was
 finalized at 0.28 a short time ago, until it was called once. Credentials that may not read
-`owners/` still make a run; all its actors are provisional.
+`owners/` still make a run; all its actors are provisional. So are all actors of such an app in
+a run made by an older `wasmkeep` that does not read these records: it copies what the bucket
+lists, and does not say whether that is what the app has. If `create` cannot tell whether the app goes by its ownership
+records, since `formats/` or `nodes/` was not read, it makes no run of it: run it again.
 
 `create` reads each provisional actor once more before it copies the app's files. Then it says how many are
 left and names the first ten. It still ends with 0: the run is whole. `backup list` and `backup verify` give
@@ -309,7 +312,8 @@ the number, and so does the schedule's log line (`verified actors=900 provisiona
 `backup restore` refuses a run in which actors of the app are provisional, before it changes
 anything, and names them. Take another run, or give `--accept-provisional` to restore
 them as they are. `actor restore --from` asks for the same flag, for its one actor only. A
-restore of an undo run never asks: that run was made while no node could have told anything.
+`backup restore` of an undo run never asks: that run was made while no node could have told
+anything. `actor restore --from` of an undo run does.
 
 A node can let go of a `peer-held` actor whose last writes are only on its witness, when the bucket does not
 answer it for example. If the witness is down then, the bucket lacks these writes until it is back. Such an

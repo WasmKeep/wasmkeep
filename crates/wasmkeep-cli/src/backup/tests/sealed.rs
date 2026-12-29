@@ -285,7 +285,21 @@ impl ObjectStore for Failing {
         &self,
         paths: BoxStream<'static, object_store::Result<Key>>,
     ) -> BoxStream<'static, object_store::Result<Key>> {
-        self.inner.delete_stream(paths)
+        let (inner, at, error) = (self.inner.clone(), self.at, self.error);
+        if !self.writes {
+            return inner.delete_stream(paths);
+        }
+        let deleted = paths.then(move |path| {
+            let inner = inner.clone();
+            async move {
+                let path = path?;
+                if path.as_ref().contains(at) {
+                    return Err(error());
+                }
+                inner.delete(&path).await.map(|()| path)
+            }
+        });
+        deleted.boxed()
     }
     fn list(&self, prefix: Option<&Key>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         match self.check(prefix.map_or("", |p| p.as_ref()), false) {

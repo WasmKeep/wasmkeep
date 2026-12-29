@@ -691,13 +691,25 @@ async fn wait_settled(settle: &wasmkeep_server::settle::Settle, late_ms: u64, wh
 
 /// Deletes everything under the app's state root, several objects at once,
 /// and lists again until nothing is left.
+///
+/// First what certifies a history (ADR 0068), the ownership records and what the last restore
+/// said, and only once that is gone the rest: whoever asks for no fence and reads meanwhile
+/// is not told that half a history is whole. Nothing here reads either again: what is needed
+/// of them is in the journal.
 async fn clear_state(target: &Store, state: &str, lanes: &Lanes) -> anyhow::Result<()> {
     for _ in 0..10 {
-        let keys = list_bounded(target, state).await?;
+        let mut keys = list_bounded(target, state).await?;
         if keys.is_empty() {
             break;
         }
         lanes.step("removing the app's state", 0, keys.len() as u64);
+        let certifies =
+            |tail: &str, _: &mut ObjectMeta| tail.starts_with("owners/") || tail == "restored-to";
+        let first: Vec<_> = keys
+            .extract_if(.., |tail, meta| certifies(tail, meta))
+            .map(|(_, meta)| meta)
+            .collect();
+        delete_all(target, first.into_iter(), lanes).await?;
         delete_all(target, keys.into_values(), lanes).await?;
     }
     ensure!(
@@ -705,6 +717,22 @@ async fn clear_state(target: &Store, state: &str, lanes: &Lanes) -> anyhow::Resu
         "state keeps appearing; fence retained"
     );
     Ok(())
+}
+
+/// Why the ownership record of the restored actor `name` was not written, if another is there,
+/// and how to go on; `undo`: the run that a restore in place is undone with.
+fn not_its_record(name: &str, undo: Option<&str>) -> String {
+    let way_out = match undo {
+        Some(undo) => format!(
+            "restore the undo run over it, --run {undo} --in-place --deploy backup, then restore \
+             the backup again"
+        ),
+        None => "end it with --abort, then restore again".to_owned(),
+    };
+    format!(
+        "writing the ownership record of {name}. If there is one that this restore did not write, \
+         a write of an earlier node landed late, and to resume meets it again: {way_out}"
+    )
 }
 
 /// Deletes the app's deploy and secrets, never a marker of its lifecycle.
@@ -1357,13 +1385,14 @@ async fn execute_in(
     // An undo is never refused for that, and a restore that began was accepted then.
     let undo = partial_undo || run.complete[super::standing::UNDO] == true;
     let (mut named, mut behind, mut of) = (Vec::new(), Vec::new(), 0);
-    if run.complete["format"] == super::RUN_FORMAT_BY_RECORD {
+    let by_the_listing = super::standing::by_the_listing(&run.complete, app)?;
+    if run.complete["format"] == super::RUN_FORMAT_BY_RECORD || by_the_listing.is_some() {
         for path in &run.actors {
             let Some((_, actor)) = app_actor(disk_actor(path)?, &source_root)? else {
                 continue;
             };
             of += 1;
-            if super::standing::provisional(&actor).is_some() {
+            if by_the_listing.is_some() || super::standing::provisional(&actor).is_some() {
                 named.push(super::standing::named(&actor)?);
             }
             behind.extend(super::standing::behind(&actor)?);
@@ -1372,7 +1401,7 @@ async fn execute_in(
     ensure!(
         named.is_empty() || existing.is_some() || undo || args.accept_provisional,
         "{}. Nothing was changed",
-        super::standing::refusal(&id, &named, of)
+        super::standing::refusal(&id, &named, of, by_the_listing.as_deref())
     );
     if let Some(note) = super::standing::restored_behind(&id, &behind, of) {
         eprintln!("Warning: {note}");
@@ -2004,13 +2033,16 @@ async fn execute_in(
             .map_err(|why| anyhow::anyhow!("{name}: whether it goes by its ownership records: {why}"))?;
         if by_record {
             lanes.step("writing the actors' ownership records", actors, 0);
+            let way_out = journal["before_restore"].as_str();
             lanes.each(&run.actors, |path| {
                 let (source_root, state) = (&source_root, &state);
                 async move {
                     let (actor, _held) = lanes.actor(path).await?;
                     let Some((name, actor)) = app_actor(actor, source_root)? else { return Ok(()); };
                     let path = key(state, &format!("owners/{name}"));
-                    lanes.carry(0, async || same_or_create(target, &path, restored_record(&actor, collected)?).await).await?;
+                    let record = restored_record(&actor, collected)?;
+                    lanes.carry(0, async || same_or_create(target, &path, record.clone()).await).await
+                        .with_context(|| not_its_record(&name, way_out))?;
                     lanes.did(1, 0);
                     Ok(())
                 }

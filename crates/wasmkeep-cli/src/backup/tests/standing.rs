@@ -274,6 +274,8 @@ struct Watch {
     reads: std::sync::atomic::AtomicUsize,
     /// Before which read of it, and with what, the record is written.
     then: std::sync::Mutex<Option<(usize, Vec<u8>)>>,
+    /// Before which read of it the actor's whole history goes.
+    gone: usize,
     /// Whoever asks may not read it.
     denied: bool,
 }
@@ -321,6 +323,12 @@ impl ObjectStore for Watched {
             let due = self.1.then.lock().unwrap().take_if(|(at, _)| *at == read);
             if let Some((_, record)) = due {
                 own(&self.0, record).await;
+            }
+            if read == self.1.gone {
+                let of = "state/acme/shop/actors/counter/alice/";
+                for meta in list_bounded(&self.0, of).await.unwrap().into_values() {
+                    self.0.delete(&meta.location).await.unwrap();
+                }
             }
         }
         self.0.get_opts(path, opts).await
@@ -410,6 +418,187 @@ async fn a_provisional_actor_is_read_once_more_at_the_end() {
     let (reads, actor) = watched(&f, &f.args(), watch).await;
     assert_eq!(reads, 4);
     assert!(actor.get("provisional").is_none(), "{actor}");
+}
+
+/// An actor whose history is not there any more at the second look was removed only if its
+/// record says so: with one that names a head, a history was lost.
+#[tokio::test]
+async fn a_history_that_went_is_a_removal_only_without_a_record() {
+    let mark = wasmkeep_cluster::removal::Mark {
+        generation: 4,
+        at_ms: 1,
+    };
+    for (then, removed) in [(record(3, (1, 2), 3), false), (mark.encode(), true)] {
+        let f = beside_a_wake().await;
+        let watch = Watch {
+            then: std::sync::Mutex::new(Some((3, then))),
+            gone: 3,
+            ..Watch::default()
+        };
+        let source: Store = Arc::new(Watched(f.source.clone(), Arc::new(watch)));
+        let made = create(&f.args(), &source, "", &f.dest, "").await;
+        assert_eq!(made.is_ok(), removed, "{made:?}");
+        let id = latest(&f.dest, "").await.unwrap();
+        if removed {
+            let run = load(&f.dest, "", &id.unwrap()).await.unwrap();
+            assert!(run.actors.is_empty());
+        } else {
+            let said = format!("{:#}", made.unwrap_err());
+            assert!(said.contains("no retained history"), "{said}");
+        }
+    }
+}
+
+/// Not to know whether an app goes by its records is no reason to say that it does: older
+/// commands could not read the archive any more.
+#[tokio::test]
+async fn a_gate_that_cannot_be_read_completes_no_run() {
+    use super::sealed::{Failing, unavailable};
+    let f = Fixture::new().await;
+    let first = f.create().await;
+    goes_by_records(&f.source).await;
+    let source = Failing::of(&f.source, "/recorded-head", unavailable);
+    let refused = create(&f.args(), &source, "", &f.dest, "").await;
+    let refused = format!("{:#}", refused.unwrap_err());
+    for part in ["acme/shop goes by its ownership records", "run it again"] {
+        assert!(refused.contains(part), "{part}: {refused}");
+    }
+    let runs = list_bounded(&f.dest, "runs/").await.unwrap();
+    let complete = runs.keys().filter(|key| key.ends_with("/complete"));
+    assert_eq!(complete.count(), 1);
+    assert_eq!(latest(&f.dest, "").await.unwrap(), Some(first.clone()));
+    let run = load(&f.dest, "", &first).await.unwrap();
+    assert_eq!(run.complete["format"], 2, "{}", run.complete);
+}
+
+/// `complete` in the place of what the run `id` says.
+async fn rewrite(f: &Fixture, id: &str, complete: &Value) {
+    let at = format!("runs/{id}/complete");
+    let hash = json_put(&f.dest, &at, complete, true).await.unwrap();
+    let root = json!({"run": id, "sha256": hash});
+    for at in [format!("runs/{id}/root"), "latest".to_owned()] {
+        json_put(&f.dest, &at, &root, true).await.unwrap();
+    }
+}
+
+/// A command from before the records were read copies what the listing alone says, and says
+/// nothing of it: of an app that goes by them, each of its actors is provisional.
+#[tokio::test]
+async fn a_run_by_an_older_command_of_an_app_that_goes_by_its_records_is_provisional() {
+    let f = Fixture::new().await;
+    let below = f.create().await;
+    set_floor(&f.source, TWENTY_EIGHT).await;
+    let id = f.create().await;
+    let whole = load(&f.dest, "", &id).await.unwrap().complete;
+    assert_eq!(whole["format"], 2);
+    let made_by = |by: Option<Value>| {
+        let mut complete = whole.clone();
+        match by {
+            Some(by) => complete["written_by"] = by,
+            None => drop(complete.as_object_mut().unwrap().remove("written_by")),
+        }
+        complete
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (n, (by, says)) in [
+        (None, Some("does not say")),
+        (Some(json!(27)), Some("does not say")),
+        (Some(json!("0.27.3")), Some("wasmkeep` 0.27")),
+        (Some(json!("0.28.0")), None),
+        (Some(json!("1.0.0+b5")), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rewrite(&f, &id, &made_by(by)).await;
+        verify_now(&f.dest, "", &id, None).await.unwrap();
+        let run = load(&f.dest, "", &id).await.unwrap();
+        let counted = crate::backup::standing::count(&run).unwrap();
+        assert_eq!(counted, says.map(|_| 1), "{says:?}");
+        let from = from_run(&f, &id, &dir.path().join(format!("{n}.db"))).await;
+        assert_eq!(from.provisional.is_some(), says.is_some());
+
+        let target = empty();
+        let restored = restore(&f, &restoring(&id, false), &target).await;
+        let Some(says) = says else {
+            restored.unwrap();
+            continue;
+        };
+        let refused = restored.unwrap_err().to_string();
+        for part in [says, "counter/alice", "upgrade", "--accept-provisional"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+        assert!(from.provisional.unwrap().contains(says));
+        assert!(keys_of(&target).await.is_empty());
+        let accepted = Restore {
+            accept_provisional: true,
+            ..restoring(&id, false)
+        };
+        restore(&f, &accepted, &target).await.unwrap();
+    }
+
+    // From before the app was finalized there: nothing left it out of anything.
+    let mut complete = load(&f.dest, "", &below).await.unwrap().complete;
+    complete["written_by"] = json!("0.27.3");
+    rewrite(&f, &below, &complete).await;
+    restore(&f, &restoring(&below, false), &empty())
+        .await
+        .unwrap();
+}
+
+/// A restore in place removes what certifies a history before the history: whoever looks
+/// meanwhile is not told that half of one is whole.
+#[tokio::test]
+async fn a_restore_removes_the_records_before_the_histories() {
+    use super::sealed::{Failing, unavailable};
+    for at in ["/owners/", "/restored-to"] {
+        let f = beside_a_wake().await;
+        own(&f.source, record(3, (1, 2), 3)).await;
+        let id = f.create().await;
+        // The restore marker is there.
+        restore(&f, &restoring(&id, true), &f.source).await.unwrap();
+        let histories = async || list_bounded(&f.source, "state/acme/shop/actors/").await;
+        let before = histories().await.unwrap();
+        let target = Failing::of_writes(&f.source, at, unavailable);
+        restore(&f, &restoring(&id, true), &target)
+            .await
+            .unwrap_err();
+        let journal = super::parallel::journal(&f.source).await.unwrap();
+        assert_eq!(journal["phase"], "clear", "{at}");
+        assert_eq!(histories().await.unwrap(), before, "{at}");
+    }
+}
+
+/// A record that an earlier node's write left, landing after the app was cleared, stops the
+/// restore for good: it says how to get out.
+#[tokio::test]
+async fn a_restore_that_meets_another_record_names_the_undo_run() {
+    let f = beside_a_wake().await;
+    own(&f.source, record(3, (1, 2), 3)).await;
+    let id = f.create().await;
+    let target = super::sealed::Failing::of_writes(
+        &f.source,
+        "/generation-floor",
+        super::sealed::unavailable,
+    );
+    restore(&f, &restoring(&id, true), &target)
+        .await
+        .unwrap_err();
+    let journal = super::parallel::journal(&f.source).await.unwrap();
+    assert_eq!(journal["phase"], "copy");
+    own(&f.source, record(1, (1, 1), 1)).await;
+    let lock = Key::from("apps/acme/shop/restore-lock");
+    let _ = f.source.delete(&lock).await;
+    let stopped = restore(&f, &restoring(&id, true), &f.source).await;
+    let stopped = format!("{:#}", stopped.unwrap_err());
+    let undo = journal["before_restore"].as_str().unwrap();
+    for part in [
+        "counter/alice",
+        "that this restore did not write",
+        &format!("--run {undo} --in-place --deploy backup"),
+    ] {
+        assert!(stopped.contains(part), "{part}: {stopped}");
+    }
 }
 
 /// Credentials that may not read the ownership records still make a run: it cannot say that

@@ -66,8 +66,9 @@ fn run_format<'a>(apps: impl IntoIterator<Item = &'a Value>) -> anyhow::Result<u
     Ok(format)
 }
 /// The field of a run's `complete` that says which `wasmkeep` wrote it, in every
-/// format since 0.19: an older one passes over it. For whoever reads it; nothing
-/// is refused by it, and no format follows from it.
+/// format since 0.19: an older one passes over it. No format follows from it. A
+/// restore goes by it in one case ([`standing::by_the_listing`]); else it is for
+/// whoever reads it.
 const WRITTEN_BY: &str = "written_by";
 /// Which version wrote the run, for people. What is no version is not printed:
 /// an archive may come from anywhere.
@@ -947,8 +948,7 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                             "{id}: complete ({} actors, {} failed{}{}), {}",
                             run.actors.len(),
                             array(&run.complete, "failed")?.len(),
-                            run.complete[standing::COUNT]
-                                .as_u64()
+                            standing::count(&run)?
                                 .map_or_else(String::new, |n| format!(", {n} provisional")),
                             run.complete[standing::BEHIND]
                                 .as_u64()
@@ -2134,12 +2134,17 @@ async fn verify_read(
     }
     if record
         && !scheduled
-        && let Some(count) = run.complete[standing::COUNT].as_u64().filter(|n| *n > 0)
+        && let Some(count) = standing::count(&run)?.filter(|n| *n > 0)
     {
         println!(
             "{count} of the actors in {id} are provisional: a restore of it asks for \
              --accept-provisional."
         );
+        for app in &run.apps {
+            if let Some(why) = standing::by_the_listing(&run.complete, app)? {
+                println!("All those of {}: {why}.", text(app, "app")?);
+            }
+        }
     }
     if record
         && !scheduled
@@ -2415,7 +2420,7 @@ impl Copier<'_> {
                     look(self.source, &owner, gate, list).await?
                 }
             };
-            if !first && may_go && looked.listed().next().is_none() {
+            if !first && may_go && looked.may_be_removed() && looked.listed().next().is_none() {
                 return Ok(json!({"prefix": prefix, "removed": true}));
             }
             validated.retain(|k, entry| looked.meta(k).is_none_or(|meta| same(meta, entry)));
@@ -3103,6 +3108,22 @@ async fn flush_chunk(
     Ok(())
 }
 
+/// Whether the app of `root` goes by its ownership records. Not to know completes no run of
+/// it: one that says so is of a format of its own, and one that does not would keep silent.
+async fn gate_of(
+    source: &Store,
+    root: &wasmkeep_cluster::state_root::StateRoot,
+) -> anyhow::Result<Gate> {
+    match Gate::of(source, root).await {
+        Gate::Unknown(why) => bail!(
+            "could not tell whether {}/{} goes by its ownership records ({why}): run it again",
+            root.tenant(),
+            root.app()
+        ),
+        gate => Ok(gate),
+    }
+}
+
 /// The first of `failures`, each with its actor and why, a line for each.
 fn failures_said(failures: &[Value]) -> String {
     let mut said = String::new();
@@ -3281,7 +3302,7 @@ async fn create_run(
     for (t, a) in apps {
         let app_start = actor_count;
         let root = wasmkeep_cluster::state_root::StateRoot::new(sp, &t, &a);
-        let gate = Gate::of(source, &root).await;
+        let gate = gate_of(source, &root).await?;
         let mut looks = Looks::new(lanes)?;
         let mut members = BTreeMap::new();
         let mut under = BTreeSet::new();
@@ -3498,7 +3519,7 @@ async fn create_run(
         if gate.is_shut() {
             // Else its actors would have been copied by their listing alone, and the run would
             // not say so.
-            let since = floor.is_some() && !Gate::of(source, &root).await.is_shut();
+            let since = floor.is_some() && !gate_of(source, &root).await?.is_shut();
             ensure!(
                 !since,
                 "{t}/{a} goes by its ownership records since this run began: run it again"
@@ -4077,6 +4098,7 @@ async fn export_actor_in(
     };
     let reading = Reading::of_run(&keys, source_prefix, &run.apps, lanes.scratch()).await;
     let reading = &reading.map_err(|e| reading::of_the_run(&id, e))?;
+    let archived = run.apps.iter().find(|a| a["app"] == of.as_str());
     let tmp = lanes.tempdir()?;
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),
@@ -4123,7 +4145,11 @@ async fn export_actor_in(
         return Ok(ActorExport {
             export,
             began_ms: began_ms(&id, &run.complete),
-            provisional: standing::provisional(&actor).map(str::to_owned),
+            provisional: match archived {
+                Some(app) => standing::by_the_listing(&run.complete, app)?,
+                None => None,
+            }
+            .or_else(|| standing::provisional(&actor).map(str::to_owned)),
             on_witness: standing::on_witness(&actor).map(str::to_owned),
             run: id,
             encrypted,
