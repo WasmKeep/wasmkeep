@@ -1975,6 +1975,20 @@ async fn a_reset_while_a_segment_is_in_flight_is_refused() {
     assert_eq!(r.checksum, DbChecksum::from_value(9));
 }
 
+/// Whether a reset may still be sent is asked last, and one that may not
+/// sends nothing and leaves the history as it is.
+#[tokio::test]
+async fn a_reset_that_comes_too_late_is_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = replica(dir.path()).await;
+    let was = untouched(&r);
+    let all = changes(DbChecksum::from_value(3));
+    let reset = r.ship_reset_if(all, &|| false).await;
+    assert!(matches!(&reset, Err(ReplicaError::Local(_))), "{reset:?}");
+    assert_eq!(untouched(&r), was);
+    nothing_uploaded(&r).await;
+}
+
 /// A segment is in flight while its upload runs, and no longer once it
 /// ends; one whose `ship` was cancelled half-way (the event cut) stays
 /// in flight, and replication is stopped too, so what follows is

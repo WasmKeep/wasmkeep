@@ -1832,6 +1832,55 @@ async fn a_restore_request_older_than_it_may_live_restores_nothing() {
     assert_eq!(read(a.addr, "aged").await, "2", "restored");
 }
 
+/// The last look for the request goes past the time that it may live, and finds it: the
+/// time is asked after the look too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_request_that_grows_old_in_the_last_look_restores_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "looked", 1).await;
+    let stage = actor_restore_stage(&store, "looked").await;
+    let r = send(a.addr, "POST", "/actor/t/looked/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    let id = "00000000000000c2";
+    let key = restore_request_key("looked", id);
+    let ttl = Duration::from_millis(wasmkeep_cluster::control::RESTORE_TTL_MS);
+    let left = Duration::from_secs(5);
+    *flaky.listed_aged.lock().unwrap() = Some((key.clone(), ttl - left));
+    // Between the first look and the last one the staged database is read.
+    let (entered, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *flaky.hold_next_get_of.lock().unwrap() = Some(HeldRequest {
+        key: format!("{key}.ltx"),
+        entered,
+        release: released,
+    });
+    actor_restore_submit(&store, "looked", id, &stage).await;
+    let held = tokio::time::timeout(left, held).await;
+    held.expect("a never read it").unwrap();
+    let read_at = tokio::time::Instant::now();
+    let (entered, held) = oneshot::channel();
+    let (let_go, released) = oneshot::channel();
+    *flaky.hold_next_list_of.lock().unwrap() = Some(super::HeldListing {
+        prefix: key.rsplit_once('/').unwrap().0.to_owned(),
+        entered,
+        release: released,
+    });
+    tokio::time::sleep(left - Duration::from_millis(400)).await;
+    release.send(()).unwrap();
+    let held = tokio::time::timeout(Duration::from_secs(1), held).await;
+    held.expect("no last look").unwrap();
+    tokio::time::sleep_until(read_at + left + Duration::from_millis(100)).await;
+    let_go.send(()).expect("it was not waited for");
+    let why = actor_restore_outcome_as(&store, &key, "refused").await;
+    assert!(why.contains("older than it may live"), "{why}");
+    assert_eq!(read(a.addr, "looked").await, "2", "restored");
+}
+
 /// `a`'s replacement stalls, and `a` is gone. The request is removed while `b` is
 /// about to look: `b` finds nothing to carry out, and is gone. The replacement lands then, and must not become the state.
 #[tokio::test(flavor = "multi_thread")]
