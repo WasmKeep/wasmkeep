@@ -109,10 +109,16 @@ async fn restore_fence_stops_nodes_and_invalidates_offline_files() {
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !wasmkeep_server::apps::live_nodes(store.clone(), "", "default", "shop")
-            .await
-            .unwrap()
-            .is_empty()
+        while !wasmkeep_server::apps::live_nodes(
+            store.clone(),
+            "",
+            "default",
+            "shop",
+            super::now_ms(),
+        )
+        .await
+        .unwrap()
+        .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2456,10 +2462,16 @@ async fn restore_quiet_wait_counts_from_a_stopped_nodes_last_write() {
     follow.abort();
     drop(node);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !wasmkeep_server::apps::live_nodes(store.clone(), "", "default", "shop")
-            .await
-            .unwrap()
-            .is_empty()
+        while !wasmkeep_server::apps::live_nodes(
+            store.clone(),
+            "",
+            "default",
+            "shop",
+            super::now_ms(),
+        )
+        .await
+        .unwrap()
+        .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2663,7 +2675,7 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
     // node, which it names as one that cannot serve the app, then the app.
     let check = AppRef::new(Arc::clone(&target), "", "default", "shop")
         .as_version(NINETEEN)
-        .check_restore(Some(NINETEEN), &[], false)
+        .check_restore(Some(NINETEEN), &[], false, super::now_ms())
         .await
         .unwrap();
     assert_eq!(check.shut_out, ["old (default/default, 0.18.6)"]);
@@ -2812,10 +2824,16 @@ async fn a_restore_in_place_then_a_delete_and_recreate_keeps_generations_above()
     assert!(deleted_history >= 2, "{deleted_history}");
     stop(b, follow).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !wasmkeep_server::apps::live_nodes(store.clone(), "", "default", "shop")
-            .await
-            .unwrap()
-            .is_empty()
+        while !wasmkeep_server::apps::live_nodes(
+            store.clone(),
+            "",
+            "default",
+            "shop",
+            super::now_ms(),
+        )
+        .await
+        .unwrap()
+        .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

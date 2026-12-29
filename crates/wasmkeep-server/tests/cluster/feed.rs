@@ -930,7 +930,7 @@ async fn feed_f4_whole_app_restore_and_recreate() {
         .await
         .unwrap();
     eventually("nodes stopped for restore", async || {
-        wasmkeep_server::apps::live_nodes(store.clone(), "", "default", "shop")
+        wasmkeep_server::apps::live_nodes(store.clone(), "", "default", "shop", super::now_ms())
             .await
             .unwrap()
             .is_empty()

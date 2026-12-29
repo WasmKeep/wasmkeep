@@ -796,8 +796,10 @@ an upload in flight on a node that crashed or froze, landing after the restore
 cleared or copied the state. The command first fences every expired `live`
 lease of the app, then lists `nodes/` and reads the node lease of each of the
 app's nodes. It measures every time on the bucket's clock, from the
-`Last-Modified` stamps of these objects and of its own `restored` marker,
-never from a node's clock or the operator's:
+`Last-Modified` stamps of these objects and of the lock that it holds, never
+from a node's clock or the operator's. By the same clock it tells, from the
+lock on, which nodes still run (from 0.26.1; before, by the operator's, and on a
+machine more than a few seconds ahead a node that ran passed for stopped):
 
 - **No node of the app has a node lease here** (a restore into a fresh prefix,
   as the drill does): no wait. A node acquires an actor only after its node
