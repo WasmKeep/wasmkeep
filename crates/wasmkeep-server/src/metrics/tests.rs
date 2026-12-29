@@ -59,7 +59,7 @@ fn a_process_of_several_apps_has_an_info_line_per_app() {
         node: node.into(),
     };
     let page = render_for_apps(
-        Gauges::default(),
+        &[Gauges::default(); 2],
         &[id("shop", "shop-1"), id("blog", "blog-1")],
         &[],
     );
@@ -81,6 +81,7 @@ fn a_process_of_several_apps_has_an_info_line_per_app() {
 #[test]
 fn a_process_of_several_apps_sums_their_gauges() {
     let g = |resident, websockets, not_ready| Gauges {
+        local_scan: None,
         restored_waiting: 0,
         socket_sessions: 7,
         socket_requested: 100,
@@ -1273,4 +1274,60 @@ async fn bucket_usage_counts_each_operation_under_the_exact_app_root() {
             assert_eq!(series_value(&page, &series), f64::from(n), "{series}");
         }
     }
+}
+
+#[test]
+fn local_copies_only_publish_finished_walks_by_app() {
+    let gauges = [
+        Gauges {
+            local_scan: Some(LocalScan {
+                entries: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Gauges {
+            local_scan: Some(LocalScan {
+                entries: 10,
+                stats: 6,
+                last: Some(LocalCopies {
+                    count: 1,
+                    bytes: 12,
+                    oldest_seconds: 60,
+                    finished: 120,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ];
+    let ids = [
+        Identity::default(),
+        Identity {
+            app: "other".into(),
+            ..Default::default()
+        },
+    ];
+    let page = render_for_apps(&gauges, &ids, &[]);
+    for (name, value) in [
+        ("copies_not_in_use", 1),
+        ("copies_not_in_use_bytes", 12),
+        ("copies_not_in_use_oldest_seconds", 60),
+        ("copy_scan_timestamp_seconds", 120),
+    ] {
+        let prefix = format!("wasmkeep_local_{name}{{");
+        let lines: Vec<_> = page.lines().filter(|l| l.starts_with(&prefix)).collect();
+        assert_eq!(
+            lines,
+            [format!(
+                "{prefix}tenant=\"default\",app=\"other\"}} {value}"
+            )]
+        );
+    }
+    assert!(page.contains(
+        "wasmkeep_local_copy_scan_entries_total{tenant=\"default\",app=\"default\"} 7\n"
+    ));
+    assert!(
+        page.contains("wasmkeep_local_copy_scan_stats_total{tenant=\"default\",app=\"other\"} 6\n")
+    );
 }

@@ -419,6 +419,11 @@ its first request.
 | `wasmkeep_records_removed_total{by}` | counter | Ownership records of ended actors removed with their last history ([ADR 0054](adr/0054-ownership-records-that-are-removed.md)), by who removed them: the removal `pass` of the collecting node, idle `expiry` when it visits a deleted actor, or a `finisher` of a removal another node left (its mark found stale). Rises by the actors that ended a day (`--ended-record-age-secs`) before. `wasmkeep cluster verify` notes a mark older than a removal takes. |
 | `wasmkeep_local_reclaimed_total`, `wasmkeep_local_reclaimed_bytes_total` | counter | Removed actors whose local files this node reclaimed, and the bytes they held ([ADR 0054](adr/0054-ownership-records-that-are-removed.md), amendment 25): every node sweeps its own databases of the app, 1,000 a pass every 10 minutes, and removes those of an actor it holds no longer whose record and history are gone from the bucket. Rises on the nodes that held actors before another node removed them, a day or so after they ended. Only copies this node wrote to this bucket root are reclaimed (a marker `.reclaim` in the app's folder of databases, and the object `apps/<tenant>/<app>/reclaim-root`). A file with no sidecar, one changed since its sidecar (writes never uploaded), a copy a restore set aside, a copy written before the node first ran 0.16.1 or to another bucket root, and a long name shortened with a hash are kept. |
 | `wasmkeep_local_copies{tenant,app}`, `wasmkeep_local_copies_bytes{tenant,app}` | gauge | Older databases that restores set aside on this node's disk, and the bytes they take, counted at the start and every hour. No node reads them again, and none goes by itself before its actor is deleted: [which may be removed](cluster.md#copies-a-restore-set-aside). Rising steadily: actors come back to this node long after they left it. |
+| `wasmkeep_local_copies_not_in_use{tenant,app}`, `wasmkeep_local_copies_not_in_use_bytes{tenant,app}` | gauges | [Local copies not in use](#local-copies-not-in-use) on this node at the last complete walk, and their bytes. |
+| `wasmkeep_local_copies_not_in_use_oldest_seconds{tenant,app}` | gauge | Seconds since the oldest database in that count was last modified, measured when the walk ended. Zero if there were none. |
+| `wasmkeep_local_copy_scan_timestamp_seconds{tenant,app}` | gauge | Unix time when the last complete walk ended. |
+| `wasmkeep_local_copy_scan_entries_total{tenant,app}`, `wasmkeep_local_copy_scan_stats_total{tenant,app}` | counters | Directory entries visited, including repeat visits, and file metadata lookups, including checks for absent files. Both include work on unfinished walks. |
+| `wasmkeep_local_copy_scan_errors_total{tenant,app}` | counter | Walks abandoned because a directory or file metadata could not be read. The last complete result stays on the page. |
 | `wasmkeep_https_connections_total{outcome}` | counter | Connections to the [HTTPS port](deploy/https.md), by how their handshake ended: `ok`, `failed`, `timed_out` (10 s), or `address_full`: closed before one, since the client's address holds as many as it may (`--max-connections-per-address`). |
 | `wasmkeep_https_certificate_end_seconds{name}` | gauge | When a certificate of the [HTTPS port](deploy/https.md) ends, in seconds since 1970, by the first name it is for. Alert at 14 days. |
 | `wasmkeep_https_certificate_refused{name}` | gauge | 1 while the certificate's files hold another that the node does not take; the log says why, and the one before is served. |
@@ -470,6 +475,31 @@ its first request.
 Not there yet: traps by reason
 (`wasmkeep_events_total{outcome="failed"}` and
 `wasmkeep_cpu_budget_exceeded_total` cover them for now).
+
+### Local copies not in use
+
+A replicated app can leave a database on disk after an actor moves or
+hibernates. The node counts databases it can match to actor names, excluding
+actors resident, held, parked, waking, moving or restoring here. It skips
+open databases, actors with sockets, a WAL with data, temporary restore or
+sidecar files, and actors with files set aside by a restore. Bytes are file
+lengths for the database, sidecar and shared memory file where present.
+A missing sidecar does not rule out a database.
+
+The four gauges first appear after a whole walk. They describe observations
+made over time. A file or actor that changes during the walk may only be
+reflected in the next one. Age measures database modification time, not
+time since a move. The node reads no file contents and makes no bucket
+requests for this report. It cannot tell who owns the actor now or whether
+the bucket has the same data. **Do not use these numbers to decide which
+files to remove.** The report removes nothing.
+
+The process gives apps turns six seconds apart, each for up to 1,000 directory
+entries: about an hour for a walk over 100,000 actors. Each class is read once for set-aside names and again for databases.
+Above 1,024 distinct names with files set aside, the node repeats those
+passes for the remaining names. Each database checked costs at most six
+file metadata lookups. After a walk the app waits a minute before joining
+the queue again. A restart starts the walk over.
 
 ### App limits
 

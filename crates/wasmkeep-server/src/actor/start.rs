@@ -597,6 +597,9 @@ impl ActorService {
                 blobs,
                 assets: std::sync::RwLock::new(assets),
                 app_labels,
+                local_copies: cluster
+                    .as_ref()
+                    .map(|_| local_copies::Monitor::new(storage.clone())),
                 usage: Arc::clone(&usage),
                 app_name,
                 _shares: shares,
@@ -745,6 +748,9 @@ impl ActorService {
                 if let Some(witness) = &service.inner.witness {
                     witness.set_marker_dir(dir);
                 }
+            }
+            if let Some(monitor) = &service.inner.local_copies {
+                monitor.start(Arc::downgrade(&service.inner));
             }
             tokio::spawn(reclaim::count_copies_loop(
                 Arc::downgrade(&service.inner),

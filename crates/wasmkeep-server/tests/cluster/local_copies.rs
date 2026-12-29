@@ -136,3 +136,60 @@ async fn a_node_counts_the_copies_on_its_disk() {
     .await;
     assert_eq!(beside_its_database(data.path()).len(), 3);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_copies_not_in_use_after_a_move() {
+    use object_store::ObjectStoreExt as _;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let start = |id, path| {
+        node_configured(
+            id,
+            path,
+            &store,
+            Duration::from_secs(60),
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(30),
+            "",
+            |config| config.cluster.as_mut().unwrap().placement = false,
+        )
+    };
+    let a = start("a", da.path()).await;
+    let b = start("b", db.path()).await;
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/traveller/durable", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+
+    let report = async |node: &Node| {
+        node.service.report_local_copies_for_tests().await;
+        let gauges = node.service.gauges();
+        let page = wasmkeep_server::metrics::render_for(gauges, node.service.metrics_identity());
+        assert!(!page.contains("traveller"));
+        let gauge = |name: &str| {
+            let key = format!("wasmkeep_local_{name}{{tenant=\"default\",app=\"default\"}} ");
+            page.lines()
+                .find_map(|line| line.strip_prefix(&key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .parse::<u64>()
+                .unwrap()
+        };
+        (gauge("copies_not_in_use"), gauge("copies_not_in_use_bytes"))
+    };
+    assert_eq!(report(&a).await, (0, 0));
+    let key = request_move(&store, "traveller", "b").await;
+    eventually("move finished on b", async || {
+        matches!(
+            store.head(&key).await,
+            Err(object_store::Error::NotFound { .. })
+        ) && lease_holder(&store, "traveller").await.as_deref() == Some("b")
+    })
+    .await;
+    eventually("old mailbox retired", async || a.service.resident() == 0).await;
+    let dir = da.path().join(test_dir("t"));
+    let bytes = ["traveller.db", "traveller.db.replica"]
+        .map(|name| std::fs::metadata(dir.join(name)).unwrap().len());
+    assert_eq!(report(&a).await, (1, bytes.iter().sum()));
+    assert_eq!(report(&b).await, (0, 0));
+}
