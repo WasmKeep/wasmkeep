@@ -3081,6 +3081,7 @@ fn every_cli_command_has_a_history_decision() {
         "backup create",
         "backup list",
         "backup prune",
+        "backup schedule",
         "backup verify",
         "cluster status",
         "cluster diagnose",
