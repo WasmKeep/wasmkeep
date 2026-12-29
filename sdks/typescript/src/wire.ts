@@ -390,6 +390,10 @@ export interface DeadLetter {
   failedAt: number;
   /** Why: attempts exhausted, or the last delivery error. */
   reason: string;
+  /** The body does not fit in a call, and `message.body` is empty in its
+   * place: do not send that one again. The queue has it still, and its own
+   * class reads it. */
+  bodyOmitted: boolean;
 }
 
 function readMessage(r: Reader): Message | undefined {
@@ -482,23 +486,32 @@ export function decodeBodies(buf: Uint8Array): Uint8Array[] | undefined {
   return list(buf, (r) => r.bytes());
 }
 
-export function encodeDead(items: DeadLetter[]): Uint8Array {
+/** The dead letters of a listing, or of a `page`, which also says of each
+ * whether its body was left out. */
+export function encodeDead(items: DeadLetter[], page = false): Uint8Array {
   const w = new Writer().u64(items.length);
-  for (const d of items) writeMessage(w, d.message).u64(d.failedAt).bytes(encoder.encode(d.reason));
+  for (const d of items) {
+    writeMessage(w, d.message).u64(d.failedAt).bytes(encoder.encode(d.reason));
+    if (page) w.u64(Number(d.bodyOmitted));
+  }
   return w.finish();
 }
 
 const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-export function decodeDead(buf: Uint8Array): DeadLetter[] | undefined {
+export function decodeDead(buf: Uint8Array, page = false): DeadLetter[] | undefined {
   return list(buf, (r) => {
     const message = readMessage(r);
     const failedAt = approx(r.u64());
     const reason = r.bytes();
-    if (message === undefined || failedAt === undefined || reason === undefined) return undefined;
+    const omitted = page ? r.u64() : 0n;
+    if (message === undefined || failedAt === undefined || reason === undefined || omitted === undefined || omitted > 1n) return undefined;
     try {
       // Rust's `String::from_utf8`: invalid UTF-8 is malformed.
-      return { message, failedAt, reason: strict.decode(reason) };
+      const said = strict.decode(reason);
+      // The listing of before has no place for it but the reason.
+      const bodyOmitted = page ? omitted === 1n : message.body.length === 0 && said.startsWith("too large: ");
+      return { message, failedAt, reason: said, bodyOmitted };
     } catch {
       return undefined;
     }

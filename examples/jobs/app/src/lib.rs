@@ -19,6 +19,10 @@
 //!   `job:<id>`; a body starting with `fail` asks for a retry every time,
 //!   so it ends in the dead-letter table after three attempts.
 //! - `GET /jobs/stats`, `GET /jobs/dead`: counts and dead letters.
+//! - `GET /jobs/dead/page?failed_at=T&id=I&limit=N`: the dead letters after
+//!   that one, as `<failed_at> <id> <reason>`; `0` and `0` begin, and an empty
+//!   answer is the end. `DELETE /jobs/dead?ids=1,2` deletes them, and answers
+//!   for each whether it was there. The same for `/inbox`.
 //! - `POST /inbox`: queues the body on `queue/inbox`, a pull queue.
 //! - `POST /inbox/batch`: queues each line of the body as one message, in
 //!   one durable write; answers their ids, one per line.
@@ -191,6 +195,38 @@ fn dead(queue: &str) -> Reply {
     }
 }
 
+fn dead_page(queue: &str, path: &str) -> Reply {
+    let number = |name| param(path, name).and_then(|v| v.parse::<u64>().ok());
+    let (Some(failed_at), Some(id)) = (number("failed_at"), number("id")) else {
+        return text(400, "failed_at and id are numbers\n");
+    };
+    let limit = param(path, "limit").and_then(|v| v.parse().ok());
+    match queue::Client::new(queue).dead_letters_after(failed_at, id, limit.unwrap_or(100)) {
+        Ok(items) => text(
+            200,
+            items
+                .iter()
+                .map(|d| format!("{} {} {}\n", d.failed_at, d.message.id, d.reason))
+                .collect::<String>(),
+        ),
+        Err(e) => text(502, format!("{e}\n")),
+    }
+}
+
+fn delete_dead(queue: &str, path: &str) -> Reply {
+    let ids = param(path, "ids").unwrap_or_default().split(',');
+    let Ok(ids) = ids.map(str::parse).collect::<Result<Vec<u64>, _>>() else {
+        return text(400, "ids are numbers, with commas between them\n");
+    };
+    match queue::Client::new(queue).delete_dead_letters(&ids) {
+        Ok(flags) => text(
+            200,
+            flags.iter().map(|f| format!("{f}\n")).collect::<String>(),
+        ),
+        Err(e) => text(502, format!("{e}\n")),
+    }
+}
+
 fn lease(path: &str) -> Reply {
     let max = param(path, "max").and_then(|v| v.parse().ok()).unwrap_or(1);
     let visibility = param(path, "visibility_ms")
@@ -259,15 +295,20 @@ impl http::Guest for App {
         let route = path.split('?').next().unwrap_or_default().to_owned();
         let post = matches!(request.method(), Method::Post);
         let get = matches!(request.method(), Method::Get);
+        let delete = matches!(request.method(), Method::Delete);
         let (status, headers, body) = match route.as_str() {
             "/kv" if get => list(&path),
             r if r.starts_with("/kv/") && r.len() > 4 => kv_route(&request, &r[4..], &path),
             "/jobs" if post => send(&request, "queue/jobs"),
             "/jobs/stats" if get => stats("queue/jobs"),
             "/jobs/dead" if get => dead("queue/jobs"),
+            "/jobs/dead" if delete => delete_dead("queue/jobs", &path),
+            "/jobs/dead/page" if get => dead_page("queue/jobs", &path),
             "/inbox" if post => send(&request, "queue/inbox"),
             "/inbox/batch" if post => send_batch(&request),
             "/inbox/stats" if get => stats("queue/inbox"),
+            "/inbox/dead" if delete => delete_dead("queue/inbox", &path),
+            "/inbox/dead/page" if get => dead_page("queue/inbox", &path),
             "/inbox/lease" if post => lease(&path),
             "/inbox/ack" if post => ack(&path),
             _ => text(404, "see the README for routes\n"),

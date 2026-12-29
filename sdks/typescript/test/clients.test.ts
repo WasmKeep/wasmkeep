@@ -341,7 +341,7 @@ test("queue lease, ack, retry and settle", () => {
 });
 
 test("queue stats and dead letters", () => {
-  const dead = [{ message: { id: 2, attempt: 3, enqueuedAt: 5, body: b("fail") }, failedAt: 9, reason: "attempts exhausted" }];
+  const dead = [{ message: { id: 2, attempt: 3, enqueuedAt: 5, body: b("fail") }, failedAt: 9, reason: "attempts exhausted", bodyOmitted: false }];
   const calls = host((_a, r) => (r.path.endsWith("/stats") ? ok(encodeCounts([1, 2, 3, 4])) : ok(encodeDead(dead))));
   const q = new queue.Client("queue/jobs");
   assert.deepEqual(q.stats(), { ready: 1, delayed: 2, inFlight: 3, dead: 4 });

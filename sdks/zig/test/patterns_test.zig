@@ -8,6 +8,7 @@ const wk = @import("wasmkeep");
 extern var fake_calls: c_int;
 extern var fake_address: [256]u8;
 extern var fake_body: [512]u8;
+extern var fake_path: [64]u8;
 extern var fake_status: u16;
 extern var fake_content: ?[*:0]const u8;
 extern var fake_sent: [*:0]const u8;
@@ -282,6 +283,71 @@ test "queue and KV writes with uncertain outcomes" {
 }
 
 extern var fake_answer: [*:0]const u8;
+
+test "a page of dead letters and their deletion" {
+    const q = wk.queue.Client.init("queue/jobs");
+    defer fake_status = 404;
+    defer fake_answer = "";
+    defer fake_length = 0;
+    var lines = std.mem.splitScalar(u8, @import("vectors").text, '\n');
+    var seen: usize = 0;
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "|queue.") == null) continue;
+        seen += 1;
+        errdefer std.debug.print("{s}\n", .{line});
+        var f: [6][]const u8 = @splat("");
+        var parts = std.mem.splitScalar(u8, line, '|');
+        for (&f) |*p| p.* = parts.next() orelse break;
+        const request = std.mem.eql(u8, f[0], "request");
+        var bytes: [2048]u8 = @splat(0);
+        const body = try std.fmt.hexToBytes(&bytes, if (request) "" else f[3]);
+        fake_status = if (request) 503 else try std.fmt.parseInt(u16, f[2], 10);
+        fake_answer = @ptrCast(&bytes);
+        fake_length = body.len;
+        var said_: [1024]u8 = undefined;
+        const got = said(&q, f[1], &said_);
+        if (request) {
+            try std.testing.expectError(error.Refused, got);
+            const path = std.mem.sliceTo(&fake_path, 0);
+            try std.testing.expectEqualStrings(path, f[2][f[2].len - path.len ..]);
+        } else if (std.mem.eql(u8, f[0], "answer")) {
+            try std.testing.expectEqualStrings(f[4], try got);
+        } else if (std.mem.eql(u8, f[0], "other")) {
+            try std.testing.expectError(error.Refused, got);
+            try std.testing.expect(std.mem.indexOf(u8, wk.queue.lastError(), "0.27") == null);
+        } else {
+            try std.testing.expectError(if (std.mem.eql(u8, f[4], "call")) error.Call else error.Refused, got);
+            try std.testing.expectEqualStrings(f[5], wk.queue.lastError());
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 35), seen);
+    // A page of none would look like the end: the queue is not asked.
+    const calls = fake_calls;
+    try std.testing.expectError(error.Refused, q.deadLettersAfter(0, 0, 0));
+    try std.testing.expectEqual(calls, fake_calls);
+}
+
+/// What a case of helpers-0.27.0.txt reads, as the file writes it.
+fn said(q: *const wk.queue.Client, case: []const u8, into: []u8) ![]const u8 {
+    var n: usize = 0;
+    if (std.mem.eql(u8, case, "queue.dead-delete")) {
+        const flags = try q.deleteDeadLetters(std.testing.allocator, &.{ 2, 9, 4 });
+        defer std.testing.allocator.free(flags);
+        for (flags, 0..) |flag, i|
+            n += (try std.fmt.bufPrint(into[n..], "{s}{d}", .{ if (i > 0) " " else "", @intFromBool(flag) })).len;
+        return into[0..n];
+    }
+    var dead = if (std.mem.eql(u8, case, "queue.dead")) try q.deadLetters(100) else try q.deadLettersAfter(9, 2, 100);
+    defer dead.deinit();
+    for (0..dead.len()) |i| {
+        const d = dead.at(i);
+        const m = d.message;
+        n += (try std.fmt.bufPrint(into[n..], "{s}{d}/{d}@{d}:{x}{s} {d} {s}", .{
+            if (i > 0) " " else "", m.id, m.attempt, m.enqueued_at, m.body, if (d.body_omitted) "omitted" else "", d.failed_at, d.reason,
+        })).len;
+    }
+    return into[0..n];
+}
 
 test "queue and KV clients ask the shard after a TTL write" {
     defer fake_status = 404;

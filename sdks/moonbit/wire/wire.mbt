@@ -521,6 +521,10 @@ pub(all) struct DeadLetter {
   failed_at : UInt64
   /// Why: attempts exhausted, or the last delivery error.
   reason : String
+  /// The body does not fit in a call, and `message.body` is empty in its
+  /// place: do not send that one again. The queue has it still, and its own
+  /// class reads it.
+  body_omitted : Bool
 } derive(Eq, Debug)
 
 ///|
@@ -621,24 +625,40 @@ pub fn decode_bodies(data : Bytes) -> Array[Bytes]? {
 }
 
 ///|
-pub fn encode_dead(dead : Array[DeadLetter]) -> Bytes {
+/// The dead letters of a listing, or of a `page`, which also says of each
+/// whether its body was left out.
+pub fn encode_dead(dead : Array[DeadLetter], page~ : Bool = false) -> Bytes {
   let w = Writer::new().u64(dead.length().to_uint64())
   for d in dead {
     write_message(w, d.message)
     w.u64(d.failed_at).bytes(@utf8.encode(d.reason)) |> ignore
+    if page {
+      w.u64(if d.body_omitted { 1 } else { 0 }) |> ignore
+    }
   }
   w.finish()
 }
 
 ///|
-pub fn decode_dead(data : Bytes) -> Array[DeadLetter]? {
+pub fn decode_dead(data : Bytes, page~ : Bool = false) -> Array[DeadLetter]? {
   items(data, 40, fn(r) {
     guard read_message(r) is Some(message) else { return None }
     guard r.u64() is Some(failed_at) else { return None }
     guard r.bytes() is Some(reason) else { return None }
     // Rust's `String::from_utf8`: invalid UTF-8 is malformed.
     guard utf8_valid(reason) else { return None }
-    Some({ message, failed_at, reason: @utf8.decode_lossy(reason) })
+    let reason = @utf8.decode_lossy(reason)
+    let body_omitted = if page {
+      match r.u64() {
+        Some(0) => false
+        Some(1) => true
+        _ => return None
+      }
+    } else {
+      // The listing of before has no place for it but the reason.
+      message.body.length() == 0 && reason.has_prefix("too large: ")
+    }
+    Some({ message, failed_at, reason, body_omitted })
   })
 }
 

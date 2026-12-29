@@ -1,0 +1,168 @@
+{
+  "about": "The tables that the Rust SDK of 0.25.0 makes in an actor's database, by its own statements; the TypeScript SDK makes those of `workflow`. Later SDKs open such a database, and an app can go back to 0.25.0, so their tests hold their own statements against these: a form of the same version has every column of these with the same type, and one more only if an INSERT that does not know it works. `apart` are the tables that no pattern's form lists, and `indexes` the indexes: docs/adr/0066 says why they need no check. Frozen: another release gets a file of its own.",
+  "sdk": "0.25.0",
+  "record": "CREATE TABLE IF NOT EXISTS wasmkeep_schema (pattern TEXT PRIMARY KEY, version INTEGER NOT NULL)",
+  "patterns": [
+    {
+      "pattern": "aggregate",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_pending (series TEXT PRIMARY KEY,count INTEGER NOT NULL,sum INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_totals (series TEXT PRIMARY KEY,count INTEGER NOT NULL,sum INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_outbox (seq INTEGER PRIMARY KEY,body BLOB NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_children (child TEXT PRIMARY KEY,have INTEGER NOT NULL,durable INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_meta (id INTEGER PRIMARY KEY CHECK(id=1),next_seq INTEGER NOT NULL,confirm_wait INTEGER NOT NULL,stats BLOB NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "db",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_db_migrations ( version INTEGER PRIMARY KEY, sql TEXT NOT NULL, applied_at INTEGER NOT NULL )"
+      ]
+    },
+    {
+      "pattern": "directory",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_directory_map (id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, version INTEGER NOT NULL, last_op TEXT, last_result BLOB)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_directory_entries (lo BLOB PRIMARY KEY CHECK(length(lo)=8), target TEXT NOT NULL, version INTEGER NOT NULL, meta BLOB NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "directory.note",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_directory_note (id INTEGER PRIMARY KEY CHECK(id=1), noted TEXT NOT NULL, op TEXT, lo BLOB, hi BLOB, source TEXT, target TEXT)"
+      ]
+    },
+    {
+      "pattern": "kv",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_kv ( key BLOB PRIMARY KEY, value BLOB NOT NULL, version INTEGER NOT NULL, expires_at INTEGER ) WITHOUT ROWID",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_kv_meta ( id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL )"
+      ]
+    },
+    {
+      "pattern": "life",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_life (pattern TEXT PRIMARY KEY, own TEXT NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "queue",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_queue ( id INTEGER PRIMARY KEY AUTOINCREMENT, body BLOB NOT NULL, enqueued_at INTEGER NOT NULL, visible_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT )",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_queue_dead ( id INTEGER PRIMARY KEY, body BLOB NOT NULL, enqueued_at INTEGER NOT NULL, attempts INTEGER NOT NULL, failed_at INTEGER NOT NULL, reason TEXT NOT NULL )"
+      ]
+    },
+    {
+      "pattern": "room",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_room_history (n INTEGER PRIMARY KEY,e INTEGER NOT NULL,at INTEGER NOT NULL,id TEXT UNIQUE,body TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_room_epochs (e INTEGER PRIMARY KEY,base INTEGER NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "room.edge",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_edge(id INTEGER PRIMARY KEY CHECK(id=1),config TEXT NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "room.scale",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_room_scale(id INTEGER PRIMARY KEY CHECK(id=1),data BLOB NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_room_ops(id TEXT PRIMARY KEY,kind TEXT NOT NULL,step INTEGER NOT NULL,args BLOB NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_room_windows(name TEXT PRIMARY KEY,data TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_pusher_migration(id INTEGER PRIMARY KEY CHECK(id=1),step INTEGER NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "shard",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_ranges (lo BLOB PRIMARY KEY CHECK (length(lo) = 8), hi BLOB CHECK (hi IS NULL OR length(hi) = 8), state TEXT NOT NULL, version INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_change ( id INTEGER PRIMARY KEY CHECK (id = 1), role TEXT NOT NULL, op INTEGER, request BLOB, kind TEXT, entry BLOB, at BLOB, keep TEXT, lo BLOB NOT NULL, hi BLOB, peer TEXT, step TEXT NOT NULL, round INTEGER NOT NULL, have INTEGER, cursor BLOB NOT NULL, last_id BLOB NOT NULL, sealed INTEGER NOT NULL, walked INTEGER, closed_at INTEGER, fence_after INTEGER NOT NULL, fence_wait INTEGER NOT NULL, retry_at INTEGER NOT NULL, backoff INTEGER NOT NULL, version INTEGER, cancel INTEGER NOT NULL, reopenings INTEGER NOT NULL, pages INTEGER NOT NULL, started INTEGER NOT NULL, closed_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_delta (key BLOB PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_meta (id INTEGER PRIMARY KEY CHECK (id = 1), born INTEGER NOT NULL, version INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0, asks INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_outcome (request BLOB PRIMARY KEY, op INTEGER, result TEXT NOT NULL, at INTEGER NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "shard.auto",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_policy (id INTEGER PRIMARY KEY CHECK (id = 1), policy BLOB, state TEXT NOT NULL, reason TEXT NOT NULL, line TEXT NOT NULL, stopped_at INTEGER NOT NULL, last_at INTEGER NOT NULL, found TEXT NOT NULL, missed INTEGER NOT NULL, refused INTEGER NOT NULL, begun INTEGER, pending TEXT, counts BLOB NOT NULL, counts_version INTEGER NOT NULL, mark INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_auto_ops (op INTEGER PRIMARY KEY, at INTEGER NOT NULL, mark INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_auto_change (request BLOB PRIMARY KEY, reopen_limit INTEGER NOT NULL, mark INTEGER NOT NULL, why TEXT)"
+      ]
+    },
+    {
+      "pattern": "shard.keeper",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_keeper (id INTEGER PRIMARY KEY CHECK (id = 1), directory TEXT NOT NULL, next_shard INTEGER NOT NULL, next_op INTEGER NOT NULL, current INTEGER, last_ended INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, request INTEGER NOT NULL, caller TEXT NOT NULL, args BLOB NOT NULL, status INTEGER NOT NULL, answer BLOB NOT NULL, op INTEGER, state TEXT NOT NULL, change BLOB, target TEXT, version INTEGER, begun INTEGER NOT NULL, ended INTEGER, UNIQUE (caller, request))",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_callers (caller TEXT PRIMARY KEY, last INTEGER NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "shard.kv",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv ( key BLOB PRIMARY KEY, point BLOB NOT NULL CHECK (length(point) = 8), value BLOB NOT NULL, version INTEGER NOT NULL, expires_at INTEGER ) WITHOUT ROWID",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv_meta ( id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL )"
+      ]
+    },
+    {
+      "pattern": "shard.life",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_life (id INTEGER PRIMARY KEY CHECK (id = 1), own TEXT, confirmed INTEGER NOT NULL DEFAULT 1, map INTEGER NOT NULL DEFAULT 0, directory TEXT, back INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_grant_life (op INTEGER PRIMARY KEY, life TEXT, gone INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_accepted (id INTEGER PRIMARY KEY CHECK (id = 1), list BLOB NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "workflow",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_wf (id INTEGER PRIMARY KEY CHECK (id = 1), status TEXT NOT NULL, run_id TEXT NOT NULL, input BLOB NOT NULL, output BLOB, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER, unfinished_runs INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_wf_step (pos INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, result BLOB, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER, wake_at INTEGER)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_wf_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, payload BLOB NOT NULL, received_at INTEGER NOT NULL, consumed_at_pos INTEGER)"
+      ]
+    },
+    {
+      "pattern": "workflow.handler",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_step_reply (key TEXT PRIMARY KEY, form INTEGER NOT NULL, request BLOB NOT NULL, reply BLOB NOT NULL)"
+      ]
+    },
+    {
+      "pattern": "workflow.steps",
+      "version": 1,
+      "tables": [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_steps (id INTEGER PRIMARY KEY CHECK(id=1), form INTEGER NOT NULL, body BLOB NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_steps_result (pos INTEGER PRIMARY KEY, name TEXT NOT NULL, reply BLOB NOT NULL)"
+      ]
+    }
+  ],
+  "apart": [
+    "CREATE TABLE IF NOT EXISTS wasmkeep_pusher_idle(id INTEGER PRIMARY KEY CHECK(id=1),e INTEGER NOT NULL,n INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS wasmkeep_room_confirm (id INTEGER PRIMARY KEY)"
+  ],
+  "indexes": [
+    "CREATE INDEX IF NOT EXISTS wasmkeep_kv_expiry ON wasmkeep_kv (expires_at) WHERE expires_at IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS wasmkeep_queue_visible ON wasmkeep_queue (visible_at, id)",
+    "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_point ON wasmkeep_shard_kv (point, key)",
+    "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_expiry ON wasmkeep_shard_kv (expires_at) WHERE expires_at IS NOT NULL"
+  ]
+}

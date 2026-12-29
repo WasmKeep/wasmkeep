@@ -1,18 +1,17 @@
 // Run the runner's history reads against SQLite, with the host's result cap.
 use super::*;
-use crate::schema::{Sql, tests::Db};
-use std::cell::{Cell, RefCell};
+use crate::kv::test_store as db;
+use std::cell::Cell;
 
 thread_local! {
-    static DB: RefCell<Db> = RefCell::new(Db::new());
     static READS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(super) fn query(sql: &str, args: &[Value]) -> Result<crate::Rows, SqlError> {
     READS.set(READS.get() + 1);
-    let values = DB.with_borrow_mut(|db| db.query(sql, args).unwrap());
+    let rows = db::query(sql, args)?;
     let mut bytes = 1024;
-    for row in &values {
+    for row in &rows.values {
         bytes += 64 + 48 * row.len();
         for v in row {
             bytes += match v {
@@ -26,30 +25,33 @@ pub(super) fn query(sql: &str, args: &[Value]) -> Result<crate::Rows, SqlError> 
         bytes <= 16 * 1024 * 1024,
         "history exceeded the SQL result cap"
     );
-    Ok(crate::Rows {
-        columns: vec![],
-        values,
-    })
+    Ok(rows)
+}
+pub(super) fn own_name() -> String {
+    "one".into()
+}
+pub(super) fn random(n: u64) -> Vec<u8> {
+    vec![7; n as usize]
 }
 
 fn seed(n: i64, size: i64) {
-    DB.with_borrow_mut(|db| {
-        db.exec(PATTERN.tables[1].ddl, &[]).unwrap();
+    {
+        db::exec(PATTERN.tables[1].ddl, &[]).unwrap();
         for pos in 0..n {
-            db.exec(
+            db::exec(
                 "INSERT INTO wasmkeep_wf_step(pos,name,kind,state,result) \
                  VALUES (?, 'x','step','done',zeroblob(?))",
                 &params![pos, size],
             )
             .unwrap();
         }
-        db.exec(
+        db::exec(
             "INSERT INTO wasmkeep_wf_step(pos,name,kind,state,wake_at) \
              VALUES (?, 'approved','event','pending',123)",
             &params![n],
         )
         .unwrap();
-    });
+    }
 }
 
 #[test]
@@ -59,15 +61,15 @@ fn replay_input_larger_than_the_new_limit() {
         part[0] = i as u8 + 1;
         *part.last_mut().unwrap() = i as u8 + 5;
     }
-    DB.with_borrow_mut(|db| {
-        db.exec(PATTERN.tables[0].ddl, &[]).unwrap();
-        db.exec(
+    {
+        db::exec(PATTERN.tables[0].ddl, &[]).unwrap();
+        db::exec(
             "INSERT INTO wasmkeep_wf(id,status,run_id,input,created_at,updated_at) \
              VALUES (1,'running','a',?,1,1)",
             &params![input.clone()],
         )
         .unwrap();
-    });
+    }
     let instance = load().unwrap().unwrap();
     assert_eq!(instance.input_len, input.len() as i64);
     assert!(read_input(instance.input_len).unwrap() == input);
@@ -116,17 +118,17 @@ fn small_history_is_batched() {
 #[test]
 fn large_fields_keep_empty_events_and_old_timeouts_distinct() {
     let name = format!("{}é", "x".repeat(4 * 1024 * 1024 - 1));
-    DB.with_borrow_mut(|db| {
-        db.exec(PATTERN.tables[1].ddl, &[]).unwrap();
+    {
+        db::exec(PATTERN.tables[1].ddl, &[]).unwrap();
         for (pos, result) in [(0, Value::Blob(vec![])), (1, Value::Null)] {
-            db.exec(
+            db::exec(
                 "INSERT INTO wasmkeep_wf_step(pos,name,kind,state,result) \
                  VALUES (?,?,'event','done',?)",
                 &params![pos, name.clone(), result],
             )
             .unwrap();
         }
-    });
+    }
     let mut history = recorded(0).unwrap();
     assert_eq!(history.steps[&0].name, name);
     assert_eq!(history.steps[&0].result, Some(vec![]));

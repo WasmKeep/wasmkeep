@@ -51,7 +51,7 @@ export function written(status: number, body: Uint8Array, deletion: boolean, map
   if (status === 409) throw new KvError("conflict");
   if (status !== 200) {
     const error = new KvError("refused", lossy(body), status);
-    if ([400, 403, 404, 405, 413, 503].includes(status)) throw error;
+    if ([400, 403, 404, 405, 413, 501, 503].includes(status)) throw error;
     throw new KvError("call", error.message, status);
   }
   const n = new Reader(body).u64();
