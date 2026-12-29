@@ -120,8 +120,16 @@ const TWO_ON_THEIR_WAY: [Step; 2] = [
     Step::Hold(Events::Write(Upload::OnItsWay), Ending::Dies),
 ];
 
+/// The design is for an app whose records carry the head: it is given one.
+fn app_of(rule: Rule, setting: Setting) -> Setting {
+    Setting {
+        recorded: setting.recorded || rule == Rule::Designed,
+        ..setting
+    }
+}
+
 fn finds(rule: Rule, setting: Setting, steps: &[Step], by: Unsettled) {
-    let o = run(rule, setting, steps);
+    let o = run(rule, app_of(rule, setting), steps);
     assert!(
         o.violations.contains(&by),
         "{rule:?}: {:?}\n{}",
@@ -131,7 +139,7 @@ fn finds(rule: Rule, setting: Setting, steps: &[Step], by: Unsettled) {
 }
 
 fn holds(rule: Rule, setting: Setting, steps: &[Step]) -> settled::Outcome {
-    let o = run(rule, setting, steps);
+    let o = run(rule, app_of(rule, setting), steps);
     assert!(
         o.violations.is_empty(),
         "{rule:?}: {:?}\n{}",
@@ -293,8 +301,8 @@ fn an_idle_pass_between_two_wakes_costs_nothing() {
 }
 
 /// Review, 6: while the bucket takes no object of a history. A reader of a history that
-/// was left settled is served; one that is not is refused, and served once the bucket is
-/// back.
+/// was left settled is served, and so is one whose history is not: its hold writes the
+/// record, which the acquisition needed anyway.
 #[test]
 fn a_reader_while_the_bucket_takes_no_writes() {
     let off = Step::Writes(false);
@@ -308,16 +316,13 @@ fn a_reader_while_the_bucket_takes_no_writes() {
     let before = holds(Rule::Designed, Setting::default(), &steps[..3]).served;
     let o = holds(Rule::Designed, Setting::default(), &steps);
     assert_eq!((o.served, o.anchors), (before + 2, 0));
-    // Not settled: a node died with the actor and nothing uploaded.
+    // Not settled: a node died with the actor and nothing uploaded. The anchor is a
+    // write of the record, not of the history: served all the same, for one such write.
     let died = Step::Hold(Events::None, Ending::Dies);
     let steps = [WRITE, died, off, READ, READ, Step::Writes(true), READ];
     let before = holds(Rule::Designed, Setting::default(), &steps[..3]).served;
     let o = holds(Rule::Designed, Setting::default(), &steps);
-    assert_eq!(
-        (o.served, o.anchors),
-        (before + 1, 1),
-        "served only once the bucket is back"
-    );
+    assert_eq!((o.served, o.anchors), (before + 3, 1));
     // Half an hour of silence settles it with no upload.
     let steps = [WRITE, died, Step::Quiet, off, READ];
     let o = holds(Rule::Designed, Setting::default(), &steps);
@@ -338,6 +343,8 @@ fn what_is_told_stays_on_every_seed() {
         (Rule::Released, Unsettled::NeverOpens),
         (Rule::FirstRepair, Unsettled::ToldAndLost),
         (Rule::FirstRepair, Unsettled::PaidWhenClean),
+        (Rule::StuckRepair, Unsettled::ToldAndLost),
+        (Rule::StuckRepair, Unsettled::ReaderOnAnotherBranch),
     ] {
         let seeds = settled::seeds_that_find(rule, by);
         println!("{rule:?}: {by:?} on {seeds} seeds");
@@ -353,9 +360,91 @@ fn nobody_is_told_from_a_snapshot_alone_without_a_local_database() {
         let (setting, steps) = settled::drawn(seed);
         let setting = Setting {
             local_database: false,
+            recorded: true,
             ..setting
         };
         let o = run(Rule::Designed, setting, &steps);
         assert_eq!(o.from_a_snapshot_alone, 0, "seed {seed}");
     }
+}
+
+/// Second review, 1: a hold that restored the first upload names a witness and writes
+/// nothing; the second upload lands; the tail's resolution takes it as the position to
+/// reach, and the restore, which leaves it out, never reaches it.
+#[test]
+fn an_empty_tail_behind_a_late_upload() {
+    let setting = Setting {
+        recorded: true,
+        ..Setting::default()
+    };
+    let [a, b] = TWO_ON_THEIR_WAY;
+    let names = Step::Hold(Events::NamesWitness, Ending::Dies);
+    let steps = [a, b, Step::Land, names, Step::Land, READ, WRITE, READ];
+    finds(Rule::StuckRepair, setting, &steps, Unsettled::NeverOpens);
+    holds(Rule::Designed, setting, &steps);
+}
+
+/// Second review, 2 and 3: a backup, or a restore to a point, reads the bucket after
+/// the second upload landed, and takes the branch that the server leaves out.
+#[test]
+fn a_tool_that_reads_another_branch() {
+    let setting = Setting {
+        recorded: true,
+        ..Setting::default()
+    };
+    let [a, b] = TWO_ON_THEIR_WAY;
+    let steps = [a, b, Step::Land, READ, Step::Land, Step::Reader, READ];
+    finds(
+        Rule::StuckRepair,
+        setting,
+        &steps,
+        Unsettled::ReaderOnAnotherBranch,
+    );
+    let o = holds(Rule::Designed, setting, &steps);
+    assert_eq!((o.copies, o.not_settled_said), (1, 0));
+    // A history that is not settled is not kept: the tool says so.
+    let died = Step::Hold(Events::None, Ending::Dies);
+    let o = holds(Rule::Designed, setting, &[WRITE, died, Step::Reader]);
+    assert_eq!((o.copies, o.not_settled_said), (0, 1));
+}
+
+/// Second review, 4: a late upload whose parent is gone, in front of the recorded head.
+/// Left out before anything is planned, it is no missing link.
+#[test]
+fn a_late_upload_without_its_parent() {
+    use wasmkeep_cluster::local_heads::Requirement;
+    use wasmkeep_cluster::recorded_head::{Completeness, Position};
+    use wasmkeep_cluster::replication::Listing;
+    let listing = || {
+        Listing::from_keys([
+            "snapshot/0000000000000002-0000000000000002.ltx",
+            "wal/0000000000000002-0000000000000003-0000000000000001.ltx",
+        ])
+    };
+    let floor = Requirement {
+        head: Position::Known {
+            generation: 2,
+            txid: 2,
+            checksum: 0,
+        },
+        set_at: 5,
+        completeness: Completeness::Complete,
+    };
+    assert!(settled::decide(Rule::StuckRepair, listing(), Some(&floor)).is_err());
+    let (_, plan) = settled::decide(Rule::Designed, listing(), Some(&floor)).unwrap();
+    assert_eq!((plan.head().generation, plan.head().txid), (2, 2));
+}
+
+/// What the design does not reach: an app whose records carry no head has no stamp to
+/// decide by, and a read can still be taken back there.
+#[test]
+fn an_app_without_the_recorded_head_is_as_before() {
+    let [a, b] = TWO_ON_THEIR_WAY;
+    let steps = [a, b, Step::Land, READ, Step::Land, READ];
+    let o = run(Rule::Designed, Setting::default(), &steps);
+    assert!(
+        o.violations.contains(&Unsettled::ToldAndLost),
+        "{:?}",
+        o.violations
+    );
 }
