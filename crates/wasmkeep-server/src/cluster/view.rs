@@ -647,6 +647,7 @@ pub(super) async fn control_loop(cluster: std::sync::Weak<Cluster>, every: Durat
     }
     let mut watch = control::ControlWatch::new();
     let mut asked_with = None;
+    let mut format_with = None;
     loop {
         let next = tokio::time::Instant::now() + every;
         let Some(c) = cluster.upgrade() else {
@@ -656,6 +657,7 @@ pub(super) async fn control_loop(cluster: std::sync::Weak<Cluster>, every: Durat
             return;
         }
         let marker = c.refresh_control_if_changed(&mut watch).await;
+        c.follow_format(marker.as_ref(), &mut format_with).await;
         c.list_asks_if_changed(marker, &mut asked_with).await;
         drop(c);
         tokio::time::sleep_until(next).await;

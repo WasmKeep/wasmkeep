@@ -403,6 +403,32 @@ impl AppRef {
         .await
     }
 
+    /// Whether the app may go by its ownership records alone once they carry a head (ADR
+    /// 0068, section 7): this version does, and the app's floor lets no older node start.
+    ///
+    /// # Errors
+    /// The bucket did not answer, or the floor is unreadable.
+    pub async fn may_go_by_records(&self) -> Result<bool, DeployError> {
+        let since = upgrade::HISTORY_BY_RECORD_RELEASE;
+        if self.this_minor().map_err(DeployError::Refused)? < since {
+            return Ok(false);
+        }
+        // The floor alone: no node is looked for, so the bucket's clock is not asked.
+        use wasmkeep_cluster::lease::Bucket as _;
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&self.store),
+            self.prefix.clone(),
+        );
+        let at = floor::relative_key(&self.tenant, &self.app);
+        let record = keys.get(&at).await.map_err(bucket)?;
+        let floor = floor::decode(record.as_ref().map(|(body, _)| body.as_slice()));
+        let floor = floor.map_err(|e| {
+            let why = format!("the app's upgrade floor is unreadable ({} bytes)", e.len);
+            DeployError::Refused(format!("{}: {why}", self.name()))
+        })?;
+        Ok(floor::in_force(floor) >= since)
+    }
+
     /// The app's floor and live nodes, live by this machine's clock
     /// ([`Readers::read_on_own_clock`]), and without a write: what a server
     /// without a cluster asks.

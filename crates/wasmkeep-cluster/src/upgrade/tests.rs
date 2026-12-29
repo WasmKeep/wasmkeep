@@ -943,6 +943,28 @@ mod bucket {
         born_finalized(b, "acme", "shop", by, this, NOW, HORIZON).await
     }
 
+    /// ADR 0068, section 7: with a floor from which nodes go by the ownership records, those
+    /// carry a head from the first on. Not below it, nor in an app that has its floor.
+    #[tokio::test]
+    async fn a_fresh_app_is_born_with_recorded_heads() {
+        let since = HISTORY_BY_RECORD_RELEASE;
+        let key = crate::app_format::key("", "acme", "shop");
+        for by in [FirstWriter::Node("a"), FirstWriter::Deploy] {
+            for (this, has) in [(since, true), (since.previous().unwrap(), false)] {
+                let b = bucket();
+                assert_eq!(born(&b, by, this).await, Ok(Born::Created(this)));
+                let there = b.get(&key).await.unwrap().map(|(body, _)| body);
+                assert_eq!(
+                    there.as_deref(),
+                    has.then_some(crate::app_format::ENABLED_BODY)
+                );
+                let later = born(&b, by, since).await;
+                assert_eq!(later, Ok(Born::HasFloor));
+                assert_eq!(b.get(&key).await.unwrap().is_some(), has);
+            }
+        }
+    }
+
     /// Section 3: an app that never ran is born finalized at its first
     /// writer's version, whatever floor below 0.19 an older version left it;
     /// a second writer finds the floor.

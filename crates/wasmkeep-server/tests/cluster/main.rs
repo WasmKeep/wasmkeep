@@ -2613,8 +2613,7 @@ async fn wait_drain_line_within(
 }
 
 /// The node holding actor `t/<name>`, if one does: its ownership record
-/// (`wasmkeep-owner 1`, then `<node> <instance>`, or `- -` once released,
-/// then the generation; ADR 0020).
+/// (ADR 0020).
 async fn lease_holder(store: &Arc<dyn ObjectStore>, name: &str) -> Option<String> {
     let (holder, _) = owner_record(store, name).await?;
     holder
@@ -2626,15 +2625,28 @@ async fn owner_record(store: &Arc<dyn ObjectStore>, name: &str) -> Option<(Optio
     use object_store::ObjectStoreExt as _;
     let key = object_store::path::Path::from(test_key(Family::Owners, &format!("t/{name}")));
     let body = match store.get(&key).await {
-        Ok(r) => String::from_utf8(r.bytes().await.unwrap().to_vec()).unwrap(),
+        Ok(r) => r.bytes().await.unwrap(),
         Err(object_store::Error::NotFound { .. }) => return None,
         Err(e) => panic!("{e}"),
     };
-    let lines: Vec<&str> = body.lines().collect();
-    assert_eq!(lines[0], "wasmkeep-owner 1", "{body}");
-    let node = lines[1].split(' ').next().unwrap();
-    let generation = lines[2].parse().unwrap();
-    Some(((node != "-").then(|| node.to_owned()), generation))
+    let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)
+        .unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&body)));
+    Some((record.holder.map(|(node, _)| node), record.generation))
+}
+
+/// default/default as an app that was finalized and not switched: its ownership records carry
+/// no head (ADR 0068, section 7), whichever version runs these tests. Before its first node.
+async fn without_heads(store: &Arc<dyn ObjectStore>) {
+    without_heads_in(store, "default", "default").await;
+}
+
+/// The same of another app.
+async fn without_heads_in(store: &Arc<dyn ObjectStore>, tenant: &str, app: &str) {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::app_format::floor;
+    let floor = floor::encode(wasmkeep_cluster::upgrade::this_minor().unwrap());
+    let key = floor::relative_key(tenant, app).into();
+    store.put(&key, floor.into()).await.unwrap();
 }
 
 /// Asks `id` to drain and waits until its heartbeat says so (`draining`,

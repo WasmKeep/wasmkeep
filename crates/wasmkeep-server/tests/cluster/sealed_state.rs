@@ -2098,15 +2098,15 @@ async fn a_first_deploy_in_the_clear_at_the_same_time_loses_nothing() {
     let key = SecretsKey::generate().unwrap();
     let keys = std::slice::from_ref(&key);
     let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
-    // Held at its look at what the app holds, after it read that there is no version.
+    // Held at each look at what the app holds, after it read that there is no version.
     let [held, go] = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
-    let slow: Arc<dyn ObjectStore> = Arc::new(HeldListing {
-        store: Arc::clone(&store),
-        at: "state/default/shop",
-        held: Arc::clone(&held),
-        go: Arc::clone(&go),
-    });
-    let encrypts = {
+    let encrypts = |store: &Arc<dyn ObjectStore>| {
+        let slow: Arc<dyn ObjectStore> = Arc::new(HeldListing {
+            store: Arc::clone(store),
+            at: "state/default/shop",
+            held: Arc::clone(&held),
+            go: Arc::clone(&go),
+        });
         let key = key.clone();
         tokio::spawn(async move {
             let given = |app: wasmkeep_server::apps::AppRef| {
@@ -2116,15 +2116,26 @@ async fn a_first_deploy_in_the_clear_at_the_same_time_loses_nothing() {
             deploys(&slow, given).await
         })
     };
-    // Until the look that comes right before the data key.
-    let begun = StorePath::from("formats/default/shop/recorded-head");
+    // The one that comes right before the data key: as many as another such deploy has.
+    let line = StorePath::from("formats/default/shop/state-keys/current");
+    let another: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut looks = 0;
+    let mut deploy = encrypts(&another);
     loop {
-        held.notified().await;
-        if store.head(&begun).await.is_ok() {
-            break;
+        tokio::select! {
+            ended = &mut deploy => break ended.unwrap().unwrap(),
+            () = held.notified() => {
+                looks += usize::from(another.head(&line).await.is_err());
+                go.notify_one();
+            }
         }
+    }
+    let encrypts = encrypts(&store);
+    for _ in 1..looks {
+        held.notified().await;
         go.notify_one();
     }
+    held.notified().await;
     deploys(&store, |app| app).await.unwrap();
     let data = tempfile::tempdir().unwrap();
     let (node, _follows) = app_node_adjusted("a", data.path(), &store, of_the_release(keys))

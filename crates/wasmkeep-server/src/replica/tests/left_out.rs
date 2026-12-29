@@ -53,8 +53,10 @@ const fn line(number: u64, oldest: u64, used: Use) -> Current {
 
 impl App {
     /// `recorded`: its records say where the acknowledged writes of a hold ended.
+    /// By a version that does not go by the ownership records alone (ADR 0068): from that one
+    /// on, most of what these tests let land is left out before anybody looks at it.
     async fn new(recorded: bool) -> Self {
-        Self::of_version(recorded, None).await
+        Self::of_version(recorded, Some("0.27.0".into())).await
     }
 
     /// The same on a node that reports `version`, whose app is finalized at it.

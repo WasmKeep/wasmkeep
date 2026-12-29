@@ -302,6 +302,7 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
     let restoring = restores::Active::default();
     // What commands ask, being answered.
     let answering = asked::Active::default();
+    let switching = switching::Switching::default();
     // Hand-overs under way, by actor.
     let handing = Handing::default();
     // The records that name this node as their witness, counted while it
@@ -341,6 +342,7 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
             named.forget();
             copies_said = false;
             handing.forget();
+            switching::pass(&inner, &cluster, &switching);
             moving::moves_pass(&inner, &cluster, &moving, &awaiting).await;
             continue;
         }

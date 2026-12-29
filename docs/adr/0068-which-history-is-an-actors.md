@@ -153,10 +153,20 @@ gate again if it knows it as shut and its record can be of an open one: it has `
 is of a later hold than its head. Without an answer the event is not run. While an app is not finalized at this release that
 is one read of its upgrade floor, at a wake after a hold that wrote nothing.
 
-**7. Every app has the recorded head.** A new app is born with it. A restored app gets it before its state is
-exposed, and a run says in its format that it needs it, so an older `backup restore` refuses the run. An older app is
-switched while it runs: the floor is raised and confirmed, the setting is published, every live node drains the holds
-it took without it and says so, and the gate opens once each has said so or is fenced.
+**7. Every app has the recorded head.** A new app is born with it: whoever gives it an upgrade floor at this release or
+later, its first deploy or its first node, writes the setting before that floor. So does a restore of a whole app, before
+its state is exposed, and a run says in its format that it needs it, so an older `backup restore` refuses the run. An
+older app is switched while it runs, by `app format --enable`:
+
+- The app's upgrade floor is at this release first, so no older node starts, and no live node is older.
+- The setting is published, and the nodes are told (`control/changed`). Each reads the setting again and writes records
+  with a head from then on. One that missed it finds out at the first record with a head that it meets, and at its next
+  lease.
+- What a node took before has a record without a head. The node lets go of it: it closes the actor's sockets as before a
+  move, and releases it once its events have run. Whoever asks for it next takes it with the head.
+- A node does not say `history-by-record` while it knows the setting as not enabled or has such a hold, a parked one and
+  a release that has not landed included. So the gate opens once each live node has followed; one that is lost counts
+  until its lease is over. One that starts reads the setting before it takes anything.
 
 A tool of 0.26 or older that reads a live bucket checks nothing there: it plans from the listing alone and can show or
 copy a branch that the app left out. The upgrade page says so; tools are upgraded with the nodes.
@@ -236,5 +246,4 @@ Not in it: a real witness (only the position its resolution takes), batched uplo
 
 ## Open
 
-- The switch of 7 has no test on nodes yet, with one that restarts in the middle of it.
 - Whether an encrypted app's own look and this decision become one pass over the listing.

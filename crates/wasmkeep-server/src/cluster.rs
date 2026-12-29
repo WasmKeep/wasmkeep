@@ -1543,6 +1543,10 @@ impl Cluster {
             ended_deletes: Mutex::new(Vec::new()),
             ended_restores: Mutex::new(Vec::new()),
         });
+        // One whose service is gone holds nothing.
+        let says = Arc::downgrade(&cluster);
+        let says = move || says.upgrade().is_none_or(|c| c.records_heads_alone());
+        cluster.membership.set_heads_source(Box::new(says));
         let peers = Arc::downgrade(&cluster);
         cluster.sealing.ask_peers(Box::new(move || {
             peers

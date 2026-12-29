@@ -221,6 +221,7 @@ async fn verify_passes_a_whole_bucket_and_names_the_key_of_each_fault() {
     let records = StateRoot::new("", "default", "default");
     let shop = StateRoot::new("", "acme", "shop");
     let files = StateRoot::new("", "acme", "files");
+    super::without_heads_in(&store, "acme", "files").await;
     // default/default and acme/shop record heads (ADR 0035); acme/files
     // writes version 1 records.
     for root in [&records, &shop] {

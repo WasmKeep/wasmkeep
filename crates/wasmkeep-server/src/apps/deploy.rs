@@ -879,7 +879,10 @@ impl AppRef {
         // born finalized (ADR 0043, section 3).
         self.born_finalized().await?;
         let encrypted = match &read {
-            None => self.begin_encrypted(&version).await?,
+            None => {
+                self.begin_recorded_heads().await?;
+                self.begin_encrypted(&version).await?
+            }
             Some((current, _)) => {
                 match self.ends_encrypted(current).await {
                     Ok(None) => {}

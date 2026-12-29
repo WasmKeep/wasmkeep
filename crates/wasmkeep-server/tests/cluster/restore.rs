@@ -291,7 +291,8 @@ async fn actor_restore_replaces_at_a_new_head_and_survives_a_second_node() {
     flaky.fail_request_deletes.store(true, Ordering::SeqCst);
     let key = control::checked_restore_key(&root, "t", "rewind", "0123456789abcdef").unwrap();
     let request = Request {
-        source: "live history".into(),
+        // An archive's, which names no transaction of the live history.
+        source: "an archive".into(),
         size: bytes.len() as u64,
         page_size: all.page_size,
         checksum: all.post_apply.value(),
@@ -550,7 +551,8 @@ pub(super) async fn actor_restore_stage_at(
         .to_ltx(1, export.position.txid, export.timestamp_ms)
         .unwrap();
     let request = wasmkeep_cluster::actor_restore::Request {
-        source: "live test history".into(),
+        // An archive's, which names no transaction of the live history.
+        source: "an archive".into(),
         size: bytes.len() as u64,
         page_size: all.page_size,
         checksum: all.post_apply.value(),

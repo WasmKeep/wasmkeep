@@ -479,6 +479,39 @@ async fn a_deploy_into_an_app_below_the_oldest_floor_is_refused() {
     }
 }
 
+/// ADR 0068, section 7: the first deploy of an app that has its floor already, of one that was
+/// deleted, gives its records a head, at a floor from which nodes go by them. Not where actors
+/// are there: their nodes would have to follow.
+#[tokio::test]
+async fn an_app_that_begins_again_has_recorded_heads() {
+    use wasmkeep_cluster::app_format::{ENABLED_BODY, floor};
+    let since = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    let below = since.previous().unwrap();
+    for (writer, at, holds, has) in [
+        (since, since, false, true),
+        (since, below, false, false),
+        (below, below, false, false),
+        (since, since, true, false),
+    ] {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let key = "formats/default/shop/floor".into();
+        store.put(&key, floor::encode(at).into()).await.unwrap();
+        if holds {
+            let owner = "state/default/shop/owners/c/x".into();
+            store.put(&owner, b"x".to_vec().into()).await.unwrap();
+        }
+        let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(writer);
+        app.begin_recorded_heads().await.unwrap();
+        let key = "formats/default/shop/recorded-head".into();
+        let setting = match store.get(&key).await {
+            Ok(there) => Some(there.bytes().await.unwrap()),
+            Err(_) => None,
+        };
+        let wanted = has.then_some(ENABLED_BODY);
+        assert_eq!(setting.as_deref(), wanted, "{writer} {at} {holds}");
+    }
+}
+
 /// A live heartbeat of a node serving `default/shop` with these words,
 /// at this build's version (a writer refuses beside a live node more than
 /// one minor version away, ADR 0043).

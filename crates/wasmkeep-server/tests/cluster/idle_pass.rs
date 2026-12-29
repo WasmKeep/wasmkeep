@@ -506,6 +506,8 @@ async fn a_chain_continues_after_a_release_whose_answer_was_lost() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_idle_pass_leaves_the_snapshot_and_its_segment_and_the_same_database() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // With a head in the record the owner match below holds: another test's.
+    super::without_heads(&store).await;
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = compacting("a", da.path(), &store, WINDOW).await;
     let b = compacting("b", db.path(), &store, WINDOW).await;

@@ -1563,15 +1563,16 @@ async fn execute_in(
     };
     // An app that is encrypted had the recorded-head format where the run was made: it is
     // not encrypted without. Where it is new, it gets it from this restore.
-    let format = (!args.in_place && reading.held(&name).is_some()).then(|| {
+    let heads_at = {
         let root = wasmkeep_cluster::state_root::StateRoot::new(tp, &args.app.0, &args.app.1);
         wasmkeep_cluster::app_format::key_of(&root)
-    });
+    };
+    let format = (!args.in_place && reading.held(&name).is_some()).then_some(&heads_at);
     let gated = match format {
         Some(_) => gated.that_will_record_heads(),
         None => gated,
     };
-    if let Some(at) = &format {
+    if let Some(at) = format {
         let there = optional(target, at).await?;
         wasmkeep_cluster::app_format::decode(there.as_deref())
             .map_err(|e| unchanged(anyhow::anyhow!("{name}: its recorded-head setting: {e}")))?;
@@ -1947,10 +1948,13 @@ async fn execute_in(
         let settled = plan.settle().await?;
         // Here no node is live, and nothing that one sent may still land. Also on a resume,
         // which finds it written or writes it.
-        if let Some(at) = &format
-            && apps::enable_recorded_head(target, at).await?
+        // Any other app gets it too, once the floor lets it go by its ownership records:
+        // this restore writes those (ADR 0068, section 7).
+        if (format.is_some() || gated.may_go_by_records().await?)
+            && apps::enable_recorded_head(target, &heads_at).await?
         {
-            println!("{name} records heads here from now on, for good (`wasmkeep app format`): an encrypted app needs it.");
+            let why = if format.is_some() { ": an encrypted app needs it" } else { "" };
+            println!("{name} records heads here from now on, for good (`wasmkeep app format`){why}.");
         }
         if journal["phase"] == "clear" {
             nodes(args, target, tp, clock.now_ms()).await?;

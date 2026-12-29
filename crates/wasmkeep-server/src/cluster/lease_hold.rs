@@ -627,6 +627,33 @@ impl Pending {
         heads
     }
 
+    /// Whether a record that this process wrote and that carries no head is still its own:
+    /// of a live hold, a parked one, or one whose release has not landed.
+    fn any_without_head(&self) -> bool {
+        let live = {
+            let holds = self.holds.lock().unwrap_or_else(|p| p.into_inner());
+            holds.values().any(without_head)
+        };
+        live || self.parked().iter().any(|(hold, _)| !hold.head.recorded)
+            || self
+                .entries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|e| matches!(e, PendingEntry::Release(hold) if !hold.head.recorded))
+    }
+
+    /// Whether this node holds the actor whose record is `key`, live or parked, by a record
+    /// that carries no head.
+    fn is_without_head(&self, key: &str) -> bool {
+        let holds = self.holds.lock().unwrap_or_else(|p| p.into_inner());
+        holds.get(key).is_some_and(without_head)
+            || self
+                .parked()
+                .iter()
+                .any(|(hold, _)| hold.key == key && !hold.head.recorded)
+    }
+
     /// Whether this node holds the actor whose record is `key`.
     fn holds(&self, key: &str) -> bool {
         self.holds
@@ -1022,12 +1049,7 @@ impl LeaseHold {
                 // The setting may have been enabled since it was read:
                 // read again before the next acquisition. Not if another
                 // acquisition has read it so since.
-                cluster
-                    .pending
-                    .format
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take_if(|(_, format)| *format == AppFormat::Version1);
+                cluster.forget_version_1();
                 Err(OwnershipError::Unavailable(
                     "the ownership record is in the recorded-head format (wasmkeep-owner 2), \
                      which this node had not seen the app enable: reading the setting again"
@@ -1430,7 +1452,80 @@ impl LeaseHold {
     }
 }
 
+/// Whether the live hold in `cell` wrote a record that carries no head.
+fn without_head(cell: &Cell) -> bool {
+    let hold = cell.lock().unwrap_or_else(|p| p.into_inner());
+    hold.as_ref().is_some_and(|hold| !hold.head.recorded)
+}
+
 impl Cluster {
+    /// Reads the app's ownership-format setting again once `marker` (`control/changed`, as
+    /// just read) is another than after the last read of it: the switch of a running app
+    /// (ADR 0068, section 7). Only a node that knows it as not enabled, whose version goes by
+    /// the records: it goes one way. A read without an answer is tried again next time.
+    pub(super) async fn follow_format(
+        &self,
+        marker: Option<&Option<Vec<u8>>>,
+        with: &mut Option<Option<Vec<u8>>>,
+    ) {
+        let Some(marker) = marker.filter(|now| with.as_ref() != Some(*now)) else {
+            return;
+        };
+        if !self.may_switch() || self.format_known() != Some(AppFormat::Version1) {
+            return;
+        }
+        self.forget_version_1();
+        match self.format_gate(self.validity.epoch()).await {
+            Ok(_) => *with = Some(marker.clone()),
+            Err(e) => {
+                tracing::debug!(error = ?e, "reading the app's ownership-format setting again failed; tried again");
+            }
+        }
+    }
+
+    /// This build switches while it runs: from the release that goes by the records on.
+    fn may_switch(&self) -> bool {
+        let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+        self.own_minor.as_ref().is_ok_and(|this| *this >= release)
+    }
+
+    /// The setting as last read, in whichever epoch.
+    fn format_known(&self) -> Option<AppFormat> {
+        let format = self.pending.format.lock();
+        format.unwrap_or_else(|p| p.into_inner()).map(|(_, f)| f)
+    }
+
+    fn forget_version_1(&self) {
+        self.pending
+            .format
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_if(|(_, format)| *format == AppFormat::Version1);
+    }
+
+    /// Whether this node read that the app's records carry a head, and may have taken
+    /// actors before it did.
+    pub(crate) fn has_switched(&self) -> bool {
+        self.may_switch() && self.format_known() == Some(AppFormat::RecordedHead)
+    }
+
+    /// Whether a record that this process wrote without a head is still its own.
+    pub(crate) fn holds_without_head(&self) -> bool {
+        self.pending.any_without_head()
+    }
+
+    /// The same of one actor, live or parked.
+    pub(crate) fn is_without_head(&self, address: &ActorAddress) -> bool {
+        self.pending.is_without_head(&self.owner_key(address))
+    }
+
+    /// Whether nothing keeps this node from going by the ownership records alone, as its
+    /// heartbeat says: it does not know the setting as not enabled, and has nothing that it
+    /// took without a head. One that has not read it yet reads it before it takes anything.
+    pub(super) fn records_heads_alone(&self) -> bool {
+        self.format_known() != Some(AppFormat::Version1) && !self.holds_without_head()
+    }
+
     /// The app's ownership-format setting (ADR 0035, section 5), read
     /// once per lease epoch (so again after a lapse), before any
     /// acquisition. Absent: version 1, as before. Enabled: version 2

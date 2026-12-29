@@ -846,9 +846,8 @@ pub enum PeerHeldBlocked {
     /// a witness is version 3, which needs the recorded head.
     #[error(
         "a class with `writes = \"peer-held\"` needs the app to write ownership records with the \
-         recorded head, and it writes version 1: run `wasmkeep app format --enable` while no \
-         node of the app is live (stop them all, wait 40 s; a new app runs it before its first \
-         node), then deploy again"
+         recorded head, and it writes version 1: run `wasmkeep app format --enable`, which \
+         switches an app while it runs once its upgrade is finalized, then deploy again"
     )]
     Version1,
     /// The app's ownership-format setting is unreadable.
@@ -2166,6 +2165,11 @@ pub async fn born_finalized(
         .iter()
         .filter(|n| n.id != own && is_live(n, now_ms, horizon_ms));
     let target = deploy_floor(this, live);
+    // Its ownership records carry a head from the first on (ADR 0068, section 7). Before the
+    // floor: an app at that floor is not left without because its writer stopped here.
+    if target >= HISTORY_BY_RECORD_RELEASE {
+        records_heads(bucket, tenant, app).await?;
+    }
     let body = floor::encode_record(floor::Record {
         floor: target,
         ..found.unwrap_or(floor::Record::plain(target))
@@ -2191,6 +2195,22 @@ pub async fn born_finalized(
             floor: target,
             nodes,
         }),
+    }
+}
+
+/// Enables the recorded-head format of an app that holds nothing. What is there already
+/// stays: whoever reads the setting refuses what it does not know.
+#[cfg(feature = "object-store")]
+async fn records_heads(
+    bucket: &crate::object_store::ObjectStoreBucket,
+    tenant: &str,
+    app: &str,
+) -> Result<(), BucketError> {
+    let key = crate::app_format::key("", tenant, app);
+    let body = crate::app_format::ENABLED_BODY.to_vec();
+    match bucket.create(&key, body).await {
+        Ok(_) | Err(BucketError::Conflict) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

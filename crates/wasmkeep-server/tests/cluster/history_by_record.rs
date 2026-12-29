@@ -91,7 +91,10 @@ struct Order {
 
 impl Order {
     async fn new(floor: Minor) -> Self {
-        let shared = bucket_at(floor).await;
+        Self::on(bucket_at(floor).await)
+    }
+
+    fn on(shared: Arc<dyn ObjectStore>) -> Self {
         let flaky = || {
             Arc::new(Flaky::new(
                 Arc::clone(&shared),
@@ -1556,6 +1559,138 @@ async fn a_pass_that_stamps_beside_wakes_loses_nothing() {
         let r = send(last.addr, "GET", &durable(name), "").await;
         assert_eq!((r.status, r.body.trim()), (200, "2"), "{name}: {}", r.body);
     }
+}
+
+/// The app records heads from now on, as `app format --enable` says it to nodes that run.
+async fn switched_on(store: &Arc<dyn ObjectStore>) {
+    let key = wasmkeep_cluster::app_format::key("", "default", "default");
+    let enabled = wasmkeep_server::apps::enable_recorded_head(store, &key).await;
+    assert!(enabled.unwrap());
+    let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(store), "");
+    let told = wasmkeep_cluster::control::announce(&keys, "the switch").await;
+    told.unwrap();
+}
+
+async fn gate_opens(store: &Arc<dyn ObjectStore>) {
+    use wasmkeep_server::history::standing::Gate;
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "default", "default");
+    eventually("every node goes by the records", async || {
+        matches!(Gate::of(store, &root).await, Gate::Open { .. })
+    })
+    .await;
+}
+
+/// The switch of an app that runs (section 7): three nodes take writes without a pause, one
+/// is lost in the middle of it. What a node took before is let go, an actor that sleeps and
+/// one with an open socket too, and only then does the gate open. Every write that was
+/// acknowledged is there after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_switches_to_recorded_heads_while_it_runs() {
+    use futures_util::StreamExt as _;
+    use std::sync::atomic::AtomicUsize;
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&shared, "default", "default").await;
+    finalize_at(&shared, new_minor()).await;
+    let mut order = Order::on(Arc::clone(&shared));
+    let (a, b) = (order.node("a").await, order.node("b").await);
+    let c = order.node_on("c", order.cut[0].clone()).await;
+    settle().await;
+    let r = send(a.addr, "POST", &durable("still"), "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/actor/t/s", a.addr))
+        .await
+        .unwrap();
+    assert_eq!(record_of(&shared, "still").await.recorded, None);
+
+    // The last one is lost once the switch is under way.
+    let nodes = Arc::new([a.addr, b.addr, c.addr]);
+    let (alive, over) = (
+        Arc::new(AtomicUsize::new(3)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let writers: Vec<_> = (0..9_usize)
+        .map(|n| {
+            let (nodes, alive, over) = (Arc::clone(&nodes), Arc::clone(&alive), Arc::clone(&over));
+            tokio::spawn(async move {
+                let name = format!("w{n}");
+                let (mut told, mut tried) = (0_u64, 0_u64);
+                for turn in 0.. {
+                    if over.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    // Mostly to one node, so that each holds some.
+                    let at = if turn % 5 == 4 { n + 1 } else { n };
+                    let to = nodes[at % alive.load(Ordering::SeqCst)];
+                    tried += 1;
+                    let r = send(to, "POST", &durable(&name), "").await;
+                    if r.status == 200 {
+                        let now: u64 = r.body.trim().parse().unwrap();
+                        assert!(now > told && now <= tried, "{name}: {now} after {told}");
+                        told = now;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                (name, told, tried)
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&shared), "");
+    let says = wasmkeep_cluster::membership::all_heartbeats(&keys).await;
+    assert!(says.unwrap().iter().all(|n| !n.can_history_by_record));
+
+    switched_on(&shared).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    alive.store(2, Ordering::SeqCst);
+    order.cut[0].down.store(true, Ordering::SeqCst);
+    let closed = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(message) = ws.next().await {
+            if let Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame))) = message {
+                return u16::from(frame.code);
+            }
+        }
+        0
+    });
+    assert_eq!(closed.await.unwrap(), 1012);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while ws.next().await.is_some() {}
+    })
+    .await;
+    gate_opens(&shared).await;
+    for name in ["still", "s"] {
+        assert_eq!(record_of(&shared, name).await.holder, None, "{name}");
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    over.store(true, Ordering::SeqCst);
+    for writer in writers {
+        let (name, told, tried) = writer.await.unwrap();
+        assert!(told > 0, "{name}");
+        let r = poll_get(b.addr, &durable(&name)).await;
+        let there: u64 = r.body.trim().parse().unwrap();
+        assert!(
+            there >= told && there <= tried,
+            "{name}: {there}, told {told}"
+        );
+        let recorded = record_of(&shared, &name).await.recorded;
+        assert!(recorded.is_some(), "{name}: taken with the head");
+    }
+    let r = send(b.addr, "GET", &durable("still"), "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    drop(c);
+}
+
+/// An app that nobody deployed before is born with the head in its records: its first node
+/// writes one from the first actor on, and goes by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_is_born_with_recorded_heads() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut order = Order::on(Arc::clone(&shared));
+    let a = order.node("a").await;
+    settle().await;
+    let r = send(a.addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    assert!(record(&shared).await.unwrap().recorded.is_some());
+    gate_opens(&shared).await;
 }
 
 /// `backup restore --in-place` of default/shop, by the version of these tests' nodes.

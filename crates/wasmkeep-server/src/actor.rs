@@ -83,6 +83,7 @@ mod socket_owners;
 mod sockets;
 mod start;
 mod state;
+mod switching;
 mod timing;
 mod upgrade;
 mod uploads;

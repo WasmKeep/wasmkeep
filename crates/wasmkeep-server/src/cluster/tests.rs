@@ -3942,6 +3942,16 @@ async fn a_renewal_without_its_answer_counts_from_its_own_date() {
     assert!(a.node_lease_valid());
 }
 
+/// `t/default` as an app that was finalized and not switched: its ownership records carry no
+/// head (ADR 0068, section 7), whichever version runs these tests.
+async fn without_heads(store: &Arc<dyn ObjectStore>) {
+    use object_store::ObjectStoreExt as _;
+    let floor = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    let floor = wasmkeep_cluster::app_format::floor::encode(floor);
+    let key = "formats/t/default/floor".into();
+    store.put(&key, floor.into()).await.unwrap();
+}
+
 /// ADR 0020, section 3: an acquire with no answer may have landed. The
 /// resolver releases what it wrote when no hold of the actor lives here,
 /// and leaves alone a later acquisition that landed at the very
@@ -3950,6 +3960,7 @@ async fn a_renewal_without_its_answer_counts_from_its_own_date() {
 async fn the_resolver_releases_a_landed_acquire_but_never_a_live_hold() {
     use wasmkeep_cluster::node_lease::OwnerRecord;
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    without_heads(&store).await;
     let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
@@ -5900,6 +5911,7 @@ async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
     use wasmkeep_cluster::recorded_head::Completeness;
     use wasmkeep_storage::{Storage, StorageConfig};
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    without_heads(&store).await;
     let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;

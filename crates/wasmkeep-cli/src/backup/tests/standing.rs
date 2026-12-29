@@ -751,8 +751,30 @@ async fn a_restore_writes_no_record_while_the_gate_is_shut() {
         assert!(only_actor(&f, &id).await.get(field).is_none(), "{field}");
     }
     let target = empty();
-    restore(&f, &restore_args(&id, false), &target)
-        .await
-        .unwrap();
+    // By a version that knows them too: the floor that the app comes with is below.
+    restore(&f, &restoring(&id, false), &target).await.unwrap();
     assert_eq!(optional(&target, OWNER).await.unwrap(), None);
+    let setting = optional(&target, "formats/acme/shop/recorded-head").await;
+    assert_eq!(setting.unwrap(), None);
+}
+
+/// An app whose records carried no head has them where it is restored, at a floor from which
+/// nodes go by them: before the restore's fence goes, so no hold is ever without.
+#[tokio::test]
+async fn a_restored_app_records_heads_from_the_first_on() {
+    let f = Fixture::new().await;
+    set_floor(&f.source, TWENTY_EIGHT).await;
+    let id = f.create().await;
+    // By a command that reads the records, whichever version this build is.
+    let mut complete = load(&f.dest, "", &id).await.unwrap().complete;
+    complete["written_by"] = json!("0.28.0");
+    rewrite(&f, &id, &complete).await;
+    let target = empty();
+    restore(&f, &restoring(&id, false), &target).await.unwrap();
+    let setting = optional(&target, "formats/acme/shop/recorded-head").await;
+    let enabled = wasmkeep_cluster::app_format::ENABLED_BODY;
+    assert_eq!(setting.unwrap().as_deref(), Some(enabled));
+    let restored = owner_in(&target).await;
+    assert_eq!(restored.holder, None);
+    assert_eq!(restored.recorded.unwrap().set_at, restored.generation);
 }
