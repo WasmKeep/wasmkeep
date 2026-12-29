@@ -117,7 +117,7 @@ pub enum OperateError {
     NodesMaySend(Vec<String>),
     /// Each time everything was read, nodes had begun meanwhile, or the app was restored.
     #[error(
-        "each time all of the history was read, something had begun meanwhile that may bring \
+        "each time all of it was read, something had begun meanwhile that may bring \
          older objects: {}. Nothing written; run it again once that is over",
         .0.join(", ")
     )]

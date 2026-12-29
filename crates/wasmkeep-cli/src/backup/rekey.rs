@@ -469,6 +469,12 @@ impl<'a> Plan<'a> {
 }
 
 impl Settled<'_> {
+    /// The nodes of the target write its files in the clear again, encrypted.
+    pub(super) fn files_are_converted(&self) -> bool {
+        let files = self.stood.and_then(|line| line.files);
+        files.is_some_and(|files| files.used == FilesUse::Sealed)
+    }
+
     /// Writes the archived `object`, `tail` of the actor under `actor` in the
     /// run, whose bytes were read, to `path` of the target. One that is there
     /// already must be the same: the same bytes, or the same file for one that

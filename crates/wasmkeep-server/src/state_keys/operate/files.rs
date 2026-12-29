@@ -16,6 +16,7 @@
 //!
 //! [ADR 0063]: ../../../../../docs/adr/0063-files-encrypted-in-the-bucket.md
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use wasmkeep_cluster::sealed_state::{Follows, Quiet};
 use wasmkeep_cluster::upgrade::{self, OLD_FILES_SEALING_RELEASE};
 
 use super::estimate::span;
+use super::finish::{TIMES, restored_meanwhile};
 use super::{OperateError, Operator, Wait};
 use crate::file_inventory::{self, Entry};
 use crate::sealed::file::FileForm;
@@ -272,11 +274,9 @@ impl Operator {
         }
         let line = self.after_the_hour(secrets, line, wait).await?;
         // No node stores such a file any more since: this look is the last one that is needed.
-        self.look_and_check(secrets, line, wait).await?;
-        // Last: the wait may have been long, and a change of the secrets key leaves the line as it is.
-        self.try_copy(copy).await?;
         let to = next(line, 0)?;
-        self.keys.advance(secrets, line, to).await?;
+        self.look_and_write(secrets, (line, to), Some(copy), wait)
+            .await?;
         self.note_since(secrets, to, false, wait).await
     }
 
@@ -302,43 +302,61 @@ impl Operator {
             return Ok(done(line, true, 0));
         }
         let line = self.after_the_hour(secrets, line, wait).await?;
-        let elsewhere = match self.look_and_check(secrets, line, wait).await {
-            Ok(elsewhere) => elsewhere,
-            Err(e) => {
-                if matches!(e, OperateError::FilesLeft(_)) {
-                    // The nodes look again now, instead of a day later. A hint.
-                    let _ = self.ask_to_look_again().await;
-                }
-                return Err(e);
-            }
-        };
         let to = next(line, 0)?;
-        self.keys.advance(secrets, line, to).await?;
+        let written = self.look_and_write(secrets, (line, to), None, wait).await;
+        if matches!(written, Err(OperateError::FilesLeft(_))) {
+            // The nodes look again now, instead of a day later. A hint.
+            let _ = self.ask_to_look_again().await;
+        }
+        let elsewhere = written?;
         Ok(done(to, false, elsewhere))
     }
 
-    /// Looks at the files before a step that cannot be taken back, and that neither a node came
-    /// meanwhile that does not follow, nor a restore of the whole app, which may have brought
-    /// others.
-    async fn look_and_check(
+    /// Looks at the files and writes such a step, which cannot be taken back: how many objects are
+    /// beside the app's files. `copy` has to open the app's data keys then, too.
+    ///
+    /// A restore of the whole app may bring other files. It and the write shut each other out, by
+    /// the lock that each takes ([`crate::apps::restore_lock`]), and after one that ended since
+    /// they were looked at they are looked at again.
+    async fn look_and_write(
         &self,
         secrets: &[SecretsKey],
-        line: Current,
+        (line, to): (Current, Current),
+        copy: Option<&SecretsKey>,
         wait: Wait<'_>,
     ) -> Result<u64, OperateError> {
-        // Before the look for one that is under way.
-        let restored = self.restored().await?;
-        self.check_no_restore().await?;
-        let elsewhere = self.check_files(line, wait).await?;
-        // That took from seconds to hours.
-        self.files_line(secrets).await?;
-        self.check_no_restore().await?;
-        if self.restored().await? != restored {
-            return Err(OperateError::NodesKeepComing(vec![
-                "a restore of the whole app".to_owned(),
-            ]));
+        let mut began = BTreeSet::new();
+        'again: for _ in 0..TIMES {
+            // Before the look for one that is under way.
+            let restored = self.restored().await?;
+            self.check_no_restore().await?;
+            let elsewhere = self.check_files(line, wait).await?;
+            let mut watch = None;
+            let lock = loop {
+                // That took from seconds to hours, and a wait for the lock up to a minute. A node
+                // may have come that does not follow. Whether the line is still the one that was
+                // read, its own write asks.
+                self.files_line(secrets).await?;
+                self.check_no_restore().await?;
+                if self.restored().await? != restored {
+                    began = restored_meanwhile(wait);
+                    continue 'again;
+                }
+                // A change of the secrets key leaves the line as it is.
+                if let Some(copy) = copy {
+                    self.try_copy(copy).await?;
+                }
+                if let Some(lock) = self.end_lock(&mut watch, wait).await? {
+                    break lock;
+                }
+            };
+            let written = self.write_under(lock, secrets, (line, to), restored.as_ref());
+            if written.await? {
+                return Ok(elsewhere);
+            }
+            began = restored_meanwhile(wait);
         }
-        Ok(elsewhere)
+        Err(OperateError::NodesKeepComing(began.into_iter().collect()))
     }
 
     /// Whether a file is in the way of the step after `line`. Before the first encrypted one only
