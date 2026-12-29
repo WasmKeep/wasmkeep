@@ -13,11 +13,12 @@
 //! 5. so 1 and 3 are asked again, whether a node began since, or took back what it said,
 //!    and whether the whole app was restored since, from begin to end: what that brought may
 //!    lie behind where the reading was. Then all begins again at 2;
-//! 6. the line, on the condition that it is still the one of 1;
-//! 7. whether a restore of the whole app began between 5 and 6. The line cannot be taken
-//!    back, so this never ends as if all were well then. That restore asks for the line
-//!    again as its last step before it opens the app: whichever of the two wrote first,
-//!    the other sees it.
+//! 6. the lock of a restore of the whole app ([`EndLock`]), since the fence of a restore
+//!    is another object than the line, and no condition covers both. Under it, once more
+//!    whether one was cut off, or ended since. Then the line, on the condition that it is
+//!    still the one of 1, and the lock is let go: at once if the bucket answered, and else
+//!    by itself, once the write can land no more. If another end holds it, 5 is asked again
+//!    before each try.
 //!
 //! It deletes nothing, and no data key. What a witness holds under an older key is sealed
 //! again by whoever brings it home, and holds nothing up.
@@ -45,9 +46,10 @@ use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::was_restored::{self, WasRestored};
 
 use super::estimate::span;
-use super::{Beside, OperateError, Operator, Wait};
+use super::{OperateError, Operator, Wait};
 use crate::actor::resealing::{Unowned, is_history, only_collects, unowned};
 use crate::apps::AppRef;
+use crate::apps::restore_lock::{self, EndLock, NoLock, Watch};
 use crate::cluster::sealing::Goal;
 use crate::secrets::SecretsKey;
 use crate::state_keys::{Current, History, Use, bucket, form_of};
@@ -249,6 +251,12 @@ struct Read {
     actors: BTreeSet<String>,
 }
 
+/// Why all is read once more, said and named.
+fn restored_meanwhile(wait: Wait<'_>) -> BTreeSet<String> {
+    (wait.say)("The whole app was restored meanwhile: once more");
+    BTreeSet::from(["a restore of the whole app".to_owned()])
+}
+
 impl Operator {
     /// Ends the conversion of the app, or the rotation of its data key: moves the line on
     /// so that nothing is taken any more that nothing needs any more. It waits for the
@@ -276,7 +284,7 @@ impl Operator {
             });
         }
         let mut began = BTreeSet::new();
-        for _ in 0..TIMES {
+        'again: for _ in 0..TIMES {
             let quiet = self.wait_quiet(line.number, wait).await?;
             self.check_no_ask(to).await?;
             // Before the look for one that is under way.
@@ -290,34 +298,60 @@ impl Operator {
                 let _ = self.ask_to_look_again().await;
                 return Err(OperateError::Left(Box::new(read.left)));
             }
-            // That took from seconds to hours. Whether the line is still the one that was
-            // read, its own write asks.
-            self.check_nodes(secrets, Some(line)).await?;
-            let leases = self.leases().await?;
-            began = quiet.unsaid_since(leases.seen());
-            began.extend(leases.unread);
-            if !began.is_empty() {
-                (wait.say)(&format!(
-                    "{} began meanwhile, or took back what it said: once more",
-                    named(&began)
-                ));
-                continue;
+            let mut watch = None;
+            let lock = loop {
+                // That took from seconds to hours, and a wait for the lock up to a minute.
+                // Whether the line is still the one that was read, its own write asks.
+                self.check_nodes(secrets, Some(line)).await?;
+                let leases = self.leases().await?;
+                began = quiet.unsaid_since(leases.seen());
+                began.extend(leases.unread);
+                if !began.is_empty() {
+                    (wait.say)(&format!(
+                        "{} began meanwhile, or took back what it said: once more",
+                        named(&began)
+                    ));
+                    continue 'again;
+                }
+                self.check_no_restore().await?;
+                if self.restored().await? != restored {
+                    began = restored_meanwhile(wait);
+                    continue 'again;
+                }
+                self.check_no_ask(to).await?;
+                let first = watch.is_none();
+                let watch = watch.get_or_insert_with(Watch::default);
+                let taken = EndLock::take(&self.app_ref(), watch).await;
+                if let Some(lock) = taken.map_err(|e| match e {
+                    NoLock::Held(path) => OperateError::Restoring(path),
+                    NoLock::Bucket(e) => e.into(),
+                })? {
+                    break lock;
+                }
+                if first {
+                    (wait.say)(
+                        "Another --finish of the app is at work, or was cut off: waiting for a \
+                         minute at most",
+                    );
+                }
+                tokio::time::sleep(restore_lock::LOOK_EVERY).await;
+            };
+            match self.restored_under(&lock, restored.as_ref()).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    lock.release().await;
+                    began = restored_meanwhile(wait);
+                    continue;
+                }
+                Err(e) => {
+                    lock.release().await;
+                    return Err(e);
+                }
             }
-            self.check_no_restore().await?;
-            if self.restored().await? != restored {
-                (wait.say)("The whole app was restored meanwhile: once more");
-                began = BTreeSet::from(["a restore of the whole app".to_owned()]);
-                continue;
-            }
-            self.check_no_ask(to).await?;
-            let written = self.keys.advance(secrets, line, to).await;
-            // Also after a write without an answer: it may have landed.
-            if let Some(what) = self.restored_beside(restored.as_ref()).await
-                && (written.is_ok() || !matches!(what, Beside::Unknown(_)))
-            {
-                return Err(OperateError::BesideRestore { line: to, what });
-            }
-            written?;
+            // Not let go after an error: the write may land all the same.
+            let written = lock.within(self.keys.advance(secrets, line, to)).await;
+            written.ok_or(OperateError::NoAnswerInTime)??;
+            lock.release().await;
             self.sweep_asks(to).await;
             return Ok(Finished {
                 current: to,
@@ -357,26 +391,24 @@ impl Operator {
         read.map_err(|e| OperateError::App(e.to_string()))
     }
 
-    /// The restore of the whole app that is under way, or that ended since `before` was
-    /// read. The fence first: a restore says that it ended before it takes that away.
-    async fn restored_beside(&self, before: Option<&RestoredTo>) -> Option<Beside> {
-        let app = AppRef::new(
-            Arc::clone(&self.store),
-            &self.prefix,
-            &self.tenant,
-            &self.app,
-        );
-        match app.is_restoring().await {
-            Ok(true) => return Some(Beside::Going),
-            Ok(false) => {}
-            Err(e) => return Some(Beside::Unknown(e.to_string())),
-        }
-        match self.restored().await {
-            Ok(now) if now.as_ref() == before => None,
-            Ok(now) => Some(Beside::Ended(now.map(|restored| restored.id))),
-            Err(OperateError::App(why)) => Some(Beside::Unknown(why)),
-            Err(e) => Some(Beside::Unknown(e.to_string())),
-        }
+    /// Under the lock: whether the whole app was restored since `before` was read. Refused
+    /// while a restore that was cut off has its fence there, or the app is deleted.
+    async fn restored_under(
+        &self,
+        lock: &EndLock,
+        before: Option<&RestoredTo>,
+    ) -> Result<bool, OperateError> {
+        let look = async {
+            self.app_ref().check_not_deleted().await?;
+            Ok(self.restored().await?.as_ref() != before)
+        };
+        let slow = || OperateError::App("the bucket answers too slowly. Nothing written".into());
+        lock.within(look).await.ok_or_else(slow)?
+    }
+
+    fn app_ref(&self) -> AppRef {
+        let store = Arc::clone(&self.store);
+        AppRef::new(store, &self.prefix, &self.tenant, &self.app)
     }
 
     /// What an operator said of an earlier one.

@@ -106,22 +106,39 @@ pub(super) async fn acquire_lock(
     path: &str,
     binding: &Value,
 ) -> anyhow::Result<(object_store::UpdateVersion, String)> {
+    use apps::restore_lock;
     let path = Key::parse(path)?;
-    let mode = match store.get(&path).await {
-        Ok(current) => {
-            let version = object_store::UpdateVersion {
-                e_tag: current.meta.e_tag.clone(),
-                version: current.meta.version.clone(),
-            };
-            let bytes = current.bytes().await?;
-            ensure!(
-                bytes.starts_with(b"unlocked "),
-                "operation already locked at {path}; stop the old CLI and wait 40 seconds before clearing only this lock"
-            );
-            PutMode::Update(version)
+    let mut end = restore_lock::Watch::default();
+    let mut said = false;
+    let mode = loop {
+        match store.get(&path).await {
+            Ok(current) => {
+                let version = object_store::UpdateVersion {
+                    e_tag: current.meta.e_tag.clone(),
+                    version: current.meta.version.clone(),
+                };
+                let bytes = current.bytes().await?;
+                if bytes.starts_with(b"unlocked ") {
+                    break PutMode::Update(version);
+                }
+                match end.is_over(&bytes) {
+                    Some(true) => break PutMode::Update(version),
+                    Some(false) => {
+                        if !std::mem::replace(&mut said, true) {
+                            eprintln!(
+                                "`wasmkeep state seal --finish` or `rotate-key --finish` of the app is at work, or was cut off: waiting for a minute at most"
+                            );
+                        }
+                        tokio::time::sleep(restore_lock::LOOK_EVERY).await;
+                    }
+                    None => bail!(
+                        "operation already locked at {path}; stop the old CLI and wait 40 seconds before clearing only this lock"
+                    ),
+                }
+            }
+            Err(object_store::Error::NotFound { .. }) => break PutMode::Create,
+            Err(e) => return Err(e.into()),
         }
-        Err(object_store::Error::NotFound { .. }) => PutMode::Create,
-        Err(e) => return Err(e.into()),
     };
     let nonce = wasmkeep_cluster::control::new_request_id();
     let body = encode_bounded(&json!({"holder":nonce,"binding":binding}), META_MAX - 1)?;
@@ -2103,6 +2120,37 @@ pub(super) async fn imports_blobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a `state seal --finish` that was cut off left is waited out, and nobody has to take
+    /// it away. Any other holder is refused at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_was_cut_off_holds_no_restore_up_for_long() {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let binding = json!({"run":"r"});
+        let left = json!({"binding":{"operation":"state-finish"},"holder":"0123456789abcdef"});
+        json_put(&store, "lock", &left, false).await.unwrap();
+        let began = tokio::time::Instant::now();
+        let (_, nonce) = acquire_lock(&store, "lock", &binding).await.unwrap();
+        let took = began.elapsed().as_secs();
+        assert!((60..90).contains(&took), "{took}");
+        let now = optional(&store, "lock").await.unwrap().unwrap();
+        assert!(String::from_utf8(now).unwrap().contains(&nonce));
+        assert!(acquire_lock(&store, "lock", &binding).await.is_err());
+        assert_eq!(began.elapsed().as_secs(), took);
+    }
+
+    /// The time since the lock was read is told by a clock that counts the machine's sleep,
+    /// which `Instant` does not: by that one the bucket's dates would run ahead of "now".
+    #[tokio::test(start_paused = true)]
+    async fn the_buckets_clock_goes_on_while_the_machine_sleeps() {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        acquire_lock(&store, "lock", &json!({})).await.unwrap();
+        let clock = BucketClock::of(&store, "lock").await.unwrap();
+        // The test's `Instant` alone.
+        tokio::time::advance(Duration::from_secs(3_600)).await;
+        let ahead = clock.now_ms() - stored_ms(&store, "lock").await.unwrap();
+        assert!(ahead < 60_000, "{ahead}");
+    }
 
     #[tokio::test]
     async fn restore_late_unlock_cannot_release_the_next_holder() {
