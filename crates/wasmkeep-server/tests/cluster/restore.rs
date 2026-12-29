@@ -290,6 +290,7 @@ async fn actor_restore_replaces_at_a_new_head_and_survives_a_second_node() {
         page_size: all.page_size,
         checksum: all.post_apply.value(),
         if_head: None,
+        app: None,
         hold: None,
         moment: None,
     };
@@ -445,6 +446,7 @@ async fn actor_restore_refuses_absent_conflicting_corrupt_and_other_page_size() 
             page_size,
             checksum: 1,
             if_head,
+            app: None,
             hold: None,
             moment: None,
         };
@@ -545,6 +547,7 @@ pub(super) async fn actor_restore_stage_at(
         page_size: all.page_size,
         checksum: all.post_apply.value(),
         if_head: None,
+        app: None,
         hold: None,
         moment: None,
     };
@@ -1537,6 +1540,77 @@ async fn actor_restore_finds_a_deploy_out_until_it_replaces() {
     let why = actor_restore_outcome(&store, &key, "refused").await;
     assert!(why.contains("deployed since"), "{why}");
     assert_eq!(read(a.addr, "lifted").await, "2");
+}
+
+/// A restore is of the app that its actor was read of: not carried out in one
+/// that was created again since, over an actor of the same name, nor while that
+/// cannot be read. A request of a command that does not say is carried out.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_is_not_carried_out_in_an_app_created_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let recreated = "apps/default/default/recreated";
+    let again = Key::from(recreated);
+    store.put(&again, "again".into()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &seen, lease, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "born", 1).await;
+    let mut stage = actor_restore_stage(&store, "born").await;
+    let more = async || send(a.addr, "POST", "/actor/t/born/durable", "").await.body;
+    assert_eq!(more().await.trim(), "2");
+    // Of the app before.
+    stage.1.app = Some(wasmkeep_server::blobs::epoch(None, None));
+    let key = actor_restore_submit(&store, "born", "1111111111111111", &stage).await;
+    let why = actor_restore_outcome(&store, &key, "refused").await;
+    assert!(why.contains("created again"), "{why}");
+    assert_eq!(read(a.addr, "born").await, "2");
+    // Of this one. The bucket does not answer: neither carried out nor given up.
+    stage.1.app = Some(wasmkeep_server::blobs::epoch(Some(b"again"), None));
+    *flaky.fail_gets_of.lock().unwrap() = Some(recreated.to_owned());
+    let key = actor_restore_submit(&store, "born", "2222222222222222", &stage).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(store.head(&Key::from(key.clone())).await.is_ok());
+    assert_eq!(read(a.addr, "born").await, "2");
+    *flaky.fail_gets_of.lock().unwrap() = None;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(read(a.addr, "born").await, "1");
+    assert_eq!(more().await.trim(), "2");
+    // By a command before 0.26.1.
+    stage.1.app = None;
+    let key = actor_restore_submit(&store, "born", "3333333333333333", &stage).await;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(read(a.addr, "born").await, "1");
+}
+
+/// It is asked again just before the replacement, as the deploy is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_restore_finds_another_app_out_until_it_replaces() {
+    use futures_util::StreamExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &store, lease, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "over", 1).await;
+    let mut stage = actor_restore_stage(&store, "over").await;
+    let write = send(a.addr, "POST", "/actor/t/over/durable", "").await;
+    assert_eq!(write.body.trim(), "2");
+    stage.1.app = Some(wasmkeep_server::blobs::epoch(None, None));
+    let url = format!("ws://{}/actor/t/over", a.addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let key = actor_restore_submit(&store, "over", "3333333333333333", &stage).await;
+    // It closes the sockets once it has looked, and goes on 5 s later.
+    let close = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+    let close = close.unwrap().unwrap().unwrap();
+    assert!(close.is_close(), "{close:?}");
+    let restored = Key::from("apps/default/default/restored");
+    store.put(&restored, "0123".into()).await.unwrap();
+    let _ = ws.close(None).await;
+    drop(ws);
+    let why = actor_restore_outcome(&store, &key, "refused").await;
+    assert!(why.contains("restored as a whole"), "{why}");
+    assert_eq!(read(a.addr, "over").await, "2");
 }
 
 /// The node that carries a conditional restore out may first have to take the

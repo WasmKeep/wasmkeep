@@ -451,6 +451,15 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
+    // The same, and which app it was made for. A command writes it beside live nodes
+    // that all read it, by their versions, and the form before otherwise. A node that
+    // starts since and does not read it refuses it.
+    row(
+        "wasmkeep-restore 4",
+        m(0, 26),
+        Rule::Gate(&[]),
+        "a_later_header_is_never_read_as_a_known_one",
+    ),
     // What became of a restore request: beside one that only nodes with the word
     // carry out. An older node passes over the object.
     row(

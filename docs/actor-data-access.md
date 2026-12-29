@@ -239,6 +239,9 @@ first. Earlier history stays subject to the ordinary retention window, so an
 undo needs a retained position or a backup. An app restore fence or tombstone
 blocks the job. A request predating a later delete cannot resurrect that data;
 an intentional undo of a delete needs a new request, usually from a backup.
+Nor is it carried out in another app: if the app is deleted and created again, or restored
+as a whole, before the request ends, it is refused and nothing is replaced (from 0.26.1, on
+every node of the app; beside an older node the command warns).
 
 Validation, the initial `--if-head` comparison and restore fences run before
 any socket disruption. Only once a validated replacement starts draining do

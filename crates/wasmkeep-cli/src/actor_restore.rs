@@ -205,6 +205,13 @@ async fn execute_in(
     wasmkeep_cluster::upgrade::this_minor()
         .and_then(|this| readers.writer(this))
         .map_err(|why| anyhow::anyhow!("{served}: {why}; nothing written"))?;
+    // Which app this is, before anything of the actor is read: one that is deleted and
+    // created again from here on is another, whatever its actors are called.
+    let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
+    let mut of_app = Some(epoch_of(&keys, &tenant, &app).await?);
+    // After the markers: a restore of the whole app writes its own first and removes its
+    // fence last, so what is read from here on is of the app that they name.
+    app_ref.check_not_deleted().await?;
     ensure!(
         !keys
             .list_keys(&wasmkeep_server::history_folder(&root, &class, &name))
@@ -277,7 +284,6 @@ async fn execute_in(
             None,
         )
     };
-    let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
     if class == wasmkeep_server::apps::jobs::SCHEDULER_CLASS {
         let state = wasmkeep_cli::backup::scheduler_state(&path, &export.verification, &app)?;
         let current = app_ref
@@ -482,6 +488,21 @@ async fn execute_in(
             hold = Some(wasmkeep_cluster::actor_restore::Hold { seq, part });
         }
     }
+    let old = readers
+        .live()
+        .filter(|node| !wasmkeep_cluster::actor_restore::reads_app(&node.version));
+    let old: Vec<_> = old
+        .map(|node| format!("{} ({})", node.id, node.version))
+        .collect();
+    if !old.is_empty() {
+        eprintln!(
+            "warning: this restore does not say which app it is for, since these nodes would \
+             refuse it: {}. Do not delete and create {served} again before it has ended: it would \
+             still be carried out then, over an actor of the new app. From 0.26.1 on nodes look.",
+            old.join(", ")
+        );
+        of_app = None;
+    }
     let id = control::new_ordered_request_id();
     let key = control::checked_restore_key(&root, address.class(), address.name(), &id)?;
     let staged = format!("{key}.ltx");
@@ -499,6 +520,7 @@ async fn execute_in(
         page_size,
         checksum,
         if_head,
+        app: of_app,
         hold,
         moment: match point {
             Point::At(ms) if archive.is_none() => Some(wasmkeep_cluster::actor_restore::Moment {
@@ -549,6 +571,16 @@ async fn execute_in(
         change.requested();
     }
     Ok(())
+}
+
+/// Which app `tenant/app` is now: its epoch, by its markers.
+async fn epoch_of(keys: &impl control::Keys, tenant: &str, app: &str) -> anyhow::Result<String> {
+    let marker = async |name| keys.get_body(&format!("apps/{tenant}/{app}/{name}")).await;
+    let (recreated, restored) = (marker("recreated").await?, marker("restored").await?);
+    Ok(wasmkeep_server::blobs::epoch(
+        recreated.as_deref(),
+        restored.as_deref(),
+    ))
 }
 
 /// Opens the history of the app that an actor is restored into, and says what the
@@ -912,6 +944,57 @@ mod tests {
             found.push((tail, body, request.size));
         }
         found
+    }
+
+    /// The request says which app its actor was read of. Beside a live node that would
+    /// refuse such a one, it is of the form that the node carries out, and does not.
+    #[tokio::test]
+    async fn a_request_says_which_app_it_is_for() {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        let requests = async |live: &Store| {
+            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
+            let mut found = Vec::new();
+            for (key, _) in keys.list_keys("state/t/a/restores/").await.unwrap() {
+                if !key.ends_with(".ltx") {
+                    found.push(keys.get_body(&key).await.unwrap().unwrap());
+                }
+            }
+            found
+        };
+        let now = restore_guard::now_ms();
+        let this = env!("CARGO_PKG_VERSION");
+        let before = wasmkeep_cluster::upgrade::this_minor().unwrap().previous();
+        let before = format!("{}.0", before.unwrap());
+        let old_reads = wasmkeep_cluster::actor_restore::reads_app(&before);
+        for (marker, node, says) in [
+            (None, None, true),
+            (Some("again"), Some(this), true),
+            (Some("again"), Some(&*before), old_reads),
+        ] {
+            let live = small_app().await;
+            if let Some(body) = marker {
+                let at = Path::from("apps/t/a/recreated");
+                live.put(&at, body.into()).await.unwrap();
+            }
+            if let Some(version) = node {
+                let body = format!(
+                    "wasmkeep-node 3\nlive beef\n{now}\nn9\nhttp://127.0.0.1:9\n{version}\nt/a\n\n\n\
+                     serving\n\ntake front\n"
+                );
+                live.put(&Path::from("nodes/n9"), body.into())
+                    .await
+                    .unwrap();
+            }
+            restore_actor(&live, None, &[]).await.unwrap();
+            let filed = requests(&live).await;
+            assert_eq!(filed.len(), 1, "{node:?}");
+            let request = wasmkeep_cluster::actor_restore::Request::decode(&filed[0]).unwrap();
+            let app = wasmkeep_server::blobs::epoch(marker.map(str::as_bytes), None);
+            assert_eq!(request.app, says.then_some(app), "{node:?}");
+            let form = if says { "restore 4\n" } else { "restore 3\n" };
+            let head = format!("wasmkeep-{form}");
+            assert!(filed[0].starts_with(head.as_bytes()), "{node:?}");
+        }
     }
 
     /// The upgrade floor of `t/a`, which was never encrypted.
