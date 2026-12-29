@@ -1,8 +1,7 @@
 # 0068. Which history is an actor's
 
-- Status: proposed, 2026-12-29. **Being built:** steps 1 to 7 of the [order below](#the-order-of-the-code) are there,
-  behind the gate of section 6, which no app passes before 0.28. The rest is not. There is a model of it,
-  `sim/tests/support/settled.rs` (run by `sim/tests/madsim_gated.rs`), and two of its premises are pinned on nodes
+- Status: proposed, 2026-12-29. **Built,** behind the gate of section 6, which no app passes before 0.28. There is a model of
+  it, `sim/tests/support/settled.rs` (run by `sim/tests/madsim_gated.rs`), and two of its premises are pinned on nodes
   (`tests/cluster/witness_stamp.rs`).
 - Follows: [ADR 0007](0007-replication-protocol.md), [ADR 0012](0012-bucket-garbage-collection.md),
   [ADR 0035](0035-a-recorded-head-on-hand-over.md) (the recorded head), [ADR 0043](0043-rolling-upgrades.md) (floors and
@@ -154,7 +153,7 @@ is of a later hold than its head. Without an answer the event is not run. While 
 is one read of its upgrade floor, at a wake after a hold that wrote nothing.
 
 **7. Every app has the recorded head.** A new app is born with it: whoever gives it an upgrade floor at this release or
-later, its first deploy or its first node, writes the setting before that floor. So does a restore of a whole app, before
+later, its first deploy or its first node, writes the setting before that floor. So does a restore of a whole app to such a floor, before
 its state is exposed, and a run says in its format that it needs it, so an older `backup restore` refuses the run. An
 older app is switched while it runs, by `app format --enable`:
 

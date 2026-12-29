@@ -16,50 +16,50 @@ that stopped half-way is
 
 ## 1. A rolling upgrade
 
-[Upgrading WasmKeep](../cluster-upgrades.md#from-026-to-027) is the rule, with
+[Upgrading WasmKeep](../cluster-upgrades.md#from-027-to-028) is the rule, with
 what must be true before you start. This is one pass through it, one node at a
-time, from 0.26.1 to 0.27.0. It starts with every app finalized at 0.26 and a backup in hand.
+time, from 0.27.0 to 0.28.0. It starts with every app finalized at 0.27 and a backup in hand.
 
-**Look first.** With the 0.27.0 `wasmkeep`:
+**Look first.** With the 0.28.0 `wasmkeep`:
 
 ```bash
 wasmkeep cluster status --bucket s3://wasmkeep-demo
 wasmkeep cluster upgrade status --bucket s3://wasmkeep-demo
 ```
 
-Three nodes live on 0.26.1, and the floor, the oldest version allowed to serve
-the app, at 0.26. The output begins:
+Three nodes live on 0.27.0, and the floor, the oldest version allowed to serve
+the app, at 0.27. The output begins:
 
 ```text
-Upgrade of s3://wasmkeep-demo (this wasmkeep: 0.27)
+Upgrade of s3://wasmkeep-demo (this wasmkeep: 0.28)
 
 acme/shop
-  floor: 0.26
+  floor: 0.27
   state: one version
-  every live node runs 0.26
+  every live node runs 0.27
   NODE  VERSION  LIVE
-  a     0.26.1   yes
-  b     0.26.1   yes
-  c     0.26.1   yes
+  a     0.27.0   yes
+  b     0.27.0   yes
+  c     0.27.0   yes
 ```
 
 A lower floor means that an earlier upgrade was not finalized: do that first,
-with the 0.26.1 `wasmkeep`.
+with the 0.27.0 `wasmkeep`.
 
-**Move node `a`.** Drain it, wait for `drained`, stop it, install 0.27.0,
+**Move node `a`.** Drain it, wait for `drained`, stop it, install 0.28.0,
 withdraw the drain request, start it:
 
 ```bash
 wasmkeep cluster drain a --bucket s3://wasmkeep-demo
 wasmkeep cluster status --bucket s3://wasmkeep-demo      # until a shows STATE drained
 sudo systemctl stop wasmkeep                             # on a's machine
-# install the 0.27.0 binary on a's machine
+# install the 0.28.0 binary on a's machine
 wasmkeep cluster undrain a --bucket s3://wasmkeep-demo
 sudo systemctl start wasmkeep                            # on a's machine
 ```
 
 **Wait for `serving`.** `a` is back when `/_wasmkeep/ready` answers 200
-on it and `cluster status` lists it live, on 0.27.0, with `STATE`
+on it and `cluster status` lists it live, on 0.28.0, with `STATE`
 `serving`. If it does not come back, its log and its readiness answer
 say why: a node refuses to start beside a live node more than one
 minor version away, for example, and names that node.
@@ -68,28 +68,27 @@ The cluster is now mixed, which `upgrade status` says with exit code 3:
 
 ```text
 acme/shop
-  floor: 0.26
+  floor: 0.27
   state: mixed
-  b (0.26.1), c (0.26.1) on 0.26, a (0.27.0) on 0.27
+  b (0.27.0), c (0.27.0) on 0.27, a (0.28.0) on 0.28
   blocks a finalize: b, c
 ```
 
 `cluster status` warns that live nodes run different versions. Both are
-expected until the last node. Wait for finalization before enabling encryption
-on an existing app's files.
+expected until the last node.
 
 **Do the same for `b`, then `c`.** After the last one:
 
 ```text
 acme/shop
-  floor: 0.26
+  floor: 0.27
   state: finalize pending
-  every live node runs 0.27 and the floor is 0.26: run `wasmkeep cluster upgrade finalize` to end the upgrade (no node of an older version can start after it)
+  every live node runs 0.28 and the floor is 0.27: run `wasmkeep cluster upgrade finalize` to end the upgrade (no node of an older version can start after it)
 ```
 
-Up to here any node can go back to 0.26.1, by the same steps.
+Up to here any node can go back to 0.27.0, by the same steps.
 **Upgrade all command hosts now, including scheduled backup jobs.**
-The plan names any encrypted apps that 0.26 backup jobs will no longer read.
+A 0.27 backup job does not read the ownership records, and a restore of what it makes is refused without a flag.
 
 **Finalize.** First without `--yes`, which writes nothing and exits with
 2:
@@ -99,7 +98,7 @@ wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo
 ```
 
 ```text
-acme/shop: would raise the upgrade floor from 0.26 to 0.27; no node older than 0.27 could start after it, and going back would not be supported
+acme/shop: would raise the upgrade floor from 0.27 to 0.28; no node older than 0.28 could start after it, and going back would not be supported
 Nothing written. Pass --yes to finalize.
 ```
 
@@ -110,22 +109,31 @@ wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo --yes
 ```
 
 It writes the floor, waits one start check (about 25 s), lists the
-nodes again, and ends with `acme/shop: finalized at 0.27` and exit code
+nodes again, and ends with `acme/shop: finalized at 0.28` and exit code
 0. `upgrade status` now says `one version` and exits with 0.
+
+**Then look at the app's ownership records:**
+
+```bash
+wasmkeep app format --app acme/shop --bucket s3://wasmkeep-demo
+```
+
+If they are in version 1, run it again with `--enable`. The app goes on serving, and its open sockets
+close once. [What it does](../cluster-upgrades.md#the-recorded-head-ownership-format).
 
 **When finalize refuses:**
 
 | It says | Do |
 | --- | --- |
-| `live nodes are older than 0.27: ...` | Upgrade or stop each node it names, then finalize |
-| `nodes older than 0.27 are not live, but their lease was never released, nor fenced ...` | The node vanished without a clean stop. Make sure it is stopped, run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
-| `no node of this app is live, and stopped nodes name a version older than 0.27: ...` | A node left a lease of the older version. Start the app once on 0.27, then finalize. A released lease of a node that will not serve the app again: `wasmkeep cluster forget <id>`. A fenced one: finalize while a 0.27 node of the app is live |
+| `live nodes are older than 0.28: ...` | Upgrade or stop each node it names, then finalize |
+| `nodes older than 0.28 are not live, but their lease was never released, nor fenced ...` | The node vanished without a clean stop. Make sure it is stopped, run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
+| `no node of this app is live, and stopped nodes name a version older than 0.28: ...` | A node left a lease of the older version. Start the app once on 0.28, then finalize. A released lease of a node that will not serve the app again: `wasmkeep cluster forget <id>`. A fenced one: finalize while a 0.28 node of the app is live |
 | `no node of this app is live, and leases were never released, nor fenced ...` | Make sure the node is stopped, run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
 | `no node of this app is live, and objects under nodes/ do not decode: ...` | Start a node of the app and finalize, or delete the object by hand once no running node writes it |
 | `no node of this app is live or registered under this prefix ...` | Start a node of the app, then finalize |
 | `live nodes run a newer version than this ...` | Finalize with that version's `wasmkeep` |
 | After the wait: `objects under nodes/ do not decode at the listing after the write ...`, exit code 1 | Find what writes each object and stop it, then delete the object by hand. The floor stays |
-| After the wait: `nodes older than the floor 0.27 are live ...`, exit code 1 | A 0.26 node started while the floor was written. Stop it. The floor stays |
+| After the wait: `nodes older than the floor 0.28 are live ...`, exit code 1 | A 0.27 node started while the floor was written. Stop it. The floor stays |
 
 ## 2. A `cluster verify`
 

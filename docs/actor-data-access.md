@@ -97,7 +97,7 @@ generation past the head whose recorded head is exactly the head still matches;
 in version 1 such an actor is refused with `--require-owner-match` until it
 next writes.
 
-**An app that goes by its ownership records** (finalized at 0.28, with records that carry a head)
+**An app that [goes by its ownership records](protocols/hand-over.md#which-history-is-the-actors)**
 needs none of these guesses. The commands read the record before and after the listing, take the history that
 the app itself would restore, and say how certain it is. *Certified*: the record says that the
 history ends there. *Provisional*: nothing says so yet, and why
@@ -232,7 +232,7 @@ refused: a live one until it is settled, one in a run without `--accept-provisio
 The request for a live one also says which transaction was read, by its generation, number and
 checksum, and the owner looks for it in the history that it has. If it is not there, since a node
 that was lost had written it and the app went on without it, the restore is refused and nothing is
-replaced. So is a request from before the app went by its records: ask for the restore again.
+replaced.
 
 Finish upgrading every node of the app before restoring an actor.
 Just after an upgrade, or a start of the actor's node, the

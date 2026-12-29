@@ -39,8 +39,8 @@ warning: mixed plain and TLS nodes: b still plain while a use the cluster listen
   each runs, the capability words it announces of those that not every node
   does (`WORDS`, `words` in `--json`: `witness`, `place`, `load-moves`,
   `wasi3`, `traces`, `jobs`, `sealed-state`: a setting, a missing cluster listener or a
-  missing key withholds them; and `history-by-record`, which a node of an older
-  version lacks), the app it serves, its advertised and cluster addresses, and
+  missing key withholds them; and `history-by-record`, which a node withholds until it has
+  [let go of what it took](cluster-upgrades.md#the-recorded-head-ownership-format) before the app recorded heads), the app it serves, its advertised and cluster addresses, and
   whether it publishes a TLS pin. **State** is whether it takes actors:
   `serving`, or, while it is drained ([ADR 0014](adr/0014-draining-a-node-and-moving-an-actor.md)),
   `draining`, `drained` (no actors or WebSockets left) or `stuck` (actors
@@ -908,7 +908,7 @@ the bucket's time for that lease, and does not change while the command
 watches it for that long, 15 s, once for each node), the command writes it one generation
 up, naming nobody, with no witness and no recorded head, and prints the
 actor, the node and store given up and the generation whose writes they
-may have held. In an app finalized at 0.28 or later, a recorded head that the
+may have held. In an app that [goes by its ownership records](protocols/hand-over.md#which-history-is-the-actors), a recorded head that the
 bucket has stays in the record, or else the last one that the bucket had
 confirmed before those writes. The record also says which generation's writes
 were given up. If the history in the bucket is not whole, the command says so
@@ -925,7 +925,7 @@ also if it reads a moment later: run the command again.
 
 A witness that comes back after its writes were given up logs a warning a few
 seconds after its start, `… whose loss was accepted while the node was away`, for
-each actor it still has writes of. In an app finalized at 0.28 or later the
+each actor it still has writes of. In an app that goes by its ownership records the
 record keeps saying it, until another loss of the same actor is accepted. In
 any other, the node cannot tell any more once the actor was released since.
 

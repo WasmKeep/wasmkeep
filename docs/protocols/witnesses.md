@@ -38,7 +38,7 @@ unless, in this order:
 
 1. every live node of the app announces `witness`: it has a cluster listener (TLS),
    and the word is not switched off;
-2. the app records heads: `wasmkeep app format --enable`.
+2. the app records heads ([a new app does](hand-over.md#switching-it-on)).
 
 Each refusal says what to do.
 
@@ -452,7 +452,7 @@ or name one actor in place of `--node`, or beside it: then only if it waits for 
 is free. It writes it one generation up, naming nobody, with no pointer and no recorded
 head. The writes that only the witness had are given up. This cannot be undone.
 
-In an app finalized at 0.28 or later, the head and its `set-at` stay if the bucket has
+In an app that [goes by its ownership records](hand-over.md#which-history-is-the-actors), the head and its `set-at` stay if the bucket has
 that head ([ADR 0068](../adr/0068-which-history-is-an-actors.md)). One that only the
 witness had goes: no restore would ever reach it. The record names in its line `in-bucket`
 the last head that the bucket had confirmed to that hold, and this one takes its place,

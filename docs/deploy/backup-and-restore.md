@@ -153,13 +153,13 @@ has one: the minor version below which no node may serve it. Such a run is
 backup format 2 (with `--all`, as soon as one app of the run has a floor), and
 one in which no app has a floor is format 1. An unreadable floor record fails
 the backup. The recorded-head setting
-(`formats/<tenant>/<app>/recorded-head`) is not carried: after a restore into
-another prefix, run `wasmkeep app format --enable` again there.
+(`formats/<tenant>/<app>/recorded-head`) is not carried: the restore makes it where the app's upgrade floor is
+at this version. Below that, finalize the app and [switch it](../cluster-upgrades.md#the-recorded-head-ownership-format).
 
 A run with an [encrypted app](#an-app-that-is-encrypted-in-the-bucket) uses
 format 3. `backup create` reports when a run raises the archive's format.
 An in-place restore can do this too. Its undo run backs up the target and
-becomes the archive's latest run. [Upgrade backup hosts before finalizing](../cluster-upgrades.md#from-026-to-027).
+becomes the archive's latest run. [Upgrade backup hosts before finalizing](../cluster-upgrades.md#from-027-to-028).
 
 A run in which an app [goes by its ownership records](#how-certain-a-backed-up-actor-is) uses
 format 4. The same holds for it.
@@ -287,8 +287,8 @@ permit later creates. The stopped-cluster copy and drill below remain available.
 
 A node that dies can leave an upload on its way, which lands later. No node takes such an
 object once the actor's ownership record names another end of its history. `backup create`
-reads that record too, in an app that is finalized at 0.28, whose records carry a head and
-whose nodes all say that they go by it. Each actor in the run is then one of two:
+reads that record too, in an app that
+[goes by its records](../protocols/hand-over.md#which-history-is-the-actors). Each actor in the run is then one of two:
 
 - **Certified:** the record says that the actor's history ends where the copy does. In a
   `peer-held` class it can still lack writes that only the witness has, as said above
@@ -298,8 +298,9 @@ whose nodes all say that they go by it. Each actor in the run is then one of two
 
 An actor is provisional while a node is waking it, for a moment. It stays so for longer
 when its last node died, and the one that took it over has only answered reads since: until
-the actor's next write, or its next sleep after a wake. So is every actor of an app that was
-finalized at 0.28 a short time ago, until it was called once. Credentials that may not read
+the actor's next write, or its next sleep after a wake. So are the sleeping actors of an app
+that was switched a short time ago. A node of the app goes over all of these every half hour, up to 500 actors at a
+time. Credentials that may not read
 `owners/` still make a run; all its actors are provisional. So are all actors of such an app in
 a run made by an older `wasmkeep` that does not read these records: it copies what the bucket
 lists, and does not say whether that is what the app has. If `create` cannot tell whether the app goes by its ownership
@@ -707,16 +708,11 @@ command waits only for writes an old holder of the app may still land (the
 quiet wait, below). It rebuilds generation floors and the alarm index, then
 installs versions and current pointers, and removes `restoring` last.
 
-**In an app that goes by its ownership records** (finalized at 0.28, with
-[records that carry a head](../cluster-upgrades.md#the-recorded-head-ownership-format)), the restore writes the record of each
+**In an app that goes by its ownership records**, the restore writes the record of each
 actor too, before it removes `restoring`: nobody holds the actor, and its history ends where the
 backup does. What an old node of the app had on its way is then left out if it lands, and a
 backup made right after the restore is certified. **[Idle expiry](../cluster-operations.md#idle-expiry) counts from the restore:** an
-actor that nobody calls afterwards is deleted once its class's limit has passed since. Without
-a record it stayed until it was called once. An app that an older version restored
-has no such records. Its actors are certified all the same until a node takes them, because no node has
-read them since the restore: nobody was told anything that a backup could contradict.
-
+actor that nobody calls afterwards is deleted once its class's limit has passed since.
 ### An archive in another account, region or endpoint
 
 `--from-env FILE` opens the archive with the settings in `FILE`,

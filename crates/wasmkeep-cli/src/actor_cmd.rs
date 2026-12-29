@@ -31,8 +31,8 @@ pub(super) enum ActorCommand {
     /// actor whose takeover waits because the node that may hold its last
     /// acknowledged writes is gone, write its ownership record one
     /// generation up, naming nobody, with no witness, no tail and no
-    /// recorded head (one that the bucket has stays, once the app is
-    /// finalized at 0.28). Its next event serves what the bucket holds. With
+    /// recorded head (one that the bucket has stays, in an app that goes by
+    /// its ownership records). Its next event serves what the bucket holds. With
     /// `--node`, every actor of the app whose record names that node's
     /// store. Cannot be undone: writes acknowledged on that node and not in
     /// the bucket are lost.
