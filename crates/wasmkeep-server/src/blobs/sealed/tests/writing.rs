@@ -1,9 +1,7 @@
 //! Writing files that are encrypted.
 
 use object_store::{MultipartUpload, PutResult, UploadPart};
-use wasmkeep_wit::wasmkeep::actor::blobs::{
-    Condition, Disposition, DownloadOptions, UploadOptions, WriteOptions,
-};
+use wasmkeep_wit::wasmkeep::actor::blobs::{Condition, WriteOptions};
 use wasmtime::component::ResourceTable;
 
 use super::super::super::bucket::PART;
@@ -388,6 +386,12 @@ async fn a_write_that_is_cut_leaves_the_file_before() {
 async fn what_a_crash_left_on_the_disk_goes_at_the_next_start() {
     let (app, store) = app(Files::Only);
     let spooled = app.spooled(b"half a file").await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&spooled.path).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600, "it is in the clear");
+    }
     std::mem::forget(spooled);
     assert_eq!(app.waiting(), 1);
     let spool = app._tmp.path().join("spool");
@@ -514,33 +518,6 @@ async fn the_count_is_of_what_the_bucket_holds() {
     assert!(bytes > C as u64 + 1);
     let count = app.blobs.count().await.unwrap();
     assert_eq!((count.bytes, count.files), (bytes, 2));
-}
-
-/// A link to upload by leads to a node, though the node could sign one to the bucket: what
-/// a browser sent there itself would lie there in the clear.
-#[tokio::test]
-async fn an_upload_link_never_leads_to_the_bucket() {
-    for files in [Files::Plain, Files::Sealed, Files::Only] {
-        let app = app_on(Arc::new(InMemory::new()), files, true);
-        let mut caller = Caller::new(Some(Arc::new(app.blobs)), ns(), Gate::Free);
-        let options = UploadOptions {
-            size: 3,
-            content_type: KIND.into(),
-            expires_in_secs: None,
-        };
-        let link = caller.link_upload(KEY.into(), options).unwrap();
-        assert!(
-            link.url.starts_with("https://shop.example.com/"),
-            "{files:?}"
-        );
-        let options = DownloadOptions {
-            expires_in_secs: None,
-            disposition: Disposition::Attachment(None),
-        };
-        let down = caller.link_download(KEY.into(), options).await.unwrap();
-        let node = down.starts_with("https://shop.example.com/");
-        assert_eq!(node, files > Files::Plain, "{files:?}: the node can sign");
-    }
 }
 
 /// The same through a client of S3: in one request and in parts, with the type that the

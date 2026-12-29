@@ -137,8 +137,13 @@ async fn a_node_of_a_cluster_goes_on() {
     let a = node_of(data.path(), &store, false).await;
     assert_eq!(writes(&a, 1).await, "1");
     ended(a, data.path()).await;
+    // What an app that is not served here any more left of its files goes with the start.
+    let moved = data.path().join("state/acme/moved/.blob-spool");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::write(moved.join("half"), "a plain file").unwrap();
     let a = node_of(data.path(), &store, false).await;
     assert_eq!(writes(&a, 1).await, "2");
+    assert!(moved.exists() && !moved.join("half").exists());
     ended(a, data.path()).await;
     as_before_0_19(data.path());
     let a = node_of(data.path(), &store, false).await;

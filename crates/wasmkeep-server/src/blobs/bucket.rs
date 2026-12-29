@@ -486,14 +486,14 @@ impl Bucket {
         }
         let path = self.path(ns, key)?;
         // Its salt first: it takes a while, and nothing has to be given up if that fails.
-        let (sealer, stored) = match self.seal(ns, key).await? {
+        let file = std::fs::File::open(&spooled.path).map_err(unavailable)?;
+        let (parts, stored) = match self.seal(ns, key).await? {
             Some(seal) => {
-                let sealer = seal.begin(&spooled, write, self.largest_object());
-                (Some(sealer.await?), writing::stored(write))
+                let begun = seal.begin(file, spooled.size, write, self.largest_object());
+                (begun.await?, writing::stored(write))
             }
-            None => (None, write.clone()),
+            None => (writing::Parts::plain(file, spooled.size), write.clone()),
         };
-        let parts = writing::Parts::new(&spooled, sealer)?;
         let mut upload = self.upload(&path, parts, &stored, gate).await?;
         // Looked at last: a write that comes between this and the completion is seen.
         let ready = async {

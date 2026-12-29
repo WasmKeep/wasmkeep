@@ -128,6 +128,7 @@ impl ActorService {
         crate::local_layout::mark(&config.storage.data_dir)?;
         // Databases of the layout before 0.4.0: not passed by.
         crate::local_layout::refuse_old(&config.storage.data_dir, &root)?;
+        crate::blobs::clear_left_spools(&config.storage.data_dir);
         crate::data_home::mark(
             &app_dir,
             match &config.cluster {
@@ -431,7 +432,7 @@ impl ActorService {
                     root.prefix(),
                     &root.bucket(),
                     &config.blob_epoch,
-                    local_app_dir.join(".blob-spool"),
+                    local_app_dir.join(crate::blobs::SPOOL),
                     config.max_blob_bytes,
                 ),
                 None => crate::blobs::Blobs::on_disk(

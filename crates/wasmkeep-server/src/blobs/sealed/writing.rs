@@ -5,7 +5,7 @@
 //! asks once for the data key, and an error there refuses the write: it is never stored in
 //! the clear instead.
 
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,7 +14,6 @@ use wasmkeep_wit::wasmkeep::actor::blobs::BlobError;
 
 use super::super::bucket::{Bucket, PART};
 use super::super::keys::DEFAULT_CONTENT_TYPE;
-use super::super::streams::Spooled;
 use super::super::{Namespace, Write, unavailable};
 use super::{NoKey, SealedError, StateRoot};
 use crate::sealed::file::{CHUNK, Salting, Sealer, largest_in, seal_file};
@@ -105,14 +104,15 @@ impl Seal {
         object.map(Bytes::from).map_err(not_sealed)
     }
 
-    /// Reads the spooled file for its salt. Nothing was sent to the bucket before.
+    /// Reads the spooled `file` of `size` bytes for its salt, and gives the parts of its object.
+    /// Nothing was sent to the bucket before.
     pub(in super::super) async fn begin(
         self,
-        spooled: &Spooled,
+        file: std::fs::File,
+        size: u64,
         write: &Write,
         most: u64,
-    ) -> Result<Sealer, BlobError> {
-        let (path, size) = (spooled.path.clone(), spooled.size);
+    ) -> Result<Parts, BlobError> {
         let kind = write.content_type.clone();
         let largest = largest_in(&kind, most);
         if size > largest {
@@ -125,7 +125,7 @@ impl Seal {
         let cut = Cut(Arc::new(AtomicBool::new(false)));
         let was_cut = Arc::clone(&cut.0);
         let read = move || {
-            let mut file = std::fs::File::open(path).map_err(unavailable)?;
+            let mut file = file;
             let mut salting =
                 Salting::new(&self.key, self.name, &kind, size).map_err(not_sealed)?;
             let (mut left, mut buffer) = (size, vec![0; READ]);
@@ -138,13 +138,22 @@ impl Seal {
                 salting.read(piece);
                 left -= piece.len() as u64;
             }
-            salting.finish().map_err(not_sealed)
+            let sealer = salting.finish().map_err(not_sealed)?;
+            file.rewind().map_err(unavailable)?;
+            Ok(Parts {
+                file,
+                left: size,
+                sealing: Some(Sealing {
+                    object: sealer.header().to_vec(),
+                    sealer,
+                }),
+            })
         };
-        let sealer = tokio::task::spawn_blocking(read)
+        let parts = tokio::task::spawn_blocking(read)
             .await
             .map_err(unavailable)?;
         drop(cut);
-        sealer
+        parts
     }
 }
 
@@ -172,18 +181,13 @@ struct Sealing {
 }
 
 impl Parts {
-    pub(in super::super) fn new(
-        spooled: &Spooled,
-        sealer: Option<Sealer>,
-    ) -> Result<Self, BlobError> {
-        Ok(Self {
-            file: std::fs::File::open(&spooled.path).map_err(unavailable)?,
-            left: spooled.size,
-            sealing: sealer.map(|sealer| Sealing {
-                object: sealer.header().to_vec(),
-                sealer,
-            }),
-        })
+    /// Those of a `file` of `size` bytes that is stored in the clear.
+    pub(in super::super) fn plain(file: std::fs::File, size: u64) -> Self {
+        Self {
+            file,
+            left: size,
+            sealing: None,
+        }
     }
 
     /// The next part; `None`: there was one before that is the last. A file that is not the

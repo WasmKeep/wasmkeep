@@ -86,6 +86,28 @@ pub async fn hold_soon(data_dir: &Path, tenant: &str, app: &str) -> io::Result<b
     }
 }
 
+/// Does `work` while nobody has the lock of the app whose folder is `tenant/app` under the
+/// data directory's `state`, as they are spelled there. Not if this process or another serves
+/// the app, nor where the file system has no locks: then nothing tells.
+pub(crate) fn while_free(
+    data_dir: &Path,
+    tenant: &std::ffi::OsStr,
+    app: &std::ffi::OsStr,
+    work: impl FnOnce(),
+) {
+    let at = data_dir.join(FOLDER).join(tenant).join(app);
+    // Kept to the end: nobody in this process begins to serve it meanwhile.
+    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    if held.contains_key(&at) {
+        return;
+    }
+    if let Ok(file) = open(&at)
+        && file.try_lock().is_ok()
+    {
+        work();
+    }
+}
+
 fn open(at: &Path) -> io::Result<File> {
     if let Some(dir) = at.parent() {
         std::fs::create_dir_all(dir)?;
@@ -129,6 +151,40 @@ mod tests {
                 .try_lock()
                 .is_err()
         );
+    }
+
+    /// What other apps left in their spools goes, the plain files of one that moved away after
+    /// a crash too: not that of an app which is served now, by this process or another one, and
+    /// nothing else of any. The folder itself stays, since it tells whose data lies there.
+    #[test]
+    fn what_other_apps_left_in_their_spools_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = |app: &str| dir.path().join("state/t").join(app).join(".blob-spool");
+        for app in ["gone", "here", "there"] {
+            std::fs::create_dir_all(spool(app)).unwrap();
+            std::fs::write(spool(app).join("half"), "a file").unwrap();
+            std::fs::write(spool(app).with_file_name("other"), "stays").unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("state/t/none")).unwrap();
+        std::fs::write(dir.path().join("state/stray"), "").unwrap();
+        assert!(hold(dir.path(), "t", "here").unwrap());
+        let there = open(&path(dir.path(), "t", "there")).unwrap();
+        there.try_lock().unwrap();
+        crate::blobs::clear_left_spools(dir.path());
+        for (app, left) in [("gone", 0), ("here", 1), ("there", 1)] {
+            assert_eq!(
+                std::fs::read_dir(spool(app)).unwrap().count(),
+                left,
+                "{app}"
+            );
+            assert!(spool(app).with_file_name("other").exists());
+        }
+        // It keeps nobody from serving the app.
+        assert!(hold(dir.path(), "t", "gone").unwrap());
+        // That process ended.
+        drop(there);
+        crate::blobs::clear_left_spools(dir.path());
+        assert_eq!(std::fs::read_dir(spool("there")).unwrap().count(), 0);
     }
 
     /// Without a lock nothing tells, and the start goes on.
