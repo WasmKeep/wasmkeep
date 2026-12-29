@@ -168,13 +168,59 @@ pub(super) async fn read(
             folder = folder.join(day.as_str());
         }
     }
+    let current = (first..after).contains(&at.date_naive());
+    let (mut apps, mut warnings) = collect(store, base, folder, first..after, usize::MAX).await?;
+    if args.bucket.is_some() {
+        match live(store, prefix, now()).await {
+            Ok(nodes) => {
+                for node in nodes {
+                    include_node(&mut apps, &mut warnings, &node, current);
+                }
+            }
+            Err(_) => warnings.push("Cannot read live nodes. Older nodes may be missing".into()),
+        }
+    }
+    for (name, app) in &mut apps {
+        app.warnings(name, until, current, &mut warnings);
+    }
+    if apps.is_empty() {
+        warnings.push(format!("No saved usage for {period} UTC"));
+    }
+    Ok(render(args, &period, &apps, &warnings))
+}
+
+fn include_node(
+    apps: &mut BTreeMap<String, App>,
+    warnings: &mut Vec<String>,
+    node: &membership::NodeInfo,
+    current: bool,
+) {
+    if old(node) {
+        warnings.push(format!(
+            "Live node {} reports {}. Releases before 0.25 write no usage",
+            node.id, node.version
+        ));
+    }
+    // Today's membership cannot establish who served a past period.
+    if current && let Some(app) = apps.get_mut(&node.app) {
+        app.nodes.entry(node.id.clone()).or_default();
+    }
+}
+
+async fn collect(
+    store: &Store,
+    base: Key,
+    folder: Key,
+    days: std::ops::Range<NaiveDate>,
+    limit: usize,
+) -> anyhow::Result<(BTreeMap<String, App>, Vec<String>)> {
     let mut apps = BTreeMap::<String, App>::new();
     let mut warnings = Vec::new();
     let load = async |key: Key| {
         let Some(e) = entry(&base, &key) else {
             return Err(format!("Unrecognised usage key {key} was not counted"));
         };
-        if !(first..after).contains(&e.day) {
+        if !days.contains(&e.day) {
             return Ok(None);
         }
         let record = crate::status::metadata(store, &key)
@@ -185,7 +231,11 @@ pub(super) async fn read(
     };
     let mut reads = store
         .list(Some(&folder))
-        .map(|listed| async { Ok::<_, object_store::Error>(load(listed?.location).await) })
+        .enumerate()
+        .map(|(i, item)| async move {
+            ensure!(i < limit, "Incomplete usage list. Too many objects.");
+            Ok::<_, anyhow::Error>(load(item?.location).await)
+        })
         .buffered(16);
     while let Some(result) = reads.try_next().await? {
         let (e, record) = match result {
@@ -203,39 +253,46 @@ pub(super) async fn read(
         app.nodes.entry(e.node).or_default().push(record);
     }
     warnings.sort_unstable();
-    if args.bucket.is_some() {
-        match live(store, prefix, now()).await {
-            Ok(nodes) => {
-                for node in nodes {
-                    if old(&node) {
-                        warnings.push(format!(
-                            "Live node {} reports {}. Releases before 0.25 write no usage",
-                            node.id, node.version
-                        ));
-                    }
-                    // Today's membership cannot establish who served a past period.
-                    if (first..after).contains(&at.date_naive())
-                        && let Some(app) = apps.get_mut(&node.app)
-                    {
-                        app.nodes.entry(node.id).or_default();
-                    }
-                }
+    Ok((apps, warnings))
+}
+
+/// Use the same counters and gap checks with the already bounded membership.
+pub(crate) async fn today(
+    store: &Store,
+    prefix: &str,
+    name: &str,
+    nodes: &[crate::status::Node],
+    at: DateTime<Utc>,
+) -> anyhow::Result<serde_json::Value> {
+    let (tenant, app) = name.split_once('/').context("invalid app")?;
+    let day = at.date_naive();
+    let base = root(prefix);
+    let folder = base.clone().join(tenant).join(app).join(day.to_string());
+    let (mut apps, mut warnings) = collect(
+        store,
+        base,
+        folder,
+        day..day.succ_opt().context("invalid date")?,
+        256,
+    )
+    .await?;
+    let skipped = !warnings.is_empty();
+    for node in nodes.iter().filter(|n| n.live && n.info.app == name) {
+        include_node(&mut apps, &mut warnings, &node.info, true);
+    }
+    let mut result = json!({});
+    if let Some(app) = apps.get_mut(name) {
+        app.warnings(name, at.timestamp(), true, &mut warnings);
+        for (field, total) in FIELDS.into_iter().zip(app.totals) {
+            if matches!(field, "requests" | "sql_ns") {
+                result[field] = json!(total.to_string());
             }
-            Err(_) => warnings.push("Cannot read live nodes. Older nodes may be missing".into()),
         }
     }
-    for (name, app) in &mut apps {
-        app.warnings(
-            name,
-            until,
-            (first..after).contains(&at.date_naive()),
-            &mut warnings,
-        );
-    }
-    if apps.is_empty() {
-        warnings.push(format!("No saved usage for {period} UTC"));
-    }
-    Ok(render(args, &period, &apps, &warnings))
+    result["warnings"] = json!(warnings);
+    result["partial"] = json!(skipped);
+    result["day"] = json!(day.to_string());
+    Ok(result)
 }
 
 fn render(args: &Args, period: &str, apps: &BTreeMap<String, App>, warnings: &[String]) -> String {

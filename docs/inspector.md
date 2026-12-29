@@ -10,14 +10,55 @@ browser's address bar. The printed address alone does not authenticate.
 `--bind ::1` selects IPv6 loopback. Every other address except `127.0.0.1`
 is refused. Stop the command with Ctrl-C.
 
-The embedded page shows the cluster's nodes, processes and apps, deployed
-classes and classes with retained history, actors in pages of 50, and a
-selected actor's head, retained ancestry and recent history objects. Actor
-names are shown in their encoded bucket form. Classes and actors use a
-lexical cursor; concurrent bucket changes can affect later pages. Listings stop with an explicit error above 10,000 objects, including
-objects scanned to discover classes and apps. Metadata bodies (current,
-manifest and heartbeat) are capped at 4 MiB before buffering.
-There is no CDN, framework, node endpoint or new listener on nodes.
+## Read the first page
+
+Use credentials with LIST and GET only. The page reads the bucket every
+five seconds while visible. It skips a turn if a read is still running.
+A failed read leaves the last values on screen with their age. A warning
+names a partial read and gives the age of any values kept from before.
+
+Read the warnings first. They include the checks from
+[`cluster status`](cluster-operations.md). A card groups the nodes that
+name the same process. A node with no process name gets its own card.
+The age is the time since the last heartbeat. A silent node's old load
+and drain state are unknown. The clock offset is relative to the bucket.
+The certificate date is for HTTPS. TLS describes the cluster listener.
+
+A live heartbeat alone cannot prove readiness. Check
+`GET /_wasmkeep/ready` on each node before maintenance.
+The page never contacts a node. It cannot tell which version of the app
+each node loaded.
+
+The selected app comes first. The deploy time comes from the bucket's
+listing of `current`. The operator and previous version need a recorded
+switch with the same version and sequence. Operators declare their names.
+The page shows up to ten [changes](deploy/changes.md) per app and ten
+for the cluster. It looks back 13 months and reads up to 30 app records
+to find the switch. Each intent and outcome is limited to 64 KiB.
+An unanswered intent has an unknown outcome. The record can have gaps.
+
+[Usage](monitoring.md#saved-app-usage) is saved in samples. The page
+reads up to 256 records per app for the current UTC day. A missing
+sample can hide work. The page shows the same coverage warnings as
+`app usage`. Give the reader access to `usage/`, `changes/` and
+`formats/` for these details and the encryption settings.
+
+Job times and results come from the saved scheduler history under
+`state/`. The reader uses the same private local copy as SQL below,
+with a replay limit of 16 MiB per job. It checks the app, deploy
+sequence and job definition. A missing or different copy leaves the
+result unknown. For encrypted jobs, supply the key for the selected
+app with `--secrets-key FILE`. Refreshes can incur bucket read charges.
+
+## Classes and actors
+
+Open **Classes and actors** for the selected app. It lists deployed
+classes and classes with retained history. Choose an actor to read its
+head, retained ancestry and recent history objects. Names use their
+encoded bucket form. Pages hold 50 names in lexical order. Concurrent
+changes can affect later pages. Discovery stops above 10,000 objects
+per listing. The reader caps current, manifest and heartbeat bodies
+at 4 MiB. The page loads no outside resources.
 
 ## Read-only SQL
 

@@ -14,7 +14,7 @@ use wasmkeep_server::operator::{Recorder, Step, Target};
 use wasmkeep_server::secret_store::SecretStoreError;
 
 mod read;
-pub use read::{Args, run};
+pub use read::{Args, recent, run};
 
 const HEADER: &str = "wasmkeep-change 1";
 const CLUSTER: &str = "_cluster";

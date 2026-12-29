@@ -62,6 +62,11 @@ use crate::actor_groups::group_listing;
 use crate::waiting::{self, Heard, Waiting};
 
 type Store = Arc<dyn ObjectStore>;
+
+/// Refuse mutations before they reach the inspector's bucket.
+pub fn read_only(store: Store) -> Store {
+    store::ReadOnly::wrap(store).0
+}
 type Objects = BTreeMap<String, ObjectMeta>;
 
 /// Actors, records and entries checked at once.
