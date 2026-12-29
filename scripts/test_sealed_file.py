@@ -5,12 +5,16 @@ and the key derivation are those written in test_sealed_object.py from their
 standards. The contents are given by a rule, or the known files would be
 megabytes of text.
 """
+import sys
+import os
 import hashlib
 import hmac
 from pathlib import Path
 import unittest
 
-import test_sealed_object as primitives
+# CI runs it isolated (`-I`), without the folder of the script.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_sealed_object as primitives  # noqa: E402
 
 KNOWN = Path(__file__).resolve().parent.parent / 'crates/wasmkeep-server/src/sealed_known_files.txt'
 CHUNK = 65536
