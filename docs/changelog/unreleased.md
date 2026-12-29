@@ -71,6 +71,108 @@
 
 ### Fixed
 
+- **Security: a header `x_wasmkeep_caller`, with `_` for `-`, reached an actor and the front** on
+  `--listen`, in a process of one app, since 0.1.0. The node removed only `x-wasmkeep-…`. Some
+  libraries read both spellings as one, so a client behind a proxy that lets such headers
+  through could pass for another actor to a guest that uses one. Both spellings are removed now,
+  on every port, and from what a guest sends with `actors.call` (but the SDKs' five names, as
+  they are spelled). The SDKs of WasmKeep read the exact name and were not concerned.
+
+- **A database actor took `COMMIT` after a byte order mark for an ordinary statement.** The handler of
+  `wasmkeep_sdk::db` refuses `BEGIN`, `COMMIT`, `ROLLBACK` and the like, since each request is one
+  transaction. SQLite reads a byte order mark (U+FEFF) as a space, the check did not: such a statement
+  ran, ended the request's transaction, and what came before it in the batch was kept while the rest ran
+  each on its own. A read request could keep a write that way. The check now reads the mark as SQLite
+  does, in requests and in migrations.
+
+- **The MySQL example gave a customer the order number of somebody else** if both sent the same `Idempotency-Key`.
+  It compares the key, the customer and the item now, and answers 409 if one differs; so does the SQLite example. The
+  NATS example answers 409 for a key that the stream knows, as the stream cannot say what was sent under it. **If you
+  copied one of them, copy the change** ([MySQL](../connect-mysql.md)).
+
+- **`backup prune` with the wrong prefix could delete another app's backups.** Of a `--from` that holds
+  no archive, it took the folder `data/` for one and removed everything in it that was older than a day.
+  It now removes nothing unless it finds an archive there, and refuses one with
+  something else in `data/` or `runs/` ([details](../deploy/backup-and-restore.md#prune-an-online-archive)).
+  0.25 and older do this: check the prefix before you prune with one.
+
+- `backup prune` took any folder under `runs/` of an archive for a backup that did not end, and removed
+  it, so **what somebody else had put there was lost**. It now removes a run only if its `started` or
+  `complete` names it, as a backup writes them, and says what it leaves alone. A name that no backup
+  writes stops it, and nothing is removed.
+
+- A backup of an app with **encrypted files** was made, and verified, without the data key of a file if
+  the bucket had lost that key and no actor needed it. No backup is made now: the error names the key
+  and the file. `backup verify` refuses such a backup
+  ([details](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket)).
+
+- A backup of an **encrypted app whose data keys could not be read** was made without them if the app
+  had encrypted files and no actors, so its files could not be opened. No backup is made now.
+  Give the credentials that read `formats/<tenant>/<app>/state-keys/`.
+
+- **`wasmkeep secrets set`, `unset`, `reset` and `rotate-key` tell the age of what they delete by
+  the bucket's clock,** and no more by the clock of the machine they run on. With a clock an hour
+  ahead, the tidy-up at the end of one command could delete the set that a second command had just
+  written and not yet made current, and `secrets/current` then named nothing: the app's nodes
+  stopped it after 30 s, until the next `secrets set` or `reset`. `rotate-key --finish` could
+  likewise delete the set before the current one, or one above it, too early. Each of these
+  commands now writes and removes one small object under `probe/clock/`.
+
+- **An app whose state was encrypted, deleted and created again under the same name, still
+  opened the old app's state** if somebody with write access to the bucket had kept a copy and put
+  it back. Our record of the encryption said that it does not. `deploy --recreate` now gives such an
+  app a new data key and takes nothing under an older one. For that it needs the
+  secrets key: `wasmkeep deploy --recreate --secrets-key FILE`. Without it, it refuses and
+  changes nothing. Use the command of 0.26 for it: an older one still creates the app without a
+  new data key. Did you do this with 0.22 to 0.25?
+  [Two commands close it](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again).
+
+- A node whose **clock was set back** while the bucket did not answer kept its actors for
+  longer than its lease allowed, and another node could take them meanwhile. Its lease now
+  also ends by a clock that nobody can set.
+
+- **An alarm of a `peer-held` class could stay undelivered after an accepted loss.** An alarm that came due
+  just as an event moved or cleared it had its old index entry removed while that event was on the witness
+  alone. If owner and witness were then both lost and the loss accepted, the state that came back still had
+  the old alarm, and nothing listed it. The entry now stays until the bucket has the event.
+
+- **Queues could lose or repeat work after a crash.** A push queue answered a send before its alarm was kept, so if the
+  node died just then the message waited until the next send. A lease could be forgotten after it was handed out, and an old or
+  settled one could still remove a message. Each of these is one durable write now, so a lease costs one too
+  ([details](../kv-and-queues.md)). Queues that are there already need nothing. **Build your app again with the new SDK.**
+
+- **A write to KV or a queue that may have been made was called refused** when the storage failed after it, or the answer
+  could not be read. All SDKs now say that the call failed, which means "it may have happened".
+
+- **Redis Cluster:** a write that was sent on to another node could run after a later write to the same slot, and
+  win. Such a command now answers `TRYAGAIN` instead.
+
+- **PostgreSQL, MySQL and Redis Sentinel:** work could still go to a server that was no longer the primary, after a
+  failed batch or during a change of primary. The change is now seen before anything is sent.
+
+- A **stalled clean-up of a connection** could turn a confirmed commit, or another complete answer, into a timeout.
+  The answer now stands.
+
+- **`actor export --require-owner-match` and `actor read` with it accepted a write that no client was
+  told of.** A segment whose upload got no answer, given up by its owner and landed afterwards, was
+  exported if the ownership record was still at its generation. The record says where the acknowledged
+  writes ended, and the export is now refused if the newest segment is not there.
+
+- **A page of a room that had no message yet could stop receiving for good.** A page that was away for
+  longer than the room keeps epochs (65 wake-ups, about an hour in a quiet room) was told a reset at
+  position 0, took the position before it, and had every later request refused with `400`: it joined
+  again for ever and showed nothing that was published afterwards, until it was reloaded. The room now
+  names the position after its head when it has no message, which keeps a page of an older
+  `@wasmkeep/sdk` right too. The room handler of every SDK reads the `n=-1` of a page that is in that
+  state as a position before all others, and the reset it is answered puts the page right without a
+  reload. The browser client stands at the head after a reset, with a room of an older release too, and
+  reads a kept position below 0 as 0. Deploy the app's rooms and front; pages need nothing.
+
+- **[Channels](../concepts.md#channels-several-actors-over-one-socket):** a message could arrive before its channel was open; a message sent while the actor
+  moved could end the subscription for good; credit could stay unsent; and the notice before a node stops could be
+  shorter than announced. A message over 1 MiB is now refused to the actor that sends it, and the other channels of
+  the socket stay open.
+
 - **A KV client's read cache could be older than its limit:** the time that a call took did not count. It counts
   from before the call now, in every SDK.
 
@@ -88,15 +190,6 @@
 - **Two runs of `install.sh` at once** could each install what the other had downloaded. Each has its own file now, and
   one at a time puts it in place.
 
-- **Redis Cluster:** a write that was sent on to another node could run after a later write to the same slot, and
-  win. Such a command now answers `TRYAGAIN` instead.
-
-- **PostgreSQL, MySQL and Redis Sentinel:** work could still go to a server that was no longer the primary, after a
-  failed batch or during a change of primary. The change is now seen before anything is sent.
-
-- A **stalled clean-up of a connection** could turn a confirmed commit, or another complete answer, into a timeout.
-  The answer now stands.
-
 - Calls to databases, message servers and actors that had **run out of time while they waited** could still be sent.
   The time limit is checked again just before; for a PostgreSQL transaction it includes the wait for a connection.
 
@@ -105,11 +198,6 @@
 
 - The NATS guide and SDKs called a request without responders **safe to send again**. That holds only if your
   services never answer a bare 503 themselves ([details](../connect-nats.md)).
-
-- **[Channels](../concepts.md#channels-several-actors-over-one-socket):** a message could arrive before its channel was open; a message sent while the actor
-  moved could end the subscription for good; credit could stay unsent; and the notice before a node stops could be
-  shorter than announced. A message over 1 MiB is now refused to the actor that sends it, and the other channels of
-  the socket stay open.
 
 - Two channel paths with a rate limit on the same header made its value count as sent twice, and the socket was
   refused.
@@ -121,10 +209,6 @@
   connection.
 
 - A call in a batch that was given up kept its part of the size limit, so another call could fail as too large.
-- **`actor export --require-owner-match` and `actor read` with it accepted a write that no client was
-  told of.** A segment whose upload got no answer, given up by its owner and landed afterwards, was
-  exported if the ownership record was still at its generation. The record says where the acknowledged
-  writes ended, and the export is now refused if the newest segment is not there.
 
 - A node that withdrew `witness` could be overlooked for 10 s more. Of two readings at once, the
   slower one could replace the newer answer with its older one, and an answer counted from its
@@ -132,22 +216,6 @@
 
 - The sweep of a deleted actor's files could take a `peer-held` actor for not deleted while its
   witness alone had the write that says so. It now waits for the bucket to have it.
-- **A page of a room that had no message yet could stop receiving for good.** A page that was away for
-  longer than the room keeps epochs (65 wake-ups, about an hour in a quiet room) was told a reset at
-  position 0, took the position before it, and had every later request refused with `400`: it joined
-  again for ever and showed nothing that was published afterwards, until it was reloaded. The room now
-  names the position after its head when it has no message, which keeps a page of an older
-  `@wasmkeep/sdk` right too. The room handler of every SDK reads the `n=-1` of a page that is in that
-  state as a position before all others, and the reset it is answered puts the page right without a
-  reload. The browser client stands at the head after a reset, with a room of an older release too, and
-  reads a kept position below 0 as 0. Deploy the app's rooms and front; pages need nothing.
-
-- **A database actor took `COMMIT` after a byte order mark for an ordinary statement.** The handler of
-  `wasmkeep_sdk::db` refuses `BEGIN`, `COMMIT`, `ROLLBACK` and the like, since each request is one
-  transaction. SQLite reads a byte order mark (U+FEFF) as a space, the check did not: such a statement
-  ran, ended the request's transaction, and what came before it in the batch was kept while the rest ran
-  each on its own. A read request could keep a write that way. The check now reads the mark as SQLite
-  does, in requests and in migrations.
 
 - **A message could reach a page up to 45 s late on a room edge that had just started.** A page that
   joined before the edge had its first push read the head over HTTP. A message published between that
@@ -167,18 +235,6 @@
   nothing: the next request reads what is applied. `db::migrate` in an actor's own `on_init` says the
   same.
 
-- **An alarm of a `peer-held` class could stay undelivered after an accepted loss.** An alarm that came due
-  just as an event moved or cleared it had its old index entry removed while that event was on the witness
-  alone. If owner and witness were then both lost and the loss accepted, the state that came back still had
-  the old alarm, and nothing listed it. The entry now stays until the bucket has the event.
-
-- **Security: a header `x_wasmkeep_caller`, with `_` for `-`, reached an actor and the front** on
-  `--listen`, in a process of one app, since 0.1.0. The node removed only `x-wasmkeep-…`. Some
-  libraries read both spellings as one, so a client behind a proxy that lets such headers
-  through could pass for another actor to a guest that uses one. Both spellings are removed now,
-  on every port, and from what a guest sends with `actors.call` (but the SDKs' five names, as
-  they are spelled). The SDKs of WasmKeep read the exact name and were not concerned.
-
 - **A link to a file of an app whose files are encrypted is signed under the secrets key.** Links
   to a node were signed under a key from `cluster/secret` alone, which lies in the bucket: with it,
   whoever can read the bucket and reach a node could have made a link, and had the node open any
@@ -187,36 +243,8 @@
   is written down. `webhook.verify` is named in the security model as host work that no budget
   counts.
 
-- **`backup prune` with the wrong prefix could delete another app's backups.** Of a `--from` that holds
-  no archive, it took the folder `data/` for one and removed everything in it that was older than a day.
-  It now removes nothing unless it finds an archive there, and refuses one with
-  something else in `data/` or `runs/` ([details](../deploy/backup-and-restore.md#prune-an-online-archive)).
-  0.25 and older do this: check the prefix before you prune with one.
-
-- `backup prune` took any folder under `runs/` of an archive for a backup that did not end, and removed
-  it, so **what somebody else had put there was lost**. It now removes a run only if its `started` or
-  `complete` names it, as a backup writes them, and says what it leaves alone. A name that no backup
-  writes stops it, and nothing is removed.
-
-- A backup of an app with **encrypted files** was made, and verified, without the data key of a file if
-  the bucket had lost that key and no actor needed it. No backup is made now: the error names the key
-  and the file. `backup verify` refuses such a backup
-  ([details](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket)).
-
 - `backup verify --deep` ended well for a backup that has encrypted files and no data keys, though it
   opened none of them. It gives no verdict now and exits 2.
-
-- A backup of an **encrypted app whose data keys could not be read** was made without them if the app
-  had encrypted files and no actors, so its files could not be opened. No backup is made now.
-  Give the credentials that read `formats/<tenant>/<app>/state-keys/`.
-
-- **Queues could lose or repeat work after a crash.** A push queue answered a send before its alarm was kept, so if the
-  node died just then the message waited until the next send. A lease could be forgotten after it was handed out, and an old or
-  settled one could still remove a message. Each of these is one durable write now, so a lease costs one too
-  ([details](../kv-and-queues.md)). Queues that are there already need nothing. **Build your app again with the new SDK.**
-
-- **A write to KV or a queue that may have been made was called refused** when the storage failed after it, or the answer
-  could not be read. All SDKs now say that the call failed, which means "it may have happened".
 
 - Messages and values near 16 MiB were stored and could then not be read. The limit is 16 MiB less 64 KiB now, and what
   is stored already can be read. A lease returns fewer messages when they would not fit in one answer.
@@ -224,11 +252,6 @@
   counting an attempt ([details](../kv-and-queues.md#queues)).
 
 - A KV cache kept a value for longer than its lifetime if the write had waited. It takes the time from the shard now.
-
-- **The MySQL example gave a customer the order number of somebody else** if both sent the same `Idempotency-Key`.
-  It compares the key, the customer and the item now, and answers 409 if one differs; so does the SQLite example. The
-  NATS example answers 409 for a key that the stream knows, as the stream cannot say what was sent under it. **If you
-  copied one of them, copy the change** ([MySQL](../connect-mysql.md)).
 
 - **An HTTPS certificate that is renewed for fewer names** was taken, and the names that it lacks stopped working. It is refused
   now, the one before stays, and the log and `wasmkeep_https_certificate_refused` name what would be lost.
@@ -258,13 +281,6 @@
 - A backup kept the **old content type** of a file that was stored again with the same bytes and
   another one. The next backup now has the new one. For that it asks the bucket once for each file that it does
   not read again (a `HEAD`), and later only for those written since.
-- **`wasmkeep secrets set`, `unset`, `reset` and `rotate-key` tell the age of what they delete by
-  the bucket's clock,** and no more by the clock of the machine they run on. With a clock an hour
-  ahead, the tidy-up at the end of one command could delete the set that a second command had just
-  written and not yet made current, and `secrets/current` then named nothing: the app's nodes
-  stopped it after 30 s, until the next `secrets set` or `reset`. `rotate-key --finish` could
-  likewise delete the set before the current one, or one above it, too early. Each of these
-  commands now writes and removes one small object under `probe/clock/`.
 
 - `wasmkeep state seal --rewrite-current` no longer marks an app as encrypted when the line it
   writes says `unused`. After a full stop of such an app its nodes refused it (`refused=half-way`),
@@ -282,25 +298,8 @@
   that may still land, and each start of 0.21.0 and later sends one to find out what the bucket
   honours.
 
-- Successfully loaded compiled components refresh their cache timestamp,
-  so unchanged components reused by deployments are not always the first
-  evicted when the cache reaches its size or entry limit (#1122).
-
-- Lease reads that cross a fence write are distinguished from older bucket
-  copies in logs and monitoring guidance, without changing lease decisions
-  or aggregate read counters (#1136).
-
 - A failed command-marker read preserves pending operator-command retries,
   so the next successful read can retry even when the marker is unchanged.
-
-- A node still checking its app during startup leaves `map check` requests
-  available for a ready node, or for retry within the command's time limit,
-  instead of claiming them and immediately reporting "not checked" (#1134).
-
-- `state give-up-sealing` bounds each attempt to restore the encryption marker
-  when sealing finishes concurrently. A silent bucket now leads to an explicit
-  warning that the marker may be off, even with the bucket client's timeout
-  disabled, rather than leaving the command stuck (#1142).
 
 - `app usage` no longer warns just because the latest run has not ended.
   In the current reporting period it warns once samples are more than two
@@ -323,19 +322,6 @@
 - A test that runs [once for each death](../build/testing.md) failed now and then with "does not save the
   same each time it runs" where two actors worked at once and saved in another order. Each actor's saves
   are now counted by themselves.
-
-- A node whose **clock was set back** while the bucket did not answer kept its actors for
-  longer than its lease allowed, and another node could take them meanwhile. Its lease now
-  also ends by a clock that nobody can set.
-
-- **An app whose state was encrypted, deleted and created again under the same name, still
-  opened the old app's state** if somebody with write access to the bucket had kept a copy and put
-  it back. Our record of the encryption said that it does not. `deploy --recreate` now gives such an
-  app a new data key and takes nothing under an older one. For that it needs the
-  secrets key: `wasmkeep deploy --recreate --secrets-key FILE`. Without it, it refuses and
-  changes nothing. Use the command of 0.26 for it: an older one still creates the app without a
-  new data key. Did you do this with 0.22 to 0.25?
-  [Two commands close it](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again).
 
 - `--cache-dir` removed the compiled component of an app that never changes before those of apps deployed later, also while it was
   running, so the next start compiled it again. What the node runs now stays, and what is used is not old (#1122).
