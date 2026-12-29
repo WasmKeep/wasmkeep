@@ -10,14 +10,14 @@ connection, and sends each message once. A button drops the socket to show it. N
 external browser assets.
 
 You write the front alone. Build it, and fetch the two components (`$v` is the version of your
-`wasmkeep`, 0.21.0 or later):
+`wasmkeep`, 0.27.0 or later):
 
 ```bash
 cd examples/ts-big-room
 (cd ../../sdks/typescript && npm ci) && npm ci && npm run build   # writes front.wasm
-for f in big-room.wasm directory.wasm; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
-done
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/big-room.wasm" "$c/directory.wasm"
 wasmkeep serve --project .   # wasmkeep.toml names the classes, room.env has their settings
 ```
 

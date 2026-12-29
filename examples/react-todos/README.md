@@ -25,10 +25,10 @@ From this directory, after `npm ci` in `sdks/typescript`:
 
 ```bash
 npm ci
-# The room's classes, of the version of your `wasmkeep`:
-for f in big-room.wasm directory.wasm; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
-done
+# The room's classes, of the version of your `wasmkeep`, 0.27.0 or later:
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/big-room.wasm" "$c/directory.wasm"
 wasmkeep dev          # builds the actor, the front and the page, serves them on :8080
 npm run dev           # in another terminal: Vite on :5173, proxying /actor/ to :8080
 npm test              # type check, then the tests

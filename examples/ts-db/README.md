@@ -5,12 +5,14 @@ The [db example](../db) with its app in TypeScript, over
 database's class is a ready component that a release carries, and
 [`src/app.ts`](src/app.ts) brings its schema. The routes and answers are the Rust app's.
 
-Build the app, and fetch the component (`$v` is the version of your `wasmkeep`, 0.21.0 or later):
+Build the app, and fetch the component (`$v` is the version of your `wasmkeep`, 0.27.0 or later):
 
 ```bash
 cd examples/ts-db
 (cd ../../sdks/typescript && npm ci) && npm ci && npm run build   # writes app.wasm
-curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/db.wasm"
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/db.wasm"
 wasmkeep serve --project .   # wasmkeep.toml names both classes, db.env has the limits
 ```
 

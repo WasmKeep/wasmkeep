@@ -34,7 +34,7 @@ void wk_ws_message(uint64_t conn, wk_bytes data, bool binary) {
 ```
 
 A release carries this SDK as
-`wasmkeep-c-sdk-<version>.tar.gz`, signed like its other files: the
+`wasmkeep-c-sdk-<version>.tar.gz`, named in its signed `SHA256SUMS`: the
 sources with the bindings already generated, and the WIT, so building needs
 no clone and no wit-bindgen. Its README has the
 build command for the extracted directory. `WASMKEEP_SDK_VERSION` in

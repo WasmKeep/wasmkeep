@@ -10,7 +10,7 @@ starts a CI run by hand for a release.
 
 | Part | Where | Made by |
 | --- | --- | --- |
-| Linux binaries (x86_64, aarch64), SBOMs, prebuilt example components, the C and Zig SDK archives, checksums, Sigstore bundles | the GitHub release | `.github/workflows/release.yml`, on the tag |
+| Seven files: the Linux binaries (x86_64, aarch64; each with its SBOM), the components, the C and Zig SDKs, `SHA256SUMS` and its Sigstore bundle | the GitHub release | `.github/workflows/release.yml`, on the tag |
 | The image, linux/amd64 and linux/arm64, signed | `ghcr.io/wasmkeep/wasmkeep:<version>` | `release.yml` |
 | The [toolchain image](deploy/toolchain.md), linux/amd64 and linux/arm64, signed | `ghcr.io/wasmkeep/toolchain:<version>` | `release.yml` |
 | The Rust SDK | crates.io, `wasmkeep-sdk` | `.github/workflows/publish.yml`, when the release is published |

@@ -7,14 +7,14 @@ and its directory are ready components that a release carries: you need no Rust
 toolchain. The app's routes are listed at the top of [`main.go`](main.go).
 
 Build the app, and fetch the three components (`$v` is the version of your
-`wasmkeep`, 0.20.0 or later):
+`wasmkeep`, 0.27.0 or later):
 
 ```bash
 cd examples/go-sharded-kv
 ./build.sh   # writes app.wasm
-for f in sharded-kv.wasm directory.wasm map-operator.wasm; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
-done
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/sharded-kv.wasm" "$c/directory.wasm" "$c/map-operator.wasm"
 wasmkeep serve --project .   # wasmkeep.toml names the four classes
 ```
 

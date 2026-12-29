@@ -18,15 +18,16 @@ Those callers need no Rust toolchain: a release carries the two classes
 of [`examples/jobs`](../examples/jobs) already built, as `kv.wasm` (the
 ready-made shard) and `queue.wasm` (its queue class: three attempts, a
 short backoff, pull-only except `queue/jobs`, which pushes to
-`app/worker`), signed like its other files, with the notices of the
-libraries compiled into them in `THIRD_PARTY_NOTICES-components.txt`.
+`app/worker`), in its archive `wasmkeep-components-<version>.tar.gz`, with the
+notices of the libraries compiled into them.
 [The example's README](../examples/jobs/README.md#run-it) builds them from
 a clone instead.
 
 ```bash
-# $v: the version of your wasmkeep binary
-curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/kv.wasm"
-curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/queue.wasm"
+# $v: the version of your wasmkeep binary, 0.27.0 or later
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/kv.wasm" "$c/queue.wasm"
 wasmkeep serve --actor kv=kv.wasm --actor queue=queue.wasm --actor app=your-app.wasm \
   --access kv=internal --access queue=internal
 ```
@@ -215,15 +216,14 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
 From 0.20 a release carries the map's classes, built from
 [`examples/sharded-kv`](../examples/sharded-kv): `sharded-kv.wasm` (the shards
 and their keeper), `directory.wasm` (the published map) and `map-operator.wasm`
-([its operator](#the-operator-of-a-map)). They are signed like
-its other files, and the notices of the libraries in them are in
-`THIRD_PARTY_NOTICES-components.txt`.
+([its operator](#the-operator-of-a-map)). From 0.27 they are in the archive
+`wasmkeep-components-<version>.tar.gz`, with the notices of the libraries in them.
 
 ```bash
-# $v: the version of your wasmkeep binary, 0.20.0 or later
-for f in sharded-kv.wasm directory.wasm map-operator.wasm; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
-done
+# $v: the version of your wasmkeep binary, 0.27.0 or later
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/sharded-kv.wasm" "$c/directory.wasm" "$c/map-operator.wasm"
 ```
 
 Name them in the app's [`wasmkeep.toml`](project-file.md), beside your own class,

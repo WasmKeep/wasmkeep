@@ -21,7 +21,8 @@ A working app: [`examples/db`](../examples/db) (Rust) and
 
 ## The database class
 
-Name `db.wasm` of a [release](https://github.com/WasmKeep/wasmkeep/releases) in the app's
+Name `db.wasm` of a [release](https://github.com/WasmKeep/wasmkeep/releases) (in its
+`wasmkeep-components-<version>.tar.gz`) in the app's
 [`wasmkeep.toml`](project-file.md), beside your own class:
 
 ```toml
