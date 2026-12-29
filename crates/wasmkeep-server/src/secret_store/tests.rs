@@ -714,6 +714,10 @@ enum Fate {
     Replaced,
     /// It never reached the bucket.
     Dropped,
+    /// It never reached the bucket, and the app was deleted and created again.
+    Recreated,
+    /// The same, and the new app made a change of its own, under the same number.
+    RecreatedAndChanged,
 }
 
 /// A bucket client that loses the answer to the first `left` switches of
@@ -753,13 +757,32 @@ impl ObjectStore for SwitchLost {
     ) -> object_store::Result<object_store::PutResult> {
         use std::sync::atomic::Ordering::SeqCst;
         let switch = location.as_ref().ends_with("secrets/current")
-            && matches!(opts.mode, PutMode::Update(_));
+            && matches!(opts.mode, PutMode::Update(_) | PutMode::Create);
         if !switch || self.left.load(SeqCst) == 0 {
             return self.inner.put_opts(location, payload, opts).await;
         }
         self.left.fetch_sub(1, SeqCst);
-        if self.fate != Fate::Dropped {
+        if matches!(self.fate, Fate::Landed | Fate::Replaced) {
             self.inner.put_opts(location, payload, opts).await?;
+        }
+        if matches!(self.fate, Fate::Recreated | Fate::RecreatedAndChanged) {
+            // `app delete`, then `deploy --recreate`.
+            use futures_util::TryStreamExt as _;
+            let all: Vec<_> = self.inner.list(None).try_collect().await?;
+            for object in all {
+                self.inner.delete(&object.location).await?;
+            }
+            let marker = StorePath::from("prod/apps/acme/shop/recreated");
+            self.inner.put(&marker, "another time\n".into()).await?;
+        }
+        if self.fate == Fate::RecreatedAndChanged {
+            app(&self.inner)
+                .change(std::slice::from_ref(&self.key), &self.key, |s| {
+                    set_one(s, "THEIRS", "t")
+                })
+                .await
+                .unwrap()
+                .unwrap();
         }
         if self.fate == Fate::Replaced {
             app(&self.inner)
@@ -914,4 +937,48 @@ async fn refused_switches_still_start_over_through_the_client_that_sends_once() 
         .unwrap()
         .1;
     assert_eq!(set.class("api").unwrap().len(), 8);
+}
+
+/// The app's first secrets change, whose switch gets no answer while the app is deleted and
+/// created again.
+async fn first_change_unanswered(fate: Fate) -> (Arc<dyn ObjectStore>, SecretsKey, String) {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = SecretsKey::generate().unwrap();
+    let once = SwitchLost::over(&store, &key, fate);
+    let result = app(&store)
+        .sending_once(once)
+        .change(std::slice::from_ref(&key), &key, |s| {
+            set_one(s, "OURS", "o")
+        })
+        .await
+        .map(Result::unwrap);
+    let said = match result {
+        Err(e @ SecretStoreError::Recreated { sent: 1 }) => e.to_string(),
+        other => panic!("{other:?}"),
+    };
+    (store, key, said)
+}
+
+/// A number names a sealed object only for as long as the app lives. The object that was
+/// sealed went with the app that was deleted: the switch is not sent again, which would
+/// leave `current` naming an object that is not there.
+#[tokio::test]
+async fn an_unanswered_switch_is_not_sent_again_into_an_app_created_again() {
+    let (store, _, said) = first_change_unanswered(Fate::Recreated).await;
+    assert!(said.contains("deleted"), "{said}");
+    assert_eq!(app(&store).current().await.unwrap(), None);
+    assert!(app(&store).list().await.unwrap().is_empty());
+}
+
+/// The new app's own change, under the same number, is not taken for this one.
+#[tokio::test]
+async fn another_apps_object_under_the_same_number_is_not_this_change() {
+    let (store, key, _) = first_change_unanswered(Fate::RecreatedAndChanged).await;
+    let (seq, set) = app(&store)
+        .read_current(std::slice::from_ref(&key))
+        .await
+        .unwrap();
+    assert_eq!(seq, Some(1));
+    let names: Vec<_> = set.class("api").unwrap().keys().cloned().collect();
+    assert_eq!(names, ["THEIRS"]);
 }
