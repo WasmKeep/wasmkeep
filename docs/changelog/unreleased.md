@@ -115,6 +115,15 @@
 
 - The sweep of a deleted actor's files could take a `peer-held` actor for not deleted while its
   witness alone had the write that says so. It now waits for the bucket to have it.
+- **A page of a room that had no message yet could stop receiving for good.** A page that was away for
+  longer than the room keeps epochs (65 wake-ups, about an hour in a quiet room) was told a reset at
+  position 0, took the position before it, and had every later request refused with `400`: it joined
+  again for ever and showed nothing that was published afterwards, until it was reloaded. The room now
+  names the position after its head when it has no message, which keeps a page of an older
+  `@wasmkeep/sdk` right too. The room handler of every SDK reads the `n=-1` of a page that is in that
+  state as a position before all others, and the reset it is answered puts the page right without a
+  reload. The browser client stands at the head after a reset, with a room of an older release too, and
+  reads a kept position below 0 as 0. Deploy the app's rooms and front; pages need nothing.
 
 - **An alarm of a `peer-held` class could stay undelivered after an accepted loss.** An alarm that came due
   just as an event moved or cleared it had its old index entry removed while that event was on the witness

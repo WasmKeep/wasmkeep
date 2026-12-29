@@ -270,7 +270,8 @@ answers from the client's `(e, n)`:
 |---|---|
 | on the line, inside the window | the messages after it, at most 256 KiB, `more`, and the head |
 | above the `base` of a later epoch `e'` (lost) | `lost: {e: e', base}`, then the messages from `base + 1` |
-| older than the window, or older than the 64 epochs kept without an exact retained row | `reset: {e, n}` of the first message kept, then the messages from there |
+| older than the window, or older than the 64 epochs kept without an exact retained row | `reset: {e, n}` of the first message kept, then the messages from there. With no message kept (from 0.26): the position after the head, so that a client, which stands one before a reset, stands at the head |
+| `0.0`, which a front asks for a page that sent `n=-1` (a client before 0.26, after a reset in a room with no message) | the same `reset`: the page is put right; its join is taken without a position |
 | absent (a new client) | the head only; `last = k` asks for the last `k` messages instead |
 
 **The browser's page (amended 2026-11-20).** The binary `history` above

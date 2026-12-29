@@ -165,6 +165,12 @@ def _page(op: str, target: str) -> Optional[Tuple[Optional[Tuple[int, int]], int
     after = None
     if e is not None or n is not None:
         epoch, number = _whole(e), _whole(n)
+        if epoch is not None and n == "-1":
+            # A browser client before 0.26 could come to hold `n = -1`, after a reset in a
+            # room with no message. It is before every position: the join has none, and the
+            # history is asked from 0.0, which the room answers with a reset that puts the
+            # page right.
+            return (None if op == "join" else (0, 0)), max(1, min(limit, _PAGE))
         if epoch is None or number is None:
             return None
         after = (epoch, number)

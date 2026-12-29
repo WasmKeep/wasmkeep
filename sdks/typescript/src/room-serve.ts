@@ -100,6 +100,11 @@ function page(op: Ask["op"], target: string): { after?: Position; limit: number 
     const rows = limit < 1n ? 1 : limit > BigInt(PAGE) ? PAGE : Number(limit);
     if (e === undefined && n === undefined)
         return { limit: rows };
+    // A browser client before 0.26 could come to hold `n = -1`, after a reset in a room with no
+    // message. It is before every position: the join has none, and the history is asked from
+    // 0.0, which the room answers with a reset that puts the page right.
+    if (n === "-1" && whole(e) !== undefined)
+        return op === "join" ? { limit: rows } : { after: { e: 0n, n: 0n } as Position, limit: rows };
     const after = { e: whole(e), n: whole(n) };
     return after.e === undefined || after.n === undefined ? undefined : { after: after as Position, limit: rows };
 }

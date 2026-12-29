@@ -203,6 +203,34 @@ fn shared_history_vectors_and_epoch_retention() {
             .is_some()
     );
 }
+/// A reset names where the page goes on: the first message kept, or, with none kept, the
+/// position after the head. A client of any release then stands one before it, which with no
+/// message is the head. It never names 0: one before that is no position.
+#[test]
+fn a_reset_with_no_message_kept_names_the_position_after_the_head() {
+    let mut r = Core::new(Db::new(), false);
+    r.init().unwrap();
+    for _ in 0..66 {
+        r = Core::new(r.db, false);
+        r.history(None, 100, None).unwrap();
+    }
+    let h = r.history(Some(Position { e: 1, n: 0 }), 100, None).unwrap();
+    assert_eq!(h.head.n, 0);
+    assert_eq!(h.reset.map(|p| (p.e, p.n)), Some((h.head.e, 1)));
+    assert!(h.messages.is_empty() && !h.more);
+    let json = String::from_utf8(r.history_json(Some(Position { e: 1, n: 0 }), 100).unwrap());
+    let reset = format!(r#""reset":{{"e":{},"n":1}}"#, h.head.e);
+    assert!(json.unwrap().contains(&reset));
+    // 0.0 is before every position: what a front asks for a page that held `n = -1`.
+    let h = r.history(Some(Position { e: 0, n: 0 }), 100, None).unwrap();
+    assert_eq!(h.reset.map(|p| (p.e, p.n)), Some((h.head.e, 1)));
+    assert!(r.history(Some(Position { e: 0, n: 1 }), 100, None).is_err());
+    // With a message kept it is that message, as before.
+    r.publish(&[message("a", None)], 0).unwrap();
+    let h = r.history(Some(Position { e: 1, n: 0 }), 100, None).unwrap();
+    assert_eq!(h.reset.map(|p| p.n), Some(1));
+    assert_eq!(h.messages.len(), 1);
+}
 #[test]
 fn byte_window_and_limits_are_atomic() {
     let mut r = Core::new(Db::new(), false);

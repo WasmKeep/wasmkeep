@@ -117,7 +117,7 @@ class Serve(unittest.TestCase):
                 got = self.decided(line, asks, who)
             with self.subTest(line):
                 self.assertEqual(got, want)
-        self.assertEqual(counts, {"ask": 164, "body": 39})
+        self.assertEqual(counts, {"ask": 170, "body": 39})
 
     def test_what_is_no_text(self):
         long = "é" * 32768

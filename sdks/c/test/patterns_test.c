@@ -2671,7 +2671,7 @@ static void test_serve_vectors(void) {
     CHECK_STR(got, last + 1, l.at[i]);
     free(line);
   }
-  CHECK(asks == 157 && bodies == 39 && skipped == 7);
+  CHECK(asks == 163 && bodies == 39 && skipped == 7);
   lines_free(&l);
 }
 

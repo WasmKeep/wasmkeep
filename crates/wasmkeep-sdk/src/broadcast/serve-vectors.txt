@@ -53,6 +53,15 @@ ask|GET /rooms/lobby/join?e=2&n=9007199254740992 websocket - h|-|400
 ask|GET /rooms/lobby/history?after=2 - - h|-|400
 ask|GET /rooms/lobby/history?after=2.-7 - - h|-|400
 ask|GET /rooms/lobby/history?limit=x - - h|-|400
+# `n=-1` alone is not refused: a browser client before 0.26 could come to hold it, after a reset
+# in a room with no message, and asked with it for ever. It is before every position: the join
+# has none, and the history is asked from 0.0, which the room answers with a reset.
+ask|GET /rooms/lobby/join?e=2&n=-1 websocket - h|read:ann|join lobby ann
+ask|GET /rooms/lobby/history?after=2.-1&limit=9 - - h|read:ann|history lobby 9 0.0
+ask|GET /rooms/lobby/join?e=x&n=-1 websocket - h|-|400
+ask|GET /rooms/lobby/join?e=-1&n=-1 websocket - h|-|400
+ask|GET /rooms/lobby/history?after=2.-01 - - h|-|400
+ask|GET /rooms/lobby/history?after=-1 - - h|-|400
 # Who: the join and the history say the same, as the client asks the one about the other.
 ask|GET /rooms/lobby/join websocket - h|401|401
 ask|GET /rooms/lobby/history - - h|401|401

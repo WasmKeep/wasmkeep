@@ -94,6 +94,39 @@ page {"head":{"e":2,"n":90},"reset":{"e":2,"n":90},"more":false,"messages":[{"po
 > reset 2 90
 > message 2 90 ninety
 
+# The same in a room that has no message: the reset names the position after the head, and
+# the page stands at the head. A room before 0.26 named the head itself, at 0 too.
+start 1 0
+> connecting
+> join 1 0
+open
+{"t":"ready","e":70,"n":null}
+> ready
+> get 1.0
+page {"head":{"e":70,"n":0},"reset":{"e":70,"n":1},"more":false,"messages":[]}
+> reset 70 1
+close 1006
+> disconnected
+wait 250
+> connecting
+> join 70 0
+
+# The answer of a room before 0.26: the page stands at the head all the same.
+start 1 0
+> connecting
+> join 1 0
+open
+{"t":"ready","e":70,"n":null}
+> ready
+> get 1.0
+page {"head":{"e":70,"n":0},"reset":{"e":70,"n":0},"more":false,"messages":[]}
+> reset 70 0
+close 1006
+> disconnected
+wait 250
+> connecting
+> join 70 0
+
 # An edge that woke says where it is: no request if nothing is missing. A pong without a
 # head says only that somebody is there.
 start 1 5

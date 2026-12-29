@@ -106,7 +106,7 @@ func TestServeVectors(t *testing.T) {
 			}
 		}
 	}
-	if asks != 157 || bodies != 39 || skipped != 7 {
+	if asks != 163 || bodies != 39 || skipped != 7 {
 		t.Errorf("%d asks, %d bodies, %d skipped", asks, bodies, skipped)
 	}
 }
