@@ -154,7 +154,7 @@ Each is off until you choose it.
 | **[HTTPS without a proxy](https.md):** a node serves it with a certificate that you bring | As soon as that node runs 0.26 |
 | **[Limits for each app](several-apps.md):** requests per second, CPU for each event, and SQLite work, in the node file | Once every node runs 0.26. One without the limits passes requests on without counting them |
 | **[Scheduled jobs](../scheduled-jobs.md):** an app calls its actors on a cron schedule | Once the app is finalized at 0.26 |
-| **[Files encrypted in the bucket](../adr/0063-files-encrypted-in-the-bucket.md):** for an app that begins with it, `deploy --encrypt` | Once the app is finalized at 0.26 |
+| **[An app encrypted with its files](encrypting-an-app.md#a-new-app-with-its-files):** one that begins so, `deploy --encrypt` | Once every node that is to serve it runs 0.26, and every machine that backs it up. Its first deploy sets its floor to 0.26 by itself. The files of an app that is there cannot be encrypted yet |
 | **[Backups on a schedule](backup-and-restore.md):** `backup schedule` makes one, reads all of it back and says when the last good one was | At once; it needs no node |
 
 **Jobs and encrypted files need the floor of 0.26,** and that floor never goes down. So decide about going back before you
