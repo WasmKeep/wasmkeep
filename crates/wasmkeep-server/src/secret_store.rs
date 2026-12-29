@@ -62,6 +62,17 @@ pub enum SecretStoreError {
         /// The one that is current.
         current: u64,
     },
+    /// A move of `current` got no answer, and the app was deleted, or created
+    /// again, or the object that was sealed is not there as it was written.
+    #[error(
+        "secrets/{sent} was sent without an answer, and the app was deleted or created again \
+         meanwhile: what was sealed went with it, and nothing was sent again. Run the command \
+         again for the app as it is now"
+    )]
+    Recreated {
+        /// The sequence this command sealed and sent.
+        sent: u64,
+    },
     /// Other changes kept winning the race.
     #[error("the app's secrets kept changing; try again")]
     Busy,
@@ -370,6 +381,11 @@ impl SecretStore {
         seal_with: &SecretsKey,
         set: &SecretSet,
     ) -> Result<Option<u64>, SecretStoreError> {
+        // Before the object is sealed: a number names it only in this life of the app.
+        let life = match &self.once {
+            Some(_) => Some(self.life().await?),
+            None => None,
+        };
         let highest = self.list().await?.last().map_or(0, |l| l.seq);
         let current = read.as_ref().map_or(0, |(s, _)| *s);
         let next = highest.max(current) + 1;
@@ -392,7 +408,7 @@ impl SecretStore {
         };
         match self
             .store
-            .put_opts(&self.path(&name), PutPayload::from(sealed), create)
+            .put_opts(&self.path(&name), PutPayload::from(sealed.clone()), create)
             .await
         {
             Ok(_) => {}
@@ -420,8 +436,13 @@ impl SecretStore {
             }
         };
         step(Step::Switching);
-        if let Some(once) = &self.once {
-            if !self.switch_once(once, body, swap, from, next).await? {
+        if let (Some(once), Some(life)) = (&self.once, life) {
+            let sent = Sent {
+                seq: next,
+                life,
+                sealed,
+            };
+            if !self.switch_once(once, body, swap, from, &sent).await? {
                 step(Step::Conflict);
                 return Ok(None);
             }
@@ -474,20 +495,26 @@ impl SecretStore {
     /// `next` there is done; `read` still there is sent again, on the same
     /// condition, so at most one of the sends lands; a later object there
     /// is [`SecretStoreError::Unknown`].
+    ///
+    /// A number says which object only within one life of the app. So before
+    /// it is sent again, and before `next` there is taken for this change,
+    /// the app is the one it was and the object is the one that was sealed:
+    /// else [`SecretStoreError::Recreated`], also for the app's first change.
     async fn switch_once(
         &self,
         once: &Arc<dyn ObjectStore>,
         body: PutPayload,
         swap: PutOptions,
         read: Option<u64>,
-        next: u64,
+        sent: &Sent,
     ) -> Result<bool, SecretStoreError> {
+        let next = sent.seq;
         let mut unanswered = false;
         for left in (0..SENDS).rev() {
-            let sent = once
+            let answer = once
                 .put_opts(&self.path("current"), body.clone(), swap.clone())
                 .await;
-            let refused = match sent {
+            let refused = match answer {
                 Ok(_) => return Ok(true),
                 Err(
                     object_store::Error::AlreadyExists { .. }
@@ -502,6 +529,10 @@ impl SecretStore {
             unanswered = true;
             // A failed read settles nothing.
             let now = self.current().await?.map(|(seq, _)| seq);
+            // After that read: what it found is of the app that is there now.
+            if !self.is_still(sent).await? {
+                return Err(SecretStoreError::Recreated { sent: next });
+            }
             match (now, refused) {
                 (Some(seq), _) if seq == next => return Ok(true),
                 (Some(current), _) if current > next => {
@@ -523,6 +554,33 @@ impl SecretStore {
             }
         }
         Ok(false)
+    }
+
+    /// What tells one life of the app from the next: its `recreated` marker
+    /// (`None`: never created again), which `deploy --recreate` writes anew.
+    async fn life(&self) -> Result<Option<Vec<u8>>, SecretStoreError> {
+        let base = self.base();
+        let app = base.strip_suffix("/secrets").unwrap_or(&base);
+        let marker = format!("{app}/{}", crate::apps::RECREATED);
+        match self.fetch(&StorePath::from(marker.clone())).await? {
+            Fetched::Gone => Ok(None),
+            Fetched::Bytes(body) => Ok(Some(body)),
+            Fetched::TooLarge => Err(SecretStoreError::Corrupt(marker)),
+        }
+    }
+
+    /// Whether the app is in the life in which `sent` was sealed, and the
+    /// object under its number is the one that was written then, byte for
+    /// byte: a sealed object has a nonce of its own, so no other is equal.
+    async fn is_still(&self, sent: &Sent) -> Result<bool, SecretStoreError> {
+        if self.life().await? != sent.life {
+            return Ok(false);
+        }
+        let object = self.path(&secrets::object_name(sent.seq));
+        Ok(match self.fetch(&object).await? {
+            Fetched::Bytes(there) => there == sent.sealed,
+            Fetched::Gone | Fetched::TooLarge => false,
+        })
     }
 
     /// Deletes sealed objects no node needs any more. Kept: `current`, the
@@ -704,6 +762,15 @@ impl SecretStore {
             Err(e) => Err(bucket(e)),
         }
     }
+}
+
+/// What a move of `current` is to make current.
+struct Sent {
+    seq: u64,
+    /// [`SecretStore::life`] before it was sealed.
+    life: Option<Vec<u8>>,
+    /// The object, as it was written.
+    sealed: Vec<u8>,
 }
 
 enum Fetched {
