@@ -20,7 +20,8 @@
 //! - a link that a node gave out is good until it ends.
 //!
 //! One look and what follows it without a request in between are one moment here: a process that
-//! stands still exactly there is not modelled, nor a machine whose clock stands still.
+//! stands still exactly there is not modelled, nor a machine whose clock stands still. What a step
+//! asks of the nodes and of the kept secrets key is left out.
 //!
 //! Each mutant leaves one precaution out, and is caught.
 #![cfg(madsim)]
@@ -102,6 +103,8 @@ enum Mutation {
     SecondTimeTheSame,
     /// A step does not look for a restore, before it has the lock and under it.
     RestoreUnseen,
+    /// A step reads which files are the app's after it looked for a restore, and asks that no more.
+    EpochReadLate,
     /// A step writes without the lock.
     NoLock,
     /// A step writes under the lock however late it is.
@@ -238,14 +241,38 @@ enum Stage {
     Note(u64),
     /// The hour is waited for.
     Hour,
-    /// A restore is looked for before the files are.
-    Before,
+    /// How the app stands before the files are looked at.
+    Before(VecDeque<Ask>),
     Look(VecDeque<u64>),
-    /// It asks for the lock.
+    /// The same, before each time that it asks for the lock.
+    Again(VecDeque<Ask>, Watch),
     Lock(Watch),
-    /// It has it, until then, and looks once more for a restore.
-    Under(u64),
+    /// It has it, until then: once more.
+    Under(VecDeque<Ask>, u64),
     Step(u64),
+}
+
+/// A request by which a step sees a restore of the whole app, or another command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// How many ended.
+    Ended,
+    /// Which files are the app's.
+    Marker,
+    /// Whether one holds the app.
+    Fence,
+    Line,
+}
+
+/// What came of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// Another request is not sent yet.
+    Goes,
+    All,
+    /// The files are to be looked at anew.
+    Other,
+    Refused,
 }
 
 /// The lock of a restore of the whole app, held by one or by a step.
@@ -264,7 +291,11 @@ struct Command {
     stage: Stage,
     at: u64,
     line: Current,
-    restored: u64,
+    /// How the app stood before its files were looked at.
+    ended: u64,
+    epoch: u64,
+    /// How often they were.
+    looks: usize,
     lock: Option<Lock>,
     /// It is switched off once it wrote its step.
     stops: bool,
@@ -279,6 +310,8 @@ enum Lead {
     Overtaken,
     /// A restore begins after the last look for one before a step that cannot be taken back.
     Restored,
+    /// One begins right after such a step looked for it first, and is given up while it prepares.
+    GivenUp,
 }
 
 /// What came of a conditional write of the line.
@@ -295,6 +328,13 @@ enum Copying {
     Check,
     Lock(Watch),
     Fence,
+    /// The app gets another epoch: none of its files is one of that.
+    Marker,
+    /// What was there is kept, for the undo.
+    Prepares,
+    /// The epoch of before is put back.
+    PutsBack,
+    Lifts,
     Stands,
     Files(VecDeque<(u64, Form)>),
     Ended,
@@ -307,6 +347,7 @@ struct Restoring {
     at: u64,
     brings: Vec<(u64, Form)>,
     stood: Option<Current>,
+    gives_up: bool,
 }
 
 /// Runs in which each was reached, or how often it was.
@@ -342,9 +383,16 @@ struct Seen {
     lock_refused: usize,
     lock_taken_over: usize,
     lock_too_late: usize,
+    looked_again: usize,
+    line_moved: usize,
+    restore_given_up: usize,
     restore_refused: usize,
     without_a_lease: usize,
 }
+
+/// What a step asks before each time that it asks for the lock, and under it.
+const AGAIN: [Ask; 3] = [Ask::Fence, Ask::Ended, Ask::Marker];
+const UNDER: [Ask; 4] = [Ask::Fence, Ask::Ended, Ask::Marker, Ask::Line];
 
 const NODE: Node = Node {
     asks: true,
@@ -381,6 +429,9 @@ struct World {
     since: [u64; 4],
     files: BTreeMap<u64, Object>,
     epoch: u64,
+    epochs: u64,
+    /// Those of the epoch before, while a restore prepares.
+    aside: Option<(u64, BTreeMap<u64, Object>)>,
     /// A restore holds the app, and how many ended.
     fence: bool,
     restored: u64,
@@ -406,7 +457,8 @@ impl World {
         let mut rng = Rng::new(seed);
         let leads = match rng.below(10) {
             0..=2 => Lead::Overtaken,
-            3..=5 => Lead::Restored,
+            3..=4 => Lead::Restored,
+            5..=6 => Lead::GivenUp,
             _ => Lead::None,
         };
         let mut machines: Vec<Machine> = Vec::new();
@@ -433,6 +485,8 @@ impl World {
             since: [0; 4],
             files: BTreeMap::new(),
             epoch: 0,
+            epochs: 0,
+            aside: None,
             fence: false,
             restored: 0,
             lock: None,
@@ -772,10 +826,10 @@ impl World {
     }
 
     fn lands(&mut self, write: Write) {
-        if write.epoch != self.epoch {
+        let Some(files) = self.under(write.epoch) else {
             return;
-        }
-        let there = self.files.get(&write.name).map(|object| object.etag);
+        };
+        let there = files.get(&write.name).map(|object| object.etag);
         if write.only.is_some() && there != write.only {
             return;
         }
@@ -785,10 +839,22 @@ impl World {
                 self.seen.began_before[before] += 1;
             }
         }
-        self.puts(write.name, write.form, write.content);
+        let object = self.object(write.form, write.content);
+        if let Some(files) = self.under(write.epoch) {
+            files.insert(write.name, object);
+        }
     }
 
-    fn puts(&mut self, name: u64, form: Form, content: u64) {
+    /// The files of that epoch, if there are any.
+    fn under(&mut self, epoch: u64) -> Option<&mut BTreeMap<u64, Object>> {
+        if epoch == self.epoch {
+            return Some(&mut self.files);
+        }
+        let aside = self.aside.as_mut().filter(|(before, _)| *before == epoch);
+        aside.map(|(_, files)| files)
+    }
+
+    fn object(&mut self, form: Form, content: u64) -> Object {
         let etag = match form {
             Form::Plain => content,
             Form::Marked => 100 + content,
@@ -797,12 +863,11 @@ impl World {
                 self.drawn
             }
         };
-        let object = Object {
+        Object {
             form,
             content,
             etag,
-        };
-        self.files.insert(name, object);
+        }
     }
 
     // Links.
@@ -968,7 +1033,9 @@ impl World {
             stage: Stage::Read,
             at: self.now,
             line: self.line,
-            restored: 0,
+            ended: 0,
+            epoch: 0,
+            looks: 0,
             lock: None,
             stops,
         });
@@ -1022,7 +1089,7 @@ impl World {
     /// One request of a command. `None`: it ended, or was cut off.
     fn goes_on(&mut self, mut command: Command) -> Option<Command> {
         let line = command.line;
-        command.stage = match command.stage {
+        command.stage = match std::mem::replace(&mut command.stage, Stage::Read) {
             Stage::Read => {
                 let line = self.line;
                 command.line = line;
@@ -1097,25 +1164,34 @@ impl World {
                     command.at = self.now + left;
                     return Some(command);
                 }
-                Stage::Before
+                self.before()
             }
-            Stage::Before => {
-                command.restored = self.restored;
-                if self.fence {
-                    return None;
+            Stage::Before(mut asks) => match self.asks(&mut command, &mut asks, true) {
+                Asked::Goes => Stage::Before(asks),
+                Asked::All => {
+                    command.looks += 1;
+                    Stage::Look(self.names())
                 }
-                Stage::Look(self.names())
-            }
+                Asked::Other | Asked::Refused => return None,
+            },
             Stage::Look(mut names) => {
                 let blind = command.kind == Kind::Seal && self.mutation == Mutation::NoLook;
                 let Some(name) = names.pop_front().filter(|_| !blind) else {
                     command.stage = match command.kind {
                         Kind::Links => Stage::Step(u64::MAX),
-                        _ => Stage::Lock(None),
+                        _ => Stage::Again(AGAIN.into(), None),
                     };
                     return Some(command);
                 };
-                let form = self.files.get(&name).map(|object| object.form);
+                // The first step reads the epoch right then, and nobody relies on it.
+                let epoch = match command.kind {
+                    Kind::Links => self.epoch,
+                    _ => command.epoch,
+                };
+                let there = self
+                    .under(epoch)
+                    .and_then(|files| files.get(&name).copied());
+                let form = there.map(|object| object.form);
                 let left = match form {
                     Some(Form::Marked) => true,
                     Some(Form::Plain) => command.kind == Kind::Finish,
@@ -1125,19 +1201,22 @@ impl World {
                     self.seen.files_left += 1;
                     // The app deletes it, or writes it again.
                     if form == Some(Form::Marked) {
-                        self.files.remove(&name);
+                        self.under(epoch).unwrap().remove(&name);
                     }
                     return None;
                 }
                 Stage::Look(names)
             }
+            Stage::Again(mut asks, watch) => match self.asks(&mut command, &mut asks, false) {
+                Asked::Goes => Stage::Again(asks, watch),
+                Asked::All => Stage::Lock(watch),
+                Asked::Other if command.looks < 3 => self.before(),
+                Asked::Other | Asked::Refused => return None,
+            },
             Stage::Lock(mut watch) => {
-                if self.sees_a_restore(&command) {
-                    return None;
-                }
                 let until = self.now + HOLDS;
                 if self.mutation == Mutation::NoLock {
-                    Stage::Under(until)
+                    Stage::Under(UNDER.into(), until)
                 } else {
                     match self.takes_lock(&mut watch, true) {
                         None => {
@@ -1147,23 +1226,35 @@ impl World {
                         Some(false) => {
                             self.seen.step_waited += 1;
                             command.at = self.now + TICK;
-                            command.stage = Stage::Lock(watch);
+                            command.stage = Stage::Again(AGAIN.into(), watch);
                             return Some(command);
                         }
                         Some(true) => {
                             command.lock = self.lock;
-                            Stage::Under(until)
+                            Stage::Under(UNDER.into(), until)
                         }
                     }
                 }
             }
-            Stage::Under(until) => {
+            Stage::Under(mut asks, until) => {
                 if self.is_too_late(until) {
                     return None;
                 }
-                if self.sees_a_restore(&command) {
-                    self.lets_go(command.lock);
-                    return None;
+                match self.asks(&mut command, &mut asks, false) {
+                    Asked::Goes => {
+                        command.stage = Stage::Under(asks, until);
+                        return Some(command);
+                    }
+                    Asked::All => {}
+                    // Nothing was sent.
+                    other => {
+                        self.lets_go(command.lock.take());
+                        if other == Asked::Refused || command.looks >= 3 {
+                            return None;
+                        }
+                        command.stage = self.before();
+                        return Some(command);
+                    }
                 }
                 if self.leads == Lead::Restored && self.restoring.is_none() && !self.fence {
                     self.leads = Lead::None;
@@ -1211,12 +1302,63 @@ impl World {
         Some(command)
     }
 
-    /// Whether the app is being restored, or was since the command began to look at its files.
-    fn sees_a_restore(&mut self, command: &Command) -> bool {
-        let sees = self.fence || self.restored != command.restored;
-        let sees = sees && self.mutation != Mutation::RestoreUnseen;
-        self.seen.step_saw_restore += usize::from(sees);
-        sees
+    /// What a step reads of the app before its files.
+    fn before(&self) -> Stage {
+        let asks = match self.mutation {
+            Mutation::EpochReadLate => [Ask::Ended, Ask::Fence, Ask::Marker],
+            _ => [Ask::Ended, Ask::Marker, Ask::Fence],
+        };
+        Stage::Before(asks.into())
+    }
+
+    /// Some of `asks`, each one request. `first`: what is found is what the rest is compared with.
+    fn asks(&mut self, command: &mut Command, asks: &mut VecDeque<Ask>, first: bool) -> Asked {
+        let blind = !first && self.mutation == Mutation::RestoreUnseen;
+        while let Some(ask) = asks.pop_front() {
+            match ask {
+                Ask::Ended if first => command.ended = self.restored,
+                Ask::Marker if first => command.epoch = self.epoch,
+                Ask::Line if self.line != command.line => {
+                    self.seen.line_moved += 1;
+                    return Asked::Refused;
+                }
+                Ask::Fence if self.fence && !blind => {
+                    self.seen.step_saw_restore += 1;
+                    return Asked::Refused;
+                }
+                Ask::Ended | Ask::Marker if !blind => {
+                    let late = self.mutation == Mutation::EpochReadLate;
+                    let same = match ask {
+                        Ask::Ended => self.restored == command.ended,
+                        _ => late || self.epoch == command.epoch,
+                    };
+                    if !same {
+                        self.seen.looked_again += 1;
+                        return Asked::Other;
+                    }
+                }
+                Ask::Fence if first && self.leads == Lead::GivenUp && self.is_free() => {
+                    self.leads = Lead::None;
+                    self.begins_a_restore();
+                    let restore = self.restoring.as_mut().unwrap();
+                    (restore.gives_up, restore.brings) = (true, Vec::new());
+                    command.at = self.now + self.rng.below(10) * TICK;
+                    return match asks.is_empty() {
+                        true => Asked::All,
+                        false => Asked::Goes,
+                    };
+                }
+                _ => {}
+            }
+            if self.rng.chance(20) && !asks.is_empty() {
+                return Asked::Goes;
+            }
+        }
+        Asked::All
+    }
+
+    fn is_free(&self) -> bool {
+        self.restoring.is_none() && !self.fence && self.mends.is_none()
     }
 
     fn is_too_late(&mut self, until: u64) -> bool {
@@ -1273,6 +1415,7 @@ impl World {
             at: self.now,
             brings,
             stood: None,
+            gives_up: self.rng.chance(20),
         });
     }
 
@@ -1323,10 +1466,43 @@ impl World {
                 Copying::Fence
             }
             Copying::Fence => {
+                // Of one that was left half-way nothing is kept any more once it was begun.
+                if !self.fence {
+                    self.aside = Some((self.epoch, BTreeMap::new()));
+                }
                 self.fence = true;
-                self.epoch += 1;
-                self.files.clear();
-                Copying::Stands
+                Copying::Marker
+            }
+            Copying::Marker => {
+                self.epochs += 1;
+                let files = std::mem::take(&mut self.files);
+                if let Some((before, aside)) = self.aside.as_mut()
+                    && *before == self.epoch
+                {
+                    *aside = files;
+                }
+                self.epoch = self.epochs;
+                Copying::Prepares
+            }
+            Copying::Prepares => {
+                restore.at = self.now + self.rng.below(30) * TICK;
+                let gives_up = restore.gives_up && self.aside.is_some();
+                restore.stage = match gives_up {
+                    true => Copying::PutsBack,
+                    false => Copying::Stands,
+                };
+                self.restoring = Some(restore);
+                return;
+            }
+            Copying::PutsBack => {
+                (self.epoch, self.files) = self.aside.take().unwrap();
+                Copying::Lifts
+            }
+            Copying::Lifts => {
+                self.fence = false;
+                self.lock = None;
+                self.seen.restore_given_up += 1;
+                return;
             }
             Copying::Stands => {
                 if !self.takes_all(&restore.brings) {
@@ -1334,12 +1510,14 @@ impl World {
                     return leaves(self);
                 }
                 restore.stood = Some(self.line);
+                self.aside = None;
                 Copying::Files(restore.brings.iter().copied().collect())
             }
             Copying::Files(mut files) => match files.pop_front() {
                 Some((name, form)) => {
                     let content = self.rng.below(CONTENTS);
-                    self.puts(name, form, content);
+                    let object = self.object(form, content);
+                    self.files.insert(name, object);
                     Copying::Files(files)
                 }
                 None => Copying::Ended,
@@ -1375,7 +1553,8 @@ impl World {
         for node in 0..3 {
             self.ends(node, true);
         }
-        self.epoch += 1;
+        self.epochs += 1;
+        self.epoch = self.epochs;
         self.files.clear();
         let number = self.line.number + 1;
         let line = Current {
@@ -1396,7 +1575,7 @@ impl World {
             self.lock = self.lock.filter(|lock| lock.of_a_step);
             self.begins_a_restore();
         }
-        let free = self.restoring.is_none() && !self.fence && self.mends.is_none();
+        let free = self.is_free();
         match self.rng.below(16_000) {
             0..=6 if free => self.begins_a_restore(),
             7..=9 if free => self.recreates(),
@@ -1656,6 +1835,9 @@ fn no_file_is_lost_or_left_in_the_clear_and_no_old_link_opens_one() {
         ("a lock of a restore", total(|s| s.lock_refused)),
         ("a lock taken over", total(|s| s.lock_taken_over)),
         ("too late under a lock", total(|s| s.lock_too_late)),
+        ("files looked at again", total(|s| s.looked_again)),
+        ("another line under a lock", total(|s| s.line_moved)),
+        ("a restore given up", total(|s| s.restore_given_up)),
         ("a restore refused", total(|s| s.restore_refused)),
         ("a node without a lease", total(|s| s.without_a_lease)),
     ];
@@ -1688,6 +1870,7 @@ fn each_precaution_is_needed() {
         (M::SignsAsBeforeWithoutALease, &[STOPPED]),
         (M::SecondTimeTheSame, &[STOPPED, BUCKET, NOBODY]),
         (M::RestoreUnseen, &[CLEAR, NOBODY]),
+        (M::EpochReadLate, &[CLEAR, NOBODY]),
         (M::NoLock, &[CLEAR, NOBODY]),
         (M::LockOutlasted, &[CLEAR, NOBODY]),
         (M::MarkedRestored, &[NOBODY]),
