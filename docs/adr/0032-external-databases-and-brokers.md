@@ -1359,7 +1359,7 @@ Built in `0.16`.
   keep their connections; a pool smaller than the calls in flight still
   moves a spare connection now and then. The bound is unchanged. A
   connect in progress is not waited for (a primary that never answers
-  holds no queue), and a call whose connect could not start now (the
+  holds no queue; changed by the amendment of 2026-12-29), and a call whose connect could not start now (the
   backoff, or another attempt under way) closes nothing. So `pool` is
   sized at least to the primaries plus the calls in flight wanted: a
   call to a primary whose only connection is held by a slow call can
@@ -1639,3 +1639,27 @@ the password: a guest can make the server answer an error whose word it
 chooses (a script's `error_reply`), so a comparison would let it test
 guesses. Status replies, bulk strings and every other reply node are the
 guest's data, as rows are for SQL.
+
+## Amendment of 2026-12-29: a connect in progress is waited for
+
+The rule of 2026-12-15 (#662) did not wait for a connect in progress. The
+pool full, each call for an endpoint with none in use then closed another
+endpoint's idle connection and opened its own, for as long as the first
+connect took. Where opening takes longer than a call (TLS and a login some
+way from the server), a burst to one endpoint took the whole pool, the calls
+to the others took it back the same way, and this could go on for as long as
+the calls did: about 65 connections a second for twelve callers, a pool of 4
+and three endpoints, and a quarter of the calls per second.
+
+- **A connection being opened counts as one in use** at the endpoint its
+  connect goes to first, from the checkout that gave its slot until the
+  connect ends. A call for that endpoint waits for it by the same rules: it
+  closes another endpoint's connection only when that one has served nothing
+  for 250 ms, or, once the call has waited 500 ms (half its wait if shorter),
+  when that one's endpoint keeps another.
+- **An endpoint that never answers a connect** holds its calls until their
+  wait for a connection ends, with `pool busy`. Before, each opened its own
+  connect and ended the same way, `unavailable`, with nothing sent, and took
+  the connections of the endpoints that do answer.
+- **The two times are unchanged.** With calls so slow that a queue waits
+  500 ms, a connection still moves between endpoints, a few a second at most.

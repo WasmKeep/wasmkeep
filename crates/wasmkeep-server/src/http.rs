@@ -1354,12 +1354,11 @@ impl Metered {
                     .collect();
                 let gauges: Vec<crate::metrics::Gauges> =
                     running.iter().map(ActorService::gauges).collect();
-                let process = crate::metrics::Gauges::of_process(&gauges);
                 let identities: Vec<crate::metrics::Identity> = running
                     .iter()
                     .map(|a| a.metrics_identity().clone())
                     .collect();
-                crate::metrics::render_for_apps(process, &identities, &table.runs())
+                crate::metrics::render_for_apps(&gauges, &identities, &table.runs())
             }
         }
     }

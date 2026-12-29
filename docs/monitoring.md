@@ -330,7 +330,7 @@ its first request.
 | `wasmkeep_requests_abandoned_total` | counter | Requests and actor calls not run because their sender had gone while they waited in the actor's queue (behind a long event, or a takeover's restore): a client that closed its connection, or a caller whose call timed out. Nobody would get the answer, and nothing they would have written was acknowledged. A request that has started runs to its end. Seen only for a request received whole (no body, or one that arrived in the server's first read, about 8 KiB): one whose body is still streaming (larger, chunked, or waiting for `100 Continue`) runs as before. |
 | `wasmkeep_early_objects_total{outcome}` | counter | Objects of an actor's history that this node read while the actor's node was only suspected dead: each one `read`, then `used` by the restore here, or `dropped` (the actor went elsewhere, or the bucket shows another object by then). Many dropped and few used: the reads were for nothing, and cost requests. |
 | `wasmkeep_restore_read_seconds` | histogram | One object (a segment or a snapshot) a restore read from the bucket, from its request to its last byte, resends included. A restore keeps up to 8 reads, and 32 MiB by their listed sizes, under way while it applies the objects in order (always at least one, however large); a node's restores together read at most 32 objects and 256 MiB at once, one read counting for at most 32 MiB. The time starts once a read has its share, so waiting for it is not counted, and reads overlap, so their sum can exceed the restore's time. A read is resent when the bucket leaves it unanswered for 5 s, when it takes longer than 5 s plus a second per megabyte read alongside it on the node (its own included), or when the bucket refuses it with an error a resend can get past (after a pause of half a second, then a second, without its share, then the wait for a share again: both are in this time); three tries at most. |
-| `wasmkeep_clock_offset_milliseconds{to}` | gauge | How far this node's clock is ahead (behind: negative) of the bucket's (`to="bucket"`, by the dates of its answers) and of the middle of all nodes' clocks (`to="nodes"`), to about half a second. `WasmKeepClockOff` tells you of the second one beyond 1,000: look at the machine's time service (`timedatectl`, `chronyc tracking`) and have it set the clock. If `bucket` is far and `nodes` is not, the bucket's clock is the wrong one. Absent while not known, as for a bucket whose answers have no date ([leases](protocols/leases.md#a-clock-that-is-off)). |
+| `wasmkeep_clock_offset_milliseconds{to}` | gauge | How far this node's clock is ahead (behind: negative) of the bucket's (`to="bucket"`, by the dates of its answers) and of the middle of all nodes' clocks (`to="nodes"`), to about half a second. `WasmKeepClockOff` tells you of the second one beyond 1,500, more than two right clocks are measured apart: look at the machine's time service (`timedatectl`, `chronyc tracking`) and have it set the clock. If `bucket` is far and `nodes` is not, the bucket's clock is the wrong one. Absent while not known, as for a bucket whose answers have no date ([leases](protocols/leases.md#a-clock-that-is-off)). |
 | `wasmkeep_restore_part_seconds{part}` | histogram | What a restore is made of: `tail` (what the actor's witness held was brought to the bucket first; `peer-held` classes only), `list` (each listing of the actor's history; a takeover with a tail lists once more in its `tail`), `read` (the objects read and applied; those read early cost nothing here), and `whole` (a restore that succeeded, all of it). An actor whose history is long has a long `list`: it grows with the writes of the history kept (`--history-retention-secs`), not with the size of the database. |
 | `wasmkeep_takeover_seconds{step}` | histogram | After a node died: how long after its actors were free (15 s after its last lease write) this node had fenced it (`fenced`, once for each dead node, by the node that wrote the fence), and took each actor (`taken`). An actor is taken when somebody asks for it, so a long `taken` may be a quiet actor and no fault. What comes before is the lease and its grace, and is no part of it. |
 | `wasmkeep_restore_failures_total` | counter | Restores of an actor from the bucket that did not complete, whatever the reason: a read that failed three times, the bucket refusing, the deadline of its reads (30 s, plus a second per megabyte and a second per eight objects of what it reads, counting the time it waits for the bucket to give it the next object: not the listing, local disk work, waiting for a turn among the node's other restores, or the seconds those restores' bytes in flight add to a read's limit), a history that cannot be restored, or a local file error. A restore that fails before its database is complete leaves the node's files as they were; one that fails putting the complete database in place (a local file error) has set the previous file aside, and the next restore reads the bucket again either way. For the bucket's reasons the request that woke the actor got a 503 with `Retry-After` and the next one restores again from a fresh listing; the log line `restore failed` names the actor and the reason. A few during a bucket incident are expected; steadily rising with a healthy bucket means actors that cannot be restored in their time (see `wasmkeep_restore_read_seconds`) or a damaged history. |
@@ -419,6 +419,11 @@ its first request.
 | `wasmkeep_records_removed_total{by}` | counter | Ownership records of ended actors removed with their last history ([ADR 0054](adr/0054-ownership-records-that-are-removed.md)), by who removed them: the removal `pass` of the collecting node, idle `expiry` when it visits a deleted actor, or a `finisher` of a removal another node left (its mark found stale). Rises by the actors that ended a day (`--ended-record-age-secs`) before. `wasmkeep cluster verify` notes a mark older than a removal takes. |
 | `wasmkeep_local_reclaimed_total`, `wasmkeep_local_reclaimed_bytes_total` | counter | Removed actors whose local files this node reclaimed, and the bytes they held ([ADR 0054](adr/0054-ownership-records-that-are-removed.md), amendment 25): every node sweeps its own databases of the app, 1,000 a pass every 10 minutes, and removes those of an actor it holds no longer whose record and history are gone from the bucket. Rises on the nodes that held actors before another node removed them, a day or so after they ended. Only copies this node wrote to this bucket root are reclaimed (a marker `.reclaim` in the app's folder of databases, and the object `apps/<tenant>/<app>/reclaim-root`). A file with no sidecar, one changed since its sidecar (writes never uploaded), a copy a restore set aside, a copy with no matching reclaim marker or written to another bucket root, and a long name shortened with a hash are kept. |
 | `wasmkeep_local_copies{tenant,app}`, `wasmkeep_local_copies_bytes{tenant,app}` | gauge | Older databases that restores set aside on this node's disk, and the bytes they take, counted at the start and every hour. No node reads them again, and none goes by itself before its actor is deleted: [which may be removed](cluster.md#copies-a-restore-set-aside). Rising steadily: actors come back to this node long after they left it. |
+| `wasmkeep_local_copies_not_in_use{tenant,app}`, `wasmkeep_local_copies_not_in_use_bytes{tenant,app}` | gauges | [Local copies not in use](#local-copies-not-in-use) on this node at the last complete walk, and their bytes. |
+| `wasmkeep_local_copies_not_in_use_oldest_seconds{tenant,app}` | gauge | Seconds since the oldest database in that count was last modified, measured when the walk ended. Zero if there were none. |
+| `wasmkeep_local_copy_scan_timestamp_seconds{tenant,app}` | gauge | Unix time when the last complete walk ended. |
+| `wasmkeep_local_copy_scan_entries_total{tenant,app}`, `wasmkeep_local_copy_scan_stats_total{tenant,app}` | counters | Directory entries visited, including repeat visits, and file metadata lookups, including checks for absent files. Both include work on unfinished walks. |
+| `wasmkeep_local_copy_scan_errors_total{tenant,app}` | counter | Walks abandoned because a directory or file metadata could not be read. The last complete result stays on the page. |
 | `wasmkeep_https_connections_total{outcome}` | counter | Connections to the [HTTPS port](deploy/https.md), by how their handshake ended: `ok`, `failed`, `timed_out` (10 s), or `address_full`: closed before one, since the client's address holds as many as it may (`--max-connections-per-address`). |
 | `wasmkeep_https_certificate_end_seconds{name}` | gauge | When a certificate of the [HTTPS port](deploy/https.md) ends, in seconds since 1970, by the first name it is for. Alert at 14 days. |
 | `wasmkeep_https_certificate_refused{name}` | gauge | 1 while the certificate's files hold another that the node does not take; the log says why, and the one before is served. |
@@ -470,6 +475,31 @@ its first request.
 Not there yet: traps by reason
 (`wasmkeep_events_total{outcome="failed"}` and
 `wasmkeep_cpu_budget_exceeded_total` cover them for now).
+
+### Local copies not in use
+
+A replicated app can leave a database on disk after an actor moves or
+hibernates. The node counts databases it can match to actor names, excluding
+actors resident, held, parked, waking, moving or restoring here. It skips
+open databases, actors with sockets, a WAL with data, temporary restore or
+sidecar files, and actors with files set aside by a restore. Bytes are file
+lengths for the database, sidecar and shared memory file where present.
+A missing sidecar does not rule out a database.
+
+The four gauges first appear after a whole walk. They describe observations
+made over time. A file or actor that changes during the walk may only be
+reflected in the next one. Age measures database modification time, not
+time since a move. The node reads no file contents and makes no bucket
+requests for this report. It cannot tell who owns the actor now or whether
+the bucket has the same data. **Do not use these numbers to decide which
+files to remove.** The report removes nothing.
+
+The process gives apps turns six seconds apart, each for up to 1,000 directory
+entries: about an hour for a walk over 100,000 actors. Each class is read once for set-aside names and again for databases.
+Above 1,024 distinct names with files set aside, the node repeats those
+passes for the remaining names. Each database checked costs at most six
+file metadata lookups. After a walk the app waits a minute before joining
+the queue again. A restart starts the walk over.
 
 ### App limits
 
@@ -949,7 +979,7 @@ the target list has no `up` sample.
   ends within 14 days and was not renewed.
 - `WasmKeepCertificateRefused` means a node has not taken a certificate's new files
   for an hour. The one before is served to its end.
-- `WasmKeepClockOff` means a node's clock was more than a second off from the other nodes'
+- `WasmKeepClockOff` means a node's clock was more than 1.5 s off from the other nodes'
   for five minutes. Have the machine's time service set it
   ([how far is safe](protocols/leases.md#a-clock-that-is-off)).
 - `WasmKeepPoolFull` means all connections in a binding's confirmed share

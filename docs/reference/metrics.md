@@ -123,6 +123,13 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_local_reclaimed_bytes_total` | counter | none | Bytes those reclaimed files held. |
 | `wasmkeep_local_copies` | gauge | app | Older databases of the app's actors that restores set aside on this node's disk, counted at the start and every hour (ADR 0054, amendment 33). |
 | `wasmkeep_local_copies_bytes` | gauge | app | Bytes those copies take. |
+| `wasmkeep_local_copies_not_in_use` | gauge | app | [Local copies not in use](../monitoring.md#local-copies-not-in-use) on this node at the last complete walk. Absent until a first walk has ended. |
+| `wasmkeep_local_copies_not_in_use_bytes` | gauge | app | Bytes of those copies. |
+| `wasmkeep_local_copies_not_in_use_oldest_seconds` | gauge | app | Seconds since the oldest database among them was last modified, at the end of that walk; 0 with none. |
+| `wasmkeep_local_copy_scan_timestamp_seconds` | gauge | app | Unix time when the last complete walk ended. |
+| `wasmkeep_local_copy_scan_entries_total` | counter | app | Directory entries visited, repeat visits included. |
+| `wasmkeep_local_copy_scan_stats_total` | counter | app | File metadata lookups, those of absent files included. |
+| `wasmkeep_local_copy_scan_errors_total` | counter | app | Walks given up because a directory or a file's metadata could not be read. |
 
 ## Cluster, leases and failover
 

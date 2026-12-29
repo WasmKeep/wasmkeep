@@ -1,5 +1,5 @@
 //! Says how far this node's clock is from the others' (`wasmkeep_cluster::clock_check`): in
-//! its heartbeat, in two metrics and, from the skew on, in the log. **Nothing goes by it:** the
+//! its heartbeat, in two metrics and, once it is surely off, in the log. **Nothing goes by it:** the
 //! lease, the fences, the takeovers and the readiness of the node are as without it.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -15,8 +15,8 @@ const SAID_EVERY_MS: u64 = 600_000;
 /// See the module documentation.
 #[derive(Debug)]
 pub(super) struct Clocks {
-    /// From when on it is worth a warning: the skew the lease allows.
-    warn_ms: u64,
+    /// The skew the lease allows.
+    skew_ms: u64,
     /// What saw the bucket's answers; `None`: no dates (a directory, a test).
     bucket: Option<Arc<crate::settle::Settle>>,
     said_ms: AtomicU64,
@@ -25,7 +25,7 @@ pub(super) struct Clocks {
 impl Clocks {
     pub(super) fn new(config: &LeaseConfig, bucket: Option<Arc<crate::settle::Settle>>) -> Self {
         Self {
-            warn_ms: config.max_skew_ms(),
+            skew_ms: config.max_skew_ms(),
             bucket,
             said_ms: AtomicU64::new(0),
         }
@@ -48,7 +48,7 @@ impl Clocks {
                 written_at_ms: n.written_at_ms,
             });
             let others = clock_check::others((mine, now_ms(), offset), words);
-            clock_check::off_by(offset, &others, self.warn_ms)
+            clock_check::off_by(offset, &others, self.skew_ms)
         });
         crate::metrics::clock_offsets(of_bucket, off);
         self.say(of_bucket, off);
@@ -57,7 +57,7 @@ impl Clocks {
 
     fn say(&self, of_bucket: Option<i64>, off: Option<i64>) {
         let Some(ms) = off.or(of_bucket) else { return };
-        if ms.unsigned_abs() <= self.warn_ms {
+        if ms.unsigned_abs() <= clock_check::told_from_ms(self.skew_ms) {
             return;
         }
         let steady = now().steady_ms;
@@ -83,5 +83,42 @@ impl Clocks {
                  (`timedatectl`, `chronyc tracking`)"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a node whose bucket's answers took 904 ms, dated `ahead_ms` ahead of its clock,
+    /// finds beside another that says `other_ms`, and whether it warns.
+    fn found(ahead_ms: i64, other_ms: i64) -> (i64, bool) {
+        let settle = crate::settle::Settle::new();
+        settle.dated_slowly(904, ahead_ms);
+        let clocks = Clocks::new(&LeaseConfig::default_safe(), Some(settle));
+        let at = now_ms().saturating_add_signed(ahead_ms);
+        let body = format!(
+            "wasmkeep-node 3\nlive beef\n{at}\nb\nhttp://b\n0.28.0\n\n\n\nserving\n\ntake clock={other_ms}\n"
+        );
+        let other = NodeInfo::decode(body.as_bytes()).expect("a heartbeat");
+        let off = clocks.compare(&[other], "a").expect("both say one");
+        (off, clocks.said_ms.load(Relaxed) != 0)
+    }
+
+    /// Both clocks are right. The bucket dated this node's requests as they came, at the end
+    /// of a second, and answered late; the other node was measured wrong the other way.
+    #[test]
+    fn what_the_measure_itself_is_wrong_by_gives_no_warning() {
+        let (off, warned) = found(-999, -51);
+        assert!((1_000..1_100).contains(&off), "{off}");
+        assert!(!warned, "warned at {off} ms, and no clock is off");
+    }
+
+    /// With the same answers, a clock that is really three seconds behind.
+    #[test]
+    fn a_clock_that_is_really_off_gives_one_however_it_is_measured() {
+        let (off, warned) = found(3_000 - 999, -51);
+        assert!((-3_000..-1_500).contains(&off), "{off}");
+        assert!(warned, "no warning at {off} ms");
     }
 }

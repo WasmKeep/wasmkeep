@@ -15,9 +15,14 @@ keeps them free of a version of their own.
 
 ROADMAP.md must not lag behind the version. Guides describe the current
 release and may refer to the preceding minor for upgrades.
+
+And the Rust code of the node and the CLI says `wasmkeep_cluster::VERSION`
+where it means the version of a node, never the package's own
+(PACKAGE_VERSION below).
 """
 import ast
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -62,6 +67,42 @@ REGISTRY_READMES = [
     'sdks/typescript/README.md',
     'sdks/python/README.md',
 ]
+
+# A node's version is `wasmkeep_cluster::VERSION`. CI runs the suites as the
+# next release too, and a build for that says another version than the
+# package's, which cargo gives as CARGO_PKG_VERSION: a node or a lease that a
+# test makes up with the package's is one release behind in that run, and the
+# test fails first on a release's pull request. These files mean the
+# package's; each with its reason.
+CRATES = ['crates/wasmkeep-cluster', 'crates/wasmkeep-server', 'crates/wasmkeep-cli']
+PACKAGE_VERSION = {
+    'crates/wasmkeep-cluster/build.rs': 'makes VERSION from it',
+    'crates/wasmkeep-cluster/src/lib.rs': 'tests how VERSION is made',
+    'crates/wasmkeep-cli/tests/version.rs': 'tests how VERSION is made',
+    'crates/wasmkeep-cli/src/new_cmd.rs': 'the SDK of that release, for a new project',
+    'crates/wasmkeep-cli/tests/new_project.rs': 'the SDK of that release, for a new project',
+    'crates/wasmkeep-cli/src/usage.rs': 'the release alone is reported, not a commit',
+    'crates/wasmkeep-server/src/connect/nats.rs': 'what a NATS server is told of its client',
+}
+
+
+def package_versions():
+    """Where CRATES use the package's version and are not meant to, and the
+    files of PACKAGE_VERSION that do not use it any more."""
+    uses = {}
+    for crate in CRATES:
+        for folder, folders, files in os.walk(root / crate):
+            folders[:] = [f for f in folders if f not in ('target', 'node_modules')]
+            for path in (pathlib.Path(folder, f) for f in files if f.endswith('.rs')):
+                file = path.relative_to(root).as_posix()
+                uses[file] = [number for number, line in enumerate(path.read_text().splitlines(), 1)
+                              if 'CARGO_PKG_VERSION' in line.split('//', 1)[0]]
+    for file, lines in sorted(uses.items()):
+        if file not in PACKAGE_VERSION:
+            yield from (f"{file}:{line}: the package's version: a node's is wasmkeep_cluster::VERSION "
+                        '(PACKAGE_VERSION in scripts/check-versions.py lists the exceptions)' for line in lines)
+        elif not lines:
+            yield f'{file}: does not use CARGO_PKG_VERSION: take it out of PACKAGE_VERSION'
 
 
 # Historical pages describe a particular release. The CLI reference is generated
@@ -226,7 +267,11 @@ for file in filter(None, listed.split('\0')):
                                   f'the workspace version is {expected}')
 if (root / 'ROADMAP.md').exists():
     errors += roadmap((root / 'ROADMAP.md').read_text(), expected)
+misused = list(package_versions())
+if misused:
+    print('\n'.join(misused), file=sys.stderr)
 if errors:
     print('\n'.join(errors), file=sys.stderr)
     print('Check the release in Cargo.toml against the manifests and documentation.', file=sys.stderr)
+if errors or misused:
     sys.exit(1)

@@ -814,7 +814,7 @@ impl Report {
     }
 
     /// The live nodes whose clock is further from the middle of all than the skew (the default
-    /// timings), each with how far.
+    /// timings) and what it is measured to, each with how far.
     fn clocks_off(&self) -> Vec<(&str, i64)> {
         let skew = wasmkeep_server::LeaseConfig::default_safe().max_skew_ms();
         // Several nodes of a process have one clock.
@@ -830,7 +830,7 @@ impl Report {
             let others = said.iter().filter(|(p, _)| *p != process);
             let others: Vec<i64> = others.map(|(_, (_, ms))| *ms).collect();
             let off = wasmkeep_cluster::clock_check::off_by(*ms, &others, skew).unwrap_or(0);
-            if off.unsigned_abs() > skew {
+            if off.unsigned_abs() > wasmkeep_cluster::clock_check::told_from_ms(skew) {
                 found.push((*node, off));
             }
         }
@@ -2126,6 +2126,11 @@ mod tests {
                 .0
                 .is_empty()
         );
+        // What two right clocks can be measured apart.
+        let clocks = [("a", Some(952)), ("b", Some(-50)), ("c", Some(-50))];
+        assert!(warned(&clocks).0.is_empty());
+        let clocks = [("a", Some(1_551)), ("b", Some(50)), ("c", Some(50))];
+        assert_eq!(warned(&clocks).0.len(), 1);
     }
 
     /// A live node lease dated ahead of this clock by more than the allowed

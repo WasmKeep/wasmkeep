@@ -80,7 +80,8 @@ it, or raise the limit, before a slow runner stops it.
 
 The tests on macOS run nightly and when CI is started by hand. They are
 not part of `full suite` and do not gate a release: macOS is no release
-target. A red macOS run becomes an issue.
+target. A red macOS run becomes an issue. They leave out the cluster suite's
+copy over mutual TLS (`cluster_over_tls`), which runs on Linux.
 
 The commit of a release pull request (its title, and so its squashed
 commit's message, starts with `release: `) is never cancelled by a later
@@ -289,8 +290,8 @@ how nodes behave in a cluster (step 7 above), and it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from v0.26.1 to this checkout's version
-./scripts/mixed-version.sh v0.26.1    # or OLD_VERSION=v0.26.1
+./scripts/mixed-version.sh            # from v0.27.0 to this checkout's version
+./scripts/mixed-version.sh v0.27.0    # or OLD_VERSION=v0.27.0
 ```
 
 The checkout must report a different version from the old release. Each

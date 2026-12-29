@@ -107,7 +107,7 @@ async fn answer(
     // came.
     let answer = Answer {
         deploy: deploy(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        version: wasmkeep_cluster::VERSION.to_owned(),
         settled,
         called,
     };

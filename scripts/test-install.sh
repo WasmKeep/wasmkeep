@@ -95,9 +95,10 @@ installs() { # what, the version that is there after it, arguments
 refuses() { # what, what it says, arguments; and all is as it was
   what=$1 says=$2
   shift 2
-  before=$(ls -lai "$d")
+  # Not the directory's own line: a stage that came and went changes its time.
+  before=$(ls -lAi "$d")
   run "$@"
-  if [ "$status" != 0 ] && said "$says" && [ "$before" = "$(ls -lai "$d")" ]; then ok "$what"; else bad "$what"; fi
+  if [ "$status" != 0 ] && said "$says" && [ "$before" = "$(ls -lAi "$d")" ]; then ok "$what"; else bad "$what"; fi
 }
 alone() { [ "$(ls -A "$d")" = wasmkeep ]; }
 asked_nothing() { [ ! -s "$t/asked" ]; }

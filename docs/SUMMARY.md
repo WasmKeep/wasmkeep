@@ -55,6 +55,7 @@
 - [Three nodes](deploy/three-nodes.md)
 - [Several apps on one node](deploy/several-apps.md)
 - [Buckets: what WasmKeep needs](deploy/buckets.md)
+- [Deploy from GitHub Actions](deploy/from-github.md)
 - [Who changed an app?](deploy/changes.md)
 - [Before you encrypt an app's state](deploy/encrypted-state.md)
 - [Encrypting an app's state, from start to end](deploy/encrypting-an-app.md)

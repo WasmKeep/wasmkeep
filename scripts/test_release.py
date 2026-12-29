@@ -339,8 +339,19 @@ class ReleaseNotes(unittest.TestCase):
             shutil.copy2(HERE / 'release-notes.sh', root / 'scripts')
             for path, page in rb.note_pages('0.13.1', '2026-12-09', text, ['**Breaking:** a.'], limit):
                 (root / path).write_text(page)
-            return subprocess.run(['sh', str(root / 'scripts/release-notes.sh'), version], check=True,
-                                  capture_output=True, text=True).stdout
+            whole = subprocess.run(['sh', str(root / 'scripts/release-notes.sh'), version], check=True,
+                                   capture_output=True, text=True).stdout
+        if not whole:
+            return whole
+        # What WasmKeep is and where to begin, then the notes.
+        what, links, blank, text = whole.split('\n', 3)
+        self.assertTrue(what.startswith('WasmKeep runs stateful actors'), what)
+        self.assertIn(f'/blob/v{version}/README.md#start-here)', links)
+        self.assertEqual(blank, '')
+        return text
+
+    def test_a_page_without_text_prints_nothing(self):
+        self.assertEqual(self.notes('0.13.1', '\n'), '')
 
     def test_the_text_and_its_links(self):
         base = 'https://github.com/WasmKeep/wasmkeep/blob/v0.13.1/'

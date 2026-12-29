@@ -24,6 +24,8 @@ wasmkeep deploy --bucket s3://wasmkeep-demo      # reads ./wasmkeep.toml
   below (classes added that way are `open` unless given `--access`).
 - `--rollback` reads only `[app]` from the file and runs no build.
 
+To build and deploy in separate jobs, see [Deploy from GitHub Actions](deploy/from-github.md).
+
 With flags only:
 
 ```bash

@@ -891,36 +891,15 @@ async fn steady_calls_over_several_endpoints_keep_their_connections() {
     for port in ports {
         c.call("c", far(), "main", to(port), None).await.unwrap();
     }
-    let calls: Vec<_> = (0..12)
-        .map(|i| {
-            let c = Arc::clone(&c);
-            tokio::spawn(async move {
-                let mut ok = 0;
-                for j in 0..30 {
-                    let port = ports[(i + j) % 3];
-                    // A call that waited out its second answers `pool
-                    // busy`: twelve callers share four connections.
-                    match c.call("c", far(), "main", to(port), None).await {
-                        Ok(_) => ok += 1,
-                        Err(e) => assert_eq!(e, Failure::Unavailable("pool busy".into())),
-                    }
-                }
-                ok
-            })
-        })
-        .collect();
-    let mut ok = 0;
-    for call in calls {
-        ok += call.await.unwrap();
-    }
+    let (ok, took) = twelve_callers(&c, ports, 1).await;
     let opened: usize = [&a, &b, &d]
         .iter()
         .map(|s| s.seen.accepted.load(Ordering::SeqCst))
         .sum();
     // Three to warm up, and at most a pool's worth beyond them.
     assert!(
-        opened <= 3 + 4,
-        "{opened} connections opened for 360 calls ({ok} answered)"
+        opened <= 3 + opened_at_most(4, took),
+        "{opened} connections opened for 360 calls in {took:?} ({ok} answered)"
     );
     assert!(ok > 0);
 }
@@ -1035,4 +1014,77 @@ async fn a_failing_endpoint_closes_no_healthy_connection_while_backing_off() {
         assert_eq!(e.unwrap_err(), Failure::Unavailable(CONNECT_FAILED.into()));
     }
     assert_eq!(c.counts("main"), Some((2, 0, 0)));
+}
+
+/// Twelve callers at once, each with 30 calls over the endpoints of
+/// `ports` in turn, `apart` places of it between one caller and the next
+/// (0: all begin with the first): how many were answered, and how long all
+/// took.
+async fn twelve_callers(
+    c: &Arc<AppConnectors>,
+    ports: [u16; 3],
+    apart: usize,
+) -> (usize, Duration) {
+    let started = std::time::Instant::now();
+    let calls: Vec<_> = (0..12)
+        .map(|i| {
+            let c = Arc::clone(c);
+            tokio::spawn(async move {
+                let mut ok = 0;
+                for j in 0..30 {
+                    let port = ports[(i * apart + j) % 3];
+                    // A call that waited out its second answers `pool
+                    // busy`: twelve callers share four connections.
+                    match c.call("c", far(), "main", to(port), None).await {
+                        Ok(_) => ok += 1,
+                        Err(e) => assert_eq!(e, Failure::Unavailable("pool busy".into())),
+                    }
+                }
+                ok
+            })
+        })
+        .collect();
+    let mut ok = 0;
+    for call in calls {
+        ok += call.await.unwrap();
+    }
+    (ok, started.elapsed())
+}
+
+/// The most connections calls over several endpoints may open in `took`: a
+/// pool's worth, and one for each quarter of a second. The pool may give an
+/// endpoint whose calls wait a connection that another left unused for that
+/// long, which it does when each call is slow.
+fn opened_at_most(pool: usize, took: Duration) -> usize {
+    pool + usize::try_from(took.as_millis() / 250).unwrap()
+}
+
+/// #662: opening a connection takes longer than a call (TLS and a login to
+/// a server some way off, or a machine short of CPU), and a burst of calls
+/// goes to one endpoint, then to the next. The calls that wait for an
+/// endpoint wait for the connection being opened to it. When each opened
+/// its own, it closed another endpoint's for room, whose calls then did the
+/// same: 50 to 270 connections for these 360 calls, about 65 a second,
+/// often until the last call, and all took up to four times as long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connects_slower_than_calls_do_not_reopen_connections_for_ever() {
+    let slow = Mode::Slow {
+        hello: 50,
+        answer: 5,
+    };
+    let (a, b, d) = (server(slow).await, server(slow).await, server(slow).await);
+    let loopback = ConnectPolicy::allowing(vec!["127.0.0.1/32".parse().unwrap()]);
+    let c = Arc::new(connectors_for(loopback, &plain_url(a.addr), 4).steering(by_port));
+    let ports = [a.addr.port(), b.addr.port(), d.addr.port()];
+    let (ok, took) = twelve_callers(&c, ports, 0).await;
+    let opened: usize = [&a, &b, &d]
+        .iter()
+        .map(|s| s.seen.accepted.load(Ordering::SeqCst))
+        .sum();
+    // Each endpoint's first burst may take the whole pool once.
+    assert!(
+        opened <= opened_at_most(3 * 4, took),
+        "{opened} connections opened for 360 calls in {took:?} ({ok} answered)"
+    );
+    assert!(ok > 0);
 }

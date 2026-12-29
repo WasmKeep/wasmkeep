@@ -1,6 +1,9 @@
 //! `wasmkeep deploy`: its arguments and the command that uploads and activates a version.
 
 use super::*;
+use object_store::ObjectStore;
+use std::sync::Arc;
+use wasmkeep_cli::changes::DeployReport;
 
 #[derive(Debug, Args)]
 pub(super) struct DeployArgs {
@@ -27,6 +30,18 @@ pub(super) struct DeployArgs {
     /// built in an earlier step).
     #[arg(long)]
     no_build: bool,
+
+    /// Read the project and its files without following links (Unix).
+    /// Use relative paths without .. in the file. If it names build commands,
+    /// pass --no-build to skip them.
+    #[arg(long)]
+    confined: bool,
+
+    /// Print one JSON object on stdout (app, version, seq, request_id and
+    /// result). On refused or uncertain the command fails. Check app changes
+    /// and cluster status before acting on an uncertain result.
+    #[arg(long)]
+    pub(super) json: bool,
 
     /// Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from
     /// the AWS_* environment variables).
@@ -395,12 +410,13 @@ pub(super) fn asset_plan(
     diff: &wasmkeep_server::apps::Diff,
     scan: Option<&assets::Scan>,
     yes: bool,
+    say: &mut dyn FnMut(&str),
 ) -> bool {
     if let Some(scan) = scan {
-        scan.print();
+        scan.print_to(say);
     }
     if let Some(change) = diff.assets {
-        println!("  assets: {change}");
+        say(&format!("  assets: {change}"));
     }
     if diff.assets.is_none() || diff.assets == Some("removed") || yes {
         return true;
@@ -418,7 +434,68 @@ pub(super) fn deploy(
     recording: Recording<'_>,
     kit: Option<wasmkeep_cli::WatchedBucket>,
 ) -> anyhow::Result<()> {
-    let project = project::discover(args.project.as_deref(), args.no_project, args.rollback)?;
+    deploy_with(
+        args,
+        recording,
+        |url| match kit {
+            Some(kit) => Ok((kit.store, kit.prefix, kit.once)),
+            None => {
+                let (store, prefix) = open_bucket(url)?;
+                Ok((store, prefix, wasmkeep_cli::open_bucket_once(url)?))
+            }
+        },
+        &mut |line| println!("{line}"),
+    )
+}
+
+type Say<'a> = &'a mut (dyn FnMut(&str) + Send);
+type Bucket = (Arc<dyn ObjectStore>, String, Arc<dyn ObjectStore>);
+
+fn deploy_with(
+    args: DeployArgs,
+    recording: Recording<'_>,
+    open: impl FnOnce(&str) -> anyhow::Result<Bucket>,
+    stdout: &mut (dyn FnMut(&str) + Send),
+) -> anyhow::Result<()> {
+    let json = args.json;
+    let mut app = args.app.as_ref().map(|(t, a)| format!("{t}/{a}"));
+    let mut report = DeployReport::default();
+    let mut stderr = |line: &str| eprintln!("{line}");
+    let (say, mut row): (Say<'_>, Option<Say<'_>>) = if json {
+        (&mut stderr, Some(stdout))
+    } else {
+        (stdout, None)
+    };
+    let result = execute(args, recording, open, &mut app, &mut report, say, &mut row);
+    // A refusal before there was anything to record.
+    if let Some(row) = row {
+        row(&report.json(app.as_deref()));
+    }
+    if json {
+        return report.exit_status(result);
+    }
+    result
+}
+
+fn execute(
+    args: DeployArgs,
+    recording: Recording<'_>,
+    open: impl FnOnce(&str) -> anyhow::Result<Bucket>,
+    app_name: &mut Option<String>,
+    report: &mut DeployReport,
+    say: &mut (dyn FnMut(&str) + Send),
+    row: &mut Option<Say<'_>>,
+) -> anyhow::Result<()> {
+    let (project, root) = if args.confined {
+        anyhow::ensure!(!args.no_project, "--confined requires a project file");
+        let (p, root) = project::confined::Root::load(args.project.as_deref(), args.rollback)?;
+        (Some(p), Some(root))
+    } else {
+        (
+            project::discover(args.project.as_deref(), args.no_project, args.rollback)?,
+            None,
+        )
+    };
     anyhow::ensure!(
         project.is_some() || !args.no_build,
         "--no-build: there is no project file, so nothing to build"
@@ -434,15 +511,25 @@ pub(super) fn deploy(
         Some(p) => {
             project::refuse_flags(p, &version_flags(&args))?;
             let app = project::app(p, args.app.as_ref())?;
-            let root = std::path::Path::new("/usr/share/zoneinfo");
+            *app_name = Some(format!("{}/{}", app.0, app.1));
+            if args.confined && !args.no_build {
+                anyhow::ensure!(
+                    !project::items(p)
+                        .iter()
+                        .any(|(_, item)| item.build.is_some())
+                        && !p.assets.as_ref().is_some_and(|a| a.build.is_some()),
+                    "--confined cannot run project build commands: build first and pass --no-build"
+                );
+            }
+            let zones = std::path::Path::new("/usr/share/zoneinfo");
             let refusal = "This version does not run scheduled jobs yet.";
-            let schedules = project::jobs::resolve(p, root).context("resolving scheduled jobs")?;
+            let schedules = project::jobs::resolve(p, zones).context("resolving scheduled jobs")?;
             if !p.jobs.is_empty() {
                 // The preview uses the exact rules selected for the writer.
                 // Validate before builds or bucket access.
                 let now = crate::restore_guard::now_ms();
                 for line in schedules.plan(now).context("planning scheduled jobs")? {
-                    println!("{line}");
+                    say(&line);
                 }
                 anyhow::ensure!(
                     wasmkeep_cluster::membership::RUNS_JOBS,
@@ -450,18 +537,31 @@ pub(super) fn deploy(
                 );
             }
             if !args.rollback {
-                if !args.no_build {
+                // A confined project has no build commands, and its paths are not of this
+                // directory.
+                if !args.no_build && !args.confined {
                     project::run_builds(p)?;
                 }
-                let parts = project::read_parts(p, &mut |w| eprintln!("warning: {w}"))?;
+                let parts =
+                    project::read_parts_from(p, root.as_ref(), &mut |w| eprintln!("warning: {w}"))?;
                 let mut changes = project::to_changes(p, parts, schedules.into_schedules());
                 if let Some(assets) = &p.assets {
                     // The [dev] env and connections files are never
                     // published, under any name.
-                    let never = project::never_published(p);
-                    let scan = assets::scan_excluding(&assets.dir, assets.rules.clone(), &never)?;
+                    let scan = if let Some(root) = &root {
+                        root.scan(assets)?
+                    } else {
+                        assets::scan_excluding(
+                            &assets.dir,
+                            assets.rules.clone(),
+                            &project::never_published(p),
+                        )?
+                    };
                     changes.assets = wasmkeep_server::assets::Change::Set(scan.bundle.clone());
                     asset_scan = Some(scan);
+                }
+                if let Some(root) = &root {
+                    root.check_protected(p)?;
                 }
                 changes.assets_verify = args.assets_verify;
                 changes.lift_hold = lift_hold.clone();
@@ -493,13 +593,7 @@ pub(super) fn deploy(
     }
     refuse_front_scope(&args)?;
     let (tenant, name) = &app;
-    let (store, prefix, deletes) = match kit {
-        Some(kit) => (kit.store, kit.prefix, kit.once),
-        None => {
-            let (store, prefix) = open_bucket(&args.bucket)?;
-            (store, prefix, wasmkeep_cli::open_bucket_once(&args.bucket)?)
-        }
-    };
+    let (store, prefix, deletes) = open(&args.bucket)?;
     let operation = if args.rollback {
         Operation::Rollback
     } else if args.recreate {
@@ -523,7 +617,7 @@ pub(super) fn deploy(
         Some(copy) => {
             let (copy, says) =
                 state_cmd::key_is_backed_up(&secrets_keys, &args.secrets_keys, Some(copy))?;
-            println!("{says}");
+            say(&says);
             Some(copy)
         }
         None => None,
@@ -558,8 +652,8 @@ pub(super) fn deploy(
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
             print_lost(diff);
             print_exposed(operator, diff);
-            project::print_plan(&shown, tenant, name, diff);
-            asset_plan(diff, asset_scan.as_ref(), args.yes)
+            project::print_plan(&shown, tenant, name, diff, say);
+            asset_plan(diff, asset_scan.as_ref(), args.yes, say)
         }))
     } else {
         anyhow::ensure!(
@@ -685,25 +779,31 @@ pub(super) fn deploy(
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
             print_lost(diff);
             print_exposed(operator, diff);
-            asset_plan(diff, asset_scan.as_ref(), args.yes)
+            asset_plan(diff, asset_scan.as_ref(), args.yes, say)
         }))
     };
     let result = result.map_err(anyhow::Error::from);
     // Collection is best effort. Even a command killed there has an outcome.
-    rt.block_on(change.finish(&result));
+    *report = rt.block_on(change.finish_deploy(&result));
+    // Also the JSON: whoever kills what follows still learns that it switched.
+    if let Some(row) = row.take() {
+        row(&report.json(app_name.as_deref()));
+    }
     if change.recreated() {
-        println!("{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew");
+        say(&format!(
+            "{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew"
+        ));
         // Not done by itself: a backup from before the encryption may be restored first.
         if let Ok(Some(line)) = rt.block_on(app_ref.state_keys().current())
             && line.used == wasmkeep_server::state_keys::Use::Sealed
         {
-            println!(
+            say(&format!(
                 "{tenant}/{name} is encrypted from its first write, and still takes state in the \
                  clear. Unless you restore a backup from before it was encrypted, end that once \
                  its nodes run: `wasmkeep state seal --finish --app {tenant}/{name} --bucket {} \
                  --secrets-key FILE`",
                 args.bucket
-            );
+            ));
         }
     }
     if (again || change.recreated())
@@ -725,7 +825,7 @@ pub(super) fn deploy(
         change_lines(&deployed, from_file)
     };
     for line in lines {
-        println!("{line}");
+        say(&line);
     }
     if !from_file {
         for warning in deploy_warnings(&deployed.diff, None) {
@@ -742,12 +842,12 @@ pub(super) fn deploy(
         }
     }
     if deployed.newly_marked {
-        println!(
+        say(
             "Access rules now come with deploys: nodes ignore --access from now on, \
-             and refuse it at their next start. Every class not listed is open."
+             and refuse it at their next start. Every class not listed is open.",
         );
     }
-    println!("{}", deployed_line(tenant, name, &deployed, args.rollback));
+    say(&deployed_line(tenant, name, &deployed, args.rollback));
     // Old versions beyond what rollbacks need (ADR 0012). The deploy is
     // done either way: a failure here only leaves them for next time.
     let retention = std::time::Duration::from_secs(args.version_retention_secs);
@@ -755,9 +855,9 @@ pub(super) fn deploy(
     let collected = rt.block_on(app_ref.collect(wasmkeep_server::apps::KEEP_PREVIOUS, retention));
     match collected {
         Ok((0, 0)) => {}
-        Ok((versions, assets)) => println!(
+        Ok((versions, assets)) => say(&format!(
             "removed {versions} old version(s) and {assets} asset object(s) from the bucket"
-        ),
+        )),
         Err(e) => {
             eprintln!("warning: collection failed (the next deploy tries again): {e}")
         }
@@ -818,3 +918,7 @@ pub(super) fn parse_requires(
     }
     Ok((class.to_owned(), set))
 }
+
+#[cfg(all(test, unix))]
+#[path = "deploy_tests.rs"]
+mod tests;
