@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.26.0 (2026-12-29)
+
 - **Encrypted files for an app that begins encrypted:** `deploy --encrypt` now covers an app's files as well as its state. Backups carry them, `verify --deep` opens each, and `deploy --recreate` gives the new app a new key. An app that is already there cannot be switched yet.
 - **Scheduled jobs** from the project file; `wasmkeep app jobs` shows, pauses and runs them. A run that fails is handed over again with the same run ID, up to a number of attempts, so it can arrive more than once. `wasmkeep backup schedule` makes backups on a schedule.
 - **Limits for each app,** SQL time and its queue included, so one busy app does not slow down the others on the same nodes.
 - **`wasmkeep logs`** and a cluster page in the inspector; a node with a full disk keeps room to recover.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.26.0.md)
 
 ## 0.25.0 (2026-12-28)
 
@@ -173,16 +177,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.18.3.md)
 
-## 0.18.2 (2026-12-24)
-
-- Upgrade soon if you restored a shard of a sharded key-value map: since 0.17.0, `check` could say clean while that shard served old rows. The fix is in the SDKs, so build and deploy your app again.
-- Upgrade soon if you run `wasmkeep feed` with `--secrets-key`: its files could be readable by other accounts of the machine. Look once at the ones you have.
-- A client that connects while its actor moves is told to try again, not refused, and a busy actor on a slow bucket answers sooner through another node.
-
-[Full notes](docs/changelog/0.18.2.md)
-
 ## Older versions
 
+- [0.18.2](docs/changelog/0.18.2.md) (2026-12-24): Upgrade soon if you restored a shard of a sharded key-value map: since 0.17.0, `check` could say clean while that shard served old rows. The fix is in the SDKs, so build and deploy your app again.
 - [0.18.1](docs/changelog/0.18.1.md) (2026-12-23): Upgrade soon if your actors write with `RETURNING`: since 0.1.0, such a write could answer an error and be there all the same, so trying again could write twice.
 - [0.18.0](docs/changelog/0.18.0.md) (2026-12-23, breaking): Make each `--connection` file private before you upgrade. A node does not start with one that others can open, which is how Kubernetes and Docker Swarm mount a secret by default. Restoring many small objects is 10 to 30 times faster. Cancelling a restore in place with 0.18 no longer loses the app's files. Run `wasmkeep backup verify` again on an archive you count on: it now reads the files too.
 - [0.17.6](docs/changelog/0.17.6.md) (2026-12-22): Upgrade soon if you use `expire-after-idle`: in rare cases, an actor could be deleted shortly after it was used.
