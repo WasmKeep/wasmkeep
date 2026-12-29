@@ -18,6 +18,7 @@ use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 use super::host::Gate;
 use super::keys::{DEFAULT_CONTENT_TYPE, check_key};
 use super::late::{Claim, Claims, Ended, FileRequests, Waiting, ask};
+use super::sealed::writing;
 use super::streams::{Source, Spooled};
 use super::{MAX_BUFFERED, Namespace, Write, now_ms, random_id, unavailable};
 use crate::settle::Only;
@@ -36,7 +37,7 @@ const REMEMBERED: usize = 4_096;
 /// How long an upload that is given up is waited for to end.
 const ABORT: std::time::Duration = std::time::Duration::from_secs(10);
 /// A multipart upload's part size.
-const PART: usize = 8 * 1024 * 1024;
+pub(super) const PART: usize = 8 * 1024 * 1024;
 
 pub(super) struct Bucket {
     pub(super) store: Arc<dyn ObjectStore>,
@@ -59,6 +60,9 @@ pub(super) struct Bucket {
     labels: std::sync::OnceLock<Arc<str>>,
     /// How files are read that may be encrypted; none where they cannot be.
     pub(super) reading: std::sync::OnceLock<super::sealed::Reading>,
+    /// A test's in place of [`super::MAX_FILE_CEILING`].
+    #[cfg(test)]
+    most: std::sync::OnceLock<u64>,
 }
 
 impl std::fmt::Debug for Bucket {
@@ -139,11 +143,27 @@ impl Bucket {
             claims: Arc::default(),
             labels: std::sync::OnceLock::new(),
             reading: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            most: std::sync::OnceLock::new(),
         })
     }
 
     pub(super) fn label(&self, labels: &Arc<str>) {
         let _ = self.labels.set(Arc::clone(labels));
+    }
+
+    /// The largest object that a file is stored as: what a backup takes, and one PUT.
+    pub(super) fn largest_object(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(most) = self.most.get() {
+            return *most;
+        }
+        super::MAX_FILE_CEILING
+    }
+
+    #[cfg(test)]
+    pub(super) fn takes_objects_of(&self, most: u64) {
+        self.most.set(most).unwrap();
     }
 
     fn labels(&self) -> Arc<str> {
@@ -273,12 +293,17 @@ impl Bucket {
         gate: &Gate,
     ) -> Result<BlobInfo, BlobError> {
         let path = self.path(ns, key)?;
-        self.claims.free(&path).await?;
         let size = body.len() as u64;
+        // What is sent, again too if no answer comes, is sealed once.
+        let (body, stored) = match self.seal(ns, key).await? {
+            Some(seal) => (seal.whole(body, write).await?, writing::stored(write)),
+            None => (body, write.clone()),
+        };
+        self.claims.free(&path).await?;
         let mode = match &write.condition {
             Condition::Any => {
                 let r = self
-                    .replace(&path, PutPayload::from(body), write, gate)
+                    .replace(&path, PutPayload::from(body), &stored, gate)
                     .await?;
                 return Ok(written(key, size, write, r));
             }
@@ -288,7 +313,7 @@ impl Bucket {
         // The client may send it again after an error for an answer. Refused then, it may
         // be for what the first one wrote.
         let doubt = crate::settle::Doubt::default();
-        let mut options = options(write, mode);
+        let mut options = options(&stored, mode);
         options.extensions.insert(doubt.clone());
         let refused = || {
             if doubt.raised() {
@@ -428,6 +453,8 @@ impl Bucket {
     /// upload, whose completion says which version it replaces if the bucket is known to
     /// honour that ([`FileRequests`]). The caller's own condition is not taken there: a
     /// larger body with one is `too-large` rather than written without it.
+    ///
+    /// For an app whose files are encrypted both send the sealed form ([`writing`]).
     pub(super) async fn commit(
         self: &Arc<Self>,
         ns: &Namespace,
@@ -449,7 +476,16 @@ impl Bucket {
             return Err(BlobError::TooLarge);
         }
         let path = self.path(ns, key)?;
-        let mut upload = self.upload(&path, &spooled, write, gate).await?;
+        // Its salt first: it takes a while, and nothing has to be given up if that fails.
+        let (sealer, stored) = match self.seal(ns, key).await? {
+            Some(seal) => {
+                let sealer = seal.begin(&spooled, write, self.largest_object());
+                (Some(sealer.await?), writing::stored(write))
+            }
+            None => (None, write.clone()),
+        };
+        let parts = writing::Parts::new(&spooled, sealer)?;
+        let mut upload = self.upload(&path, parts, &stored, gate).await?;
         // Looked at last: a write that comes between this and the completion is seen.
         let ready = async {
             let conditional = self.requests.proven().await.completion;
@@ -481,7 +517,7 @@ impl Bucket {
     async fn upload(
         &self,
         path: &Path,
-        spooled: &Spooled,
+        parts: writing::Parts,
         write: &Write,
         gate: &Gate,
     ) -> Result<Box<dyn MultipartUpload>, BlobError> {
@@ -494,28 +530,16 @@ impl Bucket {
         // One part at a time, in order: a part is read from the spool file
         // only once the one before it was acknowledged.
         let sent = async {
-            let mut file = Some(std::fs::File::open(&spooled.path).map_err(unavailable)?);
-            let mut left = spooled.size;
-            while left > 0 {
-                let f = file
-                    .take()
-                    .ok_or_else(|| unavailable("the spool file is gone"))?;
-                let want = (left as usize).min(PART);
-                let (f, chunk) = tokio::task::spawn_blocking(move || {
-                    use std::io::Read as _;
-                    let mut f = f;
-                    let mut buf = vec![0u8; want];
-                    f.read_exact(&mut buf).map(|()| (f, buf))
-                })
-                .await
-                .map_err(unavailable)?
-                .map_err(unavailable)?;
-                file = Some(f);
-                left -= chunk.len() as u64;
-                let part = upload.put_part(PutPayload::from(chunk));
+            let mut parts = parts;
+            loop {
+                let (rest, part) = parts.next().await?;
+                let Some(part) = part else {
+                    return Ok(());
+                };
+                parts = rest;
+                let part = upload.put_part(PutPayload::from(part));
                 gate.send(part).await?.map_err(bucket_error)?;
             }
-            Ok(())
         }
         .await;
         if let Err(e) = sent {

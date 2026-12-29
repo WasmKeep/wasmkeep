@@ -29,7 +29,9 @@ use crate::sealed::file::{self, FileForm, Opening, SealedFile, Span};
 use crate::sealed::{DataKey, ObjectName, SealedError};
 use crate::warn_limit::WarnLimit;
 
-/// A file larger than this is opened on a thread that may take its time.
+pub(super) mod writing;
+
+/// A file larger than this is opened or sealed on a thread that may take its time.
 const ASIDE: usize = 256 * 1024;
 
 type Bytes_ = BoxStream<'static, object_store::Result<Bytes>>;
@@ -54,6 +56,11 @@ pub(crate) enum Files {
 pub(crate) trait FileKeys: Send + Sync {
     /// How the files stand, and the lowest data key number that one may be under.
     fn stand(&self) -> (Files, u64);
+
+    /// The data key that a file which is written now is sealed under; `None`: it is written in
+    /// the clear. Asked once for each file that is stored, and when a streamed write begins, for
+    /// its limit. An error refuses the write.
+    async fn seals(&self) -> Result<Option<Arc<DataKey>>, String>;
 
     /// The data key of this number.
     async fn key(&self, number: u64) -> Result<Arc<DataKey>, String>;

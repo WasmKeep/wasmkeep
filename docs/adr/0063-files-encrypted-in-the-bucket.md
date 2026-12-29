@@ -1,7 +1,7 @@
 # 0063. An app's files encrypted in the bucket
 
-- Status: proposed for 0.27. The form of section 2 and the reading of section 5 are
-  built. Nothing writes a sealed file yet, and no app can choose it
+- Status: proposed for 0.27. The form of section 2, the reading of section 5 and the
+  writing of section 6 are built. No app can choose it yet
 - [Issue 967](https://github.com/WasmKeep/wasmkeep/issues/967)
 - Follows [ADR 0030](0030-files-and-static-assets.md) (files) and
   [ADR 0051](0051-actor-state-encrypted-in-the-bucket.md) (state, the data keys, and the
@@ -228,8 +228,47 @@ A listing that meets one fails and names it: left out, nobody would know that it
 **Links lead to nodes** from the step before the first sealed file on. A link to the bucket
 itself would give out the sealed bytes.
 
-## 6. What is still to be written here
+## 6. Writing
 
-Writing through the form, the steps of an app's choice with the gate, the pass
-over old files, and what backup and restore check. Each is added with the change that
-builds it.
+**Every way to write a file seals it,** once the app's files are encrypted: `put`, a streamed
+write, an upload to a link of a node, and the front's files as an actor's. The static assets of a
+deploy are something else and are not sealed.
+
+**The data key is asked for once for each file that is stored.** If it cannot be had, the
+write is refused. It is never stored in the clear instead.
+
+| The file | How it is written |
+| --- | --- |
+| 16 MiB at most | sealed in memory, then one `PUT` with the conditions it had before |
+| Larger | read once for the salt, before anything is sent; then sealed chunk by chunk into parts of 8 MiB, all of one size but the last, since some stores take no others. One part is in memory at a time |
+
+- **A body that comes once waits on the node's disk,** in the file where a streamed write
+  or an upload has always waited, and in the clear. This is about the bucket, not about
+  who has a node. That file goes when the write ends or is cut, and it takes part in the
+  spool budgets. What a node left there when it crashed goes when the app starts on it again.
+- **The second reading must give what the first gave.** If it does not, there is no last
+  chunk, the upload is given up, and the file that was there before stays. Otherwise two files
+  could have one salt.
+- **What is sent again was sealed once.** A repeat after a lost answer is the same bytes.
+- **A write that is cut in the middle leaves the file before it.** Parts of a large one may
+  stay in the bucket, sealed, until its rule for unfinished uploads takes them, as before.
+- **The answer to a write** has the file's size and type, and the object's `ETag`. Writing the
+  same content again gives another `ETag`, also where it did not before. Conditions,
+  and which of two writers comes first, are as they were.
+- **The largest file** is the one whose object has 5 GiB: 5,367,398,550 bytes with a content
+  type of 62 bytes at most, or `--max-blob-bytes` if that is less. A guest's stream fails at the byte
+  that is too much, with that number in the error; one that is found too large only at the end is
+  refused before the first request.
+- **What an app stores is counted as the bucket has it,** tags and headers with it.
+- **Links to upload by lead to a node, as they always did.** What a browser sent to the
+  bucket itself would lie there in the clear.
+
+**A rotation in the middle of a write does no harm.** No data key is ever deleted, and the
+oldest number that files may be under does not move with it, only with `deploy --recreate`,
+which begins once the app's nodes have stopped. A later pass that seals files anew, so that an old
+key can go, has to know what is still being written under it.
+
+## 7. What is still to be written here
+
+The steps of an app's choice with the gate, the pass over old files, and what backup and
+restore check. Each is added with the change that builds it.

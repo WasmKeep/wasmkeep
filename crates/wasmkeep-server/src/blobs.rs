@@ -538,10 +538,12 @@ impl Blobs {
 
     /// A file to spool a streamed write to, until [`Self::commit`]: with
     /// `reserve`, that many bytes of the spool budgets are held first (an
-    /// upload link's size), else each byte is charged as it is written.
+    /// upload link's size), else each byte is charged as it is written. `kind` is the type
+    /// that the file will have.
     pub(crate) async fn spool(
         &self,
         ns: &Namespace,
+        kind: &str,
         reserve: Option<u64>,
     ) -> Result<streams::Spool, BlobError> {
         if let Err(e) = self.quota() {
@@ -558,12 +560,13 @@ impl Blobs {
                 "the node has no spool space for this write now; retry later".into(),
             ));
         }
-        let path = match &self.backend {
-            Backend::Bucket(b) => b.spool_path(),
-            Backend::Disk(d) => d.spool_path(ns).await?,
+        let (path, most) = match &self.backend {
+            Backend::Bucket(b) => (b.spool_path(), b.largest_file(kind).await?),
+            Backend::Disk(d) => (d.spool_path(ns).await?, None),
             Backend::Off(why) => return Err(BlobError::Unavailable(why.clone())),
         };
-        streams::Spool::create(path, self.max_file, held).await
+        let most = most.map_or(self.max_file, |most| most.min(self.max_file));
+        streams::Spool::create(path, most, held).await
     }
 
     /// Makes a spooled write the file at `key`, with its condition.

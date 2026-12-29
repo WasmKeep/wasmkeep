@@ -62,6 +62,8 @@ fn sealed(file: &[u8]) -> Vec<u8> {
     sealed_as(5, KEY, KIND, file)
 }
 
+mod writing;
+
 /// The app's step and its keys, 3 to 7 of them.
 struct Stands(Mutex<(Files, u64)>);
 
@@ -69,6 +71,15 @@ struct Stands(Mutex<(Files, u64)>);
 impl FileKeys for Stands {
     fn stand(&self) -> (Files, u64) {
         *self.0.lock().unwrap()
+    }
+
+    async fn seals(&self) -> Result<Option<Arc<DataKey>>, String> {
+        let (files, oldest) = self.stand();
+        if files < Files::Sealed {
+            return Ok(None);
+        }
+        // A test that has the oldest beyond every key has none to write with.
+        self.key(oldest.max(5)).await.map(Some)
     }
 
     async fn key(&self, number: u64) -> Result<Arc<DataKey>, String> {
@@ -105,6 +116,8 @@ struct Watched {
     fails_after: Mutex<Option<usize>>,
     /// It answers whatever version is asked for.
     any_version: AtomicBool,
+    /// The uploads in parts: what became of them.
+    parts: Arc<writing::Parts>,
 }
 
 impl std::fmt::Debug for Watched {
@@ -138,7 +151,18 @@ impl ObjectStore for Watched {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        let body = payload.iter().flatten().copied().collect();
+        self.parts.puts.lock().unwrap().push(body);
+        let put = self.inner.put_opts(location, payload, opts).await;
+        if self.parts.loses() {
+            let kind = object_store::client::HttpErrorKind::Interrupted;
+            let source = object_store::client::HttpError::new(kind, std::io::Error::other("lost"));
+            return Err(object_store::Error::Generic {
+                store: "watched",
+                source: Box::new(source),
+            });
+        }
+        put
     }
 
     async fn put_multipart_opts(
@@ -146,7 +170,8 @@ impl ObjectStore for Watched {
         location: &Path,
         opts: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
+        let upload = self.inner.put_multipart_opts(location, opts).await?;
+        Ok(self.parts.watch(upload))
     }
 
     async fn get_opts(
