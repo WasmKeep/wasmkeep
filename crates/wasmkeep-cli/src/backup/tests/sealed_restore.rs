@@ -624,6 +624,15 @@ async fn a_line_that_moves_while_a_restore_copies_stops_it() {
     args.run = Some(undo);
     app.restore(&args, &live).await.unwrap();
     assert_eq!(app.state(&live, "", &app.key).await, before);
+    // Who asks for the first one is not told that it was done: the undo is another operation.
+    let begun = journal["nonce"].as_str().unwrap().to_owned();
+    let ends = optional(&live, "apps/acme/shop/restored").await.unwrap();
+    let ends = String::from_utf8(ends.unwrap()).unwrap();
+    args.run = None;
+    args.resume = Some(begun);
+    why(app.restore(&args, &live).await, &["undone"]);
+    args.resume = Some(ends);
+    app.restore(&args, &live).await.unwrap();
     let now = keys_in(&live, "").current().await.unwrap();
     assert_eq!(now, Some(line(0, 0, Use::SealedOnly)));
 }
