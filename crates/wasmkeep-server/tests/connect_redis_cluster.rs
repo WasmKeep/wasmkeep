@@ -1228,9 +1228,10 @@ async fn a_node_outside_the_bindings_allow_connection_never_gets_its_credentials
 /// 5061, `foo` to 12182: one key per primary.
 ///
 /// The binding's one bound is shared by every primary: a call to a
-/// primary whose connection is in use waits for it, and closes another
-/// primary's idle connection to open its own only when its primary has
-/// none, or that idle one has sat unused (`connect/pool.rs`, `checkout`).
+/// primary with a connection in use or being opened waits for it, and
+/// closes another primary's idle connection to open its own only when its
+/// primary has none, or that idle one has sat unused (`connect/pool.rs`,
+/// `checkout`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_static_cluster_under_steady_calls_keeps_its_connections() {
     let all = Arc::new(OnceLock::<[SocketAddr; 3]>::new());
@@ -1279,6 +1280,7 @@ async fn a_static_cluster_under_steady_calls_keeps_its_connections() {
     }
     let warm: usize = nodes.iter().map(|(_, n)| n.load(Ordering::SeqCst)).sum();
     // Twelve actors at once, each 30 calls over the three primaries.
+    let started = std::time::Instant::now();
     let mut calls = Vec::new();
     for i in 0..12 {
         let node = Arc::clone(&node);
@@ -1294,11 +1296,16 @@ async fn a_static_cluster_under_steady_calls_keeps_its_connections() {
         c.await.unwrap();
     }
     let total: usize = nodes.iter().map(|(_, n)| n.load(Ordering::SeqCst)).sum();
+    let took = started.elapsed();
     // At most a pool's worth of connections beyond the warm ones: 360
     // calls with nothing moving must not reopen connections call by call.
+    // And one for each quarter of a second: on a slow machine the calls
+    // take long enough for a primary to leave a connection unused for that
+    // time while another's calls wait, and it is then given to them.
+    let at_most = 4 + usize::try_from(took.as_millis() / 250).unwrap();
     assert!(
-        total - warm <= 4,
-        "{} connections opened for 360 calls ({warm} to warm up)",
+        total - warm <= at_most,
+        "{} connections opened for 360 calls in {took:?} ({warm} to warm up)",
         total - warm
     );
 }

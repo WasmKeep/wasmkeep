@@ -80,10 +80,11 @@ pub(super) enum Fit {
     Use,
     /// It serves other calls, not this one: it stays idle. When the pool
     /// is full such a connection is closed to make room only when the
-    /// call's own endpoint has no connection in use to wait for, when it
-    /// sat idle a while, or when the call waited a while (#662): so a call
-    /// to one endpoint is never starved by idle connections to another,
-    /// and steady calls over several endpoints do not reopen connections.
+    /// call's own endpoint has no connection to wait for (in use, or
+    /// opening), when it sat idle a while, or when the call waited a while
+    /// (#662): so a call to one endpoint is never starved by idle
+    /// connections to another, and steady calls over several endpoints do
+    /// not reopen connections.
     Skip,
     /// It is no longer on the right endpoint (a failover, a moved shard):
     /// closed, never reused.
