@@ -648,7 +648,7 @@ fn an_app_made_again_names_the_nodes_that_are_too_old_for_it() {
     let url = format!("s3://{bucket}/{prefix}");
     for (id, version) in [
         ("old-one", "0.17.6"),
-        ("this-one", env!("CARGO_PKG_VERSION")),
+        ("this-one", wasmkeep_cluster::VERSION),
     ] {
         let lease = format!(
             "wasmkeep-node 3\nreleased beef\n1000\n{id}\nhttp://127.0.0.1:9\n{version}\n\
