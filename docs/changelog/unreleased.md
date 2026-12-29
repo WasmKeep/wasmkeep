@@ -37,8 +37,9 @@
   and [when a proxy is less work](../deploy/https.md#https-without-a-proxy).
 
 - A node says how far its **clock is off** from the other nodes', and warns from 1 s on. `cluster
-  status` and `wasmkeep_clock_offset_milliseconds` show it. Nothing else changes: it is for
-  you to set the clock ([details](../protocols/leases.md#a-clock-that-is-off)).
+  status` and `wasmkeep_clock_offset_milliseconds` show it, and the alert `WasmKeepClockOff` tells you
+  after five minutes. Nothing else changes: it is for you to set the clock
+  ([details](../protocols/leases.md#a-clock-that-is-off)).
 
 - In an app whose **files are encrypted in the bucket**, a file that is written again gets another
   `etag` each time, also with the same content. [Files](../files.md) says what to compare instead.
