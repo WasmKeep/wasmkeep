@@ -142,8 +142,10 @@ void wk_queue_encode_bodies(wk_writer *w, const wk_bytes *bodies, size_t count);
 /* Decoded bodies: free with wk_kv_keys_free. */
 bool wk_queue_decode_bodies(const void *p, size_t len, wk_kv_keys *out);
 
-void wk_queue_encode_dead(wk_writer *w, const wk_queue_dead_letter *items, size_t count);
-bool wk_queue_decode_dead(const void *p, size_t len, wk_queue_dead_letters *out);
+/* The dead letters of a listing, or of a page, which also says of each whether
+ * its body was left out. */
+void wk_queue_encode_dead(wk_writer *w, const wk_queue_dead_letter *items, size_t count, bool page);
+bool wk_queue_decode_dead(const void *p, size_t len, bool page, wk_queue_dead_letters *out);
 
 /* ------------------------------------------------------------ workflow */
 struct wk_step_reply {

@@ -286,6 +286,10 @@ typedef struct wk_queue_dead_letter {
   wk_queue_message message; /* as it was last delivered */
   uint64_t failed_at;       /* ms since the Unix epoch */
   wk_bytes reason;          /* UTF-8: attempts exhausted, or the last error */
+  /* The body does not fit in a call, and message.body is empty in its place:
+   * do not send that one again. The queue has it still, and its own class
+   * reads it. */
+  bool body_omitted;
 } wk_queue_dead_letter;
 
 /* Dead letters from wk_queue_dead_letters. Free with
@@ -337,9 +341,10 @@ bool wk_queue_get_dead_letters(const wk_queue *q, uint32_t limit, wk_queue_dead_
                                wk_queue_error *err);
 
 /* The dead letters after the one of (`failed_at`, `id`), oldest first: at
- * most `limit`, and fewer when their bodies fill a call. From 0, 0 they are
- * all there; an empty page is the end. A queue whose class is built with an
- * SDK before 0.27 refuses this. Free *out. */
+ * most `limit` (1 or more), and fewer when their bodies fill a call. From 0, 0
+ * they are all there; an empty page is the end. One that comes meanwhile can be
+ * before the place: to follow new ones, start again from 0, 0. A queue whose
+ * class is built with an SDK before 0.27 refuses this. Free *out. */
 bool wk_queue_get_dead_letters_after(const wk_queue *q, uint64_t failed_at, uint64_t id, uint32_t limit,
                                      wk_queue_dead_letters *out, wk_queue_error *err);
 /* Deletes `count` dead letters (at most WK_QUEUE_MAX_BATCH) in one durable

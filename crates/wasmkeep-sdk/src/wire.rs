@@ -225,6 +225,55 @@ pub(crate) fn caller(request: &crate::http::IncomingRequest) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// What a class's handler reads of a request: its tests ask without a host.
+#[cfg(feature = "actor")]
+pub(crate) struct Asked<'a> {
+    pub(crate) caller: Option<String>,
+    pub(crate) method: crate::http::Method,
+    pub(crate) path: String,
+    pub(crate) headers: Vec<(String, String)>,
+    /// The body, up to a limit.
+    #[allow(clippy::type_complexity)]
+    pub(crate) body: Box<dyn Fn(usize) -> Result<Vec<u8>, crate::http::NoBody> + 'a>,
+}
+
+#[cfg(feature = "actor")]
+impl<'a> Asked<'a> {
+    pub(crate) fn of(request: &'a crate::http::IncomingRequest) -> Self {
+        Self {
+            caller: caller(request),
+            method: request.method(),
+            path: request.path_with_query().unwrap_or_default(),
+            headers: request_headers(request),
+            body: Box::new(|limit| crate::http::read_body_or_why(request, limit)),
+        }
+    }
+
+    /// The body, `None` when it is larger than `limit` or broke off.
+    pub(crate) fn body(&self, limit: usize) -> Option<Vec<u8>> {
+        (self.body)(limit).ok()
+    }
+
+    /// One that another actor asks.
+    #[cfg(test)]
+    pub(crate) fn test(line: &str, body: &[u8]) -> Self {
+        use crate::http::Method;
+        let (method, path) = line.split_once(' ').unwrap();
+        let body = body.to_vec();
+        Self {
+            caller: Some("t/app/main".into()),
+            method: match method {
+                "GET" => Method::Get,
+                "POST" => Method::Post,
+                other => Method::Other(other.into()),
+            },
+            path: path.to_owned(),
+            headers: Vec::new(),
+            body: Box::new(move |_| Ok(body.clone())),
+        }
+    }
+}
+
 /// The headers of an incoming request, as pairs (non-UTF-8 values dropped).
 pub(crate) fn request_headers(request: &crate::http::IncomingRequest) -> Vec<(String, String)> {
     request

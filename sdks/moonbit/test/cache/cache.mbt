@@ -18,24 +18,47 @@ fn run() -> Unit raise {
     e.value.length() == (16 << 20) - 16 && e.value[e.value.length() - 1] == b'z' else {
     fail("legacy value")
   }
-  // helpers-0.27.0.txt, as the fake host answers it (sdks/test/delayed-kv.mjs).
-  let jobs = @wasmkeep.QueueClient::new("queue/jobs")
-  let ids : Array[UInt64] = [2, 9, 4]
-  guard jobs.dead_letters_after(9, 2) is [d] && d.message.id == 4 && d.failed_at == 9 && d.reason == "attempts exhausted" else {
-    fail("page")
+  // helpers-0.27.0.txt, a case at a time from the fake host (sdks/test/delayed-kv.mjs).
+  for ;; {
+    let name = @utf8.decode_lossy(@wasmkeep.call("vectors/next").body)
+    if name == "" {
+      break
+    }
+    let said = one(name) catch { CallFailed(m) => "call|\{m}"; Refused(_, m) => "refused|\{m}"; e => e.message() }
+    @wasmkeep.call("vectors/said", verb="POST", body=@utf8.encode(said)) |> ignore
   }
-  older(fn() { jobs.dead_letters_after(9, 2) |> ignore })
-  guard jobs.delete_dead_letters(ids) == [true, false, true] else { fail("delete") }
-  older(fn() { jobs.delete_dead_letters(ids) |> ignore })
+  // A page of none would look like the end: the queue is not asked.
+  for limit in [0, -1] {
+    try jobs.dead_letters_after(0, 0, limit~) catch {
+      Refused(400, "queue answered 400: a page of dead letters has a limit of at least 1") => ()
+      _ => fail("another error")
+    } noraise {
+      _ => fail("a page of none")
+    }
+  }
 }
 
 ///|
-fn older(call : () -> Unit raise @wasmkeep.ClientError) -> Unit raise {
-  let old = "queue answered 404: the queue's class is built with an SDK before 0.27, which cannot do this: build it again and deploy it"
-  try call() catch {
-    Refused(404, said) if said == old => return
-    _ => fail("another error")
-  } noraise {
-    _ => fail("no error")
+let jobs : @wasmkeep.QueueClient = @wasmkeep.QueueClient::new("queue/jobs")
+
+///|
+/// What a case reads, as the file writes it.
+fn one(name : String) -> String raise @wasmkeep.ClientError {
+  if name == "queue.dead-delete" {
+    let ids : Array[UInt64] = [2, 9, 4]
+    return jobs.delete_dead_letters(ids).map(fn(gone) { if gone { "1" } else { "0" } }).join(" ")
   }
+  let dead = if name == "queue.dead" { jobs.dead_letters() } else { jobs.dead_letters_after(9, 2) }
+  dead
+  .map(fn(d) {
+    let m = d.message
+    let body = StringBuilder::new()
+    for b in m.body {
+      let hex = b.to_int().to_string(radix=16)
+      body.write_string(if hex.length() < 2 { "0" + hex } else { hex })
+    }
+    let omitted = if d.body_omitted { "omitted" } else { "" }
+    "\{m.id}/\{m.attempt}@\{m.enqueued_at}:\{body}\{omitted} \{d.failed_at} \{d.reason}"
+  })
+  .join(" ")
 }

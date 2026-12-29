@@ -440,8 +440,9 @@ static bool queue_call(const wk_queue *q, const char *method, const char *path, 
       queue_fail(err, rejected ? WK_QUEUE_REFUSED : WK_QUEUE_CALL, r->status);
       refusal(err->message, sizeof err->message, "queue", r->status, r->body);
       /* What 0.27 added is under /dead/: this is an older class's answer to it. */
+      static const char older[] = "not a queue operation\n";
       if (r->status == 404 && strncmp(path, QUEUE_PREFIX "/dead/", sizeof QUEUE_PREFIX "/dead/" - 1) == 0 &&
-          strcmp(err->message, "queue answered 404: not a queue operation") == 0)
+          r->body.len == sizeof older - 1 && memcmp(r->body.ptr, older, sizeof older - 1) == 0)
         snprintf(err->message, sizeof err->message, "%s",
                  "queue answered 404: the queue's class is built with an SDK before 0.27, which cannot do this: "
                  "build it again and deploy it");
@@ -572,7 +573,7 @@ bool wk_queue_get_dead_letters(const wk_queue *q, uint32_t limit, wk_queue_dead_
   bool ok = queue_call(q, "GET", path, NULL, 0, NULL, 0, &r, err);
   free(path);
   if (!ok) return false;
-  ok = wk_queue_decode_dead(r.body.ptr, r.body.len, out);
+  ok = wk_queue_decode_dead(r.body.ptr, r.body.len, false, out);
   wk_call_response_free(&r);
   if (!ok) queue_bad_reply(err);
   return ok;
@@ -582,13 +583,21 @@ bool wk_queue_get_dead_letters_after(const wk_queue *q, uint64_t failed_at, uint
                                      wk_queue_dead_letters *out, wk_queue_error *err) {
   out->items = NULL;
   out->count = 0;
+  if (limit == 0) { /* A page of none would look like the end. */
+    if (err) {
+      queue_fail(err, WK_QUEUE_REFUSED, 400);
+      snprintf(err->message, sizeof err->message, "%s",
+               "queue answered 400: a page of dead letters has a limit of at least 1");
+    }
+    return false;
+  }
   char *path = format(QUEUE_PREFIX "/dead/page?failed_at=%" PRIu64 "&id=%" PRIu64 "&limit=%" PRIu32, failed_at, id,
                       limit);
   wk_call_response r;
   bool ok = queue_call(q, "GET", path, NULL, 0, NULL, 0, &r, err);
   free(path);
   if (!ok) return false;
-  ok = wk_queue_decode_dead(r.body.ptr, r.body.len, out);
+  ok = wk_queue_decode_dead(r.body.ptr, r.body.len, true, out);
   wk_call_response_free(&r);
   if (!ok) queue_bad_reply(err);
   return ok;

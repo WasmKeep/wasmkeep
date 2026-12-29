@@ -122,6 +122,10 @@ pub const DeadLetter = struct {
     failed_at: u64,
     /// Why (UTF-8).
     reason: []const u8,
+    /// The body does not fit in a call, and `message.body` is empty in its
+    /// place: do not send that one again. The queue has it still, and its own
+    /// class reads it.
+    body_omitted: bool,
 };
 
 /// Dead letters from `Client.deadLetters`; call `deinit` when done.
@@ -134,7 +138,12 @@ pub const DeadLetters = struct {
 
     pub fn at(self: *const DeadLetters, i: usize) DeadLetter {
         const d = self.raw.items[i];
-        return .{ .message = Message.fromC(d.message), .failed_at = d.failed_at, .reason = fromBytes(d.reason) };
+        return .{
+            .message = Message.fromC(d.message),
+            .failed_at = d.failed_at,
+            .reason = fromBytes(d.reason),
+            .body_omitted = d.body_omitted,
+        };
     }
 
     pub fn deinit(self: *DeadLetters) void {
@@ -229,9 +238,11 @@ pub const Client = struct {
     }
 
     /// The dead letters after the one of (`failed_at`, `id`), oldest
-    /// first: at most `limit`, and fewer when their bodies fill a call.
-    /// From `0, 0` they are all there; an empty page is the end. A queue
-    /// whose class is built with an SDK before 0.27 refuses this.
+    /// first: at most `limit` (1 or more), and fewer when their bodies fill
+    /// a call. From `0, 0` they are all there; an empty page is the end. One
+    /// that comes meanwhile can be before the place: to follow new ones,
+    /// start again from `0, 0`. A queue whose class is built with an SDK
+    /// before 0.27 refuses this.
     pub fn deadLettersAfter(self: *const Client, failed_at: u64, id: u64, limit: u32) Error!DeadLetters {
         var out: DeadLetters = .{ .raw = .{} };
         if (!c.wk_queue_get_dead_letters_after(&self.raw, failed_at, id, limit, &out.raw, &last)) return failed();

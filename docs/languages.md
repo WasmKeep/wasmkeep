@@ -715,7 +715,8 @@ pusher begins after a cold start, and `wasmkeep_room_confirm`, a setting that ea
 costs a round of catching up, never a message ([why](adr/0066-what-two-sdk-releases-share.md#5-what-no-form-lists)).
 
 **Classes and callers built with different releases.** The paths between them (`wasmkeep-queue/v1`, ...) keep their bytes, so any two releases since 0.15 work
-together, in either order. What a release adds has a path of its own. A class that is older than its caller refuses it with a message that names the class to build again, and does nothing.
+together, in either order. What a release adds has a path of its own. A class that is older than its caller refuses it, and does nothing. A caller
+from 0.27 says so, and names the class to build again; an older one can call it a failed call, which may have been done.
 
 **A class's pattern data does not move between SDK languages.** A workflow's step results are
 stored as the code encodes them (a `Stored` value in Rust, JSON in

@@ -18,6 +18,14 @@ fn vectors(release: &str) -> Vec<Vec<String>> {
 fn said(m: &Message) -> String {
     format!("{}/{}@{}:{}", m.id, m.attempt, m.enqueued_at, hex(&m.body))
 }
+/// A dead letter, and whether its body was left out.
+fn buried(d: &DeadLetter) -> String {
+    let mut message = said(&d.message);
+    if d.body_omitted {
+        message += "omitted";
+    }
+    format!("{message} {} {}", d.failed_at, d.reason)
+}
 fn words(all: impl IntoIterator<Item = String>) -> String {
     all.into_iter().collect::<Vec<_>>().join(" ")
 }
@@ -76,11 +84,8 @@ fn a_queue_and_its_callers_write_and_read_the_bytes_of_every_release() {
                     (encode_messages(&ms), words(ms.iter().map(said)))
                 }
                 "queue.dead" => {
-                    let all = decode_dead(&body).unwrap();
-                    let line = |d: &DeadLetter| {
-                        format!("{} {} {}", said(&d.message), d.failed_at, d.reason)
-                    };
-                    (encode_dead(&all), words(all.iter().map(line)))
+                    let all = decode_dead(&body, false).unwrap();
+                    (encode_dead(&all, false), words(all.iter().map(buried)))
                 }
                 "queue.deliver" => {
                     let all = decode_settlements(&body).unwrap();
@@ -122,52 +127,73 @@ fn a_page_of_dead_letters_and_their_deletion_are_the_bytes_of_the_vectors() {
                 assert_eq!(v[4], hex(&encode_counts(&ids)));
             }
             "unknown" => continue,
+            // An older class's listing.
+            _ if v[1] == "queue.dead" => {
+                let all = decode_dead(&unhex(&v[3]).unwrap(), false).unwrap();
+                assert_eq!(words(all.iter().map(buried)), v[4]);
+                assert_eq!(hex(&encode_dead(&all, false)), v[3]);
+            }
             _ => {
+                let body = unhex(&v[3]).unwrap();
                 let response = crate::actors::Response {
                     status: v[2].parse().unwrap(),
                     headers: vec![],
-                    body: unhex(&v[3]).unwrap(),
+                    body: body.clone(),
                 };
                 let got = if page {
                     dead_page_answered(response).map(|all| {
-                        let line = |d: &DeadLetter| {
-                            format!("{} {} {}", said(&d.message), d.failed_at, d.reason)
-                        };
-                        words(all.iter().map(line))
+                        assert_eq!(encode_dead(&all, true), body);
+                        words(all.iter().map(buried))
                     })
                 } else {
                     dead_deleted(response, ids.len())
                         .map(|f| words(f.iter().map(|&f| u8::from(f).to_string())))
                 };
-                let want = match v[0].as_str() {
-                    "answer" => (String::new(), v[4].clone()),
-                    _ => (v[4].clone(), v[5].clone()),
-                };
-                assert_eq!(read(got), want, "{v:?}");
+                let (kind, text) = read(got);
+                match v[0].as_str() {
+                    "answer" => assert_eq!((kind.as_str(), &text), ("", &v[4]), "{v:?}"),
+                    "error" => assert_eq!((&kind, &text), (&v[4], &v[5]), "{v:?}"),
+                    _ => assert!(kind == "refused" && !text.contains("0.27"), "{v:?}: {text}"),
+                }
             }
         }
         seen += 1;
     }
-    assert_eq!(seen, 15);
+    assert_eq!(seen, 35);
 }
 
+/// Each class's own handler, asked by an actor that may.
 #[test]
 fn a_class_says_that_it_is_too_old_and_never_that_there_is_no_such_thing() {
+    use crate::{kv::shard, workflow, workflow::store as flows};
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../conformance/patterns/helpers-0.27.0.txt"
     );
+    store::init_tables().unwrap();
+    flows::init().unwrap();
+    let ask = |what: &str, line: &str| {
+        let asked = wire::Asked::test(line, b"1");
+        let all = |_: &str| true;
+        match what {
+            "queue" => store::answer(&Config::new(), &asked, all),
+            "key-value store" => shard::answer(&asked, all),
+            _ => flows::answer(&workflow::Config::new(), &asked, all),
+        }
+    };
+    let status = "GET /wasmkeep-workflow/v1/status";
+    assert_eq!(ask("workflow", "POST /wasmkeep-workflow/v1/start").0, 200);
     let text = std::fs::read_to_string(path).unwrap();
     let mut seen = 0;
     for line in text.lines().filter(|l| l.starts_with("unknown|")) {
         let v: Vec<&str> = line.split('|').collect();
-        let (method, path) = v[2].split_once(' ').unwrap();
-        let (status, body) = wire::no_route(v[1], method, path);
+        let (code, body) = ask(v[1], v[2]);
         assert_eq!(
-            (status.to_string().as_str(), hex(&body).as_str()),
+            (code.to_string().as_str(), hex(&body).as_str()),
             (v[3], v[4])
         );
+        assert_eq!(ask("workflow", status).0, 200, "{line}");
         seen += 1;
     }
-    assert_eq!(seen, 9);
+    assert_eq!(seen, 12);
 }

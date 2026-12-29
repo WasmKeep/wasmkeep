@@ -481,8 +481,8 @@ An SDK before 0.26 stored messages up to almost 16 MiB. One very close to that
 stopped its queue: every lease failed on it, and those behind it waited. Now
 it goes out if it is at least 128 bytes below 16 MiB. A larger one fits in no call. The queue
 moves it to the dead letters without counting an attempt, and goes on. `dead_letters`
-of a client lists it with an empty body and the reason `too large: ... bytes`; the
-queue's own class gets the whole body from `store::dead_letters`.
+of a client lists it with an empty body, `body_omitted` and the reason `too large: ... bytes`; the
+queue's own class gets the whole body from `store::dead_letters`. Of a reason, a listing gives the first 8 KiB.
 
 `dead_letters` starts at the oldest each time. From 0.27, `dead_letters_after` goes on from a
 place, and `delete_dead_letters` deletes the ones that you have dealt with (up to 1,000, in one durable write):
@@ -494,13 +494,28 @@ loop {
     let page = jobs.dead_letters_after(failed_at, id, 100)?;
     let Some(last) = page.last() else { break };   // an empty page is the end
     (failed_at, id) = (last.failed_at, last.message.id);
-    let done: Vec<u64> = page.iter().filter(|d| handled(d)).map(|d| d.message.id).collect();
+    let whole = page.iter().filter(|d| !d.body_omitted);   // see below
+    let done: Vec<u64> = whole.filter(|d| handled(d)).map(|d| d.message.id).collect();
     jobs.delete_dead_letters(&done)?;         // one flag for each: whether it was there
 }
 ```
 
+The place goes over the letters that are there. One that comes meanwhile can be before it, with a smaller id in the same
+millisecond, or after a clock was set back. To follow new ones, start again from `0, 0` each time. A limit of 0 is refused: its
+page would look like the end.
+
 To send one again, `send` its body, then delete it. If the actor stops between the two, it is there twice, so
-nothing is lost. The queue's class needs an SDK from 0.27 too: an older one refuses both calls, and the error says so. The other SDKs have
+nothing is lost.
+
+**Never send one again that has `body_omitted`.** Its body did not fit in the call, and the empty one is only in its place: with
+an empty message sent and the letter deleted, the message is gone. Recover it in the queue's own class first: there
+`store::dead_letters_after(failed_at, id - 1, 1)` has the whole body. Handle it there, or keep it in an object store, or send it in
+parts, as it is too large for one message. Then delete the letter. A message that was sent empty has no body either, and not this flag.
+
+The class makes an index for these pages when it starts. In a database that is full, or with more than 100,000 dead letters or
+256 MiB of them, it goes without: a page takes longer, and nothing else changes. The next build that you deploy tries again.
+
+The queue's class needs an SDK from 0.27 too: an older one refuses both calls, and the error says so. The other SDKs have
 the same two: `deadLettersAfter` and `deleteDeadLetters` in TypeScript, Zig and D, `DeadLettersAfter` and `DeleteDeadLetters` in Go,
 `dead_letters_after` and `delete_dead_letters` in Python and MoonBit, `wk_queue_get_dead_letters_after` and `wk_queue_delete_dead_letters` in C.
 

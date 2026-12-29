@@ -1467,16 +1467,21 @@ pub mod shard {
         out: ResponseOutparam,
         allow: impl Fn(&str) -> bool,
     ) {
-        let (status, body) = match wire::caller(&request) {
-            Some(caller) if allow(&caller) => serve(&request),
-            _ => (403, b"only other actors may use this shard\n".to_vec()),
-        };
+        let (status, body) = answer(&wire::Asked::of(&request), allow);
         let content_type = if status == 200 {
             "application/octet-stream"
         } else {
             "text/plain"
         };
         http::respond(out, status, content_type, &body);
+    }
+
+    /// What [`handle_allowing`] answers.
+    pub(crate) fn answer(asked: &wire::Asked, allow: impl Fn(&str) -> bool) -> (u16, Vec<u8>) {
+        match &asked.caller {
+            Some(caller) if allow(caller) => serve(asked),
+            _ => (403, b"only other actors may use this shard\n".to_vec()),
+        }
     }
 
     // Only old rows can exceed the framed response limit. Split metadata
@@ -1498,31 +1503,30 @@ pub mod shard {
         Ok((200, encode_entry(&e)))
     }
 
-    fn serve(request: &IncomingRequest) -> (u16, Vec<u8>) {
-        let path = request.path_with_query().unwrap_or_default();
+    fn serve(asked: &wire::Asked) -> (u16, Vec<u8>) {
+        let path = asked.path.as_str();
+        let method = &asked.method;
         let Some(rest) = path.strip_prefix(PREFIX) else {
-            let method = http::method_name(&request.method());
-            return wire::no_route("key-value store", &method, &path);
+            return wire::no_route("key-value store", &http::method_name(method), path);
         };
-        let headers = wire::request_headers(request);
-        let method = request.method();
+        let headers = &asked.headers;
         let result = if let Some(hex) = rest.strip_prefix("/k/") {
             let Some(key) = wire::unhex(hex.split('?').next().unwrap_or_default()) else {
                 return (400, b"key is not hex\n".to_vec());
             };
-            let expect = match wire::header(&headers, EXPECT).map(Expect::decode) {
+            let expect = match wire::header(headers, EXPECT).map(Expect::decode) {
                 None => Expect::Any,
                 Some(Some(e)) => e,
                 Some(None) => return (400, b"bad expect header\n".to_vec()),
             };
-            let durable = wire::header(&headers, DURABLE) != Some("0");
+            let durable = wire::header(headers, DURABLE) != Some("0");
             match method {
                 Method::Get => get_reply(&key, expect),
                 Method::Put => {
-                    let Some(value) = http::read_body(request, MAX_VALUE) else {
+                    let Some(value) = asked.body(MAX_VALUE) else {
                         return (413, b"value too large\n".to_vec());
                     };
-                    let ttl_ms = match ttl_header(&headers) {
+                    let ttl_ms = match ttl_header(headers) {
                         Ok(ttl) => ttl,
                         Err(reply) => return reply,
                     };
@@ -1557,8 +1561,7 @@ pub mod shard {
             }
             .map(|keys| (200, encode_keys(&keys)))
         } else {
-            let method = http::method_name(&method);
-            return wire::no_route("key-value store", &method, &path);
+            return wire::no_route("key-value store", &http::method_name(method), path);
         };
         match result {
             Ok(r) => r,

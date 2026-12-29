@@ -8,6 +8,7 @@
 
 - [Dead letters page by page](../kv-and-queues.md#queues), from any place, and their deletion, in every SDK
   with a queue client (#480). The queue's class needs the new SDK too; an older one refuses the calls, and the error says so.
+  A dead letter has a new field, `body_omitted`: its body did not fit in the call, and [must not be sent again](../kv-and-queues.md#queues) as the empty one that came.
 
 - [Schedule a backup](../deploy/backup-and-restore.md#schedule-a-backup)
   daily or every few hours. The timer checks the full copy in the archive

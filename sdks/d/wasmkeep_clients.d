@@ -431,7 +431,7 @@ struct QueueClient {
             // What 0.27 added is under /dead/: this is an older class's answer to it.
             enum added = queuePrefix ~ "/dead/";
             const old = r.status == 404 && path.length > added.length && path[0 .. added.length] == added
-                && cast(const(char)[]) trimmed(r.body) == "not a queue operation";
+                && cast(const(char)[]) r.body == "not a queue operation\n";
             refused("queue", r.status, old ? cast(const(ubyte)[]) before027 : r.body, method == "POST");
             return false;
         }
@@ -539,15 +539,20 @@ struct QueueClient {
     }
 
     /// The dead letters after the one of (failedAt, id), oldest first: at
-    /// most limit, and fewer when their bodies fill a call. From 0, 0 they
-    /// are all there; an empty page is the end. A queue whose class is built
-    /// with an SDK before 0.27 refuses this.
+    /// most limit (1 or more), and fewer when their bodies fill a call. From
+    /// 0, 0 they are all there; an empty page is the end. One that comes
+    /// meanwhile can be before the place: to follow new ones, start again from
+    /// 0, 0. A queue whose class is built with an SDK before 0.27 refuses this.
     bool deadLettersAfter(ulong failedAt, ulong id, uint limit, out const(DeadLetter)[] dead) const {
+        if (limit == 0) { // A page of none would look like the end.
+            failWith("refused", "queue answered 400: a page of dead letters has a limit of at least 1");
+            return false;
+        }
         const(ubyte)[] reply;
         auto path = join(queuePrefix, "/dead/page?failed_at=", number(failedAt), "&id=", number(id), "&limit=", number(limit));
         if (!exchange("GET", path, null, null, reply)) return false;
         DeadLetter[] got;
-        if (!decodeDead(reply, &arena, got)) return badReply();
+        if (!decodeDead(reply, &arena, got, true)) return badReply();
         dead = got;
         return true;
     }

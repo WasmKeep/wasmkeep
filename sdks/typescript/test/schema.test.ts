@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Value } from "wasmkeep:actor/types@0.2.0";
-import { ensure, RECORD, SchemaError, workflowValues, type Pattern, type Sql } from "../src/schema";
+import { ensure, RECORD, SchemaError, type Pattern, type Sql } from "../src/schema";
 import * as forms from "../src/forms";
 import { WORKFLOW } from "../src/forms";
 import { init as workflowInit } from "../src/workflow";
@@ -196,41 +196,6 @@ test("a database of 0.25.0 keeps its tables, and 0.25.0 can write to ours", () =
     }
 });
 
-test("an instance opens only with the SDK of its values", () => {
-    type Marks = [string, number][] | null;
-    const { cases } = JSON.parse(readFileSync("../../conformance/schema/workflow-values.json", "utf8")) as {
-        cases: { name: string; before: Marks; instance: boolean; typescript: Marks | "refuses" }[];
-    };
-    assert.equal(cases.length, 10);
-    const marks = (db: Db): Marks =>
-        db.tables().includes("wasmkeep_schema")
-            ? db.db.prepare("SELECT pattern, version FROM wasmkeep_schema WHERE pattern LIKE 'workflow.values.%' ORDER BY pattern").all().map(r => [String(r.pattern), Number(r.version)])
-            : null;
-    for (const c of cases) {
-        const db = new Db();
-        db.create(WORKFLOW);
-        if (c.before) {
-            db.db.exec(RECORD);
-            for (const row of c.before)
-                db.db.prepare("INSERT INTO wasmkeep_schema VALUES (?, ?)").run(...row);
-        }
-        if (c.instance)
-            db.db.exec("INSERT INTO wasmkeep_wf (id, status, run_id, input, created_at, updated_at) VALUES (1, 'running', 'r', x'', 1, 1)");
-        const changes = db.changes();
-        if (c.typescript === "refuses") {
-            assert.throws(() => workflowValues(db), (e: unknown) => e instanceof SchemaError && e.message.includes("another name"), c.name);
-            assert.deepEqual([marks(db), db.changes()], [c.before, changes], c.name);
-        } else {
-            workflowValues(db);
-            assert.deepEqual(marks(db), c.typescript, c.name);
-            // The next start finds it as it should be, and writes nothing.
-            const after = db.changes();
-            workflowValues(db);
-            assert.equal(db.changes(), after, c.name);
-        }
-    }
-});
-
 test("a pattern's init checks the form first", () => {
     // Through the host's storage interface: an init on a 0.14.0 database
     // with an instance writes no record, and one on a later form fails before any write.
@@ -248,7 +213,6 @@ test("a pattern's init checks the form first", () => {
     workflowInit();
     assert.deepEqual(stub.query("SELECT pattern, version FROM wasmkeep_schema ORDER BY pattern", []).values, [
         [{ tag: "text", val: "workflow" }, { tag: "integer", val: 1n }],
-        [{ tag: "text", val: "workflow.values.typescript" }, { tag: "integer", val: 1n }],
     ]);
     stub.close();
 });

@@ -129,7 +129,7 @@ class Client:
         if status != 200:
             detail = lossy(reply)
             # What 0.27 added is under /dead/: this is an older class's answer to it.
-            if status == 404 and path.startswith(f"{_PREFIX}/dead/") and detail == "not a queue operation":
+            if status == 404 and path.startswith(f"{_PREFIX}/dead/") and bytes(reply) == b"not a queue operation\n":
                 detail = _BEFORE_027
             error = QueueError("refused", detail, status)
             if method == "GET" or status in (400, 403, 404, 405, 413, 501, 503):
@@ -208,14 +208,19 @@ class Client:
 
     def dead_letters_after(self, failed_at: int, id: int, limit: int) -> List[DeadLetter]:  # noqa: A002 - Rust's name
         """The dead letters after the one of (`failed_at`, `id`), oldest first:
-        at most `limit`, and fewer when their bodies fill a call. From `0, 0`
-        they are all there; an empty page is the end. A queue whose class is
-        built with an SDK before 0.27 refuses this."""
+        at most `limit` (1 or more), and fewer when their bodies fill a call.
+        From `0, 0` they are all there; an empty page is the end. One that comes
+        meanwhile can be before the place: to follow new ones, start again from
+        `0, 0`. A queue whose class is built with an SDK before 0.27 refuses
+        this."""
+        if limit == 0:
+            # A page of none would look like the end.
+            raise ValueError("limit must be at least 1")
         path = (
             f"{_PREFIX}/dead/page?failed_at={check_u64(failed_at, 'failed_at')}"
             f"&id={check_u64(id, 'id')}&limit={check_u32(limit, 'limit')}"
         )
-        items = decode_dead(self._call("GET", path, {}, b""))
+        items = decode_dead(self._call("GET", path, {}, b""), page=True)
         if items is None:
             raise _bad_reply()
         return items

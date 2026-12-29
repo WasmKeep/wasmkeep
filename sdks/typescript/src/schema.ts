@@ -111,35 +111,43 @@ export function ensure(db: Sql, pattern: Pattern): void {
 /** The rows about whose values a workflow has: this, then the SDK's name. */
 const VALUES = "workflow.values.";
 
-/** Refuses a workflow instance whose values another SDK wrote, and marks an
- * actor that has no instance yet as this one's. The tables are the same in
- * every SDK, and the bytes in them are not: TypeScript has JSON there, Rust
- * its own encoding. An instance without a mark is from an SDK before 0.27, and
- * nothing says which: it goes on as it is. Call it after the tables are
- * created (docs/adr/0066). */
+/** This SDK's. */
+const OWN_VALUES = `${VALUES}typescript`;
+
+/** Refuses a workflow instance whose values another SDK wrote, and writes
+ * nothing. The tables are the same in every SDK, and the bytes in them are
+ * not: TypeScript has JSON there, Rust its own encoding. An instance without a
+ * mark is from an SDK before 0.27, and nothing says which: it goes on as it is.
+ * Ask before each use of an instance, and not in the init alone, which the host
+ * skips when it thinks that it ran (docs/adr/0066). */
 export function workflowValues(db: Sql): void {
-    const own = `${VALUES}typescript`;
-    const instance = db.query("SELECT 1 FROM wasmkeep_wf LIMIT 1", []).length > 0;
-    const recorded = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wasmkeep_schema'", []).length > 0;
-    const marks = recorded ? db.query("SELECT pattern, version FROM wasmkeep_schema WHERE pattern LIKE ?1", [text(`${VALUES}%`)]) : [];
-    const other = marks.find(([pattern, version]) => str(pattern) !== own || version?.tag !== "integer" || version.val !== 1n);
-    if (instance) {
-        if (other === undefined)
-            return;
-        const whose = str(other[0]);
-        throw new SchemaError(
-            whose === own
-                ? "this workflow instance's values are in a later form of the TypeScript SDK's: " +
-                  "deploy the SDK release that wrote them, or a later one, or give this class another name"
-                : `this workflow instance's values were written by the SDK for ${whose.slice(VALUES.length)}, and this class ` +
-                  "is built with the one for typescript, which cannot read them: let the class before it " +
-                  "finish its instances, and give this one another name",
-        );
-    }
-    if (marks.length === 1 && other === undefined)
+    if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wasmkeep_schema'", []).length === 0)
         return;
+    // Without an instance a mark says nothing.
+    const [other] = db.query(
+        "SELECT pattern FROM wasmkeep_schema WHERE pattern LIKE ?1 AND NOT (pattern = ?2 AND version = 1) " +
+            "AND EXISTS (SELECT 1 FROM wasmkeep_wf)",
+        [text(`${VALUES}%`), text(OWN_VALUES)],
+    );
+    if (other === undefined)
+        return;
+    const whose = str(other[0]);
+    throw new SchemaError(
+        whose === OWN_VALUES
+            ? "this workflow instance's values are in a later form of the TypeScript SDK's: " +
+              "deploy the SDK release that wrote them, or a later one, or give this class another name"
+            : `this workflow instance's values were written by the SDK for ${whose.slice(VALUES.length)}, and this class ` +
+              "is built with the one for typescript, which cannot read them: let the class before it " +
+              "finish its instances, and give this one another name",
+    );
+}
+
+/** Marks the values of an actor's first instance as this SDK's: in the
+ * transaction that stores the instance, and never before. An older SDK does
+ * not look at the mark, so one that stood in an actor without an instance would
+ * be taken for that of the instance which such an SDK starts there. */
+export function markWorkflowValues(db: Sql): void {
     db.exec(RECORD, []);
-    if (other !== undefined)
-        db.exec("DELETE FROM wasmkeep_schema WHERE pattern LIKE ?1", [text(`${VALUES}%`)]);
-    db.exec("INSERT OR IGNORE INTO wasmkeep_schema (pattern, version) VALUES (?1, ?2)", [text(own), { tag: "integer", val: 1n }]);
+    db.exec("DELETE FROM wasmkeep_schema WHERE pattern LIKE ?1", [text(`${VALUES}%`)]);
+    db.exec("INSERT INTO wasmkeep_schema (pattern, version) VALUES (?1, 1)", [text(OWN_VALUES)]);
 }

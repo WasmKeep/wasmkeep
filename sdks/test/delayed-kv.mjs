@@ -1,7 +1,8 @@
 // The D and MoonBit test actors each read twice after a slow operation.
 // Only the first read may call the shard. The second must hit the cache. Then the
-// calls of conformance/patterns/helpers-0.27.0.txt: a page of dead letters, a
-// deletion, and both on a queue whose class is older than they are.
+// queue's lines of conformance/patterns/helpers-0.27.0.txt: the actor asks
+// `vectors/next` for a case, makes its call, and tells `vectors/said` what it read
+// or which error it got, as the file writes them.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
@@ -19,10 +20,24 @@ const descriptor = Buffer.concat([version, Buffer.alloc(11), Buffer.from([8]), l
 const replies = [entry(65), Buffer.alloc(0), version, version];
 const vectors = readFileSync(new URL("../../conformance/patterns/helpers-0.27.0.txt", import.meta.url), "utf8")
   .split("\n").filter((l) => l.includes("|queue.")).map((l) => l.split("|"));
-const dead = ["queue.dead-page", "queue.dead-delete"].flatMap((name) => {
-  const of = (kind) => vectors.find((v) => v[0] === kind && v[1] === name);
-  return ["answer", "error"].map((kind) => ({ request: of("request"), status: Number(of(kind)[2]), body: Buffer.from(of(kind)[3], "hex") }));
-});
+const sent = Object.fromEntries(vectors.filter((v) => v[0] === "request").map((v) => [v[1], `${v[2]}|${v[4]}`]));
+const cases = vectors.filter((v) => v[0] !== "request");
+let turn = 0;
+/** One of the three calls of a case. */
+function vector(address, line, body) {
+  const v = cases[turn];
+  if (address === "vectors/next") return Buffer.from(v ? v[1] : "");
+  if (address === "queue/jobs") {
+    assert.equal(`${line}|${body.toString("hex")}`, sent[v[1]] ?? "GET /wasmkeep-queue/v1/dead?limit=100|");
+    return { status: Number(v[2]), body: Buffer.from(v[3], "hex") };
+  }
+  assert.equal(address, "vectors/said");
+  const said = body.toString();
+  if (v[0] === "other") assert(said.startsWith("refused|") && !said.includes("0.27"), `${v}: ${said}`);
+  else assert.equal(said, v.slice(4).join("|"), v.join("|"));
+  turn++;
+  return Buffer.alloc(0);
+}
 const fake = {
   "wasi:clocks/wall-clock": {
     now(at) {
@@ -33,15 +48,14 @@ const fake = {
   "wasmkeep:actor/actors": {
     call(...args) {
       const at = args.at(-1);
-      const late = dead[calls - 10];
-      if (late) {
+      let late;
+      if (calls >= 10) {
         const said = (i, of = 1) => Buffer.from(memory.buffer, args[i], args[i + 1] * of);
         // MoonBit gives its text in UTF-16, and D in UTF-8.
         const wide = said(2)[1] === 0;
         const text = (i) => said(i, wide ? 2 : 1).toString(wide ? "utf16le" : "utf8");
-        const [, , line, , sent] = late.request;
-        assert.equal(`${text(2)} ${text(4)}`, line);
-        assert.equal(said(8).toString("hex"), sent);
+        const got = vector(text(0), `${text(2)} ${text(4)}`, said(8));
+        late = got instanceof Buffer ? { status: 200, body: got } : got;
       }
       const slow = calls % 2 === 0;
       const body = late ? late.body : calls === 8 ? descriptor : calls === 9 ? large : slow ? replies[calls / 2] : entry(66);
@@ -69,4 +83,5 @@ const { exports } = new WebAssembly.Instance(module, imports);
 exports._initialize?.();
 const ret = exports["on-init"]();
 assert.equal(view().getUint8(ret), 0, `KV failed after ${calls} calls`);
-assert.equal(calls, 14);
+assert.equal(turn, cases.length);
+assert.equal(turn, 33);

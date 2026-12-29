@@ -43,13 +43,17 @@ column added by `ALTER TABLE` needs a test that runs the older statements on the
 ### 2. The mark of a workflow's values
 
 A row in `wasmkeep_schema` says whose values an instance has: the pattern `workflow.values.rust` or `workflow.values.typescript`,
-version 1. The workflow's `init`:
+version 1.
 
-- **refuses**, and changes nothing, when an instance is stored and the row is another SDK's, or a later version of its own: *"this workflow
+- **It is written with the first instance**, in the same durable write, in place of any row of the kind. An actor without an instance gets none, and one
+  that stands there says nothing. An older SDK does not look at it: it would start an instance beside a row that an `init` had left, and
+  the SDK of that row would later take the instance for its own.
+- **It is read before each use of an instance**: in `init`, for each request, and when a run starts or resumes. The `init` alone is not enough. The host
+  remembers for which build it ran, and skips it for that build after a replacement by another one that was broken off.
+- **A class refuses**, and changes nothing, when an instance is stored and the row is another SDK's, or a later version of its own: *"this workflow
   instance's values were written by the SDK for typescript, and this class is built with the one for rust, which cannot read them: let the class
-  before it finish its instances, and give this one another name"*;
-- **writes its own row** when no instance is stored (`wasmkeep_wf` is empty), before one can be, whatever row was there;
-- **leaves an instance without a row alone.** Nothing says who wrote it. To claim it would turn a class that was moved together with this
+  before it finish its instances, and give this one another name"*. A run that is refused is tried again after the longest backoff.
+- **An instance without a row is left alone.** Nothing says who wrote it. To claim it would turn a class that was moved together with this
   release away from its own old values. Such instances end by themselves, with their retention.
 
 | Who opens it | An instance without a mark | One with its own mark | One with the other's |
@@ -73,8 +77,12 @@ the queue and workflows, as they are for the [other patterns](../../conformance/
 - **A change of what is there gets `v2`** beside `v1`, and classes serve `v1` for as long as an SDK that speaks it can be in an app.
 - **From 0.27 a class answers a path under its own prefix that it does not know with `501`**, and the text *"this queue is built with an SDK that does
   not know POST wasmkeep-queue/v1/x: build its class again with the SDK of its caller, or a later one"*. `404` stays for keys and instances. The same for
-  the store and for workflows. Every client takes `501` for a refusal: nothing was done.
-- **A client that calls a path added after 0.26 knows the `404` of an older class by its text**, and says *"the queue's class is built with an SDK before 0.27,
+  the store and for workflows. Nothing was done, and a client from 0.27 takes it for a refusal. One before 0.27 does so for a read alone. For a write it takes
+  `501` for a failed call that may have been done, as it does with any status that it does not know. No such client calls a path that an
+  older class lacks, so it can meet this only behind an app that passes calls on.
+- **`GET wasmkeep-kv/v1/list*` stays reserved.** Up to 0.26 the store answers every path that begins with `list` as `list`, so a later
+  `list/page` would get an ordinary listing from it, and no error. Something new for listings begins with another word.
+- **A client that calls a path added after 0.26 knows the `404` of an older class by its bytes**, `not a queue operation` and a newline, before it trims or decodes them, and says *"the queue's class is built with an SDK before 0.27,
   which cannot do this: build it again and deploy it"*, as a refusal.
 
 One answer was added to a path in 0.26, by an older rule: a value of the store too large for one answer with its frame gets a `206` and is
@@ -91,12 +99,19 @@ Two new paths, by the rule above. `GET dead` stays as it is.
 
 | Path | Request | Answer |
 | --- | --- | --- |
-| `GET wasmkeep-queue/v1/dead/page?failed_at=T&id=I&limit=N` | The place of the last one that the caller has; `0` and `0` to begin. All three are needed: without a place, a loop would never end | The bytes of `GET dead`: those after it, in the order (`failed_at`, `id`), as many as fit. None: that was the end |
+| `GET wasmkeep-queue/v1/dead/page?failed_at=T&id=I&limit=N` | The place of the last one that the caller has; `0` and `0` to begin. All three are needed: without a place, a loop would never end, and a limit of 0 would look like the end: `400` | Those after it, in the order (`failed_at`, `id`), as many as fit. None: that was the end. The bytes of `GET dead`, and after each letter a number: 1 if its body is left out, or 0 |
 | `POST wasmkeep-queue/v1/dead/delete` | The ids, at most 1,000, framed as counts | For each id, 1 if it was there. In one durable write |
 
-The page has at least one letter if there is one, and a body that no call can carry is left out with its reason, as in 0.26. A dead letter that comes while
-somebody pages has a later `failed_at`, unless a clock was set back; so it is found at the end. A new index, `wasmkeep_queue_dead_order`, begins a page in
-the middle without reading the bodies before it; an older SDK keeps it right without knowing it.
+The page has at least one letter if there is one. A body that no call can carry is left out, as in 0.26, and the letter says so: every client has a field for it, `body_omitted`.
+In `GET dead`, whose bytes cannot change, a client sees it by an empty body with a reason that begins with `too large: `. Of a reason, both give the first 8 KiB: before 0.26 the queue stored
+what a consumer answered whole, and one of those could fill a page and hold up all after it. What is stored stays as it is.
+
+**A page goes on over the letters that are there.** One that comes while somebody pages can have its place before the caller's: an older message that dies in the same millisecond, or after a
+clock was set back. Who follows new ones starts again from (0, 0). A sequence of its own for the dead would promise more, at the price of a column that an older SDK does not fill.
+
+A new index, `wasmkeep_queue_dead_order`, begins a page in the middle without reading the bodies before it; an older SDK keeps it right without knowing it. **The queue does
+without it if it must.** The `init` makes it when the database has room, and when there are at most 100,000 letters with at most 256 MiB: to build it over more could take
+all the time that an event has for SQL. Otherwise it goes on, pages are slower and the same, and the `init` of a later build tries again. A full queue can start, work and delete.
 
 | | Rust | TypeScript | Go | Python | C | Zig | D | MoonBit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -104,7 +119,8 @@ the middle without reading the bodies before it; an older SDK keeps it right wit
 | Delete | `delete_dead_letters` | `deleteDeadLetters` | `DeleteDeadLetters` | `delete_dead_letters` | `wk_queue_delete_dead_letters` | `deleteDeadLetters` | `deleteDeadLetters` | `delete_dead_letters` |
 
 A new client on a class before 0.27 gets the error of part 3 from both. An old client on a new class does not see a difference.
-Who may call them is who may lease: whoever can acknowledge a message can also delete it. To send a dead letter again, a caller sends its body as a new message and then deletes it. A
+Who may call them is who may lease: whoever can acknowledge a message can also delete it. To send a dead letter again, a caller sends its body as a new message and then deletes it. **Not one whose body was left out**: that
+would send an empty message and delete the only copy. The queue's own class has the whole body, and recovers it first. A
 move in one step is left out: it would need a rule for its attempts, and nobody has asked.
 
 ### 5. What no form lists
@@ -130,6 +146,7 @@ These are outside the check, and stay so:
 
 - Built: `queue::upgrade_tests`, `queue::wire_tests`, `schema::tests::release_tests`; `schema.test.ts`, `helpers-wire.test.ts` (the clients of all three),
   `kv::wire_tests`, `workflow::wire_tests`.
-- `workflow-values.json` (`values_tests`, `schema.test.ts`): who opens which instance, and what is written.
-- `helpers-0.27.0.txt`: the unknown path of each class, the two new paths, and each client's error on a class of 0.25. Read by the tests of Rust, TypeScript, Go,
-  Python, C, D and MoonBit; Zig's client is C's. `dead_letters_are_paged_and_deleted` runs both on a node.
+- `workflow-values.json` (`workflow::store::values_tests`, `workflow-runner.test.ts`): who opens which instance by its init, its answers and its runs, and what a start writes.
+- `helpers-0.27.0.txt`: the unknown path of each class, put to the handler of that class, the two new paths, what each client reads, and its error on a class of 0.25. Read by the tests of all
+  eight SDKs. `dead_letters_are_paged_and_deleted` runs both on a node.
+- `queue::dead_tests`: reasons and bodies at the size of a call, a full database, letters that come meanwhile.

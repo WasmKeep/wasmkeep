@@ -16,6 +16,7 @@ thread_local! {
     pub(crate) static FAIL_COMMIT: Cell<bool> = const { Cell::new(false) };
     /// How many more statements run before one fails.
     pub(crate) static FAIL_EXEC: Cell<Option<u32>> = const { Cell::new(None) };
+    pub(crate) static DELETED: Cell<bool> = const { Cell::new(false) };
     pub(crate) static NOW: Cell<u64> = const { Cell::new(1000) };
 }
 
@@ -40,6 +41,20 @@ pub(crate) fn clear_alarm() {
 pub(crate) fn set_alarm(at: u64) {
     clear_alarm();
     exec("INSERT INTO alarm VALUES (?)", &[Value::Integer(at as i64)]).unwrap();
+}
+
+/// The actor's rows go with it.
+pub(crate) fn delete_self() {
+    DELETED.set(true);
+    let tables = query(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'wasmkeep_%'",
+        &[],
+    )
+    .unwrap();
+    for t in tables.values {
+        let sql = format!("DROP TABLE {}", t[0].as_str().unwrap());
+        exec(&sql, &[]).unwrap();
+    }
 }
 
 fn param(v: &Value) -> Sql {

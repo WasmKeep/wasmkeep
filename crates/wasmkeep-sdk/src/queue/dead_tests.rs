@@ -8,12 +8,28 @@ fn bury(id: u64, failed_at: u64, body: &str) {
     storage::exec(&sql, &params![id as i64, failed_at as i64]).unwrap();
 }
 
+/// A page as the class answers it.
+fn asked(place: (u64, u64), limit: u32) -> (u16, Vec<u8>) {
+    let line = format!("GET {}", dead_page_path(place.0, place.1, limit));
+    store::answer(&Config::new(), &wire::Asked::test(&line, b""), |_: &str| {
+        true
+    })
+}
+
 /// Every page, each after the last dead letter of the one before, as a caller gets them.
 fn pages(limit: u32) -> Vec<Vec<DeadLetter>> {
     let mut all: Vec<Vec<DeadLetter>> = vec![];
     let mut place = (0, 0);
     loop {
-        let page = store::dead_letters_for_a_call(place, limit).unwrap();
+        let (status, body) = asked(place, limit);
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert!(body.len() <= MAX_BODY);
+        let response = crate::actors::Response {
+            status,
+            headers: vec![],
+            body,
+        };
+        let page = dead_page_answered(response).unwrap();
         let Some(last) = page.last() else { return all };
         let next = (last.failed_at, last.message.id);
         assert!(next > place, "{next:?} after {place:?}");
@@ -64,9 +80,141 @@ fn dead_letters_that_fill_several_calls_are_all_reached() {
     assert_eq!(ids(&got), [vec![1, 2], vec![3, 4], vec![5, 6, 7]]);
     let large = &got[2][1];
     assert!(large.message.body.is_empty() && large.reason.starts_with("too large: "));
-    for page in &got {
-        assert!(encode_dead(page).len() <= MAX_BODY);
+    assert!(large.body_omitted && got.iter().flatten().filter(|d| d.body_omitted).count() == 1);
+}
+
+/// 0.25 kept what a consumer said whole, whatever its size.
+#[test]
+fn a_reason_that_fills_a_call_holds_up_no_page() {
+    store::init_tables().unwrap();
+    let sql = "INSERT INTO wasmkeep_queue_dead VALUES (?1, x'61', 5, 3, ?1, ?2)";
+    let size = MAX_BODY - 256;
+    storage::exec(sql, &params![1, "a".repeat(size)]).unwrap();
+    // Cut between two characters, and not in one.
+    storage::exec(sql, &params![2, format!("a{}", "é".repeat(1 << 20))]).unwrap();
+    bury(3, 3, "x'62'");
+    let got = pages(1000).concat();
+    let ids: Vec<u64> = got.iter().map(|d| d.message.id).collect();
+    assert_eq!(ids, [1, 2, 3]);
+    assert!(got[0].reason.len() > 1000 && got[0].reason.bytes().all(|b| b == b'a'));
+    assert!(got[1].reason.len() > 1000 && got[1].reason.ends_with('é'));
+    assert_eq!(store::dead_letters(3).unwrap().len(), 3);
+    let kept = storage::query("SELECT length(reason) FROM wasmkeep_queue_dead", &[]).unwrap();
+    assert_eq!(kept.values[0][0].as_i64(), Some(size as i64));
+}
+
+/// The largest body that a call carries, with as long a reason as its row can have.
+#[test]
+fn the_largest_letter_fits_a_page_with_its_reason() {
+    store::init_tables().unwrap();
+    for (id, spare) in [(1, 128), (2, 600), (3, 5000)] {
+        let sql = format!(
+            "INSERT INTO wasmkeep_queue_dead VALUES (?1, zeroblob({}), 5, 3, 1, ?2)",
+            MAX_BODY - spare
+        );
+        storage::exec(&sql, &params![id, "r".repeat(spare - 40)]).unwrap();
     }
+    let got = pages(10);
+    assert_eq!(ids(&got), [[1], [2], [3]]);
+    for (page, spare) in got.iter().zip([128, 600, 5000]) {
+        assert_eq!(page[0].message.body.len(), MAX_BODY - spare);
+        assert!(!page[0].body_omitted && page[0].reason.starts_with("rrr"));
+    }
+}
+
+#[test]
+fn a_page_of_nothing_is_refused_and_does_not_look_like_the_end() {
+    store::init_tables().unwrap();
+    bury(1, 1, "x'61'");
+    let said = "a page of dead letters has a limit of at least 1";
+    let refused = Err(Error::Refused(400, said.into()));
+    assert_eq!(store::dead_letters_after(0, 0, 0), refused);
+    assert_eq!(asked((0, 0), 0), (400, format!("{said}\n").into_bytes()));
+    // The client does not even ask.
+    assert_eq!(
+        Client::new("queue/jobs").dead_letters_after(0, 0, 0),
+        refused
+    );
+    // The listing of before gives none, as it always did.
+    assert_eq!(store::dead_letters(0), Ok(vec![]));
+}
+
+/// The row of a queue of 0.26, without the index of 0.27, whose database is full.
+#[test]
+fn a_full_queue_starts_without_the_index_and_deletes() {
+    let c = Config::new();
+    store::init_tables().unwrap();
+    storage::exec("DROP INDEX wasmkeep_queue_dead_order", &[]).unwrap();
+    store::send(&c, &[b"alive".to_vec()], 0).unwrap();
+    for id in 10..20 {
+        bury(id, 100 - id, "zeroblob(50000)");
+    }
+    let number = |sql: &str| storage::query(sql, &[]).unwrap().values[0][0].as_i64();
+    let full = number("PRAGMA page_count").unwrap();
+    assert_eq!(number("PRAGMA freelist_count"), Some(0));
+    number(&format!("PRAGMA max_page_count = {full}"));
+    store::init_tables().unwrap();
+    let index = "SELECT count(*) FROM sqlite_master WHERE name = 'wasmkeep_queue_dead_order'";
+    assert_eq!(number(index), Some(0));
+    // The pages are the same without it, and the live messages go on.
+    let newest_first: Vec<u64> = (10..20).rev().collect();
+    assert_eq!(ids(&pages(3)).concat(), newest_first);
+    let leased = store::lease(&c, 1, 1000).unwrap();
+    assert_eq!(leased[0].body, b"alive");
+    let item = (leased[0].id, leased[0].attempt, Outcome::Ack);
+    assert_eq!(store::settle(&c, &[item]), Ok(vec![true]));
+    assert_eq!(store::delete_dead_letters(&[10, 11]), Ok(vec![true, true]));
+    // With room again, a later start makes it.
+    store::init_tables().unwrap();
+    assert_eq!(number(index), Some(1));
+    assert_eq!(ids(&pages(3)).concat(), newest_first[..8]);
+}
+
+/// To build it over very many letters would take the time of the class's init.
+#[test]
+fn a_start_does_not_build_the_index_over_very_many_letters() {
+    store::init_tables().unwrap();
+    storage::exec("DROP INDEX wasmkeep_queue_dead_order", &[]).unwrap();
+    let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100001) \
+                INSERT INTO wasmkeep_queue_dead SELECT i, x'61', 5, 3, 7, '' FROM n";
+    storage::exec(many, &[]).unwrap();
+    let index = "SELECT 1 FROM sqlite_master WHERE name = 'wasmkeep_queue_dead_order'";
+    store::init_tables().unwrap();
+    assert!(storage::query(index, &[]).unwrap().is_empty());
+    assert_eq!(store::delete_dead_letters(&[1]), Ok(vec![true]));
+    store::init_tables().unwrap();
+    assert!(!storage::query(index, &[]).unwrap().is_empty());
+}
+
+/// The procedure of docs/kv-and-queues.md for a letter: send it again, then delete it.
+/// It must not send the empty body that stands for one left out.
+#[test]
+fn a_body_left_out_is_told_from_an_empty_one() {
+    store::init_tables().unwrap();
+    bury(1, 7, "x''");
+    bury(2, 7, "zeroblob(16777216 - 100)");
+    let got = pages(10).concat();
+    assert_eq!(
+        got.iter()
+            .map(|d| (d.message.body.len(), d.body_omitted))
+            .collect::<Vec<_>>(),
+        [(0, false), (0, true)]
+    );
+    // The queue's own class has the whole of it.
+    let own = store::dead_letters_after(7, 1, 1).unwrap();
+    assert!(!own[0].body_omitted && own[0].message.body.len() == MAX_BODY - 100);
+}
+
+/// What ADR 0066 says of letters that come while somebody pages.
+#[test]
+fn who_follows_new_letters_starts_again() {
+    store::init_tables().unwrap();
+    bury(9, 1000, "x'61'");
+    assert_eq!(ids(&pages(5)).concat(), [9]);
+    bury(2, 1000, "x'61'"); // In the same millisecond.
+    bury(3, 999, "x'61'"); // After a clock was set back.
+    assert_eq!(store::dead_letters_after(1000, 9, 5), Ok(vec![]));
+    assert_eq!(ids(&pages(5)).concat(), [3, 2, 9]);
 }
 
 #[test]

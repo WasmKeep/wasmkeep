@@ -405,16 +405,21 @@ class QueueClient(unittest.TestCase):
         lines = [line.split("|") for line in path.read_text().splitlines() if "|queue." in line]
         q = queue.Client("queue/jobs")
 
-        def page():
+        def said(dead):
             m = lambda d: f"{d.message.id}/{d.message.attempt}@{d.message.enqueued_at}:{d.message.body.hex()}"  # noqa: E731
-            return " ".join(f"{m(d)} {d.failed_at} {d.reason}" for d in q.dead_letters_after(9, 2, 100))
+            return " ".join(f"{m(d)}{'omitted' * d.body_omitted} {d.failed_at} {d.reason}" for d in dead)
 
         def delete():
             return " ".join(str(int(f)) for f in q.delete_dead_letters([2, 9, 4]))
 
+        cases = {
+            "queue.dead": lambda: said(q.dead_letters(100)),
+            "queue.dead-page": lambda: said(q.dead_letters_after(9, 2, 100)),
+            "queue.dead-delete": delete,
+        }
         for kind, case, *v in lines:
             with self.subTest(kind=kind, case=case, v=v):
-                call = page if case == "queue.dead-page" else delete
+                call = cases[case]
                 answer = Response(503, b"") if kind == "request" else Response(int(v[0]), bytes.fromhex(v[1]))
                 calls = host(lambda a, r: answer)  # noqa: B023
                 if kind == "answer":
@@ -424,10 +429,18 @@ class QueueClient(unittest.TestCase):
                     call()
                 if kind == "error":
                     self.assertEqual([raised.exception.kind, str(raised.exception)], v[2:])
+                elif kind == "other":
+                    self.assertEqual(raised.exception.kind, "refused")
+                    self.assertNotIn("0.27", str(raised.exception))
                 else:
                     method, path_, body = calls[0][1], calls[0][2], calls[0][-1]
                     self.assertEqual([f"{method} {path_}", "", bytes(body).hex()], v)
-        self.assertEqual(len(lines), 15)
+        self.assertEqual(len(lines), 35)
+        # A page of none would look like the end: the queue is not asked.
+        calls = host(lambda a, r: ok(b""))
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            q.dead_letters_after(0, 0, 0)
+        self.assertEqual(calls, [])
 
 
 class FakeRequest:

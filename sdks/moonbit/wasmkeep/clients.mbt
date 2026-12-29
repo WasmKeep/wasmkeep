@@ -395,7 +395,7 @@ fn QueueClient::exchange(
   let (status, reply) = call_actor(self.address, verb, path, headers, body)
   if status != 200 {
     // What 0.27 added is under /dead/: this is an older class's answer to it.
-    let old = status == 404 && path.has_prefix("\{queue_prefix}/dead/") && @wire.lossy(reply) == "not a queue operation"
+    let old = status == 404 && path.has_prefix("\{queue_prefix}/dead/") && reply == b"not a queue operation\n"
     raise refused("queue", status, if old { @utf8.encode(before_0_27) } else { reply }, mutation=verb == "POST")
   }
   reply
@@ -506,18 +506,21 @@ let before_0_27 = "the queue's class is built with an SDK before 0.27, which can
 
 ///|
 /// The dead letters after the one of (`failed_at`, `id`), oldest first: at
-/// most `limit`, and fewer when their bodies fill a call. From `0, 0` they
-/// are all there; an empty page is the end. A queue whose class is built with
-/// an SDK before 0.27 refuses this.
+/// most `limit` (1 or more), and fewer when their bodies fill a call. From
+/// `0, 0` they are all there; an empty page is the end. One that comes meanwhile
+/// can be before the place: to follow new ones, start again from `0, 0`. A queue
+/// whose class is built with an SDK before 0.27 refuses this.
 pub fn QueueClient::dead_letters_after(
   self : QueueClient,
   failed_at : UInt64,
   id : UInt64,
   limit~ : Int = 100,
 ) -> Array[DeadLetter] raise ClientError {
-  let limit = if limit < 0 { 0 } else { limit }
+  guard limit > 0 else { // A page of none would look like the end.
+    raise Refused(400, "queue answered 400: a page of dead letters has a limit of at least 1")
+  }
   let reply = self.exchange("GET", "\{queue_prefix}/dead/page?failed_at=\{failed_at}&id=\{id}&limit=\{limit}", [], b"")
-  guard @wire.decode_dead(reply) is Some(dead) else { raise bad_reply("queue") }
+  guard @wire.decode_dead(reply, page=true) is Some(dead) else { raise bad_reply("queue") }
   dead
 }
 

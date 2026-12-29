@@ -132,8 +132,10 @@ test("a consumer reads a delivery of every release, and answers it", () => {
 test("what 0.27 adds: a page of dead letters and their deletion", () => {
   if (!("deadLettersAfter" in q)) return; // This file runs on older releases too.
   const added = readFileSync("../../conformance/patterns/helpers-0.27.0.txt", "utf8").split("\n").filter(l => l.includes("|queue.")).map(l => l.split("|"));
+  const said = (all: queue.DeadLetter[]) => all.map(d => `${message(d.message)}${d.bodyOmitted ? "omitted" : ""} ${d.failedAt} ${d.reason}`).join(" ");
   const calls: Record<string, () => string> = {
-    "queue.dead-page": () => q.deadLettersAfter(9, 2, 100).map(d => `${message(d.message)} ${d.failedAt} ${d.reason}`).join(" "),
+    "queue.dead": () => said(q.deadLetters(100)),
+    "queue.dead-page": () => said(q.deadLettersAfter(9, 2, 100)),
     "queue.dead-delete": () => q.deleteDeadLetters([2, 9, 4]).map(Number).join(" "),
   };
   for (const [kind, name, ...v] of added) {
@@ -145,9 +147,13 @@ test("what 0.27 adds: a page of dead letters and their deletion", () => {
     if (kind === "answer") assert.equal(calls[name](), v[2]);
     else assert.throws(calls[name], (e: unknown) => {
       if (kind === "error") assert.deepEqual([(e as queue.QueueError).kind, (e as Error).message], [v[2], v[3]]);
+      if (kind === "other") assert((e as queue.QueueError).kind === "refused" && !(e as Error).message.includes("0.27"), v[1]);
       return e instanceof queue.QueueError;
     });
     if (kind === "request") assert.equal(seen, v.join("|"));
   }
-  assert.equal(added.length, 15);
+  assert.equal(added.length, 35);
+  // A page of none would look like the end: the queue is not asked.
+  install(() => assert.fail("asked"));
+  assert.throws(() => q.deadLettersAfter(0, 0, 0), /at least 1/);
 });

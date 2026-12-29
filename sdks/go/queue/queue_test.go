@@ -176,7 +176,7 @@ func TestStatsAndDeadLetters(t *testing.T) {
 		if strings.HasSuffix(r.path, "/stats") {
 			return ok(encodeCounts(counts))
 		}
-		return ok(encodeDead(dead))
+		return ok(encodeDead(dead, false))
 	})
 	q := New("queue/jobs", c)
 	if s, err := q.Stats(); err != nil || s != (Stats{Ready: 1, Delayed: 2, InFlight: 3, Dead: 4}) {
@@ -218,12 +218,17 @@ func TestAPageOfDeadLettersAndTheirDeletion(t *testing.T) {
 		q := New("queue/jobs", c)
 		var said []string
 		var err error
-		if v[1] == "queue.dead-page" {
+		if v[1] != "queue.dead-delete" {
 			var dead []DeadLetter
-			dead, err = q.DeadLettersAfter(9, 2, 100)
+			if v[1] == "queue.dead" {
+				dead, err = q.DeadLetters(100)
+			} else {
+				dead, err = q.DeadLettersAfter(9, 2, 100)
+			}
 			for _, d := range dead {
 				m := d.Message
-				said = append(said, fmt.Sprintf("%d/%d@%d:%x %d %s", m.ID, m.Attempt, m.EnqueuedAt, m.Body, d.FailedAt, d.Reason))
+				omitted := map[bool]string{true: "omitted"}[d.BodyOmitted]
+				said = append(said, fmt.Sprintf("%d/%d@%d:%x%s %d %s", m.ID, m.Attempt, m.EnqueuedAt, m.Body, omitted, d.FailedAt, d.Reason))
 			}
 		} else {
 			var flags []bool
@@ -247,10 +252,22 @@ func TestAPageOfDeadLettersAndTheirDeletion(t *testing.T) {
 			if !errors.As(err, &e) || map[Kind]string{Call: "call", Refused: "refused"}[e.Kind] != v[4] || e.Error() != v[5] {
 				t.Error(line, err)
 			}
+		case "other":
+			var e *Error
+			if !errors.As(err, &e) || e.Kind != Refused || strings.Contains(e.Error(), "0.27") {
+				t.Error(line, err)
+			}
 		}
 	}
-	if seen != 15 {
+	if seen != 35 {
 		t.Fatal(seen)
+	}
+	// A page of none would look like the end: the queue is not asked.
+	c, calls := fake(func(request) answer { return answer{status: 200} })
+	_, err = New("queue/jobs", c).DeadLettersAfter(0, 0, 0)
+	expectErr(t, err, ErrRefused, "queue answered 400: a page of dead letters has a limit of at least 1", 400)
+	if len(*calls) != 0 {
+		t.Fatal(*calls)
 	}
 }
 

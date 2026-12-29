@@ -2122,7 +2122,7 @@ static void test_dead_letter_vectors(void) {
   for (size_t i = 0; i < v.count; i++) {
     if (!strstr(v.at[i], "|queue.")) continue;
     seen++;
-    char *f[6] = {0}, *own, said[256] = "";
+    char *f[6] = {0}, *own, said[512] = "";
     split(v.at[i], '|', f, 6, &own);
     bool request = strcmp(f[0], "request") == 0;
     dead_status = request ? "503" : f[2];
@@ -2131,14 +2131,17 @@ static void test_dead_letter_vectors(void) {
     wk_queue q = wk_queue_client("queue/jobs");
     wk_queue_error err;
     bool ok;
-    if (strcmp(f[1], "queue.dead-page") == 0) {
+    if (strcmp(f[1], "queue.dead-delete") != 0) {
       wk_queue_dead_letters dead;
-      ok = wk_queue_get_dead_letters_after(&q, 9, 2, 100, &dead, &err);
+      ok = strcmp(f[1], "queue.dead") == 0 ? wk_queue_get_dead_letters(&q, 100, &dead, &err)
+                                           : wk_queue_get_dead_letters_after(&q, 9, 2, 100, &dead, &err);
       for (size_t k = 0; ok && k < dead.count; k++) {
         wk_queue_dead_letter *d = &dead.items[k];
-        CHECK(d->message.body.len == 4 && memcmp(d->message.body.ptr, "fail", 4) == 0);
-        snprintf(said, sizeof said, "%u/%u@%u:6661696c %u %.*s", (unsigned)d->message.id, (unsigned)d->message.attempt,
-                 (unsigned)d->message.enqueued_at, (unsigned)d->failed_at, (int)d->reason.len, d->reason.ptr);
+        CHECK(d->message.body.len == 0 || (d->message.body.len == 4 && memcmp(d->message.body.ptr, "fail", 4) == 0));
+        size_t n = strlen(said);
+        snprintf(said + n, sizeof said - n, "%s%u/%u@%u:%s%s %u %.*s", k ? " " : "", (unsigned)d->message.id,
+                 (unsigned)d->message.attempt, (unsigned)d->message.enqueued_at, d->message.body.len ? "6661696c" : "",
+                 d->body_omitted ? "omitted" : "", (unsigned)d->failed_at, (int)d->reason.len, d->reason.ptr);
       }
       if (ok) wk_queue_dead_letters_free(&dead);
     } else {
@@ -2154,6 +2157,8 @@ static void test_dead_letter_vectors(void) {
     } else if (strcmp(f[0], "answer") == 0) {
       CHECK(ok);
       CHECK_STR(said, f[4], v.at[i]);
+    } else if (strcmp(f[0], "other") == 0) {
+      CHECK(!ok && err.kind == WK_QUEUE_REFUSED && !strstr(err.message, "0.27"));
     } else {
       CHECK(!ok);
       CHECK_STR(err.kind == WK_QUEUE_CALL ? "call" : err.kind == WK_QUEUE_REFUSED ? "refused" : "?", f[4], v.at[i]);
@@ -2161,8 +2166,16 @@ static void test_dead_letter_vectors(void) {
     }
     free(own);
   }
-  CHECK(seen == 15);
+  CHECK(seen == 35);
   lines_free(&v);
+  /* A page of none would look like the end: the queue is not asked. */
+  dead_seen[0] = 0;
+  fake_reset(dead_reply, NULL);
+  wk_queue q = wk_queue_client("queue/jobs");
+  wk_queue_error err;
+  wk_queue_dead_letters none;
+  CHECK(!wk_queue_get_dead_letters_after(&q, 0, 0, 0, &none, &err) && err.kind == WK_QUEUE_REFUSED && !dead_seen[0]);
+  CHECK_STR(err.message, "queue answered 400: a page of dead letters has a limit of at least 1", "limit 0");
   fake_reset(NULL, NULL);
 }
 

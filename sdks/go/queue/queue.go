@@ -121,7 +121,7 @@ func (c *Client) do(method, path string, headers [][2]string, body []byte) ([]by
 	if status != 200 {
 		e := &Error{Kind: Refused, Status: status, Detail: wire.Lossy(reply)}
 		// What 0.27 added is under /dead/: this is an older class's answer to it.
-		if status == 404 && strings.HasPrefix(path, prefix+"/dead/") && e.Detail == "not a queue operation" {
+		if status == 404 && strings.HasPrefix(path, prefix+"/dead/") && string(reply) == "not a queue operation\n" {
 			e.Detail = "the queue's class is built with an SDK before 0.27, which cannot do this: build it again and deploy it"
 		}
 		if method == "POST" {
@@ -250,7 +250,7 @@ func (c *Client) DeadLetters(limit uint32) ([]DeadLetter, error) {
 	if err != nil {
 		return nil, err
 	}
-	items, ok := decodeDead(reply)
+	items, ok := decodeDead(reply, false)
 	if !ok {
 		return nil, badReply()
 	}
@@ -258,17 +258,21 @@ func (c *Client) DeadLetters(limit uint32) ([]DeadLetter, error) {
 }
 
 // DeadLettersAfter returns the dead letters after the one of (failedAt, id),
-// oldest first: at most limit, and fewer when their bodies fill a call. From
-// 0, 0 they are all there; an empty page is the end. A queue whose class is
-// built with an SDK before 0.27 refuses this.
+// oldest first: at most limit (1 or more), and fewer when their bodies fill a
+// call. From 0, 0 they are all there; an empty page is the end. One that comes
+// meanwhile can be before the place: to follow new ones, start again from 0, 0.
+// A queue whose class is built with an SDK before 0.27 refuses this.
 func (c *Client) DeadLettersAfter(failedAt, id uint64, limit uint32) ([]DeadLetter, error) {
+	if limit == 0 { // A page of none would look like the end.
+		return nil, &Error{Kind: Refused, Status: 400, Detail: "a page of dead letters has a limit of at least 1"}
+	}
 	path := prefix + "/dead/page?failed_at=" + strconv.FormatUint(failedAt, 10) +
 		"&id=" + strconv.FormatUint(id, 10) + "&limit=" + strconv.FormatUint(uint64(limit), 10)
 	reply, err := c.do("GET", path, [][2]string{}, []byte{})
 	if err != nil {
 		return nil, err
 	}
-	items, ok := decodeDead(reply)
+	items, ok := decodeDead(reply, true)
 	if !ok {
 		return nil, badReply()
 	}

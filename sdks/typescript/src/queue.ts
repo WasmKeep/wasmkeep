@@ -39,6 +39,7 @@ import {
   type Outcome,
   type Settlement,
   type Stats,
+  compareBytes,
   decodeCounts,
   encodeCounts,
   decodeDead,
@@ -94,6 +95,8 @@ function badReply(): QueueError {
   return new QueueError("refused", "malformed reply from queue", 200);
 }
 
+/** What a class before 0.27 answers to what 0.27 added, to the byte. */
+const OLDER = new TextEncoder().encode("not a queue operation\n");
 const BEFORE_027 = "the queue's class is built with an SDK before 0.27, which cannot do this: build it again and deploy it";
 
 /** Reaches one queue actor. */
@@ -107,9 +110,8 @@ export class Client {
     if ("error" in r) throw new QueueError("call", r.error);
     if (r.reply.status !== 200) {
       const { status, body } = r.reply;
-      const text = lossy(body);
-      const older = since027 && status === 404 && text === "not a queue operation";
-      const error = new QueueError("refused", older ? BEFORE_027 : text, status);
+      const older = since027 && status === 404 && compareBytes(body, OLDER) === 0;
+      const error = new QueueError("refused", older ? BEFORE_027 : lossy(body), status);
       if (method === "GET" || [400, 403, 404, 405, 413, 501, 503].includes(status)) throw error;
       throw new QueueError("call", error.message, status);
     }
@@ -189,13 +191,16 @@ export class Client {
   }
 
   /** The dead letters after the one of (`failedAt`, `id`), oldest first: at
-   * most `limit`, and fewer when their bodies fill a call. From `0, 0` they
-   * are all there; an empty page is the end. A queue whose class is built with
-   * an SDK before 0.27 refuses this. */
+   * most `limit` (1 or more), and fewer when their bodies fill a call. From
+   * `0, 0` they are all there; an empty page is the end. One that comes
+   * meanwhile can be before the place: to follow new ones, start again from
+   * `0, 0`. A queue whose class is built with an SDK before 0.27 refuses this. */
   deadLettersAfter(failedAt: number, id: number, limit: number): DeadLetter[] {
+    // A page of none would look like the end.
+    if (limit === 0) throw new RangeError("limit must be at least 1");
     const place = `failed_at=${toU64(failedAt)}&id=${toU64(id)}`;
     const reply = this.call("GET", `${PREFIX}/dead/page?${place}&limit=${toU32(limit, "limit")}`, [], new Uint8Array(), true);
-    const items = decodeDead(reply);
+    const items = decodeDead(reply, true);
     if (items === undefined) throw badReply();
     return items;
   }

@@ -1,5 +1,5 @@
 {
-  "about": "Whose values a workflow instance has (docs/adr/0066). A row of wasmkeep_schema, 'workflow.values.<sdk>', says which SDK's encoding its inputs, results and output are in; the tables are the same. For each case: the rows of that kind before (null: no table wasmkeep_schema, as before 0.15), whether an instance is stored, and for the init of each SDK whether it opens, with the rows after, or refuses, with nothing changed.",
+  "about": "Whose values a workflow instance has (docs/adr/0066). A row of wasmkeep_schema, 'workflow.values.<sdk>', says which SDK's encoding its inputs, results and output are in; the tables are the same. The row is written with the first instance, in one durable write; to open an actor writes none. For each case: the rows of that kind before (null: no table wasmkeep_schema, as before 0.15), whether an instance is stored, and for each SDK either the rows after a start, or that it refuses: its init, its answers and its runs, with nothing changed.",
   "cases": [
     { "name": "a new actor", "before": [], "instance": false,
       "rust": [["workflow.values.rust", 1]], "typescript": [["workflow.values.typescript", 1]] },

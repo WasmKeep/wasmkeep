@@ -30,6 +30,10 @@
 #![cfg_attr(not(feature = "actor"), allow(dead_code))]
 
 use crate::Value;
+#[cfg(all(feature = "actor", test))]
+use crate::kv::test_store as storage;
+#[cfg(all(feature = "actor", not(test)))]
+use crate::storage;
 
 /// The record's table.
 pub(crate) const RECORD: &str = "CREATE TABLE IF NOT EXISTS wasmkeep_schema (pattern TEXT PRIMARY KEY, version INTEGER NOT NULL)";
@@ -65,12 +69,12 @@ pub(crate) struct Host;
 #[cfg(feature = "actor")]
 impl Sql for Host {
     fn exec(&mut self, sql: &str, params: &[Value]) -> Result<(), String> {
-        crate::storage::exec(sql, params)
+        storage::exec(sql, params)
             .map(drop)
             .map_err(|e| e.to_string())
     }
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String> {
-        crate::storage::query(sql, params)
+        storage::query(sql, params)
             .map(|r| r.values)
             .map_err(|e| e.to_string())
     }
@@ -172,55 +176,56 @@ pub(crate) fn ensure(db: &mut impl Sql, pattern: &Pattern) -> Result<(), String>
 /// The rows about whose values a workflow has: this, then the SDK's name.
 const VALUES: &str = "workflow.values.";
 
-/// Refuses a workflow instance whose values another SDK wrote, and marks an
-/// actor that has no instance yet as this one's. The tables are the same in every
-/// SDK, and the bytes in them are not: Rust has a [`crate::workflow::Stored`]
-/// value there, TypeScript JSON. An instance without a mark is from an SDK
-/// before 0.27, and nothing says which: it goes on as it is. Call it after the
-/// tables are created (docs/adr/0066).
+/// This SDK's.
+const OWN_VALUES: &str = "workflow.values.rust";
+
+/// Refuses a workflow instance whose values another SDK wrote, and writes
+/// nothing. The tables are the same in every SDK, and the bytes in them are not:
+/// Rust has a [`crate::workflow::Stored`] value there, TypeScript JSON. An
+/// instance without a mark is from an SDK before 0.27, and nothing says which: it
+/// goes on as it is. Ask before each use of an instance, and not in the init
+/// alone, which the host skips when it thinks that it ran (docs/adr/0066).
 pub(crate) fn workflow_values(db: &mut impl Sql) -> Result<(), String> {
-    const OWN: &str = "workflow.values.rust";
-    let instance = !db
-        .query("SELECT 1 FROM wasmkeep_wf LIMIT 1", &[])?
-        .is_empty();
     let recorded = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wasmkeep_schema'";
-    let marks = if db.query(recorded, &[])?.is_empty() {
-        Vec::new()
-    } else {
-        let sql = "SELECT pattern, version FROM wasmkeep_schema WHERE pattern LIKE ?1";
-        db.query(sql, &[Value::from(format!("{VALUES}%").as_str())])?
-    };
-    let own = [Value::from(OWN), Value::Integer(1)];
-    let other = marks.iter().find(|m| m[..] != own);
-    if instance {
-        let Some(other) = other else { return Ok(()) };
-        let whose = other.first().and_then(Value::as_str).unwrap_or_default();
-        return Err(if whose == OWN {
-            "this workflow instance's values are in a later form of the Rust SDK's: \
-             deploy the SDK release that wrote them, or a later one, \
-             or give this class another name"
-                .to_owned()
-        } else {
-            format!(
-                "this workflow instance's values were written by the SDK for {}, and this class \
-                 is built with the one for rust, which cannot read them: let the class before it \
-                 finish its instances, and give this one another name",
-                whose.strip_prefix(VALUES).unwrap_or(whose)
-            )
-        });
-    }
-    if marks.len() == 1 && other.is_none() {
+    if db.query(recorded, &[])?.is_empty() {
         return Ok(());
     }
+    // Without an instance a mark says nothing.
+    let sql = "SELECT pattern FROM wasmkeep_schema \
+               WHERE pattern LIKE ?1 AND NOT (pattern = ?2 AND version = 1) \
+               AND EXISTS (SELECT 1 FROM wasmkeep_wf)";
+    let all = format!("{VALUES}%");
+    let other = db.query(sql, &[Value::from(all.as_str()), Value::from(OWN_VALUES)])?;
+    let Some(other) = other.first() else {
+        return Ok(());
+    };
+    let whose = other.first().and_then(Value::as_str).unwrap_or_default();
+    Err(if whose == OWN_VALUES {
+        "this workflow instance's values are in a later form of the Rust SDK's: \
+         deploy the SDK release that wrote them, or a later one, \
+         or give this class another name"
+            .to_owned()
+    } else {
+        format!(
+            "this workflow instance's values were written by the SDK for {}, and this class \
+             is built with the one for rust, which cannot read them: let the class before it \
+             finish its instances, and give this one another name",
+            whose.strip_prefix(VALUES).unwrap_or(whose)
+        )
+    })
+}
+
+/// Marks the values of an actor's first instance as this SDK's: in the
+/// transaction that stores the instance, and never before. An older SDK does not
+/// look at the mark, so one that stood in an actor without an instance would be
+/// taken for that of the instance which such an SDK starts there.
+pub(crate) fn mark_workflow_values(db: &mut impl Sql) -> Result<(), String> {
     db.exec(RECORD, &[])?;
-    if other.is_some() {
-        let sql = "DELETE FROM wasmkeep_schema WHERE pattern LIKE ?1";
-        db.exec(sql, &[Value::from(format!("{VALUES}%").as_str())])?;
-    }
-    db.exec(
-        "INSERT OR IGNORE INTO wasmkeep_schema (pattern, version) VALUES (?1, ?2)",
-        &own,
-    )
+    let all = format!("{VALUES}%");
+    let sql = "DELETE FROM wasmkeep_schema WHERE pattern LIKE ?1";
+    db.exec(sql, &[Value::from(all.as_str())])?;
+    let sql = "INSERT INTO wasmkeep_schema (pattern, version) VALUES (?1, 1)";
+    db.exec(sql, &[Value::from(OWN_VALUES)])
 }
 
 /// [`ensure`] on the host, as a [`crate::SqlError`] for the patterns whose
