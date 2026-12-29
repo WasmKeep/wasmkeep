@@ -1,0 +1,9 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+0,hung-lost,ab,PASS: given_up 5, of_the_third 2, only_kept 187, refused_writes 5, slowest_answer_ms 8448
+1,hung-late,bc,PASS: given_up 6, of_the_third 3, only_kept 233, refused_writes 6, slowest_answer_ms 5574
+2,hung-lost,ca,PASS: given_up 5, of_the_third 2, only_kept 250, refused_writes 5, slowest_answer_ms 4963
+3,hung-late,ba,PASS: given_up 6, of_the_third 3, only_kept 233, refused_writes 6, slowest_answer_ms 9222
+4,hung-lost,cb,PASS: given_up 4, of_the_third 1, only_kept 152, refused_writes 4, slowest_answer_ms 3425
+5,hung-late,ac,PASS: given_up 8, of_the_third 6, only_kept 333, refused_writes 8, slowest_answer_ms 5548
+totals: given_up 34, of_the_third 17, only_kept 1388, refused_writes 34, acknowledged 53171
+RESULT PASS: valid rounds {'hung': 6}, 0 of them lost an acknowledged write
