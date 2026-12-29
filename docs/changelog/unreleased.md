@@ -75,6 +75,8 @@
   writes of a node that died. Both had to write a few bytes first, so actors with `writes = "peer-held"`
   could stay down until somebody made room (#1154). The node keeps 4 MiB for this, and
   `wasmkeep_witness_reserve_missing` says when they are used ([details](../protocols/witnesses.md#a-full-disk)).
+  **A node on an almost full disk now holds no new writes for others,** where one of 0.25 did until the
+  disk was full. Those writes wait for the bucket. The node logs it once.
 
 - A **stop within 40 s after a start** was never complete, on a bucket that honours `If-Match`
   on a delete, so the next start waited about 15 s. A delete that the bucket refused counted as one

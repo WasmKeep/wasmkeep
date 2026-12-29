@@ -2843,10 +2843,11 @@ fn full_disk(data: &Path, more: impl Fn(), less: impl Fn()) {
     let never = w.apply(seal(id, "counter/never", 1), None);
     assert!(matches!(never, Ok(Message::Tail { entries, .. }) if entries.is_empty()));
 
-    // A start on the full disk opens what is there.
+    // A start on the full disk opens what is there, and counts at once what it lacks.
     drop((w, other));
+    assert_eq!(reserve::missing(), 0);
     let w = Witness::open(data, "t/shop").unwrap();
-    assert_eq!(w.id(), id);
+    assert_eq!((w.id(), reserve::missing()), (id, 1));
     for actor in ["counter/b", "counter/never"] {
         assert_eq!(
             w.apply(held_segment(id, actor, 1, 7), None),
@@ -2906,6 +2907,64 @@ fn a_disk_that_is_really_full_still_lands_and_seals() {
         .env(AT, dir.path())
         .status();
     assert!(ran.unwrap().success());
+}
+
+/// On a disk that is almost full nothing is kept, and a store that holds something says so
+/// once: at its start, and not again with each write, until it had room in between.
+#[test]
+fn a_disk_with_no_room_to_keep_is_said_once() {
+    #[derive(Clone, Default)]
+    struct Said(std::sync::Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Said {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (said, dir) = (Said::default(), tempfile::tempdir().unwrap());
+    let writer = said.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let lines = || {
+        let text = String::from_utf8(said.0.lock().unwrap().clone()).unwrap();
+        text.matches("the disk is almost full").count()
+    };
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    let id = w.id();
+    let mut txid = 0;
+    let mut append = |w: &Witness| {
+        txid += 1;
+        let answer = w.apply(held_segment(id, "counter/a", txid, 7), None);
+        let held = answer == Ok(Message::Held { store: id });
+        txid -= u64::from(!held);
+        held
+    };
+    assert!(append(&w));
+    drop(w);
+    // As a store of 0.25 leaves it: segments, and no room kept.
+    fs::remove_file(dir.path().join(reserve::FILE)).unwrap();
+    for round in 1..=2 {
+        fill(dir.path(), Some(Full::ButKept));
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!((lines(), reserve::missing()), (round, 1));
+        assert!(!append(&w) && !append(&w));
+        assert_eq!(lines(), round);
+        fill(dir.path(), None);
+        assert!(append(&w));
+        assert_eq!(reserve::missing(), 0);
+        fs::remove_file(dir.path().join(reserve::FILE)).unwrap();
+        drop(w);
+    }
+    // With room again a start takes it by itself, before any write.
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    assert!(dir.path().join(reserve::FILE).exists());
+    assert_eq!((lines(), reserve::missing()), (2, 0));
+    drop(w);
 }
 
 /// Where somebody else takes the room that was given back, the call fails and nothing is
