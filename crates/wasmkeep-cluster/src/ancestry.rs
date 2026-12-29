@@ -78,9 +78,7 @@ pub struct Decided {
 /// # Errors
 /// What counts is no history that can be restored.
 pub fn decide(mut listing: Listing, recorded: Option<&Requirement>) -> Result<Decided, PlanError> {
-    let left_out = recorded
-        .and_then(Stamp::of)
-        .map_or(0, |stamp| leave_out(&mut listing, stamp));
+    let left_out = leave_out(&mut listing, recorded);
     let plan = plan_restore(&listing)?;
     Ok(Decided {
         listing,
@@ -89,9 +87,13 @@ pub fn decide(mut listing: Listing, recorded: Option<&Requirement>) -> Result<De
     })
 }
 
-/// Takes out of `listing` what is of a hold below the stamp and not on the chain to
-/// its end, and says how many objects these were.
-fn leave_out(listing: &mut Listing, stamp: Stamp) -> usize {
+/// The first half of [`decide`], for whoever looks at the objects themselves before it
+/// plans: takes out of `listing` what is of a hold below the stamp and not on the chain
+/// to its end, and says how many objects these were.
+pub fn leave_out(listing: &mut Listing, recorded: Option<&Requirement>) -> usize {
+    let Some(stamp) = recorded.and_then(Stamp::of) else {
+        return 0;
+    };
     let Some(chain) = chain_to(listing, stamp.end) else {
         return 0;
     };

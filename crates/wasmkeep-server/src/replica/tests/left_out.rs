@@ -54,6 +54,11 @@ const fn line(number: u64, oldest: u64, used: Use) -> Current {
 impl App {
     /// `recorded`: its records say where the acknowledged writes of a hold ended.
     async fn new(recorded: bool) -> Self {
+        Self::of_version(recorded, None).await
+    }
+
+    /// The same on a node that reports `version`, whose app is finalized at it.
+    async fn of_version(recorded: bool, version: Option<String>) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         if recorded {
             use wasmkeep_cluster::app_format::{ENABLED_BODY, key};
@@ -70,6 +75,7 @@ impl App {
             .unwrap();
         let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
         config.app = "t/default".into();
+        config.version = version;
         config.heartbeat = Duration::from_millis(100);
         config.lease = wasmkeep_cluster::lease::LeaseConfig::new(3_000, 200, 200, 100).unwrap();
         config.sealing = SealingConfig {
@@ -241,6 +247,51 @@ async fn one_that_spoils_the_plan_is_left_out() {
         );
         assert_eq!(left_out(&app.node), n as u64 + 1, "{late}");
         app.store.delete(late).await.unwrap();
+    }
+}
+
+/// ADR 0068, in an encrypted app: what the ownership record leaves out needs no key, and
+/// is no reason to stay closed. The last hold crashed, so what lies past the recorded head
+/// might be its own; but this one is of a hold below the stamp, not of the history that
+/// the stamp took. It is left out before any object is looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_record_leaves_out_is_not_looked_at() {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::Completeness;
+    use wasmkeep_cluster::upgrade::{HISTORY_BY_RECORD_RELEASE, this_minor};
+    let release = HISTORY_BY_RECORD_RELEASE;
+    let before = format!("{}.0", release.previous().unwrap());
+    let since = format!("{}.0", this_minor().unwrap().max(release));
+    for (version, open) in [(before, false), (since, true)] {
+        let app = App::of_version(true, Some(version)).await;
+        app.ends().await;
+        // Two holds that only read: the first one's stamp is above the hold that wrote.
+        for _ in 0..2 {
+            app.opens().await.unwrap();
+        }
+        let key = app.node.location(&app.node.owner_key(&app.x));
+        let body = app.store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut crashed = OwnerRecord::decode(&body).unwrap();
+        let recorded = crashed.recorded.as_mut().unwrap();
+        assert!(recorded.set_at > app.generation);
+        recorded.completeness = Completeness::LowerBound;
+        let body = crashed.encode();
+        app.store.put(&key, body.into()).await.unwrap();
+        let late = app.segment(app.generation, 3);
+        app.lands(&late).await;
+        let by_record = |node: &Cluster| {
+            let labels = node.sealing().labels();
+            let counter = crate::metrics::METRICS.late_objects.get_in(labels, &[]);
+            counter.load(Ordering::Relaxed)
+        };
+        if open {
+            assert_eq!(app.opens().await.unwrap(), (2, 1));
+            assert_eq!((left_out(&app.node), by_record(&app.node)), (0, 1));
+        } else {
+            app.stays_closed("did not record where", &late).await;
+            assert_eq!(by_record(&app.node), 0);
+        }
+        app.store.head(&late).await.unwrap();
     }
 }
 

@@ -3,8 +3,9 @@
 //! driven here over the bucket and the witness's store.
 //!
 //! - The head sealed is the head of the chain a restore of the bucket would
-//!   select now. A chain that already holds a later generation covers the
-//!   tail (rule 6), and the store is not asked. A head of an earlier
+//!   select now, without what the actor's record leaves out (ADR 0068). A
+//!   chain that already holds a later generation covers the tail (rule 6),
+//!   and the store is not asked. A head of an earlier
 //!   generation than the tail's (an earlier owner's late segment landed on
 //!   the position the tenure was restored from) gets the whole tenure back,
 //!   uploaded once its base is on the listed chain.
@@ -42,6 +43,9 @@ struct Calls<'a> {
     prefix: String,
     target: UploadTarget,
     actor: String,
+    /// The head the record carries, where it says which history is the actor's
+    /// (ADR 0068): the head sealed, and the one to reach, are of that history.
+    recorded: Option<Requirement>,
     /// What is uploaded is what this node kept, not what the store sealed.
     kept: bool,
 }
@@ -51,7 +55,9 @@ impl TailCalls for Calls<'_> {
         let listed = restore::list_to_restore(&self.store, &self.prefix)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(Listing::from_keys(listed.iter().map(|(k, _)| k.as_str())))
+        let mut listing = Listing::from_keys(listed.iter().map(|(k, _)| k.as_str()));
+        ancestry::leave_out(&mut listing, self.recorded.as_ref());
+        Ok(listing)
     }
 
     async fn seal(&mut self, tail: &Tail, head: wire::Position) -> Result<Sealed, Silence> {
@@ -124,6 +130,7 @@ impl Replica {
         cluster: &Cluster,
         address: &ActorAddress,
         lease: &LeaseView,
+        recorded: Option<Requirement>,
     ) -> Result<Option<wire::Position>, ReplicaError> {
         let Some(peers) = lease.peers() else {
             return Err(ReplicaError::Late);
@@ -149,6 +156,7 @@ impl Replica {
             prefix: prefix.clone(),
             target: UploadTarget::new(cluster, address, prefix, lease.clone()),
             actor,
+            recorded,
             kept: false,
         };
         let started = std::time::Instant::now();

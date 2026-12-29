@@ -585,6 +585,8 @@ pub(crate) struct Metrics {
     /// Objects that an encrypted app takes no more, left out of its actors' restores
     /// (ADR 0051, section 7).
     pub(crate) left_out: Family<AtomicU64>,
+    /// Objects of earlier holds that an ownership record leaves out (ADR 0068).
+    pub(crate) late_objects: Family<AtomicU64>,
     /// Objects of the history of an app that this node refuses for its
     /// encryption, not written (ADR 0051).
     pub(crate) sealed_writes_refused: Family<AtomicU64>,
@@ -1839,6 +1841,12 @@ pub(crate) fn reseal_actors(app: &str, state: &str, n: u64) {
 /// `n` objects that the app `app` names takes no more were left out of a restore.
 pub(crate) fn left_out(app: &str, n: u64) {
     let counter = METRICS.left_out.get_in(app, &[]);
+    counter.fetch_add(n, Ordering::Relaxed);
+}
+/// `n` objects of earlier holds, not of the history that the actor's ownership record
+/// names, were left out of a restore in the app that `app` names.
+pub(crate) fn late_objects(app: &str, n: u64) {
+    let counter = METRICS.late_objects.get_in(app, &[]);
     counter.fetch_add(n, Ordering::Relaxed);
 }
 /// An object of the history of the app `app` names was not written: the app is

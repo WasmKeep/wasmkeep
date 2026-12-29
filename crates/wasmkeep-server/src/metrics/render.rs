@@ -1342,6 +1342,12 @@ pub(super) fn render_page(
             &m.left_out,
         ),
         (
+            "wasmkeep_restore_late_objects_total",
+            "counter",
+            "Objects of earlier holds that an actor's ownership record leaves out of its restores (ADR 0068), by tenant and app.",
+            &m.late_objects,
+        ),
+        (
             "wasmkeep_sealed_writes_refused_total",
             "counter",
             "Writes not sent because this node refuses the app for its encryption (ADR 0051), by tenant and app.",

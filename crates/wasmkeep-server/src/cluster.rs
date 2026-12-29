@@ -36,6 +36,7 @@ mod failover_wait;
 mod forwarding;
 mod handoff;
 mod hello;
+mod history_gate;
 pub(crate) mod identity;
 mod job_dispatch;
 mod lease_hold;
@@ -624,6 +625,8 @@ pub(crate) struct Cluster {
     /// asked, and whether it found the gate open (ADR 0046):
     /// [`Owners::witness_format_read`] follows it.
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
+    /// The gate of ADR 0068 as last read ([`Self::history_by_record`]).
+    history_gate: tokio::sync::Mutex<history_gate::HistoryGate>,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
     /// Whether the node's witness store is open, or it opens none; `Some(false)` if
@@ -1368,6 +1371,7 @@ impl Cluster {
             .with_reads(Arc::clone(&transport.lease_reads))
             .with_report(report_owners_event),
             witness_gate: Mutex::new(None),
+            history_gate: tokio::sync::Mutex::default(),
             local_witness: std::sync::OnceLock::new(),
             witness_known: tokio::sync::watch::Sender::new((!opens_witness).then_some(true)),
             witness_said: std::sync::Mutex::default(),
