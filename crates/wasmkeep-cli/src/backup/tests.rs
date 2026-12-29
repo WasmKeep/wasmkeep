@@ -11,6 +11,7 @@ mod from_env;
 mod late;
 mod moved;
 mod parallel;
+mod restore_clock;
 mod s3;
 mod sealed;
 mod sealed_files;
@@ -3322,7 +3323,8 @@ async fn restore_abort_checks_live_nodes_after_quiet_and_excludes_competing_rest
             .await
             .unwrap_err();
         assert!(err.to_string().contains("locked"), "{err}");
-        let stamp = now_ms().unwrap();
+        // Only the test's clock moves in the wait: as the node will have renewed it by then.
+        let stamp = now_ms().unwrap() + late.as_millis();
         put(
             &target,
             "nodes/live",
@@ -5334,6 +5336,11 @@ async fn restore_as(
     restore::execute(&args, &f.dest, "", target, "", std::time::Duration::ZERO).await
 }
 
+/// This machine's clock, which is the bucket's in most tests.
+fn this_clock() -> u64 {
+    u64::try_from(now_ms().unwrap()).unwrap()
+}
+
 async fn keys_of(store: &Store) -> Vec<String> {
     list_bounded(store, "").await.unwrap().into_keys().collect()
 }
@@ -5562,7 +5569,7 @@ async fn restore_beside_older_nodes_of_another_app_raises_the_floor_and_names_th
     live_neighbour(&target, "0.18.6").await;
     let check = wasmkeep_server::apps::AppRef::new(Arc::clone(&target), "", "acme", "shop")
         .as_version(NINETEEN)
-        .check_restore(Some(NINETEEN), &[], false)
+        .check_restore(Some(NINETEEN), &[], false, this_clock())
         .await
         .unwrap();
     assert_eq!(check.raise, Some(NINETEEN));
@@ -5695,7 +5702,7 @@ async fn an_in_place_raise_beside_an_older_node_not_stopped_for_sure_is_refused_
     .unwrap();
     let check = wasmkeep_server::apps::AppRef::new(Arc::clone(&other.source), "", "acme", "shop")
         .as_version(TWENTY)
-        .check_restore(Some(TWENTY), &[], false)
+        .check_restore(Some(TWENTY), &[], false, this_clock())
         .await
         .unwrap();
     assert_eq!(check.left_behind.as_deref(), Some("n1 (0.0.0)"));

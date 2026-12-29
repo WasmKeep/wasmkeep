@@ -1549,7 +1549,10 @@ async fn an_older_version_restores_nothing_over_an_encrypted_app() {
     let before = keys_of(&source).await;
     for (older, begun) in [(NINETEEN, false), (NINETEEN, true), (TWENTY, false)] {
         let of = wasmkeep_server::apps::AppRef::new(Arc::clone(&source), "", "acme", "shop");
-        let refused = of.as_version(older).check_restore(None, &[], begun).await;
+        let refused = of
+            .as_version(older)
+            .check_restore(None, &[], begun, this_clock())
+            .await;
         let refused = refused.unwrap_err().to_string();
         assert!(refused.contains("older than the cluster"), "{refused}");
     }

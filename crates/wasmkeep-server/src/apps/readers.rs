@@ -19,8 +19,9 @@ use crate::actor::FRONT_CLASS as FRONT;
 /// bucket's clock ([`Readers::read`]): a command on a machine whose clock is
 /// ahead would take every node for stopped and pass each of these checks
 /// with nobody asked, and one whose clock is behind would wait for nodes
-/// that stopped. Only a node, which asks nothing of the others here, and a
-/// command that only shows go by their own clock
+/// that stopped. `backup restore` has that clock from the lock it holds and
+/// gives it ([`AppRef::readers_at`]). Only a node, which asks nothing of the
+/// others here, and a command that only shows go by their own clock
 /// ([`Readers::read_on_own_clock`]).
 #[derive(Debug, Clone)]
 pub struct Readers {
@@ -282,24 +283,14 @@ pub async fn bucket_clock_ms(
 async fn now_and_horizon(
     keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
 ) -> Result<(u64, u64), DeployError> {
-    let horizon = crate::heartbeat_horizon_ms(
-        crate::DEFAULT_HEARTBEAT,
-        &crate::LeaseConfig::default_safe(),
-    );
-    Ok((bucket_clock_ms(keys).await?, horizon))
+    Ok((bucket_clock_ms(keys).await?, horizon_ms()))
 }
 
-/// [`now_and_horizon`] by this machine's clock: for `backup restore`, which
-/// counts its own waits by the bucket's dates, and whose steps are each
-/// compared with the whole bucket, so that it writes no probe yet.
-fn own_now_and_horizon() -> (u64, u64) {
-    let horizon = crate::heartbeat_horizon_ms(
+/// How long a heartbeat is live.
+fn horizon_ms() -> u64 {
+    crate::heartbeat_horizon_ms(
         crate::DEFAULT_HEARTBEAT,
         &crate::LeaseConfig::default_safe(),
-    );
-    (
-        u64::try_from(crate::alarm::now_ms_i64()).unwrap_or(0),
-        horizon,
     )
 }
 
@@ -413,14 +404,28 @@ impl AppRef {
     }
 
     /// The app's floor and live nodes, live by this machine's clock
-    /// ([`Readers::read_on_own_clock`]), and without a write: what `backup
-    /// restore` asks (see `own_now_and_horizon`).
+    /// ([`Readers::read_on_own_clock`]), and without a write: what a server
+    /// without a cluster asks.
     ///
     /// # Errors
     /// The bucket did not answer.
     pub async fn readers(&self) -> Result<Readers, DeployError> {
         let store = Arc::clone(&self.store);
         Readers::read_on_own_clock(store, &self.prefix, &self.tenant, &self.app).await
+    }
+
+    /// The app's floor and live nodes, live at `now_ms`, and without a write:
+    /// for `backup restore`, which knows the bucket's clock by the lock that
+    /// it wrote. Before it has the lock it writes nothing, and gives its own.
+    ///
+    /// # Errors
+    /// The bucket did not answer.
+    pub async fn readers_at(&self, now_ms: u64) -> Result<Readers, DeployError> {
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&self.store),
+            self.prefix.clone(),
+        );
+        Readers::read_at(&keys, &self.tenant, &self.app, now_ms).await
     }
 
     /// Refuses a command that writes to the app without a manifest to
@@ -584,7 +589,8 @@ impl AppRef {
     /// writer's check. `archived` is the floor the backup carries. When
     /// the floor has to be raised, the app's registered nodes are listed
     /// first, as `finalize` does: an older one that is not stopped for
-    /// sure refuses the restore. Reads only.
+    /// sure refuses the restore. Which are live, and stopped for long enough,
+    /// is told at `now_ms` ([`Self::readers_at`]). Reads only.
     ///
     /// # Errors
     /// The refusal, naming the format, the floor or the nodes and what to
@@ -594,11 +600,12 @@ impl AppRef {
         archived: Option<Minor>,
         manifests: &[Manifest],
         begun: bool,
+        now_ms: u64,
     ) -> Result<RestoreCheck, DeployError> {
         let app = self.name();
         let refused = |why: String| DeployError::Refused(format!("{app}: {why}"));
         let this = self.this_minor().map_err(refused)?;
-        let readers = self.readers().await?;
+        let readers = self.readers_at(now_ms).await?;
         let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
             Arc::clone(&self.store),
             self.prefix.clone(),
@@ -635,8 +642,7 @@ impl AppRef {
         };
         let readers = match raise {
             Some(floor) => {
-                let (now, horizon) = own_now_and_horizon();
-                let older = upgrade::older_nodes(&keys, &app, floor, "", now, horizon)
+                let older = upgrade::older_nodes(&keys, &app, floor, "", now_ms, horizon_ms())
                     .await
                     .map_err(bucket)?;
                 if let Some(nodes) = older.not_stopped {
@@ -672,14 +678,18 @@ impl AppRef {
     /// the app has a floor above what no record means, lists the nodes
     /// again as after a first deploy's create: a retry after a failure
     /// here finds the floor written and must still not go on beside an
-    /// older node.
+    /// older node. `now_ms` is as for [`Self::check_restore`].
     ///
     /// # Errors
     /// The bucket did not answer, the record is unreadable, or the
     /// listing shows an older node of the app that is live or not stopped
     /// for sure: the floor stays, and the restore writes nothing more
     /// until it is stopped.
-    pub async fn settle_restored_floor(&self, raise: Option<Minor>) -> Result<(), DeployError> {
+    pub async fn settle_restored_floor(
+        &self,
+        raise: Option<Minor>,
+        now_ms: u64,
+    ) -> Result<(), DeployError> {
         let app = self.name();
         let refused = |why: String| DeployError::Refused(format!("{app}: {why}"));
         let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
@@ -691,18 +701,22 @@ impl AppRef {
                 .await
                 .map_err(|e| refused(e.to_string()))?;
         }
-        let found = self.readers().await?.floor().clone().map_err(|e| {
-            refused(format!(
-                "the app's upgrade floor is unreadable ({} bytes); refusing to write",
-                e.len
-            ))
-        })?;
+        let found = self
+            .readers_at(now_ms)
+            .await?
+            .floor()
+            .clone()
+            .map_err(|e| {
+                refused(format!(
+                    "the app's upgrade floor is unreadable ({} bytes); refusing to write",
+                    e.len
+                ))
+            })?;
         let floor = floor::in_force(found);
         if floor <= floor::ABSENT {
             return Ok(());
         }
-        let (now, horizon) = own_now_and_horizon();
-        let older = upgrade::older_nodes(&keys, &app, floor, "", now, horizon)
+        let older = upgrade::older_nodes(&keys, &app, floor, "", now_ms, horizon_ms())
             .await
             .map_err(bucket)?;
         match older.not_stopped {
@@ -786,8 +800,8 @@ impl AppRef {
 }
 
 /// The live nodes of `tenant/app` under the bucket key `prefix`, live as
-/// `cluster status` counts them (the default horizon, this machine's
-/// clock): for `backup restore`, see [`own_now_and_horizon`].
+/// `cluster status` counts them (the default horizon), at `now_ms`: for
+/// `backup restore`, see [`AppRef::readers_at`].
 ///
 /// # Errors
 /// The bucket did not answer.
@@ -796,11 +810,11 @@ pub async fn live_nodes(
     prefix: &str,
     tenant: &str,
     app: &str,
+    now_ms: u64,
 ) -> Result<Vec<NodeInfo>, DeployError> {
     let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix.to_owned());
     let served = format!("{tenant}/{app}");
-    let (now, _) = own_now_and_horizon();
-    Ok(live_on(&keys, now)
+    Ok(live_on(&keys, now_ms)
         .await?
         .into_iter()
         .filter(|n| n.app == served)
@@ -817,14 +831,12 @@ pub(super) async fn live_nodes_now(
     tenant: &str,
     app: &str,
 ) -> Result<Vec<NodeInfo>, DeployError> {
-    let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix.to_owned());
-    let served = format!("{tenant}/{app}");
+    let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+        Arc::clone(&store),
+        prefix.to_owned(),
+    );
     let now = bucket_clock_ms(&keys).await?;
-    Ok(live_on(&keys, now)
-        .await?
-        .into_iter()
-        .filter(|n| n.app == served)
-        .collect())
+    live_nodes(store, prefix, tenant, app, now).await
 }
 
 /// A bucket whose clock is not this machine's, for tests.

@@ -832,11 +832,13 @@ from the bucket: the date of an object that it writes under `probe/clock/` and r
 (`ObjectStoreBucket::clock_ms`). The clock of the operator's machine decided before, and one
 that ran ahead by 10 s made every node pass for stopped. Without a usable date the command
 stops. Commands that only read (`cluster status`, `diagnose`) and the nodes themselves go by
-their own clock, and so does `backup restore` for now, where it asks which nodes are live: its
-waits count by the bucket's dates already. The heartbeat's own date is still the node's: only
-"now" changed.
+their own clock. `backup restore` writes no probe: from 0.26.1 it takes the bucket's "now" from
+the date of the lock that it writes before anything else, for its waits and for which nodes are
+live. Its first look, before the lock, goes by the machine's clock and is repeated after it.
+The heartbeat's own date is still the node's: only "now" changed.
 
 **Tests:** `a_delete_leaves_alone_an_app_created_again_before_its_listing` and
 `a_recreate_waits_for_a_delete_that_is_at_work` in `tests/cluster/app_delete.rs`;
 `a_delete_that_stood_still_sends_nothing_after_its_round` and `a_commands_now_is_the_buckets` in
-`apps/tests.rs`; `the_nodes_beside_a_seal_are_live_by_the_buckets_clock` in the state keys' tests.
+`apps/tests.rs`; `the_nodes_beside_a_seal_are_live_by_the_buckets_clock` in the state keys' tests;
+`backup/tests/restore_clock.rs` for a restore.

@@ -336,17 +336,19 @@ impl<'a> Plan<'a> {
 
     /// Whether nodes that read what an encrypted app is made of are all that
     /// can serve the target once its floor is `raise`, or what it is now: the
-    /// gate of whoever encrypts an app (ADR 0043, section 2). Reads only.
+    /// gate of whoever encrypts an app (ADR 0043, section 2). Which nodes are
+    /// live is told at `now_ms`. Reads only.
     pub(super) async fn gate(
         &self,
         app: &apps::AppRef,
         raise: Option<wasmkeep_cluster::app_format::floor::Minor>,
+        now_ms: u64,
     ) -> anyhow::Result<()> {
         use wasmkeep_cluster::upgrade;
         if self.held.is_none() {
             return Ok(());
         }
-        let readers = app.readers().await?;
+        let readers = app.readers_at(now_ms).await?;
         let floor = raise.map_or_else(|| readers.floor().clone(), |floor| Ok(Some(floor)));
         let sealed = (!self.files.sealed.is_empty()).then_some("wasmkeep-sealed 2");
         let forms = ["wasmkeep-state-key 1", "wasmkeep-sealed 1"];
