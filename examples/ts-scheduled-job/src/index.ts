@@ -1,4 +1,4 @@
-// Production scheduler enablement is still pending; see docs/scheduled-jobs.md.
+// The target of a scheduled job: one report for each run; see docs/scheduled-jobs.md.
 import { actors, caller, defineActor, storage } from "@wasmkeep/sdk";
 
 const SCHEMA = `CREATE TABLE IF NOT EXISTS reports (

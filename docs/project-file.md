@@ -146,8 +146,8 @@ It does not check for updates.
 
 [Manifest 11](adr/0062-scheduled-jobs-in-a-version.md) stores the exact
 rules once per named zone. UTC needs no file.
-This build can read that form for backup.
-It cannot publish it or serve an app that uses it.
+A deploy with jobs needs the app's upgrade floor at 0.26 or later, and every
+node on such a version ([scheduled jobs](scheduled-jobs.md)).
 
 <a id="ingress-limits"></a>
 
