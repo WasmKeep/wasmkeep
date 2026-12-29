@@ -71,6 +71,11 @@
 
 ### Fixed
 
+- A node whose **disk is full** can now free what it holds for other nodes, and hand over the
+  writes of a node that died. Both had to write a few bytes first, so actors with `writes = "peer-held"`
+  could stay down until somebody made room (#1154). The node keeps 4 MiB for this, and
+  `wasmkeep_witness_reserve_missing` says when they are used ([details](../protocols/witnesses.md#a-full-disk)).
+
 - A **stop within 40 s after a start** was never complete, on a bucket that honours `If-Match`
   on a delete, so the next start waited about 15 s. A delete that the bucket refused counted as one
   that may still land, and each start of 0.21.0 and later sends one to find out what the bucket

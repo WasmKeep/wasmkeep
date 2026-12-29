@@ -116,6 +116,28 @@ with an empty disk has another id. Its "I hold nothing" is then not taken for an
 answer. A failed sync stops the store until the node starts again: it never answers
 "held" for bytes that may not be on disk.
 
+### A full disk
+
+Two writes must go on when the disk is full. A **landing** is written down before the
+segments that it covers go, so without it nothing is ever freed. A **seal** is written
+down before a takeover gets the tail, so without it an actor whose owner died stays down.
+
+So the store keeps 4 MiB for them, in the file `<data_dir>/witness-reserve`:
+
+- **It is made before the store holds its first segment.** While it is not there, the store
+  answers "no room" to a new segment, of every app, and the owner's write waits for the bucket.
+  A segment that is held already is still said to be.
+- **A landing or a seal that finds the disk short removes the file,** and is written then. No
+  other write does that, an append least of all.
+- **It is made again** before the next append, once the disk is not
+  [almost full](../troubleshooting.md#node-not-ready) with it.
+- **A start does not need it.** A store on a full disk opens, and lands and seals with what an
+  earlier process kept.
+
+**Another program can take the freed room first,** or the file system can be out of inodes.
+Then the call fails, the takeover waits, and nothing is lost. Make room on that volume, and
+delete no actor or witness files.
+
 ### An older copy of the disk
 
 A disk put back from a snapshot has the store's id, and not its newest writes. From 0.25
@@ -525,6 +547,7 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | The backlog is full | Writes wait until it shrinks | `the_bounds_hold_a_write_until_the_backlog_shrinks` |
 | The hold ends with a backlog | The record keeps the witness as a tail | `a_hold_that_ends_with_a_backlog_keeps_its_witness`, sim `every_end_of_a_hold_with_a_witness_keeps_what_was_acknowledged` |
 | The disk of the witness fails | It never answers "held" | `a_disk_failure_poisoning_the_store_never_answers_held` |
+| The disk of the witness is full | What it holds lands and is freed. New writes wait for the bucket until there is room again | `a_landing_on_a_full_disk_frees_it`, `a_full_disk_still_lands_and_seals` |
 | The witness's process is killed in the middle of a file | That segment is not held | `a_torn_file_after_a_kill_is_not_held` |
 | Steady writes, never an empty backlog | Snapshots are taken all the same | `steady_writes_are_snapshotted_and_a_takeover_replays_little`, sim `a_tenure_under_steady_writes_is_snapshotted_and_taken_over_whole` |
 
@@ -545,6 +568,8 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | The same, and the loss was accepted meanwhile | Nothing comes back | `an_owner_brings_nothing_back_whose_loss_was_accepted`, sim `a_queue_used_after_the_loss_was_accepted_is_caught` |
 | The same, and another node served the actor since | A later generation covers the tail; the copy is not looked at | `what_the_owner_kept_stands_in_for_a_silent_witness_only`, sim `a_queue_looked_at_before_rule_6_is_caught` |
 | Owner and witness are both dead | The actor waits until the loss is accepted | `both_killed_the_actor_waits_until_the_loss_is_accepted` |
+| The witness's disk is full | It seals and gives the tail all the same, of a tenure that it never saw too | `a_seal_on_a_full_disk_gives_the_tail`, `a_full_disk_still_lands_and_seals` |
+| It is full, and somebody else takes the room that was kept | The takeover waits, and nothing is lost | `room_that_somebody_else_takes_loses_nothing` |
 | The witness's disk was replaced | Its answer does not count | `a_seal_answer_from_the_named_store_only`, sim `another_store_empty_answer_is_caught` |
 | The listing is behind | Listed again, never restored short | `a_covered_tail_asks_nobody_and_failures_keep_it`, sim `a_restore_that_does_not_reach_the_tail_is_caught` |
 | A late segment of an earlier generation is in the way | The tenure's own chain is uploaded | `a_tail_on_a_base_below_a_late_segment_of_an_earlier_generation` |
@@ -624,6 +649,7 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | `wasmkeep_witness_rewrites_total`, `wasmkeep_witness_resumes_total` | Changes of witness, and levels that came back |
 | `wasmkeep_witness_bytes`, `wasmkeep_witness_sweeps_total` | What a store holds, and what the sweep did with it |
 | `wasmkeep_witness_owed_total`, `wasmkeep_witness_owed_oldest_seconds` | Takeovers that the witness started itself, and how long the oldest writes wait since a first try failed. Alert above 600 |
+| `wasmkeep_witness_reserve_missing` | Stores that gave back the room they keep for a [full disk](#a-full-disk), and hold nothing new |
 | `wasmkeep_witness_older_stores` | Stores set aside as older copies of the disk. Alert above 0 |
 | `wasmkeep_owner_tails_total`, `wasmkeep_owner_tails_bytes` | Copies that owners kept of what they gave up. `no_room` means that an actor can wait for a dead witness |
 

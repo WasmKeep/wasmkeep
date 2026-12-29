@@ -226,6 +226,17 @@ pub(super) fn render_page(
     );
     head(
         &mut out,
+        "wasmkeep_witness_reserve_missing",
+        "gauge",
+        "Witness stores without the room that they keep for landings and takeovers on a full disk; they hold no new writes until they have it.",
+    );
+    let _ = writeln!(
+        out,
+        "wasmkeep_witness_reserve_missing {}",
+        crate::cluster::witness::reserve::missing()
+    );
+    head(
+        &mut out,
         "wasmkeep_witness_older_stores",
         "gauge",
         "Witness stores that this node found to be older copies of its disk and set aside, while their folders are in its data directory.",

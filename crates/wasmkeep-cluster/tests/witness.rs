@@ -921,3 +921,84 @@ fn a_landing_of_an_earlier_generation_opens_nothing() {
     assert_eq!(s.landed(ID, ACTOR, 3, held.segment), Ok(()));
     assert_eq!(before(&disk), files);
 }
+
+/// The disk is full: it takes no file any more, but has kept room for some.
+fn full(disk: &MemoryDisk, kept: bool) {
+    let mut d = disk.0.lock().unwrap();
+    d.free = Some(0);
+    d.kept = kept;
+}
+
+/// On a full disk a landing is written and frees what it covers. No new segment is held until
+/// room for the next landing was put aside again, and one that is held already is so still.
+#[test]
+fn a_landing_on_a_full_disk_frees_it() {
+    let disk = MemoryDisk::default();
+    let mut s = open(disk.clone());
+    for txid in 1..=5 {
+        s.append(ID, append(txid)).unwrap();
+    }
+    full(&disk, true);
+    // Never for a segment: it would take the room that frees more.
+    assert!(matches!(s.append(ID, append(6)), Err(Error::Disk(_))));
+    assert!(disk.0.lock().unwrap().kept);
+    assert_eq!(s.append(ID, append(5)), Ok(Answer::Held));
+    s.landed(ID, ACTOR, 1, position(4)).unwrap();
+    assert_eq!(s.bytes(), 8);
+    let free = {
+        let d = disk.0.lock().unwrap();
+        assert!(!d.kept);
+        d.free.unwrap()
+    };
+    assert_eq!(free, KEPT - 1 + 4);
+    // Room for one, but none kept: not held, and the one before still is.
+    disk.0.lock().unwrap().free = Some(2);
+    assert_eq!(s.append(ID, append(6)), Ok(Answer::NoRoom));
+    assert_eq!(s.append(ID, append(5)), Ok(Answer::Held));
+    disk.0.lock().unwrap().free = Some(3 * KEPT);
+    assert_eq!(s.append(ID, append(6)), Ok(Answer::Held));
+    assert!(disk.0.lock().unwrap().kept);
+    drop(s);
+    disk.crash();
+    let mut s = open(disk);
+    let tail = s.seal(ID, ACTOR, 1, position(4)).unwrap();
+    assert_eq!(tail, [append(5), append(6)]);
+}
+
+/// So is a seal, of a tenure it knows and of one it never saw, which takes two files: it
+/// gives the tail, and refuses a late first append, after a restart too.
+#[test]
+fn a_seal_on_a_full_disk_gives_the_tail() {
+    for known in [true, false] {
+        let disk = MemoryDisk::default();
+        let mut s = open(disk.clone());
+        if known {
+            s.append(ID, append(1)).unwrap();
+        }
+        full(&disk, true);
+        let tail = s.seal(ID, ACTOR, 1, position(0)).unwrap();
+        assert_eq!(tail.len(), usize::from(known));
+        drop(s);
+        disk.crash();
+        let mut s = open(disk);
+        assert_eq!(s.seal(ID, ACTOR, 1, position(0)).unwrap(), tail);
+        assert_eq!(s.append(ID, append(1)), Err(Error::Sealed));
+    }
+}
+
+/// With nothing kept, or where somebody else took it, both fail and nothing is lost: what
+/// is held stays, no empty tail is given, and both go on once there is room.
+#[test]
+fn a_full_disk_with_nothing_kept_loses_nothing() {
+    let disk = MemoryDisk::default();
+    let mut s = open(disk.clone());
+    s.append(ID, append(1)).unwrap();
+    full(&disk, false);
+    assert!(s.landed(ID, ACTOR, 1, position(1)).is_err());
+    assert!(s.seal(ID, ACTOR, 1, position(0)).is_err());
+    assert!(s.seal(ID, "tenant/app/counter/b", 1, position(0)).is_err());
+    assert_eq!(s.bytes(), 8);
+    disk.0.lock().unwrap().free = Some(9);
+    let tail = s.seal(ID, ACTOR, 1, position(0)).unwrap();
+    assert_eq!(tail, [append(1)]);
+}
