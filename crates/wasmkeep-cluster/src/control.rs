@@ -40,7 +40,8 @@ use crate::lease::BucketError;
 use crate::membership::validate_node_id;
 use crate::state_root::{Family, STATE_PREFIX, StateRoot};
 
-const DRAIN: &str = "control/drain/";
+/// The one process-wide prefix among the intent listings.
+pub const DRAIN: &str = "control/drain/";
 
 /// Rewritten with a new body after every intent written or deleted: nodes
 /// list the intents when it changes.

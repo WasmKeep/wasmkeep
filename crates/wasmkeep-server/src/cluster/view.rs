@@ -18,6 +18,7 @@ pub(super) struct FenceDue {
     epoch: u64,
 }
 
+use super::periodic::Tick;
 use super::process::Heartbeats;
 use wasmkeep_cluster::lease::BucketError;
 use wasmkeep_cluster::node_lease::fence_turn_ms;
@@ -487,7 +488,13 @@ pub(super) async fn listing_loop(cluster: std::sync::Weak<Cluster>, every: Durat
         return;
     }
     let scheduled = every.saturating_mul(wasmkeep_cluster::membership::FULL_LISTING_EVERY);
-    let mut next = tokio::time::Instant::now() + scheduled;
+    let Some(mut tick) = cluster
+        .upgrade()
+        .map(|c| c.transport.polls.view.next(scheduled))
+    else {
+        return;
+    };
+    let mut next = tick.start;
     let mut last: Option<tokio::time::Instant> = None;
     let mut failures: u32 = 0;
     loop {
@@ -516,12 +523,19 @@ pub(super) async fn listing_loop(cluster: std::sync::Weak<Cluster>, every: Durat
         let Some(c) = cluster.upgrade() else {
             return;
         };
-        if c.identity_taken() {
+        if c.identity_taken() || !c.joined.current() {
             return;
         }
-        c.take_listing_wanted();
+        // An explicit ask needs a listing begun after the ask. Retries
+        // also run independently, on this app's own backoff.
+        let asked = c.take_listing_wanted();
         let started = tokio::time::Instant::now();
-        let listed = c.list_heartbeats(c.listing_limit()).await;
+        let listed = if !asked && failures == 0 && at == tick.start {
+            c.scheduled_discovery(tick).await
+        } else {
+            c.list_heartbeats(c.listing_limit()).await
+        };
+        tick = c.transport.polls.view.next(scheduled);
         drop(c);
         // Counted from when it ended: a listing that hung until its limit
         // is not followed by another at once.
@@ -529,7 +543,12 @@ pub(super) async fn listing_loop(cluster: std::sync::Weak<Cluster>, every: Durat
         last = Some(ended);
         if listed {
             failures = 0;
-            next = started + scheduled;
+            // A long listing can cross the next tick. Keep the old
+            // upper bound and the throttle after an early ask.
+            next = tick.start.min(started + scheduled);
+            if next < ended + every && next < started + scheduled {
+                next = (ended + every).min(started + scheduled);
+            }
         } else {
             failures = failures.saturating_add(1);
             let periods = 2u32
@@ -633,7 +652,7 @@ async fn identity_unique(cluster: std::sync::Weak<Cluster>) -> bool {
 }
 
 /// Reads the operator's intents every heartbeat period
-/// ([`Cluster::refresh_control_if_changed`]), on a task of its own (ADR
+/// ([`Cluster::poll_control`]), on a task of its own (ADR
 /// 0020, amendment of 2026-11-20): before, it ran after the view's refresh
 /// in [`heartbeat_loop`], and a read of `control/` that hung held up the
 /// heartbeats' reads, and the trust in every peer lapsed a horizon later.
@@ -648,19 +667,23 @@ pub(super) async fn control_loop(cluster: std::sync::Weak<Cluster>, every: Durat
     let mut watch = control::ControlWatch::new();
     let mut asked_with = None;
     let mut format_with = None;
+    let mut tick = None;
     loop {
-        let next = tokio::time::Instant::now() + every;
         let Some(c) = cluster.upgrade() else {
             return;
         };
-        if c.identity_taken() {
+        if c.identity_taken() || !c.joined.current() {
             return;
         }
-        let marker = c.refresh_control_if_changed(&mut watch).await;
+        let next = c.transport.polls.view.next(every);
+        let marker = c.poll_control(&mut watch, tick).await;
+        // Only the marker is shared. Each app follows its own setting
+        // even when its intents needed no listing or the listing failed.
         c.follow_format(marker.as_ref(), &mut format_with).await;
         c.list_asks_if_changed(marker, &mut asked_with).await;
         drop(c);
-        tokio::time::sleep_until(next).await;
+        tick = Some(next);
+        tokio::time::sleep_until(next.start).await;
     }
 }
 
@@ -669,6 +692,7 @@ pub(super) async fn control_loop(cluster: std::sync::Weak<Cluster>, every: Durat
 pub(super) struct Bounded<'a> {
     keys: &'a ObjectStoreBucket,
     attempt: Duration,
+    drains: Option<(&'a super::periodic::Polls, Tick)>,
 }
 
 impl Bounded<'_> {
@@ -689,7 +713,13 @@ impl Bounded<'_> {
 
 impl control::Keys for Bounded<'_> {
     async fn list_keys(&self, prefix: &str) -> Result<Vec<(String, u64)>, BucketError> {
-        self.within(self.keys.list_keys(prefix)).await
+        let read = self.within(self.keys.list_keys(prefix));
+        if prefix == control::DRAIN
+            && let Some((polls, tick)) = self.drains
+        {
+            return polls.drains.read(tick, read, Result::is_ok).await.0;
+        }
+        read.await
     }
 
     async fn put_empty(&self, key: &str) -> Result<(), BucketError> {
@@ -714,6 +744,7 @@ impl Cluster {
     /// read attempt.
     pub(super) fn bounded_control(&self) -> Bounded<'_> {
         Bounded {
+            drains: None,
             keys: &self.control_keys,
             attempt: self.heartbeat_read_attempt,
         }
@@ -742,17 +773,39 @@ impl Cluster {
     /// and every [`control::LISTING_FALLBACK_EVERY`] periods anyway (ADR
     /// 0014, amendment of 2026-11-14).
     /// What the marker read, `None` if the read failed.
-    pub(super) async fn refresh_control_if_changed(
+    pub(super) async fn poll_control(
         &self,
         watch: &mut control::ControlWatch,
+        tick: Option<Tick>,
     ) -> Option<Option<Vec<u8>>> {
         use control::Keys as _;
-        let marker = self.bounded_control().get_body(control::CHANGED).await;
+        let keys = self.bounded_control();
+        let read = keys.get_body(control::CHANGED);
+        let (marker, shared) = match tick {
+            Some(tick) => {
+                self.transport
+                    .polls
+                    .marker
+                    .read(tick, read, Result::is_ok)
+                    .await
+            }
+            None => (read.await, false),
+        };
         if let Err(e) = &marker {
             tracing::debug!(error = %e, "reading control/changed failed");
         }
         let read = marker.as_ref().map(Option::as_deref).map_err(|_| ());
-        if watch.should_list(read) && self.refresh_control().await {
+        // A drain listing may only follow the very same successful GET.
+        // Each app still lists its own intents before advancing its watch.
+        // Align the minute fallback for late joiners. A failed app's
+        // own watch can still ask sooner, independently of this phase.
+        let fallback = tick.is_some_and(|t| {
+            t.number
+                .is_multiple_of(u128::from(control::LISTING_FALLBACK_EVERY))
+        });
+        if (watch.should_list(read) || fallback)
+            && self.refresh_control(tick.filter(|_| shared)).await
+        {
             watch.listed(marker.as_ref().ok().cloned());
         }
         marker.ok()
@@ -867,9 +920,11 @@ impl Cluster {
     /// app's moves under its root) and publishes whether
     /// this node is asked to drain. A failed listing keeps the last intents
     /// read (ADR 0014); false then.
-    pub(super) async fn refresh_control(&self) -> bool {
+    pub(super) async fn refresh_control(&self, tick: Option<Tick>) -> bool {
+        let mut keys = self.bounded_control();
+        keys.drains = tick.map(|t| (&self.transport.polls, t));
         let started = std::time::Instant::now();
-        match control::read(&self.bounded_control(), Some(&self.root), now_ms()).await {
+        match control::read(&keys, Some(&self.root), now_ms()).await {
             Ok(read) => {
                 let asked = read.draining.contains(&self.node_id);
                 let was = {
@@ -1551,6 +1606,42 @@ impl Cluster {
                     .saturating_mul(wasmkeep_cluster::membership::FULL_LISTING_EVERY),
             )
             .max(Duration::from_secs(30))
+    }
+
+    /// The issuing app applies the listing once, to the whole process
+    /// with its actual issue time. Share only proof of which publications
+    /// preceded it. A newly joined or replaced app needs its own proof.
+    async fn scheduled_discovery(self: &Arc<Self>, tick: Tick) -> bool {
+        let mut issued_here = false;
+        let discover = async {
+            issued_here = true;
+            let mut before = Vec::new();
+            for weak in self.transport.rounds.runtimes(reads_apply) {
+                if let Some(app) = weak.upgrade() {
+                    before.push((weak, app.publication()));
+                }
+            }
+            self.list_heartbeats(self.listing_limit())
+                .await
+                .then(|| before.into())
+        };
+        let (listed, _) = self
+            .transport
+            .polls
+            .discovery
+            .read(tick, discover, Option::is_some)
+            .await;
+        let Some(before) = listed else { return false };
+        if issued_here {
+            return true;
+        }
+        let me = Arc::downgrade(self);
+        if let Some((_, publication)) = before.iter().find(|(app, _)| app.ptr_eq(&me)) {
+            self.listed_after(*publication);
+            true
+        } else {
+            self.list_heartbeats(self.listing_limit()).await
+        }
     }
 
     /// Lists `nodes/` and reads what it lists, within `limit`, and applies

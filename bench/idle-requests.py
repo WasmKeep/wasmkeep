@@ -135,11 +135,11 @@ def model(apps, node):
     daily = 1 / 86400
     if node == 'a':
         expected['list', 'usage/'] = 1, daily
+        expected['head', 'nodes/a-0'] = 1, daily
     for app in range(apps):
         for peer in 'abc':
-            # Once a period for the whole process, and again at each app's
-            # own listing: the part that grows with the square of the apps.
-            expected['get', f'nodes/{peer}-{app}'] = 2 + apps, 1 / PERIOD + apps / LISTING + daily
+            # Per process: one round, one discovery, one usage sweep.
+            expected['get', f'nodes/{peer}-{app}'] = 3, 1 / PERIOD + 1 / LISTING + daily
         expected['get', f'apps/idle/app{app}/changed'] = 1, 1 / PERIOD
         for pointer in POINTERS:
             expected['get', f'apps/idle/app{app}/{pointer}'] = 1, 1 / MINUTE
@@ -151,10 +151,10 @@ def model(apps, node):
             expected['list', f'{state}/{prefix}/'] = 1, 1 / MINUTE
         if node == 'a':
             expected['list', f'{state}/blob-sweeps/'] = 1, 1 / MINUTE
-    expected['get', 'control/changed'] = apps, apps / PERIOD
-    expected['list', 'control/drain/'] = apps, apps / MINUTE
-    removals = apps / REMOVAL if node == 'a' else 0
-    expected['list', 'nodes/'] = apps + 1, apps / LISTING + removals + daily
+    expected['get', 'control/changed'] = 1, 1 / PERIOD
+    expected['list', 'control/drain/'] = 1, 1 / MINUTE
+    removals = 1 / REMOVAL if node == 'a' else 0
+    expected['list', 'nodes/'] = 2 + int(node == 'a'), 1 / LISTING + removals + daily
     return expected
 
 
@@ -202,6 +202,7 @@ def growth(rows):
                ('other GET', lambda r: sum(v for (op, f), v in r.items() if op == 'get' and f != 'nodes')),
                ('PUT', lambda r: sum(v for (op, _), v in r.items() if op == 'put')),
                ('LIST', lambda r: sum(v for (op, _), v in r.items() if op == 'list')),
+               ('HEAD', lambda r: r['head', 'nodes']),
                ('all', lambda r: sum(r.values()))]
     lines = ['| Apps | ' + ' | '.join(name for name, _ in columns) + ' | each app more |',
              '| --- |' + ' --- |' * (len(columns) + 1)]
@@ -215,6 +216,9 @@ def growth(rows):
 
 
 class Proxy(ThreadingHTTPServer):
+    # A single heartbeat round can open 32 connections at once. A
+    # five-connection backlog can stall discovery past its fallback.
+    request_queue_size = 128
     daemon_threads = True
 
     def __init__(self, endpoint):
