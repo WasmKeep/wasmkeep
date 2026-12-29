@@ -4,14 +4,20 @@ use super::*;
 use futures_util::stream::BoxStream;
 use object_store::{GetOptions, GetResult, PutMultipartOptions, PutPayload, PutResult};
 
-/// A bucket whose `ETag` is the digest of the object, as S3's is of one that came in one request.
+type Time = chrono::DateTime<chrono::Utc>;
+
+/// A bucket whose `ETag` of a file is the digest of it, as S3's is of one that came in one request.
 #[derive(Debug)]
 struct ByContent {
     inner: Store,
     /// The keys of the files that were asked for, and whether only for what is known of them.
     asked: std::sync::Mutex<Vec<(String, bool)>>,
-    /// By how much every object is older than it is.
+    /// By how much each object is older than it is whose key contains `aged`. What else is in the
+    /// bucket says what time it is there.
     older_secs: std::sync::atomic::AtomicI64,
+    aged: &'static str,
+    /// The time of all of those, where it is not theirs.
+    stamp: Option<Time>,
 }
 
 impl std::fmt::Display for ByContent {
@@ -20,20 +26,37 @@ impl std::fmt::Display for ByContent {
     }
 }
 
+type Aged = (&'static str, i64, Option<Time>);
+
 async fn by_content(
     store: &Store,
     mut meta: ObjectMeta,
-    older_secs: i64,
+    (aged, older_secs, stamp): Aged,
 ) -> object_store::Result<ObjectMeta> {
-    let body = store.get(&meta.location).await?.bytes().await?;
-    meta.e_tag = Some(digest(&body));
-    meta.last_modified -= chrono::Duration::seconds(older_secs);
+    if meta.location.as_ref().contains("/blobs/") {
+        let body = store.get(&meta.location).await?.bytes().await?;
+        meta.e_tag = Some(digest(&body));
+    }
+    if meta.location.as_ref().contains(aged) {
+        let written = stamp.unwrap_or(meta.last_modified);
+        meta.last_modified = written - chrono::Duration::seconds(older_secs);
+    }
     Ok(meta)
 }
 
 impl ByContent {
-    fn older_secs(&self) -> i64 {
-        self.older_secs.load(std::sync::atomic::Ordering::SeqCst)
+    fn of(inner: &Store, aged: &'static str, older_secs: i64) -> Self {
+        Self {
+            inner: inner.clone(),
+            asked: Default::default(),
+            older_secs: older_secs.into(),
+            aged,
+            stamp: None,
+        }
+    }
+    fn aged(&self) -> Aged {
+        let older = self.older_secs.load(std::sync::atomic::Ordering::SeqCst);
+        (self.aged, older, self.stamp)
     }
 }
 
@@ -59,16 +82,16 @@ impl ObjectStore for ByContent {
             self.asked.lock().unwrap().push((p.to_string(), o.head));
         }
         let mut got = self.inner.get_opts(p, o).await?;
-        got.meta = by_content(&self.inner, got.meta, self.older_secs()).await?;
+        got.meta = by_content(&self.inner, got.meta, self.aged()).await?;
         Ok(got)
     }
     fn list(&self, prefix: Option<&Key>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let (inner, older) = (self.inner.clone(), self.older_secs());
+        let (inner, aged) = (self.inner.clone(), self.aged());
         self.inner
             .list(prefix)
             .and_then(move |meta| {
                 let inner = inner.clone();
-                async move { by_content(&inner, meta, older).await }
+                async move { by_content(&inner, meta, aged).await }
             })
             .boxed()
     }
@@ -97,11 +120,7 @@ impl ObjectStore for ByContent {
 #[tokio::test]
 async fn a_file_stored_again_with_another_type_is_backed_up_with_it() {
     let f = Fixture::new().await;
-    let counted = Arc::new(ByContent {
-        inner: f.source.clone(),
-        asked: Default::default(),
-        older_secs: Default::default(),
-    });
+    let counted = Arc::new(ByContent::of(&f.source, "/blobs/", 0));
     let source: Store = counted.clone();
     let front = "_front/main/0";
     let store = async |name: &str, kind: &str| {
@@ -151,4 +170,31 @@ async fn a_file_stored_again_with_another_type_is_backed_up_with_it() {
     let last = create(&f.args(), &source, "", &f.dest, "").await.unwrap();
     assert_eq!(types(&last).await, expected("image/webp"));
     assert_eq!(asked().len(), 1);
+}
+
+/// The clock of the archive says nothing of the source's: 90 seconds ahead, it does not make a file
+/// old that was written just now, and that is written again with the same time.
+#[tokio::test]
+async fn the_archives_clock_does_not_say_that_a_file_is_old() {
+    let f = Fixture::new().await;
+    let source: Store = Arc::new(ByContent {
+        stamp: Some(chrono::Utc::now()),
+        ..ByContent::of(&f.source, "/blobs/", 0)
+    });
+    let archive: Store = Arc::new(ByContent::of(&f.dest, "started", -90));
+    for kind in ["application/octet-stream", "image/png"] {
+        put_file(
+            &source,
+            &fresh_epoch(),
+            "_front/main/0",
+            "logo",
+            b"png",
+            kind,
+        )
+        .await;
+        let id = create(&f.args(), &source, "", &archive, "").await.unwrap();
+        let run = load(&f.dest, "", &id).await.unwrap();
+        let entries = files::entries(&f.dest, "", &run.apps[0]).await.unwrap();
+        assert_eq!(entries[0]["content_type"], kind);
+    }
 }

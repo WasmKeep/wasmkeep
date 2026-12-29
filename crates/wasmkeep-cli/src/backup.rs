@@ -3078,6 +3078,8 @@ async fn create_run(
         "resident index",
     )?;
     let mut run_disk_bytes = 0;
+    // The latest time in the source's listings: its own clock had come so far.
+    let source_ms = std::sync::atomic::AtomicI64::new(i64::MIN);
     for (t, a) in apps {
         let app_start = actor_count;
         let mut members = BTreeMap::new();
@@ -3090,6 +3092,9 @@ async fn create_run(
             .map_ok(|(actor_prefix, group)| {
                 let copier = &copier;
                 let old = &old;
+                let newest = group.values().map(|m| m.last_modified.timestamp_millis());
+                let newest = newest.max().unwrap_or(i64::MIN);
+                source_ms.fetch_max(newest, std::sync::atomic::Ordering::Relaxed);
                 async move {
                     let previous = old
                         .get(&actor_prefix)
@@ -3219,7 +3224,7 @@ async fn create_run(
             files_epoch.as_deref(),
             known,
             seals,
-            began,
+            source_ms.load(std::sync::atomic::Ordering::Relaxed),
             lanes,
         )
         .await?;

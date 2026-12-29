@@ -476,7 +476,9 @@ to check all the chunks before a restore.
   is gone, or what says that the app is encrypted is. No run is completed, and
   `latest` stays. This holds for files too, and for objects that an earlier run archived
   and this one does not read again. The error names the data key, and the file that needs it.
-  Bring the key back from an earlier backup, or delete that file: nothing else opens it. An object that is damaged fails its actor, as in any
+  Bring the key back from an earlier backup, or delete that file: nothing else opens it.
+  A restore in place stops there too, since the backup it makes of the live app first could
+  not be opened: delete that file and run the restore again, or restore into an empty prefix. An object that is damaged fails its actor, as in any
   app.
 - **The credentials for the live bucket** need GET and LIST on
   `formats/<tenant>/<app>/state-keys/` too. Without them an app that is not
