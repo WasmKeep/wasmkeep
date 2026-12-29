@@ -60,6 +60,10 @@
 
 ### Changed
 
+- **Before you finalize a cluster to 0.27, upgrade every machine that runs `wasmkeep` commands**, a backup host for one. From
+  that floor on, an encrypted app's floor record [numbers its mark](../cluster-upgrades.md), so that a late request cannot take it off. A
+  `wasmkeep backup` older than 0.27 does not read that, and completes no run. The plan of `cluster upgrade finalize` names those apps.
+
 - A workflow instance says which SDK wrote its values. A class that moved between Rust and TypeScript now
   [refuses the other's instances](../languages.md#the-sdks-own-tables), and does not go on with wrong values. Instances from before go on as they are (#480).
 

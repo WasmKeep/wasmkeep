@@ -103,7 +103,9 @@ page says; these are the checks and the commands it uses.
   of TENANT/APP ... is unreadable", and completes no run for **any** app it was to
   cover. `state seal`, the command that encrypts an app, asks you to say that this
   is done; `wasmkeep backup list --from ARCHIVE` shows which
-  version wrote each run of an archive. An interrupted `state seal` can leave the line on an app
+  version wrote each run of an archive. From a floor of 0.27 that line carries a
+  number (`state-sealed 4`), which versions before 0.27 do not read either: upgrade
+  those machines to 0.27 before you run `cluster upgrade finalize` for it. An interrupted `state seal` can leave the line on an app
   that is not encrypted. That stops the same old commands, and nodes whose
   credentials may not read `formats/TENANT/APP/state-keys/`: give them GET and
   LIST there, and run `state seal` again. Nodes that start then may refuse the app, whatever
