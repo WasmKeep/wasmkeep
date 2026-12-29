@@ -54,10 +54,18 @@ pub const NAMINGS: usize = 8;
 /// never has the acquired record's bytes. One rewritten "no witness" is
 /// allowed then, not two: two would carry the same bytes whenever nothing
 /// was acknowledged between them.
+///
+/// The anchor of a tenure (ADR 0068) keeps the pointer that the record has.
+/// It is written once, and its recorded head is the first one set at the
+/// generation, so its bytes are not the acquired record's. One that names
+/// nothing is not the tenure's "no witness" either: that may follow once
+/// the head it carries is another.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Named {
     stores: [Option<StoreId>; NAMINGS],
     nothing: bool,
+    /// The head that the anchor carried, if it named nothing.
+    anchored_at: Option<Position>,
 }
 
 impl Named {
@@ -106,6 +114,11 @@ impl Named {
         true
     }
 
+    /// Whether the tenure may write a record that names nothing and carries `head`.
+    fn may_name_nothing(&self, head: Position) -> bool {
+        !self.nothing && self.anchored_at != Some(head)
+    }
+
     fn remove(&mut self, pointer: Option<Witness>) {
         match pointer {
             None => self.nothing = false,
@@ -131,6 +144,8 @@ pub struct Attempt {
     pub head: Position,
     /// The idle origin it carries.
     pub idle_since_ms: Option<u64>,
+    /// It anchors the hold ([`anchoring`]): the record goes on naming what it named.
+    pub anchors: bool,
     /// Whether its write was ever sent: only then can the record be it.
     pub sent: bool,
 }
@@ -526,9 +541,9 @@ pub fn rewriting(
 }
 
 /// The first step of the write that anchors the hold (ADR 0068, section 3): its record once
-/// more, with the head that it verified and its own generation as the stamp. It is
-/// [`rewriting`] to no witness, and the one of its tenure: allowed also where the record
-/// names none already, since it is the stamp that changes.
+/// more, with the head that it verified and its own generation as the stamp. It keeps the
+/// witness that the record names, if any: what is acknowledged there later must be found by
+/// the next hold. Only a tail that was resolved goes. Once in a tenure.
 ///
 /// # Errors
 /// As [`rewriting`]; never [`NoRewrite::Same`].
@@ -590,14 +605,28 @@ fn rewriting_inner(
     if peers.witness.is_some() && !peers.drained && !with_backlog {
         return Err(NoRewrite::Backlog);
     }
-    if peers.tail.is_none() && peers.witness == witness && !anchors {
-        return Err(NoRewrite::Same);
-    }
-    if peers.named.has(witness) && !names_again && !(none_again && witness.is_none()) {
-        return Err(NoRewrite::Spent);
-    }
-    if !peers.named.has(witness) && !peers.named.add(witness) {
-        return Err(NoRewrite::Spent);
+    let witness = if anchors { peers.witness } else { witness };
+    if anchors {
+        if hold.head.anchored || (witness.is_none() && peers.named.has(None)) {
+            return Err(NoRewrite::Spent);
+        }
+        if witness.is_none() {
+            peers.named.anchored_at = Some(acknowledged);
+        }
+    } else {
+        if peers.tail.is_none() && peers.witness == witness {
+            return Err(NoRewrite::Same);
+        }
+        let written = match witness {
+            None => !peers.named.may_name_nothing(acknowledged) && !none_again,
+            Some(_) => peers.named.has(witness),
+        };
+        if written && !names_again {
+            return Err(NoRewrite::Spent);
+        }
+        if !peers.named.has(witness) && !peers.named.add(witness) {
+            return Err(NoRewrite::Spent);
+        }
     }
     // The head the record will carry: everything this tenure acknowledged
     // so far, which the store it leaves was the only other one to know.
@@ -612,6 +641,7 @@ fn rewriting_inner(
         witness,
         head,
         idle_since_ms: hold.head.idle_since_ms,
+        anchors,
         sent: false,
     };
     peers.rewrite = Some(attempt);
@@ -654,7 +684,12 @@ pub fn rewrite_dropped(cell: &Mutex<Option<Hold>>) -> bool {
     };
     match hold.head.peers.rewrite {
         Some(attempt) if !attempt.sent => {
-            hold.head.peers.named.remove(attempt.witness);
+            let named = &mut hold.head.peers.named;
+            if attempt.anchors {
+                named.anchored_at = None;
+            } else {
+                named.remove(attempt.witness);
+            }
             hold.head.peers.rewrite = None;
             true
         }
@@ -664,7 +699,8 @@ pub fn rewrite_dropped(cell: &Mutex<Option<Hold>>) -> bool {
 
 /// The hold's attempt is known to have landed, as `version`: the hold
 /// takes that version and the pointer it wrote, with no tail and nothing
-/// on the new witness yet. No validity is asked: the record is what it
+/// on the new witness yet (an anchor's is the one it had, with what is on
+/// it). No validity is asked: the record is what it
 /// is. [`Late`] if the hold ended (its release then finds the attempt in
 /// it) or carries no attempt.
 pub fn renamed(cell: &Mutex<Option<Hold>>, version: Version) -> Result<(), Late> {
@@ -683,7 +719,9 @@ pub fn renamed(cell: &Mutex<Option<Hold>>, version: Version) -> Result<(), Late>
     peers.witness = attempt.witness;
     peers.tail = None;
     peers.tail_resolved = false;
-    peers.drained = attempt.witness.is_some();
+    if !attempt.anchors {
+        peers.drained = attempt.witness.is_some();
+    }
     Ok(())
 }
 

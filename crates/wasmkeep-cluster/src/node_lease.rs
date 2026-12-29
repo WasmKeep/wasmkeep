@@ -4063,7 +4063,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         let Some((generation, inherited, attempt)) = peek(cell) else {
             return Rewritten::NotSent;
         };
-        if !self.may_rewrite(attempt.witness.is_some()) {
+        // An anchor names nobody whom the record did not name already.
+        if !self.may_rewrite(attempt.witness.is_some() && !attempt.anchors) {
             return Rewritten::NotSent;
         }
         let Ok(body) = checked(&self.rewritten(generation, inherited.as_ref(), &attempt)) else {

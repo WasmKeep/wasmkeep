@@ -45,7 +45,10 @@ none), it answers which objects count, where the history ends, and how far that 
 
 **3. Otherwise the hold anchors.** It writes its record once more, "head `E`, stamp `h`", before the component is
 instantiated, start functions included. It is the conditional write that names a witness today, and the stored form is
-ADR 0035's. Nothing is added to the history. The anchor is the one "no witness" rewrite of a tenure.
+ADR 0035's. Nothing is added to the history. The anchor goes on naming the witness that the hold's record names, if any:
+a write acknowledged there after it must be found by the next hold (ADR 0046). A tenure anchors once, and its bytes are
+new by the stamp. One that names nobody is not the "no witness" that a tenure may write once: that stays allowed when its
+head is another.
 
 - If it fails before any guest code ran, the event is **not run**, and the actor is released. This is the only "not
   run" of a failed answer; once guest code ran in the hold, a failed answer is "unknown" (ADR 0067, G7).
@@ -112,7 +115,7 @@ Each step is one commit with its test. The model's `decide`, `is_settled` and `c
 | 1 | The decision as a pure function; the model calls it | Unit tests; `madsim_gated` at 20,000 seeds | `plan_restore` and `prove` unchanged |
 | 2 | The capability and the gate's row | A node below the floor, and one that passed its checks before the floor was written, keep the gate shut | The witness gate; the mixed-version test |
 | 3 | Restore, tail resolution and the encrypted restore ask the decision | Fault 2 on nodes; an empty tail behind a late upload | The count of left-out objects; a lagging listing still ends in `503`; the two simulations of a collected segment under a snapshot |
-| 4 | The anchor, and that it is never taken back | Fault 1 on nodes; a refused anchor is "not run" and the next node opens; a lost answer to a landed anchor | A record's bytes are never written twice in a tenure; naming a witness; the golden traces (a clean hand-over writes no more) |
+| 4 | The anchor, and that it is never taken back | Fault 1 on nodes; a refused anchor is "not run" and the next node opens; a lost answer to a landed anchor | A record's bytes are never written twice in a tenure; the witness that the record names, and naming one; the golden traces (a clean hand-over writes no more) |
 | 5 | Release and idle pass | A wake after an idle pass writes no record more; a pass after an unverified release keeps the stamp; each of the three releases of section 4, and each with an object whose outcome is not known | Idle collection's guards |
 | 6 | `accept-loss` keeps head and stamp | Both killed, then a late upload of the hold in between | A record converted from version 1 still says "unknown" |
 | 7 | Readers and backup | A backup beside a hold that has listed and not anchored says "provisional"; a provisional run is refused by restore | Read-only credentials without `owners/` can still look |

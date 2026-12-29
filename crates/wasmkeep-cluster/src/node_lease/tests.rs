@@ -4873,6 +4873,88 @@ mod peers {
         assert_eq!(read(&mem).recorded.unwrap().set_at, 10);
     }
 
+    /// The anchor of a hold that names a witness goes on naming it, whatever is acknowledged
+    /// there meanwhile: the next hold finds it (ADR 0046, rule 1).
+    #[test]
+    fn an_anchor_keeps_the_witness_of_its_hold() {
+        use crate::hold_cell::NoRewrite;
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let head = |txid| Position::Known {
+            generation: 1,
+            txid,
+            checksum: 7,
+        };
+        let cell = held(&a);
+        let generation = read(&mem).generation;
+        let bytes = read(&mem).encode();
+        hold_cell::verify(&cell, || true, head(2)).unwrap();
+        // The record names a witness already: no gate has to be open for one that still does.
+        a.set_witness_format(false);
+        a.anchoring(&cell, || true).unwrap();
+        // Acknowledged there while the record is on its way.
+        hold_cell::acknowledge_on_witness(&cell, || true, Some(head(3))).unwrap();
+        assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+        a.set_witness_format(true);
+        let anchored = read(&mem);
+        assert_ne!(anchored.encode(), bytes);
+        assert_eq!(anchored.witness(), Some(&witness()));
+        let recorded = anchored.recorded.unwrap();
+        assert_eq!((recorded.head, recorded.set_at), (head(2), generation));
+        let again = |to| a.rewriting(&cell, || true, to);
+        assert_eq!(again(None), Err(NoRewrite::Backlog));
+        hold_cell::drained(&cell).unwrap();
+        assert_eq!(a.anchoring(&cell, || true), Err(NoRewrite::Spent));
+        assert_eq!(again(Some(witness())), Err(NoRewrite::Same));
+        hold_cell::acknowledge_on_witness(&cell, || true, Some(head(4))).unwrap();
+        // Its process dies: the next hold carries the tail.
+        let ended = hold_cell::end(&cell).unwrap();
+        let kept = ended.head.peers.released_tail(generation);
+        assert_eq!(kept, Ok(Some(tail(generation))));
+        run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+        assert_eq!(read(&mem).tail(), Some(&tail(generation)));
+    }
+
+    /// An anchor that names nobody is not the tenure's one "no witness": that one is
+    /// allowed as soon as the head it carries is another, so the bytes are too.
+    #[test]
+    fn an_anchored_tenure_may_still_leave_its_witness_once() {
+        use crate::hold_cell::NoRewrite;
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let head = |txid| Position::Known {
+            generation: 1,
+            txid,
+            checksum: 7,
+        };
+        let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+        let cell = Mutex::new(Some(hold));
+        hold_cell::verify(&cell, || true, head(2)).unwrap();
+        let mut written = std::collections::BTreeSet::from([read(&mem).encode()]);
+        // One that nothing was sent for leaves nothing behind.
+        a.anchoring(&cell, || true).unwrap();
+        assert!(hold_cell::rewrite_dropped(&cell));
+        a.anchoring(&cell, || true).unwrap();
+        let mut lands = || {
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            assert!(written.insert(read(&mem).encode()), "written twice");
+        };
+        lands();
+        let naming = |to| a.rewriting(&cell, || true, to);
+        naming(Some(other())).unwrap();
+        lands();
+        assert_eq!(naming(None), Err(NoRewrite::Spent), "the anchor's bytes");
+        hold_cell::acknowledge(&cell, || true, Some(head(3))).unwrap();
+        naming(None).unwrap();
+        lands();
+        naming(Some(witness())).unwrap();
+        lands();
+        hold_cell::acknowledge(&cell, || true, Some(head(4))).unwrap();
+        assert_eq!(naming(None), Err(NoRewrite::Spent), "once");
+    }
+
     /// An anchor that landed while its hold did not know is not taken back: the release
     /// finds it, and stamps the same head with the same generation. So does what this
     /// process keeps of the hold. One that landed as the hold ended anchors nobody.
