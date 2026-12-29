@@ -6,6 +6,10 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **Restores that touch the wrong thing are refused:** a restore of one actor no longer lands in an app that was deleted and created again meanwhile, and `backup restore` goes by the bucket's clock, so a machine whose clock is ahead no longer takes a running node for a stopped one.
+- **Encrypted apps:** `state seal --finish` or `state rotate-key --finish` beside a `backup restore` could leave actors that no node opens. Each now waits for the other or refuses.
+- **A node opens on the newest deploy it knows of, with that deploy's secrets,** also after a lapse of its lease. `secrets` commands no longer make a change twice when the bucket does not answer.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.26.0 (2026-12-29)
