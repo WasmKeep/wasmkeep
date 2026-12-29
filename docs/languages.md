@@ -696,6 +696,18 @@ are listed in
 [`conformance/schema/patterns.json`](../conformance/schema/patterns.json),
 which both SDKs' tests check.
 
+**How a pattern's tables may change.** Apps go back to an older SDK, and during a rollout an actor can run the new code, then
+the old, then the new again. So a release that changes them follows one of two ways:
+
+- **A column more, with a default, keeps the version.** An SDK that does not know it opens the table, never writes it, and
+  gives new rows the default. So the new code must be right about rows that the old code wrote or changed since. The column
+  goes into `added` in `patterns.json`, and the change needs a test that runs the statements of the release before on the new tables,
+  as [those of the queue of 0.25.0](../conformance/schema/queue-0.25.0.json) are. The queue's `settled_attempt` (0.26) is the first.
+  A new index, or a new table that the old code can do without, is the same case.
+- **Anything else raises the version:** another type or meaning of a column, one that is gone or renamed, a new table that the old code
+  would have to keep up. The init changes the tables and the row in `wasmkeep_schema` in one transaction, and writes the row over an older one.
+  Older SDKs then refuse the actor's pattern, so **going back means restoring a backup**: the page on upgrading says so.
+
 **A class's pattern data does not move between SDK languages.** A workflow's step results are
 stored as the code encodes them (a `Stored` value in Rust, JSON in
 TypeScript), which no column type tells apart: keep a workflow class in

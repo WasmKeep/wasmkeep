@@ -415,6 +415,40 @@ fn a_table_of_the_same_form_with_more_columns_opens() {
     assert_eq!(db.changes(), before);
 }
 
+/// A column that a later release added to a form, or will: the SDKs that do
+/// not know it open the table, and write nothing.
+#[test]
+fn every_form_opens_with_columns_added_to_it() {
+    let f = fixture();
+    let mut added = vec![];
+    for form in f.get("patterns").and_then(Json::as_array).unwrap() {
+        let name = form.get("pattern").and_then(Json::as_str);
+        let sdks = form.get("sdks").and_then(Json::as_array).unwrap();
+        if !sdks.iter().any(|s| s.as_str() == Some("rust")) {
+            continue;
+        }
+        let p = patterns().into_iter().find(|p| Some(p.name) == name);
+        let p = p.unwrap();
+        let mut db = Db::new();
+        db.create(p);
+        for t in form.get("tables").and_then(Json::as_array).unwrap() {
+            let table = t.get("table").and_then(Json::as_str).unwrap();
+            let mut more = t.get("added").map(columns).unwrap_or_default();
+            added.extend(more.iter().map(|(c, _)| format!("{table}.{c}")));
+            more.push(("of_a_later_release".into(), "INTEGER".into()));
+            for (column, ty) in more {
+                let sql =
+                    format!("ALTER TABLE {table} ADD COLUMN {column} {ty} NOT NULL DEFAULT 0");
+                db.0.execute(&sql, []).unwrap();
+            }
+        }
+        let before = db.changes();
+        ensure(&mut db, p).unwrap();
+        assert_eq!(db.changes(), before);
+    }
+    assert_eq!(added, ["wasmkeep_queue.settled_attempt"]);
+}
+
 /// The next number of a pattern that counts, as it asks for it: by one while nobody puts
 /// the actor back, past the clock once when somebody did, also when it was put back to
 /// before it gave any, and again if the app's transaction took that back.

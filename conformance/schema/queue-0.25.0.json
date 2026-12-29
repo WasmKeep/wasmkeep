@@ -1,0 +1,19 @@
+{
+  "about": "What the queue of the Rust SDK 0.25.0 runs on its tables, statement by statement, with the parameters in its order. A queue class can go back to that SDK after a later one opened its database (a rollback, or nodes that change over one after another), so a later SDK's tests run these on the tables that it left, and its own on what these left (issue 480). Frozen: a release is not changed here, a new one gets a file of its own.",
+  "sdk": "0.25.0",
+  "tables": [
+    "CREATE TABLE IF NOT EXISTS wasmkeep_queue ( id INTEGER PRIMARY KEY AUTOINCREMENT, body BLOB NOT NULL, enqueued_at INTEGER NOT NULL, visible_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT )",
+    "CREATE INDEX IF NOT EXISTS wasmkeep_queue_visible ON wasmkeep_queue (visible_at, id)",
+    "CREATE TABLE IF NOT EXISTS wasmkeep_queue_dead ( id INTEGER PRIMARY KEY, body BLOB NOT NULL, enqueued_at INTEGER NOT NULL, attempts INTEGER NOT NULL, failed_at INTEGER NOT NULL, reason TEXT NOT NULL )"
+  ],
+  "send": "INSERT INTO wasmkeep_queue (body, enqueued_at, visible_at) VALUES (?, ?, ?)",
+  "bury": [
+    "INSERT OR REPLACE INTO wasmkeep_queue_dead (id, body, enqueued_at, attempts, failed_at, reason) SELECT id, body, enqueued_at, attempts, ?1, 'attempts exhausted' || COALESCE(': ' || last_error, '') FROM wasmkeep_queue WHERE visible_at <= ?1 AND attempts >= ?2",
+    "DELETE FROM wasmkeep_queue WHERE visible_at <= ?1 AND attempts >= ?2"
+  ],
+  "visible": "SELECT id, body, enqueued_at, attempts FROM wasmkeep_queue WHERE visible_at <= ?1 ORDER BY visible_at, id LIMIT ?2",
+  "lease": "UPDATE wasmkeep_queue SET attempts = ?2, visible_at = ?3 WHERE id = ?1",
+  "ack": "DELETE FROM wasmkeep_queue WHERE id = ?1 AND attempts = ?2",
+  "retry": "UPDATE wasmkeep_queue SET visible_at = ?3 WHERE id = ?1 AND attempts = ?2",
+  "dead": "SELECT id, body, enqueued_at, attempts, failed_at, reason FROM wasmkeep_queue_dead ORDER BY failed_at, id LIMIT ?1"
+}

@@ -471,6 +471,13 @@ It takes the first messages in order that fit the byte budget, up to
 The queue keeps up to 4 KiB of a consumer's error for the dead letter,
 less if an older message needs the space.
 
+An SDK before 0.26 stored messages up to almost 16 MiB. One very close to that
+stopped its queue: every lease failed on it, and those behind it waited. Now
+it goes out if it is at least 128 bytes below 16 MiB. A larger one fits in no call. The queue
+moves it to the dead letters without counting an attempt, and goes on. `dead_letters`
+of a client lists it with an empty body and the reason `too large: ... bytes`; the
+queue's own class gets the whole body from `store::dead_letters`.
+
 ## TypeScript
 
 For queues and a store with a fixed shard count, the TypeScript SDK
@@ -1074,10 +1081,15 @@ The differences from Rust:
   After the last attempt, the next lease moves the message to dead letters.
 - **Upgrades and rollback.** The queue adds a `settled_attempt` column.
   Older SDKs ignore it and still increment the attempt on each lease.
-  A worker can finish a live lease across an upgrade. Older rows cannot
-  distinguish a scheduled retry from a live lease, so the queue accepts
-  either until the old deadline. A rollback restores the older settlement
-  rules. Before restoring a historical snapshot, stop workers and discard
+  A worker can finish a live lease across an upgrade or a rollback. A
+  rollback restores the older settlement rules. Rows that an SDK before 0.26 wrote
+  cannot distinguish a scheduled retry from a live lease. So if a worker
+  returned a message with a delay before the upgrade, and then
+  acknowledges the same attempt after all, the message is deleted, as it was
+  before 0.26. That ends when the delay is over. The other
+  choice was to refuse the acknowledgement of every lease that is out at the upgrade: then work
+  that is done would be done again, for every queue, to guard against a worker that says
+  both of one attempt. Before restoring a historical snapshot, stop workers and discard
   outstanding leases. A restore can rewind attempts on existing rows.
 - **A message id is never used again,** not after `wasmkeep actor restore`
   either (from 0.19.3): a queue that was put back goes on from the clock, so

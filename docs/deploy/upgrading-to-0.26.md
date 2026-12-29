@@ -63,6 +63,13 @@ No actor is moved to even out the load until every node has one version.
 
 So create no app between steps 4 and 6 with every node of 0.25 stopped, if you may still go back.
 
+**Going back with an app that has queues.** This is about your app's code, and not about the nodes. A queue class that you
+build with the SDK of 0.26 adds a column to its table. You can deploy the build with the SDK of 0.25 again, at any time and
+as often as you like: it leaves the column alone, no message is lost, and a worker can still acknowledge what it holds
+([what happens to leases](../kv-and-queues.md#consistency-and-failure)). What comes back are the faults of the old queue: a
+lease that is forgotten in a crash, a push that waits for the next send, and a message close to 16 MiB that stops its
+queue. If such a large one was already moved to the dead letters, the old SDK cannot list them.
+
 **Before you put a node back, take what is new out of its settings.** 0.25 does not know it, and does not start:
 
 - the options for HTTPS (`--https-listen`, `--http-listen`, `--tls-cert`, `--tls-key`, `--acme-webroot`,
