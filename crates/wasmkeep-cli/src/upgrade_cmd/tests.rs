@@ -54,6 +54,63 @@ async fn run(
     (said + &out, code)
 }
 
+/// The plan of a finalize to 0.27 or above names the apps that are marked as
+/// encrypted, and what that means for older backups; without one, and below
+/// 0.27, it says nothing of it.
+#[tokio::test]
+async fn the_plan_warns_of_older_backups_only_for_an_encrypted_app_from_0_27() {
+    let b = bucket();
+    // Every live node at the version that finalizes.
+    let nodes = async |version: &str| {
+        put(&b, "acme/shop", "a", version, "live").await;
+        put(&b, "acme/plain", "b", version, "live").await;
+    };
+    nodes("0.27.0").await;
+    let at = |minor, sealed| {
+        floor::encode_record(floor::Record {
+            sealed,
+            ..floor::Record::plain(v(0, minor))
+        })
+    };
+    let warning = "Encrypted: acme/shop. From a floor of 0.27";
+    b.put_body("formats/acme/plain/floor", at(26, false))
+        .await
+        .unwrap();
+    b.put_body("formats/acme/shop/floor", at(26, false))
+        .await
+        .unwrap();
+    let (out, code) = run(&b, None, v(0, 27), false).await;
+    assert_eq!(code, 2, "{out}");
+    assert!(!out.contains("Encrypted"), "{out}");
+    // Marked: shown, with what to do, and for that app alone.
+    let (_, version) = b.get("formats/acme/shop/floor").await.unwrap().unwrap();
+    b.replace("formats/acme/shop/floor", at(26, true), &version)
+        .await
+        .unwrap();
+    let (out, code) = run(&b, None, v(0, 27), false).await;
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains(warning), "{out}");
+    assert!(
+        out.contains("Upgrade the machines that make backups first"),
+        "{out}"
+    );
+    assert!(out.ends_with("Nothing written. Pass --yes to finalize.\n"));
+    assert_eq!(floor(&b, "acme/shop").await, Some(at(26, true)));
+    let (out, _) = run(&b, Some("acme/plain"), v(0, 27), false).await;
+    assert!(!out.contains("Encrypted"), "{out}");
+    nodes("0.28.0").await;
+    let (out, _) = run(&b, None, v(0, 28), false).await;
+    assert!(out.contains(warning), "{out}");
+    // A floor that numbers nothing yet.
+    nodes("0.26.0").await;
+    let (out, _) = run(&b, None, v(0, 26), false).await;
+    assert!(
+        out.contains("acme/shop: already finalized at 0.26"),
+        "{out}"
+    );
+    assert!(!out.contains("Encrypted"), "{out}");
+}
+
 /// ADR 0043, section 4: refused while a live node is older, naming
 /// it, with nothing written; then written, idempotent, and the stopped
 /// older node reported without failing.

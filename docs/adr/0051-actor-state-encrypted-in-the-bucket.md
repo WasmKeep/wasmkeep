@@ -1,7 +1,9 @@
 # 0051. Actor state encrypted in the bucket
 
 - Status: accepted, built in 0.22 (proposed 2026-12-10, amended before its build on
-  2026-12-22; see [Amendment of 2026-12-22](#amendment-of-2026-12-22)). An operator turns it
+  2026-12-22; see [Amendment of 2026-12-22](#amendment-of-2026-12-22); the mark of the
+  floor carries a count from 0.27, see
+  [Amendment of 2026-12-29](#amendment-of-2026-12-29-a-mark-that-never-returns)). An operator turns it
   on, app by app ([how](../deploy/encrypting-an-app.md)). Files are not encrypted
   ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
 - Milestone: `0.14.0` for this record, `0.22` for the build, which this record calls "the
@@ -1678,7 +1680,9 @@ the floor.
   within 30 seconds of beginning to remove the mark, but always tries restoration once
   even if the preceding requests took longer. This is not a deadline for the whole command.
 - **What is left:** both at once, and one of them killed between its two steps, or its write on
-  its way for longer than it waits. And while the mark is off for a moment, a node that begins
+  its way for longer than it waits. From a floor of 0.27 such a write lands on nothing that a
+  later command wrote
+  ([Amendment of 2026-12-29](#amendment-of-2026-12-29-a-mark-that-never-returns)). And while the mark is off for a moment, a node that begins
   just then and may not read `current` never saw the mark: it serves the app in the clear until
   it looks again, for up to a minute.
 
@@ -2108,3 +2112,77 @@ that a copy can be made anew after both drew data keys; that a run from before a
 change of secrets key opens by the target's own copies; that an actor of a sealed
 run is not staged in an app that is not sealed; and the order of a restore's
 writes, in which `sealed-only` comes last and only into an empty root.
+
+## Amendment of 2026-12-29: a mark that never returns
+
+From a review of 0.26. Built in 0.27.
+
+**The flaw.** The record of an app's floor had two bodies for each floor: with the line
+`state-sealed` and without. Where a bucket names an object's version by a hash of its
+content, as S3 does, a body that comes back brings its version back, and a conditional write
+that was to replace the first lands on the second. Two orders follow from one request
+without an answer:
+
+- `state give-up-sealing` sends the body without the line, gets no answer, and says that the
+  mark may be off. The request has not landed. `state seal` finds the mark, writes nothing to
+  the floor, and encrypts the app. Then the request lands.
+- The request landed. `state seal` writes the mark again, which is the body from before, and
+  encrypts the app. A copy of the request, sent again by the client, lands on it.
+
+Either way an encrypted app is left without its mark, and a node that may not read
+`state-keys/` serves it in the clear. `state status` names such an app, and `state seal`
+again puts the mark back; nothing prevented it.
+
+**The form.** The third line carries a count:
+
+```
+wasmkeep-floor 1
+0.27
+state-sealed 4
+```
+
+and an app whose mark was taken off says `state-unsealed 5`.
+
+- The count is decimal, from 1 to 2^64 - 1, without a sign or leading zeros, after one
+  space. Decoding stays exact, as [ADR 0043](0043-rolling-upgrades.md#3-the-floor-record)
+  has it: a body that does not encode back to the same bytes is unreadable.
+- The two older bodies stay valid and count as 0: no third line is an app that was never
+  marked, `state-sealed` one that is.
+- **Every mark and every unmark writes the next count**, also a mark over a record that says
+  `state-sealed` already. That write is what refuses a request still on its way: it was to
+  replace a body that is not there any more, and never will be.
+- A raise of the floor keeps the line as it is. The floor's number changes the body.
+- Once a line has a count, none is written without one.
+- Floors only rise and counts only rise, so no body is written twice for as long as the
+  record is there.
+- At the last count the command refuses, and writes nothing.
+
+**Readers first.** A version that does not know the count reads such a record as unreadable,
+as one from before 0.22 reads `state-sealed`. So:
+
+- 0.27 and later read all four shapes, at any floor.
+- They write a count only into a record whose floor is 0.27 or above, or that has one
+  already. Below that they write the two older bodies, which is all that 0.22 to 0.26 read.
+- **The flaw stays open during the roll to 0.27**, and closes at `cluster upgrade finalize`:
+  the first mark or unmark after it writes the count 1.
+- No node or writer of an older version meets a count: the floor refuses them there. Its
+  commands that only read do, as they meet `state-sealed` today: `backup` completes no run
+  for any app it covers, `cluster verify` and `cluster upgrade status` say that the record
+  is unreadable. An encrypted app gets its count at the first command that marks it after
+  the finalize: `state seal`, `state rotate-key`, `--rewrite-current`, a restore. So **every
+  machine that runs `wasmkeep` commands, a backup host for one, is upgraded to 0.27 before
+  `finalize`**, as before an app is encrypted.
+
+**What it does not cover.**
+
+- A floor record that is deleted and made again starts without a count. Nothing deletes one.
+- A bucket whose versions do not follow the content never had the flaw.
+- "The mark may be off" is still what `state give-up-sealing` says when its write got no
+  answer: it cannot know. The next `state seal` or `state give-up-sealing` settles it, since
+  what it writes cannot be replaced by the earlier request.
+- Whoever can write to the bucket can still take the line off by hand (section 10).
+
+**Tests.** A bucket whose version is the body, with requests that land late: both orders
+above, at floors of 0.27 and 0.28; the same two at 0.26, as the known gap, by name; the
+decoder of 0.22 to 0.26, copied, reads every body written below 0.27; the four shapes, and
+what is refused; a mark without an answer that landed is not written a second time.
