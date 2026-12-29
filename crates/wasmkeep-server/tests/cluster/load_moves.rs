@@ -786,7 +786,7 @@ fn check_socket_budget() {
     let local = by_load::Local {
         node: rebalance::Local {
             node: "a",
-            version: env!("CARGO_PKG_VERSION"),
+            version: wasmkeep_cluster::VERSION,
             on: true,
             draining: false,
             lease_valid: true,

@@ -26,7 +26,7 @@ It checks the download's checksum, and its signature if you have cosign
 ([the script](scripts/install.sh)). One fixed version, with the script of that release:
 
 ```bash
-v=0.26.1
+v=0.27.0
 curl -fsSL "https://raw.githubusercontent.com/WasmKeep/wasmkeep/v$v/scripts/install.sh" | sh -s -- --version "$v"
 ```
 
@@ -34,7 +34,7 @@ Or by hand:
 
 <!-- test: download -->
 ```bash
-v=0.26.1
+v=0.27.0
 f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
 for file in "$f" SHA256SUMS; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"
@@ -223,7 +223,7 @@ We want this comparison measured independently too: see the
 
 - **The binary**, for Linux: [Start here](#start-here).
 - **The container image**, for linux/amd64 and linux/arm64:
-  `ghcr.io/wasmkeep/wasmkeep:0.26.1`
+  `ghcr.io/wasmkeep/wasmkeep:0.27.0`
   ([running it](deploy/compose/README.md#the-image-on-its-own)). It serves apps;
   it does not build them.
 - **The toolchain image**, `ghcr.io/wasmkeep/toolchain:0.21.0`, with `wasmkeep`
@@ -260,8 +260,8 @@ For the other languages, install the SDK, at the version of your server:
 | Rust | `cargo add wasmkeep-sdk` | [Your first hour](docs/tutorials/first-actor.md) |
 | TypeScript | `npm install @wasmkeep/sdk` | [its README](sdks/typescript/README.md) |
 | Python | `pip install wasmkeep` | [its README](sdks/python/README.md) |
-| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.26.1` | [its README](sdks/go/README.md) |
-| C, Zig | `wasmkeep-c-sdk-0.26.1.tar.gz`, `wasmkeep-zig-sdk-0.26.1.tar.gz` from the release | the README in each archive |
+| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.27.0` | [its README](sdks/go/README.md) |
+| C, Zig | `wasmkeep-c-sdk-0.27.0.tar.gz`, `wasmkeep-zig-sdk-0.27.0.tar.gz` from the release | the README in each archive |
 
 [Languages](docs/languages.md) has the trade-offs of each, with numbers.
 

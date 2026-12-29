@@ -335,7 +335,7 @@ async fn the_pass_waits_for_a_node_that_went_without_a_word() {
     let lease = format!(
         "wasmkeep-node 3\nlive one\n{now}\nzz\nhttp://127.0.0.1:1\n{}\n\
          default/default\n\n\nserving\n\n\n",
-        env!("CARGO_PKG_VERSION")
+        wasmkeep_cluster::VERSION
     );
     store
         .put(&StorePath::from("nodes/zz"), lease.into())
