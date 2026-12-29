@@ -12,10 +12,10 @@ pub struct Schedule {
     /// Local directory for this app's lock and state.
     #[arg(long)]
     state: PathBuf,
-    /// Print the last verified time and exit. Needs only --state.
+    /// Print how old the last verified backup is, and exit. Needs only --state.
     #[arg(long, conflicts_with_all = ["daily_utc", "every_hours", "keep_days", "metrics_file", "bucket", "app", "to", "to_env", "files", "history"])]
     status: bool,
-    /// Fail status if the last verification is older than this.
+    /// Fail status if the last verified backup is older than this, in hours.
     #[arg(long, default_value_t = 26, value_parser = clap::value_parser!(u32).range(1..))]
     alert_after_hours: u32,
     /// One app, TENANT/APP.
@@ -116,6 +116,9 @@ fn read_state(path: &Path) -> anyhow::Result<Value> {
     if !state["last_verified"].is_null() {
         number(&state, "last_verified")?;
     }
+    if !state[COPY_BEGAN].is_null() {
+        number(&state, COPY_BEGAN)?;
+    }
     match text(&state, "result")? {
         "waiting" => ensure!(state["last_verified"].is_null(), "invalid initial state"),
         "pending" | "failed" | "verified" => {
@@ -131,8 +134,13 @@ fn read_state(path: &Path) -> anyhow::Result<Value> {
     Ok(state)
 }
 
-fn last(state: &Value) -> anyhow::Result<String> {
-    state["last_verified"]
+/// Of the state: when the copy of the last verified run began. How old the backup is counts from
+/// there, and not from `last_verified`, when its check ended: that may be days later, and a run is
+/// no newer for being checked again.
+const COPY_BEGAN: &str = "copy_began";
+
+fn at(state: &Value, field: &str) -> anyhow::Result<String> {
+    state[field]
         .as_u64()
         .map(utc)
         .transpose()
@@ -147,8 +155,8 @@ impl Schedule {
         let (tenant, app) = self.app.as_ref().context("missing app")?;
         let labels = format!("tenant={},app={}", json!(tenant), json!(app));
         let output = format!(
-            "wasmkeep_backup_last_verified_timestamp_seconds{{{labels}}} {}\nwasmkeep_backup_alert_after_seconds{{{labels}}} {}\n",
-            state["last_verified"].as_u64().unwrap_or(0),
+            "wasmkeep_backup_verified_copy_timestamp_seconds{{{labels}}} {}\nwasmkeep_backup_alert_after_seconds{{{labels}}} {}\n",
+            state[COPY_BEGAN].as_u64().unwrap_or(0),
             u64::from(self.alert_after_hours) * 3600
         );
         replace(path, output.as_bytes(), true).context("writing backup metrics")
@@ -245,7 +253,8 @@ impl Job {
         Ok(())
     }
 
-    async fn check(&self, id: &str) -> anyhow::Result<usize> {
+    /// How many actors the run has, and when its copy began (Unix seconds).
+    async fn check(&self, id: &str) -> anyhow::Result<(usize, u64)> {
         let lanes = Lanes::one().with_scratch()?;
         let run = load_in(&self.dest, &self.dp, id, &lanes).await?;
         ensure!(
@@ -280,7 +289,8 @@ impl Job {
             &lanes,
         )
         .await?;
-        Ok(checked.actors.len())
+        let began = began_ms(id, &checked.complete).context("invalid start of the run")?;
+        Ok((checked.actors.len(), u64::try_from(began)? / 1000))
     }
 }
 
@@ -318,16 +328,15 @@ pub(super) async fn run(args: &Schedule) -> anyhow::Result<()> {
     if args.status {
         let state = read_state(&path)?;
         println!(
-            "last_verified={} result={}",
-            last(&state)?,
+            "copy_began={} last_verified={} result={}",
+            at(&state, COPY_BEGAN)?,
+            at(&state, "last_verified")?,
             text(&state, "result")?
         );
-        let verified = state["last_verified"]
-            .as_u64()
-            .context("no verified backup")?;
+        let began = state[COPY_BEGAN].as_u64().context("no verified backup")?;
         let age = now()?
-            .checked_sub(verified)
-            .context("last verification is in the future")?;
+            .checked_sub(began)
+            .context("the last verified backup is from the future")?;
         ensure!(
             age <= u64::from(args.alert_after_hours) * 3600,
             "last verified backup is too old"
@@ -378,7 +387,7 @@ pub(super) async fn run(args: &Schedule) -> anyhow::Result<()> {
         );
         s
     } else {
-        json!({"version":1,"identity":identity,"result":"waiting","last_verified":null,"next":slots.next(now()?)})
+        json!({"version":1,"identity":identity,"result":"waiting","last_verified":null,COPY_BEGAN:null,"next":slots.next(now()?)})
     };
     let save = |s: &Value| replace(&path, &serde_json::to_vec(s)?, false);
     let time = now()?;
@@ -397,10 +406,11 @@ pub(super) async fn run(args: &Schedule) -> anyhow::Result<()> {
         next
     };
     println!(
-        "app={} next={} last_verified={}",
+        "app={} next={} copy_began={} last_verified={}",
         job.name,
         utc(due)?,
-        last(&state)?
+        at(&state, COPY_BEGAN)?,
+        at(&state, "last_verified")?
     );
     loop {
         let time = now()?;
@@ -445,9 +455,11 @@ pub(super) async fn run(args: &Schedule) -> anyhow::Result<()> {
             state["next"] = json!(next);
         }
         let outcome = match &result {
-            Ok(actors) => {
+            Ok((actors, began)) => {
                 state["result"] = json!("verified");
                 state["last_verified"] = json!(finished);
+                // By the clock of the archive, which may be ahead of this one.
+                state[COPY_BEGAN] = json!((*began).min(finished));
                 format!("verified actors={actors}")
             }
             Err(e) => {
@@ -463,12 +475,13 @@ pub(super) async fn run(args: &Schedule) -> anyhow::Result<()> {
         save(&state)?;
         args.metrics(&state)?;
         println!(
-            "app={} id={id} slot={} {} duration_ms={} {outcome} last_verified={} next={}",
+            "app={} id={id} slot={} {} duration_ms={} {outcome} copy_began={} last_verified={} next={}",
             job.name,
             utc(number(&state, "slot")?)?,
             if recover { "recheck" } else { "create" },
             start.elapsed().as_millis(),
-            last(&state)?,
+            at(&state, COPY_BEGAN)?,
+            at(&state, "last_verified")?,
             utc(next)?
         );
         if result.is_ok()

@@ -304,6 +304,31 @@ async fn an_encrypted_file_that_does_not_open_is_not_verified() {
     }
 }
 
+/// The archive's check ends long after the copy began. How old the backup is counts from there: a
+/// run that is verified late, or again, is no newer for it.
+#[tokio::test]
+async fn a_backup_verified_late_is_as_old_as_its_copy() {
+    let t = Timer::new().await;
+    let pending = t.interrupt("/verified", &[]).await;
+    let id = pending["id"].as_str().unwrap();
+    let complete = Key::from(format!("shop/runs/{id}/complete"));
+    let complete = t.archive.store.get(&complete).await.unwrap();
+    let complete: Value = serde_json::from_slice(&complete.bytes().await.unwrap()).unwrap();
+    let began = complete["began_ms"].as_u64().unwrap() / 1000;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let mut timer = t.start(&[]);
+    let state = t.wait(&mut timer, "verified").await;
+    timer.kill().await.unwrap();
+    assert!(state["last_verified"].as_u64().unwrap() >= began + 2);
+    let metrics = fs::read_to_string(t.dir.path().join("shop.prom")).unwrap();
+    let first = metrics.lines().next().unwrap();
+    assert_eq!(state["copy_began"], began);
+    assert!(
+        first.ends_with(&format!(" {began}")),
+        "{first}, not {began}"
+    );
+}
+
 #[tokio::test]
 async fn partial_latest_is_never_success() {
     let t = Timer::new().await;
@@ -347,15 +372,15 @@ async fn one_process_and_only_the_last_missed_slot() {
     assert_eq!(
         metrics,
         format!(
-            "wasmkeep_backup_last_verified_timestamp_seconds{{tenant=\"acme\",app=\"shop\"}} {}\nwasmkeep_backup_alert_after_seconds{{tenant=\"acme\",app=\"shop\"}} 93600\n",
-            state["last_verified"]
+            "wasmkeep_backup_verified_copy_timestamp_seconds{{tenant=\"acme\",app=\"shop\"}} {}\nwasmkeep_backup_alert_after_seconds{{tenant=\"acme\",app=\"shop\"}} 93600\n",
+            state["copy_began"]
         )
     );
     first.kill().await.unwrap();
     // The clock went back. The saved high water mark stays ahead of it.
     let mut future = state.clone();
     future["next"] = json!(next + 50 * 3600);
-    future["last_verified"] = json!(next + 49 * 3600);
+    future["copy_began"] = json!(next + 49 * 3600);
     t.write(&future);
     assert!(
         !t.command()
@@ -377,7 +402,7 @@ async fn one_process_and_only_the_last_missed_slot() {
     assert_eq!(t.state(), future);
     backward.kill().await.unwrap();
     let mut old = state;
-    old["last_verified"] = json!(old["last_verified"].as_u64().unwrap() - 27 * 3600);
+    old["copy_began"] = json!(old["copy_began"].as_u64().unwrap() - 27 * 3600);
     t.write(&old);
     assert!(
         !t.command()
