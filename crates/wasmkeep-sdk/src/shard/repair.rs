@@ -1203,9 +1203,21 @@ mod node_side {
                 if !ends && row.as_ref().is_some_and(|c| overlaps_row(c, lo, hi)) {
                     return reply(409, "busy: a change holds that range");
                 }
+                // The step names a change that the plan read here. Gone since, the
+                // report was of an earlier moment (its shards are not read at once):
+                // the change may have ended with this shard serving the range, alone.
+                // Then nothing that serves goes aside, and the next plan reads again.
+                let gone = op > 0 && !ends;
                 let done = transaction(env, false, |db| {
-                    let states = [State::Serving, State::Incoming, State::Aside];
-                    if isolate(db, lo, hi, &states)?.is_none() {
+                    let all = [State::Serving, State::Incoming, State::Aside];
+                    let states = if gone { &all[1..] } else { &all[..] };
+                    if isolate(db, lo, hi, states)?.is_none() {
+                        if gone {
+                            return Err(Error::Refused(format!(
+                                "the change {op} is not here any more: what it left is not \
+                                 set aside"
+                            )));
+                        }
                         return Err(Error::Refused("no such range here".into()));
                     }
                     db.exec(
