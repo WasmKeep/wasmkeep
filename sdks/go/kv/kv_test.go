@@ -414,3 +414,67 @@ func TestEveryWriteDropsTheSharedCachedEntry(t *testing.T) {
 	})
 	step("a failed call", put(failing), true, "eight")
 }
+
+func TestDelayedRepliesSpendTheCacheAge(t *testing.T) {
+	var clock uint64
+	saved := nowMs
+	nowMs = func() uint64 { return clock }
+	defer func() { nowMs = saved }()
+	for _, key := range []string{"get", "absent", "put", "delete"} {
+		clock = 0
+		c, calls := fake(func(r request) answer {
+			if clock == 201 {
+				return ok(encodeEntry(&Entry{Value: []byte("B"), Version: 2}))
+			}
+			clock += 200
+			switch key {
+			case "absent":
+				return status(404, "")
+			case "get":
+				return ok(encodeEntry(&Entry{Value: []byte("A"), Version: 1}))
+			default:
+				return ok(u64(1))
+			}
+		})
+		client := New("slow", 1, c).WithReadCache(50)
+		var err error
+		switch key {
+		case "put":
+			_, err = client.Put(key, []byte("A"))
+		case "delete":
+			_, err = client.Delete(key)
+		default:
+			_, err = client.Get(key)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock = 201
+		for i := 0; i < 2; i++ {
+			e, err := client.Get(key)
+			if err != nil || e == nil || string(e.Value) != "B" {
+				t.Fatalf("%s: %v, %v", key, e, err)
+			}
+		}
+		if len(*calls) != 2 {
+			t.Fatal(*calls)
+		}
+	}
+}
+
+func TestLegacyKV(t *testing.T) {
+	data := []byte(strings.Repeat("z", (16<<20)-16))
+	c, calls := fake(func(r request) answer {
+		if len(r.headers) == 0 {
+			return answer{status: 206, body: encodeEntry(&Entry{Value: u64(uint64(len(data))), Version: 7, ExpiresAt: 1234})}
+		}
+		return answer{status: 206, body: data}
+	})
+	e, err := New("old", 1, c).Get("k")
+	if err != nil || e.Version != 7 || e.ExpiresAt != 1234 || !reflect.DeepEqual(e.Value, data) {
+		t.Fatal("legacy value", err)
+	}
+	if !reflect.DeepEqual((*calls)[1].headers, [][2]string{{hdrExpect, "7"}}) {
+		t.Fatal("missing version")
+	}
+}

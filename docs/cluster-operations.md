@@ -221,7 +221,9 @@ What it checks:
 What it does not check:
 
 - Secrets (`apps/<tenant>/<app>/secrets/`), the cluster secret, and the
-  requests under `moves/`, `deletes/`, `restores/` and `control/` (from 0.21 also `control/asks/` and `control/map-repair/`, only during `wasmkeep map check` and `map repair`).
+  requests under `moves/`, `deletes/`, `restores/` and `control/` (from 0.21 also `control/asks/` during `wasmkeep map check` and `map repair`).
+  A repair leaves its note under `control/map-repair/` with no active run,
+  even when no maps remain held. The next repair replaces it conditionally.
 - The bodies of files (`blobs/`). They are listed and counted, never
   read, with or without `--deep`: nothing in the bucket says what a
   file should hold.

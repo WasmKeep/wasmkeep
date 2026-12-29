@@ -157,9 +157,9 @@ fn KvClient::cache_key(self : KvClient, key : Bytes) -> Bytes {
 }
 
 ///|
-fn KvClient::remember(self : KvClient, key : Bytes, entry : KvEntry?) -> Unit {
+fn KvClient::remember(self : KvClient, key : Bytes, sent : UInt64, entry : KvEntry?) -> Unit {
   if self.cache_ms > 0 {
-    read_cache.insert(self.cache_key(key), now(), entry)
+    read_cache.insert(self.cache_key(key), sent, entry)
   }
 }
 
@@ -205,17 +205,30 @@ pub fn KvClient::get(self : KvClient, key : String) -> KvEntry? raise ClientErro
 pub fn KvClient::get_fresh(self : KvClient, key : String) -> KvEntry? raise ClientError {
   let k = key_bytes(key)
   let address = self.shard(@wire.shard_for(k, self.shards))
-  let (status, body) = call_actor(address, "GET", "\{kv_prefix}/k/\{@wire.hex(k)}", [], b"")
+  let sent = if self.cache_ms > 0 { now() } else { 0UL }
+  let path = "\{kv_prefix}/k/\{@wire.hex(k)}"
+  let (status, body) = call_actor(address, "GET", path, [], b"")
   let entry = match status {
-    200 =>
-      match @wire.decode_entry(body) {
-        Some(e) => Some(e)
-        None => raise bad_reply("shard")
+    200 | 206 => {
+      guard @wire.decode_entry(body) is Some(e) else { raise bad_reply("shard") }
+      if status == 200 {
+        Some(e)
+      } else {
+        // A legacy value fits only without its frame.
+        let limit = 16UL << 20
+        guard e.value.length() == 8 && @wire.Reader::new(e.value).u64() is Some(size) &&
+          size > limit - 20 && size <= limit else { raise bad_reply("shard") }
+        let headers = [("x-wasmkeep-kv-expect", e.version.to_string())]
+        let (code, raw) = call_actor(address, "GET", path, headers, b"")
+        guard code == 206 else { raise refused("shard", code, raw) }
+        guard raw.length().to_uint64() == size else { raise bad_reply("shard") }
+        Some({ ..e, value: raw })
       }
+    }
     404 => None
     _ => raise refused("shard", status, body)
   }
-  self.remember(k, entry)
+  self.remember(k, sent, entry)
   entry
 }
 
@@ -244,12 +257,13 @@ pub fn KvClient::put(
   // outcome leaves an older value cached.
   read_cache.remove(self.cache_key(k))
   let address = self.shard(@wire.shard_for(k, self.shards))
+  let sent = if self.cache_ms > 0 { now() } else { 0UL }
   let (status, body) = call_actor(address, "PUT", "\{kv_prefix}/k/\{@wire.hex(k)}", headers, value)
   match status {
     200 => {
       guard body.length() == 8 && @wire.Reader::new(body).u64() is Some(version) && version != 0 else { raise bad_reply("shard", mutation=true) }
       if ttl is None {
-        self.remember(k, Some({ value, version, expires_at: 0 }))
+        self.remember(k, sent, Some({ value, version, expires_at: 0 }))
       }
       version
     }
@@ -288,11 +302,12 @@ fn KvClient::delete_with(self : KvClient, key : String, expect : Expect) -> Bool
   read_cache.remove(self.cache_key(k))
   let address = self.shard(@wire.shard_for(k, self.shards))
   let headers = [("x-wasmkeep-kv-expect", expect.encode())]
+  let sent = if self.cache_ms > 0 { now() } else { 0UL }
   let (status, body) = call_actor(address, "DELETE", "\{kv_prefix}/k/\{@wire.hex(k)}", headers, b"")
   match status {
     200 => {
       guard body.length() == 8 && @wire.Reader::new(body).u64() is Some(removed) && removed <= 1 else { raise bad_reply("shard", mutation=true) }
-      self.remember(k, None)
+      self.remember(k, sent, None)
       removed == 1
     }
     409 => raise Conflict

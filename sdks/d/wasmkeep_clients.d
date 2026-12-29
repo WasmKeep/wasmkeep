@@ -186,8 +186,8 @@ struct KvClient {
 
     private const(char)[] cacheKey(const(char)[] key) const => join(class_, "\0", key);
 
-    private void remember(const(char)[] key, const(KvEntry)* entry) const {
-        if (cacheMs) cache.insert(cacheKey(key), cast(ulong) nowMs(), entry);
+    private void remember(const(char)[] key, ulong sent, const(KvEntry)* entry) const {
+        if (cacheMs) cache.insert(cacheKey(key), sent, entry);
     }
 
     // Drops the key's cached entry, whether or not this client caches: the
@@ -221,12 +221,14 @@ struct KvClient {
     int getFresh(const(char)[] key, out KvEntry e) const {
         if (tooLong(key)) return -1;
         CallResponse r;
-        if (!callActor(address(key), "GET", join(kvPrefix, "/k/", hex(key, &arena)), null, null, r)) return -1;
+        const sent = cacheMs ? cast(ulong) nowMs() : 0;
+        auto path = join(kvPrefix, "/k/", hex(key, &arena));
+        if (!callActor(address(key), "GET", path, null, null, r)) return -1;
         if (r.status == 404) {
-            remember(key, null);
+            remember(key, sent, null);
             return 0;
         }
-        if (r.status != 200) {
+        if (r.status != 200 && r.status != 206) {
             refused("shard", r.status, r.body);
             return -1;
         }
@@ -235,7 +237,28 @@ struct KvClient {
             badReply();
             return -1;
         }
-        remember(key, &got);
+        if (r.status == 206) {
+            // A legacy value fits only without its frame.
+            auto reader = Reader(got.value);
+            ulong size;
+            enum limit = 16 << 20;
+            if (!reader.u64(size) || !reader.empty || size <= limit - 20 || size > limit) {
+                badReply();
+                return -1;
+            }
+            Header[1] headers = [Header("x-wasmkeep-kv-expect", number(got.version_))];
+            if (!callActor(address(key), "GET", path, headers[], null, r)) return -1;
+            if (r.status != 206) {
+                refused("shard", r.status, r.body);
+                return -1;
+            }
+            if (r.body.length != size) {
+                badReply();
+                return -1;
+            }
+            got.value = r.body;
+        }
+        remember(key, sent, &got);
         e = got;
         return 1;
     }
@@ -252,6 +275,7 @@ struct KvClient {
         ];
         invalidate(key);
         CallResponse r;
+        const sent = cacheMs ? cast(ulong) nowMs() : 0;
         if (!callActor(address(key), "PUT", join(kvPrefix, "/k/", hex(key, &arena)), headers[0 .. options.ttlMs != never ? 3 : 2],
                 value, r))
             return false;
@@ -271,7 +295,7 @@ struct KvClient {
         }
         if (options.ttlMs == never) {
             auto entry = KvEntry(cast(const(ubyte)[]) value, v, 0);
-            remember(key, &entry);
+            remember(key, sent, &entry);
         }
         version_ = v;
         return true;
@@ -298,6 +322,7 @@ struct KvClient {
         Header[1] headers = [Header("x-wasmkeep-kv-expect", expect.encode(buf))];
         invalidate(key);
         CallResponse r;
+        const sent = cacheMs ? cast(ulong) nowMs() : 0;
         if (!callActor(address(key), "DELETE", join(kvPrefix, "/k/", hex(key, &arena)), headers[], null, r))
             return -1;
         if (r.status == 409) {
@@ -314,7 +339,7 @@ struct KvClient {
             badReply(true);
             return -1;
         }
-        remember(key, null);
+        remember(key, sent, null);
         return removed == 1 ? 1 : 0;
     }
 

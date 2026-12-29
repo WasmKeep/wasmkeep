@@ -168,6 +168,43 @@ test("list asks every shard and merges the pages", () => {
   assert.throws(() => store.list("", undefined, 10), kvError("refused", undefined, 409), "not a conflict");
 });
 
+test("legacy KV fetches the unframed value at the advertised version", () => {
+  const data = new Uint8Array((16 << 20) - 16).fill(122);
+  const descriptor = encodeEntry({ value: u64(data.length), version: 7, expiresAt: 1234 });
+  const calls = host((_, r) => ({ status: 206, headers: [], body: r.headers.length ? data : descriptor }));
+  assert.deepEqual(new kv.Client("old", 1).get("k"), { value: data, version: 7, expiresAt: 1234 });
+  assert.deepEqual(calls[1].request.headers, [["x-wasmkeep-kv-expect", "7"]]);
+});
+
+test("delayed replies spend the cache age", () => {
+  let clock = 0;
+  const saved = Date.now;
+  Date.now = () => clock;
+  try {
+    const store = new kv.Client("slow", 1).withReadCache(50);
+    const a = { value: b("A"), version: 1 };
+    const next = { value: b("B"), version: 2 };
+    for (const key of ["get", "absent", "put", "delete"]) {
+      clock = 0;
+      host(() => {
+        clock += 200;
+        if (key === "absent") return status(404);
+        return ok(key === "get" ? encodeEntry(a) : u64(1));
+      });
+      if (key === "put") assert.equal(store.put(key, "A"), 1);
+      else if (key === "delete") assert.equal(store.delete(key), true);
+      else assert.deepEqual(store.get(key), key === "absent" ? undefined : a);
+      clock = 201;
+      const calls = host(() => ok(encodeEntry(next)));
+      assert.deepEqual(store.get(key), next, key);
+      assert.deepEqual(store.get(key), next);
+      assert.equal(calls.length, 1);
+    }
+  } finally {
+    Date.now = saved;
+  }
+});
+
 test("the read cache serves get and follows this client's writes", () => {
   let value = "one";
   let version = 1;

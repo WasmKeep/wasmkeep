@@ -456,11 +456,13 @@ static const char *error_message = "", *error_kind = "";
 const char *wk_error(void) { return error_message; }
 const char *wk_error_kind(void) { return error_kind; }
 
+static int64_t delay_ms;
 static int64_t clock_ms = 1000;
 int64_t wk_now_ms(void) { return clock_ms; }
 
 bool wk_call_with_headers(const char *address, const char *method, const char *path, const wk_header *headers,
                           size_t count, const void *body, size_t body_len, wk_call_response *out) {
+  clock_ms += delay_ms;
   fake.calls++;
   snprintf(fake.address, sizeof fake.address, "%s", address);
   snprintf(fake.method, sizeof fake.method, "%s", method);
@@ -479,6 +481,7 @@ bool wk_call_with_headers(const char *address, const char *method, const char *p
     return false;
   }
   const wk_writer *reply = &fake.reply;
+  if (fake.status == 206 && count) reply = &fake.pages[0];
   if (fake.paged) {
     const char *dash = strrchr(address, '-');
     reply = &fake.pages[dash ? atoi(dash + 1) % 4 : 0];
@@ -605,6 +608,66 @@ static void test_kv_client(void) {
   CHECK(wk_kv_list(&kv, B(""), NULL, 1000, &keys, &err) && keys.count == 5);
   CHECK_STR(fake.path, "/wasmkeep-kv/v1/list?prefix=&limit=1000");
   wk_kv_keys_free(&keys);
+}
+
+static void test_legacy_kv(void) {
+  const size_t size = (16 << 20) - 16;
+  wk_kv client = wk_kv_client("old", 1);
+  wk_kv_error err;
+  wk_kv_entry got;
+  fake_reset(206);
+  wk_writer length = {0};
+  wk_write_u64(&length, size);
+  wk_kv_entry descriptor = {wk_bytes_of(length.ptr, length.len), 7, 1234};
+  wk_kv_encode_entry(&fake.reply, &descriptor);
+  free(length.ptr);
+  fake.pages[0].ptr = malloc(size);
+  fake.pages[0].len = size;
+  memset(fake.pages[0].ptr, 'z', size);
+  int found = wk_kv_get(&client, B("k"), &got, &err);
+  CHECK(found == 1 && fake.calls == 2);
+  CHECK_STR(fake.headers, "x-wasmkeep-kv-expect: 7\n");
+  if (found == 1) {
+    CHECK(got.version == 7 && got.expires_at == 1234 && got.value.len == size);
+    CHECK(same(got.value, wk_bytes_of(fake.pages[0].ptr, size)));
+    wk_kv_entry_free(&got);
+  }
+  fake_reset(200);
+}
+
+static void test_delayed_replies(void) {
+  wk_kv kv = wk_kv_with_read_cache(wk_kv_client("slow", 1), 50);
+  wk_kv_error err;
+  wk_kv_entry got, a = {B("A"), 1, 0}, b = {B("B"), 2, 0};
+  const char *keys[] = {"get", "absent", "put", "delete"};
+  for (int i = 0; i < 4; ++i) {
+    wk_bytes key = wk_str(keys[i]);
+    clock_ms = 0;
+    delay_ms = 200;
+    fake_reset(i == 1 ? 404 : 200);
+    if (i == 0) wk_kv_encode_entry(&fake.reply, &a);
+    if (i >= 2) wk_write_u64(&fake.reply, 1);
+    if (i == 0) {
+      CHECK(wk_kv_get(&kv, key, &got, &err) == 1);
+      wk_kv_entry_free(&got);
+    } else if (i == 1) {
+      CHECK(wk_kv_get(&kv, key, &got, &err) == 0);
+    } else if (i == 2) {
+      CHECK(wk_kv_put(&kv, key, a.value, NULL, &err));
+    } else {
+      CHECK(wk_kv_delete(&kv, key, NULL, &err));
+    }
+    clock_ms = 201;
+    delay_ms = 0;
+    fake_reset(200);
+    wk_kv_encode_entry(&fake.reply, &b);
+    for (int j = 0; j < 2; ++j) {
+      CHECK(wk_kv_get(&kv, key, &got, &err) == 1 && same(got.value, b.value));
+      wk_kv_entry_free(&got);
+    }
+    CHECK(fake.calls == 1);
+  }
+  clock_ms = 1000;
 }
 
 static void test_read_cache(void) {
@@ -1180,6 +1243,8 @@ int main(void) {
   test_malformed();
   test_utf8();
   test_kv_client();
+  test_legacy_kv();
+  test_delayed_replies();
   test_read_cache();
   test_writes_invalidate();
   test_queue_client();

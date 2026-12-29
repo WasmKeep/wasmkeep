@@ -60,6 +60,40 @@ def u64(v):
 
 
 class KvClient(unittest.TestCase):
+    def test_legacy_kv(self):
+        data = b"z" * ((16 << 20) - 16)
+        descriptor = encode_entry(Entry(u64(len(data)), 7, 1234))
+        calls = host(lambda a, r: Response(206, data if r.headers else descriptor))
+        self.assertEqual(kv.Client("old", 1).get("k"), Entry(data, 7, 1234))
+        self.assertEqual(calls[1][3], [("x-wasmkeep-kv-expect", "7")])
+
+    def test_delayed_replies_spend_the_cache_age(self):
+        saved = kv._now_ms
+        self.addCleanup(setattr, kv, "_now_ms", saved)
+        kv._now_ms = lambda: clock
+        client = kv.Client("slow", 1).with_read_cache(50)
+        for key in ("get", "absent", "put", "delete"):
+            def delay(address, request):
+                nonlocal clock
+                clock += 200
+                if key == "absent":
+                    return status(404)
+                return ok(encode_entry(Entry(b"A", 1)) if key == "get" else u64(1))
+
+            clock = 0
+            host(delay)
+            if key == "put":
+                self.assertEqual(client.put(key, "A"), 1)
+            elif key == "delete":
+                self.assertTrue(client.delete(key))
+            else:
+                self.assertEqual(client.get(key), None if key == "absent" else Entry(b"A", 1))
+            clock = 201
+            calls = host(lambda a, r: ok(encode_entry(Entry(b"B", 2))))
+            for _ in range(2):
+                self.assertEqual(client.get(key), Entry(b"B", 2), key)
+            self.assertEqual(len(calls), 1)
+
     def assertKvError(self, f, kind, message=None, status=None):
         with self.assertRaises(kv.KvError) as cm:
             f()

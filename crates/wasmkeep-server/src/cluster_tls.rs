@@ -1461,7 +1461,7 @@ pub(crate) mod pinning {
     /// The contents of the DER element of tag `tag` at the start of
     /// `input`, and what follows it. Definite lengths up to two bytes only:
     /// a node certificate's names are short.
-    fn der_element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+    pub(crate) fn der_element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
         let (&first, rest) = input.split_first()?;
         if first != tag {
             return None;

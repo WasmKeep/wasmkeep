@@ -59,7 +59,11 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
 - **Keys** are bytes, up to 1 KiB (`&str` works). **Values** up to
   16 MiB less 64 KiB. This leaves room for the SQL result and reply.
   The fixed shard reads larger values written by older releases in parts.
-  It can replace or delete them without loading the old value.
+  For values over 16 MiB less 20 bytes, upgrade both shard and client.
+  The first reply gives the version, expiry and length. A second call
+  reads the bytes at that version. If the key changes or expires between
+  calls, the read fails and you can retry it. The shard can replace or
+  delete a value without loading the old one.
 - **Shards**: a key lives in shard `fnv1a(key) % n`. Every caller must use
   the same `n`, and changing it needs a migration, so pick it generously
   (shards cost nothing while idle).
@@ -74,7 +78,9 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
   that fits in 64 bits is answered `400`: the write is refused rather than
   stored without expiry.
 - **Read cache**: `Client::with_read_cache(ms)` serves `get` from memory
-  in the caller's instance for up to `ms`. A put without a TTL updates it
+  in the caller's instance for up to `ms`. Age starts just before sending
+  the get, put or delete, including when the cached answer is absence.
+  A put without a TTL updates it
   and a delete caches absence. After a put with a TTL, the next `get` asks
   the shard for the value and its expiry. The TTL starts when the shard
   runs the write. `get_fresh` skips the cache. The cache is shared by the

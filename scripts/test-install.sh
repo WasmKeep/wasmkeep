@@ -102,6 +102,57 @@ refuses() { # what, what it says, arguments; and all is as it was
 alone() { [ "$(ls -A "$d")" = wasmkeep ]; }
 asked_nothing() { [ ! -s "$t/asked" ]; }
 
+# While the first rename waits, another installer dies just after staging.
+# A leftover from an earlier install must also stay untouched.
+d=$t/race
+mkdir "$d"
+echo leftover >"$d/wasmkeep.new"
+export INSTALL_SCRIPT REAL_MV REAL_INSTALL
+INSTALL_SCRIPT="$script" REAL_MV="$(command -v mv)" REAL_INSTALL="$(command -v install)"
+stub install '
+"$REAL_INSTALL" "$@" || exit 1
+if [ "${INTERRUPT:-}" = yes ]; then
+  for file do stage=$file; done
+  echo "$stage" >"$T/interrupted"
+  kill -KILL "$PPID"
+fi'
+stub mv '
+TMPDIR=$T INTERRUPT=yes sh "$INSTALL_SCRIPT" --version 0.10.0 --dir "$T/race" >"$T/other" 2>&1 || :
+exec "$REAL_MV" "$@"'
+run --version 0.11.0 --dir "$d"
+check "the first installer publishes its own checked binary" [ "$status:$("$d/wasmkeep" --version)" = "0:wasmkeep 0.11.0" ]
+check "a previous staging file stays untouched" grep -qx leftover "$d/wasmkeep.new"
+check "the interrupted install had a stage of its own" test -f "$(cat "$t/interrupted")"
+rm "$t/bin/install" "$t/bin/mv"
+check "the interrupted stage was not used" grep -qF 'wasmkeep 0.10.0' "$(cat "$t/interrupted")"
+
+# A newer installer finishes while this one is still staging.
+d=$t/newer
+mkdir "$d"
+stub install '
+"$REAL_INSTALL" "$@" || exit 1
+if [ "${OTHER:-}" != yes ]; then
+  OTHER=yes sh "$INSTALL_SCRIPT" --version 0.11.0 --dir "$T/newer" >"$T/other" 2>&1
+fi'
+run --version 0.10.0 --dir "$d"
+check "the target is checked again under the lock" said "newer than 0.10.0"
+check "the newer installer wins" [ "$("$d/wasmkeep" --version)" = "wasmkeep 0.11.0" ]
+check "a refusal leaves no stage or lock" alone
+rm "$t/bin/install"
+
+d=$t/locked
+mkdir "$d" "$d/wasmkeep.lock"
+refuses "a competing installer cannot publish or release the lock" "cannot lock" --version 0.11.0 --dir "$d"
+
+d=$t/damaged
+mkdir "$d"
+stub install '
+"$REAL_INSTALL" "$@" || exit 1
+for file do stage=$file; done
+echo "# changed" >>"$stage"'
+refuses "a different file with the right version" "differs from the download" --version 0.11.0 --dir "$d"
+rm "$t/bin/install"
+
 echo "the binary alone, as $(id -un)"
 d=$t/there
 check "the script is whole: every version in it is $own" [ "$(grep -c "^version=$own\$" "$script")" = 1 ]

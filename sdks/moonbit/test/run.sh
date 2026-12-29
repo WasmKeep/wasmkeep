@@ -11,6 +11,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+cp -r cache "$out/cache"
+../build.sh "$out/cache" "$out/cache.wasm"
+node ../../test/delayed-kv.mjs "$out/cache/gen/_build/wasm/release/build/gen/gen.wasm"
 cp -r app "$out/app"
 ../build.sh "$out/app" "$out/body_test.wasm"
 node ../../test/fake-http.mjs "$out/app/gen/_build/wasm/release/build/gen/gen.wasm"

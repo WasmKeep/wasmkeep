@@ -200,9 +200,9 @@ func (c *Client) cacheKey(key string) string {
 	return c.class + "\x00" + key
 }
 
-func (c *Client) remember(key string, entry *Entry) {
+func (c *Client) remember(key string, sent uint64, entry *Entry) {
 	if c.cacheMs > 0 {
-		cache.insert(c.cacheKey(key), nowMs(), entry)
+		cache.insert(c.cacheKey(key), sent, entry)
 	}
 }
 
@@ -231,23 +231,45 @@ func (c *Client) GetFresh(key string) (*Entry, error) {
 	if err := checkKey(key); err != nil {
 		return nil, err
 	}
-	status, body, err := c.call(c.address(key), "GET", prefix+"/k/"+wire.Hex([]byte(key)), [][2]string{}, []byte{})
+	sent := nowMs()
+	path := prefix + "/k/" + wire.Hex([]byte(key))
+	status, body, err := c.call(c.address(key), "GET", path, [][2]string{}, []byte{})
 	if err != nil {
 		return nil, callFailed(err)
 	}
 	var entry *Entry
 	switch status {
-	case 200:
+	case 200, 206:
 		e, ok := decodeEntry(body)
 		if !ok {
 			return nil, badReply()
+		}
+		if status == 206 {
+			// A legacy value fits only without its frame.
+			const limit = 16 << 20
+			size, ok := wire.NewReader(e.Value).U64()
+			if !ok || len(e.Value) != 8 || size <= limit-20 || size > limit {
+				return nil, badReply()
+			}
+			headers := [][2]string{{hdrExpect, Version(e.Version).encode()}}
+			status, raw, err := c.call(c.address(key), "GET", path, headers, []byte{})
+			if err != nil {
+				return nil, callFailed(err)
+			}
+			if status != 206 {
+				return nil, refused(status, raw)
+			}
+			if uint64(len(raw)) != size {
+				return nil, badReply()
+			}
+			e.Value = raw
 		}
 		entry = e
 	case 404:
 	default:
 		return nil, refused(status, body)
 	}
-	c.remember(key, entry)
+	c.remember(key, sent, entry)
 	return entry, nil
 }
 
@@ -279,6 +301,7 @@ func (c *Client) PutWith(key string, value []byte, options PutOptions) (uint64, 
 		value = []byte{}
 	}
 	c.invalidate(key)
+	sent := nowMs()
 	status, body, err := c.call(c.address(key), "PUT", prefix+"/k/"+wire.Hex([]byte(key)), headers, value)
 	if err != nil {
 		return 0, callFailed(err)
@@ -290,7 +313,7 @@ func (c *Client) PutWith(key string, value []byte, options PutOptions) (uint64, 
 			return 0, writeError(status, body)
 		}
 		if options.TTLMs == nil {
-			c.remember(key, &Entry{Value: value, Version: version})
+			c.remember(key, sent, &Entry{Value: value, Version: version})
 		}
 		return version, nil
 	case 409:
@@ -316,6 +339,7 @@ func (c *Client) deleteWith(key string, expect Expect) (bool, error) {
 	}
 	headers := [][2]string{{hdrExpect, expect.encode()}}
 	c.invalidate(key)
+	sent := nowMs()
 	status, body, err := c.call(c.address(key), "DELETE", prefix+"/k/"+wire.Hex([]byte(key)), headers, []byte{})
 	if err != nil {
 		return false, callFailed(err)
@@ -326,7 +350,7 @@ func (c *Client) deleteWith(key string, expect Expect) (bool, error) {
 		if !ok || len(body) != 8 || removed > 1 {
 			return false, writeError(status, body)
 		}
-		c.remember(key, nil)
+		c.remember(key, sent, nil)
 		return removed == 1, nil
 	case 409:
 		return false, ErrConflict

@@ -413,3 +413,92 @@ async fn an_event_sent_before_its_wait_is_kept_for_it() {
     let done = until(addr, "early", "state: completed").await;
     assert!(done.contains("shipped vase"), "{done}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_input_replays_after_restart_at_the_sql_limit() {
+    let data = tempfile::tempdir().unwrap();
+    seed_input(data.path());
+    let (addr, _stop) = start(data.path(), FAST).await;
+    // Retry start to rearm the alarm after reopening. The original input wins.
+    let (status, body) = request(addr, "POST", &format!("{APP}/orders/large"), "item=wrong").await;
+    assert_eq!(status, 200, "{body}");
+    until(addr, "large", "state: waiting").await;
+    assert_eq!(whats(&ledger(addr).await), ["reserve:last"]);
+}
+
+fn seed_input(data: &Path) {
+    let dir = data.join("state/default/default/actors/orders");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut input = vec![b'x'; (16 << 20) - 256];
+    let tail = b";item=last;cooloff_ms=0;approve_within_ms=60000";
+    let at = input.len() - tail.len();
+    input[at..].copy_from_slice(tail);
+    {
+        let db = rusqlite::Connection::open(dir.join("large.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE wasmkeep_wf (id INTEGER PRIMARY KEY CHECK (id = 1),
+            status TEXT NOT NULL, run_id TEXT NOT NULL, input BLOB NOT NULL, output BLOB,
+            error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+            finished_at INTEGER, unfinished_runs INTEGER NOT NULL DEFAULT 0)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO wasmkeep_wf (id,status,run_id,input,created_at,updated_at)
+            VALUES (1,'running','0123456789abcdef0123456789abcdef',?,1,1)",
+            [&input],
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typescript_workflow_input_replays_and_both_runners_enforce_the_limit() {
+    let data = tempfile::tempdir().unwrap();
+    seed_input(data.path());
+    let output = data.path().join("orders.wasm");
+    let built = std::process::Command::new("node")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args([
+            "sdks/typescript/bin/wasmkeep-ts.mjs",
+            "build",
+            "crates/wasmkeep-server/tests/guests/workflow-input/actor.ts",
+            "-o",
+        ])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 16,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let classes = [
+        ("orders", std::fs::read(output).unwrap()),
+        ("rust", wasm("workflows_orders")),
+        ("app", wasm("workflows_app")),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| (name.to_owned(), guests::compile(&runtime, &bytes), bytes))
+    .collect();
+    let svc = ActorService::new(runtime, ActorConfig::new(data.path()), classes).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(wasmkeep_server::serve(listener, svc, async {
+        let _ = stopped.await;
+    }));
+    let limit = (16 << 20) - 256;
+    let (status, body) = request(addr, "POST", &format!("{APP}/orders/large"), "ignored").await;
+    assert_eq!(status, 200, "{body}");
+    until(addr, "large", &format!("output: {limit}:{}", b'0')).await;
+    for target in ["orders", "rust"] {
+        for (id, size, want) in [("over", limit + 1, "413"), ("full", limit, "200")] {
+            let path = format!("/actor/orders/driver/probe/{target}/{id}/{size}");
+            let (status, body) = request(addr, "GET", &path, "").await;
+            assert_eq!(status, 200, "{path}: {body}");
+            assert_eq!(body, want, "{path}");
+        }
+    }
+    until(addr, "full", &format!("output: {limit}:122")).await;
+}

@@ -138,10 +138,10 @@ static wk_bytes cache_key(const wk_kv *kv, wk_bytes key) {
   return out;
 }
 
-static void remember(const wk_kv *kv, wk_bytes key, const wk_kv_entry *entry) {
+static void remember(const wk_kv *kv, wk_bytes key, uint64_t sent, const wk_kv_entry *entry) {
   if (!kv->cache_ms) return;
   wk_bytes k = cache_key(kv, key);
-  wk_kv_cache_insert(cache(), k.ptr, k.len, (uint64_t)wk_now_ms(), entry);
+  wk_kv_cache_insert(cache(), k.ptr, k.len, sent, entry);
   free((void *)k.ptr);
 }
 
@@ -186,6 +186,37 @@ int wk_kv_get(const wk_kv *kv, wk_bytes key, wk_kv_entry *entry, wk_kv_error *er
   return wk_kv_get_fresh(kv, key, entry, err);
 }
 
+/* A legacy value fits only without its frame. Replace the descriptor's
+ * eight-byte length with the entire raw value at that version. */
+static bool legacy_value(const char *address, const char *path, wk_kv_entry *e, wk_kv_error *err) {
+  wk_reader reader = wk_reader_of(e->value.ptr, e->value.len);
+  uint64_t size;
+  const uint64_t limit = 16 << 20;
+  if (e->value.len != 8 || !wk_read_u64(&reader, &size) || size <= limit - 20 || size > limit) {
+    kv_bad_reply(err);
+    return false;
+  }
+  char version[21], failure[512];
+  snprintf(version, sizeof version, "%" PRIu64, e->version);
+  wk_header header = {KV_EXPECT, version};
+  wk_call_response raw;
+  if (!wk_call_known(address, "GET", path, &header, 1, NULL, 0, &raw, failure, sizeof failure)) {
+    kv_fail(err, WK_KV_CALL, 0, failure);
+    return false;
+  }
+  bool ok = raw.status == 206 && raw.body.len == size;
+  if (raw.status != 206) {
+    kv_refused(err, &raw);
+  } else if (!ok) {
+    kv_bad_reply(err);
+  } else {
+    free((void *)e->value.ptr);
+    e->value = wk_bytes_dup(raw.body.ptr, raw.body.len);
+  }
+  wk_call_response_free(&raw);
+  return ok;
+}
+
 int wk_kv_get_fresh(const wk_kv *kv, wk_bytes key, wk_kv_entry *entry, wk_kv_error *err) {
   if (!check_key(key, err)) return -1;
   char path[sizeof KV_PREFIX "/k/" + 2 * WK_KV_MAX_KEY_LEN];
@@ -194,22 +225,25 @@ int wk_kv_get_fresh(const wk_kv *kv, wk_bytes key, wk_kv_entry *entry, wk_kv_err
   wk_call_response r;
   char failure[512];
   int found = -1;
+  uint64_t sent = kv->cache_ms ? (uint64_t)wk_now_ms() : 0;
   if (!wk_call_known(address, "GET", path, NULL, 0, NULL, 0, &r, failure, sizeof failure)) {
     kv_fail(err, WK_KV_CALL, 0, failure);
     free(address);
     return -1;
   }
-  if (r.status == 200) {
+  if (r.status == 200 || r.status == 206) {
     wk_kv_entry e;
-    if (wk_kv_decode_entry(r.body.ptr, r.body.len, &e)) {
-      remember(kv, key, &e);
+    if (!wk_kv_decode_entry(r.body.ptr, r.body.len, &e)) {
+      kv_bad_reply(err);
+    } else if (r.status == 206 && !legacy_value(address, path, &e, err)) {
+      wk_kv_entry_free(&e);
+    } else {
+      remember(kv, key, sent, &e);
       *entry = e;
       found = 1;
-    } else {
-      kv_bad_reply(err);
     }
   } else if (r.status == 404) {
-    remember(kv, key, NULL);
+    remember(kv, key, sent, NULL);
     found = 0;
   } else {
     kv_refused(err, &r);
@@ -249,6 +283,7 @@ bool wk_kv_put_with(const wk_kv *kv, wk_bytes key, wk_bytes value, const wk_kv_p
   wk_call_response r;
   char failure[512];
   bool ok = false;
+  uint64_t sent = kv->cache_ms ? (uint64_t)wk_now_ms() : 0;
   if (!wk_call_known(address, "PUT", path, headers, options->has_ttl ? 3 : 2, value.ptr, value.len, &r, failure, sizeof failure)) {
     kv_fail(err, WK_KV_CALL, 0, failure);
     free(address);
@@ -260,7 +295,7 @@ bool wk_kv_put_with(const wk_kv *kv, wk_bytes key, wk_bytes value, const wk_kv_p
     if (r.body.len == 8 && wk_read_u64(&reader, &v) && v != 0) {
       if (!options->has_ttl) {
         wk_kv_entry e = {value, v, 0};
-        remember(kv, key, &e);
+        remember(kv, key, sent, &e);
       }
       if (version) *version = v;
       ok = true;
@@ -290,6 +325,7 @@ static bool delete_with(const wk_kv *kv, wk_bytes key, wk_kv_expect expect, bool
   wk_call_response r;
   char failure[512];
   bool ok = false;
+  uint64_t sent = kv->cache_ms ? (uint64_t)wk_now_ms() : 0;
   if (!wk_call_known(address, "DELETE", path, headers, 1, NULL, 0, &r, failure, sizeof failure)) {
     kv_fail(err, WK_KV_CALL, 0, failure);
     free(address);
@@ -299,7 +335,7 @@ static bool delete_with(const wk_kv *kv, wk_bytes key, wk_kv_expect expect, bool
     wk_reader reader = wk_reader_of(r.body.ptr, r.body.len);
     uint64_t n;
     if (r.body.len == 8 && wk_read_u64(&reader, &n) && n <= 1) {
-      remember(kv, key, NULL);
+      remember(kv, key, sent, NULL);
       if (removed) *removed = n == 1;
       ok = true;
     } else {

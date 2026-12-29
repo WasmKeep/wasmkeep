@@ -401,24 +401,23 @@ const NEXT_EVENT =
 interface Instance {
   status: State;
   runId: string;
-  input: Uint8Array;
+  inputLength: number;
   output: Uint8Array | null;
   error: string | null;
   finishedAt: number | null;
   unfinishedRuns: number;
 }
 
-function load(replay = false): Instance | undefined {
+function load(): Instance | undefined {
   const rows = storage.query(
-    "SELECT status, run_id, CASE WHEN ? THEN input END AS input, output, error, finished_at, unfinished_runs FROM wasmkeep_wf WHERE id = 1",
-    replay,
+    "SELECT status, run_id, length(input) AS size, output, error, finished_at, unfinished_runs FROM wasmkeep_wf WHERE id = 1",
   );
   if (rows.length === 0) return undefined;
   const r = rows[0];
   return {
     status: (r.status as State) ?? "running",
     runId: String(r.run_id ?? ""),
-    input: asBytes(r.input) ?? new Uint8Array(),
+    inputLength: Number(r.size),
     output: asBytes(r.output),
     error: typeof r.error === "string" ? r.error : null,
     finishedAt: asNumber(r.finished_at),
@@ -428,6 +427,24 @@ function load(replay = false): Instance | undefined {
 
 type History = Map<number, Recorded> & { next?: number };
 const PAGE = 4 * 1024 * 1024;
+
+// SQLite limits the whole row, including the run ID, timestamps,
+// counter, state and unfinished-run diagnostic.
+const MAX_INPUT = (16 << 20) - 256;
+
+function readInput(length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  for (let offset = 0; offset < length; offset += PAGE) {
+    const want = Math.min(PAGE, length - offset);
+    const [row] = storage.query(
+      "SELECT substr(input, ?, ?) AS part FROM wasmkeep_wf WHERE id = 1", offset + 1, want,
+    );
+    const part = asBytes(row?.part);
+    if (part?.length !== want) throw new Error("incomplete workflow input");
+    bytes.set(part, offset);
+  }
+  return bytes;
+}
 
 // A single old row may itself exceed the SQL result cap after framing.
 // Slice bytes, then decode once, even when a character crosses a boundary.
@@ -538,7 +555,7 @@ type Workflow = (wf: Run, input: Uint8Array) => string | Uint8Array | void;
 
 function runOnce(config: Settings, workflow: Workflow): void {
   const t = now();
-  const instance = load(true);
+  const instance = load();
   if (!instance) {
     alarms.clear();
     storage.deleteSelf();
@@ -571,7 +588,7 @@ function runOnce(config: Settings, workflow: Workflow): void {
   let output: Uint8Array | undefined;
   let stop: Stop | undefined;
   try {
-    const result = workflow(run, instance.input);
+    const result = workflow(run, readInput(instance.inputLength));
     if (result === undefined) output = new Uint8Array();
     else if (typeof result === "string" || ArrayBuffer.isView(result)) output = toBytes(result as string | Uint8Array);
     else stop = fail(`the workflow returned a ${typeof result}: return a string or bytes`);
@@ -628,6 +645,8 @@ function serve(config: Settings, req: ActorRequest): ActorResponse {
   if (req.method === "POST" && route === "/start") {
     const existing = load();
     if (!existing) {
+      const input = req.bytes(MAX_INPUT);
+      if (!input || input.length > MAX_INPUT) return { status: 413, body: "workflow input too large\n" };
       // The alarm first: it is a row of this database, so the durable
       // write below carries it too.
       alarms.set(t);
@@ -635,7 +654,7 @@ function serve(config: Settings, req: ActorRequest): ActorResponse {
       storage.execDurable(
         "INSERT INTO wasmkeep_wf (id, status, run_id, input, created_at, updated_at) VALUES (1, 'running', ?, ?, ?, ?)",
         runId,
-        req.bytes(),
+        input,
         t,
         t,
       );

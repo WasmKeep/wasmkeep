@@ -458,7 +458,21 @@ async fn a_repair_holds_the_maps_and_opens_those_that_are_clean() {
     }
     let left = shop.live.keys().await;
     let of_it = |k: &&String| k.contains("control/asks/") || k.contains("control/map-repair/");
-    assert_eq!(left.iter().find(of_it), None);
+    let note = "prod/control/map-repair/acme/shop";
+    assert_eq!(left.iter().filter(of_it).collect::<Vec<_>>(), [note]);
+    let body = shop
+        .live
+        .store
+        .get(&note.into())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"run": null, "by": "", "maps": []})
+    );
     // Each version that opened a map says which.
     let lifted = left.iter().filter(|k| k.ends_with("/lifted-holds"));
     assert_eq!(lifted.count(), 2, "by hand, and in the last run: {left:?}");

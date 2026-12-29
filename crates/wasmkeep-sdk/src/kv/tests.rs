@@ -222,6 +222,7 @@ impl ClientIo for FakeIo {
         _: Vec<(String, String)>,
         _: Vec<u8>,
     ) -> Result<crate::actors::Response, String> {
+        test_store::NOW.set(test_store::NOW.get() + DELAY.get());
         self.0.pop_front().expect("an unexpected call")
     }
     fn now_ms(&mut self) -> u64 {
@@ -429,4 +430,73 @@ fn ttl_write_waits_for_the_shards_expiry() {
     assert!(io.0.is_empty());
     test_store::NOW.set(1250);
     assert_eq!(client.get_on(&mut io, b"k"), Ok(None));
+}
+
+thread_local! {
+    static DELAY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn delayed_replies_spend_the_cache_age() {
+    let client = Client::new("slow", 1).with_read_cache(50);
+    let mut io = FakeIo(Default::default());
+    for key in ["get", "absent", "put", "delete"] {
+        test_store::NOW.set(0);
+        DELAY.set(200);
+        let k = key.as_bytes();
+        match key {
+            "get" => assert_eq!(
+                client.get_on(io.entry(b"A", 1), k).unwrap().unwrap().value,
+                b"A"
+            ),
+            "absent" => assert_eq!(client.get_on(io.reply(404, vec![]), k), Ok(None)),
+            "put" => assert_eq!(
+                client.put_on(io.version(1), k, b"A", PutOptions::default()),
+                Ok(1)
+            ),
+            _ => assert_eq!(client.delete_on(io.version(1), k, Expect::Any), Ok(true)),
+        }
+        test_store::NOW.set(201);
+        DELAY.set(0);
+        let got = client.get_on(io.entry(b"B", 2), k).unwrap();
+        assert_eq!(got.unwrap().value, b"B", "{key}");
+        assert_eq!(client.get_on(&mut io, k).unwrap().unwrap().value, b"B");
+    }
+}
+
+#[test]
+fn legacy_kv_never_returns_a_partial_or_replaced_value() {
+    let size = MAX_BODY - 16;
+    let descriptor = Entry {
+        value: (size as u64).to_be_bytes().to_vec(),
+        version: 7,
+        expires_at: Some(2000),
+    };
+    let client = Client::new("legacy", 1).with_read_cache(50);
+    let mut io = FakeIo(Default::default());
+    for (status, body) in [
+        (206, vec![1]),
+        (409, vec![]),
+        (404, vec![]),
+        (200, encode_entry(&descriptor)),
+    ] {
+        io.reply(206, encode_entry(&descriptor)).reply(status, body);
+        assert!(client.get_on(&mut io, b"k").is_err());
+        assert!(io.0.is_empty());
+    }
+    fixed_shard();
+    test_store::exec(
+        "INSERT INTO wasmkeep_kv VALUES (?1, zeroblob(?2), 7, 2000)",
+        &params![b"k".as_slice(), size as i64],
+    )
+    .unwrap();
+    assert_eq!(
+        shard::get_reply(b"k", Expect::Any),
+        Ok((206, encode_entry(&descriptor)))
+    );
+    shard::put(b"k", b"new", PutOptions::default()).unwrap();
+    assert_eq!(
+        shard::get_reply(b"k", Expect::Version(7)),
+        Err(Error::Conflict)
+    );
 }

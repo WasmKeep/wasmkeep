@@ -53,13 +53,34 @@ fn seed(n: i64, size: i64) {
 }
 
 #[test]
+fn replay_input_larger_than_the_new_limit() {
+    let mut input = vec![0; MAX_INPUT + 128];
+    for (i, part) in input.chunks_mut(PAGE as usize).enumerate() {
+        part[0] = i as u8 + 1;
+        *part.last_mut().unwrap() = i as u8 + 5;
+    }
+    DB.with_borrow_mut(|db| {
+        db.exec(PATTERN.tables[0].ddl, &[]).unwrap();
+        db.exec(
+            "INSERT INTO wasmkeep_wf(id,status,run_id,input,created_at,updated_at) \
+             VALUES (1,'running','a',?,1,1)",
+            &params![input.clone()],
+        )
+        .unwrap();
+    });
+    let instance = load().unwrap().unwrap();
+    assert_eq!(instance.input_len, input.len() as i64);
+    assert!(read_input(instance.input_len).unwrap() == input);
+}
+
+#[test]
 fn status_skips_large_results() {
     seed(17, 1024 * 1024);
     let s = status(&Instance {
         status: State::Waiting,
         unfinished_runs: 0,
         run_id: "a".into(),
-        input: vec![],
+        input_len: 0,
         output: None,
         error: None,
         finished_at: None,

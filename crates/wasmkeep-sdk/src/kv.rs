@@ -65,6 +65,8 @@ const DURABLE: &str = "x-wasmkeep-kv-durable";
 /// Request bodies a shard accepts: a value plus framing, under the 16 MB
 /// `actors.call` cap.
 const MAX_BODY: usize = 16 * 1024 * 1024;
+// Version, expiry and the byte string's length.
+const MAX_FRAMED_VALUE: usize = MAX_BODY - 20;
 /// Largest new value, leaving space for SQL results and call framing.
 pub const MAX_VALUE: usize = MAX_BODY - 64 * 1024;
 
@@ -330,15 +332,42 @@ impl Client {
     fn get_fresh_on(&self, io: &mut impl ClientIo, key: &[u8]) -> Result<Option<Entry>, Error> {
         check_key(key)?;
         let path = format!("{PREFIX}/k/{}", wire::hex(key));
+        let now = io.now_ms();
         let response = io
             .call(&self.address(key), "GET", path, Vec::new(), Vec::new())
             .map_err(Error::Call)?;
         let entry = match response.status {
             200 => Some(decode_entry(&response.body).ok_or_else(bad_reply)?),
+            206 => {
+                // A legacy value fits only without framing. The first reply
+                // carries its length in place of its bytes. Pin the second
+                // call to this version and require the entire raw body.
+                let mut entry = decode_entry(&response.body).ok_or_else(bad_reply)?;
+                let size =
+                    u64::from_be_bytes(entry.value.as_slice().try_into().map_err(|_| bad_reply())?);
+                if size <= MAX_FRAMED_VALUE as u64 || size > MAX_BODY as u64 {
+                    return Err(bad_reply());
+                }
+                let headers = vec![(EXPECT.to_owned(), entry.version.to_string())];
+                let path = format!("{PREFIX}/k/{}", wire::hex(key));
+                let raw = io
+                    .call(&self.address(key), "GET", path, headers, Vec::new())
+                    .map_err(Error::Call)?;
+                if raw.status != 206 {
+                    return Err(refused(raw.status, &raw.body));
+                }
+                if raw.body.len() as u64 != size {
+                    return Err(bad_reply());
+                }
+                // Larger than the entire cache. Drop any previous entry
+                // without copying another 16 MiB just to discard it.
+                self.invalidate(key);
+                entry.value = raw.body;
+                return Ok(Some(entry));
+            }
             404 => None,
             s => return Err(refused(s, &response.body)),
         };
-        let now = io.now_ms();
         self.remember(key, now, entry.clone());
         Ok(entry)
     }
@@ -397,6 +426,7 @@ impl Client {
         }
         let path = format!("{PREFIX}/k/{}", wire::hex(key));
         self.invalidate(key);
+        let now = io.now_ms();
         let response = io
             .call(&self.address(key), "PUT", path, headers, value.to_vec())
             .map_err(Error::Call)?;
@@ -406,7 +436,7 @@ impl Client {
         if options.ttl_ms.is_none() {
             self.remember(
                 key,
-                io.now_ms(),
+                now,
                 Some(Entry {
                     value: value.to_vec(),
                     version,
@@ -433,11 +463,11 @@ impl Client {
         let path = format!("{PREFIX}/k/{}", wire::hex(key));
         let headers = vec![(EXPECT.to_owned(), expect.encode())];
         self.invalidate(key);
+        let now = io.now_ms();
         let response = io
             .call(&self.address(key), "DELETE", path, headers, Vec::new())
             .map_err(Error::Call)?;
         let removed = written(response.status, &response.body, true, false)? == 1;
-        let now = io.now_ms();
         self.remember(key, now, None);
         Ok(removed)
     }
@@ -1449,6 +1479,25 @@ pub mod shard {
         http::respond(out, status, content_type, &body);
     }
 
+    // Only old rows can exceed the framed response limit. Split metadata
+    // from data, so no client ever splices bytes from different versions.
+    pub(super) fn get_reply(key: &[u8], expect: Expect) -> Result<(u16, Vec<u8>), Error> {
+        let Some(mut e) = get(key)? else {
+            return Ok((404, b"no such key\n".to_vec()));
+        };
+        if let Expect::Version(version) = expect {
+            if version != e.version || e.value.len() <= MAX_FRAMED_VALUE {
+                return Err(Error::Conflict);
+            }
+            return Ok((206, e.value));
+        }
+        if e.value.len() > MAX_FRAMED_VALUE {
+            e.value = (e.value.len() as u64).to_be_bytes().to_vec();
+            return Ok((206, encode_entry(&e)));
+        }
+        Ok((200, encode_entry(&e)))
+    }
+
     fn serve(request: &IncomingRequest) -> (u16, Vec<u8>) {
         let path = request.path_with_query().unwrap_or_default();
         let Some(rest) = path.strip_prefix(PREFIX) else {
@@ -1467,10 +1516,7 @@ pub mod shard {
             };
             let durable = wire::header(&headers, DURABLE) != Some("0");
             match method {
-                Method::Get => get(&key).map(|e| match e {
-                    Some(e) => (200, encode_entry(&e)),
-                    None => (404, b"no such key\n".to_vec()),
-                }),
+                Method::Get => get_reply(&key, expect),
                 Method::Put => {
                     let Some(value) = http::read_body(request, MAX_VALUE) else {
                         return (413, b"value too large\n".to_vec());

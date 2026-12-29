@@ -157,9 +157,9 @@ class Client:
     def _cache_key(self, key: bytes) -> bytes:
         return self.class_name.encode() + b"\0" + key
 
-    def _remember(self, key: bytes, entry: Optional[Entry]) -> None:
+    def _remember(self, key: bytes, sent: int, entry: Optional[Entry]) -> None:
         if self._cache_ms > 0:
-            _CACHE.insert(self._cache_key(key), _now_ms(), entry)
+            _CACHE.insert(self._cache_key(key), sent, entry)
 
     def _invalidate(self, key: bytes) -> None:
         # Whether or not this client caches: the cache is shared by the
@@ -190,15 +190,27 @@ class Client:
         """The entry at `key`, always asking the shard."""
         k = to_bytes(key)
         _check_key(k)
+        sent = _now_ms() if self._cache_ms else 0
         status, body = self._call(k, "GET", {}, b"")
         entry: Optional[Entry] = None
-        if status == 200:
+        if status in (200, 206):
             entry = decode_entry(body)
             if entry is None:
                 raise _bad_reply()
+            if status == 206:
+                # A legacy value fits only without its frame.
+                size = int.from_bytes(entry.value, "big")
+                if len(entry.value) != 8 or not (16 << 20) - 20 < size <= (16 << 20):
+                    raise _bad_reply()
+                status, raw = self._call(k, "GET", {_EXPECT: str(entry.version)}, b"")
+                if status != 206:
+                    raise _refused(status, raw)
+                if len(raw) != size:
+                    raise _bad_reply()
+                entry = Entry(raw, entry.version, entry.expires_at)
         elif status != 404:
             raise _refused(status, body)
-        self._remember(k, entry)
+        self._remember(k, sent, entry)
         return entry
 
     def put(self, key: Data, value: Data) -> int:
@@ -234,10 +246,11 @@ class Client:
         headers = {_EXPECT: encode_expect(expect), _DURABLE: "1" if durable else "0"}
         if ttl_ms is not None:
             headers[_TTL] = str(check_u64(ttl_ms, "ttl_ms"))
+        sent = _now_ms() if self._cache_ms else 0
         status, body = self._call(k, "PUT", headers, v)
         version = _written(status, body, mapped=False)
         if ttl_ms is None:
-            self._remember(k, Entry(v, version))
+            self._remember(k, sent, Entry(v, version))
         return version
 
     def delete(self, key: Data) -> bool:
@@ -252,9 +265,10 @@ class Client:
     def _delete_with(self, key: Data, expect: Expect) -> bool:
         k = to_bytes(key)
         _check_key(k)
+        sent = _now_ms() if self._cache_ms else 0
         status, body = self._call(k, "DELETE", {_EXPECT: encode_expect(expect)}, b"")
         removed = _written(status, body, delete=True, mapped=False)
-        self._remember(k, None)
+        self._remember(k, sent, None)
         return removed == 1
 
     def list(self, prefix: Data = b"", after: Optional[Data] = None, limit: int = 100) -> List[bytes]:

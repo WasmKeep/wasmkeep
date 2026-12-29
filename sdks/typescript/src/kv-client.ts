@@ -138,8 +138,8 @@ export class Client {
     return `${this.class}\0${String.fromCharCode(...key)}`;
   }
 
-  private remember(key: Uint8Array, entry: Entry | undefined): void {
-    if (this.cacheMs > 0) CACHE.insert(this.cacheKey(key), Date.now(), entry);
+  private remember(key: Uint8Array, sent: number, entry: Entry | undefined): void {
+    if (this.cacheMs > 0) CACHE.insert(this.cacheKey(key), sent, entry);
   }
 
   /** Drops the key's cached entry, whether or not this client caches: the
@@ -166,16 +166,31 @@ export class Client {
   getFresh(key: string | Uint8Array): Entry | undefined {
     const k = toBytes(key);
     checkKey(k);
-    const r = callKnown(this.address(k), "GET", `${PREFIX}/k/${hex(k)}`, [], new Uint8Array());
+    const sent = this.cacheMs ? Date.now() : 0;
+    const path = `${PREFIX}/k/${hex(k)}`;
+    const r = callKnown(this.address(k), "GET", path, [], new Uint8Array());
     if ("error" in r) throw new KvError("call", r.error);
     let entry: Entry | undefined;
-    if (r.reply.status === 200) {
+    if (r.reply.status === 200 || r.reply.status === 206) {
       entry = decodeEntry(r.reply.body);
       if (entry === undefined) throw badReply();
+      if (r.reply.status === 206) {
+        // A legacy value fits only without its frame. Fetch it at this version.
+        const size = new Reader(entry.value).u64();
+        const limit = 16n << 20n;
+        if (entry.value.length !== 8 || size === undefined || size <= limit - 20n || size > limit) throw badReply();
+        const raw = callKnown(this.address(k), "GET", path, [[EXPECT, String(entry.version)]], new Uint8Array());
+        if ("error" in raw) throw new KvError("call", raw.error);
+        if (raw.reply.status !== 206) throw refused(raw.reply.status, raw.reply.body);
+        if (raw.reply.body.length !== Number(size)) throw badReply();
+        // Larger than the entire cache. Drop any previous entry without copying the body.
+        this.invalidate(k);
+        return { ...entry, value: raw.reply.body };
+      }
     } else if (r.reply.status !== 404) {
       throw refused(r.reply.status, r.reply.body);
     }
-    this.remember(k, entry && { ...entry, value: entry.value.slice() });
+    this.remember(k, sent, entry && { ...entry, value: entry.value.slice() });
     return entry;
   }
 
@@ -201,10 +216,11 @@ export class Client {
     ];
     if (options.ttlMs !== undefined) headers.push([TTL, toU64(options.ttlMs).toString()]);
     this.invalidate(k);
+    const sent = this.cacheMs ? Date.now() : 0;
     const r = callKnown(this.address(k), "PUT", `${PREFIX}/k/${hex(k)}`, headers, v);
     if ("error" in r) throw new KvError("call", r.error);
     const version = Number(written(r.reply.status, r.reply.body, false, false));
-    if (options.ttlMs === undefined) this.remember(k, { value: v.slice(), version });
+    if (options.ttlMs === undefined) this.remember(k, sent, { value: v.slice(), version });
     return version;
   }
 
@@ -224,10 +240,11 @@ export class Client {
     checkKey(k);
     const headers: [string, string][] = [[EXPECT, encodeExpect(expect)]];
     this.invalidate(k);
+    const sent = this.cacheMs ? Date.now() : 0;
     const r = callKnown(this.address(k), "DELETE", `${PREFIX}/k/${hex(k)}`, headers, new Uint8Array());
     if ("error" in r) throw new KvError("call", r.error);
     const removed = written(r.reply.status, r.reply.body, true, false);
-    this.remember(k, undefined);
+    this.remember(k, sent, undefined);
     return removed === 1n;
   }
 

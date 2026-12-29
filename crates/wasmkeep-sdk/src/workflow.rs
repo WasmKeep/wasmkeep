@@ -76,6 +76,9 @@ pub mod steps;
 
 const PREFIX: &str = "/wasmkeep-workflow/v1";
 const MAX_BODY: usize = 16 * 1024 * 1024;
+/// SQLite limits the entire row. Leave room for its header, the run ID,
+/// state, timestamps, counter and the unfinished-run diagnostic.
+pub const MAX_INPUT: usize = MAX_BODY - 256;
 
 /// A workflow class's settings. Every field has a default; set what
 /// differs.
@@ -999,28 +1002,24 @@ pub mod store {
         status: State,
         unfinished_runs: u32,
         run_id: String,
-        input: Vec<u8>,
+        input_len: i64,
         output: Option<Vec<u8>>,
         error: Option<String>,
         finished_at: Option<u64>,
     }
 
     fn load() -> Result<Option<Instance>, SqlError> {
-        load_instance(false)
-    }
-
-    fn load_instance(replay: bool) -> Result<Option<Instance>, SqlError> {
-        let rows = storage::query(
-            "SELECT status, run_id, CASE WHEN ? THEN input END, output, error, finished_at, unfinished_runs \
+        let rows = query(
+            "SELECT status, run_id, length(input), output, error, finished_at, unfinished_runs \
              FROM wasmkeep_wf WHERE id = 1",
-            &params![replay],
+            &[],
         )?;
         Ok(rows.values.first().map(|r| Instance {
             status: text(&r[0])
                 .and_then(|s| State::parse(&s))
                 .unwrap_or(State::Running),
             run_id: text(&r[1]).unwrap_or_default(),
-            input: blob(&r[2]),
+            input_len: int(&r[2]),
             output: opt_blob(&r[3]),
             error: text(&r[4]),
             finished_at: opt_int(&r[5]),
@@ -1045,6 +1044,33 @@ pub mod store {
     }
 
     const PAGE: i64 = 4 * 1024 * 1024;
+
+    // Older rows can be larger than a single framed SQL result. Read
+    // only on replay, after arming the watchdog and counting the run.
+    fn read_input(length: i64) -> Result<Vec<u8>, SqlError> {
+        let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or_default());
+        let mut offset = 0;
+        while offset < length {
+            let want = PAGE.min(length - offset);
+            let rows = query(
+                "SELECT substr(input, ?, ?) FROM wasmkeep_wf WHERE id = 1",
+                &params![offset + 1, want],
+            )?;
+            let part = rows
+                .values
+                .first()
+                .and_then(|r| r.first())
+                .and_then(Value::as_bytes)
+                .filter(|b| i64::try_from(b.len()) == Ok(want))
+                .ok_or_else(|| SqlError {
+                    kind: crate::SqlErrorKind::Internal,
+                    message: "incomplete workflow input".into(),
+                })?;
+            bytes.extend_from_slice(part);
+            offset += want;
+        }
+        Ok(bytes)
+    }
 
     // A single old row can exceed the cap with framing. Join its byte
     // slices before decoding UTF-8. A zero length is distinct from NULL.
@@ -1221,7 +1247,7 @@ pub mod store {
         workflow: impl Fn(&mut Run, &[u8]) -> Result<Vec<u8>, Stop>,
     ) -> Result<Result<(), String>, SqlError> {
         let now = now_ms();
-        let Some(instance) = load_instance(true)? else {
+        let Some(instance) = load()? else {
             // An empty actor (a call for an id never started): nothing to
             // keep.
             alarms::clear_alarm();
@@ -1276,7 +1302,7 @@ pub mod store {
             last_attempts: 0,
             ran_step: false,
         };
-        let mut outcome = workflow(&mut run, &instance.input);
+        let mut outcome = workflow(&mut run, &read_input(instance.input_len)?);
         // A `Stop` the workflow dropped and returned past still decides.
         if let Some(stop) = run.first_stop.clone() {
             outcome = Err(stop);
@@ -1370,11 +1396,17 @@ pub mod store {
         let now = now_ms();
         Ok(match (request.method(), route) {
             (Method::Post, "/start") => {
-                let Some(input) = http::read_body(request, MAX_BODY) else {
-                    return Ok((400, b"unreadable input\n".to_vec()));
-                };
                 match load()? {
                     None => {
+                        let input = match http::read_body_or_why(request, MAX_INPUT) {
+                            Ok(input) => input,
+                            Err(http::NoBody::TooLarge) => {
+                                return Ok((413, b"workflow input too large\n".to_vec()));
+                            }
+                            Err(http::NoBody::Broken) => {
+                                return Ok((400, b"unreadable input\n".to_vec()));
+                            }
+                        };
                         // The alarm first: it is a row of this database, so
                         // the durable write below carries it too.
                         alarms::set_alarm(now);

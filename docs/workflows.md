@@ -411,6 +411,11 @@ export default workflow.define(
 
 ## Limits
 
+- **Start input** in Rust and TypeScript is at most 16,776,960 bytes
+  (16 MiB less 256 bytes for the rest of the SQLite row). The runner
+  rejects a larger new input before scheduling work. It reads stored inputs,
+  including those from older versions, in pieces of up to 4 MiB on replay.
+  The output or error shares that row with the input, so leave room for it.
 - **A step's work fits in one event**: under 30 s of wall clock and the
   event's 50 ms of CPU, less what replay used. Longer work goes to
   something that reports back with `send_event`.

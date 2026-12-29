@@ -295,3 +295,48 @@ test "queue and KV clients ask the shard after a TTL write" {
     try std.testing.expect(try store.get("k") == null);
     try std.testing.expectEqual(@as(c_int, 1), fake_calls);
 }
+
+extern var fake_now: i64;
+extern var fake_delay: i64;
+extern var fake_length: usize;
+
+test "delayed replies spend the cache age" {
+    defer {
+        fake_status = 404;
+        fake_answer = "";
+        fake_length = 0;
+        fake_delay = 0;
+        fake_now = 1000;
+    }
+    const client = wk.kv.Client.init("slow", 1).withReadCache(50);
+    const one = "\x00\x00\x00\x00\x00\x00\x00\x01";
+    const frame = one ++ "\x00\x00\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x01";
+    for ([_][]const u8{ "get", "absent", "put", "delete" }, 0..) |key, i| {
+        fake_now = 0;
+        fake_delay = 200;
+        fake_status = if (i == 1) 404 else 200;
+        fake_answer = if (i == 0) frame ++ "A" else one;
+        fake_length = if (i == 0) 21 else 8;
+        switch (i) {
+            0 => {
+                var got = (try client.get(key)).?;
+                got.deinit();
+            },
+            1 => try std.testing.expect(try client.get(key) == null),
+            2 => _ = try client.put(key, "A"),
+            else => try std.testing.expect(try client.delete(key)),
+        }
+        fake_now = 201;
+        fake_delay = 0;
+        fake_status = 200;
+        fake_answer = frame ++ "B";
+        fake_length = 21;
+        fake_calls = 0;
+        for (0..2) |_| {
+            var got = (try client.get(key)).?;
+            defer got.deinit();
+            try std.testing.expectEqualStrings("B", got.value);
+        }
+        try std.testing.expectEqual(@as(c_int, 1), fake_calls);
+    }
+}

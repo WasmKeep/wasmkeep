@@ -3,6 +3,9 @@
 // event names are accepted. The Rust runner's tests (workflow.rs) check the
 // same rules.
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as sqlite from "./directory-storage-stub";
@@ -209,4 +212,56 @@ test("a failed page read retries without running the recorded step", () => {
   i.run(2);
   assert.equal(decoder.decode(i.status().output), "done");
   assert.equal(calls, 0);
+});
+
+test("workflow input replays after reopening SQLite at the SQL result limit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wf-"));
+  const path = join(dir, "actor.db");
+  const query = storage.query;
+  const limit = 16 << 20;
+  const input = new Uint8Array(limit - 256);
+  input.fill(97);
+  input[input.length - 1] = 98;
+  sqlite.install(path);
+  setSelf({ tenant: "t", class: "wf", name: "large" });
+  try {
+    const first = define(() => "unexpected");
+    first.init!();
+    assert.equal((first.fetch!(request("POST", "/start", input)) as { status: number }).status, 200);
+    sqlite.close();
+    sqlite.install(path);
+    storage.query = (sql, ...args) => {
+      const rows = query(sql, ...args);
+      let bytes = 80;
+      for (const column of Object.keys(rows[0] ?? {})) bytes += 40 + column.length;
+      for (const row of rows) {
+        bytes += 64;
+        for (const v of Object.values(row))
+          bytes += 48 + (v instanceof Uint8Array ? v.length : typeof v === "string" ? new TextEncoder().encode(v).length : 0);
+      }
+      if (bytes > limit) throw new Error("workflow input exceeded the SQL result cap");
+      return rows;
+    };
+    const next = define((_, bytes) => {
+      assert.deepEqual(bytes, input);
+      return "done";
+    });
+    next.init!();
+    next.alarm!();
+    const response = next.fetch!(request("GET", "/status")) as { body: Uint8Array };
+    assert.equal(decoder.decode(decodeStatus(response.body as Uint8Array)!.output), "done");
+  } finally {
+    storage.query = query;
+    sqlite.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workflow input over the limit is refused before insertion", () => {
+  sqlite.install(":memory:");
+  const def = define(() => "unexpected");
+  def.init!();
+  const response = def.fetch!(request("POST", "/start", new Uint8Array((16 << 20) - 255))) as { status: number };
+  assert.equal(response.status, 413);
+  assert.equal(storage.query("SELECT id FROM wasmkeep_wf").length, 0);
 });
