@@ -1462,7 +1462,7 @@ A JetStream stream's acknowledgement of a published message.
 | Case | |
 | --- | --- |
 | `server(string)` | The server refused the message: `Permissions Violation for Publish to "orders"`. |
-| `no-responders` | A bare `503` usually means no subscriber or stream. Retry only if your services never send that status themselves, even with just `Nats-Subject`. |
+| `no-responders` | The no-responders status. Retry only if your services never send a bare 503 themselves. |
 | `jetstream(jetstream-error)` | The stream refused the message, and did not keep it. |
 | `connect(connect-error)` |  |
 
