@@ -370,7 +370,11 @@ impl<'a> Plan<'a> {
             )
         });
         if adoption.before.is_none_or(|now| now.used == Use::Unused) {
-            let release = wasmkeep_cluster::upgrade::BACKS_UP_SEALED;
+            // An older one takes the line of an app with encrypted files for corrupt.
+            let release = match adoption.after.files {
+                Some(_) => wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE,
+                None => wasmkeep_cluster::upgrade::BACKS_UP_SEALED,
+            };
             notes.push(format!(
                 "NOTE: {app} is encrypted in the backup and not in the target. It is encrypted \
                  there from this restore on, for good: giving this restore up, or undoing it, does \
