@@ -18,10 +18,11 @@ use wasmkeep_server::state_keys::{
 pub(crate) enum StateCommand {
     /// Show whether an app's state is encrypted in the bucket, and its data
     /// keys: the number and age of each, the ids of the secrets keys that wrap
-    /// it, and what is missing or damaged. Files and static assets are never
-    /// encrypted, and are not in it. Never a key. It reads only, and
-    /// works without a secrets key, saying what it then could not check. Exits
-    /// with an error when something is missing or damaged.
+    /// it, and what is missing or damaged. It says whether the app's files are
+    /// encrypted too (`wasmkeep deploy --encrypt`); static assets never are.
+    /// Never a key. It reads only, and works without a secrets key, saying
+    /// what it then could not check. Exits with an error when something is
+    /// missing or damaged.
     Status(StatusArgs),
     /// Encrypt the state of an app's actors, but not its files, in the bucket from now on, for
     /// good. Files and static assets are not encrypted. Every live node must be able to serve it then; it
@@ -156,7 +157,8 @@ pub(crate) struct SealArgs {
     finish: bool,
     /// Write `state-keys/current` again, once lost or damaged. Refused while it
     /// is there and authentic, and when a higher data key than those that open
-    /// was in use. Without `--oldest` it only shows what there is.
+    /// was in use. Without `--oldest` it only shows what there is, and
+    /// names the number that live nodes remember, if any does.
     #[arg(long)]
     rewrite_current: bool,
     /// The oldest data key number the app accepts. It has no default: the
@@ -419,6 +421,13 @@ fn files_stay_plain(uses: Option<bool>, said: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The oldest number that `--rewrite-current` writes: the one given, and none
+/// without `--oldest`, which only shows. `Err`: what live nodes remember, to
+/// name it.
+fn oldest_to_write(given: Option<u64>, seen: Option<u64>) -> Result<u64, Option<u64>> {
+    given.ok_or(seen)
+}
+
 fn rewrite(
     args: &SealArgs,
     operator: &Operator,
@@ -429,8 +438,16 @@ fn rewrite(
     let rt = runtime()?;
     let plan = rt.block_on(operator.plan_rewrite(secrets, now_ms()))?;
     print!("{}", plan.to_text());
-    let Some(oldest) = args.oldest.or(plan.seen.map(|seen| seen.oldest)) else {
-        anyhow::bail!("{}", plan.oldest_help());
+    let oldest = match oldest_to_write(args.oldest, plan.seen.map(|seen| seen.oldest)) {
+        Ok(oldest) => oldest,
+        Err(Some(seen)) => {
+            println!(
+                "{tenant}/{app}: live nodes remember that the oldest data key the app accepts \
+                 is {seen}. Pass --oldest {seen} to write the line with it. Nothing written."
+            );
+            return Ok(());
+        }
+        Err(None) => anyhow::bail!("{}", plan.oldest_help()),
     };
     let lost = Lost {
         oldest,
@@ -792,6 +809,15 @@ mod tests {
             crate::Command::State(command) => command,
             other => panic!("{other:?}"),
         })
+    }
+
+    /// Without `--oldest`, `--rewrite-current` has no number to write, whatever
+    /// live nodes remember: it names theirs, and writes nothing.
+    #[test]
+    fn a_rewrite_without_oldest_has_nothing_to_write() {
+        assert_eq!(oldest_to_write(None, Some(2)), Err(Some(2)));
+        assert_eq!(oldest_to_write(None, None), Err(None));
+        assert_eq!(oldest_to_write(Some(3), Some(2)), Ok(3));
     }
 
     /// A key file that is not there is named before the bucket is asked for anything.
