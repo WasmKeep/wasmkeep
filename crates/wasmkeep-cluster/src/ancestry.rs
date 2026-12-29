@@ -7,11 +7,14 @@
 //! of the highest generation, so such an object can win over what a later hold
 //! read, told and wrote in the record. The record knows better: "head `H`,
 //! stamp `S`" says that hold `S` took `H` as the actor's history. So an object
-//! of a hold below `S` that is not on the chain to `H` is on a branch that
-//! nobody built on. It is left out before anything is planned ([`decide`]).
+//! of a hold below `S` that is not on the chain to `H`, and that no segment of
+//! `S` or a later hold goes on from, is on a branch that nobody built on. It is
+//! left out before anything is planned ([`decide`]).
 //!
 //! What it holds was never acknowledged as durable: every such write was in the
 //! bucket, or brought there from a witness's tail, before hold `S` verified `H`.
+//! One that a later hold did go on from is another matter: that hold's writes
+//! were acknowledged, and stand on it.
 //!
 //! How far the end is proven is asked apart: [`is_settled`] for a hold that has
 //! just acquired, [`is_certified`] for a reader that holds nothing. The proof of
@@ -92,8 +95,9 @@ pub fn decide(mut listing: Listing, recorded: Option<&Requirement>) -> Result<De
 }
 
 /// The first half of [`decide`], for whoever looks at the objects themselves before it
-/// plans: takes out of `listing` what is of a hold below the stamp and not on the chain
-/// to its end, and says how many objects these were.
+/// plans: takes out of `listing` what is of a hold below the stamp, not on the chain to its
+/// end, and not what the stamp's hold or a later one built on, and says how many objects
+/// these were.
 pub fn leave_out(listing: &mut Listing, recorded: Option<&Requirement>) -> usize {
     recorded
         .and_then(Stamp::of)
@@ -105,7 +109,10 @@ pub fn leave_out_by(listing: &mut Listing, stamp: Stamp) -> usize {
     let Some(chain) = chain_to(listing, stamp.end) else {
         return 0;
     };
-    let gone = |id: SegmentId| id.generation < stamp.hold && !chain.contains(&id);
+    let built_on = built_on(listing, stamp.hold);
+    let gone = |id: SegmentId| {
+        id.generation < stamp.hold && !chain.contains(&id) && !built_on.contains(&id)
+    };
     let segments = listing.segments.iter().map(|s| s.id);
     let count = segments
         .chain(listing.snapshots.iter().copied())
@@ -141,6 +148,31 @@ pub fn has_head(listing: Listing, recorded: &Requirement) -> Result<bool, PlanEr
             linked_back(floor, base, listing) || collected_by_its_holder(floor, base, listing)
         }),
     })
+}
+
+/// The positions that a segment of `hold` or of a later one goes on from.
+///
+/// Who goes by the record builds on nothing that its stamp leaves out. But a hold that did
+/// not, from before the gate opened, may have taken a late upload that went on from the
+/// recorded head, and written on it.
+fn built_on(listing: &Listing, hold: u64) -> BTreeSet<SegmentId> {
+    let parents: BTreeMap<SegmentId, SegmentId> = listing
+        .segments
+        .iter()
+        .map(|s| (s.id, s.parent()))
+        .collect();
+    let mut found = BTreeSet::new();
+    for later in listing.segments.iter().filter(|s| s.id.generation >= hold) {
+        let mut at = later.parent();
+        // What was walked once is not again.
+        while at != EMPTY && found.insert(at) {
+            match parents.get(&at) {
+                Some(&parent) => at = parent,
+                None => break,
+            }
+        }
+    }
+    found
 }
 
 /// The positions of the chain that ends at `end`, as far down as it is listed; `None`

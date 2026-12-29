@@ -4099,6 +4099,7 @@ async fn export_actor_in(
     let reading = Reading::of_run(&keys, source_prefix, &run.apps, lanes.scratch()).await;
     let reading = &reading.map_err(|e| reading::of_the_run(&id, e))?;
     let archived = run.apps.iter().find(|a| a["app"] == of.as_str());
+    let archived = archived.with_context(|| format!("run {id} has no record of {of}"))?;
     let tmp = lanes.tempdir()?;
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),
@@ -4145,11 +4146,8 @@ async fn export_actor_in(
         return Ok(ActorExport {
             export,
             began_ms: began_ms(&id, &run.complete),
-            provisional: match archived {
-                Some(app) => standing::by_the_listing(&run.complete, app)?,
-                None => None,
-            }
-            .or_else(|| standing::provisional(&actor).map(str::to_owned)),
+            provisional: standing::by_the_listing(&run.complete, archived)?
+                .or_else(|| standing::provisional(&actor).map(str::to_owned)),
             on_witness: standing::on_witness(&actor).map(str::to_owned),
             run: id,
             encrypted,

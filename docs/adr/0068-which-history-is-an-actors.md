@@ -34,9 +34,14 @@ breaks in six other orders. Leaving the late object out after a failed proof (tr
 none), it answers which objects count, where the history ends, and how far that is proven.
 
 - *Which objects count.* The record says "head `H`, stamp `S`": hold `S` took `H` as the actor's history. An object of a
-  hold below `S` that is not on the chain to `H` is on a branch nobody built on, and is left out before anything is
-  planned, counted as left out. If the chain to `H` is not all listed, nothing is left out, and the proof of ADR 0035
-  decides as today.
+  hold below `S` that is not on the chain to `H`, and that no segment of `S` or of a later hold goes on from, over any
+  number of steps, is on a branch nobody built on. It is left out before anything is planned, counted as left out. If the
+  chain to `H` is not all listed, nothing is left out, and the proof of ADR 0035 decides as today.
+  The second condition is for what was there before the gate opened. A hold that does not go by the record can take a late
+  upload that goes on from `H`, write on it, be acknowledged, and die: the stamp stays `S`. Without that condition the
+  upload would be left out, the acknowledged write would have no parent, and no node would open the actor. It brings back
+  nothing that nobody was served: such a segment exists only because a hold that acquired after the stamp restored
+  something and wrote on it. Who goes by the record plans after leaving out, and never goes on from what was left out.
 - *Where it ends.* The planner is not changed: the segment under a snapshot is kept, as ADR 0012 says.
 - *How far it is proven.* See 2 for a hold and 5 for a reader. There is no third test, and no clock in either.
 
@@ -134,7 +139,8 @@ one case of no record, below.
 
 **6. One gate.** The planner's filter, the anchor, the stamps of 4 and the reader's test turn on together, per app:
 its upgrade floor is at this release **and** every live node of it has said that it can, as for witnesses. Until then
-all of it is the released behaviour.
+all of it is the released behaviour. To wait until each node has said so keeps every actor reachable, since a node that
+writes no head serves no record that has one; what was told does not depend on it (the model, below).
 
 **7. Every app has the recorded head.** A new app is born with it. A restored app gets it before its state is
 exposed, and a run says in its format that it needs it, so an older `backup restore` refuses the run. An older app is
@@ -149,6 +155,9 @@ copy a branch that the app left out. The upgrade page says so; tools are upgrade
 - **Only what came from the bucket, or was acknowledged as durable, is never taken back.** An event that made no
   durable write is answered while its segment is on its way, in a strict class too (pinned on nodes). What it said can
   be gone at the next restore, as ever.
+- A hold that did not go by the record can die with an upload on its way, after the stamp was written. If that lands
+  before the next hold anchors, it is taken, though it was never acknowledged. A reader that was certified meanwhile saw
+  an earlier state of the same history.
 - An object that lands after its actor was removed and created again is under the rules of ADR 0054, as before.
 - After an accepted loss the record has no head if the bucket has neither of the two that it named, or if it was written
   before the gate opened. An upload of an earlier hold that landed at any time before the next hold anchors is taken once.
@@ -193,8 +202,14 @@ On 20,000 drawn runs (holds that die with uploads under way or stop between thei
 any time, idle passes, tools, `accept-loss`, a bucket that refuses writes) nothing told was taken back, the actor always
 opened, and no tool kept another branch: 88,132 anchors for 459,541 answers, with one hold in four dying.
 
-Not in it: a real witness (only the position its resolution takes), batched uploads, encrypted apps, two nodes at once,
-and the switch of 7, which gets its own model before step 9.
+The switch of 7 and the idle pass that stamps have a model of their own over the same steps, on three nodes that each go by
+what they last read of the setting and of the gate: they are killed, start again, one of them with the setting as it was
+before, and passes stamp beside them. It found the order that the second condition of 1 is for. With that condition,
+20,000 drawn runs lost nothing that a hold told by the record, nor an acknowledged write, and each actor opened. A server
+without heads that writes over one, and a pass that proves a history before it takes the actor, are both found. A gate
+that opens before each node has switched loses nothing.
+
+Not in it: a real witness (only the position its resolution takes), batched uploads, encrypted apps, two holds at once.
 
 ## Alternatives
 
@@ -208,6 +223,6 @@ and the switch of 7, which gets its own model before step 9.
 
 ## Open
 
-- The switch of 7 has no model yet, and no test of a node that restarts in the middle of it. Nor has an idle pass that
-  stamps what it did not write.
+- The switch of 7 has no test on nodes yet, with one that restarts in the middle of it. Nor has an idle pass that stamps
+  what it did not write.
 - Whether an encrypted app's own look and this decision become one pass over the listing.

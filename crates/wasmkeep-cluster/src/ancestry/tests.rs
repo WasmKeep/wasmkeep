@@ -74,6 +74,56 @@ fn what_the_stamps_own_hold_and_later_ones_wrote_stays() {
     assert_eq!(ends(&later, Some(&recorded)), (id(5, 4), 0));
 }
 
+/// A hold that did not go by the record took the late upload, which goes on from the recorded
+/// head, wrote on it, and died: its write was acknowledged, and the stamp is of before.
+#[test]
+fn a_late_upload_that_a_later_hold_built_on_is_the_history() {
+    let listed = listing(&[], &[(1, 1, 0), (1, 2, 1), (3, 3, 1)]);
+    let says = says(known(1, 1), 2);
+    assert_eq!(ends(&listed, Some(&says)), (id(3, 3), 0));
+    // Over any number of steps, and whoever the last one is of.
+    let listed = listing(
+        &[],
+        &[(1, 1, 0), (1, 2, 1), (3, 3, 1), (3, 4, 3), (5, 5, 3)],
+    );
+    assert_eq!(ends(&listed, Some(&says)), (id(5, 5), 0));
+}
+
+/// Another late upload on the branch that was built on, which nobody went on from: left out,
+/// whether it is beside what was built on or above it.
+#[test]
+fn what_landed_late_on_a_branch_that_was_built_on_is_left_out() {
+    let says = says(known(1, 1), 3);
+    let listed = listing(
+        &[],
+        &[
+            (1, 1, 0),
+            (1, 2, 1),
+            (1, 3, 1),
+            (1, 4, 1),
+            (2, 2, 1),
+            (4, 3, 1),
+        ],
+    );
+    let decided = decide(listed, Some(&says)).unwrap();
+    assert_eq!((decided.plan.head(), decided.left_out), (id(4, 3), 3));
+    assert_eq!(
+        decided.listing,
+        listing(&[], &[(1, 1, 0), (1, 2, 1), (4, 3, 1)])
+    );
+}
+
+/// What was built on is there as a snapshot only: what went on from it still needs it.
+#[test]
+fn a_snapshot_that_a_later_hold_built_on_is_the_history() {
+    let says = says(known(1, 1), 2);
+    let listed = listing(&[(1, 1), (1, 2)], &[(3, 3, 1)]);
+    let decided = decide(listed.clone(), Some(&says)).unwrap();
+    assert_eq!((decided.plan.head(), decided.left_out), (id(3, 3), 0));
+    assert_eq!(decided.plan.snapshot, Some(id(1, 2)));
+    assert_eq!(decided.listing, listed);
+}
+
 #[test]
 fn a_late_reset_does_not_hide_a_first_snapshot() {
     // An idle expiry of an empty history: its reset (1,1) lands after hold 2's snapshot.

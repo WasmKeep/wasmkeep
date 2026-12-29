@@ -638,3 +638,116 @@ fn a_landed_anchor_is_not_taken_back() {
         Unsettled::ToolOnAnotherBranch,
     );
 }
+
+// The switch of an app while it runs, and the idle pass that stamps (`support/switched.rs`).
+
+use settled::switched::{Fault, Move, drawn_switched, run_switched};
+
+const WRITES_AND_DIES: Step = Step::Hold(Events::Write(Upload::Answered), Ending::Dies);
+const LOOK: [Move; 3] = [Move::Look(0), Move::Look(1), Move::Look(2)];
+
+fn stays(with_head: bool, moves: &[Move]) -> (settled::Outcome, settled::switched::Cost) {
+    let (o, cost) = run_switched(Setting::default(), Fault::None, with_head, moves);
+    let notes = o.notes.join("\n");
+    assert!(o.violations.is_empty(), "{:?}\n{notes}", o.violations);
+    (o, cost)
+}
+
+/// While the gate is shut, a hold takes a late upload that goes on from the recorded head,
+/// as the released server does, writes on it, is answered, and dies: the stamp stays the one
+/// from before. Then the gate opens. The upload is of a hold below the stamp and not on the
+/// chain to the head, and an acknowledged write stands on it.
+#[test]
+fn a_late_upload_that_was_built_on_before_the_gate_opened() {
+    let [a, _] = TWO_ON_THEIR_WAY;
+    let mut moves = vec![
+        Move::On(0, a),
+        Move::On(1, READ),
+        Move::On(1, Step::Land),
+        Move::On(2, WRITES_AND_DIES),
+    ];
+    moves.extend(LOOK);
+    moves.push(Move::On(0, READ));
+    stays(true, &moves);
+}
+
+/// How many of the drawn runs find something under `fault`, and what; how many histories the
+/// passes stamped, and how many copies tools kept.
+fn drawn_switches(fault: Fault) -> (std::collections::BTreeMap<Unsettled, u64>, u64, u64) {
+    let mut found = std::collections::BTreeMap::new();
+    let (mut stamped, mut copies) = (0, 0);
+    // Some are rare in a draw.
+    for seed in 0..wasmkeep_sim::seeds().max(20_000) {
+        let (setting, with_head, moves) = drawn_switched(seed);
+        let (o, cost) = run_switched(setting, fault, with_head, &moves);
+        assert!(
+            fault != Fault::None || o.violations.is_empty(),
+            "seed {seed}: {:?}\n{}\n{moves:#?}",
+            o.violations,
+            o.notes.join("\n")
+        );
+        for v in o.violations {
+            *found.entry(v).or_default() += 1;
+        }
+        stamped += cost.stamped;
+        copies += o.copies;
+    }
+    (found, stamped, copies)
+}
+
+/// Three nodes switch while they serve, are killed and start again, one of them with the
+/// setting as it was before; passes stamp beside them.
+#[test]
+fn a_switch_under_writes_keeps_what_was_told_on_every_seed() {
+    let (_, stamped, copies) = drawn_switches(Fault::None);
+    assert!(stamped > 1_000 && copies > 1_000, "{stamped} {copies}");
+}
+
+#[test]
+fn a_server_without_heads_that_writes_over_one() {
+    let (found, ..) = drawn_switches(Fault::WritesOver);
+    assert!(found.contains_key(&Unsettled::ToldAndLost), "{found:?}");
+}
+
+#[test]
+fn a_pass_that_proves_a_history_before_it_takes_the_actor() {
+    let (found, ..) = drawn_switches(Fault::ProvesBefore);
+    assert!(found.contains_key(&Unsettled::ToldAndLost), "{found:?}");
+}
+
+/// To wait until each node has said that it switched makes the actors reachable: one that did
+/// not serves no record that has a head. What was told stays without that too.
+#[test]
+fn a_gate_that_opens_before_every_node_switched_loses_nothing() {
+    let (found, ..) = drawn_switches(Fault::OpensAtOnce);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// A hold dies after a write, the next one only read and dies: provisional, and nobody calls
+/// the actor again. The pass stamps it once. The next pass reads its record and nothing more,
+/// a backup has it, and the next wake writes nothing for it.
+#[test]
+fn a_sleeping_actor_is_stamped_once() {
+    let reads_and_dies = Step::Hold(Events::Read, Ending::Dies);
+    let slept = [Move::On(0, WRITES_AND_DIES), Move::On(1, reads_and_dies)];
+    let backup = Move::On(0, Step::Reader);
+    let mut moves = LOOK.to_vec();
+    moves.extend(slept);
+    moves.push(backup);
+    let (o, _) = stays(true, &moves);
+    assert_eq!((o.copies, o.provisional_said), (0, 1));
+
+    moves.extend([Move::Prove(2), Move::Stamp(2)]);
+    let (_, once) = stays(true, &moves);
+    assert_eq!(
+        (once.gets, once.lists, once.puts, once.stamped),
+        (2, 1, 2, 1)
+    );
+    moves.extend([Move::Prove(1), Move::Stamp(1), backup, Move::On(0, READ)]);
+    let (o, twice) = stays(true, &moves);
+    assert_eq!(
+        (twice.gets, twice.lists, twice.puts, twice.stamped),
+        (3, 1, 2, 1)
+    );
+    assert_eq!((o.copies, o.anchors), (1, 0));
+}

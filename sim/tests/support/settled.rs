@@ -35,6 +35,9 @@ use wasmkeep_cluster::replication::{
 };
 use wasmkeep_sim::rng::Rng;
 
+#[path = "switched.rs"]
+pub(crate) mod switched;
+
 const STEP_MS: u64 = 1_000;
 
 /// Which server.
@@ -256,6 +259,9 @@ struct World {
     /// What tools kept.
     copies: Vec<Vec<Row>>,
     staged: Option<Vec<Row>>,
+    /// Servers of several kinds run the steps (`switched.rs`). What one that does not go by
+    /// the record read and told is not promised, nor that it opens every actor.
+    several: bool,
     out: Outcome,
 }
 
@@ -391,6 +397,27 @@ enum Restored {
 }
 
 impl World {
+    fn new(rule: Rule, setting: Setting) -> Self {
+        Self {
+            rule,
+            setting,
+            objects: BTreeMap::new(),
+            late: Vec::new(),
+            record: None,
+            opened: None,
+            failing: None,
+            told: Vec::new(),
+            writes: true,
+            now_ms: 0,
+            next_row: 0,
+            anchors_sent: 0,
+            copies: Vec::new(),
+            staged: None,
+            several: false,
+            out: Outcome::default(),
+        }
+    }
+
     fn found(&mut self, v: Violation, note: String) {
         self.out.violations.insert(v);
         self.out.notes.push(format!("{v:?}: {note}"));
@@ -443,6 +470,10 @@ impl World {
     }
 
     fn tell(&mut self, rows: &[Row], head: SegmentId) {
+        let hold = self.record.as_ref().map_or(0, |r| r.generation);
+        if self.several && !self.rule.by_record() && head.generation != hold {
+            return;
+        }
         self.told.push(rows.to_vec());
         self.out.served += 1;
         let listing = self.listing();
@@ -553,7 +584,7 @@ impl World {
         let had_record = self.record.is_some();
         let (generation, before) = self.acquire();
         let refused = |w: &mut Self, why: String| {
-            if w.late.is_empty() && w.writes {
+            if w.late.is_empty() && w.writes && (w.rule.by_record() || !w.several) {
                 w.found(Violation::NeverOpens, format!("hold {generation}: {why}"));
             }
             w.release_as_it_was(generation, &before);
@@ -997,23 +1028,7 @@ pub(crate) fn run(rule: Rule, setting: Setting, steps: &[Step]) -> Outcome {
         rule if rule.by_record() && !setting.recorded => Rule::Released,
         rule => rule,
     };
-    let mut w = World {
-        rule,
-        setting,
-        objects: BTreeMap::new(),
-        late: Vec::new(),
-        record: None,
-        opened: None,
-        failing: None,
-        told: Vec::new(),
-        writes: true,
-        now_ms: 0,
-        next_row: 0,
-        anchors_sent: 0,
-        copies: Vec::new(),
-        staged: None,
-        out: Outcome::default(),
-    };
+    let mut w = World::new(rule, setting);
     for step in steps {
         w.step(*step);
     }
