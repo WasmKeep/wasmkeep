@@ -609,5 +609,10 @@ async fn usage_counts_a_forward_once_across_three_nodes() {
         ws.send(frame.clone()).await.unwrap();
         assert_eq!(ws.next().await.unwrap().unwrap(), frame);
     }
+    // A message is counted once the socket took it, so its reader can be here first.
+    eventually("the last message is counted", async || {
+        totals()[2] >= sent + 10
+    })
+    .await;
     assert_eq!(totals(), [requests + 3, received + 15, sent + 10]);
 }
