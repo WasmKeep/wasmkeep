@@ -44,7 +44,10 @@ export interface Live {
  *
  * It also runs after each join, so twice at the start: a change just before may have been made and
  * not told, as when the actor's node died between the two. It stops when the page is signed out
- * (`onState`), until `connect()`. */
+ * (`onState`), until `connect()`.
+ *
+ * A `load` that never ends holds back every later one, after `connect()` too: give `signal` to
+ * what it waits for (`fetch(url, { signal })`), so that it ends when the page is signed out. */
 export function live(url: string, load: (signal: AbortSignal) => unknown, options: LiveOptions = {}): Live {
     const { base, spread = 250, onState, ...under } = options, clock = options.clock ?? plain, random = options.random ?? Math.random;
     let stop = new AbortController(), running = false, again: "" | "changed" | "asked" = "", failures = 0, timer: unknown;

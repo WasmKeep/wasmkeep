@@ -132,6 +132,13 @@
   each on its own. A read request could keep a write that way. The check now reads the mark as SQLite
   does, in requests and in migrations.
 
+- **A migration whose commit could not be made durable was reported as failed.** The database actor
+  answered `migration-failed` with "nothing of the request ran" and refused the same list for 30 s,
+  though the migration was applied on the node and usually became durable soon after. It now answers
+  `unknown-outcome`, which every client reads as a call whose outcome is not known, and remembers
+  nothing: the next request reads what is applied. `db::migrate` in an actor's own `on_init` says the
+  same.
+
 - **An alarm of a `peer-held` class could stay undelivered after an accepted loss.** An alarm that came due
   just as an event moved or cleared it had its old index entry removed while that event was on the witness
   alone. If owner and witness were then both lost and the loss accepted, the state that came back still had

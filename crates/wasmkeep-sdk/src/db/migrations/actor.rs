@@ -6,7 +6,7 @@ use super::{MIGRATE, Named, decode_list, digests, named};
 use crate::db::{
     IncomingRequest, Json, Limits, Method, PATTERN, PREFIX, READ, Refusal, ResponseOutparam,
     SqlError, Value, WRITE, apply, controls_transaction, decode, error_body, forbidden, http, json,
-    kind_name, now_ms, refuse, run, storage, wire,
+    kind_name, may_be_kept, now_ms, refuse, run, storage, wire,
 };
 
 /// How long a list that failed is answered from memory: not every request starts a slow
@@ -191,8 +191,18 @@ fn migrate(list: &[String]) -> (u16, String) {
     APPLIED.set(None);
     for (i, sql) in new.iter().enumerate() {
         let i = applied.len() + i;
-        if let Err(e) = apply(i, sql, now) {
-            return fail(i, &format!("{} error: {}", kind_name(e.kind), e.message));
+        match apply(i, sql, now) {
+            Ok(()) => {}
+            // Not a list that failed: nothing is remembered, and the next request reads what
+            // is applied.
+            Err(stopped) if stopped.kept => {
+                let message = may_be_kept(i, &stopped.error);
+                return (500, error_body("unknown-outcome", None, Some(i), &message));
+            }
+            Err(stopped) => {
+                let e = stopped.error;
+                return fail(i, &format!("{} error: {}", kind_name(e.kind), e.message));
+            }
         }
     }
     let count = list.len().max(applied.len());
