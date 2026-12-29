@@ -166,6 +166,18 @@ impl Settle {
         }
     }
 
+    /// Enough answers that each took `took_ms`, to requests of just now, which the bucket
+    /// dated `ahead_ms` ahead of the clock that this machine really has when it was asked.
+    #[cfg(test)]
+    pub(crate) fn dated_slowly(&self, took_ms: u64, ahead_ms: i64) {
+        let now = crate::cluster::now();
+        let date = now.wall_ms.saturating_add_signed(ahead_ms);
+        let mut dates = self.dates.lock().unwrap_or_else(|p| p.into_inner());
+        for _ in 0..15 {
+            dates.answered(now.steady_ms, now.steady_ms + took_ms, date, 1_000);
+        }
+    }
+
     /// One request ends now without an answer.
     #[cfg(test)]
     pub(crate) fn lose_one(self: &Arc<Self>) {

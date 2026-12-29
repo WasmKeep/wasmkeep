@@ -21,6 +21,27 @@ const TOOK_AT_MOST_MS: u64 = 1_000;
 /// How old a heartbeat may be to count in a comparison (ms).
 pub const LATELY_MS: u64 = 30_000;
 
+/// How far (ms) two offsets may be apart, beyond the skew the lease allows, before an
+/// operator is told: see [`told_from_ms`].
+const NOT_TOLD_MS: u64 = 500;
+
+/// From how far off on (ms) a clock is said to be off, where the lease allows `max_skew_ms`:
+/// 1,500 by default. The alert `WasmKeepClockOff` has the same number.
+///
+/// An offset is measured to about half a second, as the bucket dates its answers in whole
+/// seconds and a node asks it at much the same part of each second. So the difference of two
+/// can be a second wrong, and more where answers are slow. At the skew itself, two right
+/// clocks were said to be off. Here, two that are half a second apart are not, which a time
+/// service may leave them at.
+///
+/// It stays below twice the skew, the smallest distance between two nodes that a rule of the
+/// lease counts with. A clock is told of at the latest when it is a second further off than
+/// this, 2.5 s, or two seconds further where each answer takes close to
+/// [`TOOK_AT_MOST_MS`]. Two nodes are safe up to safety plus grace apart, 7 s.
+pub fn told_from_ms(max_skew_ms: u64) -> u64 {
+    max_skew_ms.saturating_add(NOT_TOLD_MS)
+}
+
 fn less(a: u64, b: u64) -> i64 {
     let ms = i128::from(a) - i128::from(b);
     i64::try_from(ms).unwrap_or(if ms < 0 { i64::MIN / 4 } else { i64::MAX / 4 })
@@ -177,6 +198,38 @@ mod tests {
                 assert!(ms.abs() <= 600, "{ms} after {n}");
             }
         }
+    }
+
+    /// What two nodes find that ask the bucket every two seconds, each at its own part of a
+    /// second, as an idle cluster does: right clocks, or half a second apart, are never told
+    /// of, and one 2.5 s off always is.
+    #[test]
+    fn a_clock_is_told_of_when_it_is_off_and_not_when_the_measure_is() {
+        let skew = crate::lease::LeaseConfig::default_safe().max_skew_ms();
+        let from = told_from_ms(skew);
+        assert!(from < 2 * skew, "{from}");
+        let measured = |part: u64, off: i64| {
+            let mut m = Measured::default();
+            for n in 0..ANSWERS as u64 {
+                let t = 10_000 + n * 2_000 + part;
+                m.answered(t, t + 30, date(t + 15), 1_000);
+            }
+            m.offset_ms(now(50_000, off)).unwrap()
+        };
+        let mut most = 0;
+        for a in (0..1_000).step_by(37) {
+            for b in (0..1_000).step_by(37) {
+                let found = |off| {
+                    off_by(measured(a, off), &[measured(b, 0), measured(b, 0)], skew)
+                        .unwrap()
+                        .unsigned_abs()
+                };
+                most = most.max(found(0));
+                assert!(found(500) <= from && found(-500) <= from, "{a} {b}");
+                assert!(found(2_500) > from && found(-2_500) > from, "{a} {b}");
+            }
+        }
+        assert!(most > 900, "the measure is better than it says: {most}");
     }
 
     #[test]
