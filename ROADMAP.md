@@ -14,32 +14,21 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**[0.25.0](docs/changelog/0.25.0.md)** records
-operator changes and app usage, adds 21 alerts and checks for an older copy
-of a witness disk. Node download links support ranges and `HEAD`.
-See [upgrading to 0.25](docs/deploy/upgrading-to-0.25.md).
-
-**We are preparing 0.26.0.** See the [release notes in progress](docs/changelog/unreleased.md)
-and [upgrading to 0.26](docs/deploy/upgrading-to-0.26.md).
-
-- Nodes prefer faster bucket connections ([#1153](https://github.com/WasmKeep/wasmkeep/issues/1153))
-  and start taking over actors sooner after a node dies.
-- Operators can set [limits per app](docs/deploy/several-apps.md),
-  [schedule backups](docs/deploy/backup-and-restore.md#schedule-a-backup)
-  and read one app's journal entries with [`wasmkeep logs`](docs/monitoring.md#read-one-apps-logs).
-  A witness reserves [room on a full disk](docs/protocols/witnesses.md#a-full-disk)
-  for landings and takeovers ([#1154](https://github.com/WasmKeep/wasmkeep/issues/1154)).
-- Nodes can serve [HTTPS](docs/deploy/https.md). Versioned apps can run
-  [scheduled jobs](docs/scheduled-jobs.md). A new app can start with
-  [its state and files encrypted](docs/deploy/encrypting-an-app.md#a-new-app-with-its-files).
+**[0.27.0](docs/changelog/0.27.0.md)** encrypts the files that an app already has
+([how](docs/deploy/encrypting-an-app.md#the-files-of-an-app-that-is-there-already)) and lists and deletes the dead
+letters of a queue page by page, in every SDK with a queue client. A release has 7 files instead of 50.
+Before it, **[0.26.0](docs/changelog/0.26.0.md)** brought [scheduled jobs](docs/scheduled-jobs.md),
+[limits per app](docs/deploy/several-apps.md), [HTTPS](docs/deploy/https.md),
+[scheduled backups](docs/deploy/backup-and-restore.md#schedule-a-backup),
+[`wasmkeep logs`](docs/monitoring.md#read-one-apps-logs) and a cluster page in the [inspector](docs/inspector.md).
 
 ## Next
 
 | Release | Theme | Planned work |
 | --- | --- | --- |
-| **0.27** | Files and queues | Encrypt files that an existing app already holds ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)). Dead letters of a queue page by page, in every SDK ([#480](https://github.com/WasmKeep/wasmkeep/issues/480)). Not in it: one upload for the durable writes of several callers of a busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)). It is [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md) and has a model. The code comes after the encrypted files, in 0.28 at the earliest. |
-| **0.28** | Safe to share | Reduce the effect of one app's long SQL calls on other apps. Clean up old local copies ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). |
-| **0.29** | Comfortable to run | Try a copy of an app with its own data, deploy from GitHub, manage nodes and apps on a web page and delete everything about one person. |
+| **0.28** | Recovery and backups to trust | After two crashes in a row an actor never goes back behind an answer that it gave ([#1169](https://github.com/WasmKeep/wasmkeep/issues/1169)), and backups and restores follow the same record. A count of local copies that are not in use ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). Deploys from GitHub. |
+| **0.29** | Stability, speed and measurements | No new features. The simulation runs the server's own code for ownership and uploads. The kill test also pauses a node and moves its clock. A shorter pause when a node dies, and one upload for several durable writes of a busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816), [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md)). Fewer requests at rest. Then new measurements beside `workerd`, celld and Rivet, with everything needed to repeat them. |
+| **0.30** | Comfortable to run | Drain a node or go back one deploy from the local web page, delete everything about one person, try a copy of an app with its own data, and certificates that a node orders and renews. |
 
 Then Beta and 1.0, below. The [release gates](docs/releasing.md) apply to each release commit, with the checks of a
 cluster that runs two versions. A new API, protocol or stored form belongs in a minor release. The changelog and the
@@ -87,7 +76,7 @@ not all gate the same patch:
 | Scaling patterns | Keep preview limits visible and validate improvements against the workloads in [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md) and [ADR 0049](docs/adr/0049-sharding-on-the-directory.md) | Published measurements meeting each pattern's acceptance criteria |
 | Storage efficiency | Finish and measure the remaining work in [ADR 0056](docs/adr/0056-storage-efficiency.md) | Request and object counts attributed by family, compared with the stated model and prior release |
 
-Wasmtime remains at 50.0.5 in 0.18. A later engine update needs its own
+Wasmtime remains at 50.0.5. A later engine update needs its own
 validation. WASI 0.3 remains experimental
 ([ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md)).
 

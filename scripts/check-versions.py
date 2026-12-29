@@ -12,6 +12,8 @@ Not listed: the templates of `wasmkeep new` (crates/wasmkeep-cli/templates),
 which name the SDK as `{{version}}`, filled with the CLI's own version when
 a project is written; a unit test in crates/wasmkeep-cli/src/new_cmd.rs
 keeps them free of a version of their own.
+
+ROADMAP.md must not lag behind the version either (`roadmap` below).
 """
 import ast
 import json
@@ -59,6 +61,21 @@ REGISTRY_READMES = [
     'sdks/typescript/README.md',
     'sdks/python/README.md',
 ]
+
+
+def roadmap(text, version):
+    """What ROADMAP.md says that `version` has overtaken: a release under Now older than this one, or a row of Next that
+    is out. Later is right, for the pull request before a release: `release.sh prepare` stops until that one is merged."""
+    this = tuple(map(int, version.split('.')[:2]))
+    now, _, rest = text.partition('\n## Now\n')[2].partition('\n## Next\n')
+    first = re.search(r'\*\*\[(\d+)\.(\d+)\.\d+\]', now)
+    if not first:
+        yield 'ROADMAP.md: no release (**[X.Y.Z](...)**) under Now'
+    elif tuple(map(int, first.groups())) < this:
+        yield f'ROADMAP.md: Now begins with {".".join(first.groups())}, this is {version}'
+    for row in re.findall(r'^\| \*\*(\d+)\.(\d+)\*\* \|', rest.split('\n## ')[0], re.M):
+        if tuple(map(int, row)) <= this:
+            yield f'ROADMAP.md: Next still plans {".".join(row)}, this is {version}: move it to Now'
 
 
 def load(path, kind):
@@ -136,6 +153,8 @@ if bump.exists():
                     line = text.count('\n', 0, match.start(1)) + 1
                     errors.append(f'{file}:{line}: release-pinned text names {match.group(1)}, '
                                   f'the workspace version is {expected}')
+if (root / 'ROADMAP.md').exists():
+    errors += roadmap((root / 'ROADMAP.md').read_text(), expected)
 if errors:
     print('\n'.join(errors), file=sys.stderr)
     print('Every SDK manifest carries the version in Cargo.toml: change them together.', file=sys.stderr)
