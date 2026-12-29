@@ -1612,3 +1612,23 @@ defaults) after its last lease write, so what it sent has at least 31 s to land.
 is for what has already left the process, in the machine's network stack or in a
 proxy; nothing here can call it back. Nodes of 0.18 are as they were: a snapshot of
 more than about 10 MB can still be sent after the wait.
+
+## Amendment of 2026-12-29: a request to restore an actor is of one app
+
+A request lives for 50 minutes, and named its actor only by class and name. If the app was
+deleted and created again in that time, or while the command still read the actor, the request
+was carried out in the new app: an actor of the same name was replaced by one of the app
+before. The look at the tombstone after the request is filed does not find that, since the
+tombstone is gone again by then.
+
+The command now reads the app's epoch (ADR 0030, section 2: `recreated` and `restored`) before
+it reads anything of the actor, then that no tombstone and no fence is there, and writes the
+epoch in the request. The owner compares it with the markers as they are, once before it closes
+anything and again right before it claims the request. Another epoch refuses it. While the app
+is deleted or restored, or the bucket does not answer, the request waits.
+
+An older node must not carry such a request out as if it said nothing, so it is a form of its
+own, `wasmkeep-restore 4`, which older nodes refuse. That would leave no way to restore an actor
+while a cluster is upgraded. So beside a live node that does not read it (before 0.26.1), the
+command writes `wasmkeep-restore 3` as before, and warns that the app must not be deleted and
+created again until the restore has ended.

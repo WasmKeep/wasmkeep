@@ -1505,11 +1505,16 @@ fn a_later_header_is_never_read_as_a_known_one() {
         page_size: 4096,
         checksum: 123,
         if_head: None,
+        app: None,
         hold: None,
         moment: None,
     };
+    let of_app = Request {
+        app: Some("6e340b9cffb37a98".into()),
+        ..request.clone()
+    };
     type Reads = fn(&[u8]) -> bool;
-    let cases: [(&str, Vec<u8>, Reads); 11] = [
+    let cases: [(&str, Vec<u8>, Reads); 12] = [
         (
             "wasmkeep-node-forgotten 1",
             crate::node_lease::encode_forgotten(42),
@@ -1545,6 +1550,9 @@ fn a_later_header_is_never_read_as_a_known_one() {
             |b| crate::blob_sweep::Record::decode(b).is_some(),
         ),
         ("wasmkeep-restore 3", request.encode(), |b| {
+            Request::decode(b).is_some()
+        }),
+        ("wasmkeep-restore 4", of_app.encode(), |b| {
             Request::decode(b).is_some()
         }),
         (
