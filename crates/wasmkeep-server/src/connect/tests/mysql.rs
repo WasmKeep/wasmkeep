@@ -87,6 +87,8 @@ async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
             let script = script.clone();
             tokio::spawn(async move {
                 let mut in_tx = false;
+                // A server reads no further while a statement runs.
+                let mut busy = false;
                 // The greeting: protocol 10, a version, the thread id, the
                 // nonce, the capabilities (4.1, secure connection, plugin
                 // auth), mysql_native_password.
@@ -114,6 +116,9 @@ async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
                 while let Ok(command) = my_read(&mut io).await {
                     if cut.is_some() && command.first().copied() == cut {
                         return;
+                    }
+                    if busy {
+                        continue;
                     }
                     match command.first() {
                         Some(0x03) if &command[1..] == b"SELECT CONNECTION_ID()" => {
@@ -213,6 +218,7 @@ async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
                             let _ = my_write(&mut io, 3, &[0xfe, 0, 0, 2, 0]).await;
                         }
                         // The execution: never answered.
+                        Some(0x17) => busy = true,
                         _ => {}
                     }
                 }

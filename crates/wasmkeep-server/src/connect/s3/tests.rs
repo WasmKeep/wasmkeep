@@ -1173,17 +1173,18 @@ async fn a_refusal_has_its_code_and_none_of_the_credentials() {
 async fn a_write_whose_outcome_is_not_known_says_so() {
     let half = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf";
     for (reply, write, read) in [
-        (Reply::Last(Vec::new()), BROKE, BROKE),
-        (Reply::Last(half.to_vec()), BROKE, BROKE),
-        (Reply::Last(b"HTTP/1.1 2".to_vec()), BROKE, BROKE),
+        (Reply::Last(Vec::new()), Some(BROKE), BROKE),
+        // The bucket has said that it is written: only the rest is missing.
+        (Reply::Last(half.to_vec()), None, BROKE),
+        (Reply::Last(b"HTTP/1.1 2".to_vec()), Some(BROKE), BROKE),
         (
             refused("500 Internal Server Error", "InternalError"),
-            "the bucket answered 500",
+            Some("the bucket answered 500"),
             "the bucket answered 500",
         ),
         (
             refused("503 Service Unavailable", "ServiceUnavailable"),
-            "the bucket answered 503",
+            Some("the bucket answered 503"),
             "the bucket answered 503",
         ),
     ] {
@@ -1195,7 +1196,7 @@ async fn a_write_whose_outcome_is_not_known_says_so() {
         let server = Server::with(vec![reply, again]).await;
         let mut c = server.connect().await;
         let put = c.put("a", "t".into(), "a/b", Condition::Any, call!()).await;
-        assert_eq!(put, Err(unknown(write)));
+        assert_eq!(put, write.map_or(Ok(None), |why| Err(unknown(why))));
         let mut c = server.connect().await;
         assert_eq!(c.get("a", None, call!()).await, Err(unavailable(read)));
         assert_eq!(server.asked().len(), 2, "each went out once");
