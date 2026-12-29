@@ -481,6 +481,61 @@ impl Client {
         )?;
         decode_dead(&reply).ok_or_else(bad_read_reply)
     }
+
+    /// The dead letters after the one of (`failed_at`, `id`), oldest first:
+    /// at most `limit`, and fewer when their bodies fill a call. From `0, 0`
+    /// they are all there; an empty page is the end. A queue whose class is
+    /// built with an SDK before 0.27 refuses this.
+    pub fn dead_letters_after(
+        &self,
+        failed_at: u64,
+        id: u64,
+        limit: u32,
+    ) -> Result<Vec<DeadLetter>, Error> {
+        let path = dead_page_path(failed_at, id, limit);
+        let response = wire::call_known(&self.address, "GET", path, Vec::new(), Vec::new());
+        dead_page_answered(response.map_err(Error::Call)?)
+    }
+
+    /// Deletes dead letters (at most [`MAX_BATCH`]) in one durable write; one
+    /// flag per id, `true` where it was there. A queue whose class is built
+    /// with an SDK before 0.27 refuses this.
+    pub fn delete_dead_letters(&self, ids: &[u64]) -> Result<Vec<bool>, Error> {
+        let path = format!("{PREFIX}/dead/delete");
+        let body = encode_counts(ids);
+        let response = wire::call_known(&self.address, "POST", path, Vec::new(), body);
+        dead_deleted(response.map_err(Error::Call)?, ids.len())
+    }
+}
+
+fn dead_page_path(failed_at: u64, id: u64, limit: u32) -> String {
+    format!("{PREFIX}/dead/page?failed_at={failed_at}&id={id}&limit={limit}")
+}
+
+/// An answer to what 0.27 added: 404 with this text is an older class's.
+fn since_0_27(mut r: crate::actors::Response) -> crate::actors::Response {
+    if r.status == 404 && r.body.trim_ascii() == b"not a queue operation" {
+        r.body = b"the queue's class is built with an SDK before 0.27, which cannot do this: \
+                   build it again and deploy it"
+            .to_vec();
+    }
+    r
+}
+
+fn dead_page_answered(r: crate::actors::Response) -> Result<Vec<DeadLetter>, Error> {
+    let r = since_0_27(r);
+    if r.status != 200 {
+        return Err(refused(r.status, &r.body));
+    }
+    decode_dead(&r.body).ok_or_else(bad_read_reply)
+}
+
+fn dead_deleted(r: crate::actors::Response, asked: usize) -> Result<Vec<bool>, Error> {
+    let flags = decode_counts(&answered(since_0_27(r))?).ok_or_else(bad_reply)?;
+    if flags.len() != asked || flags.iter().any(|&f| f > 1) {
+        return Err(bad_reply());
+    }
+    Ok(flags.into_iter().map(|f| f == 1).collect())
 }
 
 fn bad_read_reply() -> Error {
@@ -669,6 +724,11 @@ pub mod store {
             )?;
         }
         storage::exec(PATTERN.tables[1].ddl, &[])?;
+        // A page of dead letters begins in the middle, and `failed_at` is behind the body.
+        storage::exec(
+            "CREATE INDEX IF NOT EXISTS wasmkeep_queue_dead_order ON wasmkeep_queue_dead (failed_at, id)",
+            &[],
+        )?;
         Ok(())
     }
 
@@ -836,11 +896,14 @@ pub mod store {
     // Select the same ordered prefix twice, first without loading blobs.
     // 1 KiB covers the result and column names, 512 bytes per row covers
     // seven SQL cells and their allocations, more than the wire frame.
-    fn batch_rows(of: Of, limit: u32, now: u64) -> Result<crate::Rows, Error> {
+    // `from`: the moment for visible messages; for dead letters, those after this
+    // moment and id.
+    fn batch_rows(of: Of, limit: u32, from: (u64, u64)) -> Result<crate::Rows, Error> {
         let dead = of != Of::Visible;
         let (tail, extra, bytes) = if dead {
             (
-                "FROM wasmkeep_queue_dead ORDER BY failed_at, id LIMIT ?1",
+                "FROM wasmkeep_queue_dead WHERE (failed_at, id) > (?2, ?3) \
+                 ORDER BY failed_at, id LIMIT ?1",
                 ", failed_at, reason, length(body) AS stored",
                 " + length(CAST(reason AS BLOB))",
             )
@@ -856,9 +919,9 @@ pub mod store {
         } else {
             "body".into()
         };
-        let mut args = params![i64::from(limit.min(MAX_BATCH as u32))];
-        if !dead {
-            args.push(int(now).into());
+        let mut args = params![i64::from(limit.min(MAX_BATCH as u32)), int(from.0)];
+        if dead {
+            args.push(int(from.1).into());
         }
         let sizes = storage::query(
             &format!("SELECT length({source}){bytes} AS size {tail}"),
@@ -922,7 +985,7 @@ pub mod store {
         in_transaction(|| {
             let aside = set_aside_too_large(max, now)?;
             let buried = bury_exhausted(config, now)?;
-            let rows = batch_rows(Of::Visible, max, now)?;
+            let rows = batch_rows(Of::Visible, max, (now, 0))?;
             let mut messages = Vec::with_capacity(rows.len());
             for i in 0..rows.len() {
                 let id = uint(rows.get(i, "id"));
@@ -1028,13 +1091,44 @@ pub mod store {
     /// The oldest `limit` dead letters. Fewer when their bodies fill
     /// 16 MiB, and one that alone is larger than a call can carry whole.
     pub fn dead_letters(limit: u32) -> Result<Vec<DeadLetter>, Error> {
-        dead_batch(Of::Dead, limit)
+        dead_letters_after(0, 0, limit)
+    }
+
+    /// The dead letters after the one of (`failed_at`, `id`), oldest first, as
+    /// [`dead_letters`] gives them. An empty page is the end.
+    pub fn dead_letters_after(
+        failed_at: u64,
+        id: u64,
+        limit: u32,
+    ) -> Result<Vec<DeadLetter>, Error> {
+        dead_batch(Of::Dead, (failed_at, id), limit)
+    }
+
+    /// Deletes dead letters (at most [`MAX_BATCH`]) in one durable write; one
+    /// flag per id, `true` where it was there.
+    pub fn delete_dead_letters(ids: &[u64]) -> Result<Vec<bool>, Error> {
+        if ids.len() > MAX_BATCH {
+            let message = format!("more than {MAX_BATCH} dead letters");
+            return Err(Error::Refused(413, message));
+        }
+        in_transaction(|| {
+            let mut flags = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let sql = "DELETE FROM wasmkeep_queue_dead WHERE id = ?1";
+                flags.push(id <= i64::MAX as u64 && storage::exec(sql, &params![int(id)])? == 1);
+            }
+            let changed = flags.contains(&true);
+            Ok((flags, changed))
+        })
     }
 
     /// As [`Client::dead_letters`] gets them: a body that no call can carry
     /// is left out, and the reason says so.
-    pub(super) fn dead_letters_for_a_call(limit: u32) -> Result<Vec<DeadLetter>, Error> {
-        dead_batch(Of::DeadForACall, limit)
+    pub(super) fn dead_letters_for_a_call(
+        after: (u64, u64),
+        limit: u32,
+    ) -> Result<Vec<DeadLetter>, Error> {
+        dead_batch(Of::DeadForACall, after, limit)
     }
 
     fn reason(rows: &crate::Rows, i: usize) -> String {
@@ -1049,8 +1143,8 @@ pub mod store {
         reason.unwrap_or_default().to_owned()
     }
 
-    fn dead_batch(of: Of, limit: u32) -> Result<Vec<DeadLetter>, Error> {
-        let rows = batch_rows(of, limit, 0)?;
+    fn dead_batch(of: Of, after: (u64, u64), limit: u32) -> Result<Vec<DeadLetter>, Error> {
+        let rows = batch_rows(of, limit, after)?;
         Ok((0..rows.len())
             .map(|i| DeadLetter {
                 message: Message {
@@ -1188,7 +1282,7 @@ pub mod store {
     fn serve(config: &Config, request: &IncomingRequest) -> (u16, Vec<u8>) {
         let path = request.path_with_query().unwrap_or_default();
         let Some(rest) = path.strip_prefix(PREFIX) else {
-            return (404, b"not a queue path\n".to_vec());
+            return wire::no_route("queue", &http::method_name(&request.method()), &path);
         };
         let route = rest.split('?').next().unwrap_or_default();
         let number = |name: &str| wire::query_param(rest, name).and_then(|v| v.parse::<u64>().ok());
@@ -1227,9 +1321,30 @@ pub mod store {
             }
             (Method::Get, "/dead") => {
                 let limit = u32::try_from(number("limit").unwrap_or(100)).unwrap_or(u32::MAX);
-                dead_letters_for_a_call(limit).map(|d| encode_dead(&d))
+                dead_letters_for_a_call((0, 0), limit).map(|d| encode_dead(&d))
             }
-            _ => return (404, b"not a queue operation\n".to_vec()),
+            (Method::Get, "/dead/page") => {
+                // A place that is left out would begin again at the first page, for ever.
+                let (Some(failed_at), Some(id), Some(limit)) =
+                    (number("failed_at"), number("id"), number("limit"))
+                else {
+                    return (400, b"failed_at, id and limit are numbers\n".to_vec());
+                };
+                let limit = u32::try_from(limit).unwrap_or(u32::MAX);
+                dead_letters_for_a_call((failed_at, id), limit).map(|d| encode_dead(&d))
+            }
+            (Method::Post, "/dead/delete") => {
+                let Some(ids) = http::read_body(request, MAX_BODY)
+                    .as_deref()
+                    .and_then(decode_counts)
+                else {
+                    return (400, b"malformed delete\n".to_vec());
+                };
+                delete_dead_letters(&ids).map(|flags| {
+                    encode_counts(&flags.into_iter().map(u64::from).collect::<Vec<_>>())
+                })
+            }
+            (method, _) => return wire::no_route("queue", &http::method_name(&method), &path),
         };
         match result {
             Ok(body) => (200, body),
@@ -1239,6 +1354,8 @@ pub mod store {
     }
 }
 
+#[cfg(test)]
+mod dead_tests;
 #[cfg(test)]
 mod upgrade_tests;
 #[cfg(test)]

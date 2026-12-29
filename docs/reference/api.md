@@ -1462,7 +1462,7 @@ A JetStream stream's acknowledgement of a published message.
 | Case | |
 | --- | --- |
 | `server(string)` | The server refused the message: `Permissions Violation for Publish to "orders"`. |
-| `no-responders` | A bare `503` usually means no subscriber or stream. Retry only if your services never send that status themselves, even with just `Nats-Subject`. |
+| `no-responders` | The no-responders status. Retry only if your services never send a bare 503 themselves. |
 | `jetstream(jetstream-error)` | The stream refused the message, and did not keep it. |
 | `connect(connect-error)` |  |
 
@@ -1740,6 +1740,8 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `queue::Client::settle` | `queue.Client.settle` | `queue.Client.settle` | `queue.Client.Settle` | `wk_queue_settle` | `wk.queue.Client.settle` |
 | `queue::Client::stats` | `queue.Client.stats` | `queue.Client.stats` | `queue.Client.Stats` | `wk_queue_get_stats` | `wk.queue.Client.stats` |
 | `queue::Client::dead_letters` | `queue.Client.deadLetters` | `queue.Client.dead_letters` | `queue.Client.DeadLetters` | `wk_queue_get_dead_letters` | `wk.queue.Client.deadLetters` |
+| `queue::Client::dead_letters_after` | `queue.Client.deadLettersAfter` | `queue.Client.dead_letters_after` | `queue.Client.DeadLettersAfter` | `wk_queue_get_dead_letters_after` | `wk.queue.Client.deadLettersAfter` |
+| `queue::Client::delete_dead_letters` | `queue.Client.deleteDeadLetters` | `queue.Client.delete_dead_letters` | `queue.Client.DeleteDeadLetters` | `wk_queue_delete_dead_letters` | `wk.queue.Client.deleteDeadLetters` |
 | `queue::is_delivery` | `queue.isDelivery` | `queue.is_delivery` | `queue.IsDelivery` | `wk_queue_is_delivery` | `wk.queue.isDelivery` |
 | `queue::handle_delivery` | `queue.handleDelivery` | `queue.handle_delivery` | `queue.HandleDelivery` | `wk_queue_handle_delivery` | `wk.queue.handleDelivery` |
 

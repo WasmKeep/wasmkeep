@@ -1395,7 +1395,8 @@ pub mod store {
     fn serve(config: &Config, request: &IncomingRequest) -> Result<(u16, Vec<u8>), SqlError> {
         let path = request.path_with_query().unwrap_or_default();
         let Some(rest) = path.strip_prefix(PREFIX) else {
-            return Ok((404, b"not a workflow path\n".to_vec()));
+            let method = http::method_name(&request.method());
+            return Ok(wire::no_route("workflow", &method, &path));
         };
         let route = rest.split('?').next().unwrap_or_default();
         let now = now_ms();
@@ -1476,11 +1477,13 @@ pub mod store {
                     (200, encode_status(&status(&instance)?))
                 }
             },
-            _ => (404, b"not a workflow path\n".to_vec()),
+            (method, _) => wire::no_route("workflow", &http::method_name(&method), &path),
         })
     }
 }
 
+#[cfg(test)]
+mod wire_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

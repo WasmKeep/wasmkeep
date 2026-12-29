@@ -128,3 +128,26 @@ test("a consumer reads a delivery of every release, and answers it", () => {
   assert.equal(r.status, 200);
   assert.equal(hex(r.body), answer);
 });
+
+test("what 0.27 adds: a page of dead letters and their deletion", () => {
+  if (!("deadLettersAfter" in q)) return; // This file runs on older releases too.
+  const added = readFileSync("../../conformance/patterns/helpers-0.27.0.txt", "utf8").split("\n").filter(l => l.includes("|queue.")).map(l => l.split("|"));
+  const calls: Record<string, () => string> = {
+    "queue.dead-page": () => q.deadLettersAfter(9, 2, 100).map(d => `${message(d.message)} ${d.failedAt} ${d.reason}`).join(" "),
+    "queue.dead-delete": () => q.deleteDeadLetters([2, 9, 4]).map(Number).join(" "),
+  };
+  for (const [kind, name, ...v] of added) {
+    let seen = "";
+    install((_address, r) => {
+      seen = `${r.method} ${r.path}|${r.headers.join()}|${hex(r.body)}`;
+      return kind === "request" ? { status: 503, headers: [], body: new Uint8Array() } : { status: Number(v[0]), headers: [], body: bytes(v[1]) };
+    });
+    if (kind === "answer") assert.equal(calls[name](), v[2]);
+    else assert.throws(calls[name], (e: unknown) => {
+      if (kind === "error") assert.deepEqual([(e as queue.QueueError).kind, (e as Error).message], [v[2], v[3]]);
+      return e instanceof queue.QueueError;
+    });
+    if (kind === "request") assert.equal(seen, v.join("|"));
+  }
+  assert.equal(added.length, 15);
+});

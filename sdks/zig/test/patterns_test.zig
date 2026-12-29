@@ -8,6 +8,7 @@ const wk = @import("wasmkeep");
 extern var fake_calls: c_int;
 extern var fake_address: [256]u8;
 extern var fake_body: [512]u8;
+extern var fake_path: [64]u8;
 extern var fake_status: u16;
 extern var fake_content: ?[*:0]const u8;
 extern var fake_sent: [*:0]const u8;
@@ -282,6 +283,38 @@ test "queue and KV writes with uncertain outcomes" {
 }
 
 extern var fake_answer: [*:0]const u8;
+
+test "a page of dead letters and their deletion" {
+    const q = wk.queue.Client.init("queue/jobs");
+    fake_status = 200;
+    defer fake_status = 404;
+    const page = "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x00\x00\x00\x00\x00\x00\x00\x04" ++ "\x00\x00\x00\x00\x00\x00\x00\x03" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x05" ++ "\x00\x00\x00\x04fail" ++ "\x00\x00\x00\x00\x00\x00\x00\x09" ++ "\x00\x00\x00\x03why";
+    fake_answer = page;
+    fake_length = page.len;
+    defer fake_answer = "";
+    defer fake_length = 0;
+    var dead = try q.deadLettersAfter(9, 2, 100);
+    defer dead.deinit();
+    try std.testing.expectEqualStrings("/wasmkeep-queue/v1/dead/page?failed_at=9&id=2&limit=100", std.mem.sliceTo(&fake_path, 0));
+    try std.testing.expectEqual(@as(usize, 1), dead.len());
+    try std.testing.expectEqual(@as(u64, 4), dead.at(0).message.id);
+    try std.testing.expectEqualStrings("why", dead.at(0).reason);
+
+    const flags = "\x00\x00\x00\x00\x00\x00\x00\x02" ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\x00\x00\x00\x00\x00\x00\x00\x00";
+    fake_answer = flags;
+    fake_length = flags.len;
+    const deleted = try q.deleteDeadLetters(std.testing.allocator, &.{ 4, 9 });
+    defer std.testing.allocator.free(deleted);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, deleted);
+    try std.testing.expectEqualStrings("/wasmkeep-queue/v1/dead/delete", std.mem.sliceTo(&fake_path, 0));
+
+    fake_status = 404;
+    fake_answer = "not a queue operation\n";
+    fake_length = 0;
+    try std.testing.expectError(error.Refused, q.deadLettersAfter(0, 0, 1));
+    try std.testing.expect(std.mem.indexOf(u8, wk.queue.lastError(), "an SDK before 0.27") != null);
+}
 
 test "queue and KV clients ask the shard after a TTL write" {
     defer fake_status = 404;

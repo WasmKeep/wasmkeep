@@ -342,7 +342,7 @@ fn a_message_too_large_for_a_call_is_set_aside_and_costs_no_attempt() {
         // A caller is told, and gets the others in the same answer.
         storage::NOW.set(1100);
         assert!(store::lease(&c, 1, 100).unwrap().is_empty());
-        let said = store::dead_letters_for_a_call(9).unwrap();
+        let said = store::dead_letters_for_a_call((0, 0), 9).unwrap();
         assert!(encode_dead(&said).len() < 1024);
         assert_eq!(
             said.iter().map(|d| d.message.id).collect::<Vec<_>>(),

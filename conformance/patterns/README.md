@@ -82,3 +82,4 @@ files marked "nodes only" are theirs.
 SDK since 0.15 did. The same promise holds: `v1` stands for these bytes ([ADR 0066](../../docs/adr/0066-what-two-sdk-releases-share.md)).
 One difference to the rules above: some SDK, and mostly each of them, refuses bytes after the fields it knows, so nothing is ever added
 to a message. The status of a workflow is the exception: every SDK ignores what follows its positions. It refuses a state that it does not know.
+[`helpers-0.27.0.txt`](helpers-0.27.0.txt) has what 0.27 added: two paths of the queue, and what a class answers to a path that it does not know.

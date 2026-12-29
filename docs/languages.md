@@ -710,10 +710,18 @@ the old, then the new again. So a release that changes them follows one of two w
   would have to keep up. The init changes the tables and the row in `wasmkeep_schema` in one transaction, and writes the row over an older one.
   Older SDKs then refuse the actor's pattern, so **going back means restoring a backup**: the page on upgrading says so.
 
+Outside this check are the indexes, which SQLite keeps right whoever writes, and two tables of a big room: `wasmkeep_pusher_idle`, where a
+pusher begins after a cold start, and `wasmkeep_room_confirm`, a setting that each init writes again. A wrong or missing row there
+costs a round of catching up, never a message ([why](adr/0066-what-two-sdk-releases-share.md#5-what-no-form-lists)).
+
+**Classes and callers built with different releases.** The paths between them (`wasmkeep-queue/v1`, ...) keep their bytes, so any two releases since 0.15 work
+together, in either order. What a release adds has a path of its own. A class that is older than its caller refuses it with a message that names the class to build again, and does nothing.
+
 **A class's pattern data does not move between SDK languages.** A workflow's step results are
 stored as the code encodes them (a `Stored` value in Rust, JSON in
-TypeScript), which no column type tells apart: keep a workflow class in
-one language. A sharded map, a directory, an aggregation tree and a big room are the exception: the Rust classes take over what
+TypeScript), which no column type tells apart. From 0.27 an instance has a mark that says whose they are, and a class in the other
+language refuses it with a message that says so. Give the new class another name, and let the old one finish its instances. One that an SDK
+before 0.27 started has no mark: keep its class in its language until it has ended. A sharded map, a directory, an aggregation tree and a big room are the exception: the Rust classes take over what
 the TypeScript ones wrote ([map](kv-and-queues.md#from-the-typescript-classes-to-the-components),
 [tree](designing-for-hot-actors.md#add-into-an-aggregation-tree),
 [room](designing-for-hot-actors.md#from-typescripts-own-classes)). Not back: TypeScript's pusher refuses

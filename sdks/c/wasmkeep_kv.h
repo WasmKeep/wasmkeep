@@ -336,6 +336,19 @@ bool wk_queue_get_stats(const wk_queue *q, wk_queue_stats *out, wk_queue_error *
 bool wk_queue_get_dead_letters(const wk_queue *q, uint32_t limit, wk_queue_dead_letters *out,
                                wk_queue_error *err);
 
+/* The dead letters after the one of (`failed_at`, `id`), oldest first: at
+ * most `limit`, and fewer when their bodies fill a call. From 0, 0 they are
+ * all there; an empty page is the end. A queue whose class is built with an
+ * SDK before 0.27 refuses this. Free *out. */
+bool wk_queue_get_dead_letters_after(const wk_queue *q, uint64_t failed_at, uint64_t id, uint32_t limit,
+                                     wk_queue_dead_letters *out, wk_queue_error *err);
+/* Deletes `count` dead letters (at most WK_QUEUE_MAX_BATCH) in one durable
+ * write; deleted (may be NULL, else room for `count`) gets one flag per id,
+ * true where it was there. A queue whose class is built with an SDK before
+ * 0.27 refuses this. */
+bool wk_queue_delete_dead_letters(const wk_queue *q, const uint64_t *ids, size_t count, bool *deleted,
+                                  wk_queue_error *err);
+
 /* Whether `req` is a push delivery from a queue (answer it with
  * wk_queue_handle_delivery). */
 bool wk_queue_is_delivery(const wk_request *req);

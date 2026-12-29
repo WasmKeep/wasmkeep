@@ -439,6 +439,12 @@ static bool queue_call(const wk_queue *q, const char *method, const char *path, 
       bool rejected = strcmp(method, "GET") == 0 || wk_write_rejected(r->status);
       queue_fail(err, rejected ? WK_QUEUE_REFUSED : WK_QUEUE_CALL, r->status);
       refusal(err->message, sizeof err->message, "queue", r->status, r->body);
+      /* What 0.27 added is under /dead/: this is an older class's answer to it. */
+      if (r->status == 404 && strncmp(path, QUEUE_PREFIX "/dead/", sizeof QUEUE_PREFIX "/dead/" - 1) == 0 &&
+          strcmp(err->message, "queue answered 404: not a queue operation") == 0)
+        snprintf(err->message, sizeof err->message, "%s",
+                 "queue answered 404: the queue's class is built with an SDK before 0.27, which cannot do this: "
+                 "build it again and deploy it");
     }
     wk_call_response_free(r);
     return false;
@@ -569,6 +575,41 @@ bool wk_queue_get_dead_letters(const wk_queue *q, uint32_t limit, wk_queue_dead_
   ok = wk_queue_decode_dead(r.body.ptr, r.body.len, out);
   wk_call_response_free(&r);
   if (!ok) queue_bad_reply(err);
+  return ok;
+}
+
+bool wk_queue_get_dead_letters_after(const wk_queue *q, uint64_t failed_at, uint64_t id, uint32_t limit,
+                                     wk_queue_dead_letters *out, wk_queue_error *err) {
+  out->items = NULL;
+  out->count = 0;
+  char *path = format(QUEUE_PREFIX "/dead/page?failed_at=%" PRIu64 "&id=%" PRIu64 "&limit=%" PRIu32, failed_at, id,
+                      limit);
+  wk_call_response r;
+  bool ok = queue_call(q, "GET", path, NULL, 0, NULL, 0, &r, err);
+  free(path);
+  if (!ok) return false;
+  ok = wk_queue_decode_dead(r.body.ptr, r.body.len, out);
+  wk_call_response_free(&r);
+  if (!ok) queue_bad_reply(err);
+  return ok;
+}
+
+bool wk_queue_delete_dead_letters(const wk_queue *q, const uint64_t *ids, size_t count, bool *deleted,
+                                  wk_queue_error *err) {
+  wk_writer w = {0};
+  wk_queue_encode_counts(&w, ids, count);
+  wk_call_response r;
+  bool ok = queue_call(q, "POST", QUEUE_PREFIX "/dead/delete", NULL, 0, w.ptr, w.len, &r, err);
+  free(w.ptr);
+  if (!ok) return false;
+  uint64_t *flags = NULL;
+  size_t n = 0;
+  ok = wk_queue_decode_counts(r.body.ptr, r.body.len, &flags, &n) && n == count;
+  wk_call_response_free(&r);
+  for (size_t i = 0; ok && i < n; i++) ok = flags[i] <= 1;
+  for (size_t i = 0; ok && deleted && i < n; i++) deleted[i] = flags[i] == 1;
+  free(flags);
+  if (!ok) queue_bad_mutation(err);
   return ok;
 }
 

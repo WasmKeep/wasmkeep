@@ -18,4 +18,24 @@ fn run() -> Unit raise {
     e.value.length() == (16 << 20) - 16 && e.value[e.value.length() - 1] == b'z' else {
     fail("legacy value")
   }
+  // helpers-0.27.0.txt, as the fake host answers it (sdks/test/delayed-kv.mjs).
+  let jobs = @wasmkeep.QueueClient::new("queue/jobs")
+  let ids : Array[UInt64] = [2, 9, 4]
+  guard jobs.dead_letters_after(9, 2) is [d] && d.message.id == 4 && d.failed_at == 9 && d.reason == "attempts exhausted" else {
+    fail("page")
+  }
+  older(fn() { jobs.dead_letters_after(9, 2) |> ignore })
+  guard jobs.delete_dead_letters(ids) == [true, false, true] else { fail("delete") }
+  older(fn() { jobs.delete_dead_letters(ids) |> ignore })
+}
+
+///|
+fn older(call : () -> Unit raise @wasmkeep.ClientError) -> Unit raise {
+  let old = "queue answered 404: the queue's class is built with an SDK before 0.27, which cannot do this: build it again and deploy it"
+  try call() catch {
+    Refused(404, said) if said == old => return
+    _ => fail("another error")
+  } noraise {
+    _ => fail("no error")
+  }
 }

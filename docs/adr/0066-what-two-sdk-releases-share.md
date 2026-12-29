@@ -1,6 +1,6 @@
 # 0066. What two SDK releases share
 
-- Status: proposed for 0.27, 2026-12-29. The rules for tables hold from 0.26; what each part has already is said there.
+- Status: accepted, 2026-12-29. The rules for tables hold from 0.26, the rest from 0.27.
 - Amends [ADR 0015](0015-kv-and-queues-as-sdk-patterns.md), [ADR 0019](0019-workflows-as-an-sdk-pattern.md)
 
 ## Context
@@ -45,9 +45,10 @@ column added by `ALTER TABLE` needs a test that runs the older statements on the
 A row in `wasmkeep_schema` says whose values an instance has: the pattern `workflow.values.rust` or `workflow.values.typescript`,
 version 1. The workflow's `init`:
 
-- **refuses** when the row of the other language is there: *"this instance's values were written by the TypeScript SDK, and this class is built
-  with the Rust one. Let the instances finish on the old class, or give the new class another name"*;
-- **writes its own row** when no instance is stored yet (`wasmkeep_wf` is empty), before one can be;
+- **refuses**, and changes nothing, when an instance is stored and the row is another SDK's, or a later version of its own: *"this workflow
+  instance's values were written by the SDK for typescript, and this class is built with the one for rust, which cannot read them: let the class
+  before it finish its instances, and give this one another name"*;
+- **writes its own row** when no instance is stored (`wasmkeep_wf` is empty), before one can be, whatever row was there;
 - **leaves an instance without a row alone.** Nothing says who wrote it. To claim it would turn a class that was moved together with this
   release away from its own old values. Such instances end by themselves, with their retention.
 
@@ -70,10 +71,14 @@ the queue and workflows, as they are for the [other patterns](../../conformance/
   answers it with an error and does nothing. One answer may grow: every SDK ignores what follows the positions in a workflow's status, so a later one can
   say more there, if a client can do without it. For each of the others there is an SDK that refuses more bytes than it knows. A new *state* cannot come that way: a client refuses one that it does not know.
 - **A change of what is there gets `v2`** beside `v1`, and classes serve `v1` for as long as an SDK that speaks it can be in an app.
-- **From 0.27 a class answers a path under its own prefix that it does not know with `501`**, and the text *"this queue is built with the SDK 0.27.0 and
-  does not know wasmkeep-queue/v1/x: build its class with the SDK of its caller, or a later one"*. `404` stays for keys and instances. The same for the store and for workflows.
-- **A client that calls a path added after 0.26 takes `404` and `501` for "too old"**, never for an answer about the data. It says *"the class of queue/jobs is
-  built with an SDK before 0.27, which cannot do this: build and deploy it again"*, as an error that says that nothing was done.
+- **From 0.27 a class answers a path under its own prefix that it does not know with `501`**, and the text *"this queue is built with an SDK that does
+  not know POST wasmkeep-queue/v1/x: build its class again with the SDK of its caller, or a later one"*. `404` stays for keys and instances. The same for
+  the store and for workflows. Every client takes `501` for a refusal: nothing was done.
+- **A client that calls a path added after 0.26 knows the `404` of an older class by its text**, and says *"the queue's class is built with an SDK before 0.27,
+  which cannot do this: build it again and deploy it"*, as a refusal.
+
+One answer was added to a path in 0.26, by an older rule: a value of the store too large for one answer with its frame gets a `206` and is
+read in a second call. Before, that read failed on both sides, and an older client refuses the `206`: nobody misreads it.
 
 No SDK that is out has to change: what it calls, every class answers.
 
@@ -86,11 +91,12 @@ Two new paths, by the rule above. `GET dead` stays as it is.
 
 | Path | Request | Answer |
 | --- | --- | --- |
-| `GET wasmkeep-queue/v1/dead/page?limit=N&failed_at=T&id=I` | The place of the last one that the caller has; without both, from the start | The bytes of `GET dead`: those after it, in the order (`failed_at`, `id`), as many as fit. None: that was the end |
+| `GET wasmkeep-queue/v1/dead/page?failed_at=T&id=I&limit=N` | The place of the last one that the caller has; `0` and `0` to begin. All three are needed: without a place, a loop would never end | The bytes of `GET dead`: those after it, in the order (`failed_at`, `id`), as many as fit. None: that was the end |
 | `POST wasmkeep-queue/v1/dead/delete` | The ids, at most 1,000, framed as counts | For each id, 1 if it was there. In one durable write |
 
 The page has at least one letter if there is one, and a body that no call can carry is left out with its reason, as in 0.26. A dead letter that comes while
-somebody pages has a later `failed_at`, unless a clock was set back; so it is found at the end.
+somebody pages has a later `failed_at`, unless a clock was set back; so it is found at the end. A new index, `wasmkeep_queue_dead_order`, begins a page in
+the middle without reading the bodies before it; an older SDK keeps it right without knowing it.
 
 | | Rust | TypeScript | Go | Python | C | Zig | D | MoonBit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -122,6 +128,8 @@ These are outside the check, and stay so:
 
 ## Tests
 
-- Built: `queue::upgrade_tests`, `queue::wire_tests`, `schema::tests::release_tests`; `schema.test.ts`, `helpers-wire.test.ts` (the clients of all three).
-- To build with parts 2 to 4: the Rust tests of the store's and the workflows' bytes; shared vectors for the mark (rows, whose SDK, opens or refuses, what is written), for the unknown path of each class, and for the two
-  new paths with each client's error on a class of 0.25; the release files read by the other languages' tests.
+- Built: `queue::upgrade_tests`, `queue::wire_tests`, `schema::tests::release_tests`; `schema.test.ts`, `helpers-wire.test.ts` (the clients of all three),
+  `kv::wire_tests`, `workflow::wire_tests`.
+- `workflow-values.json` (`values_tests`, `schema.test.ts`): who opens which instance, and what is written.
+- `helpers-0.27.0.txt`: the unknown path of each class, the two new paths, and each client's error on a class of 0.25. Read by the tests of Rust, TypeScript, Go,
+  Python, C, D and MoonBit; Zig's client is C's. `dead_letters_are_paged_and_deleted` runs both on a node.

@@ -227,6 +227,27 @@ pub const Client = struct {
         if (!c.wk_queue_get_dead_letters(&self.raw, limit, &out.raw, &last)) return failed();
         return out;
     }
+
+    /// The dead letters after the one of (`failed_at`, `id`), oldest
+    /// first: at most `limit`, and fewer when their bodies fill a call.
+    /// From `0, 0` they are all there; an empty page is the end. A queue
+    /// whose class is built with an SDK before 0.27 refuses this.
+    pub fn deadLettersAfter(self: *const Client, failed_at: u64, id: u64, limit: u32) Error!DeadLetters {
+        var out: DeadLetters = .{ .raw = .{} };
+        if (!c.wk_queue_get_dead_letters_after(&self.raw, failed_at, id, limit, &out.raw, &last)) return failed();
+        return out;
+    }
+
+    /// Deletes dead letters (at most `max_batch`) in one durable write;
+    /// one flag per id (free them with `allocator`), true where it was
+    /// there. A queue whose class is built with an SDK before 0.27
+    /// refuses this.
+    pub fn deleteDeadLetters(self: *const Client, allocator: std.mem.Allocator, ids: []const u64) (Error || std.mem.Allocator.Error)![]bool {
+        const flags = try allocator.alloc(bool, ids.len);
+        errdefer allocator.free(flags);
+        if (!c.wk_queue_delete_dead_letters(&self.raw, ids.ptr, ids.len, flags.ptr, &last)) return failed();
+        return flags;
+    }
 };
 
 /// Whether `req` is a push delivery from a queue (answer it with

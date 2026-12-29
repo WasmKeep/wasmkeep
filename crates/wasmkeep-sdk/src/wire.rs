@@ -159,9 +159,31 @@ pub(crate) fn outcome_unknown(headers: &[(String, String)]) -> bool {
 
 /// Queue and KV mutation rejections before execution, after `known`
 /// filtered host failures of unknown outcome. Unmarked 503 means busy
-/// or held. In particular, a storage error (500) can follow a commit.
+/// or held, 501 a class that does not know the operation ([`no_route`]).
+/// In particular, a storage error (500) can follow a commit.
 pub(crate) fn rejected(status: u16) -> bool {
-    matches!(status, 400 | 403 | 404 | 405 | 413 | 503)
+    matches!(status, 400 | 403 | 404 | 405 | 413 | 501 | 503)
+}
+
+/// What a class answers to a request that it has no route for. Under its own
+/// prefix (`/wasmkeep-queue/`, in any version) it comes from a caller with a
+/// later SDK: 501, and never 404, which says something of a key or an instance
+/// (docs/adr/0066).
+pub(crate) fn no_route(what: &str, method: &str, path: &str) -> (u16, Vec<u8>) {
+    let name = if what == "key-value store" {
+        "kv"
+    } else {
+        what
+    };
+    let path = path.split('?').next().unwrap_or_default();
+    if !path.starts_with(&format!("/wasmkeep-{name}/")) {
+        return (404, format!("not a {name} path\n").into_bytes());
+    }
+    let text = format!(
+        "this {what} is built with an SDK that does not know {method} {path}: \
+         build its class again with the SDK of its caller, or a later one\n"
+    );
+    (501, text.into_bytes())
 }
 
 /// An answer of unknown outcome as what it is to a client: a call that

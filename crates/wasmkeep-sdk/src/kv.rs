@@ -1501,7 +1501,8 @@ pub mod shard {
     fn serve(request: &IncomingRequest) -> (u16, Vec<u8>) {
         let path = request.path_with_query().unwrap_or_default();
         let Some(rest) = path.strip_prefix(PREFIX) else {
-            return (404, b"not a kv path\n".to_vec());
+            let method = http::method_name(&request.method());
+            return wire::no_route("key-value store", &method, &path);
         };
         let headers = wire::request_headers(request);
         let method = request.method();
@@ -1543,7 +1544,7 @@ pub mod shard {
                 }),
                 _ => Ok((405, b"use GET, PUT or DELETE\n".to_vec())),
             }
-        } else if rest.starts_with("/list") && matches!(method, Method::Get) {
+        } else if rest.split('?').next() == Some("/list") && matches!(method, Method::Get) {
             let prefix = wire::query_param(rest, "prefix").map_or(Some(Vec::new()), wire::unhex);
             let after = wire::query_param(rest, "after").map(wire::unhex);
             let limit = wire::query_param(rest, "limit")
@@ -1556,7 +1557,8 @@ pub mod shard {
             }
             .map(|keys| (200, encode_keys(&keys)))
         } else {
-            Ok((404, b"not a kv path\n".to_vec()))
+            let method = http::method_name(&method);
+            return wire::no_route("key-value store", &method, &path);
         };
         match result {
             Ok(r) => r,
@@ -1578,6 +1580,8 @@ pub use on_map::{KvStore, MAX_MAPPED_VALUE, MappedShard, mapped};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wire_tests;
 
 #[cfg(test)]
 pub(crate) mod test_store;

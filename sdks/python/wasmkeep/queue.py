@@ -47,6 +47,7 @@ from .wire import (
     decode_dead,
     decode_messages,
     encode_bodies,
+    encode_counts,
     encode_settlements,
     header,
     lossy,
@@ -107,6 +108,12 @@ def _bad_mutation() -> QueueError:
     return QueueError("call", str(_bad_reply()), 200)
 
 
+_BEFORE_027 = (
+    "the queue's class is built with an SDK before 0.27, which cannot do this: "
+    "build it again and deploy it"
+)
+
+
 class Client:
     """Reaches one queue actor."""
 
@@ -120,8 +127,12 @@ class Client:
         except CallFailed as e:
             raise QueueError("call", str(e)) from None
         if status != 200:
-            error = QueueError("refused", lossy(reply), status)
-            if method == "GET" or status in (400, 403, 404, 405, 413, 503):
+            detail = lossy(reply)
+            # What 0.27 added is under /dead/: this is an older class's answer to it.
+            if status == 404 and path.startswith(f"{_PREFIX}/dead/") and detail == "not a queue operation":
+                detail = _BEFORE_027
+            error = QueueError("refused", detail, status)
+            if method == "GET" or status in (400, 403, 404, 405, 413, 501, 503):
                 raise error
             raise QueueError("call", str(error), status)
         return reply
@@ -194,6 +205,30 @@ class Client:
         if items is None:
             raise _bad_reply()
         return items
+
+    def dead_letters_after(self, failed_at: int, id: int, limit: int) -> List[DeadLetter]:  # noqa: A002 - Rust's name
+        """The dead letters after the one of (`failed_at`, `id`), oldest first:
+        at most `limit`, and fewer when their bodies fill a call. From `0, 0`
+        they are all there; an empty page is the end. A queue whose class is
+        built with an SDK before 0.27 refuses this."""
+        path = (
+            f"{_PREFIX}/dead/page?failed_at={check_u64(failed_at, 'failed_at')}"
+            f"&id={check_u64(id, 'id')}&limit={check_u32(limit, 'limit')}"
+        )
+        items = decode_dead(self._call("GET", path, {}, b""))
+        if items is None:
+            raise _bad_reply()
+        return items
+
+    def delete_dead_letters(self, ids: Sequence[int]) -> List[bool]:
+        """Deletes dead letters (at most `MAX_BATCH`) in one durable write; one
+        flag per id, True where it was there. A queue whose class is built with
+        an SDK before 0.27 refuses this."""
+        payload = encode_counts([check_u64(i, "id") for i in ids])
+        flags = decode_counts(self._call("POST", f"{_PREFIX}/dead/delete", {}, payload))
+        if flags is None or len(flags) != len(ids) or any(f > 1 for f in flags):
+            raise _bad_mutation()
+        return [f == 1 for f in flags]
 
 
 def is_delivery(req) -> bool:

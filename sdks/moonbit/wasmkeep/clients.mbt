@@ -174,7 +174,7 @@ fn key_bytes(key : String) -> Bytes raise ClientError {
 
 ///|
 fn refused(who : String, status : Int, body : Bytes, mutation~ : Bool = false) -> ClientError {
-  if mutation && ![400, 403, 404, 405, 413, 503].contains(status) {
+  if mutation && ![400, 403, 404, 405, 413, 501, 503].contains(status) {
     return CallFailed("\{who} answered \{status}: \{@wire.lossy(body)}")
   }
   Refused(status, "\{who} answered \{status}: \{@wire.lossy(body)}")
@@ -394,7 +394,9 @@ fn QueueClient::exchange(
 ) -> Bytes raise ClientError {
   let (status, reply) = call_actor(self.address, verb, path, headers, body)
   if status != 200 {
-    raise refused("queue", status, reply, mutation=verb == "POST")
+    // What 0.27 added is under /dead/: this is an older class's answer to it.
+    let old = status == 404 && path.has_prefix("\{queue_prefix}/dead/") && @wire.lossy(reply) == "not a queue operation"
+    raise refused("queue", status, if old { @utf8.encode(before_0_27) } else { reply }, mutation=verb == "POST")
   }
   reply
 }
@@ -497,6 +499,36 @@ pub fn QueueClient::dead_letters(self : QueueClient, limit~ : Int = 100) -> Arra
   let reply = self.exchange("GET", "\{queue_prefix}/dead?limit=\{limit}", [], b"")
   guard @wire.decode_dead(reply) is Some(dead) else { raise bad_reply("queue") }
   dead
+}
+
+///|
+let before_0_27 = "the queue's class is built with an SDK before 0.27, which cannot do this: build it again and deploy it"
+
+///|
+/// The dead letters after the one of (`failed_at`, `id`), oldest first: at
+/// most `limit`, and fewer when their bodies fill a call. From `0, 0` they
+/// are all there; an empty page is the end. A queue whose class is built with
+/// an SDK before 0.27 refuses this.
+pub fn QueueClient::dead_letters_after(
+  self : QueueClient,
+  failed_at : UInt64,
+  id : UInt64,
+  limit~ : Int = 100,
+) -> Array[DeadLetter] raise ClientError {
+  let limit = if limit < 0 { 0 } else { limit }
+  let reply = self.exchange("GET", "\{queue_prefix}/dead/page?failed_at=\{failed_at}&id=\{id}&limit=\{limit}", [], b"")
+  guard @wire.decode_dead(reply) is Some(dead) else { raise bad_reply("queue") }
+  dead
+}
+
+///|
+/// Deletes dead letters (at most 1000) in one durable write; one flag per id,
+/// true where it was there. A queue whose class is built with an SDK before
+/// 0.27 refuses this.
+pub fn QueueClient::delete_dead_letters(self : QueueClient, ids : Array[UInt64]) -> Array[Bool] raise ClientError {
+  let reply = self.exchange("POST", "\{queue_prefix}/dead/delete", [], @wire.encode_counts(ids))
+  guard @wire.decode_counts(reply) is Some(counts) && counts.length() == ids.length() && counts.all(fn(n) { n <= 1 }) else { raise bad_reply("queue", mutation=true) }
+  counts.map(fn(n) { n == 1 })
 }
 
 ///|

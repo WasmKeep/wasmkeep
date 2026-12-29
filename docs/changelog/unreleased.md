@@ -6,6 +6,9 @@
 
 ### Added
 
+- [Dead letters page by page](../kv-and-queues.md#queues), from any place, and their deletion, in every SDK
+  with a queue client (#480). The queue's class needs the new SDK too; an older one refuses the calls, and the error says so.
+
 - [Schedule a backup](../deploy/backup-and-restore.md#schedule-a-backup)
   daily or every few hours. The timer checks the full copy in the archive
   and reports how old the last verified one is, from when its copy began. Retention is optional.
@@ -55,6 +58,12 @@
   [How, and what it costs](../deploy/encrypting-an-app.md#a-new-app-with-its-files).
 
 ### Changed
+
+- A workflow instance says which SDK wrote its values. A class that moved between Rust and TypeScript now
+  [refuses the other's instances](../languages.md#the-sdks-own-tables), and does not go on with wrong values. Instances from before go on as they are (#480).
+
+- A queue, a key-value store and a workflow class answer a call that their SDK does not know with `501` and the
+  class to build again. It was `404`, which a caller could take for a missing key or instance (#480).
 
 - A dead node's actors are free **when its lease and the grace end**, about 15 s after
   its last heartbeat, and not at the next round of heartbeat reads, up to 3 s

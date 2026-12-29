@@ -40,6 +40,7 @@ import {
   type Settlement,
   type Stats,
   decodeCounts,
+  encodeCounts,
   decodeDead,
   decodeMessages,
   encodeBodies,
@@ -93,18 +94,23 @@ function badReply(): QueueError {
   return new QueueError("refused", "malformed reply from queue", 200);
 }
 
+const BEFORE_027 = "the queue's class is built with an SDK before 0.27, which cannot do this: build it again and deploy it";
+
 /** Reaches one queue actor. */
 export class Client {
   /** The queue at `address` (`class/name`). */
   constructor(readonly address: string) {}
 
-  private call(method: string, path: string, headers: [string, string][], body: Uint8Array): Uint8Array {
+  /** `since027`: an operation that 0.27 added, which an older class answers with a 404 of its own. */
+  private call(method: string, path: string, headers: [string, string][], body: Uint8Array, since027 = false): Uint8Array {
     const r = callKnown(this.address, method, path, headers, body);
     if ("error" in r) throw new QueueError("call", r.error);
     if (r.reply.status !== 200) {
       const { status, body } = r.reply;
-      const error = new QueueError("refused", lossy(body), status);
-      if (method === "GET" || [400, 403, 404, 405, 413, 503].includes(status)) throw error;
+      const text = lossy(body);
+      const older = since027 && status === 404 && text === "not a queue operation";
+      const error = new QueueError("refused", older ? BEFORE_027 : text, status);
+      if (method === "GET" || [400, 403, 404, 405, 413, 501, 503].includes(status)) throw error;
       throw new QueueError("call", error.message, status);
     }
     return r.reply.body;
@@ -180,6 +186,28 @@ export class Client {
     const items = decodeDead(reply);
     if (items === undefined) throw badReply();
     return items;
+  }
+
+  /** The dead letters after the one of (`failedAt`, `id`), oldest first: at
+   * most `limit`, and fewer when their bodies fill a call. From `0, 0` they
+   * are all there; an empty page is the end. A queue whose class is built with
+   * an SDK before 0.27 refuses this. */
+  deadLettersAfter(failedAt: number, id: number, limit: number): DeadLetter[] {
+    const place = `failed_at=${toU64(failedAt)}&id=${toU64(id)}`;
+    const reply = this.call("GET", `${PREFIX}/dead/page?${place}&limit=${toU32(limit, "limit")}`, [], new Uint8Array(), true);
+    const items = decodeDead(reply);
+    if (items === undefined) throw badReply();
+    return items;
+  }
+
+  /** Deletes dead letters (at most `MAX_BATCH`) in one durable write; one flag
+   * per id, `true` where it was there. A queue whose class is built with an
+   * SDK before 0.27 refuses this. */
+  deleteDeadLetters(ids: number[]): boolean[] {
+    const reply = this.call("POST", `${PREFIX}/dead/delete`, [], encodeCounts(ids.map(toU64)), true);
+    const flags = decodeCounts(reply);
+    if (flags === undefined || flags.length !== ids.length || flags.some(f => f > 1n)) throw badMutation();
+    return flags.map(f => f === 1n);
   }
 }
 

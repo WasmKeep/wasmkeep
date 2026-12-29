@@ -484,6 +484,26 @@ moves it to the dead letters without counting an attempt, and goes on. `dead_let
 of a client lists it with an empty body and the reason `too large: ... bytes`; the
 queue's own class gets the whole body from `store::dead_letters`.
 
+`dead_letters` starts at the oldest each time. From 0.27, `dead_letters_after` goes on from a
+place, and `delete_dead_letters` deletes the ones that you have dealt with (up to 1,000, in one durable write):
+
+```rust
+let jobs = wasmkeep_sdk::queue::Client::new("queue/jobs");
+let (mut failed_at, mut id) = (0, 0);         // from the oldest
+loop {
+    let page = jobs.dead_letters_after(failed_at, id, 100)?;
+    let Some(last) = page.last() else { break };   // an empty page is the end
+    (failed_at, id) = (last.failed_at, last.message.id);
+    let done: Vec<u64> = page.iter().filter(|d| handled(d)).map(|d| d.message.id).collect();
+    jobs.delete_dead_letters(&done)?;         // one flag for each: whether it was there
+}
+```
+
+To send one again, `send` its body, then delete it. If the actor stops between the two, it is there twice, so
+nothing is lost. The queue's class needs an SDK from 0.27 too: an older one refuses both calls, and the error says so. The other SDKs have
+the same two: `deadLettersAfter` and `deleteDeadLetters` in TypeScript, Zig and D, `DeadLettersAfter` and `DeleteDeadLetters` in Go,
+`dead_letters_after` and `delete_dead_letters` in Python and MoonBit, `wk_queue_get_dead_letters_after` and `wk_queue_delete_dead_letters` in C.
+
 ## TypeScript
 
 For queues and a store with a fixed shard count, the TypeScript SDK

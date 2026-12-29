@@ -113,7 +113,7 @@ func writeError(status uint16, body []byte) error {
 	switch status {
 	case 200:
 		return &Error{Kind: Call, Status: status, Detail: badReply().Error()}
-	case 400, 403, 404, 405, 413, 503:
+	case 400, 403, 404, 405, 413, 501, 503:
 		return refused(status, body)
 	}
 	return &Error{Kind: Call, Status: status, Detail: refused(status, body).Error()}
