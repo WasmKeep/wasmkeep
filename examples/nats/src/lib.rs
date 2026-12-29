@@ -75,7 +75,7 @@ fn with_retry<T>(keyed: bool, mut call: impl FnMut() -> Result<T, Error>) -> Res
 
 fn failed(e: &Error) -> Answer {
     match e {
-        Error::NoResponders => answer(503, "nobody listens on that subject\n"),
+        Error::NoResponders => answer(503, "no responders (bare 503)\n"),
         _ if e.is_unknown_outcome() => Answer {
             status: 503,
             text: format!("outcome unknown ({e}): resend with the same Idempotency-Key\n"),

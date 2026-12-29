@@ -42,7 +42,7 @@ use wasmkeep_wit::wasmkeep::connect::mysql::{Changed, Column, Outcome, Rows, Sta
 use super::super::Failure;
 use super::super::MysqlError as SqlError;
 use super::super::policy::{Checked, ConnectFailure};
-use super::super::wire::{Io, ReadError, Role};
+use super::super::wire::{Io, ReadError, Role, before_send};
 
 /// An answer's budget: rows and bytes left. Each row's packet is charged
 /// before its body is read; so are the columns' definitions and an error,
@@ -1002,7 +1002,7 @@ impl Conn {
 
     /// Reads the reset's answers: whether the session is back to its
     /// startup state.
-    async fn reset_done(&mut self) -> bool {
+    pub(in crate::connect) async fn reset_done(&mut self) -> bool {
         matches!(self.read_ok().await, Ok(Ok(_))) && self.settings_done().await
     }
 
@@ -1256,9 +1256,11 @@ impl Conn {
         statement: &Statement,
         budget: &mut Budget,
         then: &[u8],
+        end: tokio::time::Instant,
         sent: &mut bool,
         executed: &mut bool,
     ) -> Result<Result<Answered, Failure>, ReadError> {
+        before_send(end)?;
         *sent = true;
         let (id, params) = match self.prepare(&statement.sql, budget).await? {
             Ok(prepared) => prepared,
@@ -1266,8 +1268,8 @@ impl Conn {
         };
         let mut out = Vec::new();
         if params != statement.params.len() {
-            command(&mut out, COM_STMT_CLOSE, &id.to_le_bytes())?;
-            self.send(&out).await?;
+            // Discard the session with the prepared statement. A failed
+            // close must not replace the known parameter-count error.
             return Ok(Err(Failure::NotAllowed(format!(
                 "the statement has {params} parameters, and {} were given",
                 statement.params.len()
@@ -1280,22 +1282,24 @@ impl Conn {
         )?;
         command(&mut out, COM_STMT_CLOSE, &id.to_le_bytes())?;
         out.extend_from_slice(then);
+        before_send(end)?;
         *executed = true;
         self.send(&out).await?;
         Ok(Ok(self.read_result(budget, statement.rows).await?))
     }
 
-    /// Runs one statement and resets the session.
+    /// Runs one statement and pipelines its reset for the pool to read.
     ///
     /// `Ok((answer, reusable))`: the statement's outcome or its error, and
-    /// whether the connection may go back to the pool (the reset
-    /// succeeded). `sent` is set before the prepare is written, `executed`
+    /// whether the connection can be reused after cleanup. `sent` is
+    /// set before the prepare is written, `executed`
     /// (false when called) before the execution is: a connection that
     /// breaks before it ran nothing of the statement.
     pub(in crate::connect) async fn run_one(
         &mut self,
         statement: &Statement,
         caps: (u64, u64),
+        end: tokio::time::Instant,
         sent: &mut bool,
         executed: &mut bool,
     ) -> Result<(Result<Outcome, Failure>, bool), ReadError> {
@@ -1303,17 +1307,13 @@ impl Conn {
         let mut reset = Vec::new();
         self.reset(&mut reset)?;
         let answer = match self
-            .statement(statement, &mut budget, &reset, sent, executed)
+            .statement(statement, &mut budget, &reset, end, sent, executed)
             .await?
         {
             Ok(answer) => answer,
             // Refused after the prepare: nothing ran, and nothing was reset.
-            Err(f) => return Ok((Err(f), true)),
+            Err(f) => return Ok((Err(f), false)),
         };
-        // The prepare refused: nothing ran, and no reset was sent.
-        if !*executed {
-            return Ok((answer.map(|(o, _)| o).map_err(Failure::Mysql), true));
-        }
         let answer = answer
             .map_err(Failure::Mysql)
             .and_then(|(outcome, status)| {
@@ -1332,8 +1332,7 @@ impl Conn {
             Err(Failure::Mysql(e)) => self.refused_a_write(e),
             _ => false,
         };
-        let reusable = self.reset_done().await && !refused;
-        Ok((answer, reusable))
+        Ok((answer, !refused))
     }
 
     /// Runs several statements in one transaction, each read under the
@@ -1348,14 +1347,19 @@ impl Conn {
         &mut self,
         statements: &[Statement],
         caps: (u64, u64),
+        end: tokio::time::Instant,
         (sent, executed): (&mut bool, &mut bool),
         committing: &mut bool,
     ) -> Result<(Result<Vec<Outcome>, Failure>, bool), ReadError> {
         let mut out = Vec::new();
         command(&mut out, COM_QUERY, b"START TRANSACTION")?;
+        before_send(end)?;
         self.send(&out).await?;
         match self.read_ok().await? {
-            Err(e) => return Ok((Err(Failure::Mysql(e)), false)),
+            Err(e) => {
+                self.refused_a_write(&e);
+                return Ok((Err(Failure::Mysql(e)), false));
+            }
             Ok((_, status)) if status & IN_TRANS == 0 => return Err(ReadError::Protocol),
             Ok(_) => {}
         }
@@ -1363,7 +1367,7 @@ impl Conn {
         let mut outcomes = Vec::with_capacity(statements.len());
         for (i, statement) in statements.iter().enumerate() {
             match self
-                .statement(statement, &mut budget, &[], sent, executed)
+                .statement(statement, &mut budget, &[], end, sent, executed)
                 .await?
             {
                 // The transaction ended under the batch (a procedure that
@@ -1391,19 +1395,17 @@ impl Conn {
         let mut out = Vec::new();
         command(&mut out, COM_QUERY, b"COMMIT")?;
         self.reset(&mut out)?;
+        before_send(end)?;
         *committing = true;
         self.send(&out).await?;
         // From here the batch may be kept: a failure to read the answer is
         // a broken connection, which the caller reports as an unknown
         // outcome, never `too-large`.
         match self.read_ok().await {
-            Ok(Ok(_)) => {
-                let reusable = self.reset_done().await;
-                Ok((Ok(outcomes), reusable))
-            }
+            Ok(Ok(_)) => Ok((Ok(outcomes), true)),
             // Not committed: rolled back.
             Ok(Err(e)) => {
-                let reusable = self.reset_done().await && !self.refused_a_write(&e);
+                let reusable = !self.refused_a_write(&e);
                 Ok((Err(Failure::Mysql(e)), reusable))
             }
             Err(_) => Err(ReadError::Broken),

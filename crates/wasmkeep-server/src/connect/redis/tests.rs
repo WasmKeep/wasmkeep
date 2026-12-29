@@ -399,6 +399,135 @@ async fn reply_of(
     conn.read_reply(&mut Budget::new(budget.0, budget.1)).await
 }
 
+async fn pooled_redis(
+    mode: crate::apps::RedisMode,
+    work: &crate::connect::pool::Work,
+) -> (
+    crate::connect::pool::AppConnectors,
+    tokio::io::DuplexStream,
+    Option<Arc<Primary>>,
+) {
+    use crate::connect::ConnectPolicy;
+    use crate::connect::pool::{AppConnectors, Link};
+    use std::collections::BTreeMap;
+    let mut binding = crate::connect::tests::support::binding(1, &["c"]);
+    binding.kind = "redis".into();
+    binding.mode = Some(mode);
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "redis"),
+        ConnectPolicy::default(),
+        BTreeMap::from([("main".into(), "redis://seed:6379".into())]),
+    );
+    c.set_bindings(BTreeMap::from([("main".into(), binding)]));
+    let (client, peer) = tokio::io::duplex(4096);
+    let mut primary = None;
+    c.ready_link("c", "main", work, |endpoints, at| {
+        primary = endpoints.sentinel().cloned();
+        if let Some(p) = &primary {
+            p.name_primary(at.clone());
+        }
+        Link::Redis(Conn {
+            io: Box::new(client),
+            buf: BytesMut::new(),
+            idle_since: tokio::time::Instant::now(),
+            socket: None,
+            at: Some(at.clone()),
+            cluster: endpoints.cluster().cloned(),
+            unknown: Vec::new(),
+            spoiled: false,
+            sentinel: primary.clone(),
+            role_checked: tokio::time::Instant::now() - sentinel::ROLE_RECHECK,
+            on_replica: false,
+            scripts_open: false,
+            server_texts: Vec::new(),
+        })
+    })
+    .await;
+    (c, peer, primary)
+}
+
+#[tokio::test]
+async fn sentinel_rechecks_the_endpoint_after_role() {
+    check_sentinel_change(false).await;
+}
+
+#[tokio::test]
+async fn sentinel_rechecks_the_endpoint_after_multi() {
+    check_sentinel_change(true).await;
+}
+
+async fn check_sentinel_change(atomic: bool) {
+    use crate::connect::pool::Work;
+    let set = args(&["SET", "foo", "new"]);
+    let work = if atomic {
+        Work::Atomic(vec![set])
+    } else {
+        Work::Command(set)
+    };
+    let mode = crate::apps::RedisMode::Sentinel {
+        master: "main".into(),
+    };
+    let (c, mut peer, primary) = pooled_redis(mode, &work).await;
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    let mut call = Box::pin(c.call("c", end, "main", work, None));
+    assert!(futures_util::poll!(call.as_mut()).is_pending());
+    let mut request = [0; 128];
+    let n = peer.read(&mut request).await.unwrap();
+    assert_eq!(&request[..n], b"*1\r\n$4\r\nROLE\r\n");
+    let master = b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n";
+    if atomic {
+        peer.write_all(master).await.unwrap();
+        assert!(futures_util::poll!(call.as_mut()).is_pending());
+        let n = peer.read(&mut request).await.unwrap();
+        assert_eq!(&request[..n], b"*1\r\n$5\r\nMULTI\r\n");
+    }
+    primary.unwrap().name_primary(Endpoint {
+        host: "other".into(),
+        port: 6379,
+    });
+    peer.write_all(if atomic { b"+OK\r\n" } else { master })
+        .await
+        .unwrap();
+    let result = call.await;
+    assert_eq!(
+        peer.read(&mut request).await.unwrap(),
+        0,
+        "guest work sent to old primary"
+    );
+    assert!(
+        matches!(result, Err(crate::connect::Failure::Unavailable(_))),
+        "{result:?}"
+    );
+    assert_eq!(c.counts("main"), Some((0, 0, 0)));
+}
+
+#[tokio::test]
+async fn a_pipeline_answer_survives_a_stalled_topology_refresh() {
+    use crate::connect::pool::{Answer, Work};
+    let work = Work::Pipeline(vec![
+        args(&["SET", "foo", "old"]),
+        args(&["SET", "foo", "new"]),
+        args(&["GET", "bar"]),
+    ]);
+    let (c, mut peer, _) = pooled_redis(crate::apps::RedisMode::Cluster, &work).await;
+    let end = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+    let mut call = Box::pin(c.call("c", end, "main", work, None));
+    assert!(futures_util::poll!(call.as_mut()).is_pending());
+    let mut buf = [0; 512];
+    let n = peer.read(&mut buf).await.unwrap();
+    assert!(buf[..n].ends_with(b"bar\r\n"));
+    peer.write_all(b"-MOVED 12182 other:6379\r\n+OK\r\n-MOVED 5061 other:6379\r\n")
+        .await
+        .unwrap();
+    let Answer::Replies(replies) = call.await.unwrap() else {
+        panic!("missing pipeline")
+    };
+    assert_eq!(replies[0].as_ref().unwrap_err(), cluster::STILL_MOVING);
+    assert!(replies[1].is_ok());
+    assert_eq!(replies[2].as_ref().unwrap_err(), cluster::STILL_MOVING);
+    assert_eq!(c.counts("main"), Some((0, 0, 0)));
+}
+
 /// A conn over a duplex whose other end writes `bytes` and holds on.
 fn control_conn(bytes: Vec<u8>) -> Conn {
     let (client, mut server) = tokio::io::duplex(256 << 10);

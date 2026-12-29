@@ -262,17 +262,17 @@ impl Info {
         let flag = |key: &str| {
             object
                 .get(key)
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
+                .map_or(Some(false), serde_json::Value::as_bool)
         };
         Some(Self {
-            max_payload: object
-                .get("max_payload")
-                .and_then(serde_json::Value::as_u64),
-            headers: flag("headers"),
-            tls_required: flag("tls_required"),
-            tls_available: flag("tls_available"),
-            ldm: flag("ldm"),
+            max_payload: match object.get("max_payload") {
+                Some(value) => Some(value.as_u64()?),
+                None => None,
+            },
+            headers: flag("headers")?,
+            tls_required: flag("tls_required")?,
+            tls_available: flag("tls_available")?,
+            ldm: flag("ldm")?,
         })
     }
 
@@ -485,6 +485,10 @@ pub(super) struct Conn {
     owed_pongs: usize,
     /// It is not handed out again (a lame duck's, a live subscription).
     spoiled: bool,
+    /// A status may leave the current subscription live until cleanup.
+    unsubscribe: bool,
+    /// A reply or refusal arrived before the trailing PONG.
+    pending_pong: bool,
 }
 
 /// Whether a server's error is about authentication: the session's
@@ -547,6 +551,8 @@ impl Conn {
             sid: 0,
             owed_pongs: 0,
             spoiled: false,
+            unsubscribe: false,
+            pending_pong: false,
         };
         let mut connect = serde_json::json!({
             "verbose": false,
@@ -652,6 +658,7 @@ impl Conn {
         &mut self,
         call: &Call,
         caps: (u64, u64),
+        end: tokio::time::Instant,
         sent: &mut bool,
     ) -> Result<(Result<Answer, Failure>, bool), ReadError> {
         let (message, jetstream, wants_reply) = match call {
@@ -712,6 +719,7 @@ impl Conn {
         }
         out.extend_from_slice(&message.payload);
         out.extend_from_slice(b"\r\nPING\r\n");
+        super::wire::before_send(end)?;
         *sent = true;
         self.send(&out).await?;
         match self
@@ -732,6 +740,31 @@ impl Conn {
         }
     }
 
+    /// Once the inbox answered, PONG is needed only for reuse. A core
+    /// publish without an inbox still needs PONG to establish success.
+    pub(super) async fn cleanup(&mut self) -> bool {
+        if std::mem::take(&mut self.pending_pong) {
+            loop {
+                match self.next(0).await {
+                    Ok(Frame::Pong) => break,
+                    Ok(Frame::Ok) => {}
+                    Ok(Frame::Info(info)) if !info.ldm => {}
+                    Ok(Frame::Ping) => {
+                        if self.send(b"PONG\r\n").await.is_err() {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        !std::mem::take(&mut self.unsubscribe)
+            || self
+                .send(format!("UNSUB {}\r\n", self.sid).as_bytes())
+                .await
+                .is_ok()
+    }
+
     /// Reads what the server answers a call to `subject` sent with the
     /// subscription id `sid` and the reply subject `reply_to`.
     async fn answer(
@@ -742,19 +775,18 @@ impl Conn {
         jetstream: bool,
         caps: (u64, u64),
     ) -> Result<(Result<Answer, Failure>, bool), ReadError> {
-        // Until the `PONG` (the server has the message) and, for a reply,
-        // the reply, or a refusal. A message on no subscription of the
-        // call's is a protocol error whatever its size.
+        // A reply or refusal settles the call even if PONG follows it.
+        // A message on another subscription is a protocol error.
         let max_message = caps.1;
         let (mut pong, mut refused, mut got) = (false, None::<String>, None);
-        while !(pong && (reply_to.is_none() || got.is_some() || refused.is_some())) {
+        while got.is_none() && refused.is_none() && (!pong || reply_to.is_some()) {
             match self.next(max_message).await? {
                 Frame::Pong if !pong => pong = true,
                 Frame::Pong => return Err(ReadError::Protocol),
                 Frame::Ping => self.send(b"PONG\r\n").await?,
                 Frame::Ok => {}
                 Frame::Info(info) => self.spoiled |= info.ldm,
-                Frame::Err(e) if is_permission_error(&e) && refused.is_none() => {
+                Frame::Err(e) if is_permission_error(&e) => {
                     refused = Some(e);
                 }
                 // Any other error closes the connection on the server's side.
@@ -771,16 +803,14 @@ impl Conn {
                     sid: on,
                     headers,
                     payload,
-                } if got.is_none()
-                    && on == sid
-                    && reply_to.as_deref() == Some(subject.as_str()) =>
-                {
+                } if on == sid && reply_to.as_deref() == Some(subject.as_str()) => {
                     got = Some((headers, payload));
                 }
                 Frame::Msg { .. } => return Err(ReadError::Protocol),
             }
         }
-        let mut reusable = !self.spoiled;
+        self.pending_pong = !pong;
+        let reusable = !self.spoiled;
         if let Some(e) = refused {
             if e.to_ascii_lowercase().contains("subscription") {
                 // The message went; its answer cannot come.
@@ -821,14 +851,7 @@ impl Conn {
         // status (the server ignores an id it no longer has). The answer
         // is known whatever comes of this write; a connection it fails on
         // is not reused.
-        if status.is_some()
-            && self
-                .send(format!("UNSUB {sid}\r\n").as_bytes())
-                .await
-                .is_err()
-        {
-            reusable = false;
-        }
+        self.unsubscribe = status.is_some();
         // Charged as kept: a byte that is not UTF-8 becomes three.
         let kept = headers.iter().fold(payload.len() as u64, |n, h| {
             n.saturating_add((h.name.len() + h.value.len()) as u64)
@@ -864,13 +887,12 @@ impl Conn {
     }
 }
 
-/// Whether a reply is the server's own "no responders", as `nats-server`
+/// Whether a reply matches the no-responders status as `nats-server`
 /// writes it: `NATS/1.0 503` with no description, no body, and no header
 /// but `Nats-Subject` (older servers send none). Its value is not compared
 /// with the request's subject: an account's subject mapping rewrites it
-/// first. A responder that answers a `503` itself, after acting on the
-/// request, sends a description or a header of its own: its request may
-/// have run, and is not safe to retry.
+/// first. A service can send exactly this status after acting on the
+/// request. Only a description, another header or a body distinguishes it.
 pub(super) fn servers_no_responders(
     status: Option<u16>,
     block: &[u8],
@@ -942,6 +964,10 @@ pub(super) fn ack(payload: &[u8]) -> Result<Answer, Failure> {
         )
     };
     let value: serde_json::Value = serde_json::from_slice(payload).map_err(|_| unknown())?;
+    let duplicate = value
+        .get("duplicate")
+        .map_or(Some(false), serde_json::Value::as_bool)
+        .ok_or_else(unknown)?;
     if let Some(error) = value.get("error") {
         // A refusal only when it reads as one whole, and gives no sequence
         // (a server sends `"seq":0` beside a refusal): anything less may
@@ -960,7 +986,7 @@ pub(super) fn ack(payload: &[u8]) -> Result<Answer, Failure> {
             return Err(unknown());
         };
         let sequence = value.get("seq").map(serde_json::Value::as_u64);
-        if !matches!(sequence, None | Some(Some(0))) || code < 400 {
+        if duplicate || !matches!(sequence, None | Some(Some(0))) || code < 400 {
             return Err(unknown());
         }
         // The description is the node's, from the code (#618): the
@@ -983,10 +1009,7 @@ pub(super) fn ack(payload: &[u8]) -> Result<Answer, Failure> {
     Ok(Answer::Published(Some(Ack {
         stream: stream.to_owned(),
         sequence,
-        duplicate: value
-            .get("duplicate")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+        duplicate,
     })))
 }
 

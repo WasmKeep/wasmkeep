@@ -54,7 +54,7 @@ pub(super) struct PgHosts {
     /// The URL lists more than one host: each session's role is judged.
     several: bool,
     hosts: Vec<Endpoint>,
-    /// What each host was last seen as, by the handshakes so far.
+    /// What handshakes and later demotions tell us about each host.
     seen: Mutex<HashMap<Endpoint, Seen>>,
 }
 
@@ -165,6 +165,18 @@ impl Endpoints for PgHosts {
         }
     }
 
+    fn observe(&self, conn: &Conn) {
+        // A successful statement on an older session cannot undo a
+        // demotion. Only a fresh handshake establishes a primary.
+        if self.several
+            && !self.read_only
+            && let Some(r) = role(conn).filter(|r| r.writable() == Some(false))
+            && let Some(s) = Self::seen_as(r)
+        {
+            lock(&self.seen).insert(conn.at.clone(), s);
+        }
+    }
+
     fn fit(&self, conn: &Conn, _: &Work) -> Fit {
         if !self.several || self.read_only {
             return Fit::Use;
@@ -173,14 +185,11 @@ impl Endpoints for PgHosts {
         // stopped taking writes (a status it reported, a write refused
         // with 25006) is on the wrong host now, and so is every other
         // session to that host, whatever each saw so far.
-        let mut seen = lock(&self.seen);
-        if let Some(r) = role(conn).filter(|r| r.writable() == Some(false)) {
-            if let Some(s) = Self::seen_as(r) {
-                seen.insert(conn.at.clone(), s);
-            }
+        if role(conn).is_some_and(|r| r.writable() == Some(false)) {
+            self.observe(conn);
             return Fit::Close;
         }
-        match seen.get(&conn.at) {
+        match lock(&self.seen).get(&conn.at) {
             Some(Seen::Standby | Seen::ReadOnly) => Fit::Close,
             _ => Fit::Use,
         }

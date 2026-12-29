@@ -173,12 +173,12 @@ const NATS: Connector = Connector {
         ),
         (
             "no-stream",
-            "no-responders - - no yes: no responders: nothing was kept",
+            "no-responders - - no yes: no responders: retry only if your services never send a bare 503",
         ),
         ("request", "re: h\u{e9} asked one"),
         (
             "nobody",
-            "no-responders - - no yes: no responders: nothing was kept",
+            "no-responders - - no yes: no responders: retry only if your services never send a bare 503",
         ),
         (
             "late",

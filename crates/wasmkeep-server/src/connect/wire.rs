@@ -150,12 +150,23 @@ pub(super) struct Conn {
 /// Why reading an answer stopped.
 #[derive(Debug)]
 pub(super) enum ReadError {
+    /// The deadline passed before the next write.
+    Expired,
     /// The socket broke or closed.
     Broken,
     /// The answer passed a cap: nothing more is read.
     TooLarge,
     /// The server sent what the protocol does not allow here.
     Protocol,
+}
+
+/// A ready future can be polled at or past its timeout. Check again
+/// after any wait or encoding work, before marking a write as sent.
+pub(super) fn before_send(end: tokio::time::Instant) -> Result<(), ReadError> {
+    if tokio::time::Instant::now() >= end {
+        return Err(ReadError::Expired);
+    }
+    Ok(())
 }
 
 impl From<io::Error> for ReadError {
@@ -416,7 +427,17 @@ impl Conn {
                             _ => Err(ReadError::Protocol),
                         }
                     };
-                    answer = Some((field()? == b"t", field()? == b"on"));
+                    let standby = match field()? {
+                        b"t" => true,
+                        b"f" => false,
+                        _ => return Err(ReadError::Protocol),
+                    };
+                    let read_only = match field()? {
+                        b"on" => true,
+                        b"off" => false,
+                        _ => return Err(ReadError::Protocol),
+                    };
+                    answer = Some((standby, read_only));
                 }
                 Message::ErrorResponse(_) => return Err(ReadError::Protocol),
                 Message::ReadyForQuery(body) => {
@@ -437,18 +458,21 @@ impl Conn {
 
     /// Keeps [`Self::role`] up to date from a parameter status the server
     /// reported. Through a pooler the statuses are the pooler's: not read.
-    fn note(&mut self, name: &str, value: &str) {
+    fn note(&mut self, name: &str, value: &str) -> Result<(), ReadError> {
         if self.opened.pooler() {
-            return;
+            return Ok(());
         }
-        let on = value == "on";
-        match name {
-            "in_hot_standby" => self.role.standby = Some(on),
-            "default_transaction_read_only" if !self.opened.read_only() => {
-                self.role.read_only = Some(on);
-            }
-            _ => {}
-        }
+        let flag = match name {
+            "in_hot_standby" => &mut self.role.standby,
+            "default_transaction_read_only" if !self.opened.read_only() => &mut self.role.read_only,
+            _ => return Ok(()),
+        };
+        *flag = Some(match value {
+            "on" => true,
+            "off" => false,
+            _ => return Err(ReadError::Protocol),
+        });
+        Ok(())
     }
 
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -534,7 +558,7 @@ impl Conn {
         if let Message::ParameterStatus(status) = &message
             && let (Ok(name), Ok(value)) = (status.name(), status.value())
         {
-            self.note(name, value);
+            self.note(name, value)?;
         }
         Ok(message)
     }
@@ -724,15 +748,16 @@ impl Conn {
         }
     }
 
-    /// Runs one statement and resets the connection.
+    /// Runs one statement and pipelines the reset for the pool to read.
     ///
     /// `Ok((answer, reusable))`: the statement's outcome or its SQL error,
-    /// and whether the connection may go back to the pool (the reset
-    /// succeeded). `sent` is set before the first byte is written.
+    /// and whether it can be reused if the reset succeeds. `sent` is
+    /// set before the first byte is written.
     pub(super) async fn run_one(
         &mut self,
         statement: &Statement,
         caps: (u64, u64),
+        end: tokio::time::Instant,
         sent: &mut bool,
     ) -> Result<(Result<Outcome, SqlError>, bool), ReadError> {
         let mut out = BytesMut::new();
@@ -751,6 +776,7 @@ impl Conn {
         if !self.opened.pooler() {
             frontend::query("DISCARD ALL", &mut out).map_err(|_| ReadError::Protocol)?;
         }
+        before_send(end)?;
         *sent = true;
         self.send(&out).await?;
         if self.opened.read_only() {
@@ -759,7 +785,7 @@ impl Conn {
             if let Err(e) = self.read_statement(&mut own, false).await? {
                 // Nothing of the guest's statement ran.
                 let (status, _) = self.read_sync(None).await.map_err(|_| ReadError::Broken)?;
-                let reusable = status == b'I' && self.reset_done().await;
+                let reusable = status == b'I';
                 return Ok((Err(e), reusable));
             }
         }
@@ -778,14 +804,14 @@ impl Conn {
             (answer, _) => answer,
         };
         // From here a failure only means the connection is not reused.
-        let reusable = status == b'I' && self.reset_done().await && !self.refused_a_write(&answer);
+        let reusable = !self.refused_a_write(&answer) && status == b'I';
         Ok((answer, reusable))
     }
 
     /// Reads `DISCARD ALL`'s answer: whether the session is back to its
     /// startup state and idle. Through a pooler in transaction mode none
     /// was sent: the session is idle once the call's sync was read.
-    async fn reset_done(&mut self) -> bool {
+    pub(super) async fn reset_done(&mut self) -> bool {
         if self.opened.pooler() {
             return true;
         }
@@ -794,12 +820,9 @@ impl Conn {
 
     /// Whether `answer` is a write the server refused as read-only
     /// (SQLSTATE 25006) on a binding that writes, so that the connection
-    /// must not be reused: the server is no longer the primary (a failover,
-    /// a demotion). The role records it. Over several hosts the connection
-    /// still goes back idle, for the binding's choice of hosts to see it
-    /// at the next checkout: it closes it, and every other idle connection
-    /// to that host, and the next connection goes through the hosts again
-    /// (`pg_hosts.rs`). With one host it is closed here. On a `read-only`
+    /// must not be reused. Over several hosts the pool publishes the
+    /// role before cleanup so checkout closes other idle connections to
+    /// that host too. With one host it is closed here. On a `read-only`
     /// binding it is the expected answer to a write, and says nothing of
     /// the server.
     fn refused_a_write<T>(&mut self, answer: &Result<T, SqlError>) -> bool {
@@ -820,6 +843,7 @@ impl Conn {
         &mut self,
         statements: &[Statement],
         caps: (u64, u64),
+        end: tokio::time::Instant,
         sent: &mut bool,
         committing: &mut bool,
     ) -> Result<(Result<Vec<Outcome>, SqlError>, bool), ReadError> {
@@ -841,13 +865,16 @@ impl Conn {
             encode_statement(&mut out, statement)?;
         }
         frontend::sync(&mut out);
+        before_send(end)?;
         *sent = true;
         self.send(&out).await?;
         let mut budget = Budget::new(caps.0, caps.1);
         // BEGIN's own answer.
         if let Err(e) = self.read_statement(&mut budget, false).await? {
             self.survived().await?;
-            return Ok((Err(e), false));
+            let answer = Err(e);
+            self.refused_a_write(&answer);
+            return Ok((answer, false));
         }
         let mut outcomes = Vec::with_capacity(statements.len());
         for (i, statement) in statements.iter().enumerate() {
@@ -872,6 +899,7 @@ impl Conn {
         if !self.opened.pooler() {
             frontend::query("DISCARD ALL", &mut out).map_err(|_| ReadError::Protocol)?;
         }
+        before_send(end)?;
         *committing = true;
         self.send(&out).await?;
         // From here the batch may be kept: a failure to read the answer is
@@ -884,18 +912,15 @@ impl Conn {
         };
         match commit {
             // A deferred constraint fails at the commit: nothing is kept.
-            (Err(e), _) => {
+            (Err(e), status) => {
                 let e = Err(e);
-                let reusable = self.reset_done().await && !self.refused_a_write(&e);
+                let reusable = !self.refused_a_write(&e) && status == b'I';
                 Ok((e, reusable))
             }
             // `ROLLBACK` would be a transaction the server had aborted.
             (Ok(tag), _) if tag != "COMMIT" => Err(ReadError::Broken),
             // Kept: whatever the reset answers, the batch's outcome stands.
-            (Ok(_), _) => {
-                let reusable = self.reset_done().await;
-                Ok((Ok(outcomes), reusable))
-            }
+            (Ok(_), status) => Ok((Ok(outcomes), status == b'I')),
         }
     }
 
@@ -911,6 +936,7 @@ impl Conn {
         &mut self,
         statement_ms: u64,
         idle_ms: u64,
+        end: tokio::time::Instant,
         sent: &mut bool,
     ) -> Result<Result<(), SqlError>, ReadError> {
         let mut out = BytesMut::new();
@@ -919,6 +945,7 @@ impl Conn {
              SET LOCAL idle_in_transaction_session_timeout = {idle_ms}"
         );
         frontend::query(&sql, &mut out).map_err(|_| ReadError::Protocol)?;
+        before_send(end)?;
         *sent = true;
         self.send(&out).await?;
         match self.read_simple(None).await? {
@@ -939,11 +966,13 @@ impl Conn {
         &mut self,
         statement: &Statement,
         caps: (u64, u64),
+        end: tokio::time::Instant,
         sent: &mut bool,
     ) -> Result<(Result<Outcome, SqlError>, bool), ReadError> {
         let mut out = BytesMut::new();
         encode_statement(&mut out, statement)?;
         frontend::sync(&mut out);
+        before_send(end)?;
         *sent = true;
         self.send(&out).await?;
         let mut budget = Budget::new(caps.0, caps.1);
@@ -998,6 +1027,7 @@ impl Conn {
             Ok(_) => return Err(ReadError::Protocol),
             Err(e) => Err(e),
         };
+        self.refused_a_write(&answer);
         Ok((answer, status))
     }
 
@@ -1260,6 +1290,17 @@ mod tests {
             idle_since: tokio::time::Instant::now(),
             socket: None,
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_role_status_is_not_a_writable_server() {
+        let (client, mut server) = tokio::io::duplex(512);
+        let mut c = conn(client);
+        let body = b"default_transaction_read_only\0maybe\0";
+        server.write_u8(b'S').await.unwrap();
+        server.write_u32((body.len() + 4) as u32).await.unwrap();
+        server.write_all(body).await.unwrap();
+        assert!(matches!(c.read_frame(None).await, Err(ReadError::Protocol)));
     }
 
     #[tokio::test]

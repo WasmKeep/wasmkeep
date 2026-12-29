@@ -16,11 +16,12 @@
 //!   `PUBLISH`) goes to any primary.
 //! - **Redirects.** `MOVED` is followed and the slot moved in the map; `ASK`
 //!   is followed once, with `ASKING`, without changing the map. A redirect
-//!   proves the command did not run, so it is sent again; nothing else is
-//!   retried. At most [`MAX_HOPS`] rounds, then `unavailable`.
+//!   can be retried when it proves the command did not run and no
+//!   later command on the same slot may have run. At most [`MAX_HOPS`]
+//!   rounds, then `unavailable` or a pipeline entry's `TRYAGAIN`.
 //! - **Pipelines** are split by node and sent one part after another, each
 //!   in order; the replies are put back in the guest's order. Commands on
-//!   one key keep their order.
+//!   one slot keep their order.
 //! - **Atomic blocks** run on one node, so every key of the block must hash
 //!   to one slot (a hash tag, `{user1}:a` and `{user1}:b`, makes them):
 //!   otherwise the block is refused with `not-allowed` before anything is
@@ -752,7 +753,10 @@ impl Topology {
     /// The node a call for `slot` goes to (`ask`: the slot's `ASK` target
     /// if it has one); `None` for any primary, or a map not yet loaded.
     fn node(&self, slot: Option<u16>, ask: bool) -> Option<Endpoint> {
-        let map = lock(&self.map);
+        Self::node_in(&lock(&self.map), slot, ask)
+    }
+
+    fn node_in(map: &Map, slot: Option<u16>, ask: bool) -> Option<Endpoint> {
         let slot = slot?;
         if ask && let Some(at) = map.asks.get(&slot) {
             return Some(at.clone());
@@ -809,6 +813,7 @@ enum V {
     Text(String),
     List(Vec<V>),
     Nil,
+    Other,
 }
 
 impl V {
@@ -865,7 +870,7 @@ fn tree(nodes: &[Node]) -> Option<V> {
                 }
                 V::List(out)
             }
-            Node::Double(_) | Node::Boolean(_) => V::Nil,
+            Node::Double(_) | Node::Boolean(_) => V::Other,
         })
     }
     let mut i = 0;
@@ -902,18 +907,21 @@ pub(crate) fn shards(nodes: &[Node], tls: bool, here: &Endpoint) -> Option<Shard
         let mut primary = None;
         for member in members {
             let port = if tls {
-                member
-                    .field("tls-port")
-                    .and_then(V::int)
-                    .filter(|p| *p > 0)
-                    .or_else(|| member.field("port").and_then(V::int))
+                match member.field("tls-port") {
+                    None => member.field("port").and_then(V::int),
+                    Some(value) => match value.int()? {
+                        0 => member.field("port").and_then(V::int),
+                        port => Some(port),
+                    },
+                }
             } else {
                 member.field("port").and_then(V::int)
             };
-            let host = member
-                .field("endpoint")
-                .and_then(V::text)
-                .or_else(|| member.field("ip").and_then(V::text));
+            let host = match member.field("endpoint") {
+                // A null endpoint is valid when the node advertises no name.
+                None | Some(V::Nil) => member.field("ip").and_then(V::text),
+                Some(value) => Some(value.text()?),
+            };
             let Some(at) = endpoint(host, port, here) else {
                 continue;
             };
@@ -1299,8 +1307,8 @@ fn weight(r: &Result<Reply, String>) -> (u64, u64) {
 }
 
 /// A pipeline: split by the node of each command's slot, each part sent
-/// in order and the parts one after another; a redirected command is sent
-/// again in a later round. Once any command ran, a part that fails makes
+/// in order and the parts one after another. Only redirects that preserve
+/// slot order are retried. Once any command ran, a part that fails makes
 /// the call's outcome unknown, never `unavailable`.
 async fn pipeline<F, Fut>(
     call: &Call<'_>,
@@ -1334,20 +1342,32 @@ where
             other => other,
         }
     };
-    for _ in 0..MAX_HOPS {
-        if pending.is_empty() {
+    for round in 0..MAX_HOPS {
+        // An unanswered topology refresh can consume the remaining
+        // time. Only redirects are outstanding after the first round.
+        if pending.is_empty() || (round > 0 && Instant::now() >= call.end) {
             break;
         }
         // The parts, in the order of their first command.
         let mut parts: Vec<(Option<Endpoint>, bool, Vec<usize>)> = Vec::new();
-        for &i in &pending {
-            let at = call.topology.node(slots[i], asking[i]);
-            match parts
-                .iter_mut()
-                .find(|(a, k, _)| *a == at && *k == asking[i])
-            {
-                Some((_, _, list)) => list.push(i),
-                None => parts.push((at, asking[i], vec![i])),
+        {
+            // One view for the whole round, so a concurrent map change
+            // cannot split a slot. On retries ASK and MOVED for one slot
+            // can alternate. Only combine adjacent runs then.
+            let map = lock(&call.topology.map);
+            for &i in &pending {
+                let at = Topology::node_in(&map, slots[i], asking[i]);
+                let part = if round == 0 {
+                    parts.iter_mut().find(|(a, _, _)| *a == at)
+                } else {
+                    parts
+                        .last_mut()
+                        .filter(|(a, k, _)| *a == at && *k == asking[i])
+                };
+                match part {
+                    Some((_, _, list)) => list.push(i),
+                    None => parts.push((at, asking[i], vec![i])),
+                }
             }
         }
         let mut again = Vec::new();
@@ -1412,7 +1432,8 @@ where
                 }
             }
         }
-        again.sort_unstable();
+        // Skipped redirects keep the per-command STILL_MOVING result.
+        super::replay::ordered(&mut again, &slots, |i| out[i].is_some());
         pending = again;
     }
     let mut weight_so_far = (0u64, 0u64);
@@ -1479,6 +1500,131 @@ mod tests {
         Endpoint {
             host: host.into(),
             port,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_never_replays_an_older_write_after_a_later_one() {
+        let url = crate::secrets::parse_connection_url("c", "redis://seed:7000").unwrap();
+        let topology = Topology::new(true);
+        let call = Call {
+            topology: &topology,
+            policy: &ConnectPolicy::default(),
+            url: &url,
+            caps: (100, 4096),
+            end: Instant::now() + Duration::from_secs(1),
+            binding: "c",
+        };
+        for kind in ["MOVED", "ASK"] {
+            let mut hops = 0;
+            let commands = vec![
+                args(&["SET", "foo", "old"]),
+                args(&["SET", "foo", "new"]),
+                args(&["GET", "bar"]),
+            ];
+            let answer = pipeline(&call, commands, &mut |work, _| {
+                let Work::Pipeline(sent) = work else {
+                    panic!("expected pipeline")
+                };
+                hops += 1;
+                let ok = || {
+                    Ok(Reply {
+                        nodes: vec![Node::Status("OK".into())],
+                    })
+                };
+                let replies = if hops == 1 {
+                    assert_eq!(sent.len(), 3);
+                    vec![Err(format!("{kind} 12182")), ok(), Err("MOVED 5061".into())]
+                } else {
+                    assert_eq!(
+                        sent,
+                        [args(&["GET", "bar"])],
+                        "only the other slot can retry"
+                    );
+                    vec![ok()]
+                };
+                std::future::ready(Ok(Answer::Replies(replies)))
+            })
+            .await
+            .unwrap();
+            let Answer::Replies(r) = answer else {
+                panic!("missing results")
+            };
+            assert_eq!(hops, 2);
+            assert_eq!(r[0].as_ref().unwrap_err(), STILL_MOVING);
+            assert!(r[1].is_ok() && r[2].is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_redirects_keep_the_same_slot_in_order() {
+        let url = crate::secrets::parse_connection_url("c", "redis://seed:7000").unwrap();
+        let call = Call {
+            topology: &Topology::new(true),
+            policy: &ConnectPolicy::default(),
+            url: &url,
+            caps: (100, 4096),
+            end: Instant::now() + Duration::from_secs(1),
+            binding: "c",
+        };
+        let commands = ["one", "two", "three"].map(|v| args(&["SET", "foo", v]));
+        let mut ran = Vec::new();
+        let mut first = true;
+        let answer = pipeline(&call, commands.to_vec(), &mut |work, _| {
+            let Work::Pipeline(sent) = work else {
+                panic!("expected pipeline")
+            };
+            let replies = if std::mem::take(&mut first) {
+                assert_eq!(sent, commands);
+                ["ASK 12182", "MOVED 12182", "ASK 12182"]
+                    .map(|s| Err(s.into()))
+                    .to_vec()
+            } else {
+                ran.extend(sent.iter().filter(|c| c[0] != b"ASKING").cloned());
+                vec![
+                    Ok(Reply {
+                        nodes: vec![Node::Status("OK".into())]
+                    });
+                    sent.len()
+                ]
+            };
+            std::future::ready(Ok(Answer::Replies(replies)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(ran, commands);
+        assert!(
+            matches!(answer, Answer::Replies(r) if r.len() == 3 && r.iter().all(Result::is_ok))
+        );
+    }
+
+    #[test]
+    fn malformed_optional_shard_fields_do_not_select_a_fallback() {
+        let here = at("seed", 7000);
+        let mut valid = two_shards();
+        let position = |field: &str| {
+            valid
+                .iter()
+                .position(|node| matches!(node, Node::Bulk(b) if b == field.as_bytes()))
+                .unwrap()
+                + 1
+        };
+        let (port, host, id) = (position("tls-port"), position("endpoint"), position("id"));
+        valid[id - 1] = bulk("ip");
+        valid[id] = bulk("10.0.0.3");
+        valid[port] = Node::Integer(0);
+        valid[host] = Node::Nil;
+        let first = shards(&valid, true, &here).unwrap();
+        assert_eq!(first.primaries[0], at("10.0.0.1", 8000));
+        assert!(first.known.contains(&at("10.0.0.3", 7002)));
+        for field in ["tls-port", "endpoint"] {
+            let mut nodes = two_shards();
+            let i = nodes
+                .iter()
+                .position(|node| matches!(node, Node::Bulk(b) if b == field.as_bytes()))
+                .unwrap();
+            nodes[i + 1] = Node::Array(0);
+            assert!(shards(&nodes, true, &here).is_none(), "{field}");
         }
     }
 

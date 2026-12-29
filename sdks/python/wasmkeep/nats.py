@@ -20,8 +20,8 @@ ack.stream, ack.sequence
 price = nats.request("events", "pricing.quote", "sku-1").text()
 ```
 
-**What an error means** (`NatsError`): `safe_to_retry` when nothing was published
-(`unavailable`, `no-responders`); `unknown_outcome` when the message may have
+`safe_to_retry` covers `unavailable` and `no-responders`. For the latter, retry
+only if your services never send a bare 503. `unknown_outcome` means the message may have
 been delivered or kept (`timeout`, `unknown-outcome`, and `too-large` on a
 reply). The host never sends a message twice: a retry is the caller's, and a
 publish into a stream retried after an unknown outcome carries a `Nats-Msg-Id`
@@ -105,8 +105,8 @@ class NatsError(Exception):
     `NATS_ERROR_KINDS`:
 
     - `server`: the server's permissions refused the message (the node's text);
-    - `no-responders`: nobody listens (no subscriber for a request, no stream
-      for a publish to a stream): nothing was kept, safe to retry;
+    - `no-responders` is a bare 503. A service can send the same status
+      after acting on a request.
     - `jetstream`: the stream refused the message and did not keep it (`code`,
       and `err_code`: 10071 for a wrong last sequence);
     - `not-allowed`: the binding does not exist, this class is not listed, it
@@ -133,7 +133,7 @@ class NatsError(Exception):
         err_code: Optional[int] = None,
     ):
         texts = {
-            "no-responders": "no responders: nothing was kept",
+            "no-responders": "no responders: retry only if your services never send a bare 503",
             "jetstream": f"jetstream {code} ({err_code}): {detail}",
             "timeout": "timeout: the message may have been delivered",
             "too-large": "too large: "
@@ -148,8 +148,8 @@ class NatsError(Exception):
 
     @property
     def safe_to_retry(self) -> bool:
-        """Nothing was published (`unavailable`, `no-responders`): sending it
-        again cannot deliver it twice."""
+        """True for unavailable and no responders. For no responders, retry
+        only if your services never send a bare 503 themselves."""
         return self.kind in ("unavailable", "no-responders")
 
 

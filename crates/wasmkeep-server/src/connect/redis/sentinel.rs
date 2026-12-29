@@ -166,6 +166,11 @@ impl Primary {
         lock(&self.state).suspect = true;
     }
 
+    /// Does this connection still point to the primary?
+    pub(super) fn is_current(&self, at: Option<&Endpoint>) -> bool {
+        at.is_some() && lock(&self.state).at.as_ref() == at
+    }
+
     /// The primary the sentinels last named, if any.
     fn current(&self) -> Option<Endpoint> {
         lock(&self.state).at.clone()
@@ -186,6 +191,11 @@ impl Primary {
             )),
             (None, None) => Err(Failure::Unavailable(NO_PRIMARY.into())),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn name_primary(&self, at: Endpoint) {
+        self.record(Asked::Primary(at), Instant::now());
     }
 
     fn record(&self, asked: Asked, at: Instant) {

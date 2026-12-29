@@ -11,6 +11,69 @@ use super::super::pg_tx::{EventTransactions, begin};
 use super::support::*;
 
 #[tokio::test]
+async fn transaction_lifetime_bounds_checkout_before_begin() {
+    let s = server(Mode::SlowHello).await;
+    let c = tx_connectors(&s, 2, Some(10));
+    let mut ev = EventTransactions::default();
+    let started = tokio::time::Instant::now();
+    let result = begin(&mut ev, Some(Arc::clone(&c)), "c", far(), "main", None).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(matches!(result, Err(Failure::Unavailable(_))));
+    eventually("handshake finished idle", || {
+        c.counts("main") == Some((1, 0, 0))
+    })
+    .await;
+    assert!(statements(&s).is_empty());
+}
+
+#[tokio::test]
+async fn an_expired_event_sends_no_commit() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    assert_eq!(
+        tx.commit(tokio::time::Instant::now()).await,
+        Err(Failure::Timeout)
+    );
+    eventually("uncommitted session closed", || {
+        s.seen.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(ran(&s, "COMMIT"), 0);
+    assert_eq!(tx.commit(far()).await, Err(Failure::Timeout));
+}
+
+#[tokio::test]
+async fn expired_transaction_handoff_sends_no_begin() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, Some(50));
+    let mut ev = EventTransactions::default();
+    let mut pending = Box::pin(begin(
+        &mut ev,
+        Some(Arc::clone(&c)),
+        "c",
+        far(),
+        "main",
+        None,
+    ));
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    eventually("handshake started", || {
+        s.seen.startups.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let result = pending.await;
+    assert!(matches!(result, Err(Failure::Unavailable(_))));
+    assert!(statements(&s).is_empty());
+}
+
+#[tokio::test]
 async fn a_transaction_begins_runs_commits_and_gives_its_connection_back_clean() {
     let s = server(Mode::Answer).await;
     let c = tx_connectors(&s, 2, None);

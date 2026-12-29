@@ -23,8 +23,8 @@
  * const price = nats.text(reply);
  * ```
  *
- * **What an error means** ({@link NatsError}): `safeToRetry` when nothing
- * was published (`unavailable`, `no-responders`); `unknownOutcome` when
+ * `safeToRetry` covers `unavailable` and `no-responders`. For the latter, retry
+ * only if your services never send a bare 503. `unknownOutcome` means
  * the message may have been delivered or kept (`timeout`,
  * `unknown-outcome`, and `too-large` on a reply). The host never sends a
  * message twice: a retry is the caller's, and a publish into a stream
@@ -91,8 +91,8 @@ type Call = "publish" | "request";
 /** Why a call failed (ADR 0032, section 10).
  * - `server`: the server's permissions refused the message (`publishing
  *   to "orders" is refused by the server's permissions`, the node's text);
- * - `no-responders`: nobody listens (no subscriber for a request, no
- *   stream for a publish to a stream): nothing was kept, safe to retry;
+ * - `no-responders` is a bare 503. A service can send the same status
+ *   after acting on a request.
  * - `jetstream`: the stream refused the message and did not keep it
  *   (`code`, `errCode`: `10071` for a wrong last sequence);
  * - `not-allowed`: the binding does not exist, this class is not listed,
@@ -129,8 +129,8 @@ export class NatsError extends Error {
     if (extra.errCode !== undefined) this.errCode = extra.errCode;
   }
 
-  /** Nothing was published (`unavailable`, `no-responders`): sending it
-   * again cannot deliver it twice. */
+  /** True for unavailable and no responders. For no responders, retry
+   * only if your services never send a bare 503 themselves. */
   get safeToRetry(): boolean {
     return this.kind === "unavailable" || this.kind === "no-responders";
   }
@@ -146,7 +146,7 @@ function describe(kind: string, detail: string, unknown: boolean, extra: { code?
     case "server":
       return `server: ${detail}`;
     case "no-responders":
-      return "no responders: nothing was kept";
+      return "no responders: retry only if your services never send a bare 503";
     case "jetstream":
       return `jetstream ${extra.code} (${extra.errCode}): ${detail}`;
     case "not-allowed":

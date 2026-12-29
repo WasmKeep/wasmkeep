@@ -142,14 +142,24 @@ headers. Without a length, they reserve each chunk as it arrives.
 No extra request is needed. A busy app or node can answer
 `unavailable` even after a read starts.
 
+A range starting at or past the object size can return empty bytes
+with the size alone. A 416 that reports an in-bounds offset or
+conflicting sizes gives `bucket` with code `UnexpectedAnswer`. The
+node never uses error-document headers as object metadata. An invalid
+listing truncation flag or unknown key encoding also gives
+`UnexpectedAnswer`.
+
 The usual [pool and call limits](connections.md#pools) apply.
 The default timeout is five seconds within the event deadline.
-Each write gets a fresh connection.
+Each write gets a fresh connection. After a successful PUT or DELETE
+status, a stalled response body cannot change the result. The node
+closes a connection with an unread body.
 
 - `unavailable` is safe to repeat with backoff. This includes a broken
   read, a busy node and an incomplete bucket check.
 - `unknown-outcome` means a write may have arrived. This includes a
-  deadline after submission. Check the key and its ETag before retrying.
+  deadline after submission before the status arrives. Check the key
+  and its ETag before retrying.
   A conflict on a second create can be your first write.
 - `bucket` gives the HTTP status and a short code. Only the node logs
   the provider's message, at debug level. It masks the access key ID

@@ -991,7 +991,7 @@ impl AppConnectors {
     /// Lends a PostgreSQL connection of `binding` to a transaction of
     /// `class` (ADR 0032, section 6): refused on a `read-only` binding
     /// before anything is sent; else a connection taken as a call takes
-    /// one, within `timeout_ms` and the event's `deadline`, once the
+    /// one, within the call, transaction and event deadlines, once the
     /// binding has a connection it may lend. The binding's connection
     /// line, and the call's budget, come with it.
     pub(super) async fn lend(
@@ -1000,8 +1000,8 @@ impl AppConnectors {
         deadline: Instant,
         binding: &str,
         timeout_ms: Option<u32>,
-    ) -> Result<(Lent, Connection, CallBudget, Instant), Failure> {
-        let started = std::time::Instant::now();
+    ) -> Result<(Lent, Connection, CallBudget, Instant, Instant), Failure> {
+        let started = Instant::now();
         let (pool, connection) = self.pool_for(class, binding, ConnectionKind::Postgres)?;
         if connection.read_only {
             return Err(Failure::NotAllowed(format!(
@@ -1016,7 +1016,8 @@ impl AppConnectors {
         if asked.is_zero() {
             return Err(Failure::Timeout);
         }
-        let end = deadline.min(now + asked);
+        let tx_deadline = deadline.min(started + connection.transaction_timeout());
+        let end = tx_deadline.min(now + asked);
         // The binding's breaker: refused at once while it is open, as a
         // call is; its probe goes with the lend, for `BEGIN` to decide.
         let probe = pool.admit()?;
@@ -1116,7 +1117,7 @@ impl AppConnectors {
             probe,
             own_end: now + asked,
         };
-        Ok((lent, connection, budget, end))
+        Ok((lent, connection, budget, end, tx_deadline))
     }
 
     async fn run(
@@ -1391,6 +1392,10 @@ impl AppConnectors {
                 }
             }
         }
+        if Instant::now() >= end {
+            call.finish(true);
+            return Err(Failure::Unavailable("no connection in time".into()));
+        }
         // Only the S3 client knows when the first write left. Let it
         // classify the deadline too. Never race it with a second timer.
         if let Work::S3(request) = work {
@@ -1422,7 +1427,7 @@ impl AppConnectors {
             .as_ref()
             .map(|c| (Arc::clone(&c.heard), c.heard.load(Ordering::Relaxed)));
         let since = Instant::now();
-        let mut ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
+        let mut ran = tokio::time::timeout_at(end, call.run(&work, caps, end)).await;
         if let Ok(Ok((Err(f), _))) = &mut ran {
             f.redact(&pool.url.password);
         }
@@ -1442,7 +1447,7 @@ impl AppConnectors {
             _ => {}
         }
         match ran {
-            Err(_) => {
+            Err(_) | Ok(Err(ReadError::Expired)) => {
                 let (sent, committing) = (call.sent, call.committing);
                 call.abandon();
                 Err(if committing {
@@ -1458,6 +1463,14 @@ impl AppConnectors {
                 })
             }
             Ok(Ok((answer, reusable))) => {
+                // The answer is final. Cleanup cannot change it or justify
+                // cancelling a statement that has already finished.
+                call.sent = false;
+                if let Some(conn) = &call.conn {
+                    pool.endpoints.observe(conn);
+                }
+                let reusable = reusable
+                    && matches!(tokio::time::timeout_at(end, call.cleanup()).await, Ok(true));
                 call.finish(reusable);
                 answer
             }
@@ -1499,6 +1512,7 @@ impl AppConnectors {
                     _ if committing => Failure::Unknown(
                         "the answer to COMMIT was lost: the batch may have been kept".into(),
                     ),
+                    ReadError::Expired => Failure::Timeout,
                     ReadError::TooLarge => Failure::TooLarge,
                     ReadError::Broken if work.is_batch() => {
                         Failure::Unknown(
@@ -2015,6 +2029,7 @@ fn check_redis(commands: &[Vec<Vec<u8>>]) -> Result<(), Failure> {
 /// or not at all.
 fn redis_failure(e: &ReadError, work: &Work, phase: redis::Phase) -> Failure {
     match e {
+        ReadError::Expired => Failure::Timeout,
         ReadError::TooLarge => Failure::TooLarge,
         ReadError::Protocol => {
             Failure::Unknown("the server's answer did not follow the protocol".into())
@@ -2137,6 +2152,9 @@ impl Lent {
     /// A SQL error of this connection's server, its pool's password
     /// replaced in its text ([`Failure::redact`]).
     pub(super) fn server_error(&self, e: super::PgError) -> Failure {
+        if let Some(conn) = &self.conn {
+            self.pool.endpoints.observe(conn);
+        }
         let mut f = Failure::Sql(e);
         f.redact(&self.pool.url.password);
         f
@@ -2265,13 +2283,14 @@ impl InFlight {
         &mut self,
         work: &Work,
         caps: (u64, u64),
+        end: Instant,
     ) -> Result<(Result<Answer, Failure>, bool), ReadError> {
         let conn = match &mut self.conn.as_mut().ok_or(ReadError::Broken)?.link {
             Link::Redis(conn) => {
                 // A sentinel binding's connection whose role was not
                 // confirmed for a while: asked again before anything of
                 // the call is sent.
-                if conn.role_due() && !conn.confirm_primary().await? {
+                if (conn.role_due() && !conn.confirm_primary().await?) || !conn.still_primary() {
                     return Ok((
                         Err(Failure::Unavailable(redis::sentinel::NOT_PRIMARY.into())),
                         false,
@@ -2285,30 +2304,32 @@ impl InFlight {
                     _ => &[],
                 };
                 if let Some(why) = conn.refuses_scripts(&self.pool.binding, commands) {
-                    return Ok((Err(Failure::NotAllowed(why)), conn.is_clean()));
+                    return Ok((Err(Failure::NotAllowed(why)), true));
                 }
                 let mut budget = redis::Budget::new(caps.0, caps.1);
                 return Ok(match work {
                     Work::Command(args) => {
-                        let answer = conn.command(args, &mut budget, &mut self.sent).await?;
-                        (
-                            answer.map(Answer::Reply).map_err(Failure::Server),
-                            conn.is_clean(),
-                        )
+                        let answer = conn.command(args, &mut budget, end, &mut self.sent).await?;
+                        (answer.map(Answer::Reply).map_err(Failure::Server), true)
                     }
                     Work::Pipeline(commands) => {
-                        let answers = conn.pipeline(commands, &mut budget, &mut self.sent).await?;
-                        (Ok(Answer::Replies(answers)), conn.is_clean())
+                        let answers = conn
+                            .pipeline(commands, &mut budget, end, &mut self.sent)
+                            .await?;
+                        (Ok(Answer::Replies(answers)), true)
                     }
                     Work::Atomic(commands) => {
+                        wire::before_send(end)?;
                         self.sent = true;
-                        let answer = conn.atomic(commands, &mut budget, &mut self.phase).await?;
+                        let answer = conn
+                            .atomic(commands, &mut budget, end, &mut self.phase)
+                            .await?;
                         let answer = match answer {
                             Ok(answers) => Ok(Answer::Replies(answers)),
                             Err(redis::Refusal::Transient(e)) => Err(Failure::Unavailable(e)),
                             Err(redis::Refusal::Refused(e)) => Err(Failure::NotAllowed(e)),
                         };
-                        (answer, conn.is_clean())
+                        (answer, true)
                     }
                     _ => return Err(ReadError::Protocol),
                 });
@@ -2325,7 +2346,7 @@ impl InFlight {
                             rows: matches!(call, mysql::Call::Query(_)),
                         };
                         let (answer, reusable) = conn
-                            .run_one(&statement, caps, &mut self.sent, &mut self.executed)
+                            .run_one(&statement, caps, end, &mut self.sent, &mut self.executed)
                             .await?;
                         let answer = answer.map(|o| match o {
                             wasmkeep_wit::wasmkeep::connect::mysql::Outcome::Rows(r) => {
@@ -2342,6 +2363,7 @@ impl InFlight {
                             .run_batch(
                                 statements,
                                 caps,
+                                end,
                                 (&mut self.sent, &mut self.executed),
                                 &mut self.committing,
                             )
@@ -2357,7 +2379,7 @@ impl InFlight {
                 let Work::Nats(call) = work else {
                     return Err(ReadError::Protocol);
                 };
-                let (answer, reusable) = conn.run(call, caps, &mut self.sent).await?;
+                let (answer, reusable) = conn.run(call, caps, end, &mut self.sent).await?;
                 return Ok((answer.map(Answer::Nats), reusable));
             }
             Link::S3(_) => return Err(ReadError::Protocol),
@@ -2377,7 +2399,8 @@ impl InFlight {
                     params: s.params.clone(),
                     rows: keep,
                 };
-                let (answer, reusable) = conn.run_one(&statement, caps, &mut self.sent).await?;
+                let (answer, reusable) =
+                    conn.run_one(&statement, caps, end, &mut self.sent).await?;
                 let answer = match answer {
                     Ok(Outcome::Rows(rows)) => Ok(Answer::Rows(rows)),
                     Ok(Outcome::Changed(n)) => Ok(Answer::Changed(n)),
@@ -2387,10 +2410,25 @@ impl InFlight {
             }
             Work::Batch(statements) => {
                 let (answer, reusable) = conn
-                    .run_batch(statements, caps, &mut self.sent, &mut self.committing)
+                    .run_batch(statements, caps, end, &mut self.sent, &mut self.committing)
                     .await?;
                 Ok((answer.map(Answer::Batch).map_err(Failure::Sql), reusable))
             }
+        }
+    }
+
+    /// Finish only the protocol work needed to reuse the connection.
+    async fn cleanup(&mut self) -> bool {
+        match self.conn.as_mut().map(|c| &mut c.link) {
+            Some(Link::Pg(conn)) => conn.reset_done().await,
+            // No reset was sent for a failed prepare.
+            Some(Link::Mysql(conn)) => !self.executed || conn.reset_done().await,
+            Some(Link::Redis(conn)) => {
+                conn.settle().await;
+                conn.is_clean()
+            }
+            Some(Link::Nats(conn)) => conn.cleanup().await,
+            Some(Link::S3(_)) | None => false,
         }
     }
 
@@ -3270,16 +3308,31 @@ pub(super) struct Aborted {
 impl AppConnectors {
     /// Put an in-memory S3 connection in a new pool after the bucket check.
     pub(super) async fn ready_s3(&self, class: &str, binding: &str, conn: s3::Connection) {
-        let (pool, config) = self.pool_for(class, binding, ConnectionKind::S3).unwrap();
-        pool.bucket_checked.set(()).unwrap();
-        let at = &pool.url.hosts[0];
         let work = Work::S3(s3::Call::Head("key".into()));
+        self.ready_link(class, binding, &work, |_, _| Link::S3(conn))
+            .await;
+    }
+
+    /// Seed a pool with a scripted session, already through its handshake.
+    pub(super) async fn ready_link(
+        &self,
+        class: &str,
+        binding: &str,
+        work: &Work,
+        make: impl FnOnce(&dyn Endpoints, &Endpoint) -> Link,
+    ) {
+        let (pool, config) = self.pool_for(class, binding, work.kind()).unwrap();
+        if matches!(work, Work::S3(_)) {
+            pool.bucket_checked.set(()).unwrap();
+        }
+        let at = &pool.url.hosts[0];
+        let link = make(pool.endpoints.as_ref(), at);
         let lease = pool
             .checkout(
                 class,
                 config.classes.len() > 1,
                 Instant::now() + MAX_WAIT,
-                &work,
+                work,
                 Some(at),
                 None,
             )
@@ -3290,7 +3343,7 @@ impl AppConnectors {
             class,
             Some(Conn {
                 at: at.clone(),
-                link: Link::S3(conn),
+                link,
                 heard: Arc::default(),
                 busy: None,
             }),

@@ -90,8 +90,7 @@ pub(crate) enum Failure {
     Server(String),
     /// A MySQL server answered an error, as [`Self::Sql`].
     Mysql(MysqlError),
-    /// Nobody listens: no subscriber for a NATS request, or no stream for
-    /// a publish that asked for its acknowledgement.
+    /// A bare NATS 503. A responder can send the same status.
     NoResponders,
     /// A JetStream stream refused the message.
     Jetstream(wit_nats::JetstreamError),

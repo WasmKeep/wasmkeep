@@ -70,6 +70,32 @@ async fn a_binding_that_writes_connects_to_the_host_that_takes_writes() {
     eventually("the slot freed", || c.counts("main") == Some((0, 0, 0))).await;
 }
 
+#[tokio::test]
+async fn a_demoted_postgres_batch_invalidates_the_other_idle_session() {
+    let a = server(Mode::Answer).await;
+    let b = server(Mode::Answer).await;
+    b.seen.role.store(STANDBY, Ordering::SeqCst);
+    let addrs = [a.addr, b.addr];
+    let c = connectors_for(opening(&addrs), &url_of(&addrs), 2);
+    tokio::try_join!(
+        c.call("c", far(), "main", insert(), None),
+        c.call("c", far(), "main", insert(), None)
+    )
+    .unwrap();
+    assert_eq!(c.counts("main"), Some((2, 0, 0)));
+    a.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    b.seen.role.store(PRIMARY, Ordering::SeqCst);
+    let batch = Work::Batch(vec![tx_insert(2)]);
+    let err = c.call("c", far(), "main", batch, None).await.unwrap_err();
+    assert!(
+        matches!(err, Failure::Sql(ref e) if e.sqlstate == "25006"),
+        "{err:?}"
+    );
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    assert_eq!(ran(&a, "SELECT 1"), 0);
+    assert_eq!(ran(&b, "SELECT 1"), 1);
+}
+
 /// After a failover the session on the old primary refuses a write
 /// (SQLSTATE 25006): the guest gets that error, nothing was done, and the
 /// connection is closed, not reused; the next call goes through the hosts
@@ -98,8 +124,8 @@ async fn a_session_found_read_only_is_closed_and_the_binding_follows_the_primary
         Err(Failure::Sql(e)) => assert_eq!(e.sqlstate, "25006"),
         other => panic!("{other:?}"),
     }
-    // The next: both sessions on `a` are closed at the checkout, `a` is
-    // judged again at a handshake (read-only now) and `b` is taken.
+    // The binding knows the demotion before choosing a host, so it
+    // closes both sessions and goes straight to b without reopening a.
     assert!(matches!(
         c.call("c", far(), "main", insert(), None).await,
         Ok(Answer::Changed(_))
@@ -108,13 +134,13 @@ async fn a_session_found_read_only_is_closed_and_the_binding_follows_the_primary
     assert_eq!(ran(&b, "INSERT INTO t VALUES (1)"), 1);
     assert_eq!(ran(&a, "INSERT INTO t VALUES (1)"), 3);
     eventually("both sessions on `a` closed", || {
-        a.seen.closed.load(Ordering::SeqCst) == 3
+        a.seen.closed.load(Ordering::SeqCst) == 2
     })
     .await;
     // From then on, `b` first: its idle session serves.
     assert!(c.call("c", far(), "main", insert(), None).await.is_ok());
     assert_eq!(ran(&b, "INSERT INTO t VALUES (1)"), 2);
-    assert_eq!(a.seen.accepted.load(Ordering::SeqCst), 3);
+    assert_eq!(a.seen.accepted.load(Ordering::SeqCst), 2);
     assert_eq!(b.seen.accepted.load(Ordering::SeqCst), 1);
 }
 

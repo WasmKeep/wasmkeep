@@ -176,7 +176,9 @@ After a failover, without a restart:
 - a write the old primary refuses because it turned read-only (error
   1290, or 1836 on MariaDB) is answered as that error: nothing of it was
   done. Its session is closed, with every other idle session to that
-  host, and the next connection goes through the hosts again;
+  host, and the next connection goes through the hosts again. This
+  includes a refusal within a batch. Even a read skips idle sessions
+  on the demoted host.
 - idle sessions to a server that stopped are closed when next taken.
 
 A binding of one host keeps any server that answers. Only `read_only` and
@@ -256,7 +258,13 @@ one server.
 
 ## The session and its reset
 
-After every call the node sends `COM_RESET_CONNECTION`, then the session's
+If time runs out during checkout, the node returns `unavailable`
+without sending the statement. Once a statement or batch has a
+confirmed answer, a stalled reset closes that session. The caller
+keeps the answer, including a confirmed commit.
+
+Before reusing a session after execution the node sends
+`COM_RESET_CONNECTION`, then the session's
 settings again, in the call's last round trip: user variables, named
 locks (`GET_LOCK`), temporary tables, prepared statements and session
 variables a statement changed (`SET` is refused, but a procedure can) never

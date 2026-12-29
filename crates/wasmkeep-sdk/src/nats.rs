@@ -26,9 +26,9 @@
 //! let price = String::from_utf8_lossy(&reply.payload);
 //! ```
 //!
-//! **What an error means** ([`Error`]): [`Error::is_safe_to_retry`] when
-//! nothing was published (`unavailable`, `no-responders`);
-//! [`Error::is_unknown_outcome`] when the message may have been delivered
+//! [`Error::is_safe_to_retry`] covers `unavailable` and `no-responders`.
+//! For the latter, retry only if your services never send a bare 503.
+//! Check [`Error::is_unknown_outcome`] if the message may have been delivered
 //! or kept (`timeout`, `unknown-outcome`, and `too-large` on a reply). The
 //! host never sends a message twice: a retry is the caller's, and a
 //! publish into a stream retried after an unknown outcome carries a
@@ -187,8 +187,8 @@ pub enum Error {
     /// "orders" is refused by the server's permissions` (the node's text,
     /// never the server's).
     Server(String),
-    /// Nobody listens: no subscriber for a request, or no stream for a
-    /// publish to a stream. Nothing was kept.
+    /// The no-responders status. A service can send the same bare 503
+    /// after acting on a request.
     NoResponders,
     /// The stream refused the message, and did not keep it: its status
     /// code, JetStream's own code (`10071` for a wrong last sequence) and
@@ -261,7 +261,8 @@ impl Error {
         }
     }
 
-    /// Whether nothing was published: the call may be sent again as it is.
+    /// True for unavailable and no responders. For no responders, retry
+    /// only if your services never send a bare 503 themselves.
     pub fn is_safe_to_retry(&self) -> bool {
         matches!(self, Self::Unavailable(_) | Self::NoResponders)
     }
@@ -271,7 +272,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Server(s) => write!(f, "server: {s}"),
-            Self::NoResponders => f.write_str("no responders: nothing was kept"),
+            Self::NoResponders => {
+                f.write_str("no responders: retry only if your services never send a bare 503")
+            }
             Self::Jetstream(e) => write!(
                 f,
                 "jetstream {} ({}): {}",
@@ -303,6 +306,10 @@ mod tests {
         let publish = |e| Error::lift(e, Call::Publish);
         assert!(publish(connect(ConnectError::Unavailable("x".into()))).is_safe_to_retry());
         assert!(publish(wit::Error::NoResponders).is_safe_to_retry());
+        assert_eq!(
+            publish(wit::Error::NoResponders).to_string(),
+            "no responders: retry only if your services never send a bare 503"
+        );
         assert!(publish(connect(ConnectError::Timeout)).is_unknown_outcome());
         assert!(publish(connect(ConnectError::UnknownOutcome("x".into()))).is_unknown_outcome());
         assert!(!publish(connect(ConnectError::TooLarge)).is_unknown_outcome());

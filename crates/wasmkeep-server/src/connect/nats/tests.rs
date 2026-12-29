@@ -169,6 +169,23 @@ fn the_largest_message_comes_from_info_within_the_request_cap() {
 }
 
 #[test]
+fn nats_info_defaults_only_absent_fields() {
+    assert_eq!(Info::parse(b"{}"), Some(Info::default()));
+    for field in [
+        "headers",
+        "tls_required",
+        "tls_available",
+        "ldm",
+        "max_payload",
+    ] {
+        for value in ["null", r#""false""#, "[]"] {
+            let json = format!(r#"{{"{field}":{value}}}"#);
+            assert_eq!(Info::parse(json.as_bytes()), None, "{json}");
+        }
+    }
+}
+
+#[test]
 fn a_reply_status_and_its_headers_are_read_within_the_cap() {
     let (status, headers) = parse_headers(b"NATS/1.0 503\r\n\r\n", 10).unwrap();
     assert_eq!((status, headers.len()), (Some(503), 0));
@@ -335,6 +352,10 @@ fn a_stream_answer_is_an_ack_a_refusal_or_an_unknown_outcome() {
         &b"not json"[..],
         b"{}",
         br#"{"stream":"S"}"#,
+        br#"{"stream":"S","seq":42,"duplicate":"true"}"#,
+        br#"{"stream":"S","seq":42,"duplicate":1}"#,
+        br#"{"stream":"S","seq":42,"duplicate":null}"#,
+        br#"{"duplicate":true,"error":{"code":400,"err_code":1,"description":"x"}}"#,
         b"[]",
         br#"{"error":null}"#,
         br#"{"error":{}}"#,
@@ -371,6 +392,10 @@ enum Mode {
     /// A responder answers a request with a `503` status of its own,
     /// after acting on it: a description and a header of its own.
     ResponderStatus,
+    /// A service recorded the operation before sending a bare 503.
+    BareStatus,
+    /// Replies on the inbox but ignores the following PING.
+    NoPong,
     /// Closes the connection on the first bytes of a call.
     Cut,
     /// Refuses `CONNECT` as unauthorized.
@@ -541,6 +566,7 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     io.write_all(b"PONG\r\n").await?;
                 }
             }
+            "PING" if mode == Mode::NoPong => {}
             "PING" => {
                 if mode == Mode::PingFirst {
                     io.write_all(b"PING\r\nINFO {\"headers\":true}\r\n").await?;
@@ -610,8 +636,13 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             block.len()
                         )
                     }
-                    Mode::ResponderStatus => {
-                        let block = "NATS/1.0 503 Busy\r\nX-Done: 1\r\n\r\n";
+                    Mode::ResponderStatus | Mode::BareStatus => {
+                        seen.lock().unwrap().push("order saved".into());
+                        let block = if mode == Mode::BareStatus {
+                            "NATS/1.0 503\r\n\r\n"
+                        } else {
+                            "NATS/1.0 503 Busy\r\nX-Done: 1\r\n\r\n"
+                        };
                         format!(
                             "HMSG {reply} {sid} {} {}\r\n{block}\r\n",
                             block.len(),
@@ -799,6 +830,84 @@ async fn a_request_waits_for_its_reply_on_its_own_subject() {
 }
 
 #[tokio::test]
+async fn a_services_bare_503_is_indistinguishable_from_no_responders() {
+    let s = server(Mode::BareStatus).await;
+    let c = connectors(s.addr, &plain(s.addr));
+    assert_eq!(
+        run(&c, Call::Request(message("orders"))).await.unwrap_err(),
+        Failure::NoResponders
+    );
+    assert_eq!(
+        s.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == "order saved")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_reply_survives_a_missing_trailing_pong() {
+    let s = server(Mode::NoPong).await;
+    let c = connectors(s.addr, &plain(s.addr));
+    let work = Work::Nats(Call::Request(message("svc")));
+    let end = tokio::time::Instant::now() + Duration::from_millis(300);
+    let result = c.call("c", end, "main", work, None).await.unwrap();
+    assert!(
+        matches!(result, crate::connect::pool::Answer::Nats(Answer::Reply(r)) if r.payload == b"hello")
+    );
+    assert_eq!(c.counts("main"), Some((0, 0, 0)));
+}
+
+#[tokio::test]
+async fn a_status_survives_a_blocked_unsubscribe() {
+    // One byte in each direction. Read exactly through PING, then stop.
+    let (client, mut peer) = tokio::io::duplex(1);
+    let addr = "127.0.0.1:4222".parse().unwrap();
+    let c = connectors(addr, &plain(addr));
+    let work = Work::Nats(Call::Request(message("svc")));
+    c.ready_link("c", "main", &work, |_, _| {
+        crate::connect::pool::Link::Nats(Conn {
+            io: Box::new(client),
+            buf: BytesMut::new(),
+            idle_since: tokio::time::Instant::now(),
+            socket: None,
+            max_message: 4096,
+            sid: 0,
+            owed_pongs: 0,
+            spoiled: false,
+            unsubscribe: false,
+            pending_pong: false,
+        })
+    })
+    .await;
+    let server = tokio::spawn(async move {
+        let mut data = Vec::new();
+        while !data.ends_with(b"PING\r\n") {
+            data.push(peer.read_u8().await.unwrap());
+        }
+        let inbox = std::str::from_utf8(&data)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap();
+        let block = "NATS/1.0 503\r\n\r\n";
+        let n = block.len();
+        peer.write_all(format!("PONG\r\nHMSG {inbox} 1 {n} {n}\r\n{block}\r\n").as_bytes())
+            .await
+            .unwrap();
+        peer
+    });
+    let end = tokio::time::Instant::now() + Duration::from_millis(300);
+    let result = c.call("c", end, "main", work, None).await;
+    let _peer = server.await.unwrap();
+    assert_eq!(result.unwrap_err(), Failure::NoResponders);
+    assert_eq!(c.counts("main"), Some((0, 0, 0)));
+}
+
+#[tokio::test]
 async fn nobody_listening_is_no_responders() {
     let s = server(Mode::NoResponders).await;
     let c = connectors(s.addr, &plain(s.addr));
@@ -813,7 +922,7 @@ async fn nobody_listening_is_no_responders() {
     );
 }
 
-/// #619: a responder's own `503` (it acted on the request, then answered
+/// #619: a responder's decorated `503` (it acted on the request, then answered
 /// that status) is not the server's "no responders": the request may have
 /// run, so it is `unknown-outcome`, never safe to retry.
 #[tokio::test]
@@ -828,7 +937,7 @@ async fn a_responders_own_503_is_not_no_responders() {
 }
 
 #[test]
-fn only_the_servers_own_503_reads_as_no_responders() {
+fn only_the_servers_503_format_reads_as_no_responders() {
     let reads = |block: &str, payload: &[u8]| {
         let (status, headers) = parse_headers(block.as_bytes(), 16).unwrap();
         servers_no_responders(status, block.as_bytes(), &headers, payload)

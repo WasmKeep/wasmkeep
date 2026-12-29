@@ -51,7 +51,8 @@ curl 'localhost:8080/actor/orders/ada/quote?item=tea'                           
 
 A `503` with `Retry-After` means nothing was published (`unavailable`)
 or the outcome is unknown: resend the same request, with the same key.
-Without the stream the publish answers `503 nobody listens`.
+Without the stream the publish answers `503 no responders (bare 503)`.
+Retry that status only if your services never send a bare 503 themselves.
 
 The class is `access = "open"` to keep the example short: anyone can
 publish an order for any customer. A real app puts a front, or an access

@@ -15,8 +15,8 @@
 //	// A service's answer.
 //	reply, err := nats.Request("events", "pricing.quote", []byte("sku-1"))
 //
-// What an error means ([*Error]): SafeToRetry when nothing was published
-// (Unavailable, NoResponders); UnknownOutcome when the message may have been
+// SafeToRetry covers Unavailable and NoResponders. For NoResponders, retry
+// only if your services never send a bare 503. UnknownOutcome means the message may have been
 // delivered or kept (Timeout, UnknownOutcome, and TooLarge on a reply). The host
 // never sends a message twice: a retry is the caller's, and a publish into a
 // stream retried after an unknown outcome carries a `Nats-Msg-Id` header, so
@@ -40,8 +40,8 @@ type Kind string
 const (
 	// Server: the server's permissions refused the message (the node's text).
 	Server Kind = "server"
-	// NoResponders: nobody listens (no subscriber for a request, no stream for
-	// a publish to a stream): nothing was kept, safe to retry.
+	// NoResponders is the bare 503 status. A service can send it after
+	// acting on a request.
 	NoResponders Kind = "no-responders"
 	// JetStream: the stream refused the message and did not keep it
 	// ([Error.Code], [Error.ErrCode]).
@@ -91,8 +91,8 @@ var (
 	ErrTooLarge       = &Error{Kind: TooLarge}
 )
 
-// SafeToRetry: nothing was published (Unavailable, NoResponders), so sending it
-// again cannot deliver it twice.
+// SafeToRetry reports Unavailable or NoResponders. For NoResponders,
+// retry only if your services never send a bare 503 themselves.
 func (e *Error) SafeToRetry() bool { return e.Kind == Unavailable || e.Kind == NoResponders }
 
 // Is matches any *Error of the same kind.
@@ -104,7 +104,7 @@ func (e *Error) Is(target error) bool {
 func (e *Error) Error() string {
 	switch e.Kind {
 	case NoResponders:
-		return "no responders: nothing was kept"
+		return "no responders: retry only if your services never send a bare 503"
 	case JetStream:
 		return "jetstream " + strconv.Itoa(int(e.Code)) + " (" + strconv.Itoa(int(e.ErrCode)) + "): " + e.Detail
 	case NotAllowed:

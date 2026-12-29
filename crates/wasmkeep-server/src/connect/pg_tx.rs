@@ -398,7 +398,7 @@ impl TxHandle {
                     () = closed(narrowed) => Err(Ended::Narrowed),
                     ran = tokio::time::timeout_at(
                         end,
-                        conn.run_in_transaction(&statement, shared.caps, &mut sent),
+                        conn.run_in_transaction(&statement, shared.caps, end, &mut sent),
                     ) => Ok(ran),
                 }
             }
@@ -443,6 +443,7 @@ impl TxHandle {
                 Err(match e {
                     // Nothing of the transaction is kept: its connection
                     // closed before any COMMIT.
+                    ReadError::Expired => Failure::Timeout,
                     ReadError::TooLarge => Failure::TooLarge,
                     ReadError::Broken => Failure::Unknown(
                         "the connection broke: the transaction was rolled back".into(),
@@ -494,6 +495,14 @@ impl TxHandle {
         let budget = shared.connectors.budget()?;
         let mut lent = shared.take(&mut state).await?;
         let end = event_deadline.min(shared.deadline);
+        if Instant::now() >= end {
+            shared.stop_timer();
+            shared.ended(&mut state, Ended::TimedOut);
+            shared.count_rollback(Ended::TimedOut);
+            // Closing an uncommitted session rolls it back.
+            lent.give_back(false);
+            return Err(Failure::Timeout);
+        }
         let mut committing = false;
         lent.busy = true;
         let ended = match lent.wire() {
@@ -719,12 +728,14 @@ async fn begin_counted(
     let started = Instant::now();
     let lent = connectors.lend(class, deadline, binding, timeout_ms).await;
     connectors.begin_waited(binding, started.elapsed());
-    let (mut lent, connection, budget, end) = lent?;
+    let (mut lent, connection, budget, end, tx_deadline) = lent?;
     // The binding's breaker, if this `begin` is its probe: decided by the
     // answer to `BEGIN`, released when this ends without one.
     let _probe = lent.take_probe();
-    let tx_deadline = deadline.min(started + connection.transaction_timeout());
-    let end = end.min(tx_deadline);
+    if Instant::now() >= end {
+        lent.give_back(true);
+        return Err(Failure::Unavailable("no connection in time".into()));
+    }
     let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1);
     // The server's own bounds, should the node stop: a statement, and a
     // stretch idle in the transaction, at most what is left of its life
@@ -738,7 +749,7 @@ async fn begin_counted(
     let since = Instant::now();
     let begun = match lent.wire() {
         Some(conn) => {
-            tokio::time::timeout_at(end, conn.begin(statement_ms, idle_ms, &mut sent)).await
+            tokio::time::timeout_at(end, conn.begin(statement_ms, idle_ms, end, &mut sent)).await
         }
         None => Ok(Err(ReadError::Protocol)),
     };
@@ -751,6 +762,11 @@ async fn begin_counted(
         _ => {}
     }
     match begun {
+        Ok(Err(ReadError::Expired)) => {
+            lent.busy = false;
+            lent.give_back(true);
+            return Err(Failure::Unavailable("no connection in time".into()));
+        }
         Ok(Ok(Ok(()))) => lent.busy = false,
         Ok(Ok(Err(e))) => {
             // A session the server refused BEGIN on is not reused.

@@ -74,8 +74,8 @@ const (
 	// The server refused the message: `Permissions Violation for
 	// Publish to "orders"`.
 	Error_Server uint8 = 0
-	// Nobody listens: no subscriber for a request, or no stream for a
-	// publish that asked for its acknowledgement. Nothing was kept.
+	// The no-responders status. Retry only if your services never
+	// send a bare 503 themselves.
 	Error_NoResponders uint8 = 1
 	// The stream refused the message, and did not keep it.
 	Error_Jetstream uint8 = 2

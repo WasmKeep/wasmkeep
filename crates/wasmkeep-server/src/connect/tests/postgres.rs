@@ -16,6 +16,55 @@ use super::super::{CONNECT_FAILED, Failure};
 use super::support::*;
 
 #[tokio::test]
+async fn an_expired_checkout_sends_no_statement() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let mut call = Box::pin(c.call("c", far(), "main", insert(), Some(50)));
+    assert!(futures_util::poll!(call.as_mut()).is_pending());
+    eventually("handshake started", || {
+        s.seen.startups.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let result = call.await;
+    eventually("slot returned", || {
+        c.counts("main")
+            .is_some_and(|(_, used, closing)| used + closing == 0)
+    })
+    .await;
+    assert_eq!(ran(&s, "INSERT INTO t VALUES (1)"), 0);
+    assert!(matches!(result, Err(Failure::Unavailable(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn postgres_answers_survive_a_stalled_reset() {
+    for work in [Work::Batch(vec![tx_insert(1)]), insert(), select()] {
+        let s = server(Mode::StallAtReset).await;
+        let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+        let batch = matches!(work, Work::Batch(_));
+        let result = c.call("c", far(), "main", work, Some(300)).await.unwrap();
+        if batch {
+            assert!(matches!(result, Answer::Batch(ref rows) if rows.len() == 1));
+            assert_eq!(ran(&s, "COMMIT"), 1);
+        }
+        assert_eq!(ran(&s, "DISCARD ALL"), 1);
+        assert_eq!(c.counts("main"), Some((0, 0, 0)));
+    }
+    let s = server(Mode::StallAtReset).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    s.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    let err = c
+        .call("c", far(), "main", insert(), Some(300))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Failure::Sql(ref e) if e.sqlstate == "25006"),
+        "{err:?}"
+    );
+    assert_eq!(c.counts("main"), Some((0, 0, 0)));
+}
+
+#[tokio::test]
 async fn a_call_reads_rows_and_resets_the_connection_before_reusing_it() {
     let s = server(Mode::Answer).await;
     let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);

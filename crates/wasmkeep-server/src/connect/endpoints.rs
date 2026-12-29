@@ -116,6 +116,10 @@ pub(super) trait Endpoints: Send + Sync {
     /// connection and the kind already know.
     fn fit(&self, conn: &Conn, work: &Work) -> Fit;
 
+    /// Publish a change learned during a call, even if the session
+    /// will be discarded without another checkout.
+    fn observe(&self, _conn: &Conn) {}
+
     /// A Redis cluster binding's map (`mode = "cluster"`): its calls are
     /// routed by slot and follow redirects ([`super::redis::cluster`]),
     /// and its connections' handshakes keep the map up to date.

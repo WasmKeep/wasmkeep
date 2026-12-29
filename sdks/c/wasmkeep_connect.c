@@ -776,7 +776,7 @@ static void nats_failed(wasmkeep_connect_nats_error_t *e, bool request) {
   switch (e->tag) {
     case WASMKEEP_CONNECT_NATS_ERROR_SERVER: failed("server", "server", &e->val.server, false); break;
     case WASMKEEP_CONNECT_NATS_ERROR_NO_RESPONDERS:
-      failed("no-responders", "no responders: nothing was kept", NULL, false);
+      failed("no-responders", "no responders: retry only if your services never send a bare 503", NULL, false);
       last.safe_to_retry = true;
       break;
     case WASMKEEP_CONNECT_NATS_ERROR_JETSTREAM: {

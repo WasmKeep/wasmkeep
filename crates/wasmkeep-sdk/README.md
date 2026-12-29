@@ -365,9 +365,10 @@ let reply = nats::request("events", "pricing.quote", b"sku-1")?;
 `publish` returns once the server has the message (a `PING` answered),
 which says nothing of a JetStream stream; `publish_to_stream` waits for
 the stream's acknowledgement. Errors: `Server` (a permissions refusal),
-`NoResponders` (nobody listens; nothing kept), `Jetstream` (the stream
+`NoResponders` (a bare 503), `Jetstream` (the stream
 refused it, with its codes), and the connector errors `pg`'s have, with
-`is_safe_to_retry` and `is_unknown_outcome`. Key a publish that may be
+`is_safe_to_retry` and `is_unknown_outcome`. Retry `NoResponders` only if
+your services never send a bare 503 themselves. Key a publish that may be
 retried with a `Nats-Msg-Id` header (`examples/nats` does). A component
 imports `wasmkeep:connect/nats` only if it calls these functions, and is
 deployed only once every node carries it.

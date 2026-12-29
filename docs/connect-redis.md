@@ -318,7 +318,9 @@ The URL's hosts
 are seeds: the node asks the first that answers for the
 cluster's shards (`CLUSTER SHARDS`, or `CLUSTER SLOTS` before Redis 7)
 and keeps the map of its 16,384 slots, asked again by each new
-connection. The database is 0 (a cluster has no other); a URL naming
+connection. A malformed endpoint or TLS port invalidates the shard
+answer. A null endpoint can still use the node's advertised IP.
+The database is 0 (a cluster has no other). A URL naming
 another is refused at the call. Then:
 
 - **Each command goes to the primary of its key's slot.** The node knows
@@ -342,10 +344,13 @@ another is refused at the call. Then:
   slot's new node.
 - **A pipeline is split by node,** each part sent in order, one part
   after another, and the replies come back in the order of the commands.
-  Commands on one key keep their order; commands on different slots have
-  none between them, as on any cluster. A command whose slot kept moving
-  answers its own `TRYAGAIN` error, having not run. Once any part ran, a
-  part that cannot be sent makes the call `unknown-outcome`, never
+  Commands on one slot keep their order. Different slots have no order
+  between them. If a later command on the same slot may have run, the
+  node skips the earlier command's redirect. That command gets its own
+  `TRYAGAIN` saying it did not run, just as when its slot keeps moving.
+  A stalled map refresh closes the connection and preserves the replies
+  already read. Once any part ran, a part that cannot be sent makes
+  the call `unknown-outcome`, never
   `unavailable`. The answer's caps hold for the whole pipeline.
 - **An atomic block runs on one node,** so all its keys must hash to one
   slot: give them a hash tag (`{user42}:visits`, `{user42}:seen`; only
@@ -452,10 +457,14 @@ redis://:password@sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/0
 - **The primary is confirmed.** A new connection asks its server `ROLE`
   after `AUTH` and `SELECT`, and is kept only on a primary; a pooled
   connection asks again before a call once its last answer is a second
-  old. A server that is no longer the primary answers the call
-  `unavailable` (nothing was sent), its connection is closed and the
-  sentinels are asked again. The URL's user needs `ROLE` (it is in
-  `@admin`; the default user has it).
+  old. After `ROLE` the node checks the address again. If Sentinel named
+  another primary during the wait, even a `master` reply from the old one
+  cannot authorize the call. The node closes the connection and returns
+  `unavailable` without sending the command, as it does if the role changed
+  or the call ran out of time while waiting for confirmation. An atomic
+  block checks the address again after `MULTI`, before sending the
+  commands and `EXEC`. The URL's user needs `ROLE` (it is in `@admin`,
+  which the default user has).
 - **After a failover.** A write sent to a server that became a replica
   returns `READONLY`. A plain command did not run. A script or function
   can return the same error after writing, so its outcome is unknown.
@@ -486,9 +495,9 @@ redis://:password@sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/0
 
 Sentinel's replication is asynchronous, so a failover can lose writes
 the old primary acknowledged before its replica took them, and writes it
-took after the replica stopped following it, whatever the client does:
-the node bounds how long it goes on writing to the old primary (a
-second or two once the sentinels name the new one), nothing more. Keep
+took after the replica stopped following it. The two-second refresh
+interval does not bound how quickly Sentinel detects a change or how
+long its reply takes. Work already sent can still run. Keep
 writes keyed ([the failure model](#the-failure-model)), and set
 `min-replicas-to-write` on the servers if losing them matters.
 
