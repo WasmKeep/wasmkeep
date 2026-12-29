@@ -763,6 +763,39 @@ mod bucket {
             .unwrap();
     }
 
+    /// ADR 0068, section 6. A node of the version before, whose lease lands after the first
+    /// listing of `finalize` and which read the floor before it was written, is live beside it.
+    /// The floor stays, and the gate is shut until that node is gone.
+    #[tokio::test]
+    async fn a_node_that_passed_before_the_floor_was_written_keeps_the_gate_shut() {
+        let since = HISTORY_BY_RECORD_RELEASE;
+        let (before, older) = (since.previous().unwrap(), "late");
+        let b = bucket();
+        let put = async |id: &str, version: Minor, state: &str, words: &str| {
+            let body = node_body(id, &patch(version), state, words);
+            b.put_body(&format!("nodes/{id}"), body).await.unwrap();
+        };
+        floor::raise(&b, "formats/acme/shop/floor", before)
+            .await
+            .unwrap();
+        put("new", since, "live", crate::ancestry::WORD).await;
+        let gate_now = async || {
+            let listed = list_nodes(&b).await.unwrap();
+            let live = listed.nodes.iter();
+            let live = live.filter(|n| crate::membership::is_live(n, NOW, HORIZON));
+            history_by_record(Ok(floor_of(&b).await), live)
+        };
+        assert!(matches!(gate_now().await, Err(Blocked::Floor { .. })));
+        let raised = finalize_write(&b, "acme", "shop", since, NOW, HORIZON).await;
+        assert_eq!(raised, Ok(Finalize::Raise(Some(before), since)));
+        put(older, before, "live", "witness").await;
+        let seen = finalize_confirm(&b, "acme", "shop", since, NOW, HORIZON).await;
+        assert_eq!(seen.unwrap().late.len(), 1);
+        assert!(matches!(gate_now().await, Err(Blocked::OlderNodes { .. })));
+        put(older, before, "released", "witness").await;
+        assert_eq!(gate_now().await, Ok(()));
+    }
+
     /// Section 4: refused while a live node is older (nothing written),
     /// accepted once it stopped, idempotent after, and the second listing
     /// names a stopped older node without failing.
@@ -1732,4 +1765,39 @@ fn manifest_11_needs_the_floor_and_every_node_to_run_jobs() {
     assert!(matches!(gate(eleven, floor.clone(), [&ready, &preview]),
         Err(Blocked::Nodes { word: "jobs", nodes, .. }) if nodes == ["preview"]));
     gate(eleven, floor, [&ready]).unwrap();
+}
+
+/// ADR 0068, section 6. The app's floor is asked, and every live node: one below the floor
+/// that is still there, having passed its checks before the floor was written, and one that
+/// does not say the word.
+#[test]
+fn a_history_is_by_its_record_only_with_the_floor_and_every_live_nodes_word() {
+    let since = HISTORY_BY_RECORD_RELEASE;
+    let before = since.previous().unwrap();
+    let word = crate::ancestry::WORD;
+    let new = node("new", &patch(since), "live", word);
+    let next = node("next", &patch(since.next()), "live", word);
+    let older = node("older", &patch(before), "live", "witness sealed-state");
+    let silent = node("silent", &patch(since), "live", "witness");
+    for floor in [None, Some(before)] {
+        assert!(matches!(
+            history_by_record(Ok(floor), [&new]),
+            Err(Blocked::Floor { needs, .. }) if needs == since
+        ));
+    }
+    let floor = || Ok(Some(since));
+    assert!(matches!(
+        history_by_record(floor(), [&new, &older]),
+        Err(Blocked::OlderNodes { nodes, .. }) if nodes == [format!("older ({})", patch(before))]
+    ));
+    assert!(matches!(
+        history_by_record(floor(), [&new, &silent]),
+        Err(Blocked::Nodes { word: found, nodes, .. }) if found == word && nodes == ["silent"]
+    ));
+    assert!(matches!(
+        history_by_record(Err(Unknown { len: 3 }), [&new]),
+        Err(Blocked::FloorUnreadable { len: 3 })
+    ));
+    assert_eq!(history_by_record(floor(), [&new, &next]), Ok(()));
+    assert_eq!(history_by_record(Ok(Some(since.next())), [&next]), Ok(()));
 }

@@ -26,6 +26,10 @@ use crate::local_heads::Requirement;
 use crate::recorded_head::Position;
 use crate::replication::{EMPTY, Listing, Plan, PlanError, SegmentId, plan_restore};
 
+/// The capability word (heartbeat line 11) of a node that does what ADR 0068 says.
+/// All of it is behind one gate ([`crate::upgrade::history_by_record`]).
+pub const WORD: &str = "history-by-record";
+
 /// What a record says of the history: the hold of generation `hold` took `end` as
 /// its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

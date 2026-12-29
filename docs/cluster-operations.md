@@ -39,7 +39,8 @@ warning: mixed plain and TLS nodes: b still plain while a use the cluster listen
   each runs, the capability words it announces of those that not every node
   does (`WORDS`, `words` in `--json`: `witness`, `place`, `load-moves`,
   `wasi3`, `traces`, `jobs`, `sealed-state`: a setting, a missing cluster listener or a
-  missing key withholds them), the app it serves, its advertised and cluster addresses, and
+  missing key withholds them; and `history-by-record`, which a node of an older
+  version lacks), the app it serves, its advertised and cluster addresses, and
   whether it publishes a TLS pin. **State** is whether it takes actors:
   `serving`, or, while it is drained ([ADR 0014](adr/0014-draining-a-node-and-moving-an-actor.md)),
   `draining`, `drained` (no actors or WebSockets left) or `stuck` (actors

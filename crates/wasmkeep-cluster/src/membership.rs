@@ -119,6 +119,12 @@ pub struct NodeInfo {
     /// The peer runs scheduled jobs (ADR 0062). Reading the manifest alone
     /// does not qualify a node.
     pub can_run_jobs: bool,
+    /// It decides which history is an actor's by the ownership record too, and
+    /// writes the record as the anchor of what it restored (capability word
+    /// `history-by-record`, ADR 0068). Until every live node of an app says so,
+    /// none does it ([`crate::upgrade::history_by_record`]). `false` from nodes
+    /// that predate it.
+    pub can_history_by_record: bool,
     /// Its claims, by binding (heartbeat line 11, `pool:<binding>=<claim>`,
     /// ADR 0055, section 2): the most connections it may hold for each
     /// binding with a total in the version it runs. Empty from a node that
@@ -451,6 +457,7 @@ impl NodeInfo {
             can_witness: words.can_witness,
             can_wasi3: words.can_wasi3,
             can_run_jobs: words.can_run_jobs,
+            can_history_by_record: words.can_history_by_record,
             pool_claims: words.pool_claims,
             witness_store: words.witness_store,
             witness_says: words.witness_says,
@@ -487,6 +494,7 @@ impl NodeInfo {
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
             (self.can_run_jobs, "jobs"),
+            (self.can_history_by_record, crate::ancestry::WORD),
             (self.can_load_moves, crate::rebalance::by_load::WORD),
             (self.can_sealed_state, crate::sealed_state::WORD),
         ]
@@ -526,6 +534,7 @@ impl NodeInfo {
             can_witness: words.contains(&"witness"),
             can_wasi3: words.contains(&"wasi3"),
             can_run_jobs: words.contains(&"jobs"),
+            can_history_by_record: words.contains(&crate::ancestry::WORD),
             pool_claims: crate::pool_total::claims(words.iter().copied()),
             witness_store: words
                 .iter()
@@ -1005,6 +1014,10 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_witness: self.witness_enabled(),
             can_wasi3: self.wasi3,
             can_run_jobs: self.jobs_source.get().is_some_and(|source| (source.0)()),
+            // Every build that has it says so, from its release on: what a node writes of
+            // itself does not change before that.
+            can_history_by_record: crate::app_format::floor::Minor::of_node_version(&self.version)
+                .is_some_and(|this| this >= crate::upgrade::HISTORY_BY_RECORD_RELEASE),
             pool_claims: self.pool_claims(),
             witness_store,
             witness_says,

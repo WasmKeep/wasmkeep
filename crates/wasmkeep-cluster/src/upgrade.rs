@@ -675,6 +675,15 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[crate::sealed_state::WORD]),
         "a_line_says_where_an_app_with_files_is_on_its_way",
     ),
+    // No form of its own: what the head and the stamp of an ownership record mean, and what a
+    // restore leaves out by them (ADR 0068). A node from before may stamp what another history
+    // follows, or restore what the record leaves out, so none does it beside one.
+    row(
+        HISTORY_BY_RECORD,
+        HISTORY_BY_RECORD_RELEASE,
+        Rule::Gate(&[crate::ancestry::WORD]),
+        "a_history_is_by_its_record_only_with_the_floor_and_every_live_nodes_word",
+    ),
     // The furthest `state-keys/current` this node saw of an encrypted app, in
     // its data directory (ADR 0051, section 8). An older binary does not read
     // it; one that a node cannot read refuses the app until the operator
@@ -713,6 +722,28 @@ pub const OLD_FILES_SEALING_BUILT: bool = true;
 
 /// The release that does: the `since` of the row of that line.
 pub const OLD_FILES_SEALING_RELEASE: Minor = m(0, 27);
+
+/// The row of the one gate of ADR 0068.
+pub const HISTORY_BY_RECORD: &str = "an actor's history, by its ownership record";
+
+/// The release that decides so: the `since` of that row.
+pub const HISTORY_BY_RECORD_RELEASE: Minor = m(0, 28);
+
+/// Whether the record says which history is an actor's, for everybody who reads or writes
+/// one of the app (ADR 0068, section 6), from the app's floor as read and its live nodes: the
+/// floor is at [`HISTORY_BY_RECORD_RELEASE`], and every live node says
+/// [`crate::ancestry::WORD`]. A node that passed its checks before the floor was written is
+/// live for as long as it holds an actor, and keeps the gate shut.
+///
+/// # Errors
+/// What blocks, naming the nodes.
+pub fn history_by_record<'a>(
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    let row = format(HISTORY_BY_RECORD).ok_or(Blocked::FloorUnreadable { len: 0 })?;
+    gate(row, floor, live)
+}
 
 /// The first version that backs up a sealed app and verifies such a backup, given
 /// its key: before the one that lets an app be sealed. An older `wasmkeep backup`

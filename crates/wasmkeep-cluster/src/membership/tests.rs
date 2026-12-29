@@ -181,6 +181,7 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -236,6 +237,7 @@ fn tls_node() -> NodeInfo {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -470,6 +472,7 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -559,11 +562,36 @@ fn a_node_says_the_word_that_a_process_of_0_19_asks_for() {
         payload.lines().nth(8).unwrap().to_owned()
     };
     let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
+    // Whatever version these tests run as.
+    let a = a.with_version("0.27.3");
     assert_eq!(line(&a), "multi-app");
     a.set_witness_enabled(true);
     assert_eq!(line(&a), "multi-app witness");
     let read = NodeInfo::decode(&a.info().encode()).unwrap();
     assert_eq!(read.capabilities().collect::<Vec<_>>(), ["witness"]);
+}
+
+/// ADR 0068, section 6: the word is said from its release on, by a pre-release of it too,
+/// and is read back; a node from before writes of itself what it always did.
+#[test]
+fn a_node_says_that_it_goes_by_the_record_from_its_release_on() {
+    let mem = Mem::default();
+    let t = Cell::new(0);
+    let release = crate::upgrade::HISTORY_BY_RECORD_RELEASE;
+    let before = release.previous().unwrap();
+    for (version, says) in [
+        (format!("{before}.9"), false),
+        (format!("{before}.9+0123456789ab"), false),
+        (format!("{release}.0"), true),
+        (format!("{release}.0-rc1"), true),
+        (format!("{}.0+0123456789ab", release.next()), true),
+        ("next".to_owned(), false),
+    ] {
+        let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
+        let a = a.with_version(&version);
+        let read = NodeInfo::decode(&a.info().encode()).unwrap();
+        assert_eq!(read.announces(crate::ancestry::WORD), says, "{version}");
+    }
 }
 
 /// ADR 0038: a node says its process's id, when it has one; one that is no id
@@ -827,6 +855,7 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
