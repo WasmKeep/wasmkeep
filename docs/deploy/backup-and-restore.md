@@ -990,7 +990,10 @@ After an error, rerun with the same options; the journal pins the run even
 if `latest` moved. A process killed while holding
 `apps/<tenant>/<app>/restore-lock` requires an operator to confirm that the
 old restore process is stopped, wait at least 40 seconds for its outstanding
-requests, delete **only that lock**, and rerun. An unlocked lock record is
+requests, delete **only that lock**, and rerun. From 0.26.1, `state seal
+--finish` and `state rotate-key --finish` take the same lock for a moment, and
+nobody has to clear theirs: a restore waits for it, for a minute at most if the
+command was killed. An unlocked lock record is
 reused conditionally. Ordinary exits hold the lock for 40 seconds after a
 request that got no answer, and release it at once when every request was
 answered (above), so a late deletion cannot remove a later restore fence. If

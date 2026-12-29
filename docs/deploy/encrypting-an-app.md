@@ -236,10 +236,13 @@ after all needs only a request.
 
 ### A restore at the same time
 
-Do not run `--finish` beside a `wasmkeep backup restore` of the same app: what the restore brings
-may be in the clear, and the app would refuse it from then on. If they meet all the same, one of the
-two fails and says so. Do what it says: run the restore again, or restore the backup run that it made
-of the app before.
+What a `wasmkeep backup restore` brings may be in the clear, and after `--finish` the app would
+refuse it. So only one of the two is at work at a time. While a restore is, or if one was cut off,
+`--finish` refuses and writes nothing: let the restore end, then run `--finish` again. A restore
+waits for a `--finish`, for a minute at most if that one was cut off.
+
+A `--finish` from before 0.26.1 does not shut a restore out: do not run one beside it. If they meet
+all the same, the restore fails and says what to do.
 
 ### Afterwards
 
