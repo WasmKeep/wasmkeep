@@ -2247,6 +2247,22 @@ impl Cluster {
             .is_some_and(|(_, why)| why == Cooldown::Witness)
     }
 
+    /// Local observations only. Include a hold even during a lapse, a
+    /// parked hold, an acquisition or release using the actor lock, and a
+    /// frozen head whose release has yet to land.
+    pub(crate) fn local_copy_in_use(&self, address: &ActorAddress) -> bool {
+        let key = self.owner_key(address);
+        self.pending.holds(&key)
+            || self.pending.parked().contains(&key)
+            || self.pending.local().get(&key).is_some()
+            || self
+                .pending
+                .locks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&*key)
+    }
+
     /// Whether this node holds `address` now, with its lease valid: a
     /// resident actor that acquired it. One that hibernated released it.
     pub(crate) fn holds_here(&self, address: &ActorAddress) -> bool {

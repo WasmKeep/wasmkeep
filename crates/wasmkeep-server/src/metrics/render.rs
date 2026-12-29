@@ -19,13 +19,13 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             failed_starts: 0,
         })
         .collect();
-    render_page(m, gauges, identities, &apps)
+    render_page(m, &[gauges], identities, &apps)
 }
 
 /// [`render_with`], for the apps `runs`, running or not.
 pub(super) fn render_page(
     m: &Metrics,
-    gauges: Gauges,
+    per_app: &[Gauges],
     identities: &[Identity],
     runs: &[AppRun],
 ) -> String {
@@ -35,6 +35,7 @@ pub(super) fn render_page(
     } else {
         identities
     };
+    let gauges = Gauges::of_process(per_app);
     let apps: Vec<String> = identities.iter().map(Identity::app_labels).collect();
     let mut out = String::new();
     ALLOCATOR.render(&mut out);
@@ -57,6 +58,62 @@ pub(super) fn render_page(
             let _ = writeln!(out, "{name}{{{labels}}} {}", v.load(Ordering::Relaxed));
         });
     };
+
+    let scans = apps
+        .iter()
+        .zip(per_app)
+        .filter_map(|(labels, g)| Some((labels, g.local_scan?)));
+    for (name, kind, help, value) in [
+        (
+            "wasmkeep_local_copies_not_in_use",
+            "gauge",
+            "Local copies not in use at the last complete walk.",
+            (|s: LocalScan| Some(s.last?.count)) as fn(LocalScan) -> Option<u64>,
+        ),
+        (
+            "wasmkeep_local_copies_not_in_use_bytes",
+            "gauge",
+            "Bytes of local copies not in use at the last complete walk.",
+            |s| Some(s.last?.bytes),
+        ),
+        (
+            "wasmkeep_local_copies_not_in_use_oldest_seconds",
+            "gauge",
+            "Age of the oldest such database at the end of that walk, or zero for none.",
+            |s| Some(s.last?.oldest_seconds),
+        ),
+        (
+            "wasmkeep_local_copy_scan_timestamp_seconds",
+            "gauge",
+            "Unix time when the last complete walk ended.",
+            |s| Some(s.last?.finished),
+        ),
+        (
+            "wasmkeep_local_copy_scan_entries_total",
+            "counter",
+            "Directory entries examined for local copies, including repeat visits.",
+            |s| Some(s.entries),
+        ),
+        (
+            "wasmkeep_local_copy_scan_stats_total",
+            "counter",
+            "File metadata probes for local copies, including absent files.",
+            |s| Some(s.stats),
+        ),
+        (
+            "wasmkeep_local_copy_scan_errors_total",
+            "counter",
+            "Walks abandoned on a local read error.",
+            |s| Some(s.errors),
+        ),
+    ] {
+        head(&mut out, name, kind, help);
+        for (labels, scan) in scans.clone() {
+            if let Some(n) = value(scan) {
+                let _ = writeln!(out, "{name}{{{labels}}} {n}");
+            }
+        }
+    }
 
     let (held, orphaned) = crate::cluster::witness::gauges();
     gauge(

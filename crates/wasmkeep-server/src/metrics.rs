@@ -2396,9 +2396,30 @@ pub(crate) fn inc(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Local copies not in use at the last complete walk of one app.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalCopies {
+    pub count: u64,
+    pub bytes: u64,
+    pub oldest_seconds: u64,
+    pub finished: u64,
+}
+
+/// Work so far, including unfinished walks. No estimate until the first
+/// complete walk, even when the app was previously served in this process.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalScan {
+    pub entries: u64,
+    pub stats: u64,
+    pub errors: u64,
+    pub last: Option<LocalCopies>,
+}
+
 /// Gauges read from the service at scrape time.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Gauges {
+    /// Per app only, for replicated apps.
+    pub local_scan: Option<LocalScan>,
     /// Process sessions, including relays and upgrades still opening.
     pub socket_sessions: usize,
     pub socket_requested: usize,
@@ -2431,6 +2452,7 @@ impl Gauges {
             return Gauges::default();
         };
         Gauges {
+            local_scan: None,
             resident: apps.iter().map(|g| g.resident).sum(),
             restored_waiting: apps.iter().map(|g| g.restored_waiting).sum(),
             websockets: apps.iter().map(|g| g.websockets).sum(),
@@ -2458,7 +2480,11 @@ pub fn render_for(gauges: Gauges, identity: &Identity) -> String {
 /// `wasmkeep_info` per app's node, and each app's front series from the
 /// first scrape. `identities` are those of the apps running now, `apps` all
 /// it was given.
-pub(crate) fn render_for_apps(gauges: Gauges, identities: &[Identity], apps: &[AppRun]) -> String {
+pub(crate) fn render_for_apps(
+    gauges: &[Gauges],
+    identities: &[Identity],
+    apps: &[AppRun],
+) -> String {
     render_page(&METRICS, gauges, identities, apps)
 }
 
