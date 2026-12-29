@@ -859,6 +859,25 @@ fn a_draining_node_refuses_new_appends_and_answers_for_what_it_holds() {
     );
 }
 
+/// A sync that failed is not tried again: a second one can say that all is well
+/// when the file's pages were dropped. The file is never installed.
+#[test]
+fn a_file_whose_sync_failed_is_not_synced_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(dir.path()).unwrap();
+    let root = data.join("witness");
+    let mut disk = RealDisk::open(root.clone(), Arc::new(AtomicU64::new(0))).unwrap();
+    fs::write(data.join(reserve::FILE), b"").unwrap();
+    disk.stage("id", b"x").unwrap();
+    fill(&data, Some(Full::AtTheSync(std::io::ErrorKind::Other)));
+    let first = disk.sync_file("id");
+    fill(&data, None);
+    assert!(first.is_err());
+    assert!(disk.sync_file("id").is_err(), "the second sync said yes");
+    assert!(disk.sync_directory().is_err());
+    assert!(!root.join("id").exists());
+}
+
 /// A file installed in a directory that exists syncs that directory
 /// alone; a new tenure syncs each directory it created into its parent
 /// once. Every ancestor up to the data directory was synced for every

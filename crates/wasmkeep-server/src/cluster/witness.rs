@@ -2785,7 +2785,13 @@ impl RealDisk {
                     Synced::Failed(e) => return Err(e.clone()),
                     Synced::No => {}
                 }
-                file.sync_all().map_err(io("syncing", target))?;
+                let done = file.sync_all();
+                #[cfg(test)]
+                let done = tests::refuses_sync(&self.root).map_or(done, Err);
+                if let Err(e) = done.map_err(io("syncing", target)) {
+                    *synced = Synced::Failed(e.clone());
+                    return Err(e);
+                }
                 *synced = Synced::Yes;
                 Ok(())
             }
