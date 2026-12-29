@@ -10,6 +10,12 @@
 
 ### Fixed
 
+- **An answer to a read could be taken back** when an actor changed nodes twice within seconds, during a stall of the network
+  or the bucket: an upload of an earlier owner landed after the answer and took the place of what was read. No confirmed
+  write was lost. A node now uploads one small row before the first event if what it restored was not left by the owner just
+  before it. That is one PUT more at about every second cold start of an actor that is only read
+  ([#1169](https://github.com/WasmKeep/wasmkeep/issues/1169)).
+
 - **`state seal --finish` or `state rotate-key --finish` beside a `backup restore`** of the same app could both end well,
   and leave actors that no node opens: the restore had brought objects in the clear, or under an older data key, which the
   app takes no more. A `--finish` now refuses while a restore is at work or was cut off, and a restore waits for a
