@@ -156,7 +156,9 @@ own in `state-keys/current`, with an oldest number that is taken, beside the one
 - **`backup create` copies the bytes as they are,** by their SHA-256, with the content type
   that the bucket has. A sealed file goes through it unchanged, and `restore` writes it
   under the new epoch, where it opens, since the epoch is not bound. A run of an app whose
-  state is encrypted carries the data keys already.
+  state is encrypted carries the data keys already. Each file's entry says which one it is under
+  (`sealed`, as for an object of history), by its first bytes, and no run is made without that key.
+  `backup verify` asks the same of every run, also without the secrets key.
   `backup verify --deep` checks every name and every chunk with those keys.
   Restore checks which keys the files need before changing the app. It refuses
   a target that does not take one of them, and files in the clear for a target that takes none.

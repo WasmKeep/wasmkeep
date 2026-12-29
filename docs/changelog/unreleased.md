@@ -97,6 +97,14 @@
   `complete` names it, as a backup writes them, and says what it leaves alone. A name that no backup
   writes stops it, and nothing is removed.
 
+- A backup of an app with **encrypted files** was made, and verified, without the data key of a file if
+  the bucket had lost that key and no actor needed it. No backup is made now: the error names the key
+  and the file. `backup verify` refuses such a backup
+  ([details](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket)).
+
+- `backup verify --deep` ended well for a backup that has encrypted files and no data keys, though it
+  opened none of them. It gives no verdict now and exits 2.
+
 - A backup of an **encrypted app whose data keys could not be read** was made without them if the app
   had encrypted files and no actors, so its files could not be opened. No backup is made now.
   Give the credentials that read `formats/<tenant>/<app>/state-keys/`.

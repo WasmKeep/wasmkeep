@@ -35,7 +35,18 @@ pub(super) fn form_of(object: &Value) -> anyhow::Result<Form> {
     }
 }
 
-/// Notes what the archived bytes of `object` are sealed under.
+/// The data keys that some files are sealed under, by number and id, and the name of one of each.
+pub(super) type FileKeys = BTreeMap<(u64, String), String>;
+
+/// Whether an app that carries these takes encrypted files. Of one that does not, a file that begins
+/// as an encrypted one is in the clear like any other.
+pub(super) fn seals_files(carried: &Carried) -> bool {
+    // Its line, which every reader of a run without the secrets key goes by.
+    let line = carried.get("current");
+    line.is_some_and(|line| line.contains(" files="))
+}
+
+/// Notes what the archived bytes of `object`, of history or a file, are sealed under.
 pub(super) fn say_form(object: &mut Value, form: Form) {
     if let Form::Sealed { number, id } = form {
         object[SEALED] = json!({"number": number, "id": id.to_string()});
@@ -326,27 +337,58 @@ impl Reading {
     ) -> anyhow::Result<()> {
         let app = text(record, "app")?;
         let carried = carried(record)?.unwrap_or_default();
+        let what = format!("history of {app}");
         for (number, id) in under {
-            let prefix = format!("{number:016x}.");
-            let is_copy = |name: &String| {
-                let suffix = name.strip_prefix(&prefix);
-                suffix.is_some_and(|suffix| suffix != "id")
-            };
+            self.has_key(app, &carried, (*number, id), &what).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::has_keys`], of the files of an app that takes encrypted ones.
+    pub(super) async fn has_file_keys(
+        &self,
+        record: &Value,
+        under: &FileKeys,
+    ) -> anyhow::Result<()> {
+        let app = text(record, "app")?;
+        let carried = carried(record)?.unwrap_or_default();
+        if !seals_files(&carried) {
+            return Ok(());
+        }
+        for ((number, id), rel) in under {
+            let what = format!("the file {rel} of {app}");
+            self.has_key(app, &carried, (*number, id), &what).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the data keys `carried` have the one that `what` needs.
+    async fn has_key(
+        &self,
+        app: &str,
+        carried: &Carried,
+        (number, id): (u64, &str),
+        what: &str,
+    ) -> anyhow::Result<()> {
+        let prefix = format!("{number:016x}.");
+        let is_copy = |name: &String| {
+            let suffix = name.strip_prefix(&prefix);
+            suffix.is_some_and(|suffix| suffix != "id")
+        };
+        ensure!(
+            carried.keys().any(is_copy),
+            "the backup holds {what} that is encrypted under data key {number}, and not that key: \
+             it cannot be opened from this backup"
+        );
+        if let Some(held) = self.held(app) {
+            let key = held.keys.read(&held.secrets, number).await;
+            let key = key.with_context(|| format!("data key {number} of {app}, for {what}"))?;
             ensure!(
-                carried.keys().any(is_copy),
-                "the backup holds history of {app} that is encrypted under data key {number}, and \
-                 not that key: it cannot be opened from this backup"
+                key.id().to_string() == id,
+                "the backup holds {what} that is encrypted under data key {number} with id {id}, \
+                 and another key of that number ({})",
+                key.id()
             );
-            if let Some(held) = self.held(app) {
-                let key = held.keys.read(&held.secrets, *number).await;
-                let key = key.with_context(|| format!("data key {number} of {app}"))?;
-                ensure!(
-                    key.id().to_string() == *id,
-                    "the backup holds history of {app} that is encrypted under data key {number} \
-                     with id {id}, and another key of that number ({})",
-                    key.id()
-                );
-            }
         }
         Ok(())
     }
@@ -573,7 +615,11 @@ async fn named_blob(
 }
 
 /// The first bytes of an archived object, its digest not checked.
-async fn first_bytes(store: &Store, dp: &str, object: &Value) -> anyhow::Result<bytes::Bytes> {
+pub(super) async fn first_bytes(
+    store: &Store,
+    dp: &str,
+    object: &Value,
+) -> anyhow::Result<bytes::Bytes> {
     use object_store::ObjectStoreExt as _;
     let hash = text(object, "sha256")?;
     let most = number(object, "size")?.min(PEEK_LEN as u64);

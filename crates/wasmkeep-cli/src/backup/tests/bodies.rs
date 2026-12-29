@@ -138,10 +138,11 @@ async fn a_sample_reads_a_sample_of_the_files() {
 fn the_last_line_says_what_was_read_of_the_files() {
     let note = |files, read, verifying| {
         file_note(
-            files::Checked {
+            &files::Checked {
                 files,
                 read,
                 opened: 0,
+                ..Default::default()
             },
             verifying,
         )

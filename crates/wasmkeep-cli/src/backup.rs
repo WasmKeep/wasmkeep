@@ -1888,8 +1888,8 @@ fn sealed_note(sealed: u64, unopened: u64) -> String {
 }
 
 /// What the last line says of a run's files, if it has any.
-fn file_note(files: files::Checked, verifying: bool) -> String {
-    let files::Checked { files, read, .. } = files;
+fn file_note(files: &files::Checked, verifying: bool) -> String {
+    let &files::Checked { files, read, .. } = files;
     if files == 0 {
         String::new()
     } else if verifying && read == files {
@@ -1973,6 +1973,13 @@ async fn verify_read(
         if wanted.is_some() {
             run.files = needs;
         }
+        if record {
+            // A restore opens those it writes, and needs the keys of no other.
+            reading.has_file_keys(app, &checked.under).await?;
+        }
+        if files.unknown.is_none() {
+            files.unknown = checked.unknown.map(|rel| format!("{rel} of {app_name}"));
+        }
         files.opened += checked.opened;
         files.files += checked.files;
         files.read += checked.read;
@@ -2034,6 +2041,16 @@ async fn verify_read(
         ))
         .into());
     }
+    if record && let Some(file) = &files.unknown {
+        let why = format!(
+            "the file {file} begins as an encrypted one does, and this backup does not say whether \
+             that app was encrypted, nor hold its data keys: the file was NOT opened"
+        );
+        if bodies == files::Bodies::Deep {
+            return Err(NoVerdict(format!("{why}. Make a new backup, and verify that one")).into());
+        }
+        eprintln!("Warning: {why}");
+    }
     // An app may have files alone: no actor of it says then that nothing was opened.
     let closed = unopened > 0 || record && reading.why_closed().is_some();
     let no_verdict = closed && !reading.digests_asked();
@@ -2074,7 +2091,7 @@ async fn verify_read(
                 ""
             },
             sealed_note(sealed, unopened),
-            file_note(files, record)
+            file_note(&files, record)
         );
     }
     if bodies == files::Bodies::Deep && !scheduled {
@@ -3184,11 +3201,12 @@ async fn create_run(
         let line = StateKeys::new(Arc::clone(source), sp, &t, &a)
             .current()
             .await;
-        let sealed_only = line.ok().flatten().is_some_and(|line| {
-            let files = line.files.map(|files| files.used);
-            files == Some(FilesUse::SealedOnly)
-        });
-        let (copied_files, sealed_file) = files::copy_app(
+        let seals = match line.map(|line| line.and_then(|line| line.files)) {
+            Ok(None) => files::Seals::No,
+            Ok(Some(files)) if files.used == FilesUse::SealedOnly => files::Seals::Only,
+            Ok(Some(_)) | Err(_) => files::Seals::Some,
+        };
+        let copied = files::copy_app(
             source,
             sp,
             dest,
@@ -3200,7 +3218,7 @@ async fn create_run(
             args.cache.as_deref(),
             files_epoch.as_deref(),
             known,
-            sealed_only,
+            seals,
             began,
             lanes,
         )
@@ -3227,7 +3245,6 @@ async fn create_run(
             app["floor"] = json!(floor.floor.to_string());
         }
         let marked = floor.is_some_and(|floor| floor.sealed);
-        let sealed_file = marked.then_some(sealed_file.as_deref());
         // Its data keys, after its whole history: see `carry`.
         carry_keys(
             &reading,
@@ -3236,12 +3253,13 @@ async fn create_run(
             (&t, &a),
             &secrets,
             &under,
-            sealed_file,
+            marked,
+            &copied,
             &mut app,
         )
         .await?;
         format = format.max(run_format([&app])?);
-        for (field, value) in copied_files.as_object().context("file fields")? {
+        for (field, value) in copied.fields.as_object().context("file fields")? {
             app[field] = value.clone();
         }
         key_notes.extend(encrypted_note(&app)?);
@@ -3375,10 +3393,10 @@ async fn create_run(
 }
 
 /// Adds to the record of an app that is encrypted its data keys, read now that
-/// its history was copied, and checks that they open what was: `under` is what
-/// its objects are sealed under. The run is refused otherwise.
+/// its history and its files were copied, and checks that they open what was: `under` is what
+/// its objects are sealed under, and `copied` says it of its files. The run is refused otherwise.
 ///
-/// `marked`: of an app whose upgrade floor says that it is encrypted, or about to be, a file that is.
+/// `marked`: the app's upgrade floor says that it is encrypted, or about to be.
 /// Its history says it by itself, and its files are copied as they are: a run of an app that is not
 /// known to be encrypted would lack the data keys of its files, and nobody would know.
 #[allow(clippy::too_many_arguments)]
@@ -3389,7 +3407,8 @@ async fn carry_keys(
     (tenant, name): (&str, &str),
     secrets: &[wasmkeep_server::secrets::SecretsKey],
     under: &BTreeSet<(u64, String)>,
-    marked: Option<Option<&str>>,
+    marked: bool,
+    copied: &files::Copied,
     app: &mut Value,
 ) -> anyhow::Result<()> {
     use wasmkeep_server::state_keys::Use;
@@ -3399,22 +3418,28 @@ async fn carry_keys(
     let Some(seen) = reading.stands(&of).await else {
         // Any sealed object would have said otherwise as it was read.
         reading.has_keys(app, under).await.with_context(failed)?;
-        if let Some(file) = marked {
-            let line = live.current().await.with_context(failed)?;
-            ensure!(
-                line.is_none_or(|line| line.used == Use::Unused),
-                "{}: it was encrypted while the backup ran. Run it again",
+        let line = match live.current().await {
+            Ok(line) => line,
+            Err(e) if marked => return Err(e).with_context(failed),
+            // It was said that nobody could look. The run does not say more than that.
+            Err(_) => return Ok(()),
+        };
+        ensure!(
+            line.is_none_or(|line| line.used == Use::Unused),
+            "{}: it was encrypted while the backup ran. Run it again",
+            failed()
+        );
+        // Without one, a command that is to encrypt it goes on, or did not end.
+        if marked && let Some(file) = &copied.marked {
+            bail!(
+                "{}: its upgrade floor says that it is encrypted, as its file {file} is, and \
+                 its state-keys/current does not say so. Bring that folder back first, from a \
+                 backup or from versions the bucket kept",
                 failed()
             );
-            // Without one, a command that is to encrypt it goes on, or did not end.
-            if let Some(file) = file {
-                bail!(
-                    "{}: its upgrade floor says that it is encrypted, as its file {file} is, and \
-                     its state-keys/current does not say so. Bring that folder back first, from a \
-                     backup or from versions the bucket kept",
-                    failed()
-                );
-            }
+        }
+        if !copied.plain && line.is_none_or(|line| line.files.is_none()) {
+            app[files::ENCRYPTED] = json!(false);
         }
         return Ok(());
     };
@@ -3431,7 +3456,20 @@ async fn carry_keys(
     };
     let read = Reading::of_run(&keys, sp, std::slice::from_ref(app), None).await;
     let read = read.with_context(failed)?;
-    read.has_keys(app, under).await.with_context(failed)
+    read.has_keys(app, under).await.with_context(failed)?;
+    ensure!(
+        now.files.is_none() || copied.looked,
+        "{}: it began to encrypt its files while the backup ran. Run it again",
+        failed()
+    );
+    let found = read.has_file_keys(app, &copied.under).await;
+    found.with_context(|| {
+        format!(
+            "{}. Bring that data key back, from a backup or from versions the bucket kept, or \
+             delete the file",
+            failed()
+        )
+    })
 }
 
 /// What `create` says of an app that is encrypted.
@@ -3456,9 +3494,7 @@ fn encrypted_note(app: &Value) -> anyhow::Result<Option<String>> {
         .as_array()
         .is_some_and(|files| !files.is_empty())
     {
-        let line = carried.get("current");
-        let sealed = line.is_some_and(|line| line.contains(" files="));
-        note.push_str(&if sealed {
+        note.push_str(&if reading::seals_files(&carried) {
             " Its files are encrypted too: `wasmkeep backup verify --deep` opens each.".to_owned()
         } else {
             format!(" {name}'s files are NOT encrypted, here or in the bucket.")
