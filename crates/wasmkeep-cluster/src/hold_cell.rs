@@ -24,7 +24,8 @@
 //! second write): [`rewriting`] records what it is about to write,
 //! [`rewrite_sending`] marks it sent, [`renamed`] takes the new record
 //! once its write is known to have landed, and [`rewrite_dropped`] forgets
-//! an attempt nothing was sent for. [`Named`] is what the tenure has
+//! an attempt nothing was sent for. The same write anchors what the hold
+//! restored ([`anchoring`], ADR 0068). [`Named`] is what the tenure has
 //! written so far: a tenure never writes a record it wrote before.
 //!
 //! [ADR 0035]: ../../../docs/adr/0035-a-recorded-head-on-hand-over.md
@@ -208,6 +209,12 @@ pub struct HoldHead {
     /// An idle origin carried from the record it acquired (Unix ms; ADR
     /// 0035, section 3), kept until a verified activation clears it.
     pub idle_since_ms: Option<u64>,
+    /// It was acquired where no record was: the actor's first hold, as far as the bucket
+    /// can say (ADR 0068, section 2).
+    pub first_record: bool,
+    /// Its record is known to carry a head with the hold's own generation as the stamp: a
+    /// second write of it landed, of whatever kind. The hold is anchored (ADR 0068).
+    pub anchored: bool,
     /// Its witness and tail (ADR 0046).
     pub peers: Peers,
 }
@@ -381,7 +388,21 @@ pub fn rewriting(
     valid: impl FnOnce() -> bool,
     witness: Option<Witness>,
 ) -> Result<Attempt, NoRewrite> {
-    rewriting_inner(cell, valid, witness, (false, false, false, false))
+    rewriting_inner(cell, valid, witness, false, (false, false, false, false))
+}
+
+/// The first step of the write that anchors the hold (ADR 0068, section 3): its record once
+/// more, with the head that it verified and its own generation as the stamp. It is
+/// [`rewriting`] to no witness, and the one of its tenure: allowed also where the record
+/// names none already, since it is the stamp that changes.
+///
+/// # Errors
+/// As [`rewriting`]; never [`NoRewrite::Same`].
+pub fn anchoring(
+    cell: &Mutex<Option<Hold>>,
+    valid: impl FnOnce() -> bool,
+) -> Result<Attempt, NoRewrite> {
+    rewriting_inner(cell, valid, None, true, (false, false, false, false))
 }
 
 /// [`rewriting`], broken as `fault` says (simulation builds).
@@ -396,6 +417,7 @@ pub fn rewriting_with(
         cell,
         valid,
         witness,
+        false,
         (
             fault.names_again,
             fault.keeps_head,
@@ -409,6 +431,7 @@ fn rewriting_inner(
     cell: &Mutex<Option<Hold>>,
     valid: impl FnOnce() -> bool,
     witness: Option<Witness>,
+    anchors: bool,
     (names_again, keeps_head, with_backlog, none_again): (bool, bool, bool, bool),
 ) -> Result<Attempt, NoRewrite> {
     let mut guard = cell
@@ -433,7 +456,7 @@ fn rewriting_inner(
     if peers.witness.is_some() && !peers.drained && !with_backlog {
         return Err(NoRewrite::Backlog);
     }
-    if peers.tail.is_none() && peers.witness == witness {
+    if peers.tail.is_none() && peers.witness == witness && !anchors {
         return Err(NoRewrite::Same);
     }
     if peers.named.has(witness) && !names_again && !(none_again && witness.is_none()) {
@@ -521,6 +544,7 @@ pub fn renamed(cell: &Mutex<Option<Hold>>, version: Version) -> Result<(), Late>
         return Err(Late);
     };
     hold.version = version;
+    hold.head.anchored = true;
     let peers = &mut hold.head.peers;
     peers.witness = attempt.witness;
     peers.tail = None;

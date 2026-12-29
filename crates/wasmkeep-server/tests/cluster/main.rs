@@ -1551,6 +1551,10 @@ struct Flaky {
     fail_node_gets: Arc<AtomicBool>,
     /// Writes of ownership records (`owners/...`) fail while set.
     fail_owner_puts: Arc<AtomicBool>,
+    /// What becomes of an ownership record written once more by its holder with its own
+    /// generation as the stamp and no witness: the anchor of ADR 0068. `Lost`: it lands
+    /// with no answer, and this node reads the record no more ([`Self::fail_gets_of`]).
+    anchors: std::sync::Mutex<Option<Anchors>>,
     /// Writes of ownership records (`owners/...`) sent, landed or not.
     owner_puts: Arc<std::sync::atomic::AtomicU32>,
     /// Releases of ownership records (a record naming nobody) fail
@@ -1615,6 +1619,21 @@ struct Flaky {
     owner_lists_done: Arc<std::sync::atomic::AtomicU32>,
 }
 
+/// See [`Flaky::anchors`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchors {
+    Refused,
+    Lost,
+}
+
+fn is_anchor(body: &[u8]) -> bool {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    OwnerRecord::decode(body).is_some_and(|record| {
+        let stamped = record.recorded.as_ref().map(|r| r.set_at) == Some(record.generation);
+        record.holder.is_some() && stamped && record.witness().is_none()
+    })
+}
+
 impl Flaky {
     fn new(inner: Arc<dyn ObjectStore>, down: Arc<AtomicBool>) -> Self {
         Self {
@@ -1641,6 +1660,7 @@ impl Flaky {
             fail_gets_of: Arc::default(),
             fail_node_gets: Arc::default(),
             fail_owner_puts: Arc::default(),
+            anchors: std::sync::Mutex::default(),
             owner_puts: Arc::default(),
             fail_owner_releases: Arc::default(),
             lost_owner_release_replies: Arc::default(),
@@ -2065,6 +2085,20 @@ impl ObjectStore for Flaky {
             return Err(object_store::Error::Generic {
                 store: "flaky",
                 source: "ownership record write failed".into(),
+            });
+        }
+        let anchors = *self.anchors.lock().unwrap();
+        if let Some(how) = anchors
+            && location.as_ref().starts_with(&test_key(Family::Owners, ""))
+            && is_anchor(&bytes::Bytes::from(payload.clone()))
+        {
+            if how == Anchors::Lost {
+                self.inner.put_opts(location, payload, opts).await?;
+                *self.fail_gets_of.lock().unwrap() = Some(location.to_string());
+            }
+            return Err(object_store::Error::Generic {
+                store: "flaky",
+                source: "anchor: no answer".into(),
             });
         }
         if self.ignore_conditions.load(Ordering::SeqCst) {

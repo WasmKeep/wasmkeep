@@ -585,6 +585,8 @@ pub(crate) struct Metrics {
     /// Objects that an encrypted app takes no more, left out of its actors' restores
     /// (ADR 0051, section 7).
     pub(crate) left_out: Family<AtomicU64>,
+    /// Ownership records written once more before the actor ran, by outcome (ADR 0068).
+    pub(crate) anchors: Family<AtomicU64>,
     /// Objects of earlier holds that an ownership record leaves out (ADR 0068).
     pub(crate) late_objects: Family<AtomicU64>,
     /// Objects of the history of an app that this node refuses for its
@@ -1842,6 +1844,11 @@ pub(crate) fn reseal_actors(app: &str, state: &str, n: u64) {
 pub(crate) fn left_out(app: &str, n: u64) {
     let counter = METRICS.left_out.get_in(app, &[]);
     counter.fetch_add(n, Ordering::Relaxed);
+}
+/// An ownership record was to be written once more before the actor of the app that `app`
+/// names ran: `written` or `failed`.
+pub(crate) fn anchored(app: &str, outcome: &str) {
+    inc(&METRICS.anchors.get_in(app, &[("outcome", outcome)]));
 }
 /// `n` objects of earlier holds, not of the history that the actor's ownership record
 /// names, were left out of a restore in the app that `app` names.

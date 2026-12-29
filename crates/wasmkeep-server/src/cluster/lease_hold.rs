@@ -1792,6 +1792,67 @@ impl Cluster {
         }
     }
 
+    /// Anchors what the hold `lease` restored (ADR 0068, section 3): writes its record once
+    /// more, with the head that it verified and its own generation as the stamp, or finds
+    /// that a second write of it that names a witness did so. Asked before any guest code
+    /// runs in the hold. Sent at most twice, each for a lease attempt: the same bytes on
+    /// the same version, so a first one that landed with its answer lost is found, or fails
+    /// the second.
+    ///
+    /// # Errors
+    /// Why the hold may run nothing. The write may have landed, or may still: the hold's
+    /// release is conditional on the version that the hold knows, and finds it
+    /// ([`Owners::release`]). It then stamps the same head with the same generation, so
+    /// what landed is never taken back.
+    pub(crate) async fn anchor_hold(
+        &self,
+        address: &ActorAddress,
+        lease: &LeaseView,
+    ) -> Result<(), String> {
+        let key = self.owner_key(address);
+        let lock = self.pending.lock_of(&key);
+        let _locked = lock.lock().await;
+        let valid = || lease.validity.valid_in(lease.epoch);
+        let mut last = Rewritten::NotSent;
+        for _ in 0..2 {
+            // Under the lock, so that no other write of this record is on its way from
+            // here: one before this may have ended either way.
+            match lease.anchored() {
+                None => return Err("the hold ended".into()),
+                Some(true) => break,
+                Some(false) => {}
+            }
+            // One recorded and never sent, by a call cut before it, may name a store that
+            // was not asked: it goes. One that was sent stays.
+            hold_cell::rewrite_dropped(&lease.cell);
+            match self.owners.anchoring(&lease.cell, valid) {
+                // The attempt before, still without an answer: sent again as it is.
+                Ok(_) | Err(hold_cell::NoRewrite::Unresolved) => {}
+                Err(why) => return Err(format!("its record cannot be written now: {why:?}")),
+            }
+            let sent = self.owners.rewrite(&lease.cell, valid);
+            last = tokio::time::timeout(self.lease_attempt, sent)
+                .await
+                .unwrap_or(Rewritten::Unresolved);
+            match last {
+                Rewritten::Written | Rewritten::Unresolved => {}
+                Rewritten::Superseded => return Err("another node holds the actor".into()),
+                Rewritten::NotSent => {
+                    hold_cell::rewrite_dropped(&lease.cell);
+                    return Err("nothing was sent: this node may not write it now".into());
+                }
+            }
+        }
+        // After the answer, not before it: the hold may have ended, or this node's lease
+        // run out, while it was awaited.
+        if lease.anchored() != Some(true) {
+            return Err(format!("its record was not written: {last:?}"));
+        }
+        lease
+            .acknowledge(None)
+            .map_err(|_| "the hold ended while its record was written".to_owned())
+    }
+
     /// The hold's generation, and where the bucket is for it as an open
     /// tells a store: its acknowledged head (a position of an earlier
     /// generation, or none, while nothing of its own has landed). `None`:
@@ -2824,6 +2885,21 @@ impl LeaseView {
         )
     }
 
+    /// Whether the hold may tell a history that ends at `end` only once it is anchored (ADR
+    /// 0068, section 2), in an app whose nodes go by the record. False for a hold that
+    /// ended: whatever follows finds that.
+    pub(crate) fn must_anchor(&self, end: wasmkeep_cluster::replication::SegmentId) -> bool {
+        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        cell.as_ref()
+            .is_some_and(|hold| hold.head.recorded && !hold.is_settled(end))
+    }
+
+    /// Whether the hold's record is known to carry its own stamp; `None` once it ended.
+    pub(crate) fn anchored(&self) -> Option<bool> {
+        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        cell.as_ref().map(|hold| hold.head.anchored)
+    }
+
     /// The requirement the hold inherited at acquisition (tests).
     #[cfg(test)]
     pub(crate) fn inherited(&self) -> Option<wasmkeep_cluster::local_heads::Requirement> {
@@ -2947,5 +3023,101 @@ mod pending_tests {
         stop.store(true, Ordering::SeqCst);
         passes.join().unwrap();
         assert_eq!(empty, 0, "read as empty with an entry pending");
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use object_store::memory::InMemory;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use wasmkeep_cluster::replication::SegmentId;
+
+    use super::*;
+
+    /// ADR 0068, section 3: the write of the anchor is confirmed, but while its answer was
+    /// awaited the hold ended, or this node's lease did. The hold runs nothing, though the
+    /// record has its stamp.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmed_anchor_of_a_hold_that_is_over_activates_nothing() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Meanwhile {
+            Nothing,
+            HoldEnds,
+            LeaseEnds,
+        }
+        for meanwhile in [
+            Meanwhile::Nothing,
+            Meanwhile::HoldEnds,
+            Meanwhile::LeaseEnds,
+        ] {
+            let slow = Arc::new(ThrottledStore::new(
+                InMemory::new(),
+                ThrottleConfig::default(),
+            ));
+            let store: Arc<dyn ObjectStore> = slow.clone();
+            let format = StorePath::from(app_format::key("", "t", "default"));
+            let body = app_format::ENABLED_BODY.to_vec();
+            store.put(&format, body.into()).await.unwrap();
+            let mut config = ClusterConfig::over_one_client("a", "http://a", store.clone());
+            config.app = "t/default".into();
+            config.lease = LeaseConfig::new(3_000, 200, 500, 100).unwrap();
+            config.heartbeat = Duration::from_millis(500);
+            let node = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+            node.identity().await.unwrap();
+            while !node.node_lease_valid() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let x = ActorAddress::new("t", "c", "x").unwrap();
+            // Its third hold, on what the first wrote: no record names that end.
+            for _ in 0..2 {
+                let before = LeaseHold::acquire(&node, &x).await.unwrap();
+                assert_eq!(before.release().await, LeaseReturn::Released);
+            }
+            let hold = LeaseHold::acquire(&node, &x).await.unwrap();
+            let view = hold.view();
+            view.verify(Position::Known {
+                generation: 1,
+                txid: 2,
+                checksum: 7,
+            })
+            .unwrap();
+            assert!(view.must_anchor(SegmentId {
+                generation: 1,
+                txid: 2
+            }));
+            // A second write that was recorded, and cut before anything was sent.
+            node.owners.set_witness_format(true);
+            let witness = wasmkeep_cluster::recorded_head::Witness {
+                node: wasmkeep_cluster::recorded_head::NodeName::new("w").unwrap(),
+                store: wasmkeep_cluster::recorded_head::StoreId([3; 16]),
+            };
+            let cut = node.owners.rewriting(&view.cell, || true, Some(witness));
+            cut.unwrap();
+            slow.config_mut(|c| c.wait_put_per_call = Duration::from_millis(600));
+            let anchor = node.anchor_hold(&x, &view);
+            let ends = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                match meanwhile {
+                    Meanwhile::Nothing => {}
+                    Meanwhile::HoldEnds => {
+                        hold_cell::end(&view.cell).unwrap();
+                    }
+                    Meanwhile::LeaseEnds => {
+                        let _ = view.validity.publish(None);
+                    }
+                }
+            };
+            let (anchored, ()) = tokio::join!(anchor, ends);
+            assert_eq!(
+                anchored.is_ok(),
+                meanwhile == Meanwhile::Nothing,
+                "{meanwhile:?}: {anchored:?}"
+            );
+            let key = node.location(&node.owner_key(&x));
+            let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+            let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body).unwrap();
+            assert_eq!(record.witness(), None);
+            assert_eq!(record.recorded.unwrap().set_at, record.generation);
+        }
     }
 }

@@ -690,6 +690,8 @@ impl Without {
 /// [ADR 0068]: ../../../../docs/adr/0068-which-history-is-an-actors.md
 #[derive(Debug, Default)]
 pub(super) struct ByRecord {
+    /// The gate is open.
+    open: bool,
     /// The head it carries, with its stamp; `None` where the gate is shut, or it carries
     /// none.
     recorded: Option<Requirement>,
@@ -1282,13 +1284,11 @@ impl Replica {
         // chain; a listing that does not show it is listed again, at most
         // ten times within the discovery deadline, then refused.
         let (floor, key) = lease.floor();
-        // Asked once for the hold: its tail's resolution and its restore go by one answer.
-        let gate = match floor.is_some() {
-            true => cluster.history_by_record().await,
-            false => Ok(false),
-        };
-        let mut by_record = match gate {
+        // Asked once for the hold: its tail's resolution, its restore and whether it must be
+        // anchored before it tells anything go by one answer.
+        let mut by_record = match cluster.history_by_record().await {
             Ok(open) => ByRecord {
+                open,
                 recorded: floor.filter(|_| open),
                 left_out: 0,
             },
@@ -1383,7 +1383,7 @@ impl Replica {
             cluster.pending.refused(key);
             tracing::warn!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(address), generation, required = ?floor, attempts = listings.attempt + 1, elapsed = ?started.elapsed(), reason = %why, "refused to activate: the recorded head is not visible");
         }
-        let restored = restored.and_then(|replica| {
+        let restored = restored.and_then(|mut replica| {
             // The verified head goes into the hold cell, under its
             // lock and validity check, before activation (ADR 0035,
             // section 2): a hold that lapsed meanwhile is late.
@@ -1400,6 +1400,7 @@ impl Replica {
                     .map_err(|_| ReplicaError::Late)?;
                 cluster.owner_tails.forget(address);
             }
+            replica.must_anchor = by_record.open && replica.lease.must_anchor(replica.head);
             Ok(replica)
         });
         if let Ok(replica) = &restored {
@@ -1536,6 +1537,7 @@ impl Replica {
             snapshot_retry_min: cluster.snapshot_retry_min,
             db_path,
             needs_snapshot: plan.head() == EMPTY,
+            must_anchor: false,
             put_back: None,
             checksum: DbChecksum::default(),
             max_db_bytes,

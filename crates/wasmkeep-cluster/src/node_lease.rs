@@ -2662,6 +2662,17 @@ pub struct Hold {
     pub head: crate::hold_cell::HoldHead,
 }
 
+impl Hold {
+    /// Whether nothing that this hold may still see land can replace a history that its
+    /// restore found to end at `end` ([`crate::ancestry::is_settled`]).
+    pub fn is_settled(&self, end: crate::replication::SegmentId) -> bool {
+        let inherited = self.head.inherited.as_ref();
+        let had_record = !self.head.first_record || inherited.is_some();
+        let stamp = inherited.and_then(crate::ancestry::Stamp::of);
+        crate::ancestry::is_settled(end, self.generation, stamp, had_record)
+    }
+}
+
 /// Why an acquisition did not give a hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcquireError {
@@ -3394,6 +3405,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 inherited,
                 recorded: attempted.recorded.is_some(),
                 idle_since_ms: attempted.recorded.as_ref().and_then(|r| r.idle_since_ms),
+                first_record: false,
+                anchored: false,
                 peers: crate::hold_cell::Peers {
                     witness: attempted.witness().copied(),
                     tail: attempted.tail().copied(),
@@ -3592,12 +3605,14 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 (generation, Some((version, record)), written)
             }
         };
+        let first_record = before.is_none();
         let version = match written {
             Ok(version) => version,
             Err(_) => self.read_back(key, &attempted, before, own).await?,
         };
         debug_assert_eq!(attempted.generation, generation);
-        let hold = self.hold_of(key, version, previous, inherited, &attempted);
+        let mut hold = self.hold_of(key, version, previous, inherited, &attempted);
+        hold.head.first_record = first_record;
         Ok(Hold { died_at_ms, ..hold })
     }
 
@@ -3989,6 +4004,23 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         crate::hold_cell::rewriting(cell, valid, witness)
     }
 
+    /// The first step of the write that anchors the hold in `cell`
+    /// ([`crate::hold_cell::anchoring`], ADR 0068), sent as any other by
+    /// [`Self::rewrite`]. Nothing is sent yet.
+    ///
+    /// # Errors
+    /// Why not: see [`crate::hold_cell::NoRewrite`].
+    pub fn anchoring(
+        &self,
+        cell: &std::sync::Mutex<Option<Hold>>,
+        valid: impl FnOnce() -> bool,
+    ) -> Result<crate::hold_cell::Attempt, crate::hold_cell::NoRewrite> {
+        if !self.may_rewrite(false) {
+            return Err(crate::hold_cell::NoRewrite::Gate);
+        }
+        crate::hold_cell::anchoring(cell, valid)
+    }
+
     /// Sends the attempt the hold in `cell` recorded ([`Self::rewriting`]):
     /// one conditional write on the hold's own version, as its release is,
     /// `lease_valid` asked right before it. A takeover that read the
@@ -4246,6 +4278,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                             inherited: Requirement::of_record(&r),
                             recorded: true,
                             idle_since_ms: r.recorded.as_ref().and_then(|x| x.idle_since_ms),
+                            first_record: false,
+                            anchored: false,
                             // ADR 0046: what its bytes carried is kept, as
                             // by any hold that says nothing (a tail, or its
                             // witness as a tail at this generation): a hold

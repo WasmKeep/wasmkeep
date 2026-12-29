@@ -129,20 +129,29 @@ impl Order {
     }
 
     /// The first two holds: a write that everybody has, one of the first hold that is cut
-    /// mid-upload, and one of the second, which was built without that, cut too.
+    /// mid-upload, and one of the second, which was built without that, cut too. Neither
+    /// releases the actor: both nodes die.
     async fn two_lost(&mut self) {
         let a = self.node_on("a", self.cut[0].clone()).await;
         settle().await;
         let r = send(a.addr, "POST", PATH, "").await;
         assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
         self.cut[0].strand_wal_puts.store(1, Ordering::SeqCst);
+        self.cut[0]
+            .fail_owner_releases
+            .store(true, Ordering::SeqCst);
         unknown(&send(a.addr, "POST", PATH, "").await);
+        self.cut[0].down.store(true, Ordering::SeqCst);
         stop_listening(a).await;
 
         let b = self.node_on("b", self.cut[1].clone()).await;
         assert_eq!(read_on(&b, "b").await, "1");
         self.cut[1].strand_wal_puts.store(1, Ordering::SeqCst);
+        self.cut[1]
+            .fail_owner_releases
+            .store(true, Ordering::SeqCst);
         unknown(&send(b.addr, "GET", "/actor/t/x/visit", "").await);
+        self.cut[1].down.store(true, Ordering::SeqCst);
         stop_listening(b).await;
     }
 
@@ -190,6 +199,186 @@ async fn read_on(node: &Node, id: &str) -> String {
     }
 }
 
+/// Stops `node`, which holds x: its release of it is in the bucket.
+async fn released_by(store: &Arc<dyn ObjectStore>, node: Node) {
+    stop_listening(node).await;
+    eventually("the release of a clean stop", async || {
+        record(store).await.unwrap().holder.is_none()
+    })
+    .await;
+}
+
+/// How many ownership records this process's nodes wrote once more before an actor ran, and
+/// how many they could not.
+async fn anchors() -> (u64, u64) {
+    let page = metrics_page().await;
+    let of = |outcome: &str| {
+        let series = format!(
+            "wasmkeep_ownership_anchors_total{{tenant=\"default\",app=\"default\",outcome=\"{outcome}\"}} "
+        );
+        let found = page.lines().find_map(|l| l.strip_prefix(series.as_str()));
+        found.map_or(0, |n| n.trim().parse().unwrap())
+    };
+    (of("written"), of("failed"))
+}
+
+/// Fault 1. The third hold restores the first one's upload, which landed, answers a read and
+/// is lost too. The second one's upload lands: of a later hold than the first, so a restore
+/// by the listing alone goes on from it, and what the reader was told never was.
+///
+/// With the gate shut that is so: the released behaviour. With it open, the third hold
+/// wrote its record once more before it ran anything, and the read stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_of_a_restored_history_is_not_taken_back_by_a_late_upload() {
+    for open in [false, true] {
+        let floor = match open {
+            true => new_minor(),
+            false => new_minor().previous().unwrap(),
+        };
+        let mut order = Order::new(floor).await;
+        order.two_lost().await;
+        let first = order.lands(0).await;
+        let before = anchors().await;
+        let shared = Arc::clone(&order.shared);
+        let third = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
+        let c = order.node_on("c", third.clone()).await;
+        assert_eq!(read_on(&c, "c").await, "2", "the first hold's late write");
+        let now = record(&order.shared).await.unwrap();
+        let held = now.generation;
+        assert!(now.holder.is_some());
+        if open {
+            // While it is held, and with nothing added to the history.
+            let (head, stamp, _) = stamped(&order.shared).await;
+            assert_eq!((head, stamp), (first.id, held));
+            assert_eq!(anchors().await, (before.0 + 1, before.1));
+        } else {
+            assert_ne!(now.recorded.unwrap().set_at, held);
+            assert_eq!(anchors().await, before);
+        }
+        let third_wrote = |l: &Listing| {
+            let ids = l.segments.iter().map(|s| s.id);
+            let mut all = ids.chain(l.snapshots.iter().copied());
+            all.any(|id| id.generation == held)
+        };
+        assert!(!third_wrote(&listed(&order.shared).await));
+        third.down.store(true, Ordering::SeqCst);
+        let second = order.lands(1).await;
+        assert!(second.id.generation > first.id.generation);
+        let plan = plan_restore(&listed(&order.shared).await).unwrap();
+        assert_eq!(plan.head(), second.id);
+
+        let d = order.node("d").await;
+        let told = if open { "2" } else { "1" };
+        assert_eq!(read_on(&d, "d").await, told, "open: {open}");
+        if open {
+            // The third hold stamped this end: nothing more to write for it.
+            assert_eq!(anchors().await, (before.0 + 1, before.1));
+            let r = send(d.addr, "POST", PATH, "").await;
+            assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
+        }
+        drop(c);
+        stop_listening(d).await;
+        if !open {
+            continue;
+        }
+        // Clean hand-overs, after a write and after none: a record at the acquisition and
+        // one at the release, as ever.
+        for id in ["e", "f"] {
+            let shared = Arc::clone(&order.shared);
+            let counted = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
+            let node = order.node_on(id, counted.clone()).await;
+            assert_eq!(read_on(&node, id).await, "3");
+            assert_eq!(counted.owner_puts.load(Ordering::SeqCst), 1);
+            released_by(&order.shared, node).await;
+            assert_eq!(counted.owner_puts.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(anchors().await, (before.0 + 1, before.1));
+    }
+}
+
+/// Writes to x on `node` until its anchor failed for one of them, once the lease of the node
+/// that held x is over: that one was refused before it ran anything.
+async fn anchor_fails_on(node: &Node) {
+    let (written, failed) = anchors().await;
+    let started = std::time::Instant::now();
+    loop {
+        let r = send(node.addr, "POST", PATH, "").await;
+        assert_eq!(r.status, 503, "{}{}", r.head, r.body);
+        let now = anchors().await;
+        assert_eq!(now.0, written);
+        if now.1 > failed {
+            // The one 503 that says so: to be sent again, and no "unknown" with it.
+            assert_eq!(r.body, "this node cannot run the actor now; retry\n");
+            assert!(r.retry_after.is_some(), "{}", r.head);
+            assert_eq!(r.header("x-wasmkeep-outcome"), None, "{}", r.head);
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(40), "{}", r.body);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The bucket refuses the anchor: the event is not run, nothing is added to the history,
+/// and the actor is given up. The next node opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_refused_anchor_the_event_is_not_run_and_the_next_node_opens() {
+    let mut order = Order::new(new_minor()).await;
+    order.two_lost().await;
+    let first = order.lands(0).await;
+    let shared = Arc::clone(&order.shared);
+    let refusing = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
+    *refusing.anchors.lock().unwrap() = Some(Anchors::Refused);
+    let c = order.node_on("c", refusing.clone()).await;
+    settle().await;
+    anchor_fails_on(&c).await;
+    let plan = plan_restore(&listed(&order.shared).await).unwrap();
+    assert_eq!(plan.head(), first.id, "nothing was written");
+    let d = order.node("d").await;
+    assert_eq!(read_on(&d, "d").await, "2");
+    // The second hold's upload changes nothing of it any more.
+    order.lands(1).await;
+    stop_listening(d).await;
+    let e = order.node("e").await;
+    assert_eq!(read_on(&e, "e").await, "2");
+    drop(c);
+}
+
+/// The anchor lands, and neither its answer nor a read of the record comes back: the event
+/// is not run, and the hold does not know. Another node, or a reader, may have seen the
+/// stamp, so the hold's release finds it and keeps it, and so does whoever comes next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landed_anchor_with_its_answer_lost_is_not_taken_back() {
+    let mut order = Order::new(new_minor()).await;
+    order.two_lost().await;
+    let first = order.lands(0).await;
+    let shared = Arc::clone(&order.shared);
+    let deaf = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
+    *deaf.anchors.lock().unwrap() = Some(Anchors::Lost);
+    let c = order.node_on("c", deaf.clone()).await;
+    settle().await;
+    anchor_fails_on(&c).await;
+    let landed = record(&order.shared).await.unwrap();
+    assert!(landed.holder.is_some());
+    let (head, stamp, _) = stamped(&order.shared).await;
+    assert_eq!((head, stamp), (first.id, landed.generation), "it landed");
+    order.lands(1).await;
+    // The bucket answers this node again: its release lands.
+    *deaf.anchors.lock().unwrap() = None;
+    *deaf.fail_gets_of.lock().unwrap() = None;
+    eventually("the hold's release", async || {
+        let now = record(&order.shared).await.unwrap();
+        now.holder.is_none() && now.generation == landed.generation
+    })
+    .await;
+    let (head, stamp, _) = stamped(&order.shared).await;
+    assert_eq!((head, stamp), (first.id, landed.generation), "kept");
+    let before = anchors().await;
+    let d = order.node("d").await;
+    assert_eq!(read_on(&d, "d").await, "2");
+    assert_eq!(anchors().await, before, "settled by what landed");
+    drop(c);
+}
+
 /// Fault 2. The third hold restores the first one's upload, which landed, and its release
 /// records that, with its own hold as the stamp. The second one's then lands: of a hold
 /// below the stamp and not built on the recorded head. The planner takes it.
@@ -207,7 +396,7 @@ async fn a_recorded_head_is_not_hidden_for_good_by_a_late_upload() {
     let second = order.lands(1).await;
     assert_eq!(read_on(&c, "c").await, "2");
     let held = record(&order.shared).await.unwrap().generation;
-    stop_listening(c).await;
+    released_by(&order.shared, c).await;
 
     // The order is the one it is named for.
     let (head, stamp, recorded) = stamped(&order.shared).await;

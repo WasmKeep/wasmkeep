@@ -160,6 +160,9 @@ pub(crate) struct Replica {
     /// Set when the bucket holds nothing yet: the first upload is a
     /// snapshot of the local database.
     needs_snapshot: bool,
+    /// What it restored may be told only once the hold is anchored (ADR 0068): decided
+    /// once, by what the restore found and the gate then.
+    must_anchor: bool,
     /// The restore of the whole app that put this actor back, by its mark, until
     /// the database counts it: no segment is sent before. The head shows it only
     /// until the first one ([`wasmkeep_cluster::restored_to`]).

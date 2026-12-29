@@ -1342,6 +1342,12 @@ pub(super) fn render_page(
             &m.left_out,
         ),
         (
+            "wasmkeep_ownership_anchors_total",
+            "counter",
+            "Ownership records written once more before the actor ran, after a hold that was lost (ADR 0068), by tenant, app and outcome.",
+            &m.anchors,
+        ),
+        (
             "wasmkeep_restore_late_objects_total",
             "counter",
             "Objects of earlier holds that an actor's ownership record leaves out of its restores (ADR 0068), by tenant and app.",
