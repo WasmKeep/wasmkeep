@@ -989,13 +989,18 @@ pub mod store {
     use storage::query;
 
     /// Creates the tables. Call it from `on_init`. Fails when they are in
-    /// a form this SDK does not read (`wasmkeep_schema`).
+    /// a form this SDK does not read (`wasmkeep_schema`), and when the
+    /// instance's values are another SDK's: a class that moves to another
+    /// language takes no running instances with it.
     pub fn init() -> Result<(), SqlError> {
         crate::schema::ensure_sql(&PATTERN)?;
         for t in PATTERN.tables {
             storage::exec(t.ddl, &[])?;
         }
-        Ok(())
+        crate::schema::workflow_values(&mut crate::schema::Host).map_err(|message| SqlError {
+            kind: crate::SqlErrorKind::Internal,
+            message,
+        })
     }
 
     struct Instance {

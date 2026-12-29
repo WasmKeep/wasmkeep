@@ -1,0 +1,25 @@
+{
+  "about": "Whose values a workflow instance has (docs/adr/0066). A row of wasmkeep_schema, 'workflow.values.<sdk>', says which SDK's encoding its inputs, results and output are in; the tables are the same. For each case: the rows of that kind before (null: no table wasmkeep_schema, as before 0.15), whether an instance is stored, and for the init of each SDK whether it opens, with the rows after, or refuses, with nothing changed.",
+  "cases": [
+    { "name": "a new actor", "before": [], "instance": false,
+      "rust": [["workflow.values.rust", 1]], "typescript": [["workflow.values.typescript", 1]] },
+    { "name": "an actor from before the record, with no instance", "before": null, "instance": false,
+      "rust": [["workflow.values.rust", 1]], "typescript": [["workflow.values.typescript", 1]] },
+    { "name": "an instance of an older SDK, which does not say whose it is", "before": [], "instance": true,
+      "rust": [], "typescript": [] },
+    { "name": "an instance from before the record", "before": null, "instance": true,
+      "rust": null, "typescript": null },
+    { "name": "an instance of Rust", "before": [["workflow.values.rust", 1]], "instance": true,
+      "rust": [["workflow.values.rust", 1]], "typescript": "refuses" },
+    { "name": "an instance of TypeScript", "before": [["workflow.values.typescript", 1]], "instance": true,
+      "rust": "refuses", "typescript": [["workflow.values.typescript", 1]] },
+    { "name": "an instance of an SDK that is not there yet", "before": [["workflow.values.other", 1]], "instance": true,
+      "rust": "refuses", "typescript": "refuses" },
+    { "name": "an instance in a later encoding of Rust", "before": [["workflow.values.rust", 2]], "instance": true,
+      "rust": "refuses", "typescript": "refuses" },
+    { "name": "an actor that TypeScript made and nothing started", "before": [["workflow.values.typescript", 1]], "instance": false,
+      "rust": [["workflow.values.rust", 1]], "typescript": [["workflow.values.typescript", 1]] },
+    { "name": "an actor that a later Rust made and nothing started", "before": [["workflow.values.rust", 2]], "instance": false,
+      "rust": [["workflow.values.rust", 1]], "typescript": [["workflow.values.typescript", 1]] }
+  ]
+}

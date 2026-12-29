@@ -169,6 +169,60 @@ pub(crate) fn ensure(db: &mut impl Sql, pattern: &Pattern) -> Result<(), String>
     Ok(())
 }
 
+/// The rows about whose values a workflow has: this, then the SDK's name.
+const VALUES: &str = "workflow.values.";
+
+/// Refuses a workflow instance whose values another SDK wrote, and marks an
+/// actor that has no instance yet as this one's. The tables are the same in every
+/// SDK, and the bytes in them are not: Rust has a [`crate::workflow::Stored`]
+/// value there, TypeScript JSON. An instance without a mark is from an SDK
+/// before 0.27, and nothing says which: it goes on as it is. Call it after the
+/// tables are created (docs/adr/0066).
+pub(crate) fn workflow_values(db: &mut impl Sql) -> Result<(), String> {
+    const OWN: &str = "workflow.values.rust";
+    let instance = !db
+        .query("SELECT 1 FROM wasmkeep_wf LIMIT 1", &[])?
+        .is_empty();
+    let recorded = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wasmkeep_schema'";
+    let marks = if db.query(recorded, &[])?.is_empty() {
+        Vec::new()
+    } else {
+        let sql = "SELECT pattern, version FROM wasmkeep_schema WHERE pattern LIKE ?1";
+        db.query(sql, &[Value::from(format!("{VALUES}%").as_str())])?
+    };
+    let own = [Value::from(OWN), Value::Integer(1)];
+    let other = marks.iter().find(|m| m[..] != own);
+    if instance {
+        let Some(other) = other else { return Ok(()) };
+        let whose = other.first().and_then(Value::as_str).unwrap_or_default();
+        return Err(if whose == OWN {
+            "this workflow instance's values are in a later form of the Rust SDK's: \
+             deploy the SDK release that wrote them, or a later one, \
+             or give this class another name"
+                .to_owned()
+        } else {
+            format!(
+                "this workflow instance's values were written by the SDK for {}, and this class \
+                 is built with the one for rust, which cannot read them: let the class before it \
+                 finish its instances, and give this one another name",
+                whose.strip_prefix(VALUES).unwrap_or(whose)
+            )
+        });
+    }
+    if marks.len() == 1 && other.is_none() {
+        return Ok(());
+    }
+    db.exec(RECORD, &[])?;
+    if other.is_some() {
+        let sql = "DELETE FROM wasmkeep_schema WHERE pattern LIKE ?1";
+        db.exec(sql, &[Value::from(format!("{VALUES}%").as_str())])?;
+    }
+    db.exec(
+        "INSERT OR IGNORE INTO wasmkeep_schema (pattern, version) VALUES (?1, ?2)",
+        &own,
+    )
+}
+
 /// [`ensure`] on the host, as a [`crate::SqlError`] for the patterns whose
 /// `init` answers one.
 #[cfg(feature = "actor")]

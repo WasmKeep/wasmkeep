@@ -41,7 +41,7 @@ import { actors } from "./actors";
 import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
 import { storage } from "./storage";
 import * as wkStorage from "wasmkeep:actor/storage@0.2.0";
-import { ensure, fromStorage } from "./schema";
+import { ensure, fromStorage, workflowValues } from "./schema";
 import { WORKFLOW } from "./forms";
 import { hex, header, toBytes } from "./wire";
 import {
@@ -723,10 +723,14 @@ export function handle(config: Config, req: ActorRequest): ActorResponse {
 }
 
 /** Creates the tables: call it from `init`. Throws when they are in a
- * form this SDK does not read (`wasmkeep_schema`). */
+ * form this SDK does not read (`wasmkeep_schema`), and when the instance's
+ * values are another SDK's: a class that moves to another language takes no
+ * running instances with it. */
 export function init(): void {
-  ensure(fromStorage(wkStorage), WORKFLOW);
+  const db = fromStorage(wkStorage);
+  ensure(db, WORKFLOW);
   for (const t of WORKFLOW.tables) storage.exec(t.ddl);
+  workflowValues(db);
 }
 
 /** A workflow class: the whole actor definition, from the workflow
