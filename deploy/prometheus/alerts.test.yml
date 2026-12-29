@@ -478,10 +478,10 @@ tests:
         values: '-4200x160 30x160'
       # Set by a time service within a few minutes: nothing to do.
       - series: wasmkeep_clock_offset_milliseconds{job="wasmkeep",instance="soon",to="nodes"}
-        values: '100x38 1500x4 100x280'
-      # Within what the leases allow.
+        values: '100x38 2600x4 100x280'
+      # Two right clocks can be measured a second apart.
       - series: wasmkeep_clock_offset_milliseconds{job="wasmkeep",instance="near",to="nodes"}
-        values: '900x320'
+        values: '1002x320'
       # The bucket's clock is the wrong one, and the nodes agree.
       - series: wasmkeep_clock_offset_milliseconds{job="wasmkeep",instance="near",to="bucket"}
         values: '60000x320'

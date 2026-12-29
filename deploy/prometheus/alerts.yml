@@ -270,7 +270,7 @@ groups:
             its end. The node's log says why.
 
       - alert: WasmKeepClockOff
-        expr: abs(wasmkeep_clock_offset_milliseconds{to="nodes"}) > 1000
+        expr: abs(wasmkeep_clock_offset_milliseconds{to="nodes"}) > 1500
         for: 5m
         labels:
           severity: warning
