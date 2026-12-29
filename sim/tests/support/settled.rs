@@ -11,12 +11,11 @@
 //!
 //! What is the server's own code here: the choice of what a restore reads
 //! ([`plan_restore`]), the keys, what the idle pass deletes ([`idle_collectable`]), whether a
-//! chain proves a recorded head ([`prove`]). What the server does not have yet is written
-//! here and marked `to take over`: the one decision on the listing and the record
-//! ([`decide`]), which leaves out what was abandoned before it plans; whether a hold's
-//! history is settled ([`is_settled`]); the record written once more as the anchor, before
-//! the component is instantiated; a release and an idle pass that never take a stamp back;
-//! and what a tool may keep ([`World::certified`]).
+//! chain proves a recorded head ([`prove`]), and the one decision of ADR 0068
+//! ([`wasmkeep_cluster::ancestry`]): what is left out before anything is planned, whether a
+//! hold's history is settled, and what a tool may keep. What the server does not have yet is
+//! written here and marked `to take over`: the record written once more as the anchor, before
+//! the component is instantiated; a release and an idle pass that never take a stamp back.
 //!
 //! Five servers run the same steps: the released one, the first repair (a row in the
 //! history), the repair tried for `0.26.1`, the design's second draft, and the design.
@@ -27,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use wasmkeep_cluster::ancestry;
 use wasmkeep_cluster::blob_sweep::{QUIET_MS, settled};
 use wasmkeep_cluster::local_heads::{Proof, Requirement, prove};
 use wasmkeep_cluster::recorded_head::{Completeness, Position};
@@ -309,38 +309,6 @@ fn plan(rule: Rule, listing: &Listing) -> Result<Plan, PlanError> {
     plan_restore(listing)
 }
 
-/// The objects of the chain that ends at `head`, as far down as it is listed; `None` if
-/// it breaks off above every snapshot.
-fn chain_to(listing: &Listing, head: SegmentId) -> Option<BTreeSet<(u64, u64)>> {
-    let mut chain = BTreeSet::new();
-    let (mut at, mut based) = (head, false);
-    while at != EMPTY {
-        chain.insert(rank(at));
-        based |= listing.snapshots.contains(&at);
-        match listing.segments.iter().find(|s| s.id == at) {
-            Some(segment) => at = segment.parent(),
-            None => return based.then_some(chain),
-        }
-    }
-    Some(chain)
-}
-
-/// To take over: what the record's stamp leaves out. The stamp's hold took the head as
-/// the actor's history, so an object of a hold below the stamp that is not on the chain
-/// to that head is on a branch nobody built on. `None`: nothing can be left out (no exact
-/// head, or the head's chain is not all listed).
-fn abandoned(listing: &Listing, floor: &Requirement) -> Option<impl Fn(SegmentId) -> bool + use<>> {
-    let chain = match floor.head {
-        Position::Known {
-            generation, txid, ..
-        } => chain_to(listing, SegmentId { generation, txid })?,
-        Position::Empty => BTreeSet::new(),
-        Position::Unknown => return None,
-    };
-    let stamp = floor.set_at;
-    Some(move |id: SegmentId| id.generation < stamp && !chain.contains(&rank(id)))
-}
-
 /// The earlier rule, by the planner's order: of a hold below the stamp, and after the head.
 fn after_the_head(floor: &Requirement, id: SegmentId) -> bool {
     let after = match floor.head {
@@ -354,8 +322,7 @@ fn after_the_head(floor: &Requirement, id: SegmentId) -> bool {
 }
 
 /// Which history is this actor's, by the listing and the record's head: the plan, or
-/// why there is none. To take over (the design's): what was abandoned is left out before
-/// anything is planned.
+/// why there is none. The design's is the server's own ([`ancestry::decide`]).
 pub(crate) fn decide(
     rule: Rule,
     mut listing: Listing,
@@ -365,19 +332,19 @@ pub(crate) fn decide(
         listing.segments.retain(|s| !after_the_head(floor, s.id));
         listing.snapshots.retain(|s| !after_the_head(floor, *s));
     };
-    match (rule, floor) {
-        (Rule::Designed, Some(floor)) => {
-            if let Some(gone) = abandoned(&listing, floor) {
-                listing.segments.retain(|s| !gone(s.id));
-                listing.snapshots.retain(|s| !gone(*s));
-            }
-        }
-        (Rule::SecondDraft, Some(floor)) => by_order(&mut listing, floor),
-        _ => {}
+    if let (Rule::SecondDraft, Some(floor)) = (rule, floor) {
+        by_order(&mut listing, floor);
     }
     let mut left_out = false;
     loop {
-        let plan = plan(rule, &listing).map_err(|_| "a link is missing")?;
+        let plan = match rule {
+            Rule::Designed => {
+                let decided = ancestry::decide(listing, floor).map_err(|_| "a link is missing")?;
+                listing = decided.listing;
+                decided.plan
+            }
+            _ => plan(rule, &listing).map_err(|_| "a link is missing")?,
+        };
         let chain: Vec<(SegmentId, Option<u64>)> = plan
             .snapshot
             .into_iter()
@@ -402,17 +369,13 @@ pub(crate) fn decide(
     }
 }
 
-/// To take over: whether what hold `hold` restored can still be replaced by an upload of
-/// a hold before it. `end`: where the history ends. `stamp`: the record's, as acquired.
-///
-/// The end is of the hold just before, so no hold lies between; or that hold stamped this
-/// very end. An empty history is settled only for an actor that had no record: its end is
-/// of no hold, and a first snapshot does not win over a segment that lands late.
+/// The server's test ([`ancestry::is_settled`]), on a stamp of the model.
 fn is_settled(end: SegmentId, hold: u64, stamp: Option<Stamp>, had_record: bool) -> bool {
-    if end == EMPTY {
-        return !had_record;
-    }
-    end.generation == hold - 1 || stamp == Some((hold - 1, end))
+    ancestry::is_settled(end, hold, stamp.map(said), had_record)
+}
+
+fn said((hold, end): Stamp) -> ancestry::Stamp {
+    ancestry::Stamp { hold, end }
 }
 
 /// The second draft's: half an hour of silence too, and an empty history by the same test.
@@ -857,9 +820,8 @@ impl World {
     /// What a tool may keep: the history as the decision gives it, if the record
     /// certifies it. `None`: provisional, or by the listing alone.
     ///
-    /// To take over: never a hold's test. Certified is what the record's stamp names,
-    /// or what the record's own generation wrote; the record is read before the listing
-    /// and again after it, and must be the same (a step here is one moment).
+    /// Never a hold's test ([`ancestry::is_certified`]). The record is read before the
+    /// listing and again after it, and must be the same (a step here is one moment).
     fn certified(&self) -> Option<Vec<Row>> {
         let record = self.record.as_ref();
         let floor = record.and_then(|r| r.head);
@@ -885,8 +847,8 @@ impl World {
                     return None;
                 };
                 let record = record?;
-                let named = record.word.is_some_and(|(_, at)| at == end);
-                (named || (end != EMPTY && end.generation == record.generation)).then_some(rows)
+                ancestry::is_certified(end, record.generation, record.word.map(said))
+                    .then_some(rows)
             }
         }
     }

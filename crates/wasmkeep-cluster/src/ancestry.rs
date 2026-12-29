@@ -1,0 +1,160 @@
+//! Which history is an actor's ([ADR 0068]): the one decision, from the listing
+//! and the head that the ownership record carries, for everybody who reads an
+//! actor's history. Pure functions of names and numbers.
+//!
+//! A node that dies with an upload under way leaves an object that can land
+//! at any later time. The planner ([`plan_restore`]) takes the newest segment
+//! of the highest generation, so such an object can win over what a later hold
+//! read, told and wrote in the record. The record knows better: "head `H`,
+//! stamp `S`" says that hold `S` took `H` as the actor's history. So an object
+//! of a hold below `S` that is not on the chain to `H` is on a branch that
+//! nobody built on. It is left out before anything is planned ([`decide`]).
+//!
+//! What it holds was never acknowledged as durable: every such write was in the
+//! bucket, or brought there from a witness's tail, before hold `S` verified `H`.
+//!
+//! How far the end is proven is asked apart: [`is_settled`] for a hold that has
+//! just acquired, [`is_certified`] for a reader that holds nothing. The proof of
+//! ADR 0035 ([`crate::local_heads::prove`]) is unchanged, and is asked of the
+//! plan that comes out here.
+//!
+//! [ADR 0068]: ../../../docs/adr/0068-which-history-is-an-actors.md
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::local_heads::Requirement;
+use crate::recorded_head::Position;
+use crate::replication::{EMPTY, Listing, Plan, PlanError, SegmentId, plan_restore};
+
+/// What a record says of the history: the hold of generation `hold` took `end` as
+/// its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    /// The generation of the hold that said so (`set-at`).
+    pub hold: u64,
+    /// Where the history ended for it.
+    pub end: SegmentId,
+}
+
+impl Stamp {
+    /// The stamp of a record's head; `None` for a head that is not known.
+    pub fn of(recorded: &Requirement) -> Option<Self> {
+        let end = match recorded.head {
+            Position::Known {
+                generation, txid, ..
+            } => SegmentId { generation, txid },
+            Position::Empty => EMPTY,
+            Position::Unknown => return None,
+        };
+        Some(Self {
+            hold: recorded.set_at,
+            end,
+        })
+    }
+}
+
+/// An actor's history, as decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decided {
+    /// The objects that count.
+    pub listing: Listing,
+    /// What a restore of them reads; [`Plan::head`] is where the history ends.
+    pub plan: Plan,
+    /// How many objects were left out: each on a branch that nobody built on.
+    pub left_out: usize,
+}
+
+/// Which of the objects in `listing` are the actor's history, by the head that its
+/// record carries (`None`: there is no record, or it says nothing), and what a
+/// restore reads.
+///
+/// Nothing is left out if the chain to the recorded head is not all listed: the
+/// listing may be behind, and the proof of ADR 0035 says so.
+///
+/// # Errors
+/// What counts is no history that can be restored.
+pub fn decide(mut listing: Listing, recorded: Option<&Requirement>) -> Result<Decided, PlanError> {
+    let left_out = recorded
+        .and_then(Stamp::of)
+        .map_or(0, |stamp| leave_out(&mut listing, stamp));
+    let plan = plan_restore(&listing)?;
+    Ok(Decided {
+        listing,
+        plan,
+        left_out,
+    })
+}
+
+/// Takes out of `listing` what is of a hold below the stamp and not on the chain to
+/// its end, and says how many objects these were.
+fn leave_out(listing: &mut Listing, stamp: Stamp) -> usize {
+    let Some(chain) = chain_to(listing, stamp.end) else {
+        return 0;
+    };
+    let gone = |id: SegmentId| id.generation < stamp.hold && !chain.contains(&id);
+    let segments = listing.segments.iter().map(|s| s.id);
+    let count = segments
+        .chain(listing.snapshots.iter().copied())
+        .filter(|id| gone(*id))
+        .count();
+    if count > 0 {
+        listing.segments.retain(|s| !gone(s.id));
+        listing.snapshots.retain(|id| !gone(*id));
+    }
+    count
+}
+
+/// The positions of the chain that ends at `end`, as far down as it is listed; `None`
+/// if it breaks off above every snapshot, so that a part of it is not listed.
+fn chain_to(listing: &Listing, end: SegmentId) -> Option<BTreeSet<SegmentId>> {
+    let parents: BTreeMap<SegmentId, SegmentId> = listing
+        .segments
+        .iter()
+        .map(|s| (s.id, s.parent()))
+        .collect();
+    let snapshots: BTreeSet<SegmentId> = listing.snapshots.iter().copied().collect();
+    let mut chain = BTreeSet::new();
+    let (mut at, mut based) = (end, false);
+    // Each step lowers the transaction, so this ends.
+    while at != EMPTY {
+        chain.insert(at);
+        based |= snapshots.contains(&at);
+        match parents.get(&at) {
+            Some(&parent) => at = parent,
+            // Below a snapshot a collection takes what it likes.
+            None => return based.then_some(chain),
+        }
+    }
+    Some(chain)
+}
+
+/// Whether nothing that hold `hold`, which has just acquired, may still see land can
+/// replace a history that ends at `end`. `stamp`: the record's, as acquired.
+/// `had_record`: whether the actor had a record before this hold.
+///
+/// The hold just before wrote the end, so no hold lies between whose upload could be
+/// on its way; or that hold stamped this very end. An empty history is settled only
+/// for an actor that had no record: its end is of no hold.
+///
+/// There is no clock in it: nothing bounds how late an upload lands.
+pub fn is_settled(end: SegmentId, hold: u64, stamp: Option<Stamp>, had_record: bool) -> bool {
+    if end == EMPTY {
+        return !had_record;
+    }
+    let before = hold.checked_sub(1);
+    before == Some(end.generation) || stamp.is_some_and(|s| before == Some(s.hold) && s.end == end)
+}
+
+/// Whether a reader that holds nothing may keep or write back a history that ends at
+/// `end`, by the record at generation `generation` with `stamp`: the record names this
+/// end, or its own generation wrote it. The reader read the record before the listing
+/// and again after it, and both are the same.
+///
+/// Never the test of a hold ([`is_settled`]): one that has listed and not yet written
+/// its record may take another end than the one that is listed now.
+pub fn is_certified(end: SegmentId, generation: u64, stamp: Option<Stamp>) -> bool {
+    stamp.is_some_and(|s| s.end == end) || (end != EMPTY && end.generation == generation)
+}
+
+#[cfg(test)]
+mod tests;

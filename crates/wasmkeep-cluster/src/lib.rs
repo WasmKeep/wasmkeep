@@ -49,6 +49,7 @@ mod version_tests {
 }
 
 pub mod alarm_index;
+pub mod ancestry;
 pub mod app_changed;
 pub mod app_format;
 pub mod backlog;
