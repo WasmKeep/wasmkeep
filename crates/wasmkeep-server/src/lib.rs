@@ -37,6 +37,7 @@ mod http;
 pub mod https;
 mod local_layout;
 mod logging;
+pub use logging::push_escaped;
 pub mod map_state;
 pub mod metrics;
 pub mod operator;

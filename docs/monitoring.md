@@ -1039,6 +1039,91 @@ INFO wasmkeep::guest: guest output app=acme/shop actor=orders/42 stream="stdout"
 - Actors log what they choose to: whatever they print (a secret included)
   lands in the node's log, and wherever that is shipped.
 
+## Read one app's logs
+
+Add `--log-format json` to each service's `wasmkeep serve` command.
+Keep stderr in the system journal. Use a unit that runs only WasmKeep.
+The reader trusts the unit's output. Keep the default journal line limit
+or allow at least 32 KiB per entry. Text remains the default.
+
+On the node, try this with an account that can read the system journal.
+
+```sh
+wasmkeep logs --local --app acme/shop --since 10m
+```
+
+This reads `wasmkeep.service`. Pass `--unit shop.service` for another unit.
+The default window is ten minutes. Choose from one second to 31 days.
+The journal may retain less.
+
+For several nodes, save this as `ops.toml` on your machine.
+
+```toml
+[nodes.a]
+host = "shop-a"
+unit = "wasmkeep.service"
+
+[nodes.b]
+host = "shop-b"
+unit = "shop.service"
+
+[nodes.c]
+host = "shop-c"
+unit = "wasmkeep.service"
+```
+
+Each host is an alias in your SSH config. Set its `HostName`, `User` and
+`IdentityFile`. Set `IdentitiesOnly yes`. Check each host key with the
+operator and pin it in `known_hosts` first. WasmKeep runs your `ssh` in
+batch mode with strict host key checks. It requests the fixed command
+`wasmkeep logs --read-journal`. It stores no key or password.
+
+On each node, use a dedicated account with read access to the system
+journal. Install the reader and keep its executable and search path under
+administrator control. Disable password login for this account. Give the
+account no unrestricted keys. Put the following on one line in its
+`authorized_keys`. Replace the path, unit and public key for that host.
+
+```text
+restrict,command="/usr/local/bin/wasmkeep logs --read-journal --app acme/shop --unit wasmkeep.service" ssh-ed25519 PUBLIC_KEY
+```
+
+The key runs only this reader. The forced command fixes the app and unit.
+Filters arrive as JSON on stdin. A different app or unit fails before
+the journal opens. Anyone with this key can read all retained events
+for that app in the allowed window. Guests can print secrets. Actor names
+and errors can also contain private data. The OS account itself can read
+other units if you grant it journal group access. Protect it accordingly.
+
+```sh
+wasmkeep logs --app acme/shop --nodes ops.toml --since 10m --follow
+wasmkeep logs --app acme/shop --nodes ops.toml --actor orders/42 --level warn --json
+```
+
+Example output for the first command follows.
+
+```text
+12:04:01 b orders/42 stderr info "timeout"
+c unreachable, partial
+```
+
+Times are UTC. The name comes from the file. The reader merges by time
+and then name. It keeps each journal's order and warns on backward time.
+Live entries may arrive late. Use Ctrl-C to stop following.
+`--level` sets a minimum. Guest stdout and stderr are both `info`.
+Drop counts are warnings. `--json` prints one version 1 event per line.
+It keeps guest text in `text`. Missing fields such as `trace_id` are null.
+Only events with one exact app label pass. Shared and unlabelled events
+stay on the node.
+
+List up to 64 nodes. Each reader scans pages of at most 1 MiB.
+It checks the boot ID and journal cursor before resuming. A lost cursor
+reports a gap. A node with only text or no evidence of JSON reports
+`unsupported`. Upgrade it and enable JSON. Check stderr for partial
+results. Other nodes keep going. The command exits nonzero on a partial
+read, including when you stop following. Start a new query after recovery.
+Journal retention and rate limits can remove entries before a read begins.
+
 ## Ingress admission
 
 | Metric | Type | Meaning |

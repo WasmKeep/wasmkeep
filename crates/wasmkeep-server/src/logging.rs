@@ -167,7 +167,7 @@ pub(crate) fn escaped(c: char) -> bool {
 /// JSON read: `\t`, `\n`, `\r`, `\"` and `\\`, and `\u001b` (four hex
 /// digits, a surrogate pair above U+FFFF) for any other character
 /// [`escaped`] names; anything else as it is.
-pub(crate) fn push_escaped(out: &mut String, c: char) {
+pub fn push_escaped(out: &mut String, c: char) {
     match c {
         '"' => out.push_str("\\\""),
         '\\' => out.push_str("\\\\"),

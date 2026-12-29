@@ -4,6 +4,10 @@ use super::*;
 
 #[derive(Debug, Clone, Args)]
 pub(super) struct ServeArgs {
+    /// Write plain text or one JSON event per line to stderr.
+    #[arg(long, value_enum, default_value = "text")]
+    pub(super) log_format: logs::Format,
+
     /// Process-wide static asset disk cache ceiling in bytes.
     #[arg(long, default_value_t = 1024 * 1024 * 1024)]
     pub(super) assets_cache_bytes: u64,
@@ -594,6 +598,9 @@ fn serve_on(
     let node_file = match args.node_file.take() {
         Some(path) => {
             let file = node_file::read(&path)?;
+            if matches!(args.log_format, logs::Format::Json) {
+                logs::set_nodes(&file);
+            }
             file.check_plaintext(args.cluster_plaintext == ClusterPlaintext::Accept)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             for w in file.warnings() {

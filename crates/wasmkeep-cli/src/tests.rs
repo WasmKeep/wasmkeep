@@ -3070,6 +3070,7 @@ fn every_cli_command_has_a_history_decision() {
         "backup restore",
     ];
     const EXCLUDED: &[&str] = &[
+        "logs",
         "inspect",
         "feed",
         "feed compact",

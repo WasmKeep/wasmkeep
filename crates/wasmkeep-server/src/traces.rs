@@ -670,7 +670,8 @@ pub(crate) fn attribute(key: &'static str, value: impl Into<opentelemetry::Value
     let _ = ATTRIBUTES.try_with(|a| a.borrow_mut().push(KeyValue::new(key, value)));
 }
 
-pub(crate) fn log_id() -> Option<TraceId> {
+/// The current sampled trace, for structured log events.
+pub fn log_id() -> Option<TraceId> {
     current().filter(|c| c.sampled).map(|c| c.trace)
 }
 macro_rules! trace_warn {
