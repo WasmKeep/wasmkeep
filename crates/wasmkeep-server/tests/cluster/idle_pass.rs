@@ -572,14 +572,14 @@ async fn an_idle_pass_leaves_the_snapshot_and_its_segment_and_the_same_database(
         "{}",
         r.body
     );
-    // b's restore read the compacted history; what it left is that
-    // database, byte for byte.
+    // b's restore read the compacted history. The pass's hold, between the
+    // writer's and b's, uploaded nothing: b put one row of the host above what
+    // it restored before it answered (ADR 0007, amendment of 2026-12-29), and
+    // nothing else.
     hibernated(&b).await;
     let (after_b, _) = export(&store, "x", Point::Head).await;
-    assert_eq!(
-        (after_b.position, after_b.raw_checksum),
-        (head.position, head.raw_checksum)
-    );
+    assert_eq!(after_b.position.txid, head.position.txid + 1);
+    assert!(after_b.position.generation > head.position.generation + 1);
 }
 
 /// ADR 0042, Tests, "Readers": an export that listed before the pass and
@@ -1217,7 +1217,16 @@ async fn a_request_during_a_slow_pass_is_served_after_it() {
         started.elapsed()
     );
     hooked.delay_list_ms.store(0, Ordering::SeqCst);
-    assert_eq!(actor_keys(&hooked.inner, "w2").await, before, "deleted");
+    // Nothing deleted. One segment more: the pass's hold uploaded nothing, so
+    // the event's hold put one row above what it restored before it answered
+    // (ADR 0007, amendment of 2026-12-29).
+    let after = actor_keys(&hooked.inner, "w2").await;
+    assert!(before.iter().all(|key| after.contains(key)), "deleted");
+    let more: Vec<_> = after.iter().filter(|key| !before.contains(key)).collect();
+    assert!(
+        matches!(more[..], [key] if key.contains("/wal/")),
+        "{more:?}"
+    );
     // Stopped by the waiting event: counted, and not continued.
     eventually("the pass is counted", async || {
         compactions("stopped").await > stopped

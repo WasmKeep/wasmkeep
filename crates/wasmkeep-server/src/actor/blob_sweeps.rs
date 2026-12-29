@@ -138,8 +138,8 @@ impl ActorState {
             // record to judge, each time. While an earlier hold's upload
             // could still land above the reset, there is no answer yet.
             Judged::Deleted => {
-                let settled = head == hold
-                    || blob_sweep::settled(Some(head), hold.saturating_sub(1), quiet_for, quiet);
+                let settled =
+                    wasmkeep_cluster::replication::anchored(Some(head), hold, quiet_for, quiet);
                 settled && self.held.as_ref().is_some_and(Held::is_valid)
             }
             // It is the state only once this hold's own upload ends the

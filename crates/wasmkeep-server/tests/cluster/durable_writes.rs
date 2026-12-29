@@ -720,9 +720,9 @@ async fn a_capture_that_keeps_failing_stops_replication() {
 /// the hold alone goes on from it, and what the reader saw never was.
 /// Nobody was told that either write was done.
 ///
-/// It fails today: the last read is "1". Not run until the repair is chosen.
+/// The third hold uploads a row of its own before its first event (ADR 0007,
+/// amendment of 2026-12-29), which is then the newest hold's.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "shows an order that is not repaired yet: a read taken back by a late upload"]
 async fn a_read_of_a_restored_history_is_not_taken_back_by_a_late_upload() {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let flaky = || {
@@ -834,5 +834,86 @@ async fn a_read_of_a_restored_history_is_not_taken_back_by_a_late_upload() {
         read_on(d.addr, "d").await,
         "2",
         "what the third hold's reader saw is gone"
+    );
+}
+
+/// The objects of actor `t/x`'s history: its segments and snapshots.
+async fn history_of_x(store: &Arc<dyn ObjectStore>) -> Vec<String> {
+    use futures_util::TryStreamExt as _;
+    let all: Vec<object_store::ObjectMeta> = store.list(None).try_collect().await.unwrap();
+    let mut keys: Vec<String> = all
+        .into_iter()
+        .map(|meta| meta.location.to_string())
+        .filter(|key| {
+            key.contains("/t/x/") && (key.contains("/wal/") || key.contains("/snapshot/"))
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// A node of its own for each hold of `t/x`, one after the other on `store`: each
+/// is asked `ask` once it serves, and stopped. What the history holds after each.
+async fn holds_in_a_row(
+    store: &Arc<dyn ObjectStore>,
+    asks: &[(&str, &str, &str)],
+) -> Vec<Vec<String>> {
+    let mut after = Vec::new();
+    for (n, (method, path, answer)) in asks.iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = format!("n{n}");
+        let node = node_configured(
+            &id,
+            dir.path(),
+            store,
+            Duration::from_secs(300),
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(4),
+            "",
+            |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.lease = LeaseConfig::new(6_000, 600, 500, 400).unwrap();
+                cluster.heartbeat = Duration::from_secs(1);
+            },
+        )
+        .await;
+        let r = send_runnable(node.addr, method, path, "").await;
+        assert_eq!(
+            (r.status, r.body.trim(), r.node.as_deref()),
+            (200, *answer, Some(id.as_str())),
+            "hold {n}: {}{}",
+            r.head,
+            r.body
+        );
+        // Again: nothing more is written for a second read under the same hold.
+        if *method == "GET" {
+            let r = send_runnable(node.addr, method, path, "").await;
+            assert_eq!((r.status, r.body.trim()), (200, *answer), "hold {n}, again");
+        }
+        after.push(history_of_x(store).await);
+        stop_listening(node).await;
+    }
+    after
+}
+
+/// What anchoring costs: a hold that only reads uploads one row if the history
+/// does not end in the hold just before it, and the hold after that one nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_that_only_reads_uploads_one_row_and_the_next_none() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let read = ("GET", "/actor/t/x/durable", "1");
+    let after = holds_in_a_row(
+        &store,
+        &[("POST", "/actor/t/x/durable", "1"), read, read, read, read],
+    )
+    .await;
+    let counts: Vec<usize> = after.iter().map(Vec::len).collect();
+    let written = counts[0];
+    assert_eq!(
+        counts,
+        [written, written, written + 1, written + 1, written + 2],
+        "the first reader is just behind the writer, the second is not and \
+         uploads a row, the third is just behind that row: {after:#?}"
     );
 }

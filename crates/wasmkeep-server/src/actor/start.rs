@@ -476,6 +476,8 @@ impl ActorService {
                         owner_hint: None,
                         behind_deploy: false,
                         activation_interrupted: false,
+                        anchored: None,
+                        woke_ended: None,
                         waiting: None,
                         egress: Arc::clone(&egress),
                         guest_log,

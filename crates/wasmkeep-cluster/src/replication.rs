@@ -149,6 +149,39 @@ pub fn plan_restore(listing: &Listing) -> Result<Plan, PlanError> {
     })
 }
 
+/// Whether what a hold restored is the actor's state from now on: nothing that an
+/// earlier hold sent can still land and be picked in its place (ADR 0007, amendment
+/// of 2026-12-29).
+///
+/// [`plan_restore`] takes the newest object of the highest generation. So an upload
+/// of a hold between the one that wrote the history's end and the judging one, which
+/// lands late, becomes the state at the next restore, and what the judging hold
+/// restored never was. Until it is anchored, a hold tells nobody what it restored:
+/// it first uploads something of its own, which is then the highest generation.
+///
+/// `end` is the generation that the history ends in (`None`: it is empty), `hold` the
+/// judging hold's, and `quiet_for` how long the actor's record had gone unwritten when
+/// this hold took it, by the bucket's stamp against the bucket's time (`None`: not
+/// known, which anchors nothing). Anchored:
+///
+/// - an empty history: there is nothing to take back, and nothing is created for it;
+/// - the end is this hold's own: it has uploaded;
+/// - the end is of the hold just before: there is no hold in between;
+/// - the record was quiet for `quiet` ms: nothing of an earlier hold lands any more
+///   ([`crate::blob_sweep::QUIET_MS`]).
+///
+/// An upload of the hold that wrote the end can still land above it. That is a write
+/// whose caller was told nothing, which takes effect late: no answer is taken back.
+pub fn anchored(end: Option<u64>, hold: u64, quiet_for: Option<u64>, quiet: u64) -> bool {
+    match end {
+        None => true,
+        Some(end) => {
+            end == hold
+                || crate::blob_sweep::settled(Some(end), hold.saturating_sub(1), quiet_for, quiet)
+        }
+    }
+}
+
 /// Key of a segment under an actor's prefix. Transaction first, so a
 /// listing is in transaction order.
 pub fn segment_key(segment: &Segment) -> String {
