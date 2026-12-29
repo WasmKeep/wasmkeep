@@ -22,6 +22,7 @@
 
 use super::reading::{self, Address, Held, Reading};
 use super::*;
+use object_store::ObjectStoreExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wasmkeep_server::sealed::{DataKey, Form, ObjectName, seal};
 use wasmkeep_server::secrets::SecretsKey;
@@ -452,7 +453,9 @@ impl Settled<'_> {
     /// Writes the archived `object`, `tail` of the actor under `actor` in the
     /// run, whose bytes were read, to `path` of the target. One that is there
     /// already must be the same: the same bytes, or the same file for one that
-    /// is sealed again, since no two sealings are alike.
+    /// is sealed again, since no two sealings are alike. That file under a data
+    /// key that the app takes no more is what this restore wrote before the line
+    /// moved on: it is replaced, on the condition that it is still there.
     pub(super) async fn write(
         &self,
         reading: &Reading,
@@ -479,12 +482,45 @@ impl Settled<'_> {
         let file = digest(&ltx);
         let name = ObjectName::history(&self.plan.target.root, of.0, of.1, of.2);
         let sealed = seal(key, &name, ltx).with_context(|| format!("encrypting {path}"))?;
-        let created = restore::create(store, path, sealed).await?;
-        if let Some((found, e)) = created {
+        if restore::create(store, path, sealed.clone())
+            .await?
+            .is_some()
+        {
+            let at = Key::parse(path)?;
+            let there = store.get(&at).await?;
+            let version = object_store::UpdateVersion {
+                e_tag: there.meta.e_tag.clone(),
+                version: there.meta.version.clone(),
+            };
+            let size = there.meta.size;
+            ensure!(
+                size <= STORED_MAX,
+                "restore conflict at {path}: {size} bytes are there"
+            );
+            let found = there.bytes().await?;
+            // By what it holds, whatever key it is under: the archive says what is right.
+            let any = history::Place::Archive;
+            let there = self
+                .opener
+                .open_read(of, found.clone(), OBJECT_MAX, any)
+                .await;
+            let there = there.with_context(|| format!("restore conflict at {path}"))?;
+            ensure!(
+                digest(&there) == file,
+                "restore conflict at {path}: another object is there"
+            );
             let live = history::Place::Live;
-            let there = self.opener.open_read(of, found.into(), OBJECT_MAX, live);
-            let there = there.await?;
-            ensure!(digest(&there) == file, "restore conflict at {path}: {e}");
+            let taken = self.opener.open_read(of, found, OBJECT_MAX, live).await;
+            if taken.is_err() {
+                let options = PutOptions {
+                    mode: PutMode::Update(version),
+                    ..PutOptions::default()
+                };
+                let again = store.put_opts(&at, sealed.into(), options);
+                again.await.with_context(|| {
+                    format!("{path}: encrypting again what this restore wrote there before")
+                })?;
+            }
         }
         self.again.fetch_add(1, Ordering::Relaxed);
         Ok(())
