@@ -680,25 +680,25 @@ guest on one node, with unpaged history.
 <a id="two-hours-on-0182-killing-a-node-every-three-minutes"></a>
 <a id="two-hours-strict-and-batched"></a>
 
-**WasmKeep 0.26.0, 2026-12-29.** Three servers (4 vCPUs and 8 GB each)
-in the same region as an OVHcloud Object Storage bucket ran [five tests](../bench/results/2026-12-29-v0.26.0-kill-test/README.md).
-All five met their [pass criteria](../bench/results/2026-12-29-v0.26.0-kill-test/gates.md).
+**WasmKeep 0.27.0, 2026-12-29.** Three servers (4 vCPUs and 8 GB each)
+in the same region as an OVHcloud Object Storage bucket ran [five tests](../bench/results/2026-12-29-v0.27.0-kill-test/README.md).
+All five met their [pass criteria](../bench/results/2026-12-29-v0.27.0-kill-test/gates.md).
 The criteria distinguish losing one server from losing both copies of a
 [peer-held write](what-saved-means.md#opt-in-to-writes-held-by-a-peer).
 
 | Test | Result |
 | --- | --- |
-| 39 process kills in two hours, upgrading from 0.25.0 under load | 845,811 acknowledged durable writes, none lost or duplicated. No stale takeover reads or missed alarms. The ledgers lost 2 of 240,836 plain writes. |
-| Two new apps, one encrypted, 12 kills | 26,182 acknowledged writes survived, 1,641 files were intact and 760 scheduled runs were recorded once per ID. Kills interrupted 12 runs that were delivered again. Each app missed 74 dates. Only the latest missed date runs after an outage. |
-| A node and its witness killed together | No loss in four rounds when the second holder returned in time. **689 acknowledged writes lost** across eight rounds when the second holder was lost or returned too late. |
-| Uploads stalled for six rounds | 1,388 acknowledged writes held only by a peer when the owner gave up its actors. None lost. |
-| Six stops and three kills | All three stops within 40 s of startup completed. Two other stops were incomplete under load. The next start took 14 s. |
+| 39 process kills in two hours, upgrading from 0.26.1 under load | 951,273 acknowledged durable writes, none lost or duplicated. No stale takeover reads or missed alarms. The ledgers lost 2 of 241,888 plain writes. |
+| Two new apps, one encrypted, 12 kills | 26,150 acknowledged writes survived, 1,640 files were intact and 757 scheduled runs were recorded once per ID. Kills interrupted 11 runs that were delivered again. The two apps missed 76 and 73 dates. Only the latest missed date runs after an outage. |
+| A node and its witness killed together | No loss in four rounds when the second holder returned in time. **748 acknowledged writes lost** across eight rounds when the second holder was lost or returned too late. |
+| Uploads stalled for six rounds | 1,401 acknowledged writes held only by a peer when the owner gave up its actors. None lost. |
+| Six stops and three kills | All three stops within 40 s of startup completed. Two other stops were incomplete under load. The next start took 13 s. |
 
 **Losing both copies can also cause a number to be issued twice.** In
-the [double failures](../bench/results/2026-12-29-v0.26.0-kill-test/pairs.csv),
-28 actors lost writes. Later writes received 443 sequence numbers that
-had already been acknowledged. The oldest lost write was 4.4 s old at
-the first kill. The lost writes of any one actor spanned at most 1.8 s.
+the [double failures](../bench/results/2026-12-29-v0.27.0-kill-test/pairs.csv),
+31 actors lost writes. Later writes received 493 sequence numbers that
+had already been acknowledged. The oldest lost write was 6.7 s old at
+the first kill. The lost writes of any one actor spanned at most 1.9 s.
 
 An actor that needs a missing witness returns `503`. Use `wasmkeep cluster verify`
 to identify affected actors. Wait for the witness to return with its data
@@ -706,20 +706,20 @@ or [accept the loss](cluster-operations.md#an-actor-that-waits-for-its-witness)
 with `wasmkeep actor accept-loss`. **Once you accept the loss, returning the
 disks does not bring those writes back.**
 
-In the 39 single-node failures the first acknowledged write after a kill took a median of **16.4 s for
-ledgers** (slowest 23.7 s) and **18.0 s for rooms** (slowest 22.6 s).
+In the 39 single-node failures the first acknowledged write after a kill took a median of **16.7 s for
+ledgers** (slowest 20.9 s) and **17.9 s for rooms** (slowest 20.7 s).
 These are observations, not bounds. The test killed processes and left the
 machines powered on. During the upgrade, each node restarted on the new
 version after its first kill. The test did not cover rollback, network partitions,
 a bucket deliberately slowed or refusing requests, other buckets or
-enabling encryption on an existing app.
+encrypting an app, or its files, that is there already.
 
 The [test plan](../bench/kill/PLAN.md) calls for separate tests when a
 node owns actors longer than the bucket retains their history. With
 [300 s retention on 0.25.0](../bench/results/2026-12-28-v0.25.0-kill-test/verdict-short.txt)
 (2026-12-28), six kills in 115 minutes passed. With
 [default retention on 0.19.0](../bench/results/2026-12-25-v0.19.0-kill-test/verdict-shipped-2.txt)
-(2026-12-25), three kills in three hours passed. Neither case ran on 0.26.0.
+(2026-12-25), three kills in three hours passed. Neither case ran on 0.27.0.
 
 ### What the soak measures
 

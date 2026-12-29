@@ -114,7 +114,7 @@ on disk, unless tmpfs is named.
   mode answers writes sooner than waiting for the bucket, and by how much.
 - **Nodes on separate machines.** The three nodes ran as processes on one
   machine and shared its disk.
-- **Longer runs.** The 2026-12-29 WasmKeep 0.26.0 test ran for two hours against a real bucket
+- **Longer runs.** The 2026-12-29 WasmKeep 0.27.0 test ran for two hours against a real bucket
   ([measured](benchmarks.md#three-nodes-against-a-real-bucket)); celld was
   run for minutes.
 

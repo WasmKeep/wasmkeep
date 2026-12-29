@@ -143,8 +143,8 @@ Then a second node can hold the write on disk while the upload follows.
 Losing both copies before the upload can lose acknowledged writes.
 
 In the [2026-12-29 kill test](docs/benchmarks.md#three-nodes-against-a-real-bucket)
-on WasmKeep 0.26.0, three servers underwent 39 process kills in two hours,
-including an upgrade under load. All 845,811 acknowledged durable writes
+on WasmKeep 0.27.0, three servers underwent 39 process kills in two hours,
+including an upgrade under load. All 951,273 acknowledged durable writes
 survived exactly once. The ledgers lost two plain writes. A separate test
 lost acknowledged peer-held writes when both holders failed. These tests
 did not cut power to the servers or test AWS S3.

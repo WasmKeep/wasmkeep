@@ -196,7 +196,7 @@ tenants is not promised today.
 ## Status
 
 WasmKeep is alpha. See the [roadmap](../ROADMAP.md) and [benchmarks](benchmarks.md).
-The [2026-12-29 test on 0.26.0](benchmarks.md#three-nodes-against-a-real-bucket)
+The [2026-12-29 test on 0.27.0](benchmarks.md#three-nodes-against-a-real-bucket)
 killed a process every three minutes on three servers. In 39 kills no
 acknowledged durable write was lost. Two plain ledger writes were lost.
 A separate test lost peer-held writes when both holders failed. WasmKeep has not
