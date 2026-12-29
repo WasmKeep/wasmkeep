@@ -196,7 +196,7 @@ test "queue frames" {
   assert_eq(@wire.decode_settlements(@wire.encode_settlements(items)), Some(items))
   assert_eq(@wire.decode_counts(@wire.encode_counts([4, 5])), Some([4, 5]))
   assert_eq(@wire.decode_bodies(@wire.encode_bodies([b"a", b""])), Some([b"a", b""]))
-  let dead : Array[@wire.DeadLetter] = [{ message: messages[0], failed_at: 9, reason: "attempts exhausted" }]
+  let dead : Array[@wire.DeadLetter] = [{ message: messages[0], failed_at: 9, reason: "attempts exhausted", body_omitted: false }]
   assert_eq(@wire.decode_dead(@wire.encode_dead(dead)), Some(dead))
   // The settlement bytes, as Rust writes them.
   let head = "0000000000000001" + "0000000000000005" + "0000000000000002"

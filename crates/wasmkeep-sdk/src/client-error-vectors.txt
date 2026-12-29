@@ -27,6 +27,7 @@ kv|call:timeout|call|call to kv/shard-0 timed out
 kv|call:failed:callee overloaded|call|call to kv/shard-0 failed: callee overloaded
 kv|500 sync failed|call|shard answered 500: sync failed
 kv|413 large|refused|shard answered 413: large
+kv|501 too old|refused|shard answered 501: too old
 kv|200 x|call|shard answered 200: malformed reply from shard
 kv|kind|closed|closed: the key's range is moving; try again
 kv|kind|key-too-long|key longer than 1024 bytes
@@ -34,12 +35,14 @@ queue|413 large|refused|queue answered 413: large
 queue|500 no such table|call|queue answered 500: no such table
 queue|504? late|call|call to queue/jobs answered 504 of unknown outcome: late
 queue|call:reentrant|call|call to queue/jobs would re-enter an actor already in this call chain
+queue|501 too old|refused|queue answered 501: too old
 queue|200 x|call|queue answered 200: malformed reply from queue
 workflow|404 |unknown|no such workflow instance
 workflow|409 |finished|the workflow instance has finished
 workflow|503 busy|refused|refused (503): busy
 workflow|503? late|call|call to orders/o1 answered 503 of unknown outcome: late
 workflow|call:too-large|call|call to orders/o1: body too large
+workflow|501 too old|refused|refused (501): too old
 workflow|200 x|refused|refused (200): malformed status
 aggregate|400 |invalid|invalid aggregation request or reply
 aggregate|400 a name over 128 bytes|invalid|a name over 128 bytes

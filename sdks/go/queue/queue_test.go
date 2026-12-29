@@ -4,7 +4,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -173,7 +176,7 @@ func TestStatsAndDeadLetters(t *testing.T) {
 		if strings.HasSuffix(r.path, "/stats") {
 			return ok(encodeCounts(counts))
 		}
-		return ok(encodeDead(dead))
+		return ok(encodeDead(dead, false))
 	})
 	q := New("queue/jobs", c)
 	if s, err := q.Stats(); err != nil || s != (Stats{Ready: 1, Delayed: 2, InFlight: 3, Dead: 4}) {
@@ -190,6 +193,82 @@ func TestStatsAndDeadLetters(t *testing.T) {
 	counts = []uint64{1, 2, 3}
 	_, err := q.Stats()
 	expectErr(t, err, ErrRefused, "", 200)
+}
+
+func TestAPageOfDeadLettersAndTheirDeletion(t *testing.T) {
+	text, err := os.ReadFile("../../../conformance/patterns/helpers-0.27.0.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, line := range strings.Split(string(text), "\n") {
+		v := strings.Split(line, "|")
+		if strings.HasPrefix(line, "#") || len(v) < 4 || !strings.HasPrefix(v[1], "queue.") {
+			continue
+		}
+		seen++
+		c, calls := fake(func(request) answer {
+			if v[0] == "request" {
+				return answer{status: 503}
+			}
+			status, _ := strconv.Atoi(v[2])
+			body, _ := hex.DecodeString(v[3])
+			return answer{status: uint16(status), body: body}
+		})
+		q := New("queue/jobs", c)
+		var said []string
+		var err error
+		if v[1] != "queue.dead-delete" {
+			var dead []DeadLetter
+			if v[1] == "queue.dead" {
+				dead, err = q.DeadLetters(100)
+			} else {
+				dead, err = q.DeadLettersAfter(9, 2, 100)
+			}
+			for _, d := range dead {
+				m := d.Message
+				omitted := map[bool]string{true: "omitted"}[d.BodyOmitted]
+				said = append(said, fmt.Sprintf("%d/%d@%d:%x%s %d %s", m.ID, m.Attempt, m.EnqueuedAt, m.Body, omitted, d.FailedAt, d.Reason))
+			}
+		} else {
+			var flags []bool
+			flags, err = q.DeleteDeadLetters([]uint64{2, 9, 4})
+			for _, f := range flags {
+				said = append(said, map[bool]string{true: "1", false: "0"}[f])
+			}
+		}
+		switch v[0] {
+		case "request":
+			r := (*calls)[0]
+			if got := r.method + " " + r.path + "||" + hex.EncodeToString(r.body); got != strings.Join(v[2:], "|") {
+				t.Error(line, got)
+			}
+		case "answer":
+			if err != nil || strings.Join(said, " ") != v[4] {
+				t.Error(line, said, err)
+			}
+		case "error":
+			var e *Error
+			if !errors.As(err, &e) || map[Kind]string{Call: "call", Refused: "refused"}[e.Kind] != v[4] || e.Error() != v[5] {
+				t.Error(line, err)
+			}
+		case "other":
+			var e *Error
+			if !errors.As(err, &e) || e.Kind != Refused || strings.Contains(e.Error(), "0.27") {
+				t.Error(line, err)
+			}
+		}
+	}
+	if seen != 35 {
+		t.Fatal(seen)
+	}
+	// A page of none would look like the end: the queue is not asked.
+	c, calls := fake(func(request) answer { return answer{status: 200} })
+	_, err = New("queue/jobs", c).DeadLettersAfter(0, 0, 0)
+	expectErr(t, err, ErrRefused, "queue answered 400: a page of dead letters has a limit of at least 1", 400)
+	if len(*calls) != 0 {
+		t.Fatal(*calls)
+	}
 }
 
 func TestHandleDeliveryAnswersOneOutcomePerMessage(t *testing.T) {

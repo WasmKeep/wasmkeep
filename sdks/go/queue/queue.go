@@ -120,9 +120,13 @@ func (c *Client) do(method, path string, headers [][2]string, body []byte) ([]by
 	}
 	if status != 200 {
 		e := &Error{Kind: Refused, Status: status, Detail: wire.Lossy(reply)}
+		// What 0.27 added is under /dead/: this is an older class's answer to it.
+		if status == 404 && strings.HasPrefix(path, prefix+"/dead/") && string(reply) == "not a queue operation\n" {
+			e.Detail = "the queue's class is built with an SDK before 0.27, which cannot do this: build it again and deploy it"
+		}
 		if method == "POST" {
 			switch status {
-			case 400, 403, 404, 405, 413, 503:
+			case 400, 403, 404, 405, 413, 501, 503:
 			default:
 				return nil, &Error{Kind: Call, Status: status, Detail: e.Error()}
 			}
@@ -224,18 +228,7 @@ func (c *Client) Settle(items []Settlement) ([]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	counts, ok := decodeCounts(reply)
-	if !ok || len(counts) != len(items) {
-		return nil, badMutation()
-	}
-	flags := make([]bool, len(counts))
-	for i, f := range counts {
-		if f > 1 {
-			return nil, badMutation()
-		}
-		flags[i] = f == 1
-	}
-	return flags, nil
+	return flagsOf(reply, len(items))
 }
 
 // Stats counts the queue's messages: ready, delayed, in flight and dead.
@@ -257,11 +250,60 @@ func (c *Client) DeadLetters(limit uint32) ([]DeadLetter, error) {
 	if err != nil {
 		return nil, err
 	}
-	items, ok := decodeDead(reply)
+	items, ok := decodeDead(reply, false)
 	if !ok {
 		return nil, badReply()
 	}
 	return items, nil
+}
+
+// DeadLettersAfter returns the dead letters after the one of (failedAt, id),
+// oldest first: at most limit (1 or more), and fewer when their bodies fill a
+// call. From 0, 0 they are all there; an empty page is the end. One that comes
+// meanwhile can be before the place: to follow new ones, start again from 0, 0.
+// A queue whose class is built with an SDK before 0.27 refuses this.
+func (c *Client) DeadLettersAfter(failedAt, id uint64, limit uint32) ([]DeadLetter, error) {
+	if limit == 0 { // A page of none would look like the end.
+		return nil, &Error{Kind: Refused, Status: 400, Detail: "a page of dead letters has a limit of at least 1"}
+	}
+	path := prefix + "/dead/page?failed_at=" + strconv.FormatUint(failedAt, 10) +
+		"&id=" + strconv.FormatUint(id, 10) + "&limit=" + strconv.FormatUint(uint64(limit), 10)
+	reply, err := c.do("GET", path, [][2]string{}, []byte{})
+	if err != nil {
+		return nil, err
+	}
+	items, ok := decodeDead(reply, true)
+	if !ok {
+		return nil, badReply()
+	}
+	return items, nil
+}
+
+// DeleteDeadLetters deletes dead letters (at most [MaxBatch]) in one durable
+// write; one flag per id, true where it was there. A queue whose class is
+// built with an SDK before 0.27 refuses this.
+func (c *Client) DeleteDeadLetters(ids []uint64) ([]bool, error) {
+	reply, err := c.do("POST", prefix+"/dead/delete", [][2]string{}, encodeCounts(ids))
+	if err != nil {
+		return nil, err
+	}
+	return flagsOf(reply, len(ids))
+}
+
+// flagsOf reads one flag for each of the n items of a call.
+func flagsOf(reply []byte, n int) ([]bool, error) {
+	counts, ok := decodeCounts(reply)
+	if !ok || len(counts) != n {
+		return nil, badMutation()
+	}
+	flags := make([]bool, len(counts))
+	for i, f := range counts {
+		if f > 1 {
+			return nil, badMutation()
+		}
+		flags[i] = f == 1
+	}
+	return flags, nil
 }
 
 // IsDelivery reports whether a request (its method and path with query)

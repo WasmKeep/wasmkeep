@@ -3,16 +3,19 @@
 // event names are accepted. The Rust runner's tests (workflow.rs) check the
 // same rules.
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as sqlite from "./directory-storage-stub";
 import { setSelf } from "./host-stub";
+import * as alarms from "./room-alarms-stub";
 import { define, type Run } from "../src/workflow";
 import { decodeStatus, type Status } from "../src/workflow-wire";
 import { storage } from "../src/storage";
+import { WORKFLOW } from "../src/forms";
+import { RECORD } from "../src/schema";
 import { hex } from "../src/wire";
 import type { ActorDefinition, ActorRequest } from "../src/index";
 
@@ -264,4 +267,104 @@ test("workflow input over the limit is refused before insertion", () => {
   const response = def.fetch!(request("POST", "/start", new Uint8Array((16 << 20) - 255))) as { status: number };
   assert.equal(response.status, 413);
   assert.equal(storage.query("SELECT id FROM wasmkeep_wf").length, 0);
+});
+
+// ---- whose values an instance has (docs/adr/0066)
+
+type Marks = [string, number][] | null;
+const INSTANCE = "INSERT INTO wasmkeep_wf (id, status, run_id, input, created_at, updated_at) VALUES (1, 'running', 'r', x'31', 1, 1)";
+const one = (sql: string) => Number(Object.values(storage.query(sql)[0])[0]);
+const marks = (): Marks =>
+  one("SELECT count(*) FROM sqlite_master WHERE name = 'wasmkeep_schema'") === 0
+    ? null
+    : storage.query("SELECT pattern, version FROM wasmkeep_schema WHERE pattern LIKE 'workflow.values.%' ORDER BY pattern").map((r) => [String(r.pattern), Number(r.version)]);
+
+/** A workflow class on an empty database, by what its caller gets. */
+function flow(workflow: (wf: Run, input: Uint8Array) => string) {
+  sqlite.install(":memory:");
+  alarms.clearAlarm();
+  clock = 1_000;
+  const def: ActorDefinition = define(workflow);
+  const ask = (method: string, path: string): { status: number; body: unknown } => {
+    const r = def.fetch!(request(method, path, new TextEncoder().encode("1"))) as { status?: number; body?: unknown };
+    return { status: r.status ?? 200, body: r.body };
+  };
+  return { def, ask };
+}
+
+test("an instance opens only with the SDK of its values: its init, its answers and its runs", () => {
+  const { cases } = JSON.parse(readFileSync("../../conformance/schema/workflow-values.json", "utf8")) as {
+    cases: { name: string; before: Marks; instance: boolean; typescript: Marks | "refuses" }[];
+  };
+  assert.equal(cases.length, 10);
+  for (const c of cases) {
+    const { def, ask } = flow(() => assert.fail("it ran"));
+    for (const t of WORKFLOW.tables) storage.exec(t.ddl);
+    if (c.before) storage.exec(RECORD);
+    for (const row of c.before ?? []) storage.exec("INSERT INTO wasmkeep_schema VALUES (?, ?)", ...row);
+    if (c.instance) storage.exec(INSTANCE);
+    const changes = () => one("SELECT total_changes()");
+    const had = changes();
+    if (c.typescript !== "refuses") {
+      def.init!();
+      // To open an actor writes nothing about values.
+      assert.deepEqual([marks(), changes()], [c.before, had], c.name);
+      assert.equal(ask("POST", "/start").status, 200, c.name);
+      assert.deepEqual(marks(), c.typescript, c.name);
+      continue;
+    }
+    assert.throws(() => def.init!(), /another name/, c.name);
+    // The host starts a class without its init after a replacement of the
+    // actor that was broken off: nothing is read or written then either.
+    for (const [method, path] of [["POST", "/start"], ["GET", "/status"], ["POST", "/event?name=61"], ["POST", "/cancel"]]) {
+      const r = ask(method, path);
+      assert.equal(r.status, 500, path);
+      assert(String(r.body).includes("another name"));
+    }
+    def.alarm!();
+    assert.deepEqual([marks(), changes()], [c.before, had], c.name);
+    // Not at once again: only another build can read it.
+    assert.equal(alarms.getAlarm(), BigInt(clock + 300_000));
+  }
+});
+
+test("the mark and the first instance are one durable write", () => {
+  const { def, ask } = flow(() => "");
+  def.init!();
+  assert.deepEqual(marks(), []);
+  // A write that fails half way leaves neither.
+  storage.exec("CREATE TRIGGER no BEFORE INSERT ON wasmkeep_wf BEGIN SELECT raise(ABORT, 'disk'); END");
+  assert.equal(ask("POST", "/start").status, 500);
+  assert.deepEqual([marks(), one("SELECT count(*) FROM wasmkeep_wf")], [[], 0]);
+  storage.exec("DROP TRIGGER no");
+  const before = sqlite.commits;
+  assert.equal(ask("POST", "/start").status, 200);
+  assert.equal(sqlite.commits, before + 1);
+  assert.deepEqual(marks(), [["workflow.values.typescript", 1]]);
+});
+
+test("an instance of a release before the mark is nobody's", () => {
+  // 0.27 for one language opened the actor, and after a rollback 0.26 for
+  // the other started an instance.
+  const { def, ask } = flow((_wf, input) => decoder.decode(input));
+  def.init!();
+  storage.exec(INSTANCE);
+  def.init!();
+  assert.deepEqual(marks(), []);
+  def.alarm!();
+  assert.equal(decoder.decode(decodeStatus(ask("GET", "/status").body as Uint8Array)!.output), "1");
+});
+
+test("a class says that it is too old, and never that there is no such instance", () => {
+  const { def, ask } = flow(() => "");
+  def.init!();
+  assert.equal(ask("POST", "/start").status, 200);
+  const lines = readFileSync("../../conformance/patterns/helpers-0.27.0.txt", "utf8").split("\n").filter((l) => l.startsWith("unknown|workflow|"));
+  for (const [, , line, status, body] of lines.map((l) => l.split("|"))) {
+    const [method, path] = line.split(" ");
+    const r = def.fetch!({ ...request(method, ""), path }) as { status: number; body: string };
+    assert.deepEqual([r.status, hex(new TextEncoder().encode(r.body))], [Number(status), body], line);
+    assert.equal(ask("GET", "/status").status, 200);
+  }
+  assert.equal(lines.length, 3);
 });

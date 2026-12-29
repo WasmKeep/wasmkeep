@@ -331,11 +331,11 @@ static void test_queue_frames(void) {
   wk_kv_keys_free(&bs);
   free(bw.ptr);
 
-  wk_queue_dead_letter dead[] = {{messages[0], 9, B("attempts exhausted")}};
+  wk_queue_dead_letter dead[] = {{messages[0], 9, B("attempts exhausted"), false}};
   wk_writer dw = {0};
-  wk_queue_encode_dead(&dw, dead, 1);
+  wk_queue_encode_dead(&dw, dead, 1, false);
   wk_queue_dead_letters ds;
-  CHECK(wk_queue_decode_dead(dw.ptr, dw.len, &ds) && ds.count == 1 && ds.items[0].message.id == 1 &&
+  CHECK(wk_queue_decode_dead(dw.ptr, dw.len, false, &ds) && ds.count == 1 && ds.items[0].message.id == 1 &&
         ds.items[0].failed_at == 9 && same(ds.items[0].reason, B("attempts exhausted")) &&
         same(ds.items[0].message.body, B("x")));
   wk_queue_dead_letters_free(&ds);
@@ -403,7 +403,7 @@ static void test_malformed(void) {
   wk_write_u64(&d, 9);
   wk_write_bytes(&d, "\xff", 1);
   wk_queue_dead_letters dl;
-  CHECK(!wk_queue_decode_dead(d.ptr, d.len, &dl));
+  CHECK(!wk_queue_decode_dead(d.ptr, d.len, false, &dl));
   free(d.ptr);
   /* A huge message count fails at the end of the buffer. */
   static const uint8_t huge[] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
@@ -838,8 +838,8 @@ static void test_queue_client(void) {
   CHECK_STR(fake.path, "/wasmkeep-queue/v1/stats");
 
   fake_reset(200);
-  wk_queue_dead_letter d = {m, 9, B("attempts exhausted")};
-  wk_queue_encode_dead(&fake.reply, &d, 1);
+  wk_queue_dead_letter d = {m, 9, B("attempts exhausted"), false};
+  wk_queue_encode_dead(&fake.reply, &d, 1, false);
   wk_queue_dead_letters dead;
   CHECK(wk_queue_get_dead_letters(&q, 100, &dead, &err) && dead.count == 1 &&
         same(dead.items[0].reason, B("attempts exhausted")));

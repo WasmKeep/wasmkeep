@@ -196,7 +196,8 @@ for the Rust shard and queue classes ([`examples/jobs`](../../examples/jobs)):
 `wk_kv_with_read_cache`), `wk_queue` (`wk_queue_send`,
 `wk_queue_send_delayed`, `wk_queue_send_batch`, `wk_queue_lease`,
 `wk_queue_ack`, `wk_queue_retry`, `wk_queue_settle`, `wk_queue_get_stats`,
-`wk_queue_get_dead_letters`) and `wk_queue_handle_delivery` for push
+`wk_queue_get_dead_letters`, `wk_queue_get_dead_letters_after`,
+`wk_queue_delete_dead_letters`) and `wk_queue_handle_delivery` for push
 consumers. Calls return `false` (`wk_kv_get`: `1` found, `0` absent, `-1`)
 and fill an optional `wk_kv_error` / `wk_queue_error`; what they return
 with memory has a `_free` function.

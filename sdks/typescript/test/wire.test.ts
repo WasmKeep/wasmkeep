@@ -217,7 +217,7 @@ test("queue frames round-trip", () => {
   assert.deepEqual(decodeSettlements(encodeSettlements(items)), items);
   assert.deepEqual(decodeCounts(encodeCounts([4, 5])), [4n, 5n]);
   assert.deepEqual(decodeBodies(encodeBodies([b("a"), b("")])), [b("a"), new Uint8Array()]);
-  const dead = [{ message: messages[0], failedAt: 9, reason: "attempts exhausted" }];
+  const dead = [{ message: messages[0], failedAt: 9, reason: "attempts exhausted", bodyOmitted: false }];
   assert.deepEqual(decodeDead(encodeDead(dead)), dead);
 });
 

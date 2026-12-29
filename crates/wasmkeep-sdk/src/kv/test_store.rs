@@ -16,6 +16,9 @@ thread_local! {
     pub(crate) static FAIL_COMMIT: Cell<bool> = const { Cell::new(false) };
     /// How many more statements run before one fails.
     pub(crate) static FAIL_EXEC: Cell<Option<u32>> = const { Cell::new(None) };
+    /// The statement that uses up the event's SQL time: it fails, and all after it.
+    pub(crate) static SPENT_BY: Cell<Option<&'static str>> = const { Cell::new(None) };
+    pub(crate) static DELETED: Cell<bool> = const { Cell::new(false) };
     pub(crate) static NOW: Cell<u64> = const { Cell::new(1000) };
 }
 
@@ -42,6 +45,20 @@ pub(crate) fn set_alarm(at: u64) {
     exec("INSERT INTO alarm VALUES (?)", &[Value::Integer(at as i64)]).unwrap();
 }
 
+/// The actor's rows go with it.
+pub(crate) fn delete_self() {
+    DELETED.set(true);
+    let tables = query(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'wasmkeep_%'",
+        &[],
+    )
+    .unwrap();
+    for t in tables.values {
+        let sql = format!("DROP TABLE {}", t[0].as_str().unwrap());
+        exec(&sql, &[]).unwrap();
+    }
+}
+
 fn param(v: &Value) -> Sql {
     match v {
         Value::Integer(n) => Sql::Integer(*n),
@@ -57,7 +74,19 @@ fn error(e: rusqlite::Error) -> SqlError {
         message: e.to_string(),
     }
 }
+fn spent(sql: &str) -> Result<(), SqlError> {
+    if !SPENT_BY.get().is_some_and(|by| sql.contains(by)) {
+        return Ok(());
+    }
+    // From here on every statement has it in it.
+    SPENT_BY.set(Some(""));
+    Err(SqlError {
+        kind: SqlErrorKind::QuotaExceeded,
+        message: "the event used its SQL time".into(),
+    })
+}
 pub(crate) fn exec(sql: &str, args: &[Value]) -> Result<u64, SqlError> {
+    spent(sql)?;
     if let Some(left) = FAIL_EXEC.get() {
         FAIL_EXEC.set(left.checked_sub(1));
         if left == 0 {
@@ -86,6 +115,7 @@ pub(crate) fn exec_durable(sql: &str, args: &[Value]) -> Result<u64, SqlError> {
     Ok(n)
 }
 pub(crate) fn query(sql: &str, args: &[Value]) -> Result<Rows, SqlError> {
+    spent(sql)?;
     DB.with(|db| {
         let mut s = db.prepare(sql).map_err(error)?;
         let columns: Vec<String> = s.column_names().map(String::from).collect();
