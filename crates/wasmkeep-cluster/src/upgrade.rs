@@ -680,7 +680,7 @@ pub const STATE_SEALING_RELEASE: Minor = m(0, 22);
 
 /// Whether this build lets an app begin with its files encrypted (ADR 0063): every reader and
 /// every writer of a file does it, and backups and restores too.
-pub const FILES_SEALING_BUILT: bool = false;
+pub const FILES_SEALING_BUILT: bool = true;
 
 /// The release that does: the `since` of the row `wasmkeep-sealed 2`.
 pub const FILES_SEALING_RELEASE: Minor = m(0, 26);
