@@ -104,6 +104,17 @@
   connection.
 
 - A call in a batch that was given up kept its part of the size limit, so another call could fail as too large.
+- **`actor export --require-owner-match` and `actor read` with it accepted a write that no client was
+  told of.** A segment whose upload got no answer, given up by its owner and landed afterwards, was
+  exported if the ownership record was still at its generation. The record says where the acknowledged
+  writes ended, and the export is now refused if the newest segment is not there.
+
+- A node that withdrew `witness` could be overlooked for 10 s more. Of two readings at once, the
+  slower one could replace the newer answer with its older one, and an answer counted from its
+  arrival, not from its question. Tenures of a `peer-held` class named a witness meanwhile.
+
+- The sweep of a deleted actor's files could take a `peer-held` actor for not deleted while its
+  witness alone had the write that says so. It now waits for the bucket to have it.
 
 - **An alarm of a `peer-held` class could stay undelivered after an accepted loss.** An alarm that came due
   just as an event moved or cleared it had its old index entry removed while that event was on the witness

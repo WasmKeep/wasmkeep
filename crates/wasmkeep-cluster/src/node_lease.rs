@@ -2968,11 +2968,11 @@ pub struct Owners<B, C> {
     /// The app has enabled the recorded-head format (ADR 0035, section 5):
     /// acquisitions and releases write version 2.
     recorded_head: std::sync::atomic::AtomicBool,
-    /// The gate of `wasmkeep-owner 3` is open for the app (ADR 0046):
-    /// a record that carries a witness or a tail may be written.
-    witness_format: std::sync::atomic::AtomicBool,
-    /// When (this process's clock, ms) the gate was last read open.
-    witness_format_at: std::sync::atomic::AtomicU64,
+    /// Whether the gate of `wasmkeep-owner 3` was read open for the app (ADR
+    /// 0046: a record that carries a witness or a tail may be written), and
+    /// when (this process's steady clock, ms) the read that said so was
+    /// asked. One value: the word is never read with another read's time.
+    witness_format: std::sync::Mutex<(bool, u64)>,
     /// A simulation's deliberate fault.
     #[cfg(madsim)]
     fault: OwnersFault,
@@ -3008,8 +3008,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             config,
             unresolved_wait_ms: UNRESOLVED_WAIT_MS,
             recorded_head: std::sync::atomic::AtomicBool::new(false),
-            witness_format: std::sync::atomic::AtomicBool::new(false),
-            witness_format_at: std::sync::atomic::AtomicU64::new(0),
+            witness_format: std::sync::Mutex::new((false, 0)),
             reads: std::sync::Arc::default(),
             own: std::sync::Mutex::default(),
             report: None,
@@ -3162,11 +3161,33 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// stays pending: neither is written in an older version. A read open
     /// stands for [`WITNESS_FORMAT_TTL_MS`]; then the gate reads closed
     /// until it is read again, so an "open" never goes stale unbounded.
+    ///
+    /// For a word known as of now. The answer to a read that took time
+    /// goes through [`Self::witness_format_read`].
     pub fn set_witness_format(&self, open: bool) {
-        self.witness_format_at
-            .store(self.clock.steady_ms(), std::sync::atomic::Ordering::SeqCst);
-        self.witness_format
-            .store(open, std::sync::atomic::Ordering::SeqCst);
+        self.witness_format_read(open, self.clock.steady_ms());
+    }
+
+    /// [`Self::set_witness_format`] for an answer to a read of the gate asked
+    /// at `asked_ms` (this process's steady clock, read before the read was
+    /// sent). Whether the answer was kept.
+    ///
+    /// The answer stands from its question: what it says was true no later
+    /// than that, so the time of [`WITNESS_FORMAT_TTL_MS`] counts from
+    /// there, not from the answer's arrival. And reads are not made one at
+    /// a time: an answer to a question older than the one whose answer is
+    /// kept is dropped, or an "open" from before a node withdrew its word
+    /// would replace the "closed" read after it.
+    pub fn witness_format_read(&self, open: bool, asked_ms: u64) -> bool {
+        let mut kept = self
+            .witness_format
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if asked_ms < kept.1 {
+            return false;
+        }
+        *kept = (open, asked_ms);
+        true
     }
 
     /// Whether a hold of this process may write its record a second time
@@ -3183,12 +3204,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// Whether a record carrying a witness or a tail may be written: the
     /// gate was read open within [`WITNESS_FORMAT_TTL_MS`].
     pub fn witness_format(&self) -> bool {
-        let open = self
+        let (open, at) = *self
             .witness_format
-            .load(std::sync::atomic::Ordering::SeqCst);
-        let at = self
-            .witness_format_at
-            .load(std::sync::atomic::Ordering::SeqCst);
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fresh = self.clock.steady_ms().saturating_sub(at) < WITNESS_FORMAT_TTL_MS;
         #[cfg(madsim)]
         let fresh = fresh || self.fault == OwnersFault::FormatNeverStale;

@@ -518,3 +518,33 @@ async fn a_stale_hint_is_not_cleared_while_the_backlog_is_not_in_the_bucket() {
     assert!(after.is_empty(), "left once the bucket has the backlog");
     f.hibernate().await;
 }
+
+/// The sweep of a deleted actor's files takes an actor for not deleted only once
+/// this hold's upload ends the history in the bucket. A fence that the witness
+/// alone has does not: an earlier hold's reset could still land above what the
+/// bucket has, and an accepted loss would leave that as the state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fence_on_the_witness_alone_does_not_end_the_history() {
+    let f = fixture().await;
+    let bucket = Arc::clone(&f.bucket);
+    let (held_back, held, landed) = f
+        .mailboxes
+        .submit(&f.address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s, Arc::clone(&bucket)).await;
+                bucket.hold_segments(10);
+                write(s).await;
+                let by = |ms| tokio::time::Instant::now() + Duration::from_millis(ms);
+                let held_back = s.ends_the_history(by(200)).await;
+                let held = s.held.as_ref().is_some_and(Held::is_valid);
+                bucket.open_gate();
+                (held_back, held, s.ends_the_history(by(10_000)).await)
+            })
+        })
+        .await
+        .unwrap();
+    assert!(!held_back, "sure of it with the fence on the witness alone");
+    assert!(held, "the hold is kept: the next sweep asks again");
+    assert!(landed, "sure once the bucket has the backlog");
+    f.hibernate().await;
+}
