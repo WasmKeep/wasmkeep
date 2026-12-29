@@ -418,6 +418,10 @@ async fn a_renewed_certificate_is_taken_under_load_and_closes_nothing() {
 /// One address with a thousand connections: some say nothing, some stop half way through
 /// the handshake, some after it. Another address is served all the while.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a second address of this machine: Linux has all of 127.0.0.0/8"
+)]
 async fn one_address_cannot_take_all_the_places() {
     let pair = made(&[NAME], (-1, 90));
     let files = Files::new(&pair);
@@ -626,6 +630,10 @@ async fn sends_on(https_port: Option<u16>) {
 /// Strangers from forty addresses take all that they can of the HTTPS port. The plain port
 /// still answers whoever looks after the node.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a second address of this machine: Linux has all of 127.0.0.0/8"
+)]
 async fn a_full_https_port_leaves_the_plain_one_its_places() {
     let pair = made(&[NAME], (-1, 90));
     let files = Files::new(&pair);
@@ -677,6 +685,10 @@ fn hello(client: &Arc<rustls::ClientConfig>) -> Vec<u8> {
 /// One address begins handshakes and leaves each in the middle, after the server's
 /// signature. Past sixteen under way its next waits; another address does not.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a second address of this machine: Linux has all of 127.0.0.0/8"
+)]
 async fn one_address_has_so_many_handshakes_under_way_and_no_more() {
     let pair = made(&[NAME], (-1, 90));
     let files = Files::new(&pair);
