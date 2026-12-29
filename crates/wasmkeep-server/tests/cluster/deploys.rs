@@ -2780,3 +2780,167 @@ async fn cache_pruning_follows_the_installed_version() {
     assert!(!old.exists());
     service.shutdown(Duration::from_secs(3)).await;
 }
+
+/// Until `service` may acquire actors: its check of the app is done.
+async fn opened(service: &ActorService) {
+    let started = std::time::Instant::now();
+    while service.app_unchecked() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the node never opened"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A node reads `current`, then compiles, which takes a while: a deploy that
+/// lands meanwhile is taken before the node acquires its first actor, not a
+/// period after. `map repair` holds a map by a deploy and counts on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_read_an_older_deploy_takes_the_current_one_before_it_serves() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let rt = deploy_runtime();
+    app.deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+        .await
+        .unwrap();
+    let read = app.current().await.unwrap().unwrap();
+    app.deploy(&rt, vec![("c".into(), test_actor_wasm().to_vec())])
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // It would look for a deploy again in a minute.
+    let (a, service) = node_app_at(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_millis(200),
+        Duration::from_secs(60),
+        node_lease(),
+        |config| config.cluster.as_mut().unwrap().follows_app = true,
+        read,
+    )
+    .await;
+    opened(&service).await;
+    assert_eq!(
+        service.deploy_seq(),
+        2,
+        "the node may acquire actors under the deploy from before"
+    );
+    // Only the second version answers this.
+    let r = send_runnable(a.addr, "GET", "/actor/c/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "0"), "{}", r.body);
+}
+
+/// A bucket whose reads of the app's `current` have no answer while `held`.
+#[derive(Debug)]
+struct NoCurrent {
+    inner: Arc<dyn ObjectStore>,
+    held: AtomicBool,
+    asked: AtomicUsize,
+}
+
+impl std::fmt::Display for NoCurrent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no-current")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for NoCurrent {
+    async fn put_opts(
+        &self,
+        p: &object_store::path::Path,
+        b: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(p, b, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if p.as_ref() == "apps/default/shop/current" && self.held.load(Ordering::SeqCst) {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+        self.inner.get_opts(p, o).await
+    }
+    fn delete_stream(
+        &self,
+        p: futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(p)
+    }
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+
+/// The look for a newer deploy is given no time of its own: a bucket that
+/// has no answer for `current` holds a start back no longer than before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_does_not_wait_for_a_bucket_that_is_silent_about_current() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&inner), "", "default", "shop");
+    app.deploy(
+        &deploy_runtime(),
+        vec![("c".into(), counter_wasm().to_vec())],
+    )
+    .await
+    .unwrap();
+    let read = app.current().await.unwrap().unwrap();
+    let silent = Arc::new(NoCurrent {
+        inner,
+        held: AtomicBool::new(true),
+        asked: AtomicUsize::new(0),
+    });
+    let store: Arc<dyn ObjectStore> = silent.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let (a, service) = node_app_at(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_millis(200),
+        Duration::from_secs(60),
+        node_lease(),
+        |config| config.cluster.as_mut().unwrap().follows_app = true,
+        read,
+    )
+    .await;
+    opened(&service).await;
+    assert!(
+        silent.asked.load(Ordering::SeqCst) > 0,
+        "the node did not look for a newer deploy at all"
+    );
+    assert_eq!(service.deploy_seq(), 1);
+    let r = send_runnable(a.addr, "POST", "/actor/c/x", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
