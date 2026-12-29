@@ -70,6 +70,37 @@ pub fn decode_usage(body: &[u8]) -> Option<(String, u64, u64)> {
     usage::Count::decode(body).map(|c| (c.epoch, c.bytes, c.files))
 }
 
+/// The folder of an app's spool in its folder on the node.
+pub(crate) const SPOOL: &str = ".blob-spool";
+
+/// Removes what other apps under `data_dir` left in their spools: a node that crashed in the
+/// middle of a write left the file there in the clear, and an app that moved away since does
+/// not start on this node again to clear it. Not of an app that somebody serves. The folder
+/// stays: it tells that a node of a cluster had it ([`crate::data_home`]).
+pub(crate) fn clear_left_spools(data_dir: &std::path::Path) {
+    let inside = |dir: &std::path::Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.collect::<Vec<_>>()
+    };
+    for tenant in inside(&data_dir.join("state")) {
+        for app in inside(&tenant.path()) {
+            let left = inside(&app.path().join(SPOOL));
+            if left.is_empty() {
+                continue;
+            }
+            let (of, name) = (tenant.file_name(), app.file_name());
+            crate::data_lock::while_free(data_dir, &of, &name, || {
+                for file in &left {
+                    if let Err(error) = std::fs::remove_file(file.path()) {
+                        let path = file.path();
+                        tracing::warn!(path = %path.display(), %error, "a file that an app left");
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// The process's spool budget, shared by every app runtime.
 fn node_spool() -> Arc<streams::Budget> {
     static NODE: std::sync::OnceLock<Arc<streams::Budget>> = std::sync::OnceLock::new();
@@ -560,13 +591,14 @@ impl Blobs {
                 "the node has no spool space for this write now; retry later".into(),
             ));
         }
-        let (path, most) = match &self.backend {
-            Backend::Bucket(b) => (b.spool_path(), b.largest_file(kind).await?),
-            Backend::Disk(d) => (d.spool_path(ns).await?, None),
+        // On a bucket it is nobody's but this process's. On disk it becomes the app's file.
+        let (path, most, private) = match &self.backend {
+            Backend::Bucket(b) => (b.spool_path(), b.largest_file(kind).await?, true),
+            Backend::Disk(d) => (d.spool_path(ns).await?, None, false),
             Backend::Off(why) => return Err(BlobError::Unavailable(why.clone())),
         };
         let most = most.map_or(self.max_file, |most| most.min(self.max_file));
-        streams::Spool::create(path, most, held).await
+        streams::Spool::create(path, most, held, private).await
     }
 
     /// Makes a spooled write the file at `key`, with its condition.

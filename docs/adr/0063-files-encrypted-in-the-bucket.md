@@ -245,7 +245,8 @@ write is refused. It is never stored in the clear instead.
 - **A body that comes once waits on the node's disk,** in the file where a streamed write
   or an upload has always waited, and in the clear. This is about the bucket, not about
   who has a node. That file goes when the write ends or is cut, and it takes part in the
-  spool budgets. What a node left there when it crashed goes when the app starts on it again.
+  spool budgets. Only the node's own user can read it. What a node left there when it crashed
+  goes when any app of that data directory starts, also if this one moved away meanwhile.
 - **The second reading must give what the first gave.** If it does not, there is no last
   chunk, the upload is given up, and the file that was there before stays. Otherwise two files
   could have one salt.

@@ -98,6 +98,11 @@ condition that does not hold answers `conflict`. Every file has a size,
 a content type, an `etag` and a modified time; `list` returns them in
 key order, 1,000 at most per page.
 
+**An `etag` names one write, not the content.** Most buckets give the same content the same
+`etag`, so writing it again may not change it. In an app whose files are
+[encrypted in the bucket](adr/0063-files-encrypted-in-the-bucket.md) it always changes. To
+find out whether two files are the same, keep a hash of your own.
+
 ## Larger files, in parts
 
 `get` and `put` hold a whole file in memory, up to 16 MiB. A larger one is read
