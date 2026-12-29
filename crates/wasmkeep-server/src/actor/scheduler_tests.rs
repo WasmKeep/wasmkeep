@@ -188,9 +188,17 @@ async fn ask(svc: &ActorService, name: &str, op: &str, body: &[u8]) -> Json {
 }
 
 async fn apply(svc: &ActorService) {
-    let current = svc.inner.job_version().unwrap();
-    let failed = svc.apply_jobs(&current).await;
-    assert!(failed.is_empty(), "{failed:?}");
+    let by = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let current = svc.inner.job_version().unwrap();
+        let failed = svc.apply_jobs(&current).await;
+        let full = |why: &String| why.contains("actor capacity unavailable");
+        if failed.is_empty() {
+            return;
+        }
+        let again = failed.values().all(full) && tokio::time::Instant::now() < by;
+        assert!(again, "{failed:?}");
+    }
 }
 
 #[tokio::test]
@@ -350,9 +358,18 @@ async fn startup_uses_the_publicly_loaded_selected_job_snapshot() {
     svc.shutdown(Duration::from_secs(3)).await;
 }
 
+/// Asks again while a place is missing for one of them, as `ask` does.
 async fn list(svc: &ActorService) -> Json {
-    let current = svc.inner.job_version().unwrap();
-    svc.list_jobs(&current).await
+    let by = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let current = svc.inner.job_version().unwrap();
+        let listed = svc.list_jobs(&current).await;
+        if !listed.to_string().contains("actor capacity unavailable")
+            || tokio::time::Instant::now() > by
+        {
+            return listed;
+        }
+    }
 }
 
 #[tokio::test]
@@ -640,6 +657,25 @@ async fn wait_for_target(svc: &ActorService) {
     .unwrap();
 }
 
+/// The target runs a call: its first statement is in its database. Its mailbox is there earlier,
+/// while the call can still be refused, and a refused one was never sent.
+async fn wait_for_call(dir: &std::path::Path) {
+    let file = dir.join("state/default/default/actors/worker/main.db");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+            let calls = rusqlite::Connection::open_with_flags(&file, flags)
+                .and_then(|db| db.query_row("SELECT count(*) FROM calls", [], |row| row.get(0)));
+            if calls.is_ok_and(|calls: i64| calls > 0) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_shared_target_serializes_two_jobs() {
     let dir = tempfile::tempdir().unwrap();
@@ -691,7 +727,7 @@ async fn removal_during_dispatch_and_rollback_keep_the_answer_and_pause() {
     svc.shutdown(Duration::from_secs(3)).await;
     drop(svc);
     let svc = service(dir.path(), false, version(1, jobs.clone()));
-    wait_for_target(&svc).await;
+    wait_for_call(dir.path()).await;
     follow(&svc, version(2, BTreeMap::new()));
     assert_eq!(list(&svc).await["jobs"], serde_json::json!([]));
     // A message behind the alarm is a barrier for the old call.
@@ -804,7 +840,8 @@ async fn repeat_a_partial_apply_after_restart_and_list_a_full_version() {
     assert_eq!(rows["sequence"], 2);
     let rows = rows["jobs"].as_array().unwrap();
     assert_eq!(rows.len(), jobs::MAX_JOBS);
-    assert!(rows.iter().all(|row| row["revision"] == 1));
+    let odd: Vec<_> = rows.iter().filter(|row| row["revision"] != 1).collect();
+    assert!(odd.is_empty(), "{odd:?}");
     assert_eq!(rows[0]["paused"], true);
     assert_eq!(rows[1]["active"], run["job"]["active"]);
     svc.shutdown(Duration::from_secs(3)).await;
