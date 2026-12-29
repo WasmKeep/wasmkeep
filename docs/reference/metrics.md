@@ -29,6 +29,16 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_app_requests_total` | counter | app | Outside HTTP requests and upgrade attempts at the node that accepted the client connection. A forward adds nothing at the owner. |
 | `wasmkeep_app_guest_seconds_total` | counter | app, `kind` (`actor`, `front`) | Seconds charged for completed guest segments, including instantiation. Host calls and waits are excluded. Short stretches use elapsed time. Longer work switches to thread CPU time on Linux and macOS. |
 | `wasmkeep_app_sql_seconds_total` | counter | app | Guest SQLite statement time, including failed statements. Thread CPU seconds on Linux and macOS. Elapsed seconds elsewhere. |
+| `wasmkeep_app_requests_per_second` | gauge | app | Request tokens that the operator's limit gives the app each second on this node. Absent without a limit. |
+| `wasmkeep_app_request_burst` | gauge | app | The most request tokens it can save up. |
+| `wasmkeep_app_limit_refusals_total` | counter | app, `reason` (`request_rate`) | Requests, upgrades and subscriptions that the limit refused. |
+| `wasmkeep_app_actor_cpu_budget_seconds` | gauge | app | Guest CPU for each actor event. |
+| `wasmkeep_app_sql_cpu_budget_seconds` | gauge | app | SQLite CPU for each actor event. |
+| `wasmkeep_app_sql_slots` | gauge | app | The most guest SQLite calls at once. Absent without a limit, as are the next four. |
+| `wasmkeep_app_sql_slots_in_use` | gauge | app | Slots held now, including work that waits for a worker or the replica lock. |
+| `wasmkeep_app_sql_waits_total` | counter | app | Calls that had to wait for a slot. |
+| `wasmkeep_app_sql_wait_seconds_total` | counter | app | Time waited, counted when each wait ends, a cancelled one too. |
+| `wasmkeep_app_sql_wait_timeouts_total` | counter | app | Waits that reached the event's deadline. |
 | `wasmkeep_app_resident_actor_seconds_total` | counter | app | Seconds with a registered mailbox, summed over actors. Includes actors still resident at scrape time. |
 | `wasmkeep_app_bucket_requests_total` | counter | app, `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`) | Store calls by key. Each deleted key counts once. Keys outside the app roots use `tenant=""`, `app="unattributed"`. |
 | `wasmkeep_app_bytes_total` | counter | app, `peer` (`client`, `service`, `connector`, `bucket`), `direction` (`sent`, `received`) | Bytes from the node's point of view. Counts HTTP bodies, WebSocket message payloads, connector socket bytes and bucket object data. Bucket bytes use the same ownership rule as bucket calls. |

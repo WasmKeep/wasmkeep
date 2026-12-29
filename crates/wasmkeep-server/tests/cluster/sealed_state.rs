@@ -1688,13 +1688,13 @@ async fn an_app_that_is_created_again_by_two_at_once_loses_nothing() {
         drop(node);
         after_stopped(data.path()).await;
     };
-    write("one", "1").await;
+    Box::pin(write("one", "1")).await;
     go.notify_one();
     let ended = second.await.unwrap();
     assert!(matches!(ended, Ok(false)), "{ended:?}");
     let line = app.current().await.unwrap().unwrap();
     assert_eq!((line.number, line.oldest), (1, 1));
-    write("two", "2").await;
+    Box::pin(write("two", "2")).await;
 }
 
 /// A node that runs through the delete and the new creation of its app never serves the new
