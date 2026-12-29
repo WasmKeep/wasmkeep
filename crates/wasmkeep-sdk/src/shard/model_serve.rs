@@ -3422,6 +3422,39 @@ fn a_range_that_a_repair_takes_back_leaves_the_rest_serving() {
     assert!(w.change_row(&shard(1)).is_none());
     assert_eq!(w.held_by(&shard(1)), rows);
 }
+/// A report is not of one moment: it can show a target before its last page beside a
+/// source that has ended the change since. The step planned from it names that change,
+/// which is no longer there, and the range is served by this shard alone by now.
+#[test]
+fn a_step_for_a_change_that_ended_takes_no_range_that_serves() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = three_entries();
+    let live = |f: &Frame| restored_with(small(), 7, f, &[]);
+    let opened = |f: &Frame| {
+        let row = live(f).change_row(&shard(1));
+        row.is_some_and(|c| c.op == Some(4) && c.step == Step::Open)
+    };
+    let at = frames.iter().position(opened).unwrap();
+    let ended = |f: &&Frame| {
+        let w = live(f);
+        w.change_row(&shard(1)).is_none() && serves_point(&w, &shard(1), PART)
+    };
+    let w = live(frames[at..].iter().find(ended).expect("the change ended"));
+    let rows = w.held_by(&shard(1));
+    w.set_hold(Some("m"));
+    let step = crate::shard::repair::RepairStep::Aside {
+        shard: 1,
+        lo: PART,
+        hi: None,
+        op: 4,
+    };
+    let body = crate::shard::repair::encode_step(&step).unwrap();
+    let (status, said) = w.deliver(DRIVER, &shard(1), "repair", &body).unwrap();
+    assert_eq!(status, 409, "{}", String::from_utf8_lossy(&said));
+    let serves = [HALF, PART, u64::MAX].map(|p| serves_point(&w, &shard(1), p));
+    assert_eq!(serves, [true, true, true]);
+    assert_eq!(w.held_by(&shard(1)), rows);
+}
 /// Three entries, of shards 0, 2 and 1. The last of them has given its upper part away in
 /// a split, and gets it back in a merge.
 fn three_entries() -> Vec<Frame> {
