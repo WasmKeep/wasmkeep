@@ -25,6 +25,7 @@ judges both, apart: an actor that cannot be read is not counted as lost writes.
 | **Many deaths** | what a takeover under load loses | 2 h, a node killed every 180 s in turn, 39 kills, as on 0.4.2, 0.6.0 and 0.18.2 |
 | **Old tenures, short history** | what only goes wrong once the history from the start of a tenure has been collected | `--history-retention-secs 300`; each node is left alone for at least 900 s before it is killed; every node killed twice |
 | **Old tenures, as shipped** | the same with the settings people have | the default retention (an hour); no node killed for 75 minutes, then each node once, 10 minutes apart |
+| **Apps that begin with this version** | what only an app on the new floor can use: scheduled jobs, files and state encrypted from the first write, the operator's limits | `apps.sh`, from 0.26: two apps that differ only in `--encrypt`, 12 kills, 180 s apart ([gates](../results/2026-12-29-v0.26.0-kill-test/gates.md#apps-that-begin-with-026)) |
 | **A node and its witness** | what a double loss gives up | 30 rounds of `pairs.py` ([gates](../results/2026-12-24-v0.18.3-two-nodes-lost/gates.md)) |
 
 In the runs up to 0.18.4 each node died every 9 minutes. No node held an actor for
@@ -120,7 +121,9 @@ that changes who may write or when a write is acknowledged:
    `accept-loss` changed; all 30 only if a record or the witness's store has a new form.
 3. **Uploads that hang: 6 rounds,** new in 0.20, and after that with 2.
 4. **Starts: again only if** the start check, the node lease or a clean stop changed. In 0.20
-   words and counters did, not the wait: a short one, one stop and one kill of each node.
+   words and counters did, not the wait: a short one, one stop and one kill of each node. From
+   0.26 each node is stopped twice in a row (`stop2`): from 0.21 to 0.25 a stop within 40 s of a
+   start was never complete, and no cell looked (`--soon`).
 5. **Old tenures, short history: again** if collection, snapshots or restores changed.
 6. **Old tenures, as shipped, 3 h: not again.** The short one shows the same with an option.
 7. **An upgrade under load** from the last release: with 1, from 0.21. The nodes begin with the
@@ -129,6 +132,10 @@ that changes who may write or when a write is acknowledged:
 8. The end of a cell, the tampered run and the trial on one machine: with every cell.
 9. All of it on **the candidate's own file,** the one that is then published.
 10. A patch release: only the cell whose part it changes.
+11. **Apps that begin with this version: again** if jobs, encryption, files or the limits changed.
+    Such an app cannot be in cell 1, whose nodes begin with the version before.
+12. **Side by side,** from 0.26: 2, 3 and 11 one after another beside 1. The machines were at
+    least 79 % idle in 0.25.0. Starts stays alone.
 
 ## Not covered by any of these yet
 
