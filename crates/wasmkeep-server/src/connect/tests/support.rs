@@ -62,6 +62,9 @@ pub(super) enum Mode {
     CutAfterComplete,
     /// Answers as `Answer`, after a 300 ms handshake.
     SlowHello,
+    /// Answers as `Answer`, each handshake and each call after these many
+    /// milliseconds: a server far away, or a machine short of CPU.
+    Slow { hello: u64, answer: u64 },
     /// Reads the startup message, counts it, and never answers it: a
     /// client stays inside its handshake until it gives up.
     HeldHello,
@@ -302,6 +305,9 @@ pub(super) async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     if mode == Mode::SlowHello {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    if let Mode::Slow { hello, .. } = mode {
+        tokio::time::sleep(Duration::from_millis(hello)).await;
+    }
     if mode == Mode::HeldHello {
         let mut sink = [0u8; 64];
         while socket.read(&mut sink).await? > 0 {}
@@ -354,6 +360,9 @@ pub(super) async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 }
             }
             b'S' => {
+                if let Mode::Slow { answer, .. } = mode {
+                    tokio::time::sleep(Duration::from_millis(answer)).await;
+                }
                 if mode == Mode::StallInTransaction && in_tx {
                     pending.clear();
                     continue;
