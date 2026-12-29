@@ -329,7 +329,8 @@ async fn restored_pending_work(keep_newer: bool) {
         .unwrap();
     ready(&source_node).await;
     assert_eq!(bootstrapped(&source).await, "backup-source");
-    let accepted = run(&source, selected.seq, &["backup-source"]).await;
+    let service = &source_node.service;
+    let accepted = service.accept_job_run(JOB, REQUEST).await.unwrap();
     let pending = accepted["job"]["active"].clone();
     assert!(!pending.is_null());
     assert_eq!(pending["attempt"], 1);

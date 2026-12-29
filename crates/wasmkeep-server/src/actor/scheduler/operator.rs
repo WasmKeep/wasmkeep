@@ -59,6 +59,20 @@ impl ActorService {
         let answer = self.job_command(version.seq, name, op, body).await?;
         checked_answer(version.seq, name, answer)
     }
+
+    /// Tests: accepts a manual run on a node with `no_alarms`, which refuses it from an
+    /// operator. No alarm fires there, so it stays accepted and not started.
+    ///
+    /// # Errors
+    /// The scheduler's.
+    #[doc(hidden)]
+    pub async fn accept_job_run(&self, name: &str, request: &str) -> Result<Json, String> {
+        let version = self.inner.job_version().ok_or("no job snapshot")?;
+        let answer = self
+            .job_command(version.seq, name, "run", request.as_bytes())
+            .await?;
+        checked_answer(version.seq, name, answer)
+    }
 }
 
 fn checked_answer(sequence: u64, name: &str, answer: Json) -> Result<Json, String> {
