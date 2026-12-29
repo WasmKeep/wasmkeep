@@ -324,7 +324,11 @@ on do nodes refuse a file in the clear** that somebody puts into the bucket. Bef
 write to it can still put one in the place of yours. So do not stop at step 4.
 
 Before it, end the process of any node that hangs, and delete a suspended machine that ran one instead of
-waking it: what such a node still had to send would come too late.
+waking it: what such a node still had to send could replace an encrypted file, and that file is lost. The
+command refuses while the bucket shows a node that went away without a clean end, and names it. Once you
+have made sure, say so for each: `--node-has-ended NODE`. It cannot name a node that has been gone for more
+than about a day, or whose id another one has now, so think of these yourself. The same goes for a machine
+that was suspended while it ran one of these commands.
 
 Afterwards a backup from before step 5 that has files in the clear is refused by `restore`, before
 anything changes. Backups from before hold the files as they were: delete them once you need them no more,

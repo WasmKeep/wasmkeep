@@ -852,6 +852,7 @@ Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-ke
 | `--files` |  | The files (`wasmkeep:actor/blobs`) of an app whose state is encrypted already, and that has some in the clear. |
 | `--links-only` |  | The first step: links to files lead to a node from now on, never to the bucket itself, and nodes look at how each file begins. |
 | `--give-up` |  | Take the first step back. |
+| `--node-has-ended <NODE>` |  | Say that this node has stopped for good: its process ended, or its machine is deleted. |
 | `--rewrite-current` |  | Write `state-keys/current` again, once lost or damaged. |
 | `--oldest <NUMBER>` |  | The oldest data key number the app accepts. |
 | `--give-up-older-objects` |  | Give up, for good, the objects of the history that are encrypted under a lower number than `--oldest`: they can never be read again |

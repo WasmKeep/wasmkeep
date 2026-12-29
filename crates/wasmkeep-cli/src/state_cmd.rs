@@ -189,6 +189,17 @@ pub(crate) struct SealArgs {
         ]
     )]
     give_up: bool,
+    /// Say that this node has stopped for good: its process ended, or its machine is deleted. The
+    /// last step of the files refuses while the bucket names a node that went away without a clean
+    /// end, and names each. Once for every one; no other is accepted.
+    #[arg(
+        long,
+        value_name = "NODE",
+        requires_all = ["files", "finish"],
+        conflicts_with_all = ["links_only", "give_up"],
+        hide = !OLD_FILES_SEALING_BUILT
+    )]
+    node_has_ended: Vec<String>,
     /// Write `state-keys/current` again, once lost or damaged. Refused while it
     /// is there and authentic, and when a higher data key than those that open
     /// was in use. Without `--oldest` it only shows what there is, and
@@ -424,7 +435,11 @@ fn seal_files(
     }
     if args.finish {
         let change = change(Operation::StateSealFilesFinish);
-        let done = async { Ok(operator.finish_files(secrets, wait).await?) };
+        let done = async {
+            Ok(operator
+                .finish_files(secrets, &args.node_has_ended, wait)
+                .await?)
+        };
         let done = rt.block_on(change.run(done))?;
         print!("{}", files_finished(&args.of.app, &done));
         return Ok(());
@@ -504,8 +519,23 @@ fn files_finished((tenant, app): &(String, String), done: &FilesStep) -> String 
     out
 }
 
+/// What to do about nodes that went away without a word before `--files --finish` comes.
+fn silent_nodes(nodes: &[String]) -> Option<String> {
+    (!nodes.is_empty()).then(|| {
+        format!(
+            "These nodes went away without a clean end: {}. Before `--files --finish`, end the \
+             process of each, and delete a suspended machine instead of waking it: what it still \
+             had to send could cost a file then.",
+            nodes.join(", ")
+        )
+    })
+}
+
 /// What comes after a step. An error while nodes do not follow, though the step is made.
 fn next_step(done: &FilesStep, next: &str) -> anyhow::Result<()> {
+    if let Some(silent) = silent_nodes(&done.silent) {
+        println!("{silent}");
+    }
     anyhow::ensure!(
         done.waiting.is_empty(),
         "it is done, but it is not known yet that every node follows: {}. Until this command found \
@@ -1119,6 +1149,26 @@ mod tests {
         assert!(said.contains("takes encrypted objects only") && said.contains("before"));
     }
 
+    /// `--node-has-ended` belongs to the last step of the files, and can come more than once.
+    #[test]
+    fn only_the_end_of_the_files_takes_nodes_that_have_ended() {
+        let of = ["seal", "--secrets-key", "k"];
+        let takes = |more: &[&str]| parse(&[&of[..], more].concat()).is_ok();
+        let nodes = ["--node-has-ended", "n1", "--node-has-ended", "n2"];
+        assert!(takes(&[&["--files", "--finish"][..], &nodes].concat()));
+        for step in [
+            &["--files"][..],
+            &["--finish"],
+            &["--files", "--give-up"],
+            &["--files", "--links-only"],
+        ] {
+            assert!(!takes(&[step, &nodes].concat()), "{step:?}");
+        }
+        let said = silent_nodes(&["n1".to_owned(), "n2".to_owned()]).unwrap();
+        assert!(said.contains("n1, n2") && said.contains("suspended machine"));
+        assert_eq!(silent_nodes(&[]), None);
+    }
+
     /// A bucket keeps more than the files as they are now, and the end of their conversion does
     /// not reach it.
     #[test]
@@ -1135,6 +1185,7 @@ mod tests {
             waiting: Vec::new(),
             next_in: std::time::Duration::ZERO,
             elsewhere,
+            silent: Vec::new(),
         };
         let app = ("acme".to_owned(), "shop".to_owned());
         let said = files_finished(&app, &done(false, 3));

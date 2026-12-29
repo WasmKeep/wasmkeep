@@ -5267,7 +5267,7 @@ const TWENTY: Minor = Minor {
     minor: 20,
 };
 
-async fn set_floor(store: &Store, floor: Minor) {
+pub(super) async fn set_floor(store: &Store, floor: Minor) {
     put(store, FLOOR_KEY, upgrade_floor::encode(floor), true)
         .await
         .unwrap();

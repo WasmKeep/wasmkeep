@@ -22,13 +22,12 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use futures_util::TryStreamExt as _;
-use object_store::ObjectStoreExt as _;
-use object_store::path::Path as StorePath;
-use wasmkeep_cluster::sealed_state::{Follows, Quiet};
+use wasmkeep_cluster::node_lease::NodeState;
+use wasmkeep_cluster::sealed_state::{Follows, LeaseSeen, Quiet};
 use wasmkeep_cluster::upgrade::{self, OLD_FILES_SEALING_RELEASE};
 
 use super::estimate::span;
-use super::finish::{TIMES, restored_meanwhile};
+use super::finish::{Stood, TIMES, restored_meanwhile};
 use super::{OperateError, Operator, Wait};
 use crate::file_inventory::{self, Entry};
 use crate::sealed::file::FileForm;
@@ -60,6 +59,19 @@ pub struct FilesStep {
     /// Of the last step: the objects in the folder of the app's files that are none of them now,
     /// as those from before a restore. Nothing looks at how they begin.
     pub elsewhere: u64,
+    /// Nodes that the command waited for and that went away without a clean end: nothing says that
+    /// their processes ended. The last step asks for each that the bucket still names then.
+    pub silent: Vec<String>,
+}
+
+/// What a step that cannot be taken back asks right before it takes the lock, beside the line and
+/// the nodes that live.
+#[derive(Clone, Copy)]
+enum Asks<'a> {
+    /// Step 2: this copy of the secrets key opens the app's data keys.
+    Opens(&'a SecretsKey),
+    /// Step 3: no other node than these went away without a clean end.
+    Ended(&'a [String]),
 }
 
 /// The line of the step after `line`; `now`: [`Current::next_of_files`].
@@ -150,7 +162,7 @@ impl Operator {
         already: bool,
         wait: Wait<'_>,
     ) -> Result<FilesStep, OperateError> {
-        let (mut current, mut waiting) = (line, Vec::new());
+        let (mut current, mut waiting, mut silent) = (line, Vec::new(), Vec::new());
         if line.turn.since.is_none() {
             let follows = match line.files {
                 Some(_) => Follows::Files,
@@ -158,7 +170,8 @@ impl Operator {
             };
             let quiet = Quiet::of(follows, &self.lease);
             match self.wait_quiet(quiet, wait).await {
-                Ok(_) => {
+                Ok(quiet) => {
+                    silent = quiet.silent().into_iter().map(str::to_owned).collect();
                     let since = Some(self.bucket_now().await?);
                     let turn = Turn { since, ..line.turn };
                     current = Current { turn, ..line };
@@ -175,6 +188,7 @@ impl Operator {
             waiting,
             next_in,
             elsewhere: 0,
+            silent,
         })
     }
 
@@ -227,7 +241,8 @@ impl Operator {
         let already = line.turn.links.is_some() || line.files.is_some();
         if !already {
             // Before anything: with one that is in the way the next step never comes.
-            self.check_files(line, wait).await?;
+            let stood = self.stands().await?;
+            self.check_files(line, &stood, wait).await?;
             let to = next(line, self.bucket_now().await?)?;
             self.keys.advance(secrets, line, to).await?;
             line = to;
@@ -275,18 +290,21 @@ impl Operator {
         let line = self.after_the_hour(secrets, line, wait).await?;
         // No node stores such a file any more since: this look is the last one that is needed.
         let to = next(line, 0)?;
-        self.look_and_write(secrets, (line, to), Some(copy), wait)
+        self.look_and_write(secrets, (line, to), Asks::Opens(copy), wait)
             .await?;
         self.note_since(secrets, to, false, wait).await
     }
 
-    /// Step 3, once no file is in the clear any more: it looks at the first bytes of each.
+    /// Step 3, once no file is in the clear any more: it looks at the first bytes of each. `ended`:
+    /// the nodes of which the operator says that they ended, though they did not say so themselves.
     ///
     /// # Errors
-    /// Nothing is changed by any. [`OperateError::FilesLeft`] names what is in the way.
+    /// Nothing is changed by any. [`OperateError::FilesLeft`] names what is in the way,
+    /// [`OperateError::NodesMayWake`] the nodes that `ended` lacks.
     pub async fn finish_files(
         &self,
         secrets: &[SecretsKey],
+        ended: &[String],
         wait: Wait<'_>,
     ) -> Result<FilesStep, OperateError> {
         let line = self.files_line(secrets).await?;
@@ -297,13 +315,17 @@ impl Operator {
             waiting: Vec::new(),
             next_in: Duration::ZERO,
             elsewhere,
+            silent: Vec::new(),
         };
         if files.used == FilesUse::SealedOnly {
             return Ok(done(line, true, 0));
         }
+        // First, since what is asked for takes a person.
+        self.check_ended(ended).await?;
         let line = self.after_the_hour(secrets, line, wait).await?;
         let to = next(line, 0)?;
-        let written = self.look_and_write(secrets, (line, to), None, wait).await;
+        let asks = Asks::Ended(ended);
+        let written = self.look_and_write(secrets, (line, to), asks, wait).await;
         if matches!(written, Err(OperateError::FilesLeft(_))) {
             // The nodes look again now, instead of a day later. A hint.
             let _ = self.ask_to_look_again().await;
@@ -312,25 +334,56 @@ impl Operator {
         Ok(done(to, false, elsewhere))
     }
 
+    /// Refuses while the bucket names a node of the app that went away without a clean end, unless
+    /// it is one of `ended`. What such a one last had to send can be a file in the clear, and it can
+    /// come at any time: no lease and no condition stops it (ADR 0063, "What it does not cover").
+    /// One that had said that it writes encrypted files only is in nobody's way, nor one that lives.
+    async fn check_ended(&self, ended: &[String]) -> Result<(), OperateError> {
+        let began = self.bucket_now().await?;
+        let leases = self.leases().await?;
+        let runs = |lease: &LeaseSeen<'_>| {
+            let lasts = self.lease.ttl_ms().saturating_add(self.lease.grace_ms());
+            lease.state == NodeState::Live && lease.modified_ms.saturating_add(lasts) > began
+        };
+        let mut quiet = Quiet::of(Follows::Files, &self.lease);
+        quiet.look(began, leases.seen().filter(|lease| !runs(lease)));
+        let mut silent = quiet.silent();
+        // What is there of it says nothing.
+        silent.extend(
+            leases
+                .unread
+                .iter()
+                .map(|key| key.trim_start_matches("nodes/")),
+        );
+        silent.retain(|node| !ended.iter().any(|ended| ended == node));
+        match silent.is_empty() {
+            true => Ok(()),
+            false => Err(OperateError::NodesMayWake(
+                silent.into_iter().map(str::to_owned).collect(),
+            )),
+        }
+    }
+
     /// Looks at the files and writes such a step, which cannot be taken back: how many objects are
-    /// beside the app's files. `copy` has to open the app's data keys then, too.
+    /// beside the app's files.
     ///
-    /// A restore of the whole app may bring other files. It and the write shut each other out, by
-    /// the lock that each takes ([`crate::apps::restore_lock`]), and after one that ended since
-    /// they were looked at they are looked at again.
+    /// A restore of the whole app may bring other files, or make those that are there another
+    /// epoch's for a while. It and the write shut each other out, by the lock that each takes
+    /// ([`crate::apps::restore_lock`]). The files are looked at under the epoch that was read before
+    /// it was asked for a restore, and again if anything of that is another one at the end.
     async fn look_and_write(
         &self,
         secrets: &[SecretsKey],
         (line, to): (Current, Current),
-        copy: Option<&SecretsKey>,
+        asks: Asks<'_>,
         wait: Wait<'_>,
     ) -> Result<u64, OperateError> {
         let mut began = BTreeSet::new();
         'again: for _ in 0..TIMES {
             // Before the look for one that is under way.
-            let restored = self.restored().await?;
+            let stood = self.stands().await?;
             self.check_no_restore().await?;
-            let elsewhere = self.check_files(line, wait).await?;
+            let elsewhere = self.check_files(line, &stood, wait).await?;
             let mut watch = None;
             let lock = loop {
                 // That took from seconds to hours, and a wait for the lock up to a minute. A node
@@ -338,19 +391,20 @@ impl Operator {
                 // read, its own write asks.
                 self.files_line(secrets).await?;
                 self.check_no_restore().await?;
-                if self.restored().await? != restored {
+                if self.stands().await? != stood {
                     began = restored_meanwhile(wait);
                     continue 'again;
                 }
-                // A change of the secrets key leaves the line as it is.
-                if let Some(copy) = copy {
-                    self.try_copy(copy).await?;
+                match asks {
+                    // A change of the secrets key leaves the line as it is.
+                    Asks::Opens(copy) => drop(self.try_copy(copy).await?),
+                    Asks::Ended(ended) => self.check_ended(ended).await?,
                 }
                 if let Some(lock) = self.end_lock(&mut watch, wait).await? {
                     break lock;
                 }
             };
-            let written = self.write_under(lock, secrets, (line, to), restored.as_ref());
+            let written = self.write_under(lock, secrets, (line, to), &stood);
             if written.await? {
                 return Ok(elsewhere);
             }
@@ -362,11 +416,16 @@ impl Operator {
     /// Whether a file is in the way of the step after `line`. Before the first encrypted one only
     /// a file that would pass for one is; at the end each that is in the clear. If none is, how
     /// many objects are beside the app's files.
-    async fn check_files(&self, line: Current, wait: Wait<'_>) -> Result<u64, OperateError> {
+    async fn check_files(
+        &self,
+        line: Current,
+        stood: &Stood,
+        wait: Wait<'_>,
+    ) -> Result<u64, OperateError> {
         (wait.say)("Looking at how each of the app's files begins");
         let failed = |doing| bucket(doing, "blobs/");
         let root = self.full_root();
-        let epoch = self.files_epoch().await?;
+        let epoch = stood.epoch();
         let mut files = file_inventory::list(self.store.as_ref(), &root, &epoch, AT_ONCE);
         let mut left = FilesLeft::default();
         let mut elsewhere = 0_u64;
@@ -400,26 +459,6 @@ impl Operator {
             true => Ok(elsewhere),
             false => Err(OperateError::FilesLeft(Box::new(left))),
         }
-    }
-
-    /// The epoch that the app's files are under now.
-    async fn files_epoch(&self) -> Result<String, OperateError> {
-        let mut markers = [None, None];
-        for (found, name) in markers.iter_mut().zip(["recreated", "restored"]) {
-            let at = format!("apps/{}/{}/{name}", self.tenant, self.app);
-            let at = StorePath::from(self.full_root().whole(&at));
-            let failed = |e| OperateError::from(bucket("read", at.as_ref())(e));
-            *found = match self.store.get(&at).await {
-                Ok(got) => Some(got.bytes().await.map_err(failed)?),
-                Err(object_store::Error::NotFound { .. }) => None,
-                Err(e) => return Err(failed(e)),
-            };
-        }
-        let [recreated, restored] = markers;
-        Ok(crate::blobs::epoch(
-            recreated.as_deref(),
-            restored.as_deref(),
-        ))
     }
 }
 

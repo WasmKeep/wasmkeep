@@ -30,6 +30,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as StorePath;
@@ -251,9 +252,27 @@ struct Read {
     actors: BTreeSet<String>,
 }
 
+/// By what a command knows that no restore of the whole app was at work since it looked, nor a
+/// delete: one that ended leaves the first, and one that is given up while it prepares changes the
+/// last and puts it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Stood {
+    ended: Option<RestoredTo>,
+    /// The two that the epoch of the app's files comes from.
+    recreated: Option<Bytes>,
+    restored: Option<Bytes>,
+}
+
+impl Stood {
+    /// The epoch that the app's files are under.
+    pub(super) fn epoch(&self) -> String {
+        crate::blobs::epoch(self.recreated.as_deref(), self.restored.as_deref())
+    }
+}
+
 /// Why all is read once more, said and named.
 pub(super) fn restored_meanwhile(wait: Wait<'_>) -> BTreeSet<String> {
-    (wait.say)("The whole app was restored meanwhile: once more");
+    (wait.say)("A restore of the whole app was at work meanwhile: once more");
     BTreeSet::from(["a restore of the whole app".to_owned()])
 }
 
@@ -290,7 +309,7 @@ impl Operator {
                 .await?;
             self.check_no_ask(to).await?;
             // Before the look for one that is under way.
-            let restored = self.restored().await?;
+            let stood = self.stands().await?;
             self.check_no_restore().await?;
             let mut read = self.read_all(to, wait).await?;
             if read.left.objects > 0 {
@@ -316,7 +335,7 @@ impl Operator {
                     continue 'again;
                 }
                 self.check_no_restore().await?;
-                if self.restored().await? != restored {
+                if self.stands().await? != stood {
                     began = restored_meanwhile(wait);
                     continue 'again;
                 }
@@ -325,7 +344,7 @@ impl Operator {
                     break lock;
                 }
             };
-            let advance = self.write_under(lock, secrets, (line, to), restored.as_ref());
+            let advance = self.write_under(lock, secrets, (line, to), &stood);
             if !advance.await? {
                 began = restored_meanwhile(wait);
                 continue;
@@ -362,6 +381,27 @@ impl Operator {
         StateRoot::new("", &self.tenant, &self.app)
     }
 
+    /// What a restore of the whole app changes, or a delete.
+    pub(super) async fn stands(&self) -> Result<Stood, OperateError> {
+        let marker = async |name: &str| {
+            let at = format!("apps/{}/{}/{name}", self.tenant, self.app);
+            let at = StorePath::from(self.full_root().whole(&at));
+            let failed = |e| OperateError::from(bucket("read", at.as_ref())(e));
+            match self.store.get(&at).await {
+                Ok(got) => got.bytes().await.map(Some).map_err(failed),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(failed(e)),
+            }
+        };
+        let (ended, recreated, restored) =
+            tokio::try_join!(self.restored(), marker("recreated"), marker("restored"))?;
+        Ok(Stood {
+            ended,
+            recreated,
+            restored,
+        })
+    }
+
     /// The last restore of the whole app.
     pub(super) async fn restored(&self) -> Result<Option<RestoredTo>, OperateError> {
         let key = restored_to::key(&self.root());
@@ -395,8 +435,8 @@ impl Operator {
         Ok(lock)
     }
 
-    /// Writes the line `to` in place of `from` under `lock`. `false`: the whole app was restored
-    /// since `restored` was read, and nothing is written.
+    /// Writes the line `to` in place of `from` under `lock`. `false`: a restore of the whole app
+    /// was at work since the app `stood` so, and nothing is written.
     ///
     /// Only what a restore changes is asked under the lock, which holds for seconds: a few
     /// requests, however many nodes and data keys the app has. The rest is asked right before.
@@ -405,35 +445,32 @@ impl Operator {
         lock: EndLock,
         secrets: &[SecretsKey],
         (from, to): (Current, Current),
-        restored: Option<&RestoredTo>,
+        stood: &Stood,
     ) -> Result<bool, OperateError> {
-        match self.restored_under(&lock, restored).await {
-            Ok(false) => {}
-            meanwhile => {
-                lock.release().await;
-                return meanwhile.map(|_| false);
+        let look = async {
+            // Refused while a restore that was cut off has its fence there. One that is given up
+            // puts its marker back before it takes the fence away: so in this order.
+            self.app_ref().check_not_deleted().await?;
+            if self.stands().await? != *stood {
+                return Ok(None);
             }
-        }
+            Ok(Some(self.keys.next_line(secrets, from, to).await?))
+        };
+        let slow = || OperateError::App("the bucket answers too slowly. Nothing written".into());
+        let looked = lock.within(look).await.ok_or_else(slow);
+        let next = match looked.flatten() {
+            Ok(Some(next)) => next,
+            // Nothing was sent: whoever waits for the lock need not wait for it to be over.
+            refused => {
+                lock.release().await;
+                return refused.map(|_| false);
+            }
+        };
         // Not let go after an error: the write may land all the same.
-        let written = lock.within(self.keys.advance(secrets, from, to)).await;
+        let written = lock.within(self.keys.write_next(next)).await;
         written.ok_or(OperateError::NoAnswerInTime)??;
         lock.release().await;
         Ok(true)
-    }
-
-    /// Under the lock: whether the whole app was restored since `before` was read. Refused
-    /// while a restore that was cut off has its fence there, or the app is deleted.
-    async fn restored_under(
-        &self,
-        lock: &EndLock,
-        before: Option<&RestoredTo>,
-    ) -> Result<bool, OperateError> {
-        let look = async {
-            self.app_ref().check_not_deleted().await?;
-            Ok(self.restored().await?.as_ref() != before)
-        };
-        let slow = || OperateError::App("the bucket answers too slowly. Nothing written".into());
-        lock.within(look).await.ok_or_else(slow)?
     }
 
     fn app_ref(&self) -> AppRef {
@@ -471,7 +508,7 @@ impl Operator {
             .ok_or_else(gone)
     }
 
-    async fn leases(&self) -> Result<AppLeases, OperateError> {
+    pub(super) async fn leases(&self) -> Result<AppLeases, OperateError> {
         let app = format!("{}/{}", self.tenant, self.app);
         let read = self.bucket().app_leases(&app).await;
         read.map_err(|e| OperateError::App(e.to_string()))

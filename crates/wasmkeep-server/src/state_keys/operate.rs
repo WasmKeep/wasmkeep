@@ -339,6 +339,19 @@ pub enum OperateError {
          it. Nothing written"
     )]
     FilesNotSealed,
+    /// Nodes that went away without a clean end.
+    #[error(
+        "nothing shows that these nodes of the app have stopped: {}. Their leases ran out, or were \
+         fenced, and a process that only stands still can go on later. From this step on it could \
+         put a file in the clear in the place of an encrypted one: every node refuses that, and the \
+         file is lost. End the process of each, and delete a suspended machine instead of waking \
+         it. Then run this again with {}. A node is named here for about a day after its last sign: \
+         make sure of any other that went away since the app's files began to be encrypted. Nothing \
+         written",
+        .0.join(", "),
+        .0.iter().map(|node| format!("--node-has-ended {node}")).collect::<Vec<_>>().join(" ")
+    )]
+    NodesMayWake(Vec<String>),
     /// Files that are in the way.
     #[error("the app's files cannot go on to the next step:{0}")]
     FilesLeft(Box<FilesLeft>),
