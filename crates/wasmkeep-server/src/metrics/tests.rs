@@ -413,7 +413,7 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(exprs.matches("- alert: ").count(), 24, "{exprs}");
+    assert_eq!(exprs.matches("- alert: ").count(), 25, "{exprs}");
     let cases = include_str!("../../../../deploy/prometheus/alerts.test.yml");
     for name in exprs
         .lines()
@@ -452,6 +452,13 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         names.insert(name);
     }
     assert!(names.len() >= 7, "{names:?}");
+    // `backup schedule` writes these two to a file of its own, for node_exporter.
+    for name in [
+        "wasmkeep_backup_alert_after_seconds",
+        "wasmkeep_backup_last_verified_timestamp_seconds",
+    ] {
+        assert!(names.remove(name), "{names:?}");
+    }
     for name in &names {
         let base = name
             .strip_suffix("_bucket")

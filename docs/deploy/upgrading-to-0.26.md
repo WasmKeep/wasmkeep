@@ -14,7 +14,7 @@ changes its form, and every component that you deployed runs as before. Everythi
 | [After a node's death](#after-a-nodes-death) | Its actors are free after about 15 to 16 s, and no longer up to 21 | You have alerts or tests that go by the old time |
 | [Connections to the bucket](#connections-to-the-bucket) | A node prefers the quick ones, and closes slow idle ones | You limit or count connections to your bucket |
 | [Clocks](#clocks) | Nodes compare them and warn; a clock that is set back gives a node no more time | Your machines set their clock by `systemd-timesyncd`, or by none |
-| [Creating an encrypted app again](#creating-an-encrypted-app-again) | `deploy --recreate` needs the secrets key | You ran `state seal`, and delete apps to use their name again <!-- not on main: #1164 --> |
+| [Creating an encrypted app again](#creating-an-encrypted-app-again) | `deploy --recreate` needs the secrets key | You ran `state seal`, and delete apps to use their name again |
 | [Alerts](#alerts) | New ones, for certificates, clocks and scheduled backups | You use our alert rules |
 
 ## The order
