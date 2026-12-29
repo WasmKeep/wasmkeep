@@ -708,3 +708,131 @@ async fn a_capture_that_keeps_failing_stops_replication() {
     assert_eq!((r.status, r.node.as_deref()), (200, Some("b")));
     assert_eq!(r.body.trim(), "1", "exactly the acknowledged writes");
 }
+
+/// What a hold restored and answered a read with is the actor's state from
+/// then on: an upload of a hold in between, which lands later, does not take
+/// it back.
+///
+/// Three holds in a row. The first one's write is cut mid-upload, and so is
+/// the second one's, which was built without the first. The first upload
+/// lands; the third hold restores it and answers a read. Then the second
+/// upload lands: of a later hold than the first, so a restore that picks by
+/// the hold alone goes on from it, and what the reader saw never was.
+/// Nobody was told that either write was done.
+///
+/// It fails today: the last read is "1". Not run until the repair is chosen.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "shows an order that is not repaired yet: a read taken back by a late upload"]
+async fn a_read_of_a_restored_history_is_not_taken_back_by_a_late_upload() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = || {
+        Arc::new(Flaky::new(
+            Arc::clone(&shared),
+            Arc::new(AtomicBool::new(false)),
+        ))
+    };
+    let (first, second) = (flaky(), flaky());
+    let seen: [Arc<dyn ObjectStore>; 2] = [first.clone(), second.clone()];
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let node = async |id: &str, dir: &Path, store: &Arc<dyn ObjectStore>| {
+        node_configured(
+            id,
+            dir,
+            store,
+            Duration::from_secs(300),
+            &["t"],
+            test_actor_wasm(),
+            // Short of an upload's first attempt (6 s): one is sent.
+            Duration::from_secs(4),
+            "",
+            |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.lease = LeaseConfig::new(6_000, 600, 500, 400).unwrap();
+                cluster.heartbeat = Duration::from_secs(1);
+            },
+        )
+        .await
+    };
+    let unknown = |r: &Reply, what: &str| {
+        assert_eq!(
+            (r.status, r.header("x-wasmkeep-outcome").as_deref()),
+            (500, Some("unknown")),
+            "{what}: {}{}",
+            r.head,
+            r.body
+        );
+    };
+    // Reads on `at` until that node answers one.
+    let read_on = async |at: SocketAddr, id: &str| {
+        let started = std::time::Instant::now();
+        loop {
+            let r = poll_get(at, "/actor/t/x/durable").await;
+            if r.status == 200 && r.node.as_deref() == Some(id) {
+                return r.body.trim().to_owned();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{id} never served the actor: {}{}",
+                r.head,
+                r.body
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let landed = async |store: &Flaky, what: &str| {
+        store.land_stranded.send_replace(true);
+        eventually(what, async || {
+            store.stranded_landed.load(Ordering::SeqCst) == 1
+        })
+        .await;
+    };
+
+    // The first hold: one write that everybody has, then one cut mid-upload.
+    let a = node("a", dirs[0].path(), &seen[0]).await;
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (200, "1"),
+        "{}{}",
+        r.head,
+        r.body
+    );
+    first.strand_wal_puts.store(1, Ordering::SeqCst);
+    unknown(
+        &send(a.addr, "POST", "/actor/t/x/durable", "").await,
+        "the first hold's cut write",
+    );
+    stop_listening(a).await;
+
+    // The second hold restores without it, and its own write is cut too: another
+    // row, at the same place in the history.
+    let b = node("b", dirs[1].path(), &seen[1]).await;
+    assert_eq!(read_on(b.addr, "b").await, "1");
+    second.strand_wal_puts.store(1, Ordering::SeqCst);
+    unknown(
+        &send(b.addr, "GET", "/actor/t/x/visit", "").await,
+        "the second hold's cut write",
+    );
+    stop_listening(b).await;
+
+    // The first upload lands. The third hold restores it, and says so.
+    landed(&first, "the first hold's upload lands").await;
+    let c = node("c", dirs[2].path(), &shared).await;
+    assert_eq!(
+        read_on(c.addr, "c").await,
+        "2",
+        "the third hold did not restore the first one's late write"
+    );
+    // The second upload lands under that reader.
+    landed(&second, "the second hold's upload lands").await;
+    assert_eq!(read_on(c.addr, "c").await, "2");
+    stop_listening(c).await;
+
+    let d = node("d", dirs[3].path(), &shared).await;
+    assert_eq!(
+        read_on(d.addr, "d").await,
+        "2",
+        "what the third hold's reader saw is gone"
+    );
+}
