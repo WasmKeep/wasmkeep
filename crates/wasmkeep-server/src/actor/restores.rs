@@ -276,16 +276,23 @@ const TOO_OLD: &str = "the request is older than it may live, so that nothing sa
 /// Whether the request has ended meanwhile, or that cannot be read; `None`: it
 /// goes on.
 async fn request_ends(cluster: &Cluster, intent: &RestoreIntent) -> Option<Restored> {
-    use wasmkeep_cluster::control::{RESTORE_TTL_MS, asked_at_ms, still_lives};
-    let asked = asked_at_ms(&intent.id, intent.written_at_ms);
-    if !still_lives(asked, now_ms(), RESTORE_TTL_MS) {
-        return Some(Restored::End("refused", TOO_OLD.into()));
+    let too_old = || (!may_live(intent)).then(|| Restored::End("refused", TOO_OLD.into()));
+    if let Some(ended) = too_old() {
+        return Some(ended);
     }
     match cluster.restore_request_ended(&intent.key()).await {
-        Ok(false) => None,
+        // The look takes its time.
+        Ok(false) => too_old(),
         Ok(true) => Some(Restored::Gone),
         Err(_) => Some(Restored::Retry),
     }
+}
+
+/// Whether the request is still young enough to be carried out.
+fn may_live(intent: &RestoreIntent) -> bool {
+    use wasmkeep_cluster::control::{RESTORE_TTL_MS, asked_at_ms, still_lives};
+    let asked = asked_at_ms(&intent.id, intent.written_at_ms);
+    still_lives(asked, now_ms(), RESTORE_TTL_MS)
 }
 
 impl ActorState {
@@ -994,7 +1001,9 @@ impl ActorState {
         }
         self.end_capture_at_barrier().await;
         let mut replica = slot.lock().await;
-        if replica.ship_reset(all.clone()).await.is_err() {
+        // One that grew too old while uploads ended before it is found so by the next pass.
+        let in_time = || may_live(intent);
+        if (replica.ship_reset_if(all.clone(), &in_time).await).is_err() {
             drop(replica);
             self.abandon("restore replacement was not acknowledged");
             return Restored::Retry;
