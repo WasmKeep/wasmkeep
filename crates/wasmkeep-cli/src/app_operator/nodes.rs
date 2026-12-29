@@ -66,7 +66,7 @@ impl Node {
 pub(crate) async fn of_app(app: &super::App) -> anyhow::Result<Vec<Node>> {
     let lease = wasmkeep_server::LeaseConfig::default_safe();
     let horizon = wasmkeep_server::heartbeat_horizon_ms(wasmkeep_server::DEFAULT_HEARTBEAT, &lease);
-    let now = crate::status::now_ms();
+    let now = app.clock.now_ms();
     let all = membership::all_heartbeats(&app.keys).await;
     let all = all.map_err(|e| anyhow::anyhow!("listing the heartbeats: {e}"))?;
     // A fenced process stops at its next write, or once its lease has run out.

@@ -439,23 +439,16 @@ impl SecretStore {
     /// never later than its write, so nothing reads as older than it is.
     ///
     /// # Errors
-    /// The bucket did not take the probe, or did not show it.
+    /// The bucket did not take the probe, or gave no date for it: nothing
+    /// is deleted then, by no other clock either.
     pub async fn bucket_now(&self) -> Result<u64, SecretStoreError> {
-        let slash = if self.prefix.is_empty() { "" } else { "/" };
-        let probe = StorePath::from(format!(
-            "{}{slash}probe/clock/{}",
-            self.prefix,
-            wasmkeep_cluster::control::new_request_id()
-        ));
-        self.store
-            .put(&probe, PutPayload::from_static(b"wasmkeep clock probe\n"))
-            .await
-            .map_err(bucket)?;
-        let read = self.store.head(&probe).await;
-        // Best effort: a probe left behind is outside every app.
-        let _ = self.store.delete(&probe).await;
-        let stamp = read.map_err(bucket)?.last_modified.timestamp_millis();
-        Ok(u64::try_from(stamp).unwrap_or(0))
+        use wasmkeep_cluster::object_store::{ClockError, ObjectStoreBucket};
+        let keys = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
+        match keys.clock_ms().await {
+            Ok(now) => Ok(now),
+            Err(ClockError::Bucket(e)) => Err(bucket(e)),
+            Err(e @ ClockError::NoDate) => Err(SecretStoreError::Bucket(e.to_string())),
+        }
     }
 
     /// [`Self::delete_old`] at `now_ms` of the bucket's clock.

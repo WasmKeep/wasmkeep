@@ -587,86 +587,13 @@ fn old_objects_go_after_the_window_and_the_one_before_current_stays() {
     });
 }
 
-/// A bucket whose clock is two hours behind this machine's: every stamp it
-/// gives is that much earlier.
-#[derive(Debug)]
-struct Behind(InMemory);
-
-const BEHIND: Duration = Duration::from_secs(7200);
-
-fn earlier(mut meta: object_store::ObjectMeta) -> object_store::ObjectMeta {
-    meta.last_modified -= BEHIND;
-    meta
-}
-
-impl std::fmt::Display for Behind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("behind")
-    }
-}
-
-#[async_trait::async_trait]
-impl ObjectStore for Behind {
-    async fn put_opts(
-        &self,
-        l: &StorePath,
-        p: PutPayload,
-        o: PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.0.put_opts(l, p, o).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        l: &StorePath,
-        o: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.0.put_multipart_opts(l, o).await
-    }
-    async fn get_opts(
-        &self,
-        l: &StorePath,
-        o: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        let mut got = self.0.get_opts(l, o).await?;
-        got.meta = earlier(got.meta);
-        Ok(got)
-    }
-    fn delete_stream(
-        &self,
-        l: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
-    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
-        self.0.delete_stream(l)
-    }
-    fn list(
-        &self,
-        p: Option<&StorePath>,
-    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        use futures_util::StreamExt as _;
-        self.0.list(p).map(|meta| meta.map(earlier)).boxed()
-    }
-    async fn list_with_delimiter(
-        &self,
-        p: Option<&StorePath>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.0.list_with_delimiter(p).await
-    }
-    async fn copy_opts(
-        &self,
-        a: &StorePath,
-        b: &StorePath,
-        o: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.0.copy_opts(a, b, o).await
-    }
-}
-
 /// The tidy-up after a change, by an operator whose clock is two hours ahead
 /// of the bucket's, beside a second command that has created its object and
 /// not yet made it current: the object stays, and `current` names it after.
 #[test]
 fn a_clock_that_runs_ahead_deletes_nothing_that_was_just_written() {
     block_on(async {
-        let store: Arc<dyn ObjectStore> = Arc::new(Behind(InMemory::new()));
+        let store = crate::apps::skewed::Skewed::behind(7_200_000);
         let key = SecretsKey::generate().unwrap();
         let keys = std::slice::from_ref(&key);
         let app = app(&store);

@@ -29,6 +29,36 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// The bucket's clock, read once for a command that asks which nodes are
+/// live before it writes: the nodes' heartbeats are held against it, never
+/// against this machine's clock. One that is ahead would take every node
+/// for stopped, and one that is behind would take a stopped node for live.
+/// Between two looks it goes on by this machine's steady clock.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BucketClock {
+    at_ms: u64,
+    read: std::time::Instant,
+}
+
+impl BucketClock {
+    /// Writes and removes one object under `probe/clock/`.
+    ///
+    /// # Errors
+    /// The bucket did not answer, or gave no date: the command stops there.
+    pub(crate) async fn read(
+        keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+    ) -> anyhow::Result<Self> {
+        let at_ms = wasmkeep_server::apps::bucket_clock_ms(keys).await?;
+        let read = std::time::Instant::now();
+        Ok(Self { at_ms, read })
+    }
+
+    pub(crate) fn now_ms(&self) -> u64 {
+        let since = u64::try_from(self.read.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.at_ms.saturating_add(since)
+    }
+}
+
 /// This machine's clock, for the lease library.
 pub(crate) struct Wall;
 
@@ -53,7 +83,7 @@ pub(crate) enum Forgettable {
 }
 
 /// Whether `wasmkeep cluster forget` may delete a heartbeat object with this
-/// body at `now_ms`, older than its horizon plus a lease's ttl and grace, and than a
+/// body, last written at `written_ms`, at `now_ms`, both by the bucket's clock: older than its horizon plus a lease's ttl and grace, and than a
 /// request of its process may still land
 /// ([`LATE_WRITES`](wasmkeep_server::apps::LATE_WRITES), 41 s with the resolution of the
 /// date): a restore of the whole app waits for that from the date of the newest lease, and
@@ -65,7 +95,11 @@ pub(crate) enum Forgettable {
 /// that ends that instance. A recent one may still run. An unreadable object
 /// can be removed by key after its writer is stopped; the caller checks
 /// ownership records and rereads it immediately before the delete.
-pub(crate) fn may_forget(body: &[u8], now_ms: u64) -> Result<Forgettable, String> {
+pub(crate) fn may_forget(
+    body: &[u8],
+    written_ms: u64,
+    now_ms: u64,
+) -> Result<Forgettable, String> {
     let Some(info) = NodeInfo::decode(body) else {
         // A lease without a heartbeat payload (notably a created fence)
         // is still evidence that must be kept.
@@ -99,10 +133,10 @@ pub(crate) fn may_forget(body: &[u8], now_ms: u64) -> Result<Forgettable, String
     let late = u64::try_from(wasmkeep_server::apps::LATE_WRITES.as_millis()).unwrap_or(u64::MAX);
     let window =
         window.max(late.saturating_add(wasmkeep_cluster::restore_fence::STAMP_RESOLUTION_MS));
-    let over = info.written_at_ms.saturating_add(window);
+    let over = written_ms.saturating_add(window);
     if now_ms <= over {
         return Err(format!(
-            "{} stopped less than {} s ago (or its lease is dated ahead of this clock): a request that it sent may still reach the bucket, and a restore of the whole app waits for that only while this lease is there. Run the command again in {} s",
+            "{} stopped less than {} s ago (by the bucket's clock): a request that it sent may still reach the bucket, and a restore of the whole app waits for that only while this lease is there. Run the command again in {} s",
             info.id,
             window / 1000,
             (over - now_ms) / 1000 + 1
@@ -179,15 +213,17 @@ pub(crate) async fn records_naming(
 /// with the mark of this command, by a write conditioned on the version that
 /// was checked, and the mark is deleted: a process that started under that id
 /// meanwhile makes that write fail, and one that reads the mark waits for
-/// it to be gone. An unreadable object is read again and deleted. A mark an
+/// it to be gone. An unreadable object goes the same way. A mark an
 /// earlier run left is deleted.
+///
+/// Ages are told by the bucket's clock; `ahead_ms` is added to it, 0 outside
+/// tests.
 pub(crate) async fn forget_on(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     node: &str,
-    now_ms: u64,
+    ahead_ms: u64,
 ) -> Result<String, String> {
-    use wasmkeep_cluster::control::Keys as _;
     use wasmkeep_cluster::lease::Bucket as _;
     use wasmkeep_cluster::node_lease::{Forgot, forget_finish, forget_released, forgotten};
     let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(store), prefix);
@@ -232,7 +268,20 @@ pub(crate) async fn forget_on(
             Forgot::Changed => Err(changed()),
         };
     }
-    let what = may_forget(&body, now_ms)?;
+    // Both by the bucket's clock: the date the bucket gave the object, and
+    // not the one its node wrote into it, against the date of an object
+    // written now. This machine's clock, if it is ahead, would end the wait
+    // of a restore of the whole app early.
+    let now_ms = wasmkeep_server::apps::bucket_clock_ms(&bucket)
+        .await
+        .map_err(|e| format!("{e}; nothing removed"))?
+        .saturating_add(ahead_ms);
+    let written_ms = bucket
+        .modified_ms(&key)
+        .await
+        .map_err(|e| format!("reading {key}: {e:?}"))?
+        .ok_or_else(changed)?;
+    let what = may_forget(&body, written_ms, now_ms)?;
     {
         // Keep any object named by an ownership record, including an
         // unreadable one whose app is unknown. A new process under the
@@ -244,38 +293,27 @@ pub(crate) async fn forget_on(
             ));
         }
     }
-    if what == Forgettable::Released {
-        return match forget_released(&bucket, &key, &version, now_ms, give_up())
-            .await
-            .map_err(|e| {
-                format!(
-                    "removing {key}: {e:?}. Its mark may have been written: run the command \
-                     again to finish"
-                )
-            })? {
-            Forgot::Removed => Ok(format!("Removed {node}'s released node lease.")),
-            Forgot::Changed => Err(changed()),
-            Forgot::Unfinished => Err(unfinished()),
-        };
-    }
-    // Read again right before the delete (a store's DELETE takes no
-    // condition): a new node's first write over the stale heartbeat in
-    // between must not be deleted. The window left is the time between the
-    // two requests.
-    let again = bucket
-        .get(&key)
+    // An unreadable object goes the same way as a released lease: a store's
+    // DELETE takes no condition, and a node that started under the id since
+    // the object was read would lose its lease to one sent after a look.
+    let forgot = forget_released(&bucket, &key, &version, now_ms, give_up())
         .await
-        .map_err(|e| format!("reading {key}: {e:?}"))?;
-    if again.as_ref() != Some(&(body.clone(), version)) {
-        return Err(changed());
-    }
-    bucket
-        .delete(&key)
-        .await
-        .map_err(|e| format!("deleting {key}: {e:?}"))?;
-    Ok(format!(
-        "Removed unreadable object {key} (no ownership record names {node})."
-    ))
+        .map_err(|e| {
+            format!(
+                "removing {key}: {e:?}. Its mark may have been written: run the command \
+                 again to finish"
+            )
+        })?;
+    Ok(match forgot {
+        Forgot::Removed if what == Forgettable::Released => {
+            format!("Removed {node}'s released node lease.")
+        }
+        Forgot::Removed => {
+            format!("Removed unreadable object {key} (no ownership record names {node}).")
+        }
+        Forgot::Changed => return Err(changed()),
+        Forgot::Unfinished => return Err(unfinished()),
+    })
 }
 
 /// One heartbeat, as seen at the time of reading.
@@ -1667,6 +1705,8 @@ mod tests {
 
     const HORIZON: u64 = 10_000;
     const NOW: u64 = 1_000_000;
+    /// How far past the bucket's clock `cluster forget` is run: every wait is over.
+    const AHEAD: u64 = 3_600_000;
 
     struct At(Arc<AtomicU64>);
     impl Clock for At {
@@ -2154,9 +2194,9 @@ mod tests {
             b"wasmkeep-node 2\nb\nhttp://b\n0.3.0\n1\nt/a\n".as_slice(),
             b"junk",
         ] {
-            assert_eq!(may_forget(body, NOW), Ok(Forgettable::Unreadable));
+            assert_eq!(may_forget(body, NOW, NOW), Ok(Forgettable::Unreadable));
         }
-        assert!(may_forget(b"wasmkeep-node 3\nfenced -\n1\n", NOW).is_err());
+        assert!(may_forget(b"wasmkeep-node 3\nfenced -\n1\n", 1, NOW).is_err());
     }
 
     #[tokio::test]
@@ -2168,7 +2208,7 @@ mod tests {
             "wasmkeep-node 2\nuntrusted-payload-id\nhttp://old\n0.3.0\n1\nt/a\n",
         )
         .await;
-        let done = forget_on(&store, "demo", "retired", NOW).await.unwrap();
+        let done = forget_on(&store, "demo", "retired", AHEAD).await.unwrap();
         assert!(done.contains("unreadable object nodes/retired"), "{done}");
         assert!(
             store
@@ -2207,7 +2247,7 @@ mod tests {
             "nodes/b".into(),
             lease("released", NOW - 600_000).into_bytes(),
         );
-        let done = block_on(forget_on(&store, "", "b", NOW));
+        let done = block_on(forget_on(&store, "", "b", AHEAD));
         assert!(done.is_ok(), "{done:?}");
         assert!(!exists(&store));
         // A record of an app on the prefix still names it: kept.
@@ -2238,7 +2278,7 @@ mod tests {
             root.key(Family::Owners, "counter/bob").into(),
             other.encode(),
         );
-        let why = block_on(forget_on(&store, "", "b", NOW)).unwrap_err();
+        let why = block_on(forget_on(&store, "", "b", AHEAD)).unwrap_err();
         assert!(why.contains("1 ownership record"), "{why}");
         assert!(exists(&store));
         // Recent: its node may have released moments ago; kept.
@@ -2248,7 +2288,7 @@ mod tests {
             "nodes/b".into(),
             lease("released", NOW - 1_000).into_bytes(),
         );
-        assert!(block_on(forget_on(&store, "", "b", NOW)).is_err());
+        assert!(block_on(forget_on(&store, "", "b", 0)).is_err());
         assert!(exists(&store));
         // Fenced, or live: never.
         for state in ["fenced", "live"] {
@@ -2258,7 +2298,7 @@ mod tests {
                 "nodes/b".into(),
                 lease(state, NOW - 600_000).into_bytes(),
             );
-            let why = block_on(forget_on(&store, "", "b", NOW)).unwrap_err();
+            let why = block_on(forget_on(&store, "", "b", AHEAD)).unwrap_err();
             assert!(why.contains("never deleted"), "{state}: {why}");
             assert!(exists(&store));
         }
@@ -2280,12 +2320,37 @@ mod tests {
                 words != "take"
             );
             for (age_ms, left) in [(1_001, "40 s"), (25_001, "16 s"), (41_000, "1 s")] {
-                let why = may_forget(&released(words, age_ms), NOW).unwrap_err();
+                let why = may_forget(&released(words, age_ms), NOW - age_ms, NOW).unwrap_err();
                 assert!(why.contains(&format!("again in {left}")), "{age_ms}: {why}");
             }
-            let gone = may_forget(&released(words, 41_001), NOW);
+            let gone = may_forget(&released(words, 41_001), NOW - 41_001, NOW);
             assert_eq!(gone, Ok(Forgettable::Released));
         }
+    }
+
+    /// How long ago a node stopped is told by the bucket: by the date it gave the
+    /// lease, against the date of an object written now. A lease that its node
+    /// dated an hour ago, on a clock that was behind, or that the operator's
+    /// machine takes for old, on a clock that is ahead, is kept for its 41 s.
+    #[test]
+    fn a_released_lease_is_dated_by_the_bucket() {
+        let released = |at: u64| {
+            let head = format!("wasmkeep-node 3\nreleased beef\n{at}\nb\nhttp://b\n0.19.0\n");
+            format!("{head}acme/shop\n\n\nserving\n\ntake\n").into_bytes()
+        };
+        let hour = 3_600_000;
+        let why = may_forget(&released(NOW - 900_000), NOW - 1_000, NOW).unwrap_err();
+        assert!(why.contains("again in 41 s"), "{why}");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let put = |body: Vec<u8>| block_on(store.put(&"nodes/b".into(), body.into())).unwrap();
+        put(released(now_ms() - hour));
+        let why = block_on(forget_on(&store, "", "b", 0)).unwrap_err();
+        assert!(why.contains("stopped less than 41 s ago"), "{why}");
+        assert!(block_on(store.head(&"nodes/b".into())).is_ok());
+        // And one that its node dated an hour ahead goes once the bucket says so.
+        put(released(now_ms() + hour));
+        let done = block_on(forget_on(&store, "", "b", 42_000)).unwrap();
+        assert!(done.starts_with("Removed"), "{done}");
     }
 
     /// ADR 0043, section 5: `cluster status` is read-only, so beside a
@@ -2369,11 +2434,11 @@ mod tests {
             let exists = || block_on(store.head(&StorePath::from("nodes/b"))).is_ok();
             // A recent release is left alone.
             put("nodes/b", released(NOW - 1_000));
-            assert!(block_on(forget_on(&store, "", "b", NOW)).is_err());
+            assert!(block_on(forget_on(&store, "", "b", 0)).is_err());
             assert!(exists());
             put("nodes/b", released(NOW - 600_000));
             assert_eq!(
-                block_on(forget_on(&store, "", "b", NOW)).as_deref(),
+                block_on(forget_on(&store, "", "b", AHEAD)).as_deref(),
                 Ok("Removed b's released node lease.")
             );
             assert!(!exists());
@@ -2421,11 +2486,11 @@ mod tests {
             )),
             Ok(OperatorFence::Forgotten)
         );
-        let done = block_on(forget_on(&store, "", "b", NOW)).unwrap();
+        let done = block_on(forget_on(&store, "", "b", AHEAD)).unwrap();
         assert!(done.contains("an earlier `cluster forget`"), "{done}");
         assert!(block_on(store.head(&StorePath::from("nodes/b"))).is_err());
         // Nothing left: nothing to forget.
-        let done = block_on(forget_on(&store, "", "b", NOW)).unwrap();
+        let done = block_on(forget_on(&store, "", "b", AHEAD)).unwrap();
         assert!(done.contains("nothing to forget"), "{done}");
     }
 

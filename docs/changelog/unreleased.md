@@ -94,6 +94,37 @@
   likewise delete the set before the current one, or one above it, too early. Each of these
   commands now writes and removes one small object under `probe/clock/`.
 
+- **Commands tell which nodes are live by the bucket's clock,** and no more by the clock of the
+  machine they run on. With that clock 10 s ahead, every node passed for stopped, and the checks
+  that ask something of each live node passed with nobody asked: `state seal` encrypted an app
+  beside a node without a secrets key, which then refused it; `cluster upgrade finalize` raised a
+  floor beside an older node; `app format --enable`, a minute ahead, switched the format while
+  nodes ran. With the clock behind, nodes that had stopped passed for live. This holds for
+  `deploy`, `app delete`, `state`, `secrets`, `app format --enable`, `cluster upgrade finalize`,
+  `cluster drain`, `actor move`, `actor restore` and `map`. Each writes and removes one small
+  object under `probe/clock/` and takes its date; if the bucket gives none, the command stops and
+  says so. `cluster status`, `diagnose` and the other commands that only read still go by the
+  machine's clock, and so does `backup restore` where it asks which nodes are live (its waits
+  already count by the bucket's dates). A node goes by its own.
+
+- `wasmkeep cluster forget` tells how long ago a node stopped by the date the bucket gave its
+  lease, against the bucket's clock. On a machine 41 s ahead it removed the lease of a node right
+  after its stop, and a `backup restore` of the whole app begun then did not wait for what that
+  node had still sent. An object under `nodes/` that cannot be read is now removed as a released
+  lease is, by a mark written on the version that was read: a node that started under that id
+  meanwhile keeps its lease.
+
+- `wasmkeep app delete` says when its two late listings are due by the bucket's clock.
+
+- **`wasmkeep app delete` beside `wasmkeep deploy --recreate`.** A delete that had read the
+  tombstone, and then stood still or was overtaken by a second delete and a `--recreate`, went on
+  to delete the objects of the new app and its `recreated` marker. Now each round of deletes
+  begins with a write of the app's change marker and a new look at the tombstone, and sends
+  nothing later than 20 s after, counted on a clock that goes on while the machine sleeps, by a
+  client that sends no request twice. `--recreate` waits 41 s after that marker, as after the
+  tombstone, and looks at it once more before it takes the tombstone away. `recreated` is left
+  alone by a delete. A `--recreate` of 0.25 or earlier does not wait for the marker.
+
 - `wasmkeep state seal --rewrite-current` without `--oldest` wrote the line when a live node
   remembered the number, though its help says that it only shows. It writes nothing now, and
   names the number to pass.

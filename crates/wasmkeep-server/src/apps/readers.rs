@@ -15,8 +15,13 @@ use crate::actor::FRONT_CLASS as FRONT;
 /// every live node announces a word ([`Readers::without`]) and whether a
 /// format may be written now ([`Readers::gate`]).
 ///
-/// Live as `cluster status` counts it: the default horizon, on this
-/// machine's clock.
+/// Live by the default horizon, as `cluster status` counts it, but on the
+/// bucket's clock ([`Readers::read`]): a command on a machine whose clock is
+/// ahead would take every node for stopped and pass each of these checks
+/// with nobody asked, and one whose clock is behind would wait for nodes
+/// that stopped. Only a node, which asks nothing of the others here, and a
+/// command that only shows go by their own clock
+/// ([`Readers::read_on_own_clock`]).
 #[derive(Debug, Clone)]
 pub struct Readers {
     /// `tenant/app`.
@@ -30,28 +35,57 @@ pub struct Readers {
 
 impl Readers {
     /// Reads `tenant/app`'s floor and the live heartbeats under the
-    /// bucket key `prefix`.
+    /// bucket key `prefix`, live by the bucket's clock: it writes and
+    /// removes one object under `probe/clock/`.
     ///
     /// # Errors
-    /// The bucket did not answer.
+    /// The bucket did not answer, or gave no date: then nothing says which
+    /// nodes are live, and this does not go by the machine's clock instead.
     pub async fn read(
         store: Arc<dyn ObjectStore>,
         prefix: &str,
         tenant: &str,
         app: &str,
     ) -> Result<Self, DeployError> {
-        use wasmkeep_cluster::lease::Bucket as _;
         let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix.to_owned());
+        let now = bucket_clock_ms(&keys).await?;
+        Self::read_at(&keys, tenant, app, now).await
+    }
+
+    /// [`Self::read`] by this machine's clock, and without a write: for a
+    /// node, whose clock is the one its heartbeats are dated by, and for a
+    /// command that shows what it finds and changes nothing.
+    ///
+    /// # Errors
+    /// The bucket did not answer.
+    pub async fn read_on_own_clock(
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        tenant: &str,
+        app: &str,
+    ) -> Result<Self, DeployError> {
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix.to_owned());
+        let now = u64::try_from(crate::alarm::now_ms_i64()).unwrap_or(0);
+        Self::read_at(&keys, tenant, app, now).await
+    }
+
+    async fn read_at(
+        keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+        tenant: &str,
+        app: &str,
+        now: u64,
+    ) -> Result<Self, DeployError> {
+        use wasmkeep_cluster::lease::Bucket as _;
         let record = keys
             .get(&floor::relative_key(tenant, app))
             .await
             .map_err(bucket)?;
         let floor = floor::decode(record.as_ref().map(|(body, _)| body.as_slice()));
-        let nodes = live_on(&keys).await?;
+        let nodes = live_on(keys, now).await?;
         // An unreadable floor is the writer's refusal.
         let (floor, too_old) = match floor {
             Ok(found) => {
-                let age = upgrade::too_old(&keys, tenant, app, found).await;
+                let age = upgrade::too_old(keys, tenant, app, found).await;
                 let age = age.map_err(bucket)?;
                 (Ok(age.floor), age.too_old)
             }
@@ -224,8 +258,41 @@ impl AppRef {
     }
 }
 
-/// Now, and how long a heartbeat is live, as `cluster status` counts it.
-fn now_and_horizon() -> (u64, u64) {
+/// "Now" by the bucket's clock ([`ObjectStoreBucket::clock_ms`]), for a
+/// command: what it holds the nodes' heartbeats against.
+///
+/// # Errors
+/// The bucket did not answer, or gave no date: a caller refuses, and does
+/// not go by the machine's clock instead.
+///
+/// [`ObjectStoreBucket::clock_ms`]: wasmkeep_cluster::object_store::ObjectStoreBucket::clock_ms
+pub async fn bucket_clock_ms(
+    keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+) -> Result<u64, DeployError> {
+    use wasmkeep_cluster::object_store::ClockError;
+    match keys.clock_ms().await {
+        Ok(now) => Ok(now),
+        Err(ClockError::Bucket(e)) => Err(super::provider(e)),
+        Err(e @ ClockError::NoDate) => Err(DeployError::Refused(e.to_string())),
+    }
+}
+
+/// Now by the bucket's clock, and how long a heartbeat is live, as
+/// `cluster status` counts it.
+async fn now_and_horizon(
+    keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+) -> Result<(u64, u64), DeployError> {
+    let horizon = crate::heartbeat_horizon_ms(
+        crate::DEFAULT_HEARTBEAT,
+        &crate::LeaseConfig::default_safe(),
+    );
+    Ok((bucket_clock_ms(keys).await?, horizon))
+}
+
+/// [`now_and_horizon`] by this machine's clock: for `backup restore`, which
+/// counts its own waits by the bucket's dates, and whose steps are each
+/// compared with the whole bucket, so that it writes no probe yet.
+fn own_now_and_horizon() -> (u64, u64) {
     let horizon = crate::heartbeat_horizon_ms(
         crate::DEFAULT_HEARTBEAT,
         &crate::LeaseConfig::default_safe(),
@@ -236,15 +303,15 @@ fn now_and_horizon() -> (u64, u64) {
     )
 }
 
-/// The live heartbeats under `keys`' prefix.
+/// The heartbeats under `keys`' prefix that are live at `now`.
 async fn live_on(
     keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+    now: u64,
 ) -> Result<Vec<NodeInfo>, DeployError> {
     let horizon = crate::heartbeat_horizon_ms(
         crate::DEFAULT_HEARTBEAT,
         &crate::LeaseConfig::default_safe(),
     );
-    let now = u64::try_from(crate::alarm::now_ms_i64()).unwrap_or(0);
     let nodes = wasmkeep_cluster::membership::all_heartbeats(keys)
         .await
         .map_err(bucket)?;
@@ -287,11 +354,7 @@ impl AppRef {
             self.prefix.clone(),
         );
         let this = self.this_minor().map_err(DeployError::Refused)?;
-        let horizon = crate::heartbeat_horizon_ms(
-            crate::DEFAULT_HEARTBEAT,
-            &crate::LeaseConfig::default_safe(),
-        );
-        let now = u64::try_from(crate::alarm::now_ms_i64()).unwrap_or(0);
+        let (now, horizon) = now_and_horizon(&keys).await?;
         let born = upgrade::born_finalized(
             &keys,
             &self.tenant,
@@ -322,6 +385,7 @@ impl AppRef {
     /// Refuses an app that this version does not take over
     /// ([`upgrade::too_old`]): what a server without a cluster asks before it
     /// touches its files of the app. A node of a cluster asks as it starts.
+    /// It asks nothing of the live nodes, and writes nothing.
     ///
     /// # Errors
     /// Why, or the bucket did not answer.
@@ -332,12 +396,13 @@ impl AppRef {
         }
     }
 
-    /// The app's floor and live nodes ([`Readers`]): what a deploy, a
-    /// delete and every other writer ask before they write.
+    /// The app's floor and live nodes ([`Readers`]), live by the bucket's
+    /// clock: what a deploy, a delete and every other writer ask before
+    /// they write.
     ///
     /// # Errors
-    /// The bucket did not answer.
-    pub async fn readers(&self) -> Result<Readers, DeployError> {
+    /// The bucket did not answer, or gave no date.
+    pub(super) async fn readers_now(&self) -> Result<Readers, DeployError> {
         Readers::read(
             Arc::clone(&self.store),
             &self.prefix,
@@ -347,6 +412,17 @@ impl AppRef {
         .await
     }
 
+    /// The app's floor and live nodes, live by this machine's clock
+    /// ([`Readers::read_on_own_clock`]), and without a write: what `backup
+    /// restore` asks (see `own_now_and_horizon`).
+    ///
+    /// # Errors
+    /// The bucket did not answer.
+    pub async fn readers(&self) -> Result<Readers, DeployError> {
+        let store = Arc::clone(&self.store);
+        Readers::read_on_own_clock(store, &self.prefix, &self.tenant, &self.app).await
+    }
+
     /// Refuses a command that writes to the app without a manifest to
     /// judge, outside its state ([`Readers::settings_writer`]): `assets
     /// collect`.
@@ -354,7 +430,7 @@ impl AppRef {
     /// # Errors
     /// Why this version may not write, or the bucket did not answer.
     pub async fn check_writer(&self) -> Result<(), DeployError> {
-        let readers = self.readers().await?;
+        let readers = self.readers_now().await?;
         self.this_minor()
             .and_then(|this| readers.settings_writer(this))
             .map_err(|why| DeployError::Refused(format!("{}: {why}", self.name())))
@@ -372,7 +448,7 @@ impl AppRef {
     pub(super) async fn check_readers(&self, manifest: &Manifest) -> Result<(), DeployError> {
         let refused = |why: String| DeployError::Refused(format!("{}: {why}", self.name()));
         let this = self.this_minor().map_err(refused)?;
-        let readers = self.readers().await?;
+        let readers = self.readers_now().await?;
         if let Some(why) = &readers.too_old {
             return Err(refused(why.clone()));
         }
@@ -389,7 +465,7 @@ impl AppRef {
     ) -> Result<(), DeployError> {
         let refused = |why: String| DeployError::Refused(format!("{}: {why}", self.name()));
         let lowest = upgrade::lowest_floor().map_err(refused)?;
-        let mut readers = self.readers().await?;
+        let mut readers = self.readers_now().await?;
         if let Ok(found) = &mut readers.floor {
             *found = Some(floor::in_force(*found).max(lowest));
             readers.too_old = None;
@@ -559,7 +635,7 @@ impl AppRef {
         };
         let readers = match raise {
             Some(floor) => {
-                let (now, horizon) = now_and_horizon();
+                let (now, horizon) = own_now_and_horizon();
                 let older = upgrade::older_nodes(&keys, &app, floor, "", now, horizon)
                     .await
                     .map_err(bucket)?;
@@ -625,7 +701,7 @@ impl AppRef {
         if floor <= floor::ABSENT {
             return Ok(());
         }
-        let (now, horizon) = now_and_horizon();
+        let (now, horizon) = own_now_and_horizon();
         let older = upgrade::older_nodes(&keys, &app, floor, "", now, horizon)
             .await
             .map_err(bucket)?;
@@ -685,7 +761,7 @@ impl AppRef {
                 .map(|(c, _)| c.as_str()),
         );
         if !wasi3.is_empty() {
-            let readers = self.readers().await?;
+            let readers = self.readers_now().await?;
             let without = readers.without(&["wasi3"]).join(", ");
             if !without.is_empty() {
                 let what = if wasi3 == [FRONT] {
@@ -711,7 +787,7 @@ impl AppRef {
 
 /// The live nodes of `tenant/app` under the bucket key `prefix`, live as
 /// `cluster status` counts them (the default horizon, this machine's
-/// clock).
+/// clock): for `backup restore`, see [`own_now_and_horizon`].
 ///
 /// # Errors
 /// The bucket did not answer.
@@ -723,9 +799,129 @@ pub async fn live_nodes(
 ) -> Result<Vec<NodeInfo>, DeployError> {
     let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix.to_owned());
     let served = format!("{tenant}/{app}");
-    Ok(live_on(&keys)
+    let (now, _) = own_now_and_horizon();
+    Ok(live_on(&keys, now)
         .await?
         .into_iter()
         .filter(|n| n.app == served)
         .collect())
+}
+
+/// [`live_nodes`] by the bucket's clock, as [`Readers::read`]: for `app delete`.
+///
+/// # Errors
+/// The bucket did not answer, or gave no date.
+pub(super) async fn live_nodes_now(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    tenant: &str,
+    app: &str,
+) -> Result<Vec<NodeInfo>, DeployError> {
+    let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix.to_owned());
+    let served = format!("{tenant}/{app}");
+    let now = bucket_clock_ms(&keys).await?;
+    Ok(live_on(&keys, now)
+        .await?
+        .into_iter()
+        .filter(|n| n.app == served)
+        .collect())
+}
+
+/// A bucket whose clock is not this machine's, for tests.
+#[cfg(test)]
+pub(crate) mod skewed {
+    use std::sync::Arc;
+
+    use futures_util::StreamExt as _;
+    use futures_util::stream::BoxStream;
+    use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    };
+
+    /// Every date this bucket gives is `by` away from the machine's clock:
+    /// behind it (the machine's clock is ahead) or ahead of it.
+    #[derive(Debug)]
+    pub(crate) struct Skewed {
+        pub(crate) inner: Arc<dyn ObjectStore>,
+        /// Its clock is ahead of the machine's, not behind it.
+        ahead: bool,
+        by: std::time::Duration,
+    }
+
+    impl Skewed {
+        /// A bucket in memory whose clock is `ms` behind this machine's.
+        pub(crate) fn behind(ms: u64) -> Arc<dyn ObjectStore> {
+            Self::by(false, ms)
+        }
+
+        /// A bucket in memory whose clock is `ms` ahead of this machine's.
+        pub(crate) fn ahead(ms: u64) -> Arc<dyn ObjectStore> {
+            Self::by(true, ms)
+        }
+
+        fn by(ahead: bool, ms: u64) -> Arc<dyn ObjectStore> {
+            Arc::new(Self {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                ahead,
+                by: std::time::Duration::from_millis(ms),
+            })
+        }
+
+        fn dated(&self) -> impl Fn(ObjectMeta) -> ObjectMeta + Send + 'static {
+            let (ahead, by) = (self.ahead, self.by);
+            move |mut meta| {
+                if ahead {
+                    meta.last_modified += by;
+                } else {
+                    meta.last_modified -= by;
+                }
+                meta
+            }
+        }
+    }
+
+    impl std::fmt::Display for Skewed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("skewed")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Skewed {
+        async fn put_opts(&self, l: &Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> Result<GetResult> {
+            let mut got = self.inner.get_opts(l, o).await?;
+            got.meta = self.dated()(got.meta);
+            Ok(got)
+        }
+        fn delete_stream(
+            &self,
+            l: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(l)
+        }
+        fn list(&self, p: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            let dated = self.dated();
+            self.inner.list(p).map(move |meta| meta.map(&dated)).boxed()
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> Result<ListResult> {
+            let mut listed = self.inner.list_with_delimiter(p).await?;
+            listed.objects = listed.objects.into_iter().map(self.dated()).collect();
+            Ok(listed)
+        }
+        async fn copy_opts(&self, a: &Path, b: &Path, o: CopyOptions) -> Result<()> {
+            self.inner.copy_opts(a, b, o).await
+        }
+    }
 }

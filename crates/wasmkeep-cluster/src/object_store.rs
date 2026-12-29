@@ -10,6 +10,23 @@ use crate::control::Keys;
 use crate::lease::{Bucket, BucketError, Version};
 use crate::membership::Directory;
 
+/// Why [`ObjectStoreBucket::clock_ms`] has no time to give.
+#[derive(Debug, thiserror::Error)]
+pub enum ClockError {
+    /// The probe was not written, or not read. The provider's text may hold
+    /// a signed URL or a response body: a caller that shows it keeps the
+    /// category only.
+    #[error("the bucket's clock was not read: the probe under probe/clock/ failed")]
+    Bucket(object_store::Error),
+    /// The bucket dates the probe at or before 1970.
+    #[error(
+        "the bucket gave no usable date for an object just written under probe/clock/. The \
+         command tells by the bucket's clock which nodes are live and how old an object is, \
+         and does not go by this machine's clock instead"
+    )]
+    NoDate,
+}
+
 /// A bucket (optionally under a key prefix) for leases and heartbeats.
 #[derive(Debug, Clone)]
 pub struct ObjectStoreBucket {
@@ -113,6 +130,41 @@ impl ObjectStoreBucket {
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(BucketError::Unavailable(e.to_string())),
         }
+    }
+
+    /// "Now" by the bucket's own clock (ms since the epoch), or a moment
+    /// before: the stamp of a probe object this writes under `probe/clock/`
+    /// and removes. What a command holds the nodes' heartbeats and the age
+    /// of objects against, in place of the clock of the machine it runs on:
+    /// one that is ahead takes every node for stopped, and one that is
+    /// behind takes a stopped node for live.
+    ///
+    /// # Errors
+    /// The bucket did not take the probe, or gave no date for it. A caller
+    /// refuses then: it does not go by its own clock instead.
+    pub async fn clock_ms(&self) -> Result<u64, ClockError> {
+        let probe = self.path(&format!(
+            "probe/clock/{}",
+            crate::control::new_request_id()
+        ));
+        let body = PutPayload::from_static(b"wasmkeep clock probe\n");
+        // Create-only, as every write of a command: its name is new.
+        let create = PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
+        self.store
+            .put_opts(&probe, body, create)
+            .await
+            .map_err(ClockError::Bucket)?;
+        let read = self.store.head(&probe).await;
+        // Best effort: a probe left behind is outside every app.
+        let _ = self.store.delete(&probe).await;
+        let stamp = read.map_err(ClockError::Bucket)?.last_modified;
+        u64::try_from(stamp.timestamp_millis())
+            .ok()
+            .filter(|ms| *ms > 0)
+            .ok_or(ClockError::NoDate)
     }
 
     /// The body at `key` and when it was last written, by the bucket's own
