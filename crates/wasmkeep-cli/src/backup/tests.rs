@@ -3323,8 +3323,7 @@ async fn restore_abort_checks_live_nodes_after_quiet_and_excludes_competing_rest
             .await
             .unwrap_err();
         assert!(err.to_string().contains("locked"), "{err}");
-        // Only the test's clock moves in the wait: as the node will have renewed it by then.
-        let stamp = now_ms().unwrap() + late.as_millis();
+        let stamp = now_ms().unwrap();
         put(
             &target,
             "nodes/live",
