@@ -17,6 +17,8 @@ pub(crate) struct App {
     pub(crate) app_ref: AppRef,
     pub(crate) opener: Arc<wasmkeep_server::history::Opener>,
     pub(crate) asker: wasmkeep_server::asks::Asker,
+    /// What its nodes' heartbeats are held against.
+    pub(crate) clock: crate::status::BucketClock,
 }
 impl App {
     pub(crate) async fn open(
@@ -36,13 +38,16 @@ impl App {
             .and_then(|this| readers.writer(this))
             .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}. Nothing was asked"))?;
         let root = StateRoot::new(&prefix, tenant, app);
+        let keys = ObjectStoreBucket::new(Arc::clone(&store), prefix.clone());
+        let clock = crate::status::BucketClock::read(&keys).await?;
         let secrets = secrets.load()?;
         let asker = wasmkeep_server::asks::Asker::new(&store, &root, secrets.clone());
         let opener = wasmkeep_cli::history_opener(&store, &root, secrets).await?;
         Ok(Self {
             named: format!("{tenant}/{app}"),
             url: bucket.to_owned(),
-            keys: ObjectStoreBucket::new(Arc::clone(&store), prefix.clone()),
+            keys,
+            clock,
             app_ref: AppRef::new(Arc::clone(&store), &prefix, tenant, app),
             store,
             root,

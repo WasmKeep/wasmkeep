@@ -110,6 +110,18 @@
   had encrypted files and no actors, so its files could not be opened. No backup is made now.
   Give the credentials that read `formats/<tenant>/<app>/state-keys/`.
 
+- **`wasmkeep app delete` could delete objects of an app that was created again meanwhile,** if it stood still, as on a
+  laptop that sleeps, or ran beside a second `app delete` and a `deploy --recreate`. It now deletes in rounds of 20 s at
+  most, each after a new look at the app, and `--recreate` waits until 41 s after the last round began. A `--recreate` of 0.25 or
+  older does not wait: do not run one beside an `app delete`.
+
+- **Commands tell which nodes run by the bucket's clock,** and no more by the clock of the machine they run on. With
+  that clock 10 s ahead, every node passed for stopped, so the checks that ask something of each node asked nobody:
+  `state seal` could encrypt an app beside a node without a secrets key, and `cluster upgrade finalize` could raise a
+  floor beside an older node. With `app format --enable` it took a minute. This holds for the commands that write; each
+  writes and removes one small object under `probe/clock/`, and stops if the bucket gives no date. `cluster status`,
+  `diagnose` and `backup restore`, where it asks which nodes run, still go by the machine's clock, so keep that one right.
+
 - **`wasmkeep secrets set`, `unset`, `reset` and `rotate-key` tell the age of what they delete by
   the bucket's clock,** and no more by the clock of the machine they run on. With a clock an hour
   ahead, the tidy-up at the end of one command could delete the set that a second command had just
@@ -338,3 +350,12 @@
 
 - `wasmkeep state seal` and `state give-up-sealing` could wait without end while they put the mark of an encrypted app back.
   Each try has a limit now, and the message says how to look and what to run (#1142).
+
+- `wasmkeep cluster forget` tells how long ago a node stopped by the bucket's dates. On a machine 41 s ahead it removed
+  the lease of a node right after its stop, so a `backup restore` begun then did not wait for what that node had still
+  sent. An object under `nodes/` that cannot be read is removed only in the version that was read.
+
+- `wasmkeep app delete` says by the bucket's clock when its two late listings are due.
+
+- `wasmkeep state seal --rewrite-current` without `--oldest` wrote the line with the number that a live node
+  remembered, though its help says that it only shows. It names that number now, and writes nothing.

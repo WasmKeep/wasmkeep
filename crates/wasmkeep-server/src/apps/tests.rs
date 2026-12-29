@@ -2072,3 +2072,87 @@ async fn startup_rejects_a_job_continuity_ahead_of_its_selected_current() {
     let error = app.scheduler_startup_for_test(current).await.unwrap_err();
     assert!(error.to_string().contains("exceeds deploy 1"), "{error}");
 }
+
+/// When the late listings of `app delete` are due is told by the bucket's
+/// clock. On a machine 26 hours ahead the command said that both had run,
+/// a minute after the tombstone.
+#[tokio::test]
+async fn the_late_listings_of_a_delete_are_due_by_the_buckets_clock() {
+    use object_store::ObjectStoreExt as _;
+    let store = skewed::Skewed::behind(26 * 3_600_000);
+    let app = AppRef::new(Arc::clone(&store), "", "acme", "shop");
+    let body = PutPayload::from_static(b"wasmkeep-app-deleted 1\nby ops\nat 5\nid 0a1b\n");
+    store.put(&app.path(TOMBSTONE), body).await.unwrap();
+    let said = delete::late_listings(&store, &app, "acme/shop", "0a1b").await;
+    assert!(said.contains("in 60 min and again in 1500 min"), "{said}");
+}
+
+/// A round of an app's deletes sends none later than 20 s after it began, on
+/// a clock that counts the time the machine slept: a command that stood
+/// still after its look at the tombstone deletes nothing of an app that was
+/// created again meanwhile. Each round begins with the change marker, which
+/// `--recreate` waits out.
+#[tokio::test]
+async fn a_delete_that_stood_still_sends_nothing_after_its_round() {
+    use object_store::ObjectStoreExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "acme", "shop");
+    let tombstone = "wasmkeep-app-deleted 1\nby ops\nat 5\nid 0a1b\n";
+    let put = async |key: &str, body: &str| {
+        let body = PutPayload::from(body.as_bytes().to_vec());
+        store.put(&StorePath::from(key), body).await.unwrap();
+    };
+    put("apps/acme/shop/deleted", tombstone).await;
+    put("apps/acme/shop/current", "x").await;
+    put("state/acme/shop/owners/c/n", "x").await;
+    let keys = app.app_keys().await.unwrap();
+    assert_eq!(keys.len(), 2);
+    let marker = app.marker_seen().await.unwrap();
+    assert!(marker.is_none());
+
+    // Each look at the clock is 21 s after the one before.
+    let looks = AtomicU64::new(0);
+    let stood_still = || looks.fetch_add(1, Ordering::SeqCst) * 21_000;
+    let once = store.as_ref();
+    let done = delete::delete_listed(&app, once, &keys, tombstone, Duration::ZERO, &stood_still);
+    let refused = done.await.unwrap_err().to_string();
+    assert!(refused.contains("what is left stays"), "{refused}");
+    assert_eq!(app.app_keys().await.unwrap(), keys);
+    assert!(app.marker_seen().await.unwrap().is_some());
+
+    // In time, all of them go; and not once the tombstone is another.
+    let steady = || 1_000;
+    let other = delete::delete_listed(&app, once, &keys, "another", Duration::ZERO, &steady);
+    let refused = other.await.unwrap_err().to_string();
+    assert!(refused.contains("incarnation changed"), "{refused}");
+    assert_eq!(app.app_keys().await.unwrap(), keys);
+    delete::delete_listed(&app, once, &keys, tombstone, Duration::ZERO, &steady)
+        .await
+        .unwrap();
+    assert!(app.app_keys().await.unwrap().is_empty());
+}
+
+/// "Now" for a command is the date the bucket gives an object written now,
+/// never the machine's; and without a usable one the command is refused.
+#[tokio::test]
+async fn a_commands_now_is_the_buckets() {
+    use futures_util::TryStreamExt as _;
+    use wasmkeep_cluster::object_store::ObjectStoreBucket;
+    let store = skewed::Skewed::behind(60_000);
+    let keys = ObjectStoreBucket::new(Arc::clone(&store), "p");
+    let now = bucket_clock_ms(&keys).await.unwrap();
+    let ahead = crate::alarm::now_ms() - now;
+    assert!((59_000..=61_000).contains(&ahead), "{ahead}");
+    let left: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+
+    // A bucket that dates what it is given before 1970.
+    let store = skewed::Skewed::behind(100 * 366 * 24 * 3_600_000);
+    let keys = ObjectStoreBucket::new(Arc::clone(&store), "p");
+    let refused = bucket_clock_ms(&keys).await.unwrap_err();
+    assert!(matches!(refused, DeployError::Refused(_)), "{refused:?}");
+    assert!(refused.to_string().contains("no usable date"), "{refused}");
+    let read = Readers::read(store, "p", "acme", "shop").await;
+    assert!(matches!(read, Err(DeployError::Refused(_))), "{read:?}");
+}
