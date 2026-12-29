@@ -7,8 +7,8 @@
 #                                                   in the checkout CI made
 #
 # code=false only for a pull request, or a merge queue entry, whose every
-# changed path is on the list below: documentation, benchmark result files,
-# the two release workflows and the CodeQL workflow with its configuration,
+# changed path is on the list below: documentation, benchmark result files
+# and the kill test's two pages, the two release workflows and the CodeQL workflow with its configuration,
 # which no code job reads. The "docs site" and "benchmark publication paths"
 # jobs check those and always run. A pull request's change is its merge
 # commit against the first parent; a merge queue entry's (`merge_group`,
@@ -84,6 +84,9 @@ classify() {
       README.md|ROADMAP.md|CHANGELOG.md|CONTRIBUTING.md|CLAUDE.md) continue ;;
       docs/*.md|docs/book.toml) continue ;;
       bench/results/*) continue ;;
+      # The pages of the kill test: only the job on publication paths reads them,
+      # and it always runs.
+      bench/kill/PLAN.md|bench/kill/README.md) continue ;;
       # The release workflows run on a tag or a published release only: no
       # job here executes them. ci.yml and the others stay code.
       .github/workflows/release.yml|.github/workflows/publish.yml) continue ;;
