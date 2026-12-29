@@ -69,6 +69,7 @@ pub(super) struct Plan<'a> {
     run: &'a str,
     holds: Holds,
     needed: BTreeSet<u64>,
+    file_keys: &'a BTreeMap<u64, String>,
     /// The target is not where the run was made.
     copy: bool,
     /// Where the run was made, and the target, as they are compared.
@@ -192,6 +193,7 @@ impl<'a> Plan<'a> {
         run: &'a str,
         places: [String; 2],
         actors: impl Iterator<Item = anyhow::Result<Value>>,
+        file_keys: &'a BTreeMap<u64, String>,
     ) -> anyhow::Result<Self> {
         let mut holds = Holds::default();
         for actor in actors {
@@ -213,7 +215,13 @@ impl<'a> Plan<'a> {
             target,
             held,
             run,
-            needed: holds.sealed.keys().copied().collect(),
+            needed: holds
+                .sealed
+                .keys()
+                .chain(file_keys.keys())
+                .copied()
+                .collect(),
+            file_keys,
             holds,
             copy: places[0] != places[1],
             places,
@@ -255,8 +263,25 @@ impl<'a> Plan<'a> {
             .target
             .keys
             .plan_adoption(&self.target.secrets, self.bring(held));
-        let planned = planned.await;
-        planned.map(Some).map_err(|e| self.refused(&e))
+        let adoption = planned.await.map_err(|e| self.refused(&e))?;
+        // History can be sealed again. Files keep their bytes. Adoption
+        // omits numbers below the history floor, even if a file needs one.
+        for (&number, rel) in self.file_keys {
+            let why =
+                || format!("file {rel} needs data key {number}. The target cannot keep that key");
+            ensure!(!adoption.other.contains(&number), "{}", why());
+            if number < adoption.after.oldest {
+                let target = self
+                    .target
+                    .keys
+                    .read(&self.target.secrets, number)
+                    .await
+                    .with_context(why)?;
+                let source = held.keys.read(&held.secrets, number).await?;
+                ensure!(target.id() == source.id(), "{}", why());
+            }
+        }
+        Ok(Some(adoption))
     }
 
     fn bring<'b>(&'b self, held: &'b Held) -> Bring<'b> {

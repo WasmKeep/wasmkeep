@@ -12,6 +12,7 @@ mod moved;
 mod parallel;
 mod s3;
 mod sealed;
+mod sealed_files;
 mod sealed_restore;
 mod sealed_run;
 mod state_keys;
@@ -4582,6 +4583,8 @@ async fn a_second_run_reads_no_unchanged_file_and_verify_needs_every_file() {
     let counting = Arc::new(CountBlobGets {
         inner: f.source.clone(),
         gets: Default::default(),
+        oversized: false,
+        listings: Default::default(),
         late_change: None,
     });
     let source: Store = counting.clone();
@@ -4786,6 +4789,8 @@ struct CountBlobGets {
     inner: Store,
     gets: std::sync::atomic::AtomicUsize,
     late_change: Option<(Store, String, Arc<std::sync::atomic::AtomicBool>)>,
+    oversized: bool,
+    listings: std::sync::atomic::AtomicUsize,
 }
 impl std::fmt::Display for CountBlobGets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4823,7 +4828,21 @@ impl ObjectStore for CountBlobGets {
         &self,
         prefix: Option<&Key>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if self.oversized {
+            return self
+                .inner
+                .list(prefix)
+                .map_ok(|mut meta| {
+                    if meta.location.as_ref().ends_with("/too-big") {
+                        meta.size = wasmkeep_server::blobs::MAX_FILE_CEILING + 1;
+                    }
+                    meta
+                })
+                .boxed();
+        }
         if prefix.is_some_and(|p| p.as_ref().contains("/blobs/"))
+            // The size check comes first. Change the file at the copy listing.
+            && self.listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
             && let Some((archive, copied, changed)) = self.late_change.clone()
         {
             let inner = self.inner.clone();
@@ -4906,6 +4925,8 @@ async fn file_changed_after_actor_copy_restores_newer_than_its_row() {
     let source: Store = Arc::new(CountBlobGets {
         inner: f.source.clone(),
         gets: Default::default(),
+        oversized: false,
+        listings: Default::default(),
         late_change: Some((
             f.dest.clone(),
             format!("data/{}", digest(&snapshot)),

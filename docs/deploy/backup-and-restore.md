@@ -203,8 +203,10 @@ permit later creates. The stopped-cluster copy and drill below remain available.
 ### Files and assets
 
 An app's [files](../files.md) and its [static assets](../static-assets.md)
-are in the archive too. After an app's actors, `backup create` lists
-the app's files once and copies each into the archive's content store,
+are in the archive too. Before it writes to the archive, `backup create`
+lists the current files of every selected app. It names any file over
+5 GiB and stops. After an app's actors, it lists the files again to pick
+up new files. The size limit still applies. It copies each file into the archive's content store,
 recording its namespace, key, size, digest and content type; with the
 deploys it copies each kept version's asset index and every content it
 names. A file unchanged since the last run (same key, size and ETag) is
@@ -236,19 +238,20 @@ the one there was made.
 Up to 0.17 `verify` never read a file: run it again on an archive you
 count on. Assets, whose content it always read, are not concerned.
 
-**A restore never writes a damaged file.** It compares each with its digest as
-it copies it. Into an empty root it is refused there, and nothing is lost.
+**Restore checks each file as it copies it.** It checks the digest and opens
+each chunk of a sealed file before it completes the write. Into an empty
+root a damaged file is refused there, and nothing is lost.
 **In place, it reads the files before it removes anything** (from 0.18.0): the
 state it replaces may be the only good copy left.
 
-- The files it will restore are read first, and a damaged or missing one is
-  refused, by its name, with nothing written or removed.
+- It reads the files it will restore first. It also opens each sealed file.
+  It names any damaged or missing file and stops before it writes or removes anything.
 - The undo run then takes no object of the archive at its name. A live file
   whose copy in the archive was not just read, or is damaged, is written there
   again, which also repairs it for the other runs that hold it.
 - The command says how many files and MiB it reads, and where it is every 10
-  seconds. `--skip-file-bodies` leaves this out: a damaged file is then found
-  only once the old state is gone.
+  seconds. With `--skip-file-bodies` it still reads headers to find the keys it
+  needs. It may only find a damaged chunk once the old state is gone.
 - What is left is an object of the backup damaged between this check and the
   copy. Nothing in WasmKeep writes over one with other bytes: only something
   else with a key to the archive could.
@@ -299,7 +302,7 @@ anew](../designing-for-hot-actors.md#when-some-clients-cannot-join-or-hear-nothi
 ### An app that is encrypted in the bucket
 
 From 0.22 an app's state can be [encrypted in the bucket](encrypting-an-app.md), and then it
-is in its backups too. Its [files](../files.md) are not. 0.19 to 0.21 make and verify backups of
+is in its backups too. 0.19 to 0.21 make and verify backups of
 such an app, and refuse to restore one. All of these commands take the app's secrets key, the
 file `serve --secrets-key` takes: `create` and `restore` replay each actor.
 
@@ -307,6 +310,8 @@ file `serve --secrets-key` takes: `create` and `restore` replay each actor.
 wasmkeep backup create --bucket s3://live/prod --app acme/shop \
   --to s3://archive/prod --to-env backup.env --secrets-key secrets.key
 wasmkeep backup verify --from s3://archive/prod --secrets-key secrets.key
+# Open the sealed files too.
+wasmkeep backup verify --from s3://archive/prod --deep --secrets-key secrets.key
 # Where the key is not at hand: the digests alone.
 wasmkeep backup verify --from s3://archive/prod --digests-only
 wasmkeep backup restore --from s3://archive/prod --app acme/shop \
@@ -323,10 +328,23 @@ before a change of the data key, or from before the app was encrypted, and a nod
 later still said what it had seen of the app before. A node remembers what others said for as
 long as it runs. Start that node again.
 
-**The app's files are not encrypted**
-([#967](https://github.com/WasmKeep/wasmkeep/issues/967)), in the bucket or in a
-backup, nor are its assets, names, sizes and times. `create` says so when the app
-has files.
+**Files keep their stored bytes.** Plain files stay plain. A sealed file
+stays sealed. File names, stored sizes, times and static assets remain visible.
+Encrypting state alone does not encrypt [files](../files.md).
+
+**`backup verify --deep`** checks every file digest and opens sealed files with
+the run's data keys. It checks the name and every chunk. It names a file that
+does not open. In an encrypted app, even an ordinary file that begins with
+`WKSEAL` and a zero must pass this check. Use `app files` to find these names.
+The report gives the number opened in `sealed_files_opened`. Use `--deep`
+without `--sample`, `--skip-file-bodies` or `--digests-only`.
+
+**Restore writes the same bytes under a new epoch.** It reads file headers
+to find the keys it needs, including keys used only by files. If the target
+cannot keep one of those keys, restore stops before replacing the app and
+names a file that needs it. This can happen if the target has a different
+key of the same number or cannot import an older key. Run `verify --deep`
+to check all the chunks before a restore.
 
 **Making and checking a run:**
 

@@ -53,6 +53,7 @@ use wasmkeep_cluster::replication::{
 };
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::{alarm_index, app_format, blob_sweep};
+use wasmkeep_server::file_inventory::file_epoch;
 use wasmkeep_server::history;
 use wasmkeep_server::sealed::{Form, SealedError};
 use wasmkeep_server::secrets::SecretsKey;
@@ -2823,23 +2824,6 @@ impl Run {
         report.notes.sort();
         Ok(())
     }
-}
-
-/// The epoch of a file's key under `blobs/`,
-/// `<epoch>/<class>/<name id>/<incarnation>/<key>` or
-/// `<epoch>/_front/main/0/<key>`; `None` for any other key.
-pub(crate) fn file_epoch(rel: &str) -> Option<&str> {
-    let mut parts = rel.splitn(5, '/');
-    let (epoch, class, id, incarnation, key) = (
-        parts.next()?,
-        parts.next()?,
-        parts.next()?,
-        parts.next()?,
-        parts.next()?,
-    );
-    let front = (class, id, incarnation) == ("_front", "main", "0");
-    let actor = blob_sweep::parse_key(&format!("{class}/{id}/{incarnation}")).is_some();
-    (blob_sweep::is_epoch(epoch) && (front || actor) && !key.is_empty()).then_some(epoch)
 }
 
 fn tally(report: &mut AppReport, actor: &Actor) {

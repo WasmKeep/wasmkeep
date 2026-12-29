@@ -35,9 +35,7 @@ use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_storage::ltx;
 use zeroize::Zeroizing;
 
-// Nothing writes a sealed file yet.
-#[cfg_attr(not(test), expect(dead_code))]
-pub(crate) mod file;
+pub mod file;
 
 /// The first associated-data field: the form's name in the gate table.
 const FORMAT: &str = "wasmkeep-sealed 1";
@@ -50,7 +48,7 @@ const SALT_INFO: &[u8] = b"wasmkeep-state salt 1";
 /// object's, which has the object's.
 const MAC_SALT: &[u8] = b"wasmkeep-state";
 /// The first seven bytes of every sealed form; the eighth is its number.
-const MAGIC: &[u8; 7] = b"WKSEAL\x00";
+pub(crate) const MAGIC: &[u8; 7] = b"WKSEAL\x00";
 /// The form this version writes and reads. It names the cipher and the key
 /// derivation: there is nothing to negotiate.
 const FORM: u8 = 1;
