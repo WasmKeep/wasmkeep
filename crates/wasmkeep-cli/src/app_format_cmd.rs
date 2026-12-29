@@ -50,19 +50,21 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
     let prefixed = wasmkeep_cluster::state_root::StateRoot::new(&prefix, tenant, app)
         .prefix()
         .to_owned();
-    let nodes = rt.block_on(wasmkeep_cluster::membership::all_heartbeats(
-        &wasmkeep_cluster::object_store::ObjectStoreBucket::new(
-            std::sync::Arc::clone(&store),
-            prefixed,
-        ),
-    ))?;
+    let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+        std::sync::Arc::clone(&store),
+        prefixed,
+    );
+    let nodes = rt.block_on(wasmkeep_cluster::membership::all_heartbeats(&keys))?;
     let horizon = wasmkeep_server::heartbeat_horizon_ms(
         wasmkeep_server::DEFAULT_HEARTBEAT,
         &wasmkeep_cluster::lease::LeaseConfig::default_safe(),
     );
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    // After the listing, and by the bucket's clock: this machine's, if it is
+    // ahead, would find no node live and the late writes over.
+    let now = rt
+        .block_on(crate::status::BucketClock::read(&keys))
+        .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?
+        .now_ms();
     let late = u64::try_from(wasmkeep_server::apps::LATE_WRITES.as_millis()).unwrap_or(u64::MAX);
     enable_check(&nodes, &format!("{tenant}/{app}"), now, horizon, late)
         .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?;

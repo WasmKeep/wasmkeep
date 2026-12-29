@@ -341,12 +341,6 @@ fn check_nodes(args: &MutationArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 /// A value from stdin, less exactly one trailing `\n` or `\r\n`.
 pub(crate) fn value_from(input: impl std::io::Read) -> anyhow::Result<String> {
     let bytes = read_input(input).map_err(|e| anyhow::anyhow!("the value: {e}"))?;
@@ -390,7 +384,7 @@ fn read_set(path: &Path, warn: impl FnOnce(&str)) -> anyhow::Result<SecretSet> {
 
 /// After a change: delete what no node needs, best effort.
 async fn tidy(store: &SecretStore) {
-    if let Err(e) = store.delete_old(now_ms(), secret_store::RETENTION).await {
+    if let Err(e) = store.delete_old(secret_store::RETENTION).await {
         eprintln!("warning: could not delete old sealed objects: {e}");
     }
 }
@@ -557,12 +551,15 @@ struct Finish<'a> {
 /// `rotate-key --finish`: retires every key but `keys.keep` in `app`, or in
 /// every app with secrets or data keys. An app refused or with objects left
 /// does not stop the others; the run fails at the end.
+///
+/// Ages are told by the bucket's clock, never by this machine's. `ahead_ms`
+/// is added to it: 0 outside tests.
 async fn finish(
     store: &Arc<dyn object_store::ObjectStore>,
     prefix: &str,
     app: Option<(String, String)>,
     keys: Finish<'_>,
-    now_ms: u64,
+    ahead_ms: u64,
 ) -> anyhow::Result<()> {
     let apps = visited(store, prefix, app.as_ref()).await?;
     let scope = app.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
@@ -579,7 +576,7 @@ async fn finish(
             prefix,
             one,
             keys,
-            now_ms,
+            ahead_ms,
             scope.map(|_| change.as_ref()),
         )
         .await
@@ -632,7 +629,7 @@ async fn finish_one(
     prefix: &str,
     one: &Visited,
     finish: Finish<'_>,
-    now_ms: u64,
+    ahead_ms: u64,
     change: Option<&Change>,
 ) -> anyhow::Result<()> {
     let Finish { keep: key, old, .. } = finish;
@@ -657,7 +654,7 @@ async fn finish_one(
     if let Some(change) = change {
         change.begin().await?;
     }
-    retire(store, prefix, one, finish, now_ms, keys).await
+    retire(store, prefix, one, finish, ahead_ms, keys).await
 }
 
 async fn retire(
@@ -670,13 +667,15 @@ async fn retire(
         old,
         ..
     }: Finish<'_>,
-    now_ms: u64,
+    ahead_ms: u64,
     keys: StateKeys,
 ) -> anyhow::Result<()> {
     let (tenant, app) = (&one.tenant, &one.app);
     let mut finished = true;
     if one.secrets || !one.data_keys {
-        let retired = SecretStore::new(Arc::clone(store), prefix, tenant, app)
+        let secrets = SecretStore::new(Arc::clone(store), prefix, tenant, app);
+        let now_ms = secrets.bucket_now().await?.saturating_add(ahead_ms);
+        let retired = secrets
             .retire_other_keys(
                 key,
                 now_ms,
@@ -989,7 +988,7 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
                 file: &args.new_key,
                 old: &old,
             };
-            runtime()?.block_on(finish(&store, &prefix, app, keys, now_ms()))
+            runtime()?.block_on(finish(&store, &prefix, app, keys, 0))
         }
         SecretsCommand::RotateKey(args) => {
             nodes_have_new_key(args.nodes_have_new_key, "rotate-key")?;

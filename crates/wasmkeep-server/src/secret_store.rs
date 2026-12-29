@@ -425,7 +425,34 @@ impl SecretStore {
     /// successor's write) or was written above `current` (by a command that
     /// may still be running) less than `retention` ago. Returns how many
     /// were deleted.
-    pub async fn delete_old(
+    ///
+    /// Ages are told by the bucket's clock ([`Self::bucket_now`]), never by
+    /// the caller's: one that runs ahead would delete what a command beside
+    /// it has just written and not yet made current.
+    pub async fn delete_old(&self, retention: Duration) -> Result<usize, SecretStoreError> {
+        let now_ms = self.bucket_now().await?;
+        self.delete_old_at(now_ms, retention).await
+    }
+
+    /// A lower bound of the bucket's clock now, in ms: the stamp of a probe
+    /// object this writes (outside every app, removed after). A stamp is
+    /// never later than its write, so nothing reads as older than it is.
+    ///
+    /// # Errors
+    /// The bucket did not take the probe, or gave no date for it: nothing
+    /// is deleted then, by no other clock either.
+    pub async fn bucket_now(&self) -> Result<u64, SecretStoreError> {
+        use wasmkeep_cluster::object_store::{ClockError, ObjectStoreBucket};
+        let keys = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
+        match keys.clock_ms().await {
+            Ok(now) => Ok(now),
+            Err(ClockError::Bucket(e)) => Err(bucket(e)),
+            Err(e @ ClockError::NoDate) => Err(SecretStoreError::Bucket(e.to_string())),
+        }
+    }
+
+    /// [`Self::delete_old`] at `now_ms` of the bucket's clock.
+    async fn delete_old_at(
         &self,
         now_ms: u64,
         retention: Duration,
@@ -479,6 +506,9 @@ impl SecretStore {
     /// Everything else of another key's, and every object that cannot be
     /// parsed or is too large to be one, is left and counted. Without
     /// `current`, nothing is deleted.
+    ///
+    /// `now_ms` is the bucket's clock ([`Self::bucket_now`]), not the
+    /// caller's: the objects' ages are held against it.
     pub async fn retire_other_keys(
         &self,
         key: &SecretsKey,

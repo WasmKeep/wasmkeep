@@ -797,3 +797,46 @@ refused when 0.19 comes back.
 
 **Tests:** `tests/cluster/data_home.rs` for both sides; with the binary and a bucket,
 `a_bucket_takes_no_data_that_a_project_left` in `crates/wasmkeep-cli/tests/serve_project.rs`.
+
+## Amendment of 2026-12-29: an app delete beside a recreate, and whose clock
+
+`app delete` reads the tombstone, lists the app's keys and deletes them, and a delete takes no
+condition. Between the look and the last delete, the app could be created again: by a
+`deploy --recreate` at the same moment, or, if the command stood still (a laptop that sleeps),
+after a second `app delete` had finished the work. The first command then deleted objects of
+the new app, and its `recreated` marker.
+
+- **A round of deletes.** The command lists as before. Then, for what it listed, in rounds: it
+  writes the app's change marker anew, waits a moment, reads the tombstone, which must be the
+  one it began with, and sends deletes for at most 20 s from before the marker's write. The 20 s
+  are counted on a clock that goes on while the machine sleeps, asked right before each request;
+  the requests go through a client that sends none twice, and one without an answer by then is
+  given up. Three rounds in a row without one delete answered end the command.
+- **`--recreate` waits for the marker.** It is ready 41 s after the latest of the tombstone,
+  the app's stored heartbeats and now the change marker, by the bucket's clock, and it reads the
+  marker once more right before its one delete of the tombstone: moved, it stops, and the app is
+  still deleted. So a round that began before that last look is over before the tombstone goes,
+  and one that begins after it finds the tombstone gone.
+- **`recreated` stays.** A delete leaves it, as the tombstone and the change marker; the next
+  `--recreate` writes over it. An app that holds nothing else counts as empty.
+
+**What is left.** A command that stands still between its look at the clock and the one
+request after it, or a `--recreate` that does between its last look at the marker and its
+delete, for longer than the moment the other waits. A request that reaches the bucket long
+after it was sent. And a `--recreate` of 0.25 or earlier, which does not wait for the marker:
+beside it only the 20 s hold. Closing these needs deletes that take a condition, which not
+every bucket has, or a lock that both commands hold.
+
+**Whose clock.** A command that asks which nodes are live, or how old an object is, takes "now"
+from the bucket: the date of an object that it writes under `probe/clock/` and removes
+(`ObjectStoreBucket::clock_ms`). The clock of the operator's machine decided before, and one
+that ran ahead by 10 s made every node pass for stopped. Without a usable date the command
+stops. Commands that only read (`cluster status`, `diagnose`) and the nodes themselves go by
+their own clock, and so does `backup restore` for now, where it asks which nodes are live: its
+waits count by the bucket's dates already. The heartbeat's own date is still the node's: only
+"now" changed.
+
+**Tests:** `a_delete_leaves_alone_an_app_created_again_before_its_listing` and
+`a_recreate_waits_for_a_delete_that_is_at_work` in `tests/cluster/app_delete.rs`;
+`a_delete_that_stood_still_sends_nothing_after_its_round` and `a_commands_now_is_the_buckets` in
+`apps/tests.rs`; `the_nodes_beside_a_seal_are_live_by_the_buckets_clock` in the state keys' tests.

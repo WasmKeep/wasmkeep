@@ -453,7 +453,9 @@ pub(crate) async fn finalize(
     record: impl FnOnce(&[AppUpgrade]) -> Option<std::sync::Arc<wasmkeep_cli::changes::Change>>,
 ) -> anyhow::Result<(String, u8)> {
     let horizon = horizon_ms();
-    let now = crate::status::now_ms;
+    // Which nodes are live decides what is raised: by the bucket's clock.
+    let clock = crate::status::BucketClock::read(bucket).await?;
+    let now = || clock.now_ms();
     let apps = upgrade::read_statuses(bucket, only, now(), horizon)
         .await
         .map_err(|e| anyhow::anyhow!("reading the cluster: {e}"))?;

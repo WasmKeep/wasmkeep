@@ -1080,8 +1080,8 @@ fn log_colours(stdout_is_terminal: bool, no_color: Option<std::ffi::OsString>) -
 /// `wasmkeep cluster status`: prints the report; exits with 1 if no node is
 /// live.
 /// The heartbeat of the live node with `id`, if one has it: live as
-/// `cluster status` counts it (the nodes' own horizon, this machine's
-/// clock).
+/// `cluster status` counts it (the nodes' own horizon), by the bucket's
+/// clock.
 async fn live_node(
     keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
     id: &str,
@@ -1091,7 +1091,7 @@ async fn live_node(
         wasmkeep_server::DEFAULT_HEARTBEAT,
         &wasmkeep_server::LeaseConfig::default_safe(),
     );
-    let now = status::now_ms();
+    let now = status::BucketClock::read(keys).await?.now_ms();
     Ok(membership::all_heartbeats(keys)
         .await
         .map_err(|e| anyhow::anyhow!("listing the heartbeats: {e}"))?

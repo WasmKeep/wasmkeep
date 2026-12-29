@@ -145,7 +145,7 @@ impl AppRef {
         // A node of before that waits for the app to come would not start under that floor.
         let row = upgrade::format("wasmkeep-sealed 2")
             .ok_or_else(|| self.not_encrypted("no gate for wasmkeep-sealed 2"))?;
-        let gate = self.readers().await?.gate(row);
+        let gate = self.readers_now().await?.gate(row);
         gate.map_err(|e| self.not_encrypted(e))?;
 
         let keys = self.state_keys();
@@ -213,7 +213,7 @@ impl AppRef {
                 .map(|()| None)
                 .map_err(failed);
         }
-        let readers = self.readers().await?;
+        let readers = self.readers_now().await?;
         let behind: Vec<_> = readers
             .live()
             .filter(|node| crate::state_keys::seen(node).is_none_or(|seen| seen.files.is_none()))

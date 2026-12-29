@@ -383,7 +383,7 @@ fn retiring_a_key_deletes_every_object_it_sealed() {
         );
         assert_eq!(app.list().await.unwrap().len(), 2);
         assert_eq!(rotate(&app, &old, &new).await, 3);
-        app.delete_old(u64::MAX, RETENTION).await.unwrap();
+        app.delete_old_at(u64::MAX, RETENTION).await.unwrap();
         assert!(
             app.read(std::slice::from_ref(&old), 2).await.is_ok(),
             "the old key still opens the same set until the key is retired"
@@ -578,12 +578,52 @@ fn old_objects_go_after_the_window_and_the_one_before_current_stays() {
         }
         let now = app.list().await.unwrap().last().unwrap().written_ms;
         // Within the window: nothing goes.
-        assert_eq!(app.delete_old(now, RETENTION).await.unwrap(), 0);
+        assert_eq!(app.delete_old_at(now, RETENTION).await.unwrap(), 0);
         // Past it: 1 and 2 go; 3 (before current) and 4 (current) stay.
-        assert_eq!(app.delete_old(now + 7_200_000, RETENTION).await.unwrap(), 2);
+        assert_eq!(
+            app.delete_old_at(now + 7_200_000, RETENTION).await.unwrap(),
+            2
+        );
         let left: Vec<u64> = app.list().await.unwrap().iter().map(|l| l.seq).collect();
         assert_eq!(left, [3, 4]);
         assert_eq!(app.read_current(keys).await.unwrap().0, Some(4));
+    });
+}
+
+/// The tidy-up after a change, by an operator whose clock is two hours ahead
+/// of the bucket's, beside a second command that has created its object and
+/// not yet made it current: the object stays, and `current` names it after.
+#[test]
+fn a_clock_that_runs_ahead_deletes_nothing_that_was_just_written() {
+    block_on(async {
+        let store = crate::apps::skewed::Skewed::behind(7_200_000);
+        let key = SecretsKey::generate().unwrap();
+        let keys = std::slice::from_ref(&key);
+        let app = app(&store);
+        seal_n(&app, keys, &key, &["A", "B"]).await;
+        // The second command, between its two writes.
+        let mut set = app.read_current(keys).await.unwrap().1;
+        set_one(&mut set, "C", "v").unwrap();
+        let sealed = secrets::seal(&key, &app.place(), 3, &set).unwrap();
+        put_raw(&store, &app, 3, sealed).await;
+        // Old enough, though, by the clock of this machine.
+        let written = app.list().await.unwrap().last().unwrap().written_ms;
+        let here = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(here - Duration::from_millis(written) > RETENTION);
+
+        assert_eq!(app.delete_old(RETENTION).await.unwrap(), 0);
+        let left: Vec<u64> = app.list().await.unwrap().iter().map(|l| l.seq).collect();
+        assert_eq!(left, [1, 2, 3]);
+        let body = PutPayload::from(format!("{}\n", secrets::object_name(3)).into_bytes());
+        store.put(&app.path("current"), body).await.unwrap();
+        let (seq, read) = app.read_current(keys).await.unwrap();
+        assert_eq!((seq, read), (Some(3), set));
+        // The probe is gone, and was outside the app.
+        let probes = StorePath::from("prod/probe");
+        let probes: Vec<_> = store.list(Some(&probes)).try_collect().await.unwrap();
+        assert!(probes.is_empty(), "{probes:?}");
     });
 }
 

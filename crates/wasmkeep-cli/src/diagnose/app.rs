@@ -150,7 +150,9 @@ impl App<'_> {
     /// What the live nodes say of themselves.
     async fn nodes(&self) -> Check {
         const NAME: &str = "nodes";
-        let read = Readers::read(Arc::clone(&self.store), self.prefix, self.tenant, self.name);
+        // It writes nothing, so it goes by this machine's clock, as `cluster status`.
+        let (store, app) = (Arc::clone(&self.store), self.name);
+        let read = Readers::read_on_own_clock(store, self.prefix, self.tenant, app);
         let readers = match read.await {
             Ok(readers) => readers,
             Err(e) => return check(NAME, Status::Error, e.to_string()),

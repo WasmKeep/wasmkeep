@@ -192,7 +192,8 @@ pub(super) fn cluster_drain(args: &DrainArgs, drain: bool) -> anyhow::Result<()>
             let all = rt
                 .block_on(wasmkeep_cluster::membership::all_heartbeats(&keys))
                 .map_err(|e| anyhow::anyhow!("listing the heartbeats: {e}"))?;
-            let ids = process_node_ids(&all, process, status::now_ms(), horizon_ms);
+            let now = rt.block_on(status::BucketClock::read(&keys))?.now_ms();
+            let ids = process_node_ids(&all, process, now, horizon_ms);
             anyhow::ensure!(
                 !ids.is_empty(),
                 "no live node names the process {process}, nor is a live node that names no \
@@ -500,13 +501,8 @@ pub(super) fn cluster_forget(args: &NodeArgs) -> anyhow::Result<()> {
         Operation::ClusterForget(args.node.clone()),
     );
     let done = change.run_blocking(&rt, || {
-        rt.block_on(status::forget_on(
-            &store,
-            &prefix,
-            &args.node,
-            status::now_ms(),
-        ))
-        .map_err(|why| anyhow::anyhow!("{why}"))
+        rt.block_on(status::forget_on(&store, &prefix, &args.node, 0))
+            .map_err(|why| anyhow::anyhow!("{why}"))
     })?;
     println!("{done}");
     Ok(())

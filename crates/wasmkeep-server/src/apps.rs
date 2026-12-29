@@ -53,7 +53,7 @@ use crate::actor::FRONT_CLASS as FRONT;
 use crate::env::Vars;
 pub use collect::KEEP_PREVIOUS;
 pub use delete::fence_app_nodes;
-pub use delete::{DeleteApp, LATE_WRITES, delete_app};
+pub use delete::{DeleteApp, LATE_WRITES, delete_app, delete_app_through};
 pub use diff::Diff;
 pub use follow::{AppReads, change_marker_fallback, slow_follower_compiles};
 pub use manifest::{
@@ -63,7 +63,9 @@ pub use manifest::{
     MAX_TRANSACTION_TIMEOUT_MS, Manifest, Part, Pooler, RedisMode, StartupSnapshot, Version,
     VersionFront, allow_connection_from_text, allow_connection_text, format_config,
 };
-pub use readers::{Readers, RestoreCheck, live_nodes};
+#[cfg(test)]
+pub(crate) use readers::skewed;
+pub use readers::{Readers, RestoreCheck, bucket_clock_ms, live_nodes};
 
 use diff::Settings;
 use follow::read_local_marker;
@@ -228,6 +230,16 @@ fn provider(e: object_store::Error) -> DeployError {
 /// An object's `Last-Modified`, the bucket's clock, in ms since the epoch.
 fn stamp_ms(meta: &object_store::ObjectMeta) -> u64 {
     u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0)
+}
+
+/// A deleted app, as `--recreate` found it ready.
+struct Deleted {
+    /// Its tombstone.
+    body: String,
+    /// The tombstone's stamp and version.
+    seen: object_store::ObjectMeta,
+    /// The change marker's, if there is one.
+    marker: Option<object_store::ObjectMeta>,
 }
 
 /// Where an app lives in the bucket.
@@ -603,6 +615,10 @@ impl AppRef {
         use futures_util::TryStreamExt as _;
         let tombstone = self.path(TOMBSTONE);
         let marker = self.path(wasmkeep_cluster::app_changed::MARKER);
+        // Left too: a delete that came to it a moment after a `--recreate`
+        // wrote it would leave the new app without what its nodes compare
+        // their files with. The next `--recreate` writes over it.
+        let recreated = self.path(RECREATED);
         let mut out = Vec::new();
         for base in [
             format!("{}state/{}/{}/", self.prefix, self.tenant, self.app),
@@ -617,7 +633,9 @@ impl AppRef {
             out.extend(
                 listed
                     .into_iter()
-                    .filter(|m| m.location != tombstone && m.location != marker)
+                    .filter(|m| {
+                        m.location != tombstone && m.location != marker && m.location != recreated
+                    })
                     .map(|m| m.location.to_string()),
             );
         }
@@ -625,8 +643,8 @@ impl AppRef {
         Ok(out)
     }
 
-    /// Whether the app has any key but its tombstone and its change
-    /// marker, under either of the
+    /// Whether the app has any key but its tombstone, its change
+    /// marker and what an earlier `--recreate` left, under either of the
     /// prefixes [`Self::app_keys`] lists: the first page of each listing
     /// at most, never the whole app (an app with a long history has
     /// hundreds of thousands of keys, minutes of listing).
@@ -637,6 +655,7 @@ impl AppRef {
         use futures_util::TryStreamExt as _;
         let tombstone = self.path(TOMBSTONE);
         let marker = self.path(wasmkeep_cluster::app_changed::MARKER);
+        let recreated = self.path(RECREATED);
         for base in [
             format!("{}state/{}/{}/", self.prefix, self.tenant, self.app),
             self.base.clone(),
@@ -645,7 +664,10 @@ impl AppRef {
                 .store
                 .list(Some(&StorePath::from(base.trim_end_matches('/'))));
             while let Some(meta) = listed.try_next().await.map_err(provider)? {
-                if meta.location != tombstone && meta.location != marker {
+                if meta.location != tombstone
+                    && meta.location != marker
+                    && meta.location != recreated
+                {
                     return Ok(true);
                 }
             }
@@ -665,28 +687,73 @@ impl AppRef {
     /// A key is not a listed location, or the bucket did not answer for
     /// one of them.
     pub async fn delete_keys(&self, keys: &[String]) -> Result<(), DeployError> {
+        let always = || Some(Duration::MAX);
+        let done = self
+            .delete_keys_within(keys, self.store.as_ref(), &always)
+            .await?;
+        debug_assert_eq!(done, keys.len());
+        Ok(())
+    }
+
+    /// [`Self::delete_keys`] for `app delete`. Each is sent through `once`,
+    /// a client of the same bucket that sends no request twice, and only
+    /// while `left` says how long the caller's round still has: a delete is
+    /// not sent after that, and one that got no answer by then is given up.
+    /// How many keys, from the first, are dealt with; the rest is the
+    /// caller's to send in a later round, after another look at the app.
+    pub(crate) async fn delete_keys_within(
+        &self,
+        keys: &[String],
+        once: &dyn ObjectStore,
+        left: &(dyn Fn() -> Option<Duration> + Sync),
+    ) -> Result<usize, DeployError> {
         self.check_not_restoring().await?;
         use futures_util::StreamExt as _;
-        let results: Vec<Result<(), DeployError>> = futures_util::stream::iter(keys)
-            .map(|k| async move {
-                let location = StorePath::parse(k).map_err(bucket)?;
-                match self.store.delete(&location).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-                    Err(e) => Err(bucket(e)),
-                }
-            })
-            .buffer_unordered(16)
-            .collect()
-            .await;
-        results.into_iter().collect()
+        let mut done = 0;
+        for batch in keys.chunks(16) {
+            let results: Vec<Result<bool, DeployError>> = futures_util::stream::iter(batch)
+                .map(|k| async move {
+                    let location = StorePath::parse(k).map_err(bucket)?;
+                    // Asked right before the request leaves.
+                    let Some(left) = left() else {
+                        return Ok(false);
+                    };
+                    match tokio::time::timeout(left, once.delete(&location)).await {
+                        Ok(Ok(()) | Err(object_store::Error::NotFound { .. })) => Ok(true),
+                        Ok(Err(e)) => Err(provider(e)),
+                        Err(_) => Ok(false),
+                    }
+                })
+                .buffer_unordered(16)
+                .collect()
+                .await;
+            let mut all = true;
+            for result in results {
+                all &= result?;
+            }
+            if !all {
+                break;
+            }
+            done += batch.len();
+        }
+        Ok(done)
+    }
+
+    /// The change marker's stamp and version (`None`: absent): what an `app
+    /// delete` writes anew before each round of deletes, and `--recreate`
+    /// waits out.
+    async fn marker_seen(&self) -> Result<Option<object_store::ObjectMeta>, DeployError> {
+        let marker = self.path(wasmkeep_cluster::app_changed::MARKER);
+        match self.store.head(&marker).await {
+            Ok(meta) => Ok(Some(meta)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(provider(e)),
+        }
     }
 
     // Check before showing a plan and again after acceptance. Only the
     // temporary clock probe is written. Never carry a check over the prompt.
-    async fn check_recreate(
-        &self,
-        late: Duration,
-    ) -> Result<Option<(String, object_store::ObjectMeta)>, DeployError> {
+    async fn check_recreate(&self, late: Duration) -> Result<Option<Deleted>, DeployError> {
         self.check_not_restoring().await?;
         let Some(body) = self.tombstone().await? else {
             return Ok(None);
@@ -694,7 +761,7 @@ impl AppRef {
         // A writer of the tombstone and `recreated` (and of the change
         // marker after them): refused below the app's floor, before
         // anything is removed (ADR 0043, section 3).
-        let readers = self.readers().await?;
+        let readers = self.readers_now().await?;
         self.this_minor()
             .and_then(|this| readers.remover(this))
             .map_err(|why| {
@@ -713,6 +780,13 @@ impl AppRef {
         };
         let written = stamp_ms(&seen);
         let served = self.name();
+        // An `app delete` writes the change marker anew before each round of
+        // its deletes, and sends none of that round later than half of `late`
+        // after: so none of them falls into the app that begins here.
+        let marker = self.marker_seen().await?;
+        let written = marker
+            .as_ref()
+            .map_or(written, |m| written.max(stamp_ms(m)));
         let last = self
             .heartbeats_stored(&served)
             .await?
@@ -740,7 +814,7 @@ impl AppRef {
                  finish removing it, then --recreate",
             ));
         }
-        Ok(Some((body, seen)))
+        Ok(Some(Deleted { body, seen, marker }))
     }
 
     /// How a deleted app that was encrypted stands, whose data keys the keys given open;
@@ -820,7 +894,7 @@ impl AppRef {
         body: &str,
         seen: &object_store::ObjectMeta,
     ) -> Result<bool, DeployError> {
-        let Some((line, key)) = self.check_encrypted(&self.readers().await?).await? else {
+        let Some((line, key)) = self.check_encrypted(&self.readers_now().await?).await? else {
             return Ok(true);
         };
         let keys = self.state_keys();
@@ -884,7 +958,7 @@ impl AppRef {
     /// # Errors
     /// Something is left (run `app delete` again), too soon, or the bucket.
     pub async fn recreate(&self, late: Duration) -> Result<bool, DeployError> {
-        let Some((body, seen)) = self.check_recreate(late).await? else {
+        let Some(Deleted { body, seen, marker }) = self.check_recreate(late).await? else {
             return Ok(false);
         };
         // The old life's floor, or none, stays under `formats/`, and leases of
@@ -913,6 +987,24 @@ impl AppRef {
             .put(&self.path(RECREATED), PutPayload::from(body.into_bytes()))
             .await
             .map_err(provider)?;
+        // The last look before the tombstone goes: an `app delete` that began a round of
+        // deletes since the check above has written the change marker anew, and reads the
+        // tombstone after that.
+        let same = |a: &object_store::ObjectMeta, b: &object_store::ObjectMeta| {
+            a.e_tag == b.e_tag && a.last_modified == b.last_modified
+        };
+        let still = match (&self.marker_seen().await?, &marker) {
+            (Some(now), Some(then)) => same(now, then),
+            (None, None) => true,
+            _ => false,
+        };
+        if !still {
+            return Err(DeployError::Refused(format!(
+                "{}: an `app delete` of it is at work (its change marker moved while --recreate \
+                 checked): it is still deleted. Run this again once that command has ended",
+                self.name()
+            )));
+        }
         // Sent once: a repeat of one that took effect would remove the tombstone of an
         // `app delete` since. Without an answer, `--recreate` run again looks first.
         self.step(crate::operator::Step::Switching);
@@ -1006,25 +1098,15 @@ impl AppRef {
     }
 
     /// A lower bound of the bucket's clock now, in ms: the stamp of a
-    /// probe object this writes (outside every app, removed after), plus
-    /// the time elapsed since the stamp was read. The write landed before
-    /// the read returned, and a stamp is never later than its write.
+    /// probe object this writes (outside every app, removed after). The
+    /// write landed before the read returned, and a stamp is never later
+    /// than its write.
     async fn bucket_now(&self) -> Result<u64, DeployError> {
-        let probe = StorePath::from(format!(
-            "{}probe/clock/{}",
-            self.prefix,
-            wasmkeep_cluster::control::new_request_id()
-        ));
-        self.store
-            .put(&probe, PutPayload::from_static(b"wasmkeep clock probe\n"))
-            .await
-            .map_err(provider)?;
-        let read = self.store.head(&probe).await;
-        let since = std::time::Instant::now();
-        // Best effort: a probe left behind is outside every app.
-        let _ = self.store.delete(&probe).await;
-        let stamp = stamp_ms(&read.map_err(provider)?);
-        Ok(stamp.saturating_add(u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)))
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&self.store),
+            self.prefix.clone(),
+        );
+        bucket_clock_ms(&keys).await
     }
 
     /// The app's data keys (ADR 0051).

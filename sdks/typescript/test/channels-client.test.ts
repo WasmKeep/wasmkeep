@@ -360,6 +360,36 @@ test("a node going down: each channel is subscribed once on the next socket", ()
 
 const subs = (ws: FakeSocket) => ws.frames().filter(f => f.t === "sub").map(f => f.p);
 
+test("both sockets of a move lost one after the other: every channel subscribes again", () => {
+    const { clock, sockets, client } = harness();
+    const opened: string[] = [];
+    client.subscribe("/a", { onOpen: () => opened.push("/a") });
+    client.subscribe("/b", { onOpen: () => opened.push("/b") });
+    const old = sockets[0];
+    old.accept(PROTOCOL);
+    old.control(hello);
+    old.control({ t: "open", c: 1 });
+    old.control({ t: "open", c: 2 });
+    old.control({ t: "going", d: 30 });
+    const next = sockets[1];
+    next.accept(PROTOCOL);
+    next.control(hello);
+    assert.deepEqual(subs(next), ["/a", "/b"]);
+    // /b has moved, /a is still on the old socket when the network goes.
+    next.control({ t: "open", c: 2 });
+    old.drop(1006);
+    next.drop(1006);
+    clock.advance(60000);
+    assert.equal(sockets.length, 3);
+    const ws = sockets[2];
+    ws.accept(PROTOCOL);
+    ws.control(hello);
+    assert.deepEqual(subs(ws).sort(), ["/a", "/b"]);
+    opened.length = 0;
+    for (const f of ws.frames().filter(f => f.t === "sub")) ws.control({ t: "open", c: f.c });
+    assert.deepEqual(opened.sort(), ["/a", "/b"]);
+});
+
 test("more channels than pending: every one opens as slots free", () => {
     const { sockets, client } = harness();
     const opened: string[] = [];

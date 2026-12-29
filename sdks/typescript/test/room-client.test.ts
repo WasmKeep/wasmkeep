@@ -496,6 +496,23 @@ test("a client that joins a woken edge before its first push fetches history onc
     assert.deepEqual(seen, [4, 5]);
     c.close();
 });
+test("a client that joined before a first push without messages is told the head, and fetches what it lacks", async () => {
+    for (const told of [4, 5]) {
+        const clock = new FakeClock(), ws = new FakeSocket(), urls: string[] = [], seen: number[] = [];
+        const pages = [{ head: { e: 1, n: 4 }, messages: [{ position: { e: 1, n: 4 }, at: 0, body: "4" }], more: false },
+            { head: { e: 1, n: 5 }, messages: [{ position: { e: 1, n: 5 }, at: 0, body: "5" }], more: false }];
+        const c = new RoomClient({ join: "wss://x/join", history: "https://x/history", last: { e: 1, n: 3 }, clock, random: () => .5, socket: () => ws, onMessage: p => { seen.push(p.n); },
+            fetch: (async (url: string) => { urls.push(new URL(url).searchParams.get("after")!); return new Response(JSON.stringify(pages.shift())); }) as typeof fetch });
+        c.connect();
+        ws.onopen?.();
+        ws.frame({ t: "ready", e: 0, n: null });
+        // wake-vectors.txt: 5 was published after the client read the head, before the push.
+        ws.frame({ t: "ready", e: 1, b: 0, n: told });
+        await settle();
+        assert.deepEqual([urls, seen], told === 4 ? [["1.3"], [4]] : [["1.3", "1.4"], [4, 5]]);
+        c.close();
+    }
+});
 test("an announced position more than one epoch ahead, or behind the client's epoch, is a gap", async () => {
     const queries: unknown[] = [], lost: number[][] = [];
     const ahead = new Receiver({ onLost: (a, b) => { lost.push([a, b]); }, history: async (p) => {

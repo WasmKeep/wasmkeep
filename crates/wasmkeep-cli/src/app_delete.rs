@@ -19,6 +19,8 @@ const SETTLE: Duration = Duration::from_secs(3);
 /// `wasmkeep app delete`.
 pub(crate) fn run(args: &AppDeleteArgs) -> anyhow::Result<()> {
     let (store, prefix) = crate::open_bucket(&args.bucket)?;
+    // The deletes of the app's keys: by a client that sends none twice.
+    let once = wasmkeep_cli::open_bucket_once(&args.bucket)?;
     let keys = StateKeys::new(
         std::sync::Arc::clone(&store),
         &prefix,
@@ -46,8 +48,9 @@ pub(crate) fn run(args: &AppDeleteArgs) -> anyhow::Result<()> {
         .recording()
         .change(&store, &prefix, Some((tenant, name)), op);
     let done = change.run_blocking(&rt, || {
-        rt.block_on(apps::delete_app(
+        rt.block_on(apps::delete_app_through(
             store,
+            once,
             &prefix,
             tenant,
             name,
