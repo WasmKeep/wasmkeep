@@ -11,9 +11,14 @@
 //! ([`plan_restore`]), the keys, what the idle pass deletes ([`idle_collectable`]), whether a
 //! chain proves a recorded head ([`prove`]), and whether an earlier hold can still change
 //! the end of a history ([`settled`]). What the server does not have yet is written here and
-//! marked `to take over`: the planner's head over snapshots too, the word in the record, the
-//! release that does not promote a head it has not settled, and the order of a hold's first
-//! steps.
+//! marked `to take over`: the one decision on the listing and the record ([`decide`]), which
+//! leaves out what was abandoned before it plans and lets a snapshot be the end; whether
+//! that end is settled; the record written once more as the anchor, before the component is
+//! instantiated; the release and the idle pass that stamp only a settled head; and the tools
+//! that read through the same decision.
+//!
+//! Four servers run the same steps: the released one, the first repair (a row in the
+//! history), the repair tried for `0.26.1`, and the design.
 //!
 //! A database is the list of the rows ever written to it, as in `gated.rs`: a delete's reset
 //! and a hold's anchor are rows. So "was it taken back" is a question about prefixes.
@@ -42,7 +47,11 @@ pub(crate) enum Rule {
     /// The first repair: one row before the first event of a hold that is not anchored,
     /// none for an actor that ended, after the component's start functions.
     FirstRepair,
-    /// The design.
+    /// The repair tried for `0.26.1`: the released server, and a late upload in front of
+    /// a recorded head is left out once the plan with it has proven nothing.
+    StuckRepair,
+    /// The design: one decision on the listing and the record, and the record written
+    /// once more as the anchor.
     Designed,
 }
 
@@ -56,6 +65,9 @@ pub(crate) enum Violation {
     PaidWhenClean,
     /// A reader was refused although nothing could change what it would have read.
     RefusedWhenSettled,
+    /// A tool that reads the bucket (a backup, a restore to a point) took a history that
+    /// the server does not continue, and did not say so.
+    ReaderOnAnotherBranch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +117,8 @@ struct Record {
     /// To take over: the hold of this generation ended with every upload of its own
     /// answered, and nothing of a hold up to it can still come in front of this head.
     word: Option<(u64, SegmentId)>,
+    /// It names a witness whose tail the next hold resolves first.
+    tail: bool,
 }
 
 /// One step of a run.
@@ -122,12 +136,16 @@ pub(crate) enum Step {
     Writes(bool),
     /// Half an hour and more goes by; whatever was on its way has landed or never will.
     Quiet,
+    /// A tool reads the actor's history from the bucket: a backup, a restore to a point.
+    Reader,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Events {
     /// The node dies before any event, after the start functions.
     None,
+    /// The hold writes its record once more, to name a witness, and nothing else.
+    NamesWitness,
     Read,
     Write(Upload),
     /// One write that is answered, then another.
@@ -176,6 +194,10 @@ pub(crate) struct Outcome {
     pub(crate) served: u64,
     /// Of those, from a history that was one snapshot and nothing else, with rows in it.
     pub(crate) from_a_snapshot_alone: u64,
+    /// Times that a tool said "not settled", or "by the listing alone", and kept nothing.
+    pub(crate) not_settled_said: u64,
+    /// Histories that tools kept.
+    pub(crate) copies: u64,
 }
 
 struct World {
@@ -189,6 +211,8 @@ struct World {
     now_ms: u64,
     next_row: u64,
     anchors_sent: usize,
+    /// What tools kept.
+    copies: Vec<Vec<Row>>,
     out: Outcome,
 }
 
@@ -233,29 +257,74 @@ fn plan(rule: Rule, listing: &Listing) -> Result<Plan, PlanError> {
     plan_restore(listing)
 }
 
-/// The rule of `0.26.1` for a recorded head (ADR 0035, amendment of 2026-12-29), which the
-/// design keeps: of a hold below the stamp, and in front of the head.
+/// Of a hold below the record's stamp, and after its head: on a branch that the stamp's
+/// hold did not take.
 fn abandoned(floor: &Requirement, id: SegmentId) -> bool {
-    match floor.head {
+    let after = match floor.head {
         Position::Known {
             generation, txid, ..
-        } => id.generation < floor.set_at && rank(id) > (generation, txid),
-        _ => false,
+        } => rank(id) > (generation, txid),
+        Position::Empty => true,
+        Position::Unknown => false,
+    };
+    id.generation < floor.set_at && after
+}
+
+/// Which history is this actor's, by the listing and the record's head: the plan, or
+/// why there is none. To take over (the design's): what was abandoned is left out before
+/// anything is planned.
+pub(crate) fn decide(
+    rule: Rule,
+    mut listing: Listing,
+    floor: Option<&Requirement>,
+) -> Result<(Listing, Plan), &'static str> {
+    let leave_out = |listing: &mut Listing, floor: &Requirement| {
+        listing.segments.retain(|s| !abandoned(floor, s.id));
+        listing.snapshots.retain(|s| !abandoned(floor, *s));
+    };
+    if rule == Rule::Designed
+        && let Some(floor) = floor
+    {
+        leave_out(&mut listing, floor);
+    }
+    let mut left_out = false;
+    loop {
+        let plan = plan(rule, &listing).map_err(|_| "a link is missing")?;
+        let chain: Vec<(SegmentId, Option<u64>)> = plan
+            .snapshot
+            .into_iter()
+            .chain(plan.segments.iter().copied())
+            .map(|id| (id, Some(0)))
+            .collect();
+        if prove(floor, &chain) != Proof::Missing {
+            return Ok((listing, plan));
+        }
+        let head_listed = floor.is_some_and(|f| {
+            let ids = listing.segments.iter().map(|s| s.id);
+            ids.chain(listing.snapshots.iter().copied())
+                .any(|id| known(id) == f.head)
+        });
+        match floor {
+            Some(floor) if rule == Rule::StuckRepair && !left_out && head_listed => {
+                leave_out(&mut listing, floor);
+                left_out = true;
+            }
+            _ => return Err("the recorded head is not visible"),
+        }
     }
 }
 
-/// To take over: whether what a hold restored can still be changed by an upload of a hold
-/// before it. `end`: where the restored history ends. `word`: the record's, as acquired.
-/// `quiet_for`: how long ago the hold before ended, by the bucket's clock.
+/// To take over: whether what hold `hold` restored can still be changed by an upload of a
+/// hold before it. `end`: where the history ends. `word`: the stamp and head of the
+/// record as acquired. `quiet_for`: how long ago the hold before ended, by the bucket's
+/// clock. An empty history is no exception: its end is of no hold.
 fn is_settled(
     end: SegmentId,
     hold: u64,
     word: Option<(u64, SegmentId)>,
     quiet_for: Option<u64>,
 ) -> bool {
-    end == EMPTY
-        || settled(Some(end.generation), hold - 1, quiet_for, QUIET_MS)
-        || word == Some((hold - 1, end))
+    settled(Some(end.generation), hold - 1, quiet_for, QUIET_MS) || word == Some((hold - 1, end))
 }
 
 enum Restored {
@@ -294,40 +363,12 @@ impl World {
 
     /// What a hold that inherited `floor` restores.
     fn restore(&self, floor: Option<&Requirement>) -> Restored {
-        let mut listing = self.listing();
-        let mut left_out = false;
-        loop {
-            let Ok(plan) = plan(self.rule, &listing) else {
-                return Restored::Refused("a link is missing");
-            };
-            let chain: Vec<(SegmentId, Option<u64>)> = plan
-                .snapshot
-                .into_iter()
-                .chain(plan.segments.iter().copied())
-                .map(|id| (id, Some(0)))
-                .collect();
-            if prove(floor, &chain) == Proof::Missing {
-                let head_listed = floor.is_some_and(|f| {
-                    let ids = listing.segments.iter().map(|s| s.id);
-                    ids.chain(listing.snapshots.iter().copied())
-                        .any(|id| known(id) == f.head)
-                });
-                if self.rule == Rule::Designed
-                    && !left_out
-                    && head_listed
-                    && let Some(floor) = floor
-                {
-                    listing.segments.retain(|s| !abandoned(floor, s.id));
-                    listing.snapshots.retain(|s| !abandoned(floor, *s));
-                    left_out = true;
-                    continue;
-                }
-                return Restored::Refused("the recorded head is not visible");
-            }
-            return match self.rows_of(&listing, &plan) {
+        match decide(self.rule, self.listing(), floor) {
+            Ok((listing, plan)) => match self.rows_of(&listing, &plan) {
                 Some(rows) => Restored::Yes(plan.head(), rows),
                 None => Restored::Refused("the chain does not apply"),
-            };
+            },
+            Err(why) => Restored::Refused(why),
         }
     }
 
@@ -382,8 +423,10 @@ impl World {
             generation,
             held: true,
             ended_ms: self.now_ms,
+            // The record keeps its head and stamp, and its tail, while it is held.
             head: before.head,
-            word: None,
+            word: before.word,
+            tail: before.tail,
         });
         (generation, before)
     }
@@ -398,6 +441,7 @@ impl World {
             // Kept whichever server runs, so that each can be judged by it; only the
             // design reads it.
             word: word.map(|at| (generation, at)),
+            tail: false,
         });
     }
 
@@ -440,13 +484,37 @@ impl World {
                 return;
             }
         };
+        // The tail's resolution took a position that the restore must reach. To take
+        // over: the decision's end, not the listing's.
+        let reach = match self.rule {
+            Rule::Designed => Some(head),
+            _ => plan_restore(&self.listing()).ok().map(|p| p.head()),
+        };
+        if before.tail
+            && let Some(reach) = reach
+            && rank(head) < rank(reach)
+        {
+            if self.late.is_empty() && self.writes {
+                self.found(
+                    Violation::NeverOpens,
+                    format!(
+                        "hold {generation}: behind {reach:?}, which the tail's resolution took"
+                    ),
+                );
+            }
+            self.release(generation, floor, None);
+            if let Some(record) = &mut self.record {
+                record.tail = true;
+            }
+            return;
+        }
         self.check(&rows, "a hold's restore");
         let quiet_for = Some(self.now_ms.saturating_sub(before.ended_ms));
-        let word = before.word.filter(|_| !before.held);
+        let word = before.word;
         // What the design's evidence says, whichever server runs.
         let by_design = is_settled(head, generation, word, quiet_for);
         let proven = match self.rule {
-            Rule::Released => true,
+            Rule::Released | Rule::StuckRepair => true,
             Rule::FirstRepair => {
                 head == EMPTY
                     || ended(&rows)
@@ -475,11 +543,19 @@ impl World {
                 Upload::Refused => return self.release(generation, floor, None),
             }
         }
-        // To take over: before the component is instantiated, and for an actor that
-        // ended too.
+        // To take over: the record written once more, before the component is
+        // instantiated, and for an actor that ended too.
         if self.rule == Rule::Designed && !proven {
-            match self.anchor(generation, head, &mut rows, by_design) {
-                Upload::Answered => (head, is_settled_now) = (rows_head(generation, head), true),
+            let how = self.setting.anchors.get(self.anchors_sent);
+            let how = how.copied().unwrap_or(Upload::Answered);
+            self.anchors_sent += 1;
+            // A write of the record is read back: it is there or it is not.
+            if matches!(how, Upload::Answered | Upload::OnItsWay) {
+                self.out.anchors += 1;
+                self.stamp(generation, head);
+            }
+            match how {
+                Upload::Answered => is_settled_now = true,
                 Upload::OnItsWay | Upload::Lost => return self.dies(),
                 // The record keeps the head it had: this one is not settled.
                 Upload::Refused => return self.release(generation, floor, None),
@@ -488,7 +564,13 @@ impl World {
         if self.setting.start_function {
             self.tell(&rows, head);
         }
-        if events == Events::None {
+        if events == Events::NamesWitness {
+            self.stamp(generation, head);
+            if let Some(record) = &mut self.record {
+                record.tail = true;
+            }
+        }
+        if matches!(events, Events::None | Events::NamesWitness) {
             return match ending {
                 Ending::Dies => self.dies(),
                 Ending::Released => self.end(generation, head, floor, is_settled_now),
@@ -509,7 +591,7 @@ impl World {
             add.push(Row::Init);
         }
         let writes: &[(Row, Upload)] = match events {
-            Events::Read | Events::None => &[],
+            Events::Read | Events::None | Events::NamesWitness => &[],
             Events::Write(how) => &[(Row::Write(0), how)],
             Events::WriteThen(how) => &[(Row::Write(0), Upload::Answered), (Row::Write(0), how)],
             Events::Delete(how) => &[(Row::Reset, how)],
@@ -559,8 +641,21 @@ impl World {
         self.end(generation, head, floor, is_settled_now);
     }
 
-    /// One row of the hold's own above what it restored. Counted, and judged against what
-    /// the design's evidence said.
+    /// The held record names `head` with the hold's own generation as the stamp.
+    fn stamp(&mut self, generation: u64, head: SegmentId) {
+        let recorded = self.setting.recorded;
+        if let Some(record) = &mut self.record {
+            record.word = Some((generation, head));
+            record.head = recorded.then_some(Requirement {
+                head: known(head),
+                set_at: generation,
+                completeness: Completeness::Complete,
+            });
+        }
+    }
+
+    /// The first repair's: one row of the hold's own above what it restored. Counted,
+    /// and judged against what the design's evidence said.
     fn anchor(
         &mut self,
         generation: u64,
@@ -621,7 +716,10 @@ impl World {
         }
         let (generation, before) = self.acquire();
         let listing = self.listing();
-        let head = plan(self.rule, &listing).map(|p| p.head()).ok();
+        let end = match self.restore(before.head.as_ref()) {
+            Restored::Yes(end, _) => Some(end),
+            Restored::Refused(_) => None,
+        };
         if self.writes
             && let Some((_, gone)) = idle_collectable(&listing, before.generation)
         {
@@ -629,13 +727,60 @@ impl World {
                 self.objects.remove(&key);
             }
         }
-        // To take over: the pass uploads nothing, so the word goes on if the history
-        // still ends where it says.
+        // To take over: the pass uploads nothing, so it stamps its own generation on a
+        // history that still ends where the record says.
         let word = before
             .word
-            .filter(|(g, at)| *g == before.generation && Some(*at) == head)
+            .filter(|(g, at)| *g == before.generation && Some(*at) == end)
             .map(|(_, at)| at);
-        self.release(generation, before.head, word);
+        let head = match (self.rule, word) {
+            (Rule::Designed, Some(at)) => Some(Requirement {
+                head: known(at),
+                set_at: generation,
+                completeness: Completeness::Complete,
+            }),
+            _ => before.head,
+        };
+        self.release(generation, head, word);
+    }
+
+    /// A tool reads the actor from the bucket and keeps what it read.
+    fn reader(&mut self) {
+        let record = self.record.clone();
+        let floor = record.as_ref().and_then(|r| r.head);
+        // What a hold would restore now.
+        let Restored::Yes(end, live) = self.restore(floor.as_ref()) else {
+            return;
+        };
+        let rows = if self.rule == Rule::Designed {
+            let quiet = |r: &Record| self.now_ms.saturating_sub(r.ended_ms) >= QUIET_MS;
+            let is_settled = record
+                .as_ref()
+                .is_some_and(|r| !r.held && (r.word == Some((r.generation, end)) || quiet(r)));
+            if !is_settled {
+                self.out.not_settled_said += 1;
+                return;
+            }
+            live.clone()
+        } else {
+            // By the listing alone.
+            let listing = self.listing();
+            let Ok(plan) = plan_restore(&listing) else {
+                return;
+            };
+            let Some(rows) = self.rows_of(&listing, &plan) else {
+                return;
+            };
+            rows
+        };
+        if live.get(..rows.len()) != Some(&rows) {
+            self.found(
+                Violation::ReaderOnAnotherBranch,
+                format!("kept {rows:?}, the server restores {live:?}"),
+            );
+        }
+        self.out.copies += 1;
+        self.copies.push(rows);
     }
 
     fn expire_empty(&mut self, how: Upload) {
@@ -675,6 +820,7 @@ impl World {
             Step::ExpireEmpty(how) => self.expire_empty(how),
             Step::Land => self.land(),
             Step::Writes(on) => self.writes = on,
+            Step::Reader => self.reader(),
             Step::Quiet => {
                 while !self.late.is_empty() {
                     self.land();
@@ -693,7 +839,16 @@ impl World {
         }
         let floor = self.record.as_ref().and_then(|r| r.head);
         match self.restore(floor.as_ref()) {
-            Restored::Yes(_, rows) => self.check(&rows, "at the end"),
+            Restored::Yes(_, rows) => {
+                self.check(&rows, "at the end");
+                let kept = self.copies.iter().find(|c| rows.get(..c.len()) != Some(c));
+                if let Some(kept) = kept.cloned() {
+                    self.found(
+                        Violation::ReaderOnAnotherBranch,
+                        format!("at the end: kept {kept:?}, the actor is {rows:?}"),
+                    );
+                }
+            }
             Restored::Refused(why) => {
                 self.found(Violation::NeverOpens, format!("at the end: {why}"))
             }
@@ -704,6 +859,12 @@ impl World {
 
 /// Runs `steps` under `rule`.
 pub(crate) fn run(rule: Rule, setting: Setting, steps: &[Step]) -> Outcome {
+    // An app without the recorded head has no stamp for the decision: the design is the
+    // released server there.
+    let rule = match rule {
+        Rule::Designed if !setting.recorded => Rule::Released,
+        rule => rule,
+    };
     let mut w = World {
         rule,
         setting,
@@ -715,6 +876,7 @@ pub(crate) fn run(rule: Rule, setting: Setting, steps: &[Step]) -> Outcome {
         now_ms: 0,
         next_row: 0,
         anchors_sent: 0,
+        copies: Vec::new(),
         out: Outcome::default(),
     };
     for step in steps {
@@ -761,6 +923,8 @@ pub(crate) fn drawn(seed: u64) -> (Setting, Vec<Step>) {
             8..=9 => Step::Hold(Events::WriteThen(upload(&mut rng)), ending),
             10 => Step::Hold(Events::Delete(upload(&mut rng)), ending),
             11 => Step::Hold(Events::None, Ending::Dies),
+            12 if rng.chance(30) => Step::Hold(Events::NamesWitness, Ending::Dies),
+            12 if rng.chance(50) => Step::Reader,
             12..=14 => Step::Pass,
             15..=17 => Step::Land,
             18 => Step::Writes(rng.chance(50)),
@@ -775,6 +939,10 @@ pub(crate) fn safe_on_every_seed() -> (u64, u64) {
     let (mut anchors, mut served) = (0, 0);
     for seed in 0..wasmkeep_sim::seeds() {
         let (setting, steps) = drawn(seed);
+        let setting = Setting {
+            recorded: true,
+            ..setting
+        };
         let o = run(Rule::Designed, setting, &steps);
         assert!(
             o.violations.is_empty(),
@@ -790,7 +958,8 @@ pub(crate) fn safe_on_every_seed() -> (u64, u64) {
 
 /// How many seeds find `by` under `rule`.
 pub(crate) fn seeds_that_find(rule: Rule, by: Violation) -> u64 {
-    (0..wasmkeep_sim::seeds())
+    // Some are rare in a draw: never fewer runs than find each.
+    (0..wasmkeep_sim::seeds().max(5_000))
         .filter(|seed| {
             let (setting, steps) = drawn(*seed);
             run(rule, setting, &steps).violations.contains(&by)
