@@ -167,6 +167,9 @@ defer info.deinit();
 - **A read that breaks off is an error, never a shorter file:** `unavailable`,
   whatever was read until then. Start again from `start` (`openRead(key,
   { start })`) only if the `etag` is the same.
+- **A read of a part is of the file as it is then.** If the file is written again just as the
+  read opens, you get that part of the new version, as with a [link](#parts-of-a-file), and
+  the `etag` says so. If you put parts together, compare it.
 - **A reader and a writer work only within the event that opened them.** Used in
   a later event, they fail (`unavailable`, `not-allowed`).
 - A write past `--max-blob-bytes` is `too-large`. With a condition, 16 MiB is

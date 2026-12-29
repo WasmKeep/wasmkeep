@@ -95,9 +95,24 @@ pub fn list<'a>(
     epoch: &'a str,
     at_once: NonZeroUsize,
 ) -> BoxStream<'a, object_store::Result<Entry>> {
+    list_after(store, root, epoch, None, at_once)
+}
+
+/// [`list`], from right after the file `after` on, in the order of the bucket.
+pub fn list_after<'a>(
+    store: &'a dyn ObjectStore,
+    root: &StateRoot,
+    epoch: &'a str,
+    after: Option<&Path>,
+    at_once: NonZeroUsize,
+) -> BoxStream<'a, object_store::Result<Entry>> {
     let base = Path::from(root.whole(&format!("{}blobs", root.bucket())));
     let prefix = format!("{base}/");
-    let listing = store.list(Some(&base)).fuse();
+    let listing = match after {
+        Some(after) => store.list_with_offset(Some(&base), after),
+        None => store.list(Some(&base)),
+    };
+    let listing = listing.fuse();
     let listed = futures_util::stream::try_unfold(listing, |mut listing| async move {
         let next = tokio::time::timeout(Duration::from_secs(30), listing.next())
             .await
@@ -123,7 +138,7 @@ pub fn list<'a>(
                 }
             }
         })
-        .try_buffer_unordered(at_once.get())
+        .try_buffered(at_once.get())
         .boxed()
 }
 

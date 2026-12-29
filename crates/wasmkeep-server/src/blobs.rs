@@ -36,6 +36,7 @@ pub use downloads::{DEFAULT_OPEN_DOWNLOADS, limit_open_downloads};
 pub(crate) use keys::Namespace;
 pub use keys::epoch;
 pub use late::{FileRequests, Proven};
+use sealed::NodeLinks;
 
 /// A whole file through `get` or `put`, as a call's body: 16 MiB.
 pub(crate) const MAX_BUFFERED: u64 = 16 * 1024 * 1024;
@@ -372,8 +373,9 @@ impl Blobs {
         };
         let name = links::filename(filename, key);
         if let (Some(presigner), Backend::Bucket(b)) = (&links.settings.presigner, &self.backend)
-            && b.holds_files().await?
             && let Some(signer) = presigner.signer().await
+            // Last: the link is good for an hour from here on.
+            && b.holds_files().await?
         {
             let disposition = links::disposition(inline, &name);
             return links
@@ -390,20 +392,20 @@ impl Blobs {
             inline,
             filename: (!inline).then_some(name),
         };
-        let encrypted = self.files_encrypted().await?;
+        let encrypted = self.node_links().await?.signs_sealed();
         let link = links.node_link(ns, key, secs, grant, encrypted);
         link.map(|(url, _)| url)
     }
 
-    /// Whether the app's files are encrypted in the bucket (ADR 0063), as its nodes read
-    /// it now: then a link is signed, and checked, under the secrets keys alone.
+    /// Under which keys a link to this node is signed, and taken (ADR 0063), by how the app's
+    /// files stand now.
     ///
     /// # Errors
     /// Nobody can say now: no link is made, and none is taken, until somebody can.
-    pub(crate) async fn files_encrypted(&self) -> Result<bool, BlobError> {
+    pub(crate) async fn node_links(&self) -> Result<NodeLinks, BlobError> {
         match &self.backend {
-            Backend::Bucket(b) => Ok(!b.holds_files().await?),
-            Backend::Disk(_) => Ok(false),
+            Backend::Bucket(b) => b.links().await,
+            Backend::Disk(_) => Ok(NodeLinks::Open),
             Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
         }
     }
@@ -428,7 +430,7 @@ impl Blobs {
         }
         self.quota()?;
         let grant = token::Grant::Upload { size, content_type };
-        let encrypted = self.files_encrypted().await?;
+        let encrypted = self.node_links().await?.signs_sealed();
         let r = links.node_link(ns, key, secs, grant, encrypted);
         if r.is_ok() {
             crate::metrics::blob_link(&self.labels, "upload");

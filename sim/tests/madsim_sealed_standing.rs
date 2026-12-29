@@ -804,6 +804,7 @@ impl World {
                 oldest: 0,
                 used: Use::Unused,
                 files: None,
+                turn: wasmkeep_cluster::sealed_state::Turn::default(),
             },
             Some(line) if line.used == Use::Unused => {
                 if !ready {
@@ -854,6 +855,7 @@ impl World {
                 oldest: 0,
                 used: Use::Sealed,
                 files: None,
+                turn: wasmkeep_cluster::sealed_state::Turn::default(),
             }),
             _ => Shown::True,
         };

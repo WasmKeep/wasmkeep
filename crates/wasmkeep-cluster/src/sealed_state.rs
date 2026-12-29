@@ -19,11 +19,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+pub mod files;
 mod line;
 mod quiet;
 pub mod standing;
-pub use line::{Current, FilesUse, OfFiles, Use};
-pub use quiet::{LATE_MS, LeaseSeen, NotQuiet, Quiet};
+pub use line::{Current, FilesUse, OfFiles, Turn, Use};
+pub use quiet::{FILES_QUIET_MS, Follows, LATE_MS, LeaseSeen, NotQuiet, Quiet};
 
 /// The capability word of a node that opens and seals the history of an
 /// encrypted app, and has a secrets key to do it with. Also the first word of
@@ -89,7 +90,7 @@ pub struct Seen {
     pub oldest: u64,
     /// The use, as `current` spells it.
     pub used: String,
-    /// What it says of files, `<use>:<oldest>`, in a field of its own (`files=`): a reader of
+    /// What it says of files, `<use>:<oldest>` or `links`, in a field of its own (`files=`): a reader of
     /// before passes over it, and hears the rest.
     pub files: Option<String>,
 }

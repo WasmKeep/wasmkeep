@@ -8,7 +8,7 @@
 //! **An answer begins only once its first chunk was good.** A later one that is not ends the
 //! answer with an error, never as if the file were over.
 //!
-//! How the files stand is [`Files`]: before the app began to encrypt them nobody looks at
+//! How the files stand is [`Stand`]: before the app began to encrypt them nobody looks at
 //! how one begins, so an app that made no choice reads and asks what it always did.
 
 use std::sync::Arc;
@@ -19,6 +19,8 @@ use futures_util::stream::BoxStream;
 use futures_util::{FutureExt as _, StreamExt as _};
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, GetResult};
+use wasmkeep_cluster::sealed_state::files::{Begins, Reads};
+pub(crate) use wasmkeep_cluster::sealed_state::files::{NodeLinks, Stand};
 use wasmkeep_cluster::state_root::StateRoot;
 use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo};
 
@@ -29,26 +31,10 @@ use crate::sealed::file::{self, FileForm, Opening, SealedFile, Span};
 use crate::sealed::{DataKey, ObjectName, SealedError};
 use crate::warn_limit::WarnLimit;
 
+pub(crate) mod again;
 pub(super) mod writing;
 
 type Bytes_ = BoxStream<'static, object_store::Result<Bytes>>;
-
-/// How an app's files stand: the one answer that reading and writing both go by, so that what a
-/// node writes is what it reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stand {
-    /// In the clear, and nobody looks at what they begin with.
-    InTheClear,
-    /// What is written is encrypted.
-    Encrypted {
-        /// One in the clear is refused.
-        only: bool,
-        /// The lowest data key number that one may be under.
-        oldest: u64,
-        /// The data key number that a new one is sealed under.
-        number: u64,
-    },
-}
 
 /// What reading and writing take of the app: how its files stand, and its data keys.
 #[wasmtime_wasi::async_trait]
@@ -59,6 +45,9 @@ pub(crate) trait FileKeys: Send + Sync {
     /// It is not known now, or the node does not serve the app: why. Never taken for "in the
     /// clear": then nothing is read, and nothing is written.
     async fn stand(&self) -> Result<Stand, String>;
+
+    /// The same, by an answer that the bucket gives after this was asked.
+    async fn stand_anew(&self) -> Result<Stand, String>;
 
     /// The data key of this number.
     async fn key(&self, number: u64) -> Result<Arc<DataKey>, NoKey>;
@@ -77,10 +66,15 @@ pub(crate) enum NoKey {
 #[derive(Clone, Copy)]
 struct Looks<'a> {
     reading: &'a Reading,
-    only: bool,
-    oldest: u64,
-    number: u64,
+    stand: Stand,
 }
+
+/// Said of what nobody can tell without a lease.
+const NOT_NOW: &str = "this node has no lease now, and cannot tell how the app's files are \
+                       encrypted";
+
+/// Said of a file in the clear that is refused for it.
+const IN_THE_CLEAR: &str = "it is in the clear, and the app takes encrypted files only";
 
 /// Reads the files of one app.
 pub(super) struct Reading {
@@ -159,6 +153,13 @@ impl From<NoKey> for Failed {
     }
 }
 
+fn in_the_clear() -> Failed {
+    Failed::Not {
+        why: IN_THE_CLEAR.into(),
+        again: false,
+    }
+}
+
 fn store(e: object_store::Error) -> Failed {
     match e {
         object_store::Error::NotFound { .. } => Failed::Gone,
@@ -208,8 +209,9 @@ impl Begun {
 }
 
 impl Bucket {
-    /// How this app's files are read, if somebody has to look at how they begin.
-    async fn looks(&self) -> Result<Option<Looks<'_>>, BlobError> {
+    /// How this app's files stand, and who opens them; `None`: it is an app that can
+    /// have none encrypted.
+    async fn stands(&self) -> Result<Option<Looks<'_>>, BlobError> {
         let reading = self.reading.get();
         let reading = reading.ok_or_else(|| {
             unavailable("nobody said how the app's files are encrypted: this is a fault of ours")
@@ -217,24 +219,26 @@ impl Bucket {
         let Some(reading) = reading else {
             return Ok(None);
         };
-        Ok(match reading.keys.stand().await.map_err(unavailable)? {
-            Stand::InTheClear => None,
-            Stand::Encrypted {
-                only,
-                oldest,
-                number,
-            } => Some(Looks {
-                reading,
-                only,
-                oldest,
-                number,
-            }),
-        })
+        let stand = reading.keys.stand().await.map_err(unavailable)?;
+        Ok(Some(Looks { reading, stand }))
+    }
+
+    /// The same, if somebody has to look at how files begin.
+    async fn looks(&self) -> Result<Option<Looks<'_>>, BlobError> {
+        let looks = self.stands().await?;
+        Ok(looks.filter(|looks| looks.stand != Stand::InTheClear))
     }
 
     /// Whether what lies in the bucket are the files, so that a link may lead there.
     pub(super) async fn holds_files(&self) -> Result<bool, BlobError> {
-        Ok(self.looks().await?.is_none())
+        let looks = self.stands().await?;
+        Ok(looks.is_none_or(|looks| looks.stand.leads_to_the_bucket()))
+    }
+
+    /// How links to a node are signed and taken now.
+    pub(super) async fn links(&self) -> Result<NodeLinks, BlobError> {
+        let looks = self.stands().await?;
+        Ok(looks.map_or(NodeLinks::Open, |looks| looks.stand.links()))
     }
 
     /// The object that begins as `begun`, of `len` bytes, as the file `key`: `None` for one
@@ -246,21 +250,30 @@ impl Bucket {
         begun: &mut Begun,
         len: u64,
     ) -> Result<Option<SealedFile>, Failed> {
-        let Looks {
-            reading,
-            only,
-            oldest,
-            ..
-        } = looks;
-        let (header, number) = match file::form(&begun.first)? {
-            FileForm::Plain if only => {
-                return Err(Failed::Not {
-                    why: "it is in the clear, and the app takes encrypted files only".into(),
-                    again: false,
-                });
+        let Looks { reading, mut stand } = looks;
+        let form = file::form(&begun.first);
+        let begins = match &form {
+            Ok(FileForm::Plain) => Begins::Plain,
+            Ok(FileForm::Sealed { number, .. }) => Begins::Sealed(*number),
+            Err(_) => Begins::Unknown,
+        };
+        let mut anew = false;
+        let oldest = loop {
+            match stand.reads(begins, anew) {
+                Reads::AsItIs => return Ok(None),
+                // Another node was told before this one, or somebody put it there.
+                Reads::Anew => {
+                    let now = reading.keys.stand_anew().await;
+                    stand = now.map_err(|why| Failed::Bucket(unavailable(why)))?;
+                    anew = true;
+                }
+                Reads::NotNow => return Err(Failed::Bucket(unavailable(NOT_NOW))),
+                Reads::Refused => return Err(in_the_clear()),
+                Reads::Opened { oldest } => break oldest,
             }
-            FileForm::Plain => return Ok(None),
-            FileForm::Sealed { header, number } => (header, number),
+        };
+        let FileForm::Sealed { header, number } = form? else {
+            return Ok(None);
         };
         // Before the key is asked for: whoever writes to the bucket does not choose which.
         if number < oldest {
@@ -333,11 +346,8 @@ impl Bucket {
         if got.meta.size != 0 {
             return None;
         }
-        if looks.only {
-            return Some(Err(Failed::Not {
-                why: "it is in the clear, and the app takes encrypted files only".into(),
-                again: false,
-            }));
+        if looks.stand.reads(Begins::Plain, false) == Reads::Refused {
+            return Some(Err(in_the_clear()));
         }
         let info = info(key, &got.meta, Some(&got.attributes));
         Some(Ok(info.into()))

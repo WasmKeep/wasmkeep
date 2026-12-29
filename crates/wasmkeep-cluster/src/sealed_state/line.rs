@@ -87,10 +87,31 @@ impl OfFiles {
 
 /// What the line has before what it says of files.
 const FILES: &str = "files=";
+/// Said there of an app whose files are in the clear, and are about to be encrypted.
+const LINKS: &str = "links";
+
+/// Where an app that has files in the clear is on its way to encrypted ones ([ADR 0063],
+/// section 8). Nothing of it for any other app: its line stays as it was.
+///
+/// [ADR 0063]: ../../../../docs/adr/0063-files-encrypted-in-the-bucket.md
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Turn {
+    /// The step before the first file is encrypted, of an app whose [`Current::files`] says
+    /// nothing: every link leads to a node, and every node looks at how a file begins. It is the
+    /// one step that can be taken back, and made again; so with when it was made (Unix ms, the
+    /// bucket's clock). Else a command that stood still meanwhile could say of the second time
+    /// what it had found of the first: the line would be the same to the letter. A heartbeat does
+    /// not say it: 0.
+    pub links: Option<u64>,
+    /// Since when no process of the app goes by the step before any more (Unix ms, the bucket's
+    /// clock), once somebody found that. Gone with the next step.
+    pub since: Option<u64>,
+}
 
 /// What `state-keys/current` says, once the app has a data key:
 /// `<number:016x> <oldest:016x> <use>`, then ` files=<use>:<oldest:016x>` once its files are
-/// encrypted, and a MAC. One object, so that a reader
+/// encrypted, or ` files=links:<made:016x>` right before, each with `:<since:016x>` once that is known
+/// ([`Turn`]), and a MAC. One object, so that a reader
 /// never sees a part of a change, and no part can go missing alone.
 ///
 /// The MAC is made with the data key it names. It keeps whoever can write to
@@ -110,10 +131,26 @@ pub struct Current {
     /// version from before this refuses a line that has it, as corrupt: it would write files in
     /// the clear.
     pub files: Option<OfFiles>,
+    /// Where it is on the way there, if it had files before.
+    pub turn: Turn,
 }
 
 impl Current {
-    /// Whether anything in it is lower than in `seen`: it went back.
+    /// The same line, which says this of files: whatever was known of the step before is of that
+    /// one alone.
+    #[must_use]
+    pub fn with_files(self, files: Option<OfFiles>, links: Option<u64>) -> Self {
+        let links = links.filter(|_| files.is_none());
+        let turn = Turn { links, since: None };
+        Self {
+            files,
+            turn,
+            ..self
+        }
+    }
+
+    /// Whether anything in it is lower than in `seen`: it went back. [`Turn::links`] may go:
+    /// nothing is encrypted by it.
     #[must_use]
     pub fn is_behind(&self, seen: &Self) -> bool {
         let files = match (self.files, seen.files) {
@@ -138,6 +175,14 @@ impl Current {
                 }),
                 (files, None) | (None, files) => files,
             },
+            turn: Turn {
+                links: (self.turn.links.max(other.turn.links))
+                    .filter(|_| self.files.is_none() && other.files.is_none()),
+                // Of the very same step.
+                since: (self.files == other.files && self.turn.links == other.turn.links)
+                    .then_some(self.turn.since.max(other.turn.since))
+                    .flatten(),
+            },
         }
     }
 
@@ -149,11 +194,22 @@ impl Current {
             number: seen.number,
             oldest: seen.oldest,
             used: Use::ALL.into_iter().find(|used| used.word() == seen.used)?,
-            files: match &seen.files {
-                None => None,
+            files: match seen.files.as_deref() {
+                None | Some(LINKS) => None,
                 Some(said) => Some(OfFiles::read(said, |n| n.parse().ok())?),
             },
+            turn: Turn {
+                links: (seen.files.as_deref() == Some(LINKS)).then_some(0),
+                since: None,
+            },
         })
+    }
+
+    /// What a heartbeat says of files: `<use>:<oldest>`, or `links`.
+    #[must_use]
+    pub fn said_of_files(&self) -> Option<String> {
+        let links = || self.turn.links.map(|_| LINKS.to_owned());
+        self.files.map(OfFiles::said).or_else(links)
     }
 
     /// The line without its MAC.
@@ -161,8 +217,13 @@ impl Current {
     pub fn shown(self) -> String {
         let hex = |number: u64| format!("{number:016x}");
         let (number, oldest, used) = (hex(self.number), hex(self.oldest), self.used.word());
-        let files = self.files.map_or_else(String::new, |files| {
-            format!(" {FILES}{}", files.spelled(hex))
+        let said = match self.files {
+            Some(files) => Some(files.spelled(hex)),
+            None => self.turn.links.map(|made| format!("{LINKS}:{}", hex(made))),
+        };
+        let since = self.turn.since.map(|since| format!(":{}", hex(since)));
+        let files = said.map_or_else(String::new, |said| {
+            format!(" {FILES}{said}{}", since.unwrap_or_default())
         });
         format!("{number} {oldest} {used}{files}")
     }
@@ -175,22 +236,38 @@ impl Current {
             let good = word.len() == 16 && word.bytes().all(hex);
             u64::from_str_radix(word, 16).ok().filter(|_| good)
         };
+        // `links:<made>`, or `<use>:<oldest>`; then `:<since>` once that is known.
+        let of_files = |word: &str| {
+            let said = word.strip_prefix(FILES)?;
+            let end = said.match_indices(':').nth(1).map(|(at, _)| at);
+            let (step, since) = said.split_at(end.unwrap_or(said.len()));
+            let since = match since {
+                "" => None,
+                since => Some(number(since.strip_prefix(':')?)?),
+            };
+            let (files, links) = match step.strip_prefix(LINKS) {
+                Some(made) => (None, Some(number(made.strip_prefix(':')?)?)),
+                None => (Some(OfFiles::read(step, number)?), None),
+            };
+            Some((files, Turn { links, since }))
+        };
         let mut words = text.split(' ');
-        let current = Self {
+        let mut current = Self {
             number: number(words.next()?)?,
             oldest: number(words.next()?)?,
             used: {
                 let word = words.next()?;
                 Use::ALL.into_iter().find(|used| used.word() == word)?
             },
-            files: match words.next() {
-                None => None,
-                Some(word) => Some(OfFiles::read(word.strip_prefix(FILES)?, number)?),
-            },
+            files: None,
+            turn: Turn::default(),
         };
-        let files = current
-            .files
-            .is_none_or(|files| current.used > Use::Unused && files.oldest <= current.number);
+        let said = words.next();
+        if let Some(word) = said {
+            (current.files, current.turn) = of_files(word)?;
+        }
+        let oldest = current.files.map_or(0, |files| files.oldest);
+        let files = said.is_none() || (current.used > Use::Unused && oldest <= current.number);
         let whole = words.next().is_none() && current.oldest <= current.number;
         (whole && files).then_some(current)
     }
@@ -218,6 +295,7 @@ mod tests {
             oldest: 2,
             used,
             files: files.map(|(used, oldest)| OfFiles { used, oldest }),
+            turn: Turn::default(),
         }
     }
 
@@ -244,7 +322,13 @@ mod tests {
         }
         for bad in [
             "unused files=sealed:0000000000000000",
-            "sealed files=links:0000000000000000",
+            "unused files=links:0000000000000000",
+            "sealed files=links",
+            "sealed files=links:0",
+            "sealed files=links0000000000000000",
+            "sealed files=links:0000000000000000:0",
+            "sealed files=sealed:0000000000000000:0",
+            "sealed files=sealed:0000000000000000:0000000000000000:",
             "sealed files=sealed:000000000000001b",
             "sealed files=sealed:0",
             "sealed files=sealed",
@@ -255,6 +339,64 @@ mod tests {
         ] {
             assert_eq!(Current::parse(&format!("{begins} {bad}")), None, "{bad}");
         }
+    }
+
+    /// The step before the first encrypted file can be taken back, and is of no app but one that
+    /// is on its way. The time since when all know a step is of that step alone.
+    #[test]
+    fn a_line_says_where_an_app_with_files_is_on_its_way() {
+        let plain = line(Use::Sealed, None);
+        let links = plain.with_files(None, Some(0x1c));
+        let since = |line: Current| Current {
+            turn: Turn {
+                since: Some(0x2b),
+                ..line.turn
+            },
+            ..line
+        };
+        let of = |used| OfFiles { used, oldest: 26 };
+        let sealed = since(links).with_files(Some(of(FilesUse::Sealed)), None);
+        assert_eq!(sealed.turn, Turn::default());
+        let begins = "000000000000001a 0000000000000002 sealed files=";
+        for (line, text, said) in [
+            (links, "links:000000000000001c", "links"),
+            (
+                since(links),
+                "links:000000000000001c:000000000000002b",
+                "links",
+            ),
+            (sealed, "sealed:000000000000001a", "sealed:26"),
+            (
+                since(sealed),
+                "sealed:000000000000001a:000000000000002b",
+                "sealed:26",
+            ),
+        ] {
+            assert_eq!(line.shown(), format!("{begins}{text}"));
+            assert_eq!(Current::parse(&line.shown()), Some(line));
+            assert_eq!(line.said_of_files().as_deref(), Some(said));
+            let heard = Current::seen(&Seen {
+                number: 26,
+                oldest: 2,
+                used: "sealed".into(),
+                files: line.said_of_files(),
+            });
+            let turn = Turn {
+                links: line.turn.links.map(|_| 0),
+                since: None,
+            };
+            assert_eq!(heard, Some(Current { turn, ..line }));
+        }
+        // Back from `links`, and on; never back from an encrypted file.
+        assert!(!plain.is_behind(&since(links)) && !links.is_behind(&plain));
+        assert!(links.is_behind(&sealed) && plain.is_behind(&sealed));
+        assert_eq!(since(links).furthest(sealed), sealed);
+        assert_eq!(plain.furthest(since(links)), links);
+        assert_eq!(links.furthest(since(links)), since(links));
+        // Made again it is another step, of which nobody knows yet since when all go by it.
+        let again = plain.with_files(None, Some(0x2c));
+        assert_ne!(again, links);
+        assert_eq!(since(links).furthest(again), again);
     }
 
     #[test]

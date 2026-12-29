@@ -777,6 +777,9 @@ pub(crate) struct Metrics {
     /// Sweep records the blob sweep acted on, by app and `outcome` (ADR
     /// 0030, section 7).
     pub(crate) blob_sweeps: Family<AtomicU64>,
+    /// Files in the clear that this node came to write back encrypted, by app and `outcome`
+    /// (ADR 0063, section 8).
+    pub(crate) files_sealed_again: Family<AtomicU64>,
     /// File calls, by app, `op` and `outcome`.
     pub(crate) blob_ops: Family<AtomicU64>,
     pub(crate) blob_unanswered: Family<AtomicU64>,
@@ -1729,6 +1732,16 @@ pub(crate) const BLOB_SWEEP_OUTCOMES: [&str; 6] = [
     "failed",
     "old_epoch",
 ];
+/// `outcome` of `wasmkeep_blob_sealed_again_total` (ADR 0063, section 8): written back encrypted
+/// (`sealed`), left alone since the app wrote or deleted it meanwhile (`changed`), one that
+/// cannot be done on this bucket (`stuck`), and one to try again (`failed`).
+pub(crate) const FILE_SEALED_AGAIN_OUTCOMES: [&str; 4] = ["sealed", "changed", "stuck", "failed"];
+/// Counts one such file of the app `app` names.
+pub(crate) fn file_sealed_again(app: &str, outcome: &str) {
+    inc(&METRICS
+        .files_sealed_again
+        .get_in(app, &[("outcome", outcome)]));
+}
 /// Counts a connection to the HTTPS port once its handshake ended with `outcome`, or it was
 /// closed before one.
 pub(crate) fn https_connection(outcome: &str) {

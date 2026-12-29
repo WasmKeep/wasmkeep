@@ -3463,10 +3463,20 @@ async fn carry_keys(
     let read = read.with_context(failed)?;
     read.has_keys(app, under).await.with_context(failed)?;
     ensure!(
-        now.files.is_none() || copied.looked,
+        now.files.is_none() || copied.seals != files::Seals::No,
         "{}: it began to encrypt its files while the backup ran. Run it again",
         failed()
     );
+    if let Some(file) = &copied.clear
+        && copied.seals != files::Seals::Only
+        && now.files.map(|files| files.used) == Some(FilesUse::SealedOnly)
+    {
+        bail!(
+            "the backup stopped at the files of {of}, and completed no run: the last of them was \
+             encrypted while it ran, and it had copied some before that ({file} is one), which the \
+             app takes no more. Run it again"
+        );
+    }
     let found = read.has_file_keys(app, &copied.under).await;
     found.with_context(|| {
         format!(

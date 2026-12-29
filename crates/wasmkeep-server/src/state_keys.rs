@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 use crate::sealed::{DataKey, DataKeyId, KEY_LEN};
 use crate::secret_store::{bucket_description, is_denied_delete};
 pub use wasmkeep_cluster::sealed_state::standing::Marked;
-pub use wasmkeep_cluster::sealed_state::{Current, FilesUse, OfFiles, Use};
+pub use wasmkeep_cluster::sealed_state::{Current, FilesUse, OfFiles, Turn, Use};
 
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
 
@@ -73,8 +73,8 @@ pub use carry::{Adoption, Bring, Carried};
 pub use copies::Tried;
 pub use history::{History, Under};
 pub use operate::{
-    Estimate, Finish, Finished, Left, Lost, OperateError, Operator, Rewrite, Rotated, Sealed, Wait,
-    WithoutARecord,
+    Estimate, FilesLeft, FilesStep, Finish, Finished, Left, Lost, OperateError, Operator, Rewrite,
+    Rotated, Sealed, Wait, WithoutARecord,
 };
 pub(crate) use operate::{MARK_BACK_WITHIN, seen};
 pub use report::{Copy, Number, Report, Standing};
@@ -717,6 +717,7 @@ impl Next<'_> {
             oldest: 0,
             used: Use::Unused,
             files: None,
+            turn: Turn::default(),
         });
         match self {
             Self::Rotated => Current { number, ..before },
@@ -728,6 +729,7 @@ impl Next<'_> {
                     oldest: number,
                     ..files
                 }),
+                turn: before.turn,
             },
             Self::Anew { files: true, .. } | Self::Encrypted => Current {
                 number,
@@ -737,6 +739,7 @@ impl Next<'_> {
                     used: before.files.map_or(FilesUse::Sealed, |files| files.used),
                     oldest: number,
                 }),
+                turn: Turn::default(),
             },
         }
     }
@@ -1250,6 +1253,15 @@ impl StateKeys {
     pub(crate) async fn is_first(&self, number: u64, version: &str) -> Result<bool, StateKeyError> {
         let found = self.fetch(&copy_name(number, FIRST)).await?;
         Ok(found.is_some_and(|(body, _)| body == format!("{version}\n").as_bytes()))
+    }
+
+    /// Whether data key `number` was drawn by a deploy that began the app encrypted: a version is
+    /// noted beside it.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(crate) async fn is_of_a_first(&self, number: u64) -> Result<bool, StateKeyError> {
+        Ok(self.fetch(&copy_name(number, FIRST)).await?.is_some())
     }
 
     async fn draw(

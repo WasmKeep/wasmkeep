@@ -172,6 +172,7 @@ async fn main() -> anyhow::Result<()> {
                     oldest: 0,
                     used,
                     files: None,
+                    turn: wasmkeep_server::state_keys::Turn::default(),
                 });
                 keys.advance(own, from, to).await?;
             }

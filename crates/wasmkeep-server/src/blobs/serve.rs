@@ -88,21 +88,13 @@ where
     if req.uri().query().is_some() {
         return refuse(StatusCode::FORBIDDEN, "this link is not valid\n");
     }
-    let bad = || {
-        crate::metrics::blob_node_link(blobs.labels(), "bad_token");
-        refuse(StatusCode::FORBIDDEN, "this link is not valid\n")
-    };
-    let not_yet = || {
-        refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "links are not served yet; retry\n",
-        )
-    };
+    let bad = || bad(blobs);
     // Which keys a token is checked under is its form's to say, and what is done with one
     // that opens is the app's: a link of the form that whoever reads the bucket can make
     // is never taken for a file of an app that encrypts its files. No bucket is asked
     // before a MAC holds.
-    let token = if super::token::is_sealed_form(spelled) {
+    let open_form = !super::token::is_sealed_form(spelled);
+    let token = if !open_form {
         let Ok(keys) = links.sealed() else {
             return bad();
         };
@@ -117,14 +109,10 @@ where
         let Ok(token) = Token::open(spelled, key) else {
             return bad();
         };
-        match blobs.files_encrypted().await {
-            Ok(false) => token,
-            Ok(true) => {
-                crate::metrics::blob_node_link(blobs.labels(), "bad_token");
-                return refuse(StatusCode::FORBIDDEN, "this link is not valid\n");
-            }
-            Err(_) => return not_yet(),
+        if let Some(no) = refused_now(blobs, open_form).await {
+            return no;
         }
+        token
     };
     // Under this app's key, so its own; the fields are checked anyway.
     if token.tenant != links.tenant || token.app != links.app || token.epoch != links.epoch {
@@ -155,10 +143,27 @@ where
                 filename: filename.as_deref(),
                 left: token.expires_at_ms.saturating_sub(now) / 1_000,
             };
+            // This node may have heard only from the file that files are encrypted. Then such a
+            // link gives none of it.
+            let still = async |answer: Response<HyperOutgoingBody>| {
+                if let Some(no) = refused_now(blobs, open_form).await {
+                    return no;
+                }
+                // A range that is not in the file is an answer too.
+                let good = [
+                    StatusCode::OK,
+                    StatusCode::PARTIAL_CONTENT,
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                ];
+                if good.contains(&answer.status()) {
+                    crate::metrics::blob_node_link(blobs.labels(), "ok");
+                }
+                answer
+            };
             if req.method() == hyper::Method::HEAD {
                 let mut r = describe(blobs, &ns, &token.key, &link).await;
                 *r.body_mut() = nothing();
-                return r;
+                return still(r).await;
             }
             let Some(open) = super::downloads::process().begin() else {
                 crate::metrics::blob_node_link(blobs.labels(), "full");
@@ -170,7 +175,7 @@ where
                 r.headers_mut().insert(hyper::header::RETRY_AFTER, wait);
                 return r;
             };
-            download(blobs, &ns, &token.key, &link, req.headers(), open).await
+            still(download(blobs, &ns, &token.key, &link, req.headers(), open).await).await
         }
         Grant::Upload { size, content_type } => {
             if req.method() != hyper::Method::PUT {
@@ -179,8 +184,33 @@ where
                     "an upload link takes PUT only\n",
                 );
             }
-            upload(blobs, &ns, &token, *size, content_type, req).await
+            upload(blobs, &ns, &token, *size, content_type, open_form, req).await
         }
+    }
+}
+
+fn bad(blobs: &Blobs) -> Response<HyperOutgoingBody> {
+    crate::metrics::blob_node_link(blobs.labels(), "bad_token");
+    refuse(StatusCode::FORBIDDEN, "this link is not valid\n")
+}
+
+fn not_yet() -> Response<HyperOutgoingBody> {
+    refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "links are not served yet; retry\n",
+    )
+}
+
+/// The refusal of a link of the form that whoever reads the bucket can make (`open_form`), by how
+/// the app's files stand now; `None`: it is good.
+async fn refused_now(blobs: &Blobs, open_form: bool) -> Option<Response<HyperOutgoingBody>> {
+    if !open_form {
+        return None;
+    }
+    match blobs.node_links().await {
+        Ok(links) if links.takes_open() => None,
+        Ok(_) => Some(bad(blobs)),
+        Err(_) => Some(not_yet()),
     }
 }
 
@@ -272,13 +302,7 @@ async fn describe(
     link: &Link<'_>,
 ) -> Response<HyperOutgoingBody> {
     match blobs.head(ns, key).await {
-        Ok(Some(info)) => {
-            let r = head_of(link, key, &info);
-            if r.status() == StatusCode::OK {
-                crate::metrics::blob_node_link(blobs.labels(), "ok");
-            }
-            r
-        }
+        Ok(Some(info)) => head_of(link, key, &info),
         Ok(None) => no_file(),
         Err(_) => unread(),
     }
@@ -356,7 +380,6 @@ async fn download(
             let (start, length) = match wanted(headers, &info).and_then(|r| one_range(r, info.size))
             {
                 Some(Err(())) => {
-                    crate::metrics::blob_node_link(blobs.labels(), "ok");
                     let mut r = refuse(
                         StatusCode::RANGE_NOT_SATISFIABLE,
                         "the range starts past the end of the file\n",
@@ -399,7 +422,6 @@ async fn download(
         });
         *r.body_mut() = BodyExt::map_err(StreamBody::new(stream), wasmtime_wasi_http::Error::from)
             .boxed_unsync();
-        crate::metrics::blob_node_link(blobs.labels(), "ok");
         return r;
     }
     unread()
@@ -450,6 +472,7 @@ async fn upload<B>(
     token: &Token,
     size: u64,
     content_type: &str,
+    open_form: bool,
     req: Request<B>,
 ) -> Response<HyperOutgoingBody>
 where
@@ -499,7 +522,15 @@ where
     let req_body = req.into_body();
     match tokio::time::timeout(
         left,
-        receive(blobs, ns, &token.key, size, content_type, req_body),
+        receive(
+            blobs,
+            ns,
+            &token.key,
+            size,
+            content_type,
+            open_form,
+            req_body,
+        ),
     )
     .await
     {
@@ -536,6 +567,7 @@ async fn receive<B>(
     key: &str,
     size: u64,
     content_type: &str,
+    open_form: bool,
     mut body: B,
 ) -> Response<HyperOutgoingBody>
 where
@@ -631,6 +663,10 @@ where
             );
         }
     };
+    // The body may have taken an hour, and files may be encrypted since.
+    if let Some(no) = refused_now(blobs, open_form).await {
+        return no;
+    }
     let write = Write {
         content_type: content_type.to_owned(),
         condition: Condition::Absent,

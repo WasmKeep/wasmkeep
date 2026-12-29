@@ -21,7 +21,7 @@
 //!
 //! [ADR 0051]: ../../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 
-use super::{Current, HALF_WAY, OfFiles, SealedState, Seen, Use};
+use super::{Current, HALF_WAY, SealedState, Seen, Use};
 
 /// What the record of the app's upgrade floor says of its encryption, for a node that may
 /// not read its data keys.
@@ -468,15 +468,14 @@ impl<W: Clone + PartialEq> Standing<W> {
         }
     }
 
-    /// How the app's files are encrypted; `Some(None)`: they are in the clear. `None`: this
-    /// node has to look first. An app gets encrypted files at its first deploy alone, before a
-    /// node runs it, so one that is known to run without stays so.
+    /// The line that says how the app's files stand; `Some(None)`: there is none, and they are in
+    /// the clear, as its state is. `None`: this node has to look first.
     #[must_use]
-    pub fn files(&self) -> Option<Option<OfFiles>> {
+    pub fn files(&self) -> Option<Option<Current>> {
         match self.stands {
             Stands::NotAsked => Some(None),
             Stands::Plain if !self.must_look() => Some(None),
-            Stands::Sealed(line) => Some(line.files),
+            Stands::Sealed(line) => Some(Some(line)),
             Stands::Plain | Stands::Unread => None,
         }
     }
@@ -899,7 +898,7 @@ impl<W: Clone + PartialEq> Standing<W> {
                 number: line.number,
                 oldest: line.oldest,
                 used: line.used.word().into(),
-                files: line.files.map(OfFiles::said),
+                files: line.said_of_files(),
             }),
             refused: reason.map(|reason| reason.word().to_owned()),
             lacks: match reason {
@@ -933,6 +932,7 @@ impl<W> Reason<W> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::super::Turn;
     use super::*;
 
     const NODE: Node = Node {
@@ -948,6 +948,7 @@ mod tests {
             oldest: 0,
             used,
             files: None,
+            turn: Turn::default(),
         }
     }
 

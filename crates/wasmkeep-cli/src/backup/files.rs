@@ -12,7 +12,7 @@ use object_store::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use wasmkeep_server::StateRoot;
 use wasmkeep_server::sealed::file::{self, FileForm, Opening, SealedFile};
-use wasmkeep_server::sealed::{Form, PEEK_LEN, SealedError};
+use wasmkeep_server::sealed::{Form, PEEK_LEN};
 use wasmkeep_server::state_keys::{FilesUse, OfFiles};
 
 /// A file larger than this is spooled to disk while its digest is
@@ -27,13 +27,10 @@ const FRONT: &str = "_front/main/0";
 /// ([`reading::form_of`]).
 const PLAIN: &str = "plain";
 
-/// Whether a file begins as an encrypted one does, of this form or of a later one, whole or not. An
-/// app that takes none may have such a file too.
+/// Whether a file begins as an encrypted one does, whatever form it says after that. An app that
+/// takes none may have such a file too.
 fn is_marked(first: &[u8]) -> bool {
-    matches!(
-        file::form(first),
-        Ok(FileForm::Sealed { .. }) | Err(SealedError::LaterForm(_) | SealedError::CutShort(_))
-    )
+    !matches!(file::form(first), Ok(FileForm::Plain))
 }
 /// Of a file's entry in a run: when the file was written (Unix ms), by its bucket. Entries from
 /// before 0.26 have none, and older versions pass over it.
@@ -289,6 +286,7 @@ pub(super) async fn copy_app(
     let mut chunks = Vec::new();
     let mut count = 0u64;
     let mut marked = None;
+    let mut clear = None;
     let mut plain = true;
     let mut under = FileKeys::new();
     while let Some(entry) = copying.try_next().await? {
@@ -303,8 +301,11 @@ pub(super) async fn copy_app(
                 text(&entry, "rel")?
             );
         }
-        if marked.is_none() && entry[PLAIN] == false {
+        if entry[PLAIN] == false && marked.is_none() {
             marked = Some(text(&entry, "rel")?.to_owned());
+        }
+        if entry[PLAIN] == true && clear.is_none() {
+            clear = Some(text(&entry, "rel")?.to_owned());
         }
         chunk.push(entry);
         count += 1;
@@ -318,9 +319,10 @@ pub(super) async fn copy_app(
     Ok(Copied {
         fields: json!({"blob_epoch":epoch,"files":chunks,"file_count":count}),
         marked,
+        clear,
         plain,
         under,
-        looked: seals != Seals::No,
+        seals,
     })
 }
 
@@ -341,13 +343,15 @@ pub(super) struct Copied {
     pub(super) fields: Value,
     /// One that begins as an encrypted one does.
     pub(super) marked: Option<String>,
+    /// One that says that it does not.
+    pub(super) clear: Option<String>,
     /// Each file says that it does not.
     pub(super) plain: bool,
     /// The data keys they need, if they are of an app that takes encrypted files.
     pub(super) under: FileKeys,
-    /// Whether `under` is of each file. Of an app that takes none that is encrypted, those of an
-    /// earlier run are not looked at.
-    pub(super) looked: bool,
+    /// What the app's line said before. If [`Seals::No`], those of an earlier run were not looked
+    /// at, and `under` is not of each file.
+    pub(super) seals: Seals,
 }
 
 /// Adds what the file of `entry` is encrypted under, if the entry says so.
@@ -630,14 +634,102 @@ impl Bodies<'_> {
     }
 }
 
+/// How many files are named of those that are in the way.
+const NAMED: usize = 5;
+
 /// What the files that a restore writes need of the target.
 #[derive(Debug, Default)]
 pub(super) struct Needs {
     /// By the number of the data key that opens them, the name of one.
     pub(super) sealed: BTreeMap<u64, String>,
-    /// One that is in the clear, of an app that takes such files. Not one that lies in an app which
-    /// takes none: its nodes refuse it here as they did there.
+    /// One that is in the clear, of an app that takes such files.
     pub(super) plain: Option<String>,
+    /// One in the clear that begins as an encrypted one does. A node of an app that encrypts its
+    /// files would take it for one, and not open it.
+    marked: Option<String>,
+    /// The entries, of an app that was not encrypted, from before a run said how a file begins.
+    unsaid: Vec<Value>,
+    /// One of those that begins so, if any does, once the archive was asked.
+    looked: tokio::sync::OnceCell<Option<String>>,
+    /// Those in the clear of an app that takes none: how many, and the first of them. Its nodes
+    /// refuse them here as they did there.
+    refused: (u64, Vec<String>),
+}
+
+/// The archive of a run, and how it is read.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Archive<'a> {
+    pub(super) store: &'a Store,
+    pub(super) prefix: &'a str,
+    pub(super) lanes: &'a Lanes,
+}
+
+impl Needs {
+    /// One in the clear that begins as an encrypted one does. Only a restore into an app that
+    /// encrypts its files has to know: where the run does not say it, the beginning of each file is
+    /// read, once.
+    pub(super) async fn marked(&self, from: &Archive<'_>) -> anyhow::Result<Option<&str>> {
+        if self.marked.is_some() {
+            return Ok(self.marked.as_deref());
+        }
+        let looked = self.looked.get_or_try_init(|| self.look(from)).await?;
+        Ok(looked.as_deref())
+    }
+
+    async fn look(&self, from: &Archive<'_>) -> anyhow::Result<Option<String>> {
+        let lanes = from.lanes;
+        // One object may hold several files.
+        let objects: BTreeMap<_, _> = self
+            .unsaid
+            .iter()
+            .map(|entry| (entry["sha256"].as_str(), entry))
+            .collect();
+        let count = objects.len() as u64;
+        if count > 0 {
+            lanes.step("reading how the backup's files begin", 0, count);
+        }
+        let found = std::sync::Mutex::new(None);
+        lanes
+            .each(objects.into_values(), |entry| {
+                let found = &found;
+                async move {
+                    let rel = text(entry, "rel")?;
+                    let first = lanes
+                        .carry(PEEK_LEN as u64, async || {
+                            reading::first_bytes(from.store, from.prefix, entry).await
+                        })
+                        .await
+                        .with_context(|| format!("file {rel}"))?;
+                    if is_marked(&first) {
+                        let mut found = found.lock().unwrap_or_else(|p| p.into_inner());
+                        found.get_or_insert_with(|| rel.to_owned());
+                    }
+                    lanes.did(0, 1);
+                    Ok(())
+                }
+            })
+            .await?;
+        Ok(found.into_inner().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// What whoever restores `app` hears of the files that its nodes refuse, if there are any.
+    pub(super) fn says_refused(&self, app: &str) -> Option<String> {
+        let (count, named) = &self.refused;
+        (*count > 0).then(|| {
+            let more = if *count > named.len() as u64 {
+                ", ..."
+            } else {
+                ""
+            };
+            format!(
+                "{count} files of {app} are in the clear in this backup, and the app takes \
+                 encrypted files only: its nodes refuse them, as they did where the backup was \
+                 made. They are in the bucket as they are. Have the app write them again, or \
+                 delete them: {}{more}",
+                named.join(", ")
+            )
+        })
+    }
 }
 
 impl Needs {
@@ -711,12 +803,28 @@ pub(super) async fn verify(
         (Some(deep), _) => deep.needs.into_inner().unwrap_or_else(|e| e.into_inner()),
         // An app that was not encrypted at all.
         (None, Some(wanted)) => {
-            let rels = entries.iter().filter_map(|entry| entry["rel"].as_str());
+            let first = |is: fn(&Value) -> bool| {
+                let mut of = entries.iter().filter(|entry| is(entry));
+                let rel = of.find_map(|entry| {
+                    let rel = entry["rel"].as_str()?;
+                    included(wanted, rel).then_some(rel)
+                });
+                rel.map(str::to_owned)
+            };
             Needs {
-                plain: rels
-                    .into_iter()
-                    .find(|rel| included(wanted, rel))
-                    .map(str::to_owned),
+                plain: first(|_| true),
+                marked: first(|entry| entry[PLAIN] == false),
+                // As in every archive from before 0.26.
+                unsaid: entries
+                    .iter()
+                    .filter(|entry| entry[PLAIN].is_null())
+                    .filter(|entry| {
+                        entry["rel"]
+                            .as_str()
+                            .is_some_and(|rel| included(wanted, rel))
+                    })
+                    .cloned()
+                    .collect(),
                 ..Needs::default()
             }
         }
@@ -894,17 +1002,27 @@ impl<'a> Deep<'a> {
         };
         if form == FileForm::Plain {
             let mut of = names.iter().filter(|rel| self.wants(rel));
+            let mut needs = self.needs.lock().unwrap_or_else(|e| e.into_inner());
             match (self.files, self.wanted) {
                 (Some(FilesUse::SealedOnly), None) => bail!(
                     "it is in the clear, and the app takes encrypted files only: something else \
                      wrote it"
                 ),
-                (Some(FilesUse::SealedOnly), Some(_)) => {}
-                (None | Some(FilesUse::Sealed), _) => {
-                    let mut needs = self.needs.lock().unwrap_or_else(|e| e.into_inner());
-                    if let (None, Some(rel)) = (&needs.plain, of.next()) {
-                        needs.plain = Some((*rel).to_owned());
+                (Some(FilesUse::SealedOnly), Some(_)) => {
+                    let (count, named) = &mut needs.refused;
+                    for rel in of {
+                        *count += 1;
+                        if named.len() < NAMED {
+                            named.push((*rel).to_owned());
+                        }
                     }
+                }
+                (None | Some(FilesUse::Sealed), _) => {
+                    let rel = of.next().map(|rel| (*rel).to_owned());
+                    if is_marked(first) && needs.marked.is_none() {
+                        needs.marked.clone_from(&rel);
+                    }
+                    needs.plain = needs.plain.take().or(rel);
                 }
             }
         }

@@ -195,6 +195,7 @@ async fn an_actor_that_runs_all_the_while_is_sealed_again_under_its_hold() {
         oldest: 0,
         used,
         files: None,
+        turn: wasmkeep_server::state_keys::Turn::default(),
     };
     keys.advance(secrets, line(Use::Unused), line(Use::Sealed))
         .await
@@ -807,6 +808,7 @@ async fn a_conversion_and_a_rotation_end_while_actors_write() {
         oldest: 1,
         used: Use::SealedOnly,
         files: None,
+        turn: wasmkeep_server::state_keys::Turn::default(),
     };
     assert_eq!(line, ended);
     assert!(all_under(1)(&keys.history(None).await.unwrap()));

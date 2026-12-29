@@ -129,6 +129,13 @@ impl Drop for Flight<'_> {
     }
 }
 
+impl std::fmt::Debug for Lanes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("Lanes");
+        shown.field("width", &self.width).finish_non_exhaustive()
+    }
+}
+
 fn kib(bytes: u64, most: u64) -> u32 {
     u32::try_from(bytes.min(most).div_ceil(1 << 10)).unwrap_or(u32::MAX)
 }

@@ -173,6 +173,7 @@ impl App {
             oldest,
             used,
             files: None,
+            turn: wasmkeep_cluster::sealed_state::Turn::default(),
         };
         self.keys.advance(&self.own(), from, to).await.unwrap();
     }

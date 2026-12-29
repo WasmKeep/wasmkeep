@@ -88,6 +88,7 @@ impl Cluster {
             oldest: 0,
             used,
             files: None,
+            turn: wasmkeep_server::state_keys::Turn::default(),
         });
         app.advance(keys, from, to).await.unwrap();
         app

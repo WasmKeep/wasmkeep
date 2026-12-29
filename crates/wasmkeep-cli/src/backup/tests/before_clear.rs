@@ -265,9 +265,20 @@ async fn an_undo_run_made_unread_is_read_before_the_clear() {
 
 /// The bodies read of the archive's objects.
 #[derive(Debug)]
-struct Reads {
+pub(super) struct Reads {
     inner: Store,
     of: Mutex<BTreeMap<String, usize>>,
+}
+impl Reads {
+    pub(super) fn of(inner: &Store) -> Arc<Self> {
+        Arc::new(Self {
+            inner: inner.clone(),
+            of: Mutex::default(),
+        })
+    }
+    pub(super) fn count(&self, key: &str) -> usize {
+        self.of.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
 }
 impl std::fmt::Display for Reads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
