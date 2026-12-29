@@ -677,6 +677,7 @@ fn kind(e: &anyhow::Error) -> &'static str {
             SecretStoreError::Corrupt(_) => "corrupt",
             SecretStoreError::Missing(_) => "missing",
             SecretStoreError::Sealed(..) => "sealed",
+            SecretStoreError::Unknown { .. } => "unknown",
         };
     }
     if e.is::<object_store::Error>() {
