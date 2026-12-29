@@ -37,6 +37,8 @@ use wasmkeep_cluster::node_lease::OwnerRecord;
 mod owed;
 #[path = "witness_rewrite.rs"]
 mod rewrite;
+#[path = "witness_stamp.rs"]
+mod stamp;
 #[path = "witness_sweep.rs"]
 mod sweep;
 
