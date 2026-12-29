@@ -24,6 +24,18 @@ fn credentials(dir: &tempfile::TempDir, name: &str, data: String) {
     }
 }
 
+/// The timers here make a backup on every full hour. A test that runs across one gets a backup more
+/// than it wrote about, so none begins in the last minute before it.
+async fn away_from_the_hour() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let left = 3600 - now.as_secs() % 3600;
+    if left <= 60 {
+        tokio::time::sleep(Duration::from_secs(left + 1)).await;
+    }
+}
+
 struct Timer {
     dir: tempfile::TempDir,
     live: Arc<S3>,
@@ -42,6 +54,7 @@ fn cli(bucket: &S3) -> Command {
 
 impl Timer {
     async fn new() -> Self {
+        away_from_the_hour().await;
         let dir = tempfile::tempdir().unwrap();
         let live = S3::start("live", "us-east-1").await;
         let archive = S3::start("archive", "eu-west-3").await;
