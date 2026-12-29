@@ -20,6 +20,23 @@ pub(super) struct HistoryGate {
     failed: Option<(tokio::time::Instant, String)>,
 }
 
+impl HistoryGate {
+    /// The answer once a read was tried. The one before stays while there is no newer, but
+    /// an "open" only for `horizon`, in which a node counts as live after its last
+    /// heartbeat: past it, one that this node never saw may be up and not go by the record.
+    fn answer(&self, horizon: Duration) -> Result<bool, String> {
+        let why = |failed: &Option<(_, String)>| match failed {
+            Some((_, why)) => why.clone(),
+            None => "no answer".into(),
+        };
+        match self.read {
+            Some((at, true)) if at.elapsed() > horizon => Err(why(&self.failed)),
+            Some((_, open)) => Ok(open),
+            None => Err(why(&self.failed)),
+        }
+    }
+}
+
 impl Cluster {
     /// Whether the gate of ADR 0068 is open for this app
     /// ([`wasmkeep_cluster::upgrade::history_by_record`]): its upgrade floor is there, and
@@ -27,12 +44,13 @@ impl Cluster {
     /// or in an app whose records carry no head.
     ///
     /// Read at most every [`TTL`], once for all who ask meanwhile. While there is no
-    /// answer the last one is kept: it goes from shut to open once, but for a node that
-    /// passed its checks before the floor was written and is seen only later. Beside that
-    /// one, a node that still goes by the record refuses what it would, or serves the same.
+    /// answer the last one is kept, an "open" for one heartbeat horizon: it goes from shut
+    /// to open once, but for a node that passed its checks before the floor was written and
+    /// is seen only later. Beside that one, a node that still goes by the record refuses
+    /// what it would, or serves the same.
     ///
     /// # Errors
-    /// It was never read, and there is no answer now.
+    /// There is no answer now, and none from before that still counts.
     pub(crate) async fn history_by_record(&self) -> Result<bool, String> {
         let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
         let can = self.own_minor.as_ref().is_ok_and(|this| *this >= release);
@@ -60,11 +78,7 @@ impl Cluster {
                 Err(why) => gate.failed = Some((tokio::time::Instant::now(), why)),
             }
         }
-        match (gate.read, &gate.failed) {
-            (Some((_, open)), _) => Ok(open),
-            (None, Some((_, why))) => Err(why.clone()),
-            (None, None) => Err("no answer".into()),
-        }
+        gate.answer(Duration::from_millis(self.heartbeat_horizon_ms))
     }
 
     async fn read_history_gate(&self) -> Result<bool, String> {
@@ -90,5 +104,29 @@ impl Cluster {
                 && wasmkeep_cluster::membership::is_live(n, now, self.heartbeat_horizon_ms)
         });
         Ok(wasmkeep_cluster::upgrade::history_by_record(Ok(floor), live).is_ok())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// While every read of the gate fails, "shut" stands and "open" does not for long.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_gate_that_cannot_be_read_again_is_no_answer_after_a_while() {
+        let horizon = Duration::from_secs(35);
+        let mut gate = HistoryGate::default();
+        assert!(gate.answer(horizon).is_err(), "never read");
+        let at = tokio::time::Instant::now();
+        gate.read = Some((at, true));
+        assert_eq!(gate.answer(horizon), Ok(true));
+        tokio::time::advance(horizon).await;
+        gate.failed = Some((tokio::time::Instant::now(), "listing the nodes".into()));
+        assert_eq!(gate.answer(horizon), Ok(true), "the last moment");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(gate.answer(horizon), Err("listing the nodes".into()));
+        gate.read = Some((at, false));
+        assert_eq!(gate.answer(horizon), Ok(false));
     }
 }
