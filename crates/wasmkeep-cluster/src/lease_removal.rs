@@ -889,17 +889,27 @@ impl Remover {
         F: std::future::Future<Output = ()>,
     {
         let listing = NodeListing::read(bucket, clock).await;
-        self.round_from(listing, bucket, clock, app, settings, give_up, go_on)
-            .await
+        self.round_from(
+            listing,
+            bucket,
+            clock,
+            app,
+            settings,
+            give_up,
+            go_on,
+            || Some(()),
+        )
+        .await
     }
 
     /// Continue [`Self::round`] from this round's listing, retaining its
-    /// original start even if delivery was late.
+    /// original start even if delivery was late. Hold the guard from
+    /// `try_marks` only while ending stale marks. Without it, skip those marks.
     ///
     /// # Errors
     /// As for [`Self::round`], including its backoff on listing failure.
     #[allow(clippy::too_many_arguments, reason = "the round and its first request")]
-    pub async fn round_from<B, C, F>(
+    pub async fn round_from<B, C, F, G>(
         &mut self,
         listing: NodeListing,
         bucket: &B,
@@ -908,6 +918,7 @@ impl Remover {
         settings: &Settings,
         give_up: impl Fn() -> F,
         go_on: impl Fn() -> bool,
+        try_marks: impl FnOnce() -> Option<G>,
     ) -> Result<Round, BucketError>
     where
         B: Bucket + Keys + Directory + Store,
@@ -983,7 +994,9 @@ impl Remover {
 
         // Marks that stayed: a removal that did not finish. Each the very
         // mark read, by its version.
-        if self.fault != Fault::MarksKept {
+        if self.fault != Fault::MarksKept
+            && let Some(_guard) = try_marks()
+        {
             let mut stale: Vec<(u64, String, Version)> = self
                 .seen
                 .iter()

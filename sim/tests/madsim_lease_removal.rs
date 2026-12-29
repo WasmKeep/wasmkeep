@@ -1401,10 +1401,26 @@ fn a_shared_listing_keeps_its_original_removal_deadline() {
                             &settings(),
                             give_up,
                             || false,
+                            || Some(()),
                         )
                         .await
                         .unwrap();
                     assert!(first.ended.is_empty());
+                    // A sibling is ending marks. Leave this one to it.
+                    let busy = Remover::new()
+                        .round_from(
+                            listed.clone(),
+                            &bucket,
+                            &clock,
+                            APP,
+                            &settings(),
+                            give_up,
+                            || true,
+                            || None::<()>,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(busy.ended.is_empty());
                     sleep(Duration::from_secs(5)).await;
                     let late = Remover::new()
                         .round_from(
@@ -1415,6 +1431,7 @@ fn a_shared_listing_keeps_its_original_removal_deadline() {
                             &settings(),
                             give_up,
                             || true,
+                            || Some(()),
                         )
                         .await
                         .unwrap();

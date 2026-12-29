@@ -204,6 +204,7 @@ impl NodeProcess {
                 let connector = ClusterConnector::new(tls.clone(), refuse_plaintext);
                 let t = Arc::new(Transport {
                     polls: Default::default(),
+                    ending_marks: Default::default(),
                     tls,
                     refuse_plaintext,
                     prefix: config.prefix.clone(),
@@ -306,6 +307,8 @@ impl Drop for Joined {
 /// The process's transport to other nodes, and its view of `nodes/`.
 pub(crate) struct Transport {
     pub(super) polls: super::periodic::Polls,
+    /// Only one app may recheck and delete stale marks at a time.
+    pub(super) ending_marks: tokio::sync::Mutex<()>,
     /// Refuse mode (ADR 0011, phase B), as its first app chose it.
     refuse_plaintext: bool,
     /// The bucket prefix its apps share.
