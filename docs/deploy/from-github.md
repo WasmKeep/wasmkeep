@@ -61,7 +61,6 @@ jobs:
           mkdir -p "out/$(dirname "$file")"
           cp "$file" "out/$file"
           cp wasmkeep.toml out/
-          printf '%s %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" >out/origin
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: shop-${{ github.run_id }}-${{ github.run_attempt }}
@@ -80,9 +79,6 @@ jobs:
         with:
           name: shop-${{ github.run_id }}-${{ github.run_attempt }}
           path: app
-      - name: Check the run and commit
-        run: |
-          printf '%s %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" | cmp - app/origin
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532
       - uses: WasmKeep/wasmkeep/.github/actions/deploy@FULL_COMMIT
         id: publish
@@ -99,15 +95,25 @@ jobs:
 
 Use the same concurrency group for every workflow in this repository that
 deploys to this bucket, prefix and app. A new run must not cancel a switch.
-The download takes its artifact from this run alone. A deploy from a
-different attempt fails the check. The deploy job checks out no code and
-runs no build. The action refuses pull requests and forks.
+The download takes its artifact from this run and attempt alone, so the
+deploy job cannot be run again without the build. The deploy job checks
+out no code and runs no build.
+
+**"Re-run all jobs" on an old run builds its old commit and, once
+approved, puts that version back.** Look at the commit before you approve.
+
+The action refuses events of pull requests, runs that one started, and
+forks. It cannot see that another workflow, started by a comment or by
+hand, built the code of a pull request. Do not use it in such a workflow.
+The environment's branch rule and approval are the protection there.
 
 Copy every component, plain configuration file and asset the
 [project file](../project-file.md) names, keeping the same paths. Include
 no local values or secrets. The action passes `--no-build --confined`.
 On Unix, `--confined` requires a project file, refuses absolute paths
 and `..` in it, and follows no symbolic link, even to the project itself.
+Only the rules of a scheduled job's time zone come from the runner's
+`/usr/share/zoneinfo`.
 If the file has build commands, pass `--no-build` when using the flag by
 hand too. The action checks that `app` matches the file. To approve a
 changed deploy with assets, add `yes: 'true'` under `with`. It defaults
@@ -117,9 +123,14 @@ to false. Removing assets needs no prompt.
 
 For the counter above, scope the grants to `prod/` in `example`.
 The following paths are relative to that prefix. The app already has a
-current floor and uses ordinary strict writes. Check that a read of an
-absent object under these grants reports it missing. A permission error
-there stops the deploy.
+current floor and uses ordinary strict writes.
+
+A deploy looks for objects that are normally absent, and a permission
+error there stops it before it writes anything. AWS S3 reports an absent
+object as missing only to a key with `s3:ListBucket` on the bucket without
+a condition on the prefix. Such a key can list the name of every object in
+the bucket, so give the cluster a bucket of its own there. Try the key with
+a deploy that changes nothing.
 
 - Read `control/changed` for the connection check and
   `formats/acme/shop/floor` for the upgrade check. List and read
@@ -153,14 +164,15 @@ outputs, for example `steps.publish.outputs.result`. The output
 `version` is the app version, `seq` its deploy sequence and `request_id`
 the id in [app changes](changes.md). Missing identifiers are null in
 JSON and empty in the action. On failure the version and sequence can
-be a proposal.
+be a proposal. A step that GitHub cancels or times out can leave no
+`result` at all: treat that as uncertain.
 
 | Result | Meaning |
 | --- | --- |
 | `deployed` | The bucket switched. Check the nodes separately. |
 | `unchanged` | The same version and sequence were kept. Missing files may have been repaired. |
 | `refused` | No version switched. The step failed. |
-| `uncertain` | The switch may have landed, a later check failed or the outcome could not be saved after switching. The step failed. |
+| `uncertain` | The switch may have landed, a later check failed, the outcome could not be saved after switching, or the deploy ended without a result. The step failed. |
 
 **Do not retry an uncertain deploy blindly.** With an operator's read
 access, run these in order.

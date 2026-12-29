@@ -448,6 +448,7 @@ pub(super) fn deploy(
     )
 }
 
+type Say<'a> = &'a mut (dyn FnMut(&str) + Send);
 type Bucket = (Arc<dyn ObjectStore>, String, Arc<dyn ObjectStore>);
 
 fn deploy_with(
@@ -460,16 +461,17 @@ fn deploy_with(
     let mut app = args.app.as_ref().map(|(t, a)| format!("{t}/{a}"));
     let mut report = DeployReport::default();
     let mut stderr = |line: &str| eprintln!("{line}");
-    let result = execute(
-        args,
-        recording,
-        open,
-        &mut app,
-        &mut report,
-        if json { &mut stderr } else { stdout },
-    );
+    let (say, mut row): (Say<'_>, Option<Say<'_>>) = if json {
+        (&mut stderr, Some(stdout))
+    } else {
+        (stdout, None)
+    };
+    let result = execute(args, recording, open, &mut app, &mut report, say, &mut row);
+    // A refusal before there was anything to record.
+    if let Some(row) = row {
+        row(&report.json(app.as_deref()));
+    }
     if json {
-        stdout(&report.json(app.as_deref()));
         return report.exit_status(result);
     }
     result
@@ -482,6 +484,7 @@ fn execute(
     app_name: &mut Option<String>,
     report: &mut DeployReport,
     say: &mut (dyn FnMut(&str) + Send),
+    row: &mut Option<Say<'_>>,
 ) -> anyhow::Result<()> {
     let (project, root) = if args.confined {
         anyhow::ensure!(!args.no_project, "--confined requires a project file");
@@ -534,7 +537,9 @@ fn execute(
                 );
             }
             if !args.rollback {
-                if !args.no_build {
+                // A confined project has no build commands, and its paths are not of this
+                // directory.
+                if !args.no_build && !args.confined {
                     project::run_builds(p)?;
                 }
                 let parts =
@@ -780,6 +785,10 @@ fn execute(
     let result = result.map_err(anyhow::Error::from);
     // Collection is best effort. Even a command killed there has an outcome.
     *report = rt.block_on(change.finish_deploy(&result));
+    // Also the JSON: whoever kills what follows still learns that it switched.
+    if let Some(row) = row.take() {
+        row(&report.json(app_name.as_deref()));
+    }
     if change.recreated() {
         say(&format!(
             "{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew"
