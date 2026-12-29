@@ -709,8 +709,9 @@ jobs:
   # scarcest, and this is the slowest job. It runs nightly and in a run
   # started by hand, with the `macos` nextest profile: a test that fails
   # there is retried up to twice and reported as FLAKY, a test failing every
-  # time still fails the job. Four shards: two outgrew the 90-minute
-  # limit, with about 25 minutes spent building and tests still running.
+  # time still fails the job. That profile leaves out the cluster suite's
+  # copy over mutual TLS (.config/nextest.toml). A shard builds for 15 to 31
+  # minutes, as fast as its runner is, then tests for about 50 on three cores.
   test-macos:
     name: test shard (macos-latest, ${{ matrix.shard }}/4)
     timeout-minutes: 90
