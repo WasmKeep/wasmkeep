@@ -3,7 +3,7 @@
 use futures_util::FutureExt as _;
 use wasmkeep_cluster::lease::LeaseConfig;
 
-use super::commands::{next_release, put_at, root};
+use super::commands::{all, next_release, put_at, root};
 use super::*;
 use crate::sealed::ObjectName;
 use crate::sealed::file::seal_file;
@@ -112,10 +112,11 @@ async fn a_secrets_key_that_changes_during_the_wait_is_found_out() {
         .unwrap();
 }
 
-/// The whole app is restored while the files are looked at, before a step that cannot be taken back.
-/// What it brought was not looked at: nothing is written.
+/// A step that cannot be taken back and a restore of the whole app shut each other out: while one
+/// holds the app's lock no line is written, and what a restore did while the files were looked at,
+/// or before the lock was taken, is found.
 #[tokio::test]
-async fn a_whole_app_restore_beside_a_step_of_the_files_is_seen() {
+async fn a_step_of_the_files_and_a_whole_app_restore_shut_each_other_out() {
     use wasmkeep_cluster::restored_to::{self, RestoredTo};
     use wasmkeep_cluster::state_root::StateRoot;
     let restored = RestoredTo {
@@ -126,31 +127,95 @@ async fn a_whole_app_restore_beside_a_step_of_the_files_is_seen() {
     let ended = restored_to::key(&StateRoot::new("", "acme", "shop"));
     let ended = (format!("prod/{ended}"), restored.encode());
     let fence = ("prod/apps/acme/shop/restoring".to_owned(), b"{}".to_vec());
-    for brings in [&fence, &ended] {
-        let (bucket, app, operator, keys) = at_links(Duration::ZERO).await;
-        for used in [FilesUse::Sealed, FilesUse::SealedOnly] {
-            let step = async |wait: Wait<'_>| match used {
-                FilesUse::Sealed => operator.seal_files(&keys, &keys[0], wait).await,
-                FilesUse::SealedOnly => operator.finish_files(&keys, wait).await,
-            };
-            let before = line(&app, &keys).await;
-            // It comes while the files are looked at: nothing is written.
-            let comes = |said: &str| {
-                if said.starts_with("Looking at") {
-                    let (at, body) = brings.clone();
-                    let at = StorePath::from(at);
-                    let put = bucket.inner.put(&at, body.into());
-                    put.now_or_never().unwrap().unwrap();
-                }
-            };
-            let refused = step(waits(5, &comes)).await.unwrap_err();
-            assert_eq!(line(&app, &keys).await, before, "{refused}");
-            let gone = StorePath::from(brings.0.as_str());
-            bucket.inner.delete(&gone).await.unwrap();
-
-            step(waits(5, &|_| {})).await.unwrap();
+    let held = br#"{"binding":{"run":"r"},"holder":"0123456789abcdef"}"#;
+    let (bucket, app, operator, keys) = at_links(Duration::ZERO).await;
+    let put = |(at, body): &Raw| {
+        let at = StorePath::from(at.as_str());
+        let put = bucket.inner.put(&at, body.clone().into());
+        put.now_or_never().unwrap().unwrap();
+    };
+    let drop = |at: &str| {
+        let gone = StorePath::from(at);
+        let gone = bucket.inner.delete(&gone).now_or_never();
+        gone.unwrap().unwrap();
+    };
+    for used in [FilesUse::Sealed, FilesUse::SealedOnly] {
+        let step = async |wait: Wait<'_>| match used {
+            FilesUse::Sealed => operator.seal_files(&keys, &keys[0], wait).await,
+            FilesUse::SealedOnly => operator.finish_files(&keys, wait).await,
+        };
+        let lets_go = async || all(&app).await[RESTORE_LOCK].starts_with(b"unlocked ");
+        let before = line(&app, &keys).await;
+        // A restore holds it.
+        put_at(&app, RESTORE_LOCK, held).await;
+        let said = step(waits(5, &|_| {})).await.unwrap_err().to_string();
+        for part in ["restore of the whole app", RESTORE_LOCK, "Nothing written"] {
+            assert!(said.contains(part), "{part}: {said}");
         }
+        drop(RESTORE_LOCK);
+        // One begins while the files are looked at.
+        let comes = |said: &str| {
+            if said.starts_with("Looking at") {
+                put(&fence);
+            }
+        };
+        step(waits(5, &comes)).await.unwrap_err();
+        assert_eq!(line(&app, &keys).await, before);
+        drop(&fence.0);
+        // One that was cut off left its fence, just before the lock was taken.
+        let follows = |raw: &Raw| Some(("restore-lock".to_owned(), vec![raw.clone()]));
+        *bucket.follows.lock().unwrap() = follows(&fence);
+        let said = step(waits(5, &|_| {})).await.unwrap_err().to_string();
+        assert!(said.contains("restoring"), "{said}");
+        assert_eq!(line(&app, &keys).await, before);
+        assert!(lets_go().await);
+        drop(&fence.0);
+
+        // One that began and ended by then: the files are looked at once more.
+        *bucket.follows.lock().unwrap() = follows(&ended);
+        let looks = std::sync::Mutex::new(Vec::new());
+        let say = |said: &str| looks.lock().unwrap().push(said.to_owned());
+        let done = step(waits(5, &say)).await.unwrap();
+        assert_eq!(done.current.files.unwrap().used, used);
+        assert_eq!(line(&app, &keys).await, done.current);
+        assert!(lets_go().await);
+        let looks = looks.into_inner().unwrap();
+        let count = |what: &str| looks.iter().filter(|said| said.contains(what)).count();
+        assert_eq!(
+            (count("Looking at"), count("was restored meanwhile")),
+            (2, 1)
+        );
+        drop(&ended.0);
     }
+}
+
+/// What was asked before a wait for the lock is asked again after it: here whether the copy of the
+/// secrets key that was kept opens the data key.
+#[tokio::test(start_paused = true)]
+async fn a_step_of_the_files_asks_all_again_after_a_wait_for_the_lock() {
+    let (bucket, app, operator, keys) = at_links(Duration::ZERO).await;
+    let before = line(&app, &keys).await;
+    let left = br#"{"binding":{"operation":"state-finish"},"holder":"0123456789abcdef"}"#;
+    put_at(&app, RESTORE_LOCK, left).await;
+    let copy = StorePath::from(format!("{FOLDER}/{}", copy_name(0, keys[0].id())));
+    let (step, ()) = tokio::join!(
+        operator.seal_files(&keys, &keys[0], waits(5, &|_| {})),
+        async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            bucket.inner.delete(&copy).await.unwrap();
+        }
+    );
+    assert!(
+        matches!(step, Err(OperateError::CopyDoesNotOpen(_))),
+        "{step:?}"
+    );
+    assert_eq!(line(&app, &keys).await, before);
+    // Whoever left it is gone for good a minute after it was seen.
+    let step = operator.seal_files(&keys, &keys[1], waits(5, &|_| {}));
+    assert_eq!(
+        step.await.unwrap().current.files.unwrap().used,
+        FilesUse::Sealed
+    );
 }
 
 /// The end looks at the app's files as they are now. What lies beside them, from before the app was

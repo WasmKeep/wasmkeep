@@ -296,6 +296,22 @@ pub async fn announce_change(
     write_marker(store, prefix, (tenant, app), body).await
 }
 
+/// [`announce_change`], which also asks the nodes to look again for what is in the clear, or under
+/// an older data key, now and not a day after their last clean round (ADR 0051, ADR 0063).
+///
+/// # Errors
+/// The bucket's.
+pub async fn ask_to_look_again(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    tenant: &str,
+    app: &str,
+) -> Result<(), object_store::Error> {
+    let id = wasmkeep_cluster::control::new_request_id();
+    let body = wasmkeep_cluster::app_changed::body_that_asks_to_look_again(&id);
+    write_marker(store, prefix, (tenant, app), body).await
+}
+
 /// Enables the recorded-head format at `key` ([`wasmkeep_cluster::app_format::key_of`]),
 /// create-only; `Ok(false)` if it was already enabled. Anything else there is an error, never
 /// overwritten. That no node of the app is live, nor what one sent still on its way, is the
@@ -329,7 +345,7 @@ pub async fn enable_recorded_head(
 }
 
 /// Writes the app's change marker with a `body` that is another than the last.
-pub(crate) async fn write_marker(
+async fn write_marker(
     store: &dyn ObjectStore,
     prefix: &str,
     (tenant, app): (&str, &str),

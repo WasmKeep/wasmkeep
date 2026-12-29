@@ -58,7 +58,7 @@ use crate::state_keys::{Current, History, Use, bucket, form_of};
 /// change marker, whose time is the bucket's "now".
 pub(super) const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// How often it reads everything again because a node began meanwhile.
-const TIMES: usize = 3;
+pub(super) const TIMES: usize = 3;
 /// Actors looked at more closely, of those that are in the way.
 const LOOKED_AT: usize = 1_000;
 /// Those looked at at once.
@@ -252,7 +252,7 @@ struct Read {
 }
 
 /// Why all is read once more, said and named.
-fn restored_meanwhile(wait: Wait<'_>) -> BTreeSet<String> {
+pub(super) fn restored_meanwhile(wait: Wait<'_>) -> BTreeSet<String> {
     (wait.say)("The whole app was restored meanwhile: once more");
     BTreeSet::from(["a restore of the whole app".to_owned()])
 }
@@ -321,39 +321,15 @@ impl Operator {
                     continue 'again;
                 }
                 self.check_no_ask(to).await?;
-                let first = watch.is_none();
-                let watch = watch.get_or_insert_with(Watch::default);
-                let taken = EndLock::take(&self.app_ref(), watch).await;
-                if let Some(lock) = taken.map_err(|e| match e {
-                    NoLock::Held(path) => OperateError::Restoring(path),
-                    NoLock::Bucket(e) => e.into(),
-                })? {
+                if let Some(lock) = self.end_lock(&mut watch, wait).await? {
                     break lock;
                 }
-                if first {
-                    (wait.say)(
-                        "Another --finish of the app is at work, or was cut off: waiting for a \
-                         minute at most",
-                    );
-                }
-                tokio::time::sleep(restore_lock::LOOK_EVERY).await;
             };
-            match self.restored_under(&lock, restored.as_ref()).await {
-                Ok(false) => {}
-                Ok(true) => {
-                    lock.release().await;
-                    began = restored_meanwhile(wait);
-                    continue;
-                }
-                Err(e) => {
-                    lock.release().await;
-                    return Err(e);
-                }
+            let advance = self.write_under(lock, secrets, (line, to), restored.as_ref());
+            if !advance.await? {
+                began = restored_meanwhile(wait);
+                continue;
             }
-            // Not let go after an error: the write may land all the same.
-            let written = lock.within(self.keys.advance(secrets, line, to)).await;
-            written.ok_or(OperateError::NoAnswerInTime)??;
-            lock.release().await;
             self.sweep_asks(to).await;
             return Ok(Finished {
                 current: to,
@@ -391,6 +367,58 @@ impl Operator {
         let key = restored_to::key(&self.root());
         let read = restored_to::read(&self.bucket(), &key).await;
         read.map_err(|e| OperateError::App(e.to_string()))
+    }
+
+    /// Tries once to take the lock of a restore of the whole app. `None`: another end holds it, and
+    /// a while has passed. All that has to hold under it is to be asked again then.
+    pub(super) async fn end_lock(
+        &self,
+        watch: &mut Option<Watch>,
+        wait: Wait<'_>,
+    ) -> Result<Option<EndLock>, OperateError> {
+        let first = watch.is_none();
+        let watch = watch.get_or_insert_with(Watch::default);
+        let taken = EndLock::take(&self.app_ref(), watch).await;
+        let lock = taken.map_err(|e| match e {
+            NoLock::Held(path) => OperateError::Restoring(path),
+            NoLock::Bucket(e) => e.into(),
+        })?;
+        if lock.is_none() {
+            if first {
+                (wait.say)(
+                    "Another command that ends a step of the app's encryption is at work, or was \
+                     cut off: waiting for a minute at most",
+                );
+            }
+            tokio::time::sleep(restore_lock::LOOK_EVERY).await;
+        }
+        Ok(lock)
+    }
+
+    /// Writes the line `to` in place of `from` under `lock`. `false`: the whole app was restored
+    /// since `restored` was read, and nothing is written.
+    ///
+    /// Only what a restore changes is asked under the lock, which holds for seconds: a few
+    /// requests, however many nodes and data keys the app has. The rest is asked right before.
+    pub(super) async fn write_under(
+        &self,
+        lock: EndLock,
+        secrets: &[SecretsKey],
+        (from, to): (Current, Current),
+        restored: Option<&RestoredTo>,
+    ) -> Result<bool, OperateError> {
+        match self.restored_under(&lock, restored).await {
+            Ok(false) => {}
+            meanwhile => {
+                lock.release().await;
+                return meanwhile.map(|_| false);
+            }
+        }
+        // Not let go after an error: the write may land all the same.
+        let written = lock.within(self.keys.advance(secrets, from, to)).await;
+        written.ok_or(OperateError::NoAnswerInTime)??;
+        lock.release().await;
+        Ok(true)
     }
 
     /// Under the lock: whether the whole app was restored since `before` was read. Refused
@@ -722,10 +750,8 @@ impl Operator {
     }
 
     pub(super) async fn ask_to_look_again(&self) -> Result<(), object_store::Error> {
-        let id = wasmkeep_cluster::control::new_request_id();
-        let body = app_changed::body_that_asks_to_look_again(&id);
-        let app = (self.tenant.as_str(), self.app.as_str());
-        crate::apps::write_marker(self.store.as_ref(), &self.prefix, app, body).await
+        let store = self.store.as_ref();
+        crate::apps::ask_to_look_again(store, &self.prefix, &self.tenant, &self.app).await
     }
 }
 
