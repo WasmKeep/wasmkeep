@@ -209,7 +209,7 @@ fn included(wanted: &BTreeSet<String>, rel: &str) -> bool {
 /// `seals`: what the app's line says of its files; of an app that takes no file in the clear, one
 /// that is there all the same is not the app's own: it is copied, and said, each time.
 ///
-/// `began`: when the run did, by the clock of the archive's bucket.
+/// `source_ms`: a time that the clock of the source's bucket had come to before this.
 ///
 /// With `known`, for a restore's undo run, no object of the archive is taken
 /// at its name unless this command has read or written it. What is copied is
@@ -231,7 +231,7 @@ pub(super) async fn copy_app(
     epoch: Option<&str>,
     known: Option<&Known>,
     seals: Seals,
-    began: i64,
+    source_ms: i64,
     lanes: &Lanes,
 ) -> anyhow::Result<Copied> {
     // A restore's undo run copies the epoch from before that restore wrote
@@ -245,6 +245,8 @@ pub(super) async fn copy_app(
         key(sp, &format!("state/{tenant}/{app}/blobs/{epoch}"))
     );
     let listed = list_bounded(source, &root).await?;
+    let newest = listed.values().map(|m| m.last_modified.timestamp_millis());
+    let source_ms = newest.fold(source_ms, i64::max);
     lanes.step("backing up the files", 0, listed.len() as u64);
     let mut copying = futures_util::stream::iter(listed.into_iter().map(|(rel, meta)| {
         let old = previous.get(meta.location.as_ref()).cloned();
@@ -255,7 +257,7 @@ pub(super) async fn copy_app(
             fits(meta.location.as_ref(), meta.size)?;
             let old = match old.filter(|old| same(&meta, old)) {
                 Some(old) => lanes
-                    .carry(0, async || of_now(source, &meta, &old, began).await)
+                    .carry(0, async || of_now(source, &meta, &old, source_ms).await)
                     .await
                     .with_context(|| format!("backing up the file {rel}"))?,
                 None => None,
@@ -269,7 +271,7 @@ pub(super) async fn copy_app(
             }
             let copied = lanes
                 .carry(held(meta.size), async || {
-                    copy_in(source, &meta, dest, dp, cache, known, began).await
+                    copy_in(source, &meta, dest, dp, cache, known, source_ms).await
                 })
                 .await
                 .with_context(|| format!("backing up the file {rel}"))?;
@@ -389,10 +391,14 @@ async fn says_form(
 
 /// When a file was written, for its entry: the next run need not ask for its content type, if that
 /// is still the time. `None` for one so new that it may be written again with the same time, by a
-/// clock of whole seconds and another one than `began` is of.
-fn written_ms(meta: &ObjectMeta, began: i64) -> Option<i64> {
+/// clock of whole seconds.
+///
+/// `source_ms` is of the clock that gave the file its time, and from before the file was looked at:
+/// whatever is written there after that gets a later one. No other clock says it, not the archive's
+/// and not this machine's.
+fn written_ms(meta: &ObjectMeta, source_ms: i64) -> Option<i64> {
     let written = meta.last_modified.timestamp_millis();
-    (written < began.saturating_sub(60_000)).then_some(written)
+    (written < source_ms.saturating_sub(60_000)).then_some(written)
 }
 
 /// The entry `old` of a file whose bytes are the same since, with the content type that it has now:
@@ -402,7 +408,7 @@ async fn of_now(
     source: &Store,
     meta: &ObjectMeta,
     old: &Value,
-    began: i64,
+    source_ms: i64,
 ) -> anyhow::Result<Option<Value>> {
     let mut old = old.clone();
     if old[WRITTEN].as_i64() == Some(meta.last_modified.timestamp_millis()) {
@@ -421,7 +427,7 @@ async fn of_now(
         return Ok(None);
     }
     old["content_type"] = json!(content_type(&got));
-    old[WRITTEN] = json!(written_ms(&got.meta, began));
+    old[WRITTEN] = json!(written_ms(&got.meta, source_ms));
     Ok(Some(old))
 }
 
@@ -490,7 +496,7 @@ async fn copy_in(
     dp: &str,
     cache: Option<&std::path::Path>,
     known: Option<&Known>,
-    began: i64,
+    source_ms: i64,
 ) -> anyhow::Result<Option<Value>> {
     let got = match source.get_opts(&meta.location, GetOptions::default()).await {
         Ok(got) => got,
@@ -550,7 +556,7 @@ async fn copy_in(
         "etag": read_meta.e_tag,
         "version": read_meta.version,
         "content_type": content_type,
-        WRITTEN: written_ms(&read_meta, began),
+        WRITTEN: written_ms(&read_meta, source_ms),
         PLAIN: !is_marked(&first),
     });
     if let Some(form) = file::under(&first) {
