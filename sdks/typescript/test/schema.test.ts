@@ -172,6 +172,30 @@ test("every form opens with columns added to it", () => {
     }
 });
 
+test("a database of 0.25.0 keeps its tables, and 0.25.0 can write to ours", () => {
+    // The Rust SDK's test holds every form to this; the workflow's is made by both.
+    const released = JSON.parse(readFileSync("../../conformance/schema/tables-0.25.0.json", "utf8")) as { record: string; patterns: { pattern: string; version: number; tables: string[] }[] };
+    assert.equal(released.record, RECORD);
+    for (const p of PATTERNS) {
+        const old = released.patterns.find(q => q.pattern === p.name && q.version === p.version)!;
+        const [theirs, ours] = [new Db(), new Db()];
+        for (const ddl of old.tables)
+            theirs.db.exec(ddl);
+        const columns = (db: Db, t: string) => db.db.prepare("SELECT name, type, \"notnull\" = 1 AND dflt_value IS NULL AND pk = 0 AS needed, pk FROM pragma_table_info(?)").all(t).map(r => ({ ...r }));
+        const before = theirs.tables().map(t => [t, columns(theirs, t)] as const);
+        ensure(theirs, p);
+        theirs.create(p);
+        ours.create(p);
+        for (const [t, had] of before) {
+            assert.deepEqual(columns(theirs, t), had);
+            const now = columns(ours, t);
+            for (const c of had)
+                assert.deepEqual(now.find(n => n.name === c.name), c);
+            assert(now.every(n => n.needed === 0 || had.some(c => c.name === n.name)), t);
+        }
+    }
+});
+
 test("a pattern's init checks the form first", () => {
     // Through the host's storage interface: an init on a 0.14.0 database
     // writes no record, and one on a later form fails before any write.

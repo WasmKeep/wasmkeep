@@ -1241,6 +1241,8 @@ pub mod store {
 
 #[cfg(test)]
 mod upgrade_tests;
+#[cfg(test)]
+mod wire_tests;
 
 #[cfg(test)]
 mod tests {

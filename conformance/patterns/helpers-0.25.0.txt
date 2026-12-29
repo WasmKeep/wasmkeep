@@ -1,0 +1,54 @@
+# What the clients of the key-value store, the queue and workflows send, and what the
+# classes answer, as the SDKs of 0.25.0 do it, and every one since 0.15 did. The `v1` in
+# each path stands for these bytes: an app has classes and callers that were built with
+# different SDKs, and an actor changes over while others call it. So they stay as they are.
+# Anything new gets a path of its own, or a `v2` (docs/adr/0066-what-two-sdk-releases-share.md).
+#
+# request|<case>|<method> <path>|<header>=<value>,...|<body in hex>
+# answer|<case>|<status>|<body in hex>|<what the client reads>
+#
+# Reads: a value in hex, its version, its expiry; ids; a message as id/attempt@sent:body;
+# a status as its state and positions, then what else it has. `kv.*` are of the key
+# `user:42` in a store with one shard.
+request|kv.get|GET /wasmkeep-kv/v1/k/757365723a3432||
+answer|kv.get|200|0000000000000003000000000000000000000003416461|416461 v3
+answer|kv.get|200|001fffffffffffff000001a2a126bc0000000000| v9007199254740991 until 1798000000000
+answer|kv.get|404|6e6f2073756368206b65790a|none
+request|kv.put|PUT /wasmkeep-kv/v1/k/757365723a3432|x-wasmkeep-kv-expect=any,x-wasmkeep-kv-durable=1|416461
+answer|kv.put|200|0000000000000007|7
+request|kv.put-if-absent|PUT /wasmkeep-kv/v1/k/757365723a3432|x-wasmkeep-kv-expect=absent,x-wasmkeep-kv-durable=1|416461
+request|kv.put-at-6-local-ttl|PUT /wasmkeep-kv/v1/k/757365723a3432|x-wasmkeep-kv-expect=6,x-wasmkeep-kv-durable=0,x-wasmkeep-kv-ttl-ms=60000|416461
+answer|kv.put-at-6-local-ttl|409|636f6e666c6963740a|conflict
+request|kv.delete|DELETE /wasmkeep-kv/v1/k/757365723a3432|x-wasmkeep-kv-expect=any|
+answer|kv.delete|200|0000000000000001|true
+answer|kv.delete|200|0000000000000000|false
+request|kv.list|GET /wasmkeep-kv/v1/list?prefix=7573&limit=2&after=757361||
+answer|kv.list|200|000000000000000200000006757365723a3100000006757365723a32|user:1 user:2
+request|queue.send|POST /wasmkeep-queue/v1/send|x-wasmkeep-queue-delay-ms=0|0000000000000002000000016100000000
+answer|queue.send|200|000000000000000200000000000000010000000000000002|1 2
+request|queue.send-later|POST /wasmkeep-queue/v1/send|x-wasmkeep-queue-delay-ms=3600000|0000000000000001000000056c61746572
+answer|queue.send-later|200|00000000000000010000000000000003|3
+request|queue.lease|POST /wasmkeep-queue/v1/lease?max=10&visibility_ms=30000||
+answer|queue.lease|200|00000000000000020000000000000001000000000000000100000000000003e800000001610000000000000002000000000000000300000000000003e900000000|1/1@1000:61 2/3@1001:
+answer|queue.lease|200|0000000000000000|
+request|queue.settle|POST /wasmkeep-queue/v1/settle||00000000000000030000000000000001000000000000000100000000000000000000000000000000000000000000000200000000000000030000000000000001ffffffffffffffff00000000000000030000000000000002000000000000000100000000000000fa
+answer|queue.settle|200|0000000000000003000000000000000100000000000000000000000000000001|1 0 1
+request|queue.stats|GET /wasmkeep-queue/v1/stats||
+answer|queue.stats|200|00000000000000040000000000000001000000000000000200000000000000030000000000000004|1 2 3 4
+request|queue.dead|GET /wasmkeep-queue/v1/dead?limit=100||
+answer|queue.dead|200|0000000000000001000000000000000200000000000000030000000000000005000000046661696c000000000000000900000016617474656d707473206578686175737465643a20c3a9|2/3@5:6661696c 9 attempts exhausted: é
+request|queue.deliver|POST /wasmkeep-queue/v1/deliver||00000000000000020000000000000001000000000000000100000000000003e800000001610000000000000002000000000000000300000000000003e900000000
+answer|queue.deliver|200|00000000000000020000000000000001000000000000000100000000000000000000000000000000000000000000000200000000000000030000000000000001ffffffffffffffff|ack retry
+request|workflow.start|POST /wasmkeep-workflow/v1/start||7b7d
+answer|workflow.start|200|0000000772756e6e696e67000000000000000000000000000000000000000000000000000000000000000000000000|running 0
+request|workflow.status|GET /wasmkeep-workflow/v1/status||
+answer|workflow.status|200|0000000777616974696e6700000000000003e800000009706169640a766f6964000000000000000000000000000000000000000000000002|waiting 2 until 1000 for paid,void
+answer|workflow.status|200|00000009636f6d706c65746564000000000000000000000000000000000000000100000000000000000000000000000003|completed 3 output 
+answer|workflow.status|200|00000009636f6d706c6574656400000000000000000000000000000000000000010000000200ff000000000000000000000003|completed 3 output 00ff
+answer|workflow.status|200|000000066661696c6564000000000000000000000000000000000000000000000000000000056e6f20c3a90000000000000001|failed 1 error no é
+answer|workflow.status|404|6e6f207375636820776f726b666c6f7720696e7374616e63650a|unknown
+request|workflow.event|POST /wasmkeep-workflow/v1/event?name=70616964||37
+answer|workflow.event|200||
+answer|workflow.event|409|74686520776f726b666c6f7720696e7374616e6365206861732066696e69736865640a|finished
+request|workflow.cancel|POST /wasmkeep-workflow/v1/cancel||
+answer|workflow.cancel|200|0000000963616e63656c6c6564000000000000000000000000000000000000000000000000000000000000000000000002|cancelled 2
