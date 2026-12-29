@@ -45,8 +45,14 @@
   after five minutes. Nothing else changes: it is for you to set the clock
   ([details](../protocols/leases.md#a-clock-that-is-off)).
 
-- In an app whose **files are encrypted in the bucket**, a file that is written again gets another
-  `etag` each time, also with the same content. [Files](../files.md) says what to compare instead.
+- **An app can be encrypted in the bucket from its first deploy on, with its files:**
+  `wasmkeep deploy --encrypt --secrets-key FILE --key-is-backed-up COPY`, or `encrypt = true` in the
+  project file, on the first deploy or with `--recreate`. What its actors store and what it writes
+  as files is then encrypted before it leaves a node, in the bucket and so in your backups, and it
+  takes nothing in the clear. The app's code does not change. Every download goes through a node,
+  and a file that is written again gets another `etag` each time, also with the same content. For
+  good, and only for an app that begins so: the files of one that is there cannot be encrypted yet.
+  [How, and what it costs](../deploy/encrypting-an-app.md#a-new-app-with-its-files).
 
 ### Changed
 

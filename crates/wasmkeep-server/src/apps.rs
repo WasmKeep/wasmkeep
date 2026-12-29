@@ -238,9 +238,12 @@ pub struct AppRef {
     /// See [`AppRef::with_secrets_keys`].
     secrets_keys: Vec<crate::secrets::SecretsKey>,
     /// See [`AppRef::that_is_encrypted`].
-    encrypts: Option<crate::secrets::SecretsKey>,
+    encrypts: bool,
+    copy: Option<crate::secrets::SecretsKey>,
     /// Whether this build lets an app begin with encrypted files.
     seals_files: bool,
+    /// [`encrypt::QUIET`]. Tests have none.
+    quiet: Duration,
     store: Arc<dyn ObjectStore>,
     /// `<prefix>apps/<tenant>/<app>/`
     base: String,
@@ -395,8 +398,10 @@ impl AppRef {
             recorder: None,
             recreate_on_deploy: false,
             secrets_keys: Vec::new(),
-            encrypts: None,
+            encrypts: false,
+            copy: None,
             seals_files: wasmkeep_cluster::upgrade::FILES_SEALING_BUILT,
+            quiet: encrypt::QUIET,
             deletes: Arc::clone(&store),
             store,
             base: format!("{prefix}apps/{tenant}/{app}/"),
@@ -431,18 +436,19 @@ impl AppRef {
 
     /// The same app, whose first deploy encrypts it, state and files, before any node runs it
     /// (ADR 0063), under [the secrets keys given](Self::with_secrets_keys). `copy`: a copy of
-    /// one of them that is kept elsewhere, and has to open the app's data key too.
+    /// one of them that is kept elsewhere, and has to open the app's data key too. A later deploy
+    /// needs neither.
     #[must_use]
-    pub fn that_is_encrypted(mut self, copy: crate::secrets::SecretsKey) -> Self {
-        self.encrypts = Some(copy);
+    pub fn that_is_encrypted(mut self, copy: Option<crate::secrets::SecretsKey>) -> Self {
+        (self.encrypts, self.copy) = (true, copy);
         self
     }
 
-    /// The same, in a build whose gate is not open yet: for tests.
+    /// The same, in a build whose gate is not open yet, and without a time to wait: for tests.
     #[cfg(any(test, feature = "test-hooks"))]
     #[must_use]
     pub fn that_seals_files(mut self) -> Self {
-        self.seals_files = true;
+        (self.seals_files, self.quiet) = (true, Duration::ZERO);
         self
     }
 
@@ -829,10 +835,15 @@ impl AppRef {
         if !self.is_still(seen).await? {
             return Ok(false);
         }
-        if anew && line.oldest == line.number {
+        if anew && line.oldest == line.number && (!self.encrypts || line.files.is_some()) {
             return Ok(true);
         }
-        let drawn = keys.begin_anew(&self.secrets_keys, line.number, body).await;
+        if self.encrypts {
+            self.raise_for_files().await?;
+        }
+        let drawn = keys
+            .begin_anew(&self.secrets_keys, line.number, body, self.encrypts)
+            .await;
         drawn.map_err(refused)?;
         Ok(true)
     }

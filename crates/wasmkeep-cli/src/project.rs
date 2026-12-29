@@ -26,6 +26,8 @@ pub(crate) struct Project {
     pub(crate) dir: PathBuf,
     pub(crate) tenant: String,
     pub(crate) name: String,
+    /// `encrypt`: the app is encrypted from its first deploy on (ADR 0063).
+    pub(crate) encrypt: bool,
     /// `[front]`, if any.
     pub(crate) front: Option<Item>,
     /// `[classes.<name>]`, by name.
@@ -115,7 +117,8 @@ const TOP: &[&str] = &[
     "connections",
     "jobs",
 ];
-const APP: &[&str] = &["tenant", "name"];
+const APP: &[&str] = &["tenant", "name", ENCRYPT];
+const ENCRYPT: &str = "encrypt";
 const FRONT: &[&str] = &["component", "build", "config", "requires", "watch"];
 const CLASS: &[&str] = &[
     "component",
@@ -467,7 +470,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
     let app_at = get(root, "app").map_or(0..0, |(k, _)| k.span());
     known_keys(&src, app, "[app]", APP)?;
     let mut names = Vec::new();
-    for key in APP {
+    for key in APP.iter().filter(|key| **key != ENCRYPT) {
         let value = string(&src, app, key, "[app]")?
             .ok_or_else(|| format!("{}: [app] {key} is required", src.at(app_at.clone())))?;
         if !wasmkeep_runtime::is_identifier(&value) {
@@ -481,6 +484,21 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
         }
         names.push(value);
     }
+    let encrypt = match get(app, ENCRYPT) {
+        None => false,
+        Some((_, v)) => match v.get_ref() {
+            DeValue::Boolean(encrypt) => *encrypt,
+            other => {
+                return src.err(
+                    v.span(),
+                    format!(
+                        "[app] encrypt: expected true or false, got {}",
+                        other.type_str()
+                    ),
+                );
+            }
+        },
+    };
     if app_only {
         let mut names = names.into_iter();
         return Ok(Project {
@@ -489,6 +507,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
             dir: dir.clone(),
             tenant: names.next().unwrap_or_default(),
             name: names.next().unwrap_or_default(),
+            encrypt,
             front: None,
             classes: BTreeMap::new(),
             jobs: BTreeMap::new(),
@@ -807,6 +826,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
         dir,
         tenant: names.next().unwrap_or_default(),
         name: names.next().unwrap_or_default(),
+        encrypt,
         front,
         classes,
         jobs,

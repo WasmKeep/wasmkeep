@@ -289,7 +289,7 @@ key can go, has to know what is still being written under it.
 
 ```bash
 wasmkeep deploy --app acme/shop --bucket s3://live/prod --encrypt \
-  --secrets-key /etc/wasmkeep/secrets.key --key-is-backed-up COPY ...
+  --secrets-key FILE --key-is-backed-up COPY ...
 ```
 
 **On its first deploy, or with `--recreate`, and never after.** No node runs an app before its
@@ -305,19 +305,25 @@ forward only, and a node that saw it refuses a line without it, as for the rest 
 
 **In this order:**
 
+0. No version is published, and the app holds nothing. A deploy waits at its plan for as long as
+   somebody looks at it, and another may be done meanwhile: then nothing of that app changes.
 1. The app's upgrade floor is raised to the release that serves such an app.
-2. The line is read. Then: no version is published, and the app holds nothing.
+2. The line is read, and then 0 once more.
 3. A data key is drawn, and in the same write the line says `sealed`, of files too, if it still is
-   what 2 read. The copy of the secrets key has to open it.
+   what 2 read. The copy of the secrets key has to open it. The id of the version that 4 will
+   publish is noted beside it. With `--recreate` of an app that was encrypted this is the write
+   that gives the deleted app its new data key, and there is no other: a line of that key which
+   says nothing of files would be authentic too, and nodes that never saw a later one would
+   believe it.
 4. The version is published, if none is.
 5. The line says `sealed-only`, of files too.
 
 | What happens | What it does |
 | --- | --- |
-| Another first deploy, which encrypts nothing, publishes between 2 and 4 | This one stops at 4. The app is encrypted from then on, and what a node wrote in the clear until it read the line is still read, since 5 never comes |
+| Another first deploy, which encrypts nothing, publishes between 2 and 4 | This one stops at 4. **The other one's app is encrypted from then on:** its nodes need the secrets key, or refuse it. What they wrote in the clear until they read the line is still read, since 5 does not come by itself |
 | Two that encrypt at once | The second finds the line of the first, and draws no data key |
 | It is stopped before 4 | Run again, it goes on with that data key |
-| It is stopped between 4 and 5 | The app is encrypted, and goes on to take what is in the clear. `state status` says so. Nothing tells whose version is published, so no later run ends it |
+| It is stopped between 4 and 5 | The next deploy with `--encrypt` and the secrets key ends it, if the app still has its first version, and that is the one that 3 noted beside the data key: then no other first deploy came between. Else, and after a race that was lost, it looks at the first bytes of every file, once each live node says that it read the line and that is an hour old. It names those in the clear; once there is none, no such file is taken any more. `state seal --finish` does the same for state |
 | A node of before | It does not start under the floor. If it did, it would refuse the line as corrupt |
 | A node that encrypts state and not files | It refuses the app |
 | A node without the secrets key, or that may not read the line | It refuses the app, as for state |

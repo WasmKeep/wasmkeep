@@ -2,7 +2,9 @@
 
 From 0.22, WasmKeep can encrypt the state of an app's actors in the bucket, and so in the
 backups that you make once that has ended ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)).
-**[Files](../files.md) and static assets are not encrypted.** What must be ready before is in [Before you encrypt an app's state](encrypted-state.md): rights, keys, jobs and
+**This page is about an app that is there already: its [files](../files.md) stay in the clear.** For one that
+you are about to deploy it is one command, and takes in the files too:
+[a new app, with its files](#a-new-app-with-its-files). Static assets are never encrypted. What must be ready before is in [Before you encrypt an app's state](encrypted-state.md): rights, keys, jobs and
 versions.
 
 It is off until you turn it on. It is a decision for each app, and there is no way back. The
@@ -14,6 +16,43 @@ app is served all the while.
 | [2. `state seal`](#2-encrypt-from-now-on) | you | a minute |
 | [3. What was there before](#3-what-was-there-before) | the nodes, by themselves | the retention window at least, an hour by default |
 | [4. `state seal --finish`](#4-the-end) | you | 2 minutes, and longer for a large app |
+
+## A new app, with its files
+
+From 0.26, an app can begin encrypted: what its actors store and what it writes as
+[files](../files.md). From nothing to there in five commands:
+
+```bash
+wasmkeep secrets new-key --out /etc/wasmkeep/secrets.key           # 1. a key, for every node
+cp /etc/wasmkeep/secrets.key /media/safe/copy.key                  # 2. a copy, kept elsewhere
+wasmkeep deploy --app acme/shop --bucket s3://live/prod --encrypt \
+  --secrets-key /etc/wasmkeep/secrets.key --key-is-backed-up /media/safe/copy.key ...   # 3.
+wasmkeep serve --app acme/shop --bucket s3://live/prod --secrets-key /etc/wasmkeep/secrets.key ...   # 4. each node
+wasmkeep state status --app acme/shop --bucket s3://live/prod      # 5. look
+```
+
+`encrypt = true` under `[app]` in the [project file](../project-file.md) is the same as `--encrypt`.
+
+That is all. There is nothing to convert and no `--finish`: nothing of the app is ever in the clear
+in the bucket, and it takes nothing that is. Later deploys need no key.
+
+**Without the key, on every node, the app answers `503`, and with every copy gone it is lost, with its
+files and its backups.** [What is gone when](#1-first-the-key).
+
+| Good to know | |
+|---|---|
+| For good | There is no way back. An app that you deployed without it begins again only after `app delete`, with `--recreate --encrypt` |
+| Downloads | Every one goes through a node, over your own address. None goes straight to the bucket, so look at the traffic of your nodes if you serve large files |
+| A part of a file | The node reads whole blocks of 64 KiB from the bucket |
+| Large files | One is read twice from the node's disk as it is written, and may have 1.25 MiB less than 5 GiB |
+| `etag` | A file that is written again gets another one, also with the same content |
+| What is counted | Limits and usage count what lies in the bucket: 0.03 % more than the files |
+| Still visible | Each file's key as the app chose it, its size and time, and how many there are. If a name says too much, let the app choose random keys |
+| Before your first backup | Every machine that runs `wasmkeep backup` for this bucket needs 0.26 and the key |
+
+**Not yet:** an app that is there already cannot get its files encrypted; a deploy that asks for it is
+refused, and changes nothing. Nor is a backup of an app that was not encrypted restored into
+this one. Its [static assets](../static-assets.md) are not encrypted.
 
 ## 1. First the key
 

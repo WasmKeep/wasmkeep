@@ -809,7 +809,7 @@ Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-ke
 | `--oldest <NUMBER>` |  | The oldest data key number the app accepts. |
 | `--give-up-older-objects` |  | Give up, for good, the objects of the history that are encrypted under a lower number than `--oldest`: they can never be read again |
 | `--sealed-only` |  | Say that the lost object said `sealed-only`: plain history is refused. |
-| `--files-oldest <NUMBER>` |  | Say that the lost object said that the app's files are encrypted, and the oldest data key number that one may be under. |
+| `--files-oldest <NUMBER>` |  | Say that the lost object said that the app's files are encrypted, and the oldest data key number that one may be under: 0, or for an app that was created again with `deploy --recreate` the number that was drawn then. |
 
 #### `wasmkeep state try-copy`
 

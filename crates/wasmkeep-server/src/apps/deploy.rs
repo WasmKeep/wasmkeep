@@ -878,9 +878,18 @@ impl AppRef {
         // Accepted, and before it writes anything of the app: a fresh app is
         // born finalized (ADR 0043, section 3).
         self.born_finalized().await?;
-        let encrypted = match read {
-            None => self.begin_encrypted().await?,
-            Some(_) => None,
+        let encrypted = match &read {
+            None => self.begin_encrypted(&version).await?,
+            Some((current, _)) => {
+                match self.ends_encrypted(current).await {
+                    Ok(None) => {}
+                    Ok(Some(why)) => eprintln!("warning: {}: {why}", self.name()),
+                    Err(e) => {
+                        eprintln!("warning: whether it still takes files in the clear: {e}");
+                    }
+                }
+                None
+            }
         };
         let supplied = match &changes.assets {
             crate::assets::Change::Set(b) => Some(b),
@@ -950,7 +959,7 @@ impl AppRef {
             eprintln!(
                 "warning: the app is deployed and encrypted, but still takes state and files in \
                  the clear, which somebody who may write to the bucket could put there: {e}. \
-                 `wasmkeep state seal --finish` ends that for its state"
+                 Deploy once more with the same flags: that ends it"
             );
         }
         if let Some(version) = replaced

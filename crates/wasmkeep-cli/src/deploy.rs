@@ -172,14 +172,15 @@ pub(super) struct DeployArgs {
     /// Encrypt the app in the bucket from its first deploy on: what its actors store and its files
     /// (`wasmkeep:actor/blobs`), for good. Not its static assets, nor names and sizes. Every
     /// download then goes through a node. Only on an app's first deploy, or with --recreate; a
-    /// later deploy may repeat it. Needs --secrets-key and --key-is-backed-up.
-    #[arg(long, requires = "key_is_backed_up", conflicts_with = "rollback")]
+    /// later deploy may repeat it, and needs no key then. The first needs --secrets-key and
+    /// --key-is-backed-up. The same as `encrypt = true` under `[app]` in the project file.
+    #[arg(long, conflicts_with = "rollback")]
     encrypt: bool,
 
     /// With --encrypt, a copy of the secrets key file, brought back from where it is kept, away
     /// from the nodes and from the bucket. Whoever loses that key loses the app and every
     /// backup of it, for good. It is checked that this copy opens the app's data key.
-    #[arg(long, value_name = "COPY", requires = "encrypt")]
+    #[arg(long, value_name = "COPY", requires = "secrets_keys")]
     key_is_backed_up: Option<PathBuf>,
 
     /// Deploy over a current version whose manifest, or a configuration, is
@@ -508,27 +509,31 @@ pub(super) fn deploy(
     } else {
         Operation::Deploy
     };
+    let encrypts = !args.rollback && (args.encrypt || project.as_ref().is_some_and(|p| p.encrypt));
     anyhow::ensure!(
-        args.secrets_keys.is_empty() || args.recreate || args.encrypt,
-        "--secrets-key goes with --encrypt or --recreate"
+        args.secrets_keys.is_empty() || args.recreate || encrypts,
+        "--secrets-key goes with --encrypt (or `encrypt = true` in the project file) or --recreate"
+    );
+    anyhow::ensure!(
+        args.key_is_backed_up.is_none() || encrypts,
+        "--key-is-backed-up goes with --encrypt, or `encrypt = true` in the project file"
     );
     let secrets_keys = state_cmd::load_keys(&args.secrets_keys)?;
-    let copy = match args.encrypt {
-        true => {
-            let copy = args.key_is_backed_up.as_deref();
+    let copy = match &args.key_is_backed_up {
+        Some(copy) => {
             let (copy, says) =
-                state_cmd::key_is_backed_up(&secrets_keys, &args.secrets_keys, copy)?;
+                state_cmd::key_is_backed_up(&secrets_keys, &args.secrets_keys, Some(copy))?;
             println!("{says}");
             Some(copy)
         }
-        false => None,
+        None => None,
     };
     let change = recording.change(&store, &prefix, Some((tenant, name)), operation);
     let mut app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name)
         .with_collector_store(deletes)
         .with_secrets_keys(secrets_keys)
         .for_operator(change.clone(), args.recreate);
-    if let Some(copy) = copy {
+    if encrypts {
         app_ref = app_ref.that_is_encrypted(copy);
     }
     let rt = tokio::runtime::Builder::new_current_thread()
