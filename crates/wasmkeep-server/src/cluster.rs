@@ -2332,8 +2332,12 @@ impl Cluster {
         // its first lease write (and again after a lapse). Until then
         // every first request for an actor is refused with a 503. The
         // words of `app_refusal`.
-        if let Some(why) = self.app_refusal() {
-            return Some(why);
+        match self.app_gate() {
+            APP_OPEN => {}
+            APP_UNCHECKED => {
+                return Some("this node has not yet checked whether its app was deleted");
+            }
+            _ => return Some("the app was deleted"),
         }
         // Peers refuse this node's handshakes until they have read its pin:
         // until each took a hello, or for a heartbeat period (ADR 0011), and
