@@ -331,12 +331,36 @@ impl AppRef {
     /// prepared its local files (acquisitions may go on); `false` once this
     /// node stopped serving it.
     async fn app_check(&self, service: &ActorService) -> bool {
+        // A newer deploy is taken once, before the check that opens the
+        // node: one that cannot be built is left to the loop, as before.
+        let mut taken = false;
         loop {
             if !service.lease_valid_now() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
-            match self.still_ours(service.local_app_dir()).await {
+            let (ours, newer) = self.ours_and_newer(service).await;
+            match ours {
+                // The version this node started with, or had when its lease
+                // lapsed, may be from before a deploy: it read `current`,
+                // then compiled, or stood still. An actor acquired now would
+                // run under it until the next check, a period later; a
+                // deploy that holds a map (`map repair`) counts on no node
+                // doing so. The check is made again after it: the build
+                // takes a while, and the lease may have lapsed meanwhile.
+                Ok(true) if newer && !taken => {
+                    taken = true;
+                    match self.update(service).await {
+                        Err(DeployError::Deleted(_)) => {
+                            self.stop(service).await;
+                            return false;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "a newer deploy could not be taken before this node serves; it serves the one it has, and tries again");
+                        }
+                        Ok(_) => {}
+                    }
+                }
                 Ok(true) => {
                     service.app_checked();
                     return true;
@@ -351,6 +375,29 @@ impl AppRef {
                 }
             }
         }
+    }
+
+    /// [`Self::still_ours`], and whether `current` names a later deploy than
+    /// `service` runs. `current` is read beside the check and given no time
+    /// of its own: a read that has no answer when the check has one counts
+    /// as no newer deploy, so a slow bucket holds a start back no longer
+    /// than it did, and the loop's next check finds the deploy.
+    async fn ours_and_newer(&self, service: &ActorService) -> (Result<bool, DeployError>, bool) {
+        let ours = self.still_ours(service.local_app_dir());
+        let current = self.current();
+        tokio::pin!(ours, current);
+        let mut read = None;
+        let ours = loop {
+            tokio::select! {
+                // `current` first: a bucket that answers at once would
+                // otherwise end the check before the read was begun.
+                biased;
+                current = &mut current, if read.is_none() => read = Some(current),
+                ours = &mut ours => break ours,
+            }
+        };
+        let newer = matches!(read, Some(Ok(Some(c))) if c.seq > service.deploy_seq());
+        (ours, newer)
     }
 
     /// Stops `service` for an app that is no longer this node's. Only a
