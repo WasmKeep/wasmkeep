@@ -527,6 +527,13 @@ proof, or `--blob-links node`). The URL is the node's own public port,
   has seen the app's tombstone (ADR 0028, section 5) refuses every token.
   A token of another epoch is refused the same way: the MAC key is the
   same after a re-creation, the epoch is not.
+- **Amendment (2026-12-29): `cluster/secret` lies in the bucket in the
+  clear,** so whoever can read the bucket and reach a node can make a
+  node link: a download shows what the bucket shows already, and an
+  upload writes a new file where none is. An app whose files are
+  encrypted has links of a second form, under a key that the bucket does
+  not hold ([ADR 0063](0063-files-encrypted-in-the-bucket.md), section
+  5), and its nodes refuse this one.
 - A download streams the file from the bucket or disk with the response
   headers of section 8, never the stored ones.
 - An upload refuses, before reading, a `Content-Length` other than the

@@ -88,21 +88,43 @@ where
     if req.uri().query().is_some() {
         return refuse(StatusCode::FORBIDDEN, "this link is not valid\n");
     }
-    let key = match links.key() {
-        Ok(k) => k,
-        Err(_) => {
-            return refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "links are not served yet; retry\n",
-            );
-        }
-    };
     let bad = || {
         crate::metrics::blob_node_link(blobs.labels(), "bad_token");
         refuse(StatusCode::FORBIDDEN, "this link is not valid\n")
     };
-    let Ok(token) = Token::open(spelled, key) else {
-        return bad();
+    let not_yet = || {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "links are not served yet; retry\n",
+        )
+    };
+    // Which keys a token is checked under is its form's to say, and what is done with one
+    // that opens is the app's: a link of the form that whoever reads the bucket can make
+    // is never taken for a file of an app that encrypts its files. No bucket is asked
+    // before a MAC holds.
+    let token = if super::token::is_sealed_form(spelled) {
+        let Ok(keys) = links.sealed() else {
+            return bad();
+        };
+        let Ok(token) = Token::open_under(spelled, keys) else {
+            return bad();
+        };
+        token
+    } else {
+        let Ok(key) = links.key() else {
+            return not_yet();
+        };
+        let Ok(token) = Token::open(spelled, key) else {
+            return bad();
+        };
+        match blobs.files_encrypted().await {
+            Ok(false) => token,
+            Ok(true) => {
+                crate::metrics::blob_node_link(blobs.labels(), "bad_token");
+                return refuse(StatusCode::FORBIDDEN, "this link is not valid\n");
+            }
+            Err(_) => return not_yet(),
+        }
     };
     // Under this app's key, so its own; the fields are checked anyway.
     if token.tenant != links.tenant || token.app != links.app || token.epoch != links.epoch {

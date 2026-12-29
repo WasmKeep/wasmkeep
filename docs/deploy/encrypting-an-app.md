@@ -48,6 +48,8 @@ files and its backups.** [What is gone when](#1-first-the-key).
 | `etag` | A file that is written again gets another one, also with the same content |
 | What is counted | Limits and usage count what lies in the bucket: 0.03 % more than the files |
 | Still visible | Each file's key as the app chose it, its size and time, and how many there are. If a name says too much, let the app choose random keys |
+| Links | A [link](../files.md) to a file is signed under the secrets key, by a node that has it. During a change of that key, links from every node stay good on every other |
+| Between nodes | Keep the default, `--cluster-plaintext refuse`. With `accept`, whoever can read the bucket and reach a node can call the app's actors as a node does, and read what they answer |
 | Before your first backup | Every machine that runs `wasmkeep backup` for this bucket needs 0.26 and the key |
 
 **Not yet:** an app that is there already cannot get its files encrypted; a deploy that asks for it is

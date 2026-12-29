@@ -232,6 +232,23 @@ impl SecretsKey {
             .map_err(|_| SecretsError::Malformed)?; // 32 bytes: within HKDF's limit
         Ok(LessSafeKey::new(UnboundKey::from(okm)))
     }
+
+    /// The HMAC-SHA256 key under which this one signs the links to the files of the app at
+    /// `place`, when those are encrypted (ADR 0063, "Links"): a use of its own, so that it
+    /// serves no other, and no other app.
+    pub(crate) fn link_key(&self, place: &Place<'_>) -> Option<ring::hmac::Key> {
+        let mut info = Vec::new();
+        push_field(&mut info, b"wasmkeep blob links v2");
+        for field in place.fields() {
+            push_field(&mut info, field.as_bytes());
+        }
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"wasmkeep-blob-links")
+            .extract(self.bytes.as_slice());
+        let info = [info.as_slice()];
+        // 32 bytes: within HKDF's limit.
+        let okm = prk.expand(&info, ring::hmac::HMAC_SHA256).ok()?;
+        Some(ring::hmac::Key::from(okm))
+    }
 }
 
 /// Where an app's sealed objects live: part of their key and associated

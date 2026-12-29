@@ -552,6 +552,12 @@ impl ActorService {
             config.blob_links.clone(),
             mac,
         );
+        // Of an app whose files are encrypted, under the node's secrets keys alone (ADR
+        // 0063): the cluster secret lies in the bucket.
+        let links = match &cluster {
+            Some(c) => links.with_sealed(c.link_keys()),
+            None => links,
+        };
         let blobs = Arc::new(
             match &cluster {
                 Some(c) => crate::blobs::Blobs::on_bucket_with(

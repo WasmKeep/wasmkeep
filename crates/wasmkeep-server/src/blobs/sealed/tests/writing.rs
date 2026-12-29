@@ -138,7 +138,9 @@ impl App {
     /// Sends `file` to a link of a node.
     async fn save_by_link(&self, key: &str, file: &[u8]) -> StatusCode {
         let size = file.len() as u64;
-        let (url, _) = self.blobs.link_upload(&ns(), key, size, KIND, 60).unwrap();
+        let ns = ns();
+        let link = self.blobs.link_upload(&ns, key, size, KIND, 60);
+        let (url, _) = link.await.unwrap();
         let path = url.strip_prefix("https://shop.example.com").unwrap();
         let request = hyper::Request::builder()
             .method("PUT")
