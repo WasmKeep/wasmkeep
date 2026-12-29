@@ -2349,7 +2349,12 @@ mod changes_recorded {
             )
             .await
             .map_err(Into::into);
-        change.finish(&result).await;
+        let report = change.finish_deploy(&result).await;
+        // The earlier proposal did switch, even though history describes
+        // only the second one, which failed before its own switch.
+        let row: serde_json::Value =
+            serde_json::from_str(&report.json(Some("default/shop"))).unwrap();
+        assert_eq!(row["result"], "uncertain");
         let why = result.unwrap_err().to_string();
         let first = app.current().await.unwrap().unwrap();
         let records = lines(&bucket).await;
@@ -2519,6 +2524,104 @@ mod changes_recorded {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn deploy_json_distinguishes_refusal_from_a_possible_switch() {
+        for (store, expected) in [
+            (
+                AtSwap {
+                    deny_end: Some(false),
+                    ..Default::default()
+                },
+                "refused",
+            ),
+            (
+                AtSwap {
+                    deny_end: Some(true),
+                    ..Default::default()
+                },
+                "uncertain",
+            ),
+            (
+                AtSwap {
+                    lose_answer: true,
+                    ..Default::default()
+                },
+                "uncertain",
+            ),
+            (
+                AtSwap {
+                    fail_tombstone: AtomicBool::new(true),
+                    ..Default::default()
+                },
+                "uncertain",
+            ),
+        ] {
+            let fault = Arc::new(store);
+            let bucket: Arc<dyn ObjectStore> = fault.clone();
+            let change = Change::new(
+                &bucket,
+                "",
+                Some(("default", "shop")),
+                Operation::Deploy,
+                Some("gh-42"),
+            );
+            let app = AppRef::new(bucket.clone(), "", "default", "shop")
+                .for_operator(change.clone(), false);
+            let result = app
+                .deploy_changes(&deploy_runtime(), assets::changes(b"hello"))
+                .await
+                .map_err(Into::into);
+            let report = change.finish_deploy(&result).await;
+            let text = report.json(Some("default/shop"));
+            let row: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(!text.contains("planted-provider-token"));
+            assert_eq!(row["result"], expected);
+            assert!(report.exit_status(result.map(|_| ())).is_err());
+            let switched = fault
+                .inner
+                .head(&"apps/default/shop/current".into())
+                .await
+                .is_ok();
+            assert_eq!(switched, expected == "uncertain");
+            if switched {
+                assert_eq!(row["seq"], 1);
+                let id = row["request_id"].as_str().unwrap();
+                let version = row["version"].as_str().unwrap();
+                assert!(
+                    lines(&bucket)
+                        .await
+                        .iter()
+                        .any(|s| s.contains(&format!("request {id}\n"))
+                            && s.contains(&format!("version_to {version}\n")))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deploy_json_takes_an_unrecorded_change_that_was_allowed() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+            deny_end: Some(false),
+            ..Default::default()
+        });
+        let warned = Arc::new(AtomicBool::new(false));
+        let change = wasmkeep_cli::changes::Recording::AllowUnrecorded(Some("gh-42"), &warned)
+            .change(&bucket, "", Some(("default", "shop")), Operation::Deploy);
+        let app =
+            AppRef::new(bucket.clone(), "", "default", "shop").for_operator(change.clone(), false);
+        let result = app
+            .deploy_changes(&deploy_runtime(), assets::changes(b"hello"))
+            .await
+            .map_err(Into::into);
+        let report = change.finish_deploy(&result).await;
+        let row: serde_json::Value =
+            serde_json::from_str(&report.json(Some("default/shop"))).unwrap();
+        assert!(warned.load(Ordering::Relaxed), "the intent was refused");
+        assert_eq!(row["result"], "deployed");
+        assert_eq!(row["request_id"], serde_json::Value::Null);
+        report.exit_status(result.map(|_| ())).unwrap();
     }
 
     #[tokio::test]

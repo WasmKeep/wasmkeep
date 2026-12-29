@@ -148,7 +148,7 @@ for path in "${changed[@]}"; do
     sim/*|crates/wasmkeep-cluster/*|Cargo.toml|Cargo.lock)
       simulation=true ;;
   esac
-  case "$path" in scripts/*) scripts=true ;; esac
+  case "$path" in scripts/*|.github/actions/deploy/*|docs/deploy/from-github.md) scripts=true ;; esac
   case "$path" in .github/workflows/*) workflows=true ;; esac
   case "$path" in
     sdks/typescript/*) sdk_ts=true ;;

@@ -4,6 +4,7 @@
 //! `wasmkeep deploy` and `wasmkeep dev`; the deployed app is what the file
 //! says.
 
+pub(crate) mod confined;
 pub(crate) mod jobs;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1311,17 +1312,42 @@ pub(crate) fn placing(classes: &BTreeMap<String, Class>) -> wasmkeep_cluster::pl
 /// Reads every component and configuration file the project names.
 /// `warn` gets each configuration name that looks like a secret.
 pub(crate) fn read_parts(project: &Project, warn: &mut dyn FnMut(String)) -> anyhow::Result<Parts> {
-    connections_not_published(project)?;
-    let read = |path: &Path, what: &str| {
+    read_parts_from(project, None, warn)
+}
+
+pub(crate) fn read_parts_from(
+    project: &Project,
+    root: Option<&confined::Root>,
+    warn: &mut dyn FnMut(String),
+) -> anyhow::Result<Parts> {
+    if root.is_none() {
+        connections_not_published(project)?;
+    } else if let (Some(urls), Some(assets)) = (&project.dev.connections, &project.assets) {
+        anyhow::ensure!(
+            !lexical(urls).starts_with(lexical(&assets.dir)),
+            "[dev] connections is inside [assets]"
+        );
+    }
+    let read = |path: &Path, what: &str| -> anyhow::Result<Vec<u8>> {
+        if let Some(root) = root {
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            root.file(path)?.read_to_end(&mut bytes)?;
+            return Ok(bytes);
+        }
         std::fs::read(path)
             .with_context(|| format!("reading {what}'s component {}", path.display()))
     };
     let mut config = BTreeMap::new();
     let mut read_config = |scope: &str, item: &Item, what: &str| -> anyhow::Result<()> {
         if let Some(path) = &item.config {
-            not_local_values(project, what, path)?;
-            let vars = wasmkeep_server::env::read_config_file(path)
-                .map_err(|e| anyhow::anyhow!("{what}'s config: {e}"))?;
+            let vars = if let Some(root) = root {
+                wasmkeep_server::env::read_config_handle(root.file(path)?, path)
+            } else {
+                not_local_values(project, what, path)?;
+                wasmkeep_server::env::read_config_file(path)
+            }
+            .map_err(|e| anyhow::anyhow!("{what}'s config: {e}"))?;
             for w in crate::secret_looking(scope, &vars) {
                 warn(w.replacen(
                     &format!("--config {scope}:"),
@@ -1406,9 +1432,15 @@ pub(crate) fn to_changes(
 /// What a deploy from the file changes, printed before it switches
 /// (ADR 0026): one line per change, removals saying what goes, then the
 /// warnings about it (on stderr), saying what to set in the file.
-pub(crate) fn print_plan(file: &str, tenant: &str, app: &str, diff: &wasmkeep_server::apps::Diff) {
+pub(crate) fn print_plan(
+    file: &str,
+    tenant: &str,
+    app: &str,
+    diff: &wasmkeep_server::apps::Diff,
+    say: &mut dyn FnMut(&str),
+) {
     for line in plan_lines(file, tenant, app, diff) {
-        println!("{line}");
+        say(&line);
     }
     for warning in crate::deploy_warnings(diff, Some(file)) {
         eprintln!("warning: {warning}");
