@@ -39,7 +39,12 @@ class Bucket:
         return body, time.monotonic() - begun
 
     def get(self, key, asked=None):
-        """One signed GET of the bucket, or of an object in it: (status, body)."""
+        """As `raw`, for a text."""
+        status, body = self.raw(key, asked)
+        return status, body.decode()
+
+    def raw(self, key, asked=None):
+        """One signed GET of the bucket, or of an object in it: (status, bytes)."""
         env = os.environ
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         scope = "/".join([now[:8], env["AWS_REGION"], "s3", "aws4_request"])
@@ -57,7 +62,7 @@ class Bucket:
         head["authorization"] = f"AWS4-HMAC-SHA256 Credential={who}, SignedHeaders={names}, Signature={key.hex()}"
         self.con.request("GET", "?".join([path, query]) if query else path, headers=head)
         answer = self.con.getresponse()
-        return answer.status, answer.read().decode()
+        return answer.status, answer.read()
 
 
 def tags(body, name):
