@@ -84,6 +84,8 @@ pub(super) struct Settled<'a> {
     pub(super) opener: history::Opener,
     /// What a run with data keys brought, and how the target stands now.
     adopted: Option<(Adoption, Current, DataKey)>,
+    /// How the target stood then, whatever the run brought.
+    stood: Option<Current>,
     again: AtomicU64,
 }
 
@@ -119,6 +121,17 @@ impl Target {
             now: None,
             unread: Some(unread),
         })
+    }
+
+    /// Reads the target as its nodes do: one whose data keys folder may not be
+    /// read, as an app that is not encrypted.
+    async fn reader(&self) -> anyhow::Result<history::Opener> {
+        let mut opener = self.opener();
+        if let Err(history::Error::Denied(_)) = opener.look().await {
+            opener = history::Opener::new(&self.store, &self.root, Vec::new());
+        }
+        opener.look().await?;
+        Ok(opener)
     }
 
     /// How the app stands in the target. Reads only. Any doubt is an error: a
@@ -422,15 +435,10 @@ impl<'a> Plan<'a> {
                 Some(adopted.map_err(|e| self.refused(&e))?)
             }
         };
-        // As its nodes read it: one whose data keys folder may not be read, as an
-        // app that is not encrypted.
-        let mut opener = target.opener();
-        if let Err(history::Error::Denied(_)) = opener.look().await {
-            opener = history::Opener::new(&target.store, &target.root, Vec::new());
-        }
-        opener.look().await?;
+        let opener = target.reader().await?;
         Ok(Settled {
             plan: self,
+            stood: opener.stands().await,
             opener,
             adopted,
             again: AtomicU64::new(0),
@@ -484,8 +492,44 @@ impl Settled<'_> {
     /// restored into an empty root takes plain history no more, if it did not
     /// where the run was made and the run holds none. In place it never does,
     /// since the run that undoes this may hold some. Returns what to say.
-    pub(super) async fn finish(&self, in_place: bool) -> anyhow::Result<Vec<String>> {
+    ///
+    /// Refused if the app stands otherwise than when the first object was
+    /// written: a `--finish` that had read the history before may have moved it
+    /// beside this restore, and nodes would never read again what it brought.
+    /// `undo`: the run that brings back what this one replaced.
+    pub(super) async fn finish(
+        &self,
+        in_place: bool,
+        undo: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
         let app = &self.plan.target.app;
+        let stands = self.plan.target.reader().await?.stands().await;
+        if stands != self.stood {
+            let shown = |line: Option<Current>| {
+                line.map_or_else(
+                    || "not encrypted".into(),
+                    |line| format!("`{}`", line.shown()),
+                )
+            };
+            let back = undo.map_or_else(
+                || "let the app go with --abort".to_owned(),
+                |undo| {
+                    format!(
+                        "restore backup run {undo} with --in-place --deploy backup: the app is as \
+                         before this restore then"
+                    )
+                },
+            );
+            bail!(
+                "{app} was {} when this restore began to write, and is {} now: another command, \
+                 such as `wasmkeep state seal --finish`, changed that meanwhile, and the app may \
+                 no longer take what was restored. The restore still holds {app}: no node serves \
+                 it. Run the same command again: it checks all of it against that. If it is \
+                 refused, {back}",
+                shown(self.stood),
+                shown(stands)
+            );
+        }
         let plain = self.plan.holds.plain;
         let mut says = Vec::new();
         let again = self.again.load(Ordering::Relaxed);

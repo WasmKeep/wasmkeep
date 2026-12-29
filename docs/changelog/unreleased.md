@@ -152,6 +152,11 @@
 - `backup verify` without the secrets key ended well for an encrypted app that has files and no actors,
   though nothing was opened. It gives no verdict now and exits 2.
 
+- **`state seal --finish` or `state rotate-key --finish` beside a `backup restore`** of the same app
+  could both end well, and leave actors that no node opens: the restore had brought objects in the
+  clear, or under an older data key, which the app takes no more. One of the two fails now, and says how
+  to go on ([details](../deploy/encrypting-an-app.md#a-restore-at-the-same-time)).
+
 - A backup kept the **old content type** of a file that was stored again with the same bytes and
   another one. The next backup now has the new one. For that it asks the bucket once for each file that it does
   not read again (a `HEAD`), and later only for those written since.
