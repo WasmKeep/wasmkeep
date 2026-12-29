@@ -191,7 +191,7 @@ pub(crate) struct SealArgs {
     give_up: bool,
     /// Say that this node has stopped for good: its process ended, or its machine is deleted. The
     /// last step of the files refuses while the bucket names a node that went away without a clean
-    /// end, and names each. Once for every one; no other is accepted.
+    /// end, and names each. Once for every one. A name that the bucket does not show changes nothing.
     #[arg(
         long,
         value_name = "NODE",

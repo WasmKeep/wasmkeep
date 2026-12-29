@@ -290,6 +290,12 @@ async fn the_end_asks_for_nodes_that_may_only_stand_still() {
     node("encrypts", "live", Some("sealed:0")).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
+    // The step before, run again, names them too: a day later the bucket does no more.
+    let again = operator.seal_files(&keys, &keys[0], waits(5, &|_| {}));
+    let again = again.await.unwrap();
+    assert!(again.already);
+    assert_eq!(again.silent, ["fenced", "hangs"]);
+
     let before = line(&app, &keys).await;
     let ends = async |ended: &[&str]| {
         let ended: Vec<_> = ended.iter().map(|&node| node.to_owned()).collect();

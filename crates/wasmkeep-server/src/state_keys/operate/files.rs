@@ -59,7 +59,7 @@ pub struct FilesStep {
     /// Of the last step: the objects in the folder of the app's files that are none of them now,
     /// as those from before a restore. Nothing looks at how they begin.
     pub elsewhere: u64,
-    /// Nodes that the command waited for and that went away without a clean end: nothing says that
+    /// Of the first two steps: nodes that went away without a clean end, so that nothing says that
     /// their processes ended. The last step asks for each that the bucket still names then.
     pub silent: Vec<String>,
 }
@@ -180,6 +180,9 @@ impl Operator {
                 Err(OperateError::NodesMaySend(nodes)) => waiting = nodes,
                 Err(e) => return Err(e),
             }
+        } else {
+            // Named each time: the bucket forgets such a node after a day, before many a last step.
+            silent = self.went_away().await?;
         }
         let next_in = self.next_in(current).await?;
         Ok(FilesStep {
@@ -339,6 +342,17 @@ impl Operator {
     /// come at any time: no lease and no condition stops it (ADR 0063, "What it does not cover").
     /// One that had said that it writes encrypted files only is in nobody's way, nor one that lives.
     async fn check_ended(&self, ended: &[String]) -> Result<(), OperateError> {
+        let mut silent = self.went_away().await?;
+        silent.retain(|node| !ended.contains(node));
+        match silent.is_empty() {
+            true => Ok(()),
+            false => Err(OperateError::NodesMayWake(silent)),
+        }
+    }
+
+    /// The nodes of the app that the bucket names, that went away without a clean end, and that had
+    /// not said that they write encrypted files only.
+    async fn went_away(&self) -> Result<Vec<String>, OperateError> {
         let began = self.bucket_now().await?;
         let leases = self.leases().await?;
         let runs = |lease: &LeaseSeen<'_>| {
@@ -355,13 +369,7 @@ impl Operator {
                 .iter()
                 .map(|key| key.trim_start_matches("nodes/")),
         );
-        silent.retain(|node| !ended.iter().any(|ended| ended == node));
-        match silent.is_empty() {
-            true => Ok(()),
-            false => Err(OperateError::NodesMayWake(
-                silent.into_iter().map(str::to_owned).collect(),
-            )),
-        }
+        Ok(silent.into_iter().map(str::to_owned).collect())
     }
 
     /// Looks at the files and writes such a step, which cannot be taken back: how many objects are
