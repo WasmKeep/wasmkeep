@@ -265,3 +265,4 @@ are designs, not available capabilities. -->
 - [0061 Prefer fast bucket connections (0.26)](adr/0061-bucket-connections.md)
 
 - [0064 Operator limits per app](adr/0064-operator-limits-per-app.md)
+- [0065 SQLite work per app](adr/0065-sqlite-work-per-app.md)

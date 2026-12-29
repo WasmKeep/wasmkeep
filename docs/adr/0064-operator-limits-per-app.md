@@ -1,6 +1,6 @@
 # 0064. Operator limits per app
 
-- Status: proposed
+- Status: accepted, 2026-12-28
 
 ## Context
 
@@ -13,8 +13,11 @@ the owner of a new name costs a bucket read.
 In each `[[app]]` of the [node file](../reference/node-file.md), set
 `requests-per-second` and `request-burst` together. Set
 `actor-cpu-budget-ms` independently, up to `--cpu-budget-ms`.
-All three take positive integers. Require a separate cluster port with
-mutual TLS. A shared plaintext port cannot reliably tell clients from peers.
+All three take positive integers. Only the rate pair on a cluster node
+needs a separate port with mutual TLS. A node with a `node-id` can receive
+plaintext forwards on the public port even when it has no cluster port.
+Without a `node-id` the server builds no cluster. It strips forward headers
+and charges every public attempt. The CPU limit works in either mode.
 
 Spend one token after routing to a tenant and app, before client rules,
 owner or asset lookups and body reads. Count the attempt even if a later

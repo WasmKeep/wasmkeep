@@ -158,6 +158,7 @@ pub(super) struct ActorState {
     pub(super) class: Arc<ActorClass>,
     pub(super) runtime: Runtime,
     pub(super) storage: Storage,
+    pub(super) sql_queue: Option<Arc<crate::sql_queue::SqlQueue>>,
     pub(super) limits: EventLimits,
     pub(super) alarms: AlarmHandle,
     /// Consecutive failed deliveries of an alarm, for backoff.
@@ -2476,6 +2477,7 @@ impl ActorState {
                 Arc::clone(&self.sockets),
                 crate::egress::EgressHooks::new(Arc::clone(&self.egress)).with_usage(&self.usage),
             );
+            host.sql_queue = self.sql_queue.clone();
             host.replica = self.replica().cloned();
             host.deleter = Some((self.storage.clone(), self.address.clone()));
             host.wasi = self.guest_log.wasi(

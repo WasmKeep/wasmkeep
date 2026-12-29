@@ -1653,6 +1653,13 @@ fn render_usage(out: &mut String, m: &Metrics, runs: &[AppRun]) {
             |u: &usage::Usage| u.request_burst.load(Ordering::Relaxed) as f64,
         ),
         (
+            "wasmkeep_app_sql_cpu_budget_seconds",
+            "SQLite CPU budget per actor event.",
+            |u: &usage::Usage| {
+                Duration::from_millis(u.sql_cpu_ms.load(Ordering::Relaxed)).as_secs_f64()
+            },
+        ),
+        (
             "wasmkeep_app_actor_cpu_budget_seconds",
             "Guest CPU budget per actor event.",
             |u: &usage::Usage| {
@@ -1666,6 +1673,56 @@ fn render_usage(out: &mut String, m: &Metrics, runs: &[AppRun]) {
             if value > 0.0 {
                 let _ = writeln!(out, "{name}{{{labels}}} {value}");
             }
+        }
+    }
+    let queues: Vec<_> = apps
+        .iter()
+        .filter_map(|(labels, u)| {
+            let queue = u
+                .sql_queue
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()?;
+            Some((labels, queue))
+        })
+        .collect();
+    for (suffix, kind, help, read) in [
+        (
+            "slots",
+            "gauge",
+            "Maximum guest SQLite calls at once.",
+            (|q: &crate::sql_queue::SqlQueue| q.limit as f64)
+                as fn(&crate::sql_queue::SqlQueue) -> f64,
+        ),
+        (
+            "slots_in_use",
+            "gauge",
+            "Slots held for guest SQLite calls.",
+            |q| q.limit.saturating_sub(q.slots.available_permits()) as f64,
+        ),
+        (
+            "waits_total",
+            "counter",
+            "Guest SQLite calls that had to wait for a slot.",
+            |q| q.waits.load(Ordering::Relaxed) as f64,
+        ),
+        (
+            "wait_seconds_total",
+            "counter",
+            "Time spent waiting for SQLite slots, including cancelled waits.",
+            |q| Duration::from_nanos(q.wait_ns.load(Ordering::Relaxed)).as_secs_f64(),
+        ),
+        (
+            "wait_timeouts_total",
+            "counter",
+            "SQLite slot waits cut at the event deadline.",
+            |q| q.timeouts.load(Ordering::Relaxed) as f64,
+        ),
+    ] {
+        let name = format!("wasmkeep_app_sql_{suffix}");
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for (labels, queue) in &queues {
+            let _ = writeln!(out, "{name}{{{labels}}} {}", read(queue));
         }
     }
     let name = "wasmkeep_app_limit_refusals_total";

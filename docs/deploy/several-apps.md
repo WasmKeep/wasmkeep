@@ -29,6 +29,8 @@ no-secrets = true
 requests-per-second = 100
 request-burst = 20
 actor-cpu-budget-ms = 25
+sql-cpu-budget-ms = 40
+max-sql-in-flight = 2
 max-sockets = 6000
 
 [[app]]
@@ -54,6 +56,10 @@ the shop gets 300 requests per second and up to 60 extra requests from
 full buckets. The blog gets 120 per second and up to 30 extra. A node
 cannot borrow unused tokens from a neighbour. A shop actor still gets
 25 ms per event wherever it runs.
+
+In [five local rounds](../../bench/results/2026-12-28-sql-pair.csv),
+the shop's 40 ms SQL budget stopped every long sort and cut the blog's
+median p99 from 9.18 to 6.85 ms. Two slots per node lowered it to 5.78 ms.
 
 The [node file](../reference/node-file.md#request-and-actor-limits)
 sets the limits. Watch [refusals](../monitoring.md#app-limits) on each

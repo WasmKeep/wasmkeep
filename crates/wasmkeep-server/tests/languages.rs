@@ -258,6 +258,24 @@ async fn counter_contract(lang: &str, wasm: &[u8]) {
     let server = start(data.path(), wasm).await;
     assert_eq!(send(server.addr, "GET", path).await, (200, "3".into()));
     server.stop().await;
+
+    // The same guest can read and write through a single SQLite slot.
+    let server = configured(data.path(), &[("counter", wasm)], None, |config| {
+        config.app_limits.sql_cpu = Some(Duration::from_millis(100));
+        config.app_limits.set_max_sql_in_flight(1).unwrap();
+    })
+    .await;
+    assert_eq!(
+        send(server.addr, "POST", path).await,
+        (200, "4".into()),
+        "{lang}"
+    );
+    assert_eq!(
+        send(server.addr, "GET", path).await,
+        (200, "4".into()),
+        "{lang}"
+    );
+    server.stop().await;
 }
 
 /// An SDK, as the behaviour script asks its guest.

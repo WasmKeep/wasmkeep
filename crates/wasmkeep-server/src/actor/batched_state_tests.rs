@@ -76,6 +76,7 @@ pub(super) fn state(
         class,
         runtime,
         storage,
+        sql_queue: None,
         limits: EventLimits {
             cpu: Duration::from_millis(50),
             wall: Duration::from_secs(30),
@@ -1308,4 +1309,63 @@ async fn a_completion_job_that_never_ran_leaves_no_mark() {
     assert!(!waiting.load(Ordering::SeqCst));
     // The next one is queued all the same.
     assert!(post_completion(&f.mailboxes, &nobody, &waiting).is_some());
+}
+
+#[tokio::test]
+async fn sql_queue_a_durable_wait_never_holds_the_replica_lock() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "wait").unwrap();
+    f.mailboxes
+        .submit(&address, |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                let replica = s.replica().unwrap().clone();
+                let mut host = ActorHost::new(
+                    s.db.take().unwrap(),
+                    Arc::clone(&s.sockets),
+                    crate::egress::EgressHooks::new(Arc::clone(&s.egress)),
+                );
+                host.replica = Some(replica.clone());
+                let queue = Arc::new(crate::sql_queue::SqlQueue::new(1));
+                host.sql_queue = Some(queue.clone());
+                let busy = queue.acquire().await.unwrap();
+                // No batched event on the host, so this takes the strict path.
+                let mut write =
+                    Box::pin(host.exec_durable_untimed("INSERT INTO t VALUES(1)".into(), vec![]));
+                assert!(futures_util::poll!(&mut write).is_pending());
+                let lock = replica.try_lock().expect("waiting with the replica locked");
+                drop(busy);
+                assert!(futures_util::poll!(&mut write).is_pending());
+                assert_eq!(queue.slots.available_permits(), 0);
+                drop(write);
+                assert_eq!(queue.slots.available_permits(), 1);
+                drop(lock);
+                assert!(host.pending_db.is_none());
+
+                // Batched commits must wait too. Block the flush at the
+                // replica, then take the slot back before letting it finish.
+                host.batched = Some(BatchedEvent {
+                    flush_until: tokio::time::Instant::now() + Duration::from_secs(10),
+                    completion: s.completion(),
+                });
+                let busy = queue.acquire().await.unwrap();
+                let lock = replica.lock().await;
+                let mut write =
+                    Box::pin(host.exec_durable_untimed("INSERT INTO t VALUES(2)".into(), vec![]));
+                assert!(futures_util::poll!(&mut write).is_pending());
+                assert_eq!(queue.waits.load(Ordering::Relaxed), 2);
+                drop(busy);
+                let next = tokio::select! {
+                    result = &mut write => panic!("flushed under the lock: {result:?}"),
+                    slot = tokio::time::timeout(Duration::from_secs(5), queue.acquire()) => slot.unwrap().unwrap(),
+                };
+                drop(lock);
+                let changed = tokio::time::timeout(Duration::from_secs(5), write).await;
+                drop(next);
+                assert_eq!(changed.unwrap().unwrap().unwrap(), 1);
+                s.db = host.db.take();
+            })
+        })
+        .await
+        .unwrap();
 }

@@ -1212,5 +1212,60 @@ fn the_two_app_example_sets_separate_limits() {
             Some(std::time::Duration::from_millis(ms))
         );
         assert!(args.app_limits.limits_requests());
+        assert_eq!(
+            args.app_limits.sql_cpu,
+            (i == 0).then_some(std::time::Duration::from_millis(40))
+        );
+        assert_eq!(args.app_limits.max_sql_in_flight(), (i == 0).then_some(2));
+    }
+}
+
+#[test]
+fn only_a_rate_on_a_cluster_node_needs_mutual_tls() {
+    let cpu = app("acme/shop", "a", "actor-cpu-budget-ms = 25");
+    let file = parse(&format!("{PLAIN}{cpu}"), at()).unwrap();
+    file.check_plaintext(true).unwrap();
+    assert!(through_file(&file).app_limits.actor_cpu.is_some());
+
+    let solo = "[[app]]\nname = \"acme/shop\"\nno-secrets = true\nrequests-per-second = 3\nrequest-burst = 1";
+    let file = parse(solo, at()).unwrap();
+    file.check_plaintext(true).unwrap();
+    let args = through_file(&file);
+    assert!(args.node_id.is_none());
+    assert!(args.app_limits.limits_requests());
+}
+
+#[test]
+fn sql_limits_can_only_tighten_the_nodes_budget() {
+    let caps = "sql-cpu-budget-ms = 20\nmax-sql-in-flight = 2";
+    let shop = app("acme/shop", "a", caps);
+    let one = parse(&format!("{PLAIN}{shop}"), at()).unwrap();
+    one.check_plaintext(true).unwrap();
+    let mut args = through_file(&one);
+    let budget = Some(std::time::Duration::from_millis(20));
+    assert_eq!(args.app_limits.sql_cpu, budget);
+    assert_eq!(args.app_limits.max_sql_in_flight(), Some(2));
+    let blog = app("beta/shop", "b", "");
+    let two = parse(&format!("{LISTEN}{shop}{blog}"), at()).unwrap();
+    args.sql_cpu_budget_ms = 19;
+    for err in [one.apply_to(&mut args), two.apply_entry(0, &mut args)] {
+        assert!(err.unwrap_err().to_string().contains("--sql-cpu-budget-ms"));
+    }
+    args.sql_cpu_budget_ms = 20;
+    two.apply_entry(0, &mut args).unwrap();
+    assert_eq!(args.app_limits.sql_cpu, budget);
+    two.apply_entry(1, &mut args).unwrap();
+    assert_eq!(args.app_limits.sql_cpu, None);
+    assert_eq!(args.app_limits.max_sql_in_flight(), None);
+    for bad in [
+        "sql-cpu-budget-ms = 0",
+        "max-sql-in-flight = 0",
+        "max-sql-in-flight = 9223372036854775807",
+    ] {
+        let error = err_any(&format!("{PLAIN}{}", app("acme/shop", "a", bad)));
+        assert!(
+            error.contains(bad.split_once(' ').unwrap().0) && !error.contains("unknown"),
+            "{error}"
+        );
     }
 }

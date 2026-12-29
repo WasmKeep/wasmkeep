@@ -200,6 +200,8 @@ const APP: &[&str] = &[
     "requests-per-second",
     "request-burst",
     "actor-cpu-budget-ms",
+    "sql-cpu-budget-ms",
+    "max-sql-in-flight",
     "data-dir",
     "no-alarms",
     "blob-link-base",
@@ -644,8 +646,15 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         }
         a.app_limits.actor_cpu = positive(&src, t, "actor-cpu-budget-ms", what)?
             .map(|n| std::time::Duration::from_millis(n as u64));
-        if a.app_limits.configured() && file.listen.cluster.is_none() {
-            return src.err(header..header, format!("{what} app limits need a cluster listener ([listen] cluster and cluster-advertise)"));
+        a.app_limits.sql_cpu = positive(&src, t, "sql-cpu-budget-ms", what)?
+            .map(|n| std::time::Duration::from_millis(n as u64));
+        if let Some(slots) = positive(&src, t, "max-sql-in-flight", what)? {
+            a.app_limits
+                .set_max_sql_in_flight(slots)
+                .map_err(|why| format!("{}: {what} {why}", a.at))?;
+        }
+        if a.node_id.is_some() && a.app_limits.limits_requests() && file.listen.cluster.is_none() {
+            return src.err(header..header, format!("{what} a request rate on a cluster node needs a cluster listener ([listen] cluster and cluster-advertise)"));
         }
         a.data_dir = string_at(&src, t, "data-dir", what)?.map(|(p, _)| dir.join(p));
         a.no_alarms = boolean(&src, t, "no-alarms", what)?;
@@ -862,9 +871,14 @@ impl NodeFile {
 
     /// Only a separate port distinguishes clients from peers (ADRs 0038 and 0064).
     pub(crate) fn check_plaintext(&self, accept: bool) -> Result<(), String> {
-        if accept && self.apps.iter().any(|a| a.app_limits.configured()) {
+        if accept
+            && self
+                .apps
+                .iter()
+                .any(|a| a.node_id.is_some() && a.app_limits.limits_requests())
+        {
             return Err(format!(
-                "{}: app limits require mutual TLS. Remove --cluster-plaintext accept",
+                "{}: a request rate on a cluster node requires mutual TLS. Remove --cluster-plaintext accept",
                 self.path.display()
             ));
         }
@@ -1046,6 +1060,18 @@ impl NodeFile {
                 a.name,
                 cpu.as_millis(),
                 args.cpu_budget_ms
+            );
+        }
+        if let Some(cpu) = a.app_limits.sql_cpu
+            && cpu > std::time::Duration::from_millis(args.sql_cpu_budget_ms)
+        {
+            anyhow::bail!(
+                "{}: {}/{} sql-cpu-budget-ms {} exceeds --sql-cpu-budget-ms {}",
+                a.at,
+                a.tenant,
+                a.name,
+                cpu.as_millis(),
+                args.sql_cpu_budget_ms
             );
         }
         args.app_limits = a.app_limits.clone();

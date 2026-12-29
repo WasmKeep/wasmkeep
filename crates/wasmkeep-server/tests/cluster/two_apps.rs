@@ -28,6 +28,8 @@ struct Def {
     /// Its stored-bytes limit, counted every 100 ms.
     quota: Option<u64>,
     limits: Option<wasmkeep_server::AppLimits>,
+    sql_guest: bool,
+    small_heap: bool,
 }
 
 const fn def(
@@ -46,6 +48,8 @@ const fn def(
         blob: false,
         quota: None,
         limits: None,
+        sql_guest: false,
+        small_heap: false,
     }
 }
 
@@ -159,6 +163,9 @@ async fn process_limited(
                 config.tenant = d.tenant.into();
                 config.app = d.app.into();
                 config.app_limits = d.limits.unwrap_or_default();
+                if d.small_heap {
+                    config.storage.sqlite_heap_bytes = wasmkeep_storage::MIN_SQLITE_HEAP_BYTES;
+                }
                 // As the CLI does: node links under the app's first hostname.
                 config.blob_links.base = d.hosts.first().map(|h| format!("https://{h}"));
                 config.mailbox.idle_timeout = Duration::from_secs(30);
@@ -182,7 +189,10 @@ async fn process_limited(
                     cluster.blob_epochs_every = Duration::from_millis(100);
                 }
                 let mut follow = None;
-                let classes = if d.deployed {
+                let classes = if d.sql_guest {
+                    let bytes = test_actor_wasm();
+                    vec![("t".into(), guests::compile(&runtime, bytes), bytes.to_vec())]
+                } else if d.deployed {
                     let app = AppRef::new(Arc::clone(&store), "", d.tenant, d.app);
                     app.prepare_local(&wasmkeep_server::local_app_dir(&data, d.tenant, d.app))
                         .await
@@ -1864,3 +1874,6 @@ async fn operator_limit_survives_a_whole_deploy_and_a_runtime_restart() {
     .await;
     check().await;
 }
+
+#[path = "sql_pair.rs"]
+mod sql_pair;
