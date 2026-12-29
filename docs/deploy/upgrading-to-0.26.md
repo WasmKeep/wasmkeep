@@ -169,6 +169,12 @@ finalize: an app with either cannot be served by 0.25 again.
 
 ## What of this was run
 
-<!-- To be written once the upgrade was run: `scripts/mixed-version.sh` with the published 0.25.0 and the build of 0.26.
-     Say what it did, as the pages before do, and what it did not. -->
-Not yet: this page was written before the release.
+**With the binaries,** the published 0.25.0 and a build of 0.26 before its release, three nodes on one machine and an S3
+server for tests: each node moved to 0.26 while clients read, wrote and stayed connected; one put back to 0.25.0 and
+moved again; nodes killed while a peer held their newest writes, and every write that was confirmed was in the bucket
+afterwards; deploys, secrets and drains by the commands of both; the finalize, which refuses while a stopped node of
+0.25.0 is all there is; after it a node of 0.25.0 stops by itself. An app that 0.25.0 had encrypted was backed up by
+0.25.0, and that backup was checked by the command of 0.26.
+
+**Not run in this test:** the features of 0.26 on a cluster of both versions, HTTPS and limits among them; a bucket of a
+provider; keys with fewer rights on the bucket than all; a disk put back from an older copy.
