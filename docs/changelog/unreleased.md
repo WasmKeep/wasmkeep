@@ -267,6 +267,10 @@
 
 - The TypeScript SDK dropped a U+FEFF at the beginning of a text, so two names of events could become one.
 
+- `wasmkeep map repair` could set aside the shard to which it had just moved a range. A check reads the shards
+  of a map at once but not at one moment, and could show the target from before the end of the move and the source from after
+  it. Nobody then served that range until it was opened again with `clear-aside`. No row was lost.
+
 - `wasmkeep map repair` stopped with Ctrl-C said "run this again", and the next run could be refused until it was given
   `--take-over`.
 
