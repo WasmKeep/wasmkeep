@@ -267,14 +267,11 @@ for file in filter(None, listed.split('\0')):
                                   f'the workspace version is {expected}')
 if (root / 'ROADMAP.md').exists():
     errors += roadmap((root / 'ROADMAP.md').read_text(), expected)
-if errors:
-    print('\n'.join(errors), file=sys.stderr)
-    print('Check the release in Cargo.toml against the manifests and documentation.', file=sys.stderr)
 misused = list(package_versions())
 if misused:
     print('\n'.join(misused), file=sys.stderr)
 if errors:
     print('\n'.join(errors), file=sys.stderr)
-    print('Every SDK manifest carries the version in Cargo.toml: change them together.', file=sys.stderr)
+    print('Check the release in Cargo.toml against the manifests and documentation.', file=sys.stderr)
 if errors or misused:
     sys.exit(1)
