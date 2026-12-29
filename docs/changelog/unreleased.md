@@ -258,6 +258,17 @@
 - A backup kept the **old content type** of a file that was stored again with the same bytes and
   another one. The next backup now has the new one. For that it asks the bucket once for each file that it does
   not read again (a `HEAD`), and later only for those written since.
+- **`wasmkeep secrets set`, `unset`, `reset` and `rotate-key` tell the age of what they delete by
+  the bucket's clock,** and no more by the clock of the machine they run on. With a clock an hour
+  ahead, the tidy-up at the end of one command could delete the set that a second command had just
+  written and not yet made current, and `secrets/current` then named nothing: the app's nodes
+  stopped it after 30 s, until the next `secrets set` or `reset`. `rotate-key --finish` could
+  likewise delete the set before the current one, or one above it, too early. Each of these
+  commands now writes and removes one small object under `probe/clock/`.
+
+- `wasmkeep state seal --rewrite-current` no longer marks an app as encrypted when the line it
+  writes says `unused`. After a full stop of such an app its nodes refused it (`refused=half-way`),
+  until `state give-up-sealing` or `state seal`.
 
 - A node whose **disk is full** can now free what it holds for other nodes, and hand over the
   writes of a node that died. Both had to write a few bytes first, so actors with `writes = "peer-held"`

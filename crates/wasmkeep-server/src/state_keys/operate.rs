@@ -1211,7 +1211,10 @@ impl StateKeys {
         for key in keys {
             self.add_copy(key, current.number, &plain).await?;
         }
-        self.mark().await?;
+        // As `replace_current`: a line that says `unused` marks nothing.
+        if current.used > Use::Unused {
+            self.mark().await?;
+        }
         let key = super::data_key(current.number, &plain);
         let next = current.sign(&key, &self.place())?.encode();
         let mut last = None;

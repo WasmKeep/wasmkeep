@@ -2831,6 +2831,34 @@ async fn a_line_that_nodes_saw_unused_stays_unused() {
     assert_eq!(written, Ok(unused));
 }
 
+/// Nor does it say on the floor that the app is encrypted: its nodes would refuse it.
+#[tokio::test]
+async fn a_line_written_again_as_unused_does_not_mark_the_floor() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let unused = current(0, 0, Use::Unused);
+    node_with(&app, "n1", serving(&keys, Some(unused))).await;
+    damage(&app, None).await;
+    assert!(matches!(app.marked().await, Ok(Marked::Never)));
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    assert_eq!(
+        operator.rewrite(&keys, &plan, lost(0, false)).await,
+        Ok(unused)
+    );
+    assert!(matches!(app.marked().await, Ok(Marked::Never)));
+    // One that says `sealed` does.
+    damage(&app, None).await;
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    let only = Lost {
+        sealed_only: true,
+        ..lost(0, false)
+    };
+    let written = operator.rewrite(&keys, &plan, only).await.unwrap();
+    assert_eq!(written.used, Use::SealedOnly);
+    assert!(matches!(app.marked().await, Ok(Marked::Sealed)));
+}
+
 /// Every live node must be able to serve the app encrypted, and is named with
 /// what it lacks: before anything is written, and again after the mark.
 #[tokio::test]
