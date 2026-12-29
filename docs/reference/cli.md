@@ -114,6 +114,29 @@ Usage: `wasmkeep backup create [OPTIONS] --bucket <BUCKET> --to <TO>`
 | `--to-env <TO_ENV>` |  | Destination AWS_* settings, without changing the source environment |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
+#### `wasmkeep backup schedule`
+
+Back up and fully verify one app on a UTC schedule
+
+Usage: `wasmkeep backup schedule [OPTIONS] --state <STATE>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--state <STATE>` |  | Local directory for this app's lock and state |
+| `--status` |  | Print the last verified time and exit. |
+| `--alert-after-hours <ALERT_AFTER_HOURS>` | `26` | Fail status if the last verification is older than this |
+| `--app <APP>` |  | One app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Source s3://BUCKET[/PREFIX]. Uses the process environment |
+| `--to <TO>` |  | Archive s3://BUCKET[/PREFIX]. Use a prefix just for this app |
+| `--to-env <TO_ENV>` |  | Archive AWS_* settings |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--history <HISTORY>` | `head` | Copy each actor's head or all retained history. One of: head, all. |
+| `--daily-utc <HH:MM>` |  | Run once a day at this UTC time |
+| `--every-hours <N>` |  | Run at fixed intervals from midnight UTC on 1970-01-01 |
+| `--metrics-file <METRICS_FILE>` |  | Write node_exporter metrics here after each change |
+| `--keep-days <N>` |  | Prune older runs only after a full verification |
+| `--prune-env <PRUNE_ENV>` |  | Separate archive settings with DELETE access |
+
 #### `wasmkeep backup list`
 
 List an archive's runs, with their ids
@@ -136,6 +159,7 @@ Usage: `wasmkeep backup verify [OPTIONS] --from <FROM>`
 | `--run <RUN>` |  | The run to check, by its id from `backup list`. |
 | `--sample <N>` |  | Verify only N actors, and the content of N objects of each app's files, at random. |
 | `--skip-file-bodies` |  | Do not download the files' content: only check that each is there, with its size. |
+| `--deep` |  | Also open sealed files with the data keys in the run. |
 | `--digests-only` |  | Accept that the encrypted history of a run is not opened: check that its objects are the ones archived, and exit 0. |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
@@ -886,6 +910,85 @@ Manage an app or read saved usage
 
 Usage: `wasmkeep app [OPTIONS] <COMMAND>`
 
+#### `wasmkeep app jobs`
+
+Inspect or control scheduled jobs through the app bucket
+
+Usage: `wasmkeep app jobs [OPTIONS] <COMMAND>`
+
+#### `wasmkeep app jobs list`
+
+Show every job of one deploy, with unavailable rows for missing answers
+
+Usage: `wasmkeep app jobs list [OPTIONS] --app <TENANT/APP> --bucket <BUCKET>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--app <TENANT/APP>` |  | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Shared bucket: s3://BUCKET[/PREFIX] |
+| `--json` |  | Print the structured response |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+
+#### `wasmkeep app jobs show`
+
+Show one job's state
+
+Usage: `wasmkeep app jobs show [OPTIONS] --app <TENANT/APP> --bucket <BUCKET> <NAME>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<NAME>` | | The job's name in the selected manifest |
+| `--app <TENANT/APP>` |  | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Shared bucket: s3://BUCKET[/PREFIX] |
+| `--json` |  | Print the structured response |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+
+#### `wasmkeep app jobs pause`
+
+Pause future starts; an active call may still finish
+
+Usage: `wasmkeep app jobs pause [OPTIONS] --app <TENANT/APP> --bucket <BUCKET> <NAME>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<NAME>` | | The job's name in the selected manifest |
+| `--app <TENANT/APP>` |  | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Shared bucket: s3://BUCKET[/PREFIX] |
+| `--json` |  | Print the structured response |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
+
+#### `wasmkeep app jobs resume`
+
+Resume a job from the current time
+
+Usage: `wasmkeep app jobs resume [OPTIONS] --app <TENANT/APP> --bucket <BUCKET> <NAME>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<NAME>` | | The job's name in the selected manifest |
+| `--app <TENANT/APP>` |  | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Shared bucket: s3://BUCKET[/PREFIX] |
+| `--json` |  | Print the structured response |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
+
+#### `wasmkeep app jobs run`
+
+Request a manual run.
+
+Usage: `wasmkeep app jobs run [OPTIONS] --app <TENANT/APP> --bucket <BUCKET> --request-id <REQUEST_ID> <NAME>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<NAME>` | | The job's name in the selected manifest |
+| `--app <TENANT/APP>` |  | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | Shared bucket: s3://BUCKET[/PREFIX] |
+| `--json` |  | Print the structured response |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
+| `--request-id <REQUEST_ID>` |  | Explicit deduplication id, 1 to 128 UTF-8 bytes. |
+
 #### `wasmkeep app usage`
 
 Sum saved usage by app for a UTC day or month (default this month)
@@ -931,7 +1034,9 @@ Usage: `wasmkeep app files [OPTIONS] --app <T/A> --bucket <BUCKET>`
 | `--app <T/A>` |  | The app, TENANT/APP |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--probe` |  | Also ask the bucket whether the last request of a write in parts takes a condition. |
-| `--json` |  | Print the result as JSON |
+| `--concurrency <CONCURRENCY>` | `16` | Read at most this many files at once (1 to 256) |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--json` |  | Print the result as JSON, including every name |
 
 #### `wasmkeep app delete`
 

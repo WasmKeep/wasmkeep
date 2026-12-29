@@ -1,8 +1,7 @@
 # 0063. An app's files encrypted in the bucket
 
-- Status: accepted, for apps that begin with it (section 7), once a backup and a restore take
-  such an app: until then no deploy can ask for it. An app that is there already cannot yet
-  (section 8)
+- Status: accepted, built in 0.26 for apps that begin with it (section 7). An app that is
+  there already cannot get there yet (section 8)
 - [Issue 967](https://github.com/WasmKeep/wasmkeep/issues/967)
 - Follows [ADR 0030](0030-files-and-static-assets.md) (files) and
   [ADR 0051](0051-actor-state-encrypted-in-the-bucket.md) (state, the data keys, and the
@@ -160,7 +159,12 @@ own in `state-keys/current`, with an oldest number that is taken, beside the one
   state is encrypted carries the data keys already.
   `backup verify --deep` checks every name and every chunk with those keys.
   Restore checks which keys the files need before changing the app. It refuses
-  a target that cannot keep one of them.
+  a target that does not take one of them, and files in the clear for a target that takes none.
+- **By the app's line first,** here as on a node: where the line in the run says nothing of files,
+  each is in the clear, whatever it begins with.
+- **A file in the clear in an app that takes none** is not the app's own. `backup create` copies
+  it and names it, `verify --deep` fails for it, and a restore of the same app brings it back as it
+  was: it holds up nothing, and nodes refuse it there too.
 - **An older release does not meet one by accident.** How an app stands with its files is a
   new field in `state-keys/current`. 0.25.0 takes such a line for corrupt and refuses the
   app: a node that runs hands its actors over and answers 503, one that starts does not
@@ -347,4 +351,4 @@ takes nothing in the clear.
 ## 8. What is still to be written here
 
 How an app that is there already gets there: links to nodes first, then a pass over its old
-files. And what backup and restore check, with the change that builds it.
+files.

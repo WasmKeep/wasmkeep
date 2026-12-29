@@ -426,22 +426,26 @@ before a change of the data key, or from before the app was encrypted, and a nod
 later still said what it had seen of the app before. A node remembers what others said for as
 long as it runs. Start that node again.
 
-**Files keep their stored bytes.** Plain files stay plain. A sealed file
-stays sealed. File names, stored sizes, times and static assets remain visible.
-Encrypting state alone does not encrypt [files](../files.md).
+**Files keep their stored bytes:** those of an app that
+[began encrypted](encrypting-an-app.md#a-new-app-with-its-files) are encrypted in the backup
+too, those of any other are not, also where its state is. File names, stored sizes, times
+and static assets remain visible. In an app that takes encrypted files only, `create` names one
+that is in the clear all the same: something else wrote it, and its nodes refuse it.
+
+**A backup from before an app was encrypted** is not restored into one that takes nothing in the
+clear. The command says so before it changes anything. Restore it into another prefix.
 
 **`backup verify --deep`** checks every file digest and opens sealed files with
 the run's data keys. It checks the name and every chunk. It names a file that
-does not open. In an encrypted app, even an ordinary file that begins with
-`WKSEAL` and a zero must pass this check. Use `app files` to find these names.
+does not open, and one in the clear in an app that takes none.
 The report gives the number opened in `sealed_files_opened`. Use `--deep`
 without `--sample`, `--skip-file-bodies` or `--digests-only`.
 
 **Restore writes the same bytes under a new epoch.** It reads file headers
 to find the keys it needs, including keys used only by files. If the target
-cannot keep one of those keys, restore stops before replacing the app and
+does not take one of those keys, restore stops before replacing the app and
 names a file that needs it. This can happen if the target has a different
-key of the same number or cannot import an older key. Run `verify --deep`
+key of the same number, or was created again since. Run `verify --deep`
 to check all the chunks before a restore.
 
 **Making and checking a run:**

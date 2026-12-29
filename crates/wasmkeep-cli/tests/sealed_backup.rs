@@ -16,7 +16,7 @@ use futures_util::{StreamExt as _, TryStreamExt as _};
 use object_store::{ObjectStore, ObjectStoreExt as _, path::Path as Key};
 use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
-use wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
+use wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE;
 use wasmkeep_server::sealed::{
     Form, ObjectName,
     file::{SealedFile, seal_file},
@@ -149,12 +149,12 @@ async fn restored(
     );
     let url = |prefix: &str| format!("s3://{}/{prefix}", bucket.unwrap_or("memory"));
     let floor = Key::from(format!("{live}/formats/acme/shop/floor"));
-    let floored = wasmkeep_cluster::app_format::floor::encode(STATE_SEALING_RELEASE);
+    let floored = wasmkeep_cluster::app_format::floor::encode(FILES_SEALING_RELEASE);
     store.put(&floor, floored.into()).await.unwrap();
     let parsed = |args: &[&str]| {
         let args = [&["wasmkeep"], args].concat();
         let cli = <Cli as clap::Parser>::parse_from(args);
-        cli.command.as_version(STATE_SEALING_RELEASE)
+        cli.command.as_version(FILES_SEALING_RELEASE)
     };
     let run = async |args: &[&str], from: &str, to: &str| {
         let command = parsed(args);
@@ -289,7 +289,7 @@ async fn a_version_that_encrypts_nothing_reads_an_encrypted_app_and_writes_none(
         command: wasmkeep_cli::backup::Command,
     }
     let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
-    if this >= STATE_SEALING_RELEASE {
+    if this >= FILES_SEALING_RELEASE {
         return;
     }
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -300,7 +300,7 @@ async fn a_version_that_encrypts_nothing_reads_an_encrypted_app_and_writes_none(
     let file = file.to_str().unwrap();
     seal_app(&store, &root, &key, Use::SealedOnly).await;
     let floor = Key::from("base/live/formats/acme/shop/floor");
-    let body = format!("wasmkeep-floor 1\n{STATE_SEALING_RELEASE}\nstate-sealed\n");
+    let body = format!("wasmkeep-floor 1\n{FILES_SEALING_RELEASE}\nstate-sealed\n");
     store.put(&floor, body.into()).await.unwrap();
     let run = async |args: &[&str], from: &str, to: &str| {
         let args = [&["wasmkeep"], args, &["--secrets-key", file]].concat();
@@ -333,7 +333,7 @@ async fn a_version_that_encrypts_nothing_reads_an_encrypted_app_and_writes_none(
         let refused = format!("{refused:#}");
         println!("{refused}");
         assert!(
-            refused.contains(&STATE_SEALING_RELEASE.to_string()),
+            refused.contains(&FILES_SEALING_RELEASE.to_string()),
             "{refused}"
         );
     }

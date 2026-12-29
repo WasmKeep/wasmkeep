@@ -469,16 +469,16 @@ It names up to ten files of each kind below. Use `--json` for every name.
 - Files of a later form, or under a number the app does not have.
 - Headers that do not open.
 
-An app without an active state key has plain files. Where the app has a key,
-the counts go by the header. Ordinary data can look like a header. Give
-`--secrets-key secrets.key` to check the headers that fit in 1,024 bytes.
+In an app whose files are not encrypted every file counts as plain, whatever it
+begins with. In one whose files are
+[encrypted](deploy/encrypting-an-app.md#a-new-app-with-its-files) the counts go by
+the header, and a plain file is named: its nodes refuse it, so something else wrote it.
+Give `--secrets-key secrets.key` to check the headers that fit in 1,024 bytes.
 The command says how many it opened. It does not check the rest of the file.
-An app does not yet seal new files.
 
 The command prints the request cost to stderr before it starts. It reads two
-markers and lists the files. For each file of the current epoch at least seven
-bytes long it reads up to the first 1,024 bytes in one request. A marked file
-can also require the app's key record and a listing of its keys. Checking
+markers and how the app is encrypted, and lists the files. For each file of the current epoch at least seven
+bytes long it reads up to the first 1,024 bytes in one request. Checking
 headers reads the current key and each earlier key needed. Use
 `--concurrency 8` to read up to eight files at once. The default is 16.
 
