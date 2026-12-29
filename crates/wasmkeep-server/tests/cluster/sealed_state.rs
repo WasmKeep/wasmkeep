@@ -2372,7 +2372,7 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     deploys(&store, encrypts).await.unwrap();
     assert!(stands(&app).await.contains(" files=sealed:"));
 
-    let ended = operator.finish_files(keys, wait(30)).await.unwrap();
+    let ended = operator.finish_files(keys, &[], wait(30)).await.unwrap();
     assert!(!ended.already);
     assert!(stands(&app).await.contains(" files=sealed-only:"));
     eventually("both nodes know", async || {
@@ -2398,7 +2398,7 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     // Somebody puts one of before back.
     let (at, _) = &files().await[0];
     store.put(at, "from before".into()).await.unwrap();
-    let again = operator.finish_files(keys, wait(0)).await.unwrap();
+    let again = operator.finish_files(keys, &[], wait(0)).await.unwrap();
     assert!(again.already);
     let mut refused = 0;
     for name in ["x", "y", "z", "new"] {

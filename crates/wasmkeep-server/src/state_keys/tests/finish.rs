@@ -589,7 +589,7 @@ async fn an_end_and_a_whole_app_restore_shut_each_other_out() {
         };
         let done = app.operator.finish(what, &app.keys, wait).await.unwrap();
         assert_eq!((done.current, app.line().await), (line, line));
-        assert!(said.lock().unwrap().contains("was restored meanwhile"));
+        assert!(said.lock().unwrap().contains("at work meanwhile"));
         assert!(lets_go(&all(&app.app).await[RESTORE_LOCK]));
         app.deletes(&ended.0).await;
     }

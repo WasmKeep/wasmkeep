@@ -1654,6 +1654,27 @@ async fn an_older_version_restores_nothing_over_an_encrypted_app() {
     assert_eq!(keys_of(&source).await, before);
 }
 
+/// Nor does one of 0.26 into an app whose files are on their way: it cannot read the line of the
+/// first step, nor of the second once that notes since when all follow it. Before that note the
+/// line is one that it reads, of an app whose files were encrypted from its first deploy. There the
+/// floor alone stops it, which no step comes before.
+#[tokio::test]
+async fn an_older_version_restores_nothing_over_an_app_whose_files_are_on_their_way() {
+    use wasmkeep_cluster::upgrade::OLD_FILES_SEALING_RELEASE as RELEASE;
+    let app = App::new(Use::Sealed).await;
+    let source = dynamic(&app.app.source);
+    super::set_floor(&source, RELEASE).await;
+    let before = keys_of(&source).await;
+    for begun in [false, true] {
+        let of = wasmkeep_server::apps::AppRef::new(Arc::clone(&source), "", "acme", "shop");
+        let older = of.as_version(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE);
+        let refused = older.check_restore(None, &[], begun, this_clock()).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("older than the cluster"), "{refused}");
+    }
+    assert_eq!(keys_of(&source).await, before);
+}
+
 /// A class that is `peer-held` needs the recorded-head format. A new place has it from the
 /// restore, for an app that is encrypted: it had it where the run was made. A setting that
 /// this version cannot read is left as it is, and nothing is restored over it. In place

@@ -749,6 +749,10 @@ impl Next<'_> {
 /// not open: see [`StateKeys::stand`].
 pub(crate) type Stand = (Current, Result<DataKey, StateKeyError>);
 
+/// A line that may be written in place of the one that was read, on the condition that it is still
+/// that one: both, and the version of the first. `None`: it is there already.
+pub(crate) struct NextLine(Option<(Line, UpdateVersion, Line)>);
+
 /// An app's data keys in the bucket.
 #[derive(Debug, Clone)]
 pub struct StateKeys {
@@ -1434,21 +1438,46 @@ impl StateKeys {
         from: Current,
         to: Current,
     ) -> Result<(), StateKeyError> {
+        let next = self.next_line(keys, from, to).await?;
+        self.write_next(next).await
+    }
+
+    /// The first part of [`Self::advance`]: all that can refuse it before anything is sent.
+    ///
+    /// # Errors
+    /// As of that one. Nothing of the line was sent, so nothing of it can land.
+    pub(crate) async fn next_line(
+        &self,
+        keys: &[SecretsKey],
+        from: Current,
+        to: Current,
+    ) -> Result<NextLine, StateKeyError> {
         if to.number != from.number || to.is_behind(&from) || to.oldest > to.number {
             return Err(StateKeyError::Backward);
         }
         let (before, version) = self.current_version().await?;
-        let (Some(line), Some(version)) = (&before, version) else {
+        let (Some(line), Some(version)) = (before, version) else {
             return Err(StateKeyError::Moved(None));
         };
-        let key = self.check(keys, line).await?;
+        let key = self.check(keys, &line).await?;
         // Already there: a command run again.
-        if line.current != to {
-            if line.current != from {
-                return Err(StateKeyError::Moved(Some(line.current.number)));
-            }
-            let next = to.sign(&key, &self.place())?;
-            self.replace_current(before, version, next).await?;
+        if line.current == to {
+            return Ok(NextLine(None));
+        }
+        if line.current != from {
+            return Err(StateKeyError::Moved(Some(line.current.number)));
+        }
+        let next = to.sign(&key, &self.place())?;
+        Ok(NextLine(Some((line, version, next))))
+    }
+
+    /// The second part.
+    ///
+    /// # Errors
+    /// As of [`Self::advance`]. The write may land all the same.
+    pub(crate) async fn write_next(&self, next: NextLine) -> Result<(), StateKeyError> {
+        if let Some((before, version, next)) = next.0 {
+            self.replace_current(Some(before), version, next).await?;
         }
         self.announce().await
     }

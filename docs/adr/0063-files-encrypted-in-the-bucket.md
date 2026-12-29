@@ -496,8 +496,11 @@ objects, so no condition covers both. Steps 2 and 3 take the lock of a restore, 
 end of the state's conversion does ([ADR 0051](0051-actor-state-encrypted-in-the-bucket.md), section 7).
 They look at the files first, without it, since that can take hours. Right before they ask for the lock
 they read the line and the nodes again, and at step 2 try the kept copy of the secrets key. Under it
-they ask whether a restore left its fence, or ended since they began to look, and write. In the second
-case they look at the files again. What is asked under the lock is a few requests, however many nodes
+they ask whether a restore left its fence, whether one ended since they began to look, and whether the
+app's files are still under the epoch that was read before the look. If one of the last two is not so they
+look at the files again. The epoch is asked for since a restore in place changes it while it prepares, and
+one that is given up puts it back: a look in between finds no file of the app at all. That many objects
+are beside the app's files is no sign of it, since that is so after every restore. What is asked under the lock is a few requests, however many nodes
 and data keys the app has: it holds for 20 seconds, and a command that needs longer writes nothing more.
 So nothing of a command that is long dead lands after a restore. Step 1, taking it back and the moment
 since when all go by a step change nothing that a restore is judged by, and take no lock.
@@ -529,8 +532,16 @@ which it knows by the version noted beside the data key (section 7).
   its machine can be suspended at just that point and wake after more than the hour. Then the request
   goes out, and ends as the one above. A process that has ended sends nothing more: before
   `--finish`, end that of each node that does not answer, and delete a suspended machine instead of
-  waking it. The nodes that answer can stay. One that woke has sent what it held back, and
+  waking it. `--finish` names those that the bucket shows, and refuses until each is given with
+  `--node-has-ended`: a node whose lease ran out or was fenced, and that had not said that it encrypts. A
+  clean end writes `released`, so the two are not mixed up. It cannot name one whose lease is gone. The
+  other nodes remove it a day after its last write, and a node that starts under the same id replaces it.
+  So steps 1 and 2 name those that they see too. The nodes that answer can stay. One that woke has sent what it held back, and
   `--finish` finds it if that came before its look. Afterwards `app files` counts a file in the clear.
+- **A command that stood still under the lock.** It asks its clock before each request, and one that
+  was handed to the network right then can go out when its machine wakes. After a minute a restore takes the
+  lock over, and if it leaves the line as it is, the write still lands. So also end a `state seal` or
+  `backup restore` that stood still, and do not wake a suspended machine that ran one.
 - **An old line put back.** Who can write to the bucket can put back the line of step 1, which is
   authentic. A node that saw a later one refuses it. One that did not gives links to nodes and reads
   what is sealed; it writes in the clear, as with a line from before the encryption. After a
