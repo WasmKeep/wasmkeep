@@ -61,7 +61,7 @@ diagnose` goes further, and measures what the start check cannot.
 
 ### Change history
 
-From 0.25, grant the following rights under the configured bucket prefix
+Grant the following rights under the configured bucket prefix
 for [operator changes](changes.md). Scope them to `changes/TENANT/APP/`
 where possible. Grant `changes/_cluster/` for node and prefix-wide work.
 A node needs none of them to serve an app.
@@ -98,7 +98,7 @@ Use the same escapes as the app's object keys. For a tenant named
 Only a write can confirm this right. A deploy may finish its build first.
 If the bucket refuses the first record, the CLI stops before uploading the app.
 
-A 0.24 role may lack this grant. If an incident cannot wait, use
+If an incident cannot wait, use
 [`--allow-unrecorded`](changes.md#emergency-rollback-or-change).
 The command still tries to save the intent. If the create fails, it
 warns and proceeds without a confirmed record.
@@ -273,19 +273,9 @@ not part of it yet; `cluster status` shows the nodes the bucket knows.
 
 ## Providers checked
 
-Each row is a run of `cluster diagnose` (all checks, paging included)
-from the WasmKeep version shown. Other providers may well work; they
-have not been checked this way yet. These runs predate the rule that
-the first listing after a write must show it (0.4.0 accepted a listing
-up to ten seconds late), so they are to be run again.
-
-| Provider | Date | WasmKeep | Verdict |
-| --- | --- | --- | --- |
-| moto 5.2.5 (the S3 server of the test suites, in memory) | 2026-11-14 | 0.4.0 (a build of `main` before the tag), with `concurrent-replaces` | safe for WasmKeep |
-| OVHcloud Object Storage (S3 API), from a VPS in the same region | 2026-11-14 | 0.4.0 (a build of `main` before the tag), with `concurrent-replaces` | safe for WasmKeep (three runs, the last with the races over warm connections: one winner in each race of eight creates and of eight replaces), listings within 14 to 210 ms, 16 MiB written in 0.7 to 1.7 s and read in 0.2 to 0.6 s, whole-second last-modified times |
-| Cloudflare R2 | | | not checked yet |
-| AWS S3 | | | not checked yet |
-| MinIO | | | not checked yet |
+Run `cluster diagnose` on the bucket you will use. A successful write must
+show up in the first listing that follows it. A test that allows a delay
+cannot establish that the bucket meets this requirement.
 
 R2 and OVHcloud also passed the storage, failover and cluster suites and
 a soak ([three nodes](three-nodes.md#connection-settings-by-provider));

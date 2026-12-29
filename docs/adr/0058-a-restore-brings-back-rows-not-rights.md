@@ -39,7 +39,7 @@ The parts had numbers, and code and tests name them by these:
 | 4 | A keeper that was put back, or whose directory was, is not confirmed | [A keeper or a directory](../protocols/sharded-maps.md#a-keeper-or-a-directory-that-was-put-back), [whom a member believes](../protocols/sharded-maps.md#whom-a-member-believes) |
 | 5 | `repair` lists what the map leaves behind before it does anything; what `check` promises | [Holding, checking, repairing](../protocols/sharded-maps.md#holding-checking-repairing) |
 | 6 | What stays, and the frozen names | [The bytes](../protocols/sharded-maps.md#the-bytes) |
-| 7 | Moving an existing map over: nodes first, then the SDK | [Back up and restore](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check), [upgrading to 0.19](../deploy/upgrading-to-0.19.md) |
+| 7 | Moving an existing map over: nodes first, then the SDK | [Back up and restore](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check), [upgrading to 0.19](https://github.com/WasmKeep/wasmkeep/blob/v0.26.1/docs/deploy/upgrading-to-0.19.md) |
 
 ## What was withdrawn, and why
 

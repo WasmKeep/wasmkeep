@@ -225,9 +225,9 @@ receive these moves; placement and rebalancing must also be on. Moves
 start at most once per three seconds and share the rebalance's limits on
 concurrent moves and socket closures. Spread actors, actors kept apart,
 actors in an event, and actors with more than 100 sockets stay where they
-are; residency and rest-time limits also apply. See
-[moving actors by load](deploy/upgrading-to-0.17.md#moving-actors-by-load)
-and [ADR 0057](adr/0057-moving-running-actors-by-load.md).
+are. Residency and rest-time limits also apply. Moves home take priority.
+Watch `wasmkeep_load_moves_total{outcome}` and `wasmkeep_load_moves_paused{reason}`
+([ADR 0057](adr/0057-moving-running-actors-by-load.md)).
 
 Without this option, ordinary running actors stay until they hibernate,
 are [moved](cluster-operations.md#moving-one-actor) or

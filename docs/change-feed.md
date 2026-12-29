@@ -42,8 +42,7 @@ directory they are in. The feed remembers it: a later poll without the key and
 `feed compact` create private files too. To let another account read them, open
 them on purpose. What is there already keeps its mode: if `--out` or `--state` is
 open to other accounts, each poll with a key says so and gives the `chmod` that
-closes it. In 0.18.0 and 0.18.1, files could come out open where the directory
-had default rights of its own. Without `--secrets-key`, see
+closes it. Without `--secrets-key`, see
 [Who can read the output](#who-can-read-the-output).
 
 Credentials that may not read `formats/TENANT/APP/state-keys/` still poll an
@@ -125,8 +124,8 @@ and scratch recovery removes leftovers after a crash. Allow disk space for
 the serialized keys and metadata as well as restored actors.
 
 The first poll has no saved heads and lists sequentially. Uneven history
-sizes or many new actors in one range can limit later speedups. The sequential
-listing of 0.6.0 took 51.4 s at rest for 100,000 actors with two
+sizes or many new actors in one range can limit later speedups. In the
+2026-11-18 measurement on 0.6.0, the sequential listing took 51.4 s at rest for 100,000 actors with two
 objects each ([benchmarks](benchmarks.md#the-change-feed-at-100000-actors));
 the parallel one is not measured on a real bucket. Lag includes the scheduling
 interval, listing, local metadata I/O and restore time.

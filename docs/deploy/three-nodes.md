@@ -220,14 +220,8 @@ it exits with 1 if no node is live. See
   listener: a refusing node does not reach that node's actors (503), and
   that node's calls to it are treated as a client's. To roll back, add
   `accept` to every node before removing any listener.
-- **Upgrading WasmKeep** (the binary, not your app): read the target
-  release's upgrading page first. It names the supported version pairs,
-  whether they can roll one node at a time, and the required finalization
-  and rollback steps. For example, [upgrading to 0.18](upgrading-to-0.18.md)
-  names the version a rolling upgrade can start from. Follow
-  [Upgrading WasmKeep](../cluster-upgrades.md#upgrading-wasmkeep) for the
-  guide index and the stopped-cluster procedure when the target release
-  requires it. A stopped-cluster upgrade interrupts service between the
+- **[Upgrading WasmKeep](../cluster-upgrades.md)** covers rolling upgrades,
+  finalization and going back. A stopped-cluster upgrade interrupts service between the
   last stop and the first start; stopping all nodes does not waive the
   release's version and format requirements.
 - **Restarting a node** on the same binary (a configuration change, a host

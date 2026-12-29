@@ -79,7 +79,7 @@ answer before making its next change cannot fill a list alone.
 
 ### What the local ledger measured
 
-On 0.25.0, ten writers shared a warm actor. Each write had one ID
+On 2026-12-28, ten writers on 0.25.0 shared a warm actor. Each write had one ID
 or a ready list of ten. The shared queue took up to ten waiting IDs.
 The local bucket added 200 ms per request. Half the work was reads.
 Each writer read once per ID after its write.
@@ -119,7 +119,7 @@ segment uploads to the bucket developed a long tail, and the room's
 events waited on uploads older than `--max-unsent-age` (the event-start
 rule, [ADR 0034 section 3](adr/0034-batched-plain-writes.md#3-when-an-event-may-start-and-the-loss-bound)).
 With the pusher on another node, on three 4-vCPU nodes and a real
-bucket, 0.10.0 delivered 10 messages/s to 3,000, 4,500 and 6,000 clients
+bucket, the 2026-11-30 test of 0.10.0 delivered 10 messages/s to 3,000, 4,500 and 6,000 clients
 with p99 under 1 s and none missed or repeated, one run each
 ([measured](benchmarks.md#a-big-room-on-three-nodes-0100)). Treat a room as large when its node shows upload
 tails near `--max-unsent-age`.
@@ -309,10 +309,10 @@ for two seconds and sends one sum up to the root, the **sum** actor. The total a
 seconds late. A total has a count and a sum, and a tree holds many of them under names (`total`,
 `page:42`).
 
-The classes run no code of yours: from 0.21 a release carries them, `tree.wasm` for the leaves and the
-sums, and `directory.wasm` for the tree's map, which is the one of a
-[map](kv-and-queues.md#the-map-without-a-rust-toolchain). Name them beside your own class, in whatever
-language that is:
+Deploy `tree.wasm` for both the leaf and sum classes together. Use
+`directory.wasm` for the tree's map, as for a [sharded key-value
+store](kv-and-queues.md#the-map-without-a-rust-toolchain). Both components
+come with the release. Name the classes alongside your own in `wasmkeep.toml`:
 
 ```toml
 [classes.leaf]
@@ -354,11 +354,6 @@ in the log.
 - Runnable: [in TypeScript](../examples/ts-page-views), [in Go](../examples/go-page-views). How it works:
   [ADR 0047](adr/0047-aggregation-trees-on-the-directory.md).
 
-**From TypeScript's own classes.** `aggregate.define()` went in 0.22; one that is deployed runs on. Give the
-leaf and the sum class `tree.wasm`, both in one deploy, and move `flushEveryMs` to `FLUSH_EVERY_MS`. The
-totals stay, and a batch that is under way arrives once: tested with a leaf stopped before its batches
-went out, and with one that had not heard that they arrived. The way back is a deploy of the old components.
-
 ## Refuse excess work in the front
 
 Authenticate and choose the actor name in the app's front before
@@ -388,8 +383,8 @@ CDN.
 Use the SDK broadcast room when one logical stream needs more sockets than
 one actor can hold, with ordered delivery and reconnect recovery. The room
 is still one sequencer; independent streams should use independent rooms.
-From 0.21 a release carries its classes ready to deploy (in
-`wasmkeep-components-<version>.tar.gz`), `big-room.wasm` and `directory.wasm`: the app writes the front, which decides who may join and publish.
+Deploy `big-room.wasm` and `directory.wasm` from the release archive
+`wasmkeep-components-<version>.tar.gz`. Your app supplies the front, which decides who may join and publish.
 The browser has a client, `@wasmkeep/sdk/room-client`. See the runnable
 [TypeScript room](../examples/ts-big-room/README.md) and
 [ADR 0040](adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md).
@@ -398,6 +393,8 @@ history through its SDK's `room` (`wasmkeep_sdk::room`, `room` of `@wasmkeep/sdk
 `wasmkeep.room`, `sdks/go/room`, `wk_room` and `wk.room`:
 [the names](reference/api.md#the-clients)); the front that admits browsers is in any of the
 supported languages.
+
+<a id="from-typescripts-own-classes"></a>
 
 Name the classes in the app's [`wasmkeep.toml`](project-file.md), all `access = "internal"`: `room`,
 `pusher` (with `writes = "batched"`), `edge` and `relay` with `component = "big-room.wasm"`, and
@@ -411,6 +408,14 @@ Name the classes in the app's [`wasmkeep.toml`](project-file.md), all `access = 
 | `DIRECTORY` | The room's map, `{name}` for the room's name, which must be in it: `directory/bg:{name}` if not set. The front gives the same one to `join` |
 | `EDGES` | A fixed list, `edge/a,edge/b` (`{name}` as above), instead of a room that grows |
 | `ROOM_CLASS`, `PUSHER_CLASS`, `EDGE_CLASS`, `RELAY_CLASS` | The classes' names, if they are others |
+
+Deploy all four room classes together. **For a fixed list of edges, set `EDGES`.** Without it the pusher starts a
+group that grows. Use the same map name in `DIRECTORY` and the front's `join`.
+
+While nodes change over, both app versions can serve the room. Each node
+checks for a new version every 3 s. A node still on the previous version
+answers `503` for an actor that ran the new one and fetches the new version
+at once.
 
 A value that is wrong is named in the answer of every request (`500`) and in the log. Two rooms with
 different settings need two sets of classes. `GET /stats` of the pusher tells the app's front how many
@@ -470,7 +475,7 @@ Each message has an epoch and number `(e, n)`; repeats are discarded by that
 identity. A new epoch can reuse numbers lost with a batched room's node:
 clients must invalidate the announced void range, not mistake the replacement
 for a duplicate. The same holds for a room that was put back with `wasmkeep
-actor restore`: its next epoch is taken from the clock (from 0.19.3), so open
+actor restore`: the clock sets its next epoch, so open
 pages drop what the room no longer has and get everything written since, with
 no reload. Restore the room alone, and leave its pusher, edges, relays and
 directory as they are ([if it is done already](#when-some-clients-cannot-join-or-hear-nothing)). With `confirm: false` (default), a broadcast can precede
@@ -509,9 +514,8 @@ The [reconnecting-room harness](benchmarks.md#reconnecting-room-harness)
 records delivery and reconnect latency, recovery and topology on a deployed
 cluster. Its small smoke check is correctness evidence only. The latest
 real-bucket run, at 3,000 to 6,000 clients with stalled readers, is on
-[0.10.0](benchmarks.md#a-big-room-on-three-nodes-0100). A big room that loses a
-node, and 10,000 clients, are not measured. The older single-actor room trial above is a
-separate workload, not evidence for this pattern's capacity.
+[0.10.0](benchmarks.md#a-big-room-on-three-nodes-0100). That run did not test node failure or 10,000 clients.
+The single-actor trial above cannot establish capacity for a reconnecting room.
 
 ### The front's half
 
@@ -633,8 +637,7 @@ let done = room::Client::new("room/lobby").disconnect("ann")?;   // closed: 2, m
   4801, whoever they are: they join again within 2 s and miss nothing, and the front refuses the one that you mean.
   At a room that slept this can be a whole edge, up to 500.
 - The counts are what the edges say of connections. They are not a number of people.
-- **An error means: ask again.** An edge that was not reached is never counted as zero. An edge class from before
-  0.22, or one made with the TypeScript SDK, cannot do it, and the error says so.
+- **An error means: ask again.** An edge that was not reached is never counted as zero.
 
 For 30 s the edge also refuses the client, for a join that your front had allowed just before. It keeps that in
 memory: **an edge that moves, restarts or dies in those seconds forgets it, so where it matters, call `disconnect`
@@ -644,29 +647,6 @@ From outside there is no way to this call. Only the app's front and actors can m
 button of your page leads to it ("sign out everywhere"), limit how often: each call can send a whole edge through
 your front again.
 
-### From TypeScript's own classes
-
-`broadcast.define`, `definePusher`, `defineEdge` and `defineRelay` went in 0.22; those that are deployed run on, the
-edges also under the released room, pusher and relays.
-
-**Your classes must have been built with 0.20.1 or later.** If they were not, build them with 0.21, the last SDK that has
-them, and deploy them first. Then give the four classes `big-room.wasm`,
-all in one deploy, and move the options to its configuration (`capacity` is `CAPACITY`, `confirm` is
-`CONFIRM`). **A room with a fixed list (`edges`) must name it in `EDGES`:** without it, the pusher starts a group
-that grows, beside your edges. If your `directory` has no room name in it, give the map
-a new name, in `DIRECTORY` and in the front's `join`: the pusher makes it anew with the edges that
-it has. Clients stay
-connected, the room keeps its history and its edges, and a split under way goes on where it was.
-
-- **While nodes change over** (each asks for a new version every 3 s) both versions serve the room side by
-  side. An actor that the new version has run is run by no node that has the old one still: that node
-  answers `503`, and gets the new version at once. Nothing that was acknowledged is lost.
-- **The way back:** deploy the old classes, then `wasmkeep actor delete pusher/<room name>`. TypeScript's pusher
-  cannot read what the new one wrote: until you delete it, messages are saved, clients stay connected and can
-  join, and nobody hears anything new. A new pusher goes by the directory. The room and the edges need
-  nothing. If you go forward again instead, what was published meanwhile arrives at once with the next message.
-  A quiet room, to which nobody publishes, goes on by itself within a minute.
-
 ### When some clients cannot join, or hear nothing
 
 The pusher, the edges and the directory must agree on who serves whom. They may not after you
@@ -675,25 +655,7 @@ each actor at its own moment, and a room can add or remove an edge in between. T
 clients are refused each time, or are connected and get nothing new, and the others notice
 nothing. The messages are not lost: the room keeps them in its history, as always.
 
-**From 0.20.1 a room mends this by itself,** once its classes are built with the SDK of that version
-and deployed: within seconds after the pusher or the whole app was put back, within about a minute
-and a half otherwise. A new server alone does not do it.
-
-With an older SDK, set the group up anew, and leave the room as it is. **In this order,** also while
-clients try to connect:
-
-```bash
-wasmkeep actor list acme/shop edge --bucket s3://live/prod    # the room's edges: lobby.e1, lobby.e3, ...
-wasmkeep actor delete edge/lobby.e1 --app acme/shop --bucket s3://live/prod    # and each other one
-wasmkeep actor delete directory/bg:lobby --accept-orphans --app acme/shop --bucket s3://live/prod
-wasmkeep actor delete pusher/lobby --app acme/shop --bucket s3://live/prod
-```
-
-The next client that joins sets it up again, with one edge that splits as it fills. Clients that
-were connected lose the connection, and `RoomClient` joins again by itself. With the pusher first
-it does not work: it starts again from the old directory. `--accept-orphans` is needed because a
-client that tries in between makes its edge again, empty.
-
-**An idle limit** (`expire-after-idle`) does not apply to a room's directory, pusher and edges from
-0.18.4 on. Before, it deleted them one by one, with the same result: set none there while an
-older node runs.
+The room's classes reconcile the group automatically. Allow seconds after
+restoring the pusher or the whole app, and about a minute and a half otherwise.
+Idle expiry (`expire-after-idle`) skips the directory, pusher and edges.
+The room itself can expire and lose its history.

@@ -52,7 +52,7 @@ numerical target in this record has been met.
   marker (option 3). The marker takes effect after the app's upgrade
   floor is finalized to 0.17
   ([release notes](../changelog/0.17.0.md),
-  [upgrade guide](../deploy/upgrading-to-0.17.md)).
+  [upgrade guide](https://github.com/WasmKeep/wasmkeep/blob/v0.26.1/docs/deploy/upgrading-to-0.17.md)).
 - The measurement rows, later options and conclusions marked unverified
   below remain requirements or proposals, not shipped guarantees.
 

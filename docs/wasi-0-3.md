@@ -176,7 +176,7 @@ deployed version holds a 0.3 component is not ready on them until it is
 rolled back, or deployed again without it. Classes built for 0.2 are not
 affected. A fixed Wasmtime may then be taken out of cycle.
 
-## Deploying with an older `wasmkeep`
+## Which CLI to use for a deploy
 
 A deploy, a rollback and a whole-app restore refuse
 any component, given, kept or brought back, that imports a `wasmkeep:*`

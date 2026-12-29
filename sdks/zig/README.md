@@ -45,8 +45,7 @@ From a clone, build it with
 as a template (it sets up the `wasmkeep` and `wasmkeep_c` modules), then
 `wasmkeep serve --actor hits=actor.wasm`. Keep its `--stack 1048576`: Zig's
 default stack is 16 MiB, and it is reserved in every actor's memory, so
-each resident actor would take several times the memory (2.7 MB instead
-of 0.57 MB, measured with huge pages on).
+each resident actor would use more memory.
 
 ## API
 

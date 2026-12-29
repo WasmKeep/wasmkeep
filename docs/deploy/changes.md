@@ -25,8 +25,8 @@ connection names and URLs. With the app's secrets key, use
 
 ## Emergency rollback or change
 
-A role set up for 0.24 may have no access to `changes/`. Grant the
-[bucket right](buckets.md#change-history) before upgrading. If a rollback
+Grant the
+[bucket right](buckets.md#change-history) on `changes/` before running recorded commands. If a rollback
 cannot wait for that grant, run it once with `--allow-unrecorded`.
 
 ```sh

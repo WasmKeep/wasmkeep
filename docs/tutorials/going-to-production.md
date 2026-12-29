@@ -9,8 +9,8 @@ the page that covers it in depth.
 
 This follows [From one node to three](one-node-to-three.md). A build from a
 git checkout reports the release it follows and its commit, such as
-`0.18.2+4f1c2a9e7b3d` (`wasmkeep --version`, and the VERSION column of
-`cluster status`); the release reports `0.18.2` alone.
+`0.27.0+4f1c2a9e7b3d` (`wasmkeep --version`, and the VERSION column of
+`cluster status`); the release reports `0.27.0` alone.
 
 > **Alpha.** The cluster is tested in simulation, with real processes
 > against an S3 API, and against real buckets with nodes killed under load
@@ -150,16 +150,16 @@ wasmkeep cluster status --bucket "$BUCKET"
 ```text
 Cluster s3://demo (live: heartbeat within 10.0s)
 
-NODE  LIVE  AGE   STATE    ACTORS  SOCKETS  EV/MIN  FRONT/MIN  FILL  AWAY  VERSION              APP        ADDRESS                CLUSTER ADDRESS         TLS     WORDS
-a     yes   2.0s  serving  1       0        -       -          0.1%  0     0.18.2+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8081  https://127.0.0.1:7481  pinned  take front handoff ends flush ...
-b     yes   2.0s  serving  0       0        -       -          0.0%  0     0.18.2+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8082  https://127.0.0.1:7482  pinned  take front handoff ends flush ...
-c     yes   2.0s  serving  0       0        -       -          0.0%  0     0.18.2+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8083  https://127.0.0.1:7483  pinned  take front handoff ends flush ...
+NODE  LIVE  AGE   STATE    ACTORS  SOCKETS  EV/MIN  FRONT/MIN  FILL  AWAY  VERSION  APP        ADDRESS                CLUSTER ADDRESS         TLS     WORDS
+a     yes   2.0s  serving  1       0        -       -          0.1%  0     0.27.0   demo/shop  http://127.0.0.1:8081  https://127.0.0.1:7481  pinned  take front handoff ends flush ...
+b     yes   2.0s  serving  0       0        -       -          0.0%  0     0.27.0   demo/shop  http://127.0.0.1:8082  https://127.0.0.1:7482  pinned  take front handoff ends flush ...
+c     yes   2.0s  serving  0       0        -       -          0.0%  0     0.27.0   demo/shop  http://127.0.0.1:8083  https://127.0.0.1:7483  pinned  take front handoff ends flush ...
 
 APP        DEPLOYED VERSION  SEQ  ACTORS  FRONT  FORMAT  REBALANCE
 demo/shop  7973128b9d723db8  1    1       no     1       balanced
 
-3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.18.2+4f1c2a9e7b3d
-upgrade of demo/shop: floor 0.18, one version: every live node runs 0.18
+3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.27.0
+upgrade of demo/shop: floor 0.27, one version: every live node runs 0.27
 ```
 
 Each node is live, has a `CLUSTER ADDRESS` and shows `pinned` under TLS;
@@ -397,12 +397,10 @@ Two kinds, with different rules:
 
 - **Your app**: `wasmkeep deploy`, step 6. It rolls from node to node
   with no stop.
-- **WasmKeep itself** (the `wasmkeep` binary): read the upgrading page of the
-  release first ([which page](../cluster-upgrades.md#upgrading-wasmkeep)). It says
-  what can stop working, from which versions the upgrade goes one node at a
-  time, and whether it stops the cluster instead. From 0.17.6 to 0.18 it goes
-  one node at a time ([upgrading to 0.18](../deploy/upgrading-to-0.18.md),
-  [walked through](../deploy/operating.md)).
+- **WasmKeep itself** (the `wasmkeep` binary): read the
+  [cluster upgrade guide](../cluster-upgrades.md) first. Check which changes
+  you can roll out one node at a time and which require a stop.
+  See the [walkthrough](../deploy/operating.md).
 
 - [ ] **A backup made** before each upgrade, and a maintenance window for one that
   stops the cluster, with deploys and secret changes frozen during it.

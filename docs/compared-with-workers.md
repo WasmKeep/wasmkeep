@@ -1,5 +1,7 @@
 # WasmKeep and Cloudflare Workers
 
+The counter tests measured WasmKeep 0.2.0 code (`e3856a5`, 2026-11-10) and a pre-release build (`ae5416c`, 2026-11-05) against workerd 1.20261016.1.
+
 WasmKeep's programming model resembles Cloudflare's Durable Objects: one
 addressable instance per name, one event at a time, its own storage,
 alarms and WebSockets. This page says where each is the better choice and
@@ -13,14 +15,10 @@ Workers strong is the platform, not the runtime.
 
 - **Durable actors on your own servers, with failover.** Each actor's
   SQLite database is replicated to any S3-compatible bucket, and when a
-  node dies another takes its actors over. With one lease per node
-  ([ADR 0020](adr/0020-one-lease-per-node.md)), 0.18.2
-  ran for two hours on three VPS next to the bucket: writable
-  again at 20.8 s median, 23.8 s p99 and 24.5 s maximum. Across 39 kills,
-  no acknowledged durable write was lost or duplicated; two plain writes
-  were lost
-  ([measured](benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)). workerd can
-  do this too since December 2026, as an
+  node dies another takes its actors over. In the [2026-12-29 test on 0.26.0](benchmarks.md#three-nodes-against-a-real-bucket),
+  39 process kills in two hours lost no acknowledged durable writes and
+  two plain ledger writes. A separate test lost peer-held writes when
+  both holders failed. workerd also supports clustering as an
   [experiment](https://workerd.dev/docs/cluster/): several instances share a
   bucket, and each write waits for it
   ([their guarantees](https://workerd.dev/docs/guarantees/)). By its
@@ -36,9 +34,9 @@ Workers strong is the platform, not the runtime.
   other languages run as WebAssembly inside a JavaScript isolate, with
   JavaScript glue.
 - **Less CPU for compiled languages.** On the same counter, WasmKeep with
-  Rust used 104 µs of server CPU per request against workerd's 128 µs on
-  a 16-core workstation, and 39% of workerd's on a 4-vCPU VM; reads and
-  writes were about 2.6 times faster at the median. Memory per resident
+  Rust used 109 µs of server CPU per request against workerd's 130 µs on
+  a 16-core workstation, and 39% of workerd's on a 4-vCPU VM; workstation reads and
+  writes took less than half as long at the median. Memory per resident
   actor is about the same (250 KB against 277 KB)
   ([measured](benchmarks.md#wasmkeep-against-workerd-the-same-counter)).
   Compiled WebAssembly runs close to native speed, with no JavaScript
@@ -56,7 +54,7 @@ Workers strong is the platform, not the runtime.
 
 - **JavaScript-heavy code.** V8 compiles JavaScript as it runs; WasmKeep's
   TypeScript runs on QuickJS, an interpreter inside each actor, and used
-  about 1.8 times workerd's CPU per request on the same counter. Apps that
+  about 1.9 times workerd's CPU per request on the same counter. Apps that
   do a lot of work in JavaScript belong on workerd.
 - **Maturity.** Workers has years in production at Cloudflare's scale, a
   hardened V8 sandbox, web-standard APIs (`fetch`, streams, the cache

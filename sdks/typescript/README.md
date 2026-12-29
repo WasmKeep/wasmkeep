@@ -92,8 +92,7 @@ after `npm ci` in `sdks/typescript`).
 
 **The classes behind a sharded map, a counting tree, a big room and a database are components of the release,** in Rust:
 `sharded-kv.wasm`, `directory.wasm`, `map-operator.wasm`, `tree.wasm`, `big-room.wasm` and `db.wasm`. This SDK has their
-clients. Its own (`kv.defineMapped`, `directory.define`, `aggregate.define`, `broadcast.define`, `db.define`) went in
-0.22: a build that calls one says what to deploy instead.
+clients.
 
 After a restore, `new shard.Operator("kv", "users")` checks and repairs a map through `map-operator.wasm`: `check(5n)`
 says in words what to do next, and `repair(5n)` stops with `newer` when shards have rows that the map leaves behind:
@@ -565,7 +564,7 @@ engines, pre-initialized with your bundle:
 - **StarlingMonkey**, with `--engine starlingmonkey`
   ([ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS)):
   those Web APIs, and faster on JavaScript-heavy code, for components of
-  about 13 MB and about 4.6× the memory per resident actor. Its engine,
+  about 13 MB and about 4.7× the memory per resident actor. Its engine,
   SpiderMonkey, is MPL-2.0: a component built this way contains it, so
   distributing the component requires making SpiderMonkey's source
   available ([legal](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/legal.md)).
@@ -653,7 +652,7 @@ override in your root `package.json`:
 }
 ```
 
-## Directory (ADR 0040, R1)
+## Directory (ADR 0040)
 
 Deploy `directory.wasm` of a release as an internal class. Each actor holds one
 map. `new directory.Client("class/name")` provides `create`, `lookup`,
@@ -707,11 +706,7 @@ with its leaf's node, like any batched write; a sealed batch is applied once.
 A retried add can count twice. The Rust SDK speaks the same wire and passes the
 same vectors. `examples/ts-page-views` in the repository runs it.
 
-**A tree that a TypeScript node of 0.16.0 stopped** (batches of up to 1,024 series, which it could not apply within the
-CPU budget): give both classes `tree.wasm`. If it does not drain, raise the nodes' `--cpu-budget-ms` to about 1,000 until
-it has.
-
-### Room core (ADR 0040, R2)
+### Room core (ADR 0040)
 
 Deploy a release's `big-room.wasm` as the internal classes `room`, `pusher`, `edge` and `relay`, and its
 `directory.wasm`
@@ -732,8 +727,7 @@ itself, in SQLite, byte for byte what
 so the front's cost does not grow with the page. Its pages hold at most
 256 messages and about 64 KiB of bodies (at least one message, `more` when
 cut). Clamp a `limit` query parameter to 1..256 and pass it on: the
-browser's `RoomClient` halves it after a 5xx. A room of an earlier release
-has no such operation; the front then converts the binary page itself.
+browser's `RoomClient` halves it after a 5xx.
 Numbers above 2^53 - 1 are refused rather than rounded.
 
 Let `/history` refuse whom `/join` refuses, with `401` or `403`: a browser cannot see the status of a refused

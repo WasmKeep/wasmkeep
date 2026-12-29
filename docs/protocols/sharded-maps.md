@@ -13,9 +13,8 @@ map) and [ADR 0058](../adr/0058-a-restore-brings-back-rows-not-rights.md) (resto
 The map is SDK code. It runs in the app's own actors. The host has one part in it: it
 tells an actor whether it was restored.
 
-These rules hold for classes built with the Rust SDK of 0.19 or later. A part of a map that was built with
-an older one, or in TypeScript (until 0.21), moves ranges by the same steps and does not follow all of them. It is restored by [the older
-procedure](../deploy/backup-and-restore.md#with-classes-in-typescript-or-an-sdk-before-019).
+These rules describe the [release components](../kv-and-queues.md#the-map-without-a-rust-toolchain)
+and classes built with the Rust SDK.
 
 ## The actors
 
@@ -141,7 +140,7 @@ this change no more. A change also ends by a cancel, or by a `repair` that set a
 aside. If the source or the target was restored, "ended" may speak of that. So the source deletes nothing
 on it: it sets the rest of its rows aside, and the change ends. It does the same if the target opened
 another copy, or if the map does not name the target. On any other answer it keeps its rows and asks
-again. (A source of an older SDK names less in its `open`. The target compares what is there.)
+again.
 
 **What waits for the bucket.** Before one member tells another of a fact, or asks for something that
 rests on it, `storage.flush` must have said that the bucket has it. This is so in every class, also
@@ -241,7 +240,7 @@ answer.
 
 - **A key's version** is counted by its shard. A move keeps the version of each row, and raises the
   target's counter to at least the source's. So a compare-and-set still succeeds after a move if
-  nobody has written the key since, and fails if somebody has. **No version is given twice** (from 0.19.3), or a
+  nobody has written the key since, and fails if somebody has. **No version is given twice**, or a
   compare-and-set would succeed over a value that its client never saw. So a shard that was put back, or whose
   rows `clear_aside` reopens, takes its counter past the clock: its versions jump, to about 1,770,000,000,000,000. And
   when `repair` compares two shards, the one that the map names goes on from the other's counter. Versions grow;
@@ -353,7 +352,7 @@ The partner is not told. It asks the keeper, a target once a minute.
 | The directory, to before the commit, after which a repair took the change on | The map names the source again, so the target does not open. The source asks the map before it deletes anything, and serves again. |
 | The target, to before its first page | The copy starts again |
 | The target, to the middle of its copy | The same, but the half copy is aside, and in the way until the operator clears it: `check` says `blocked`. This holds until the source begins to clean, also after the commit: it is fenced then, and has every row. |
-| The target, to before an earlier change took the range from it | Its rows from then go aside, and are in the way until the operator clears them: `blocked`. The source stays fenced and has every row. If the keeper was put back too, `repair` has it take the change over (`taken` in its `status`), so it grants no other meanwhile. With a source before 0.19, or such a keeper before 0.20, the change is cancelled instead, and both copies are aside. |
+| The target, to before an earlier change took the range from it | Its rows from then go aside, and are in the way until the operator clears them: `blocked`. The source stays fenced and has every row. If the keeper was put back too, `repair` has it take the change over (`taken` in its `status`), so it grants no other meanwhile. |
 | The target, to a moment when it had opened | It tells its source so, and the change ends. Whether it serves is another question, which it asks the map. |
 | The target, to before it opened, after the source began to clean | **The operator's.** Some rows are only in the target's history. The source keeps what it still has. `check` says `lost` or `stale`, and `repair` refuses. |
 
@@ -394,7 +393,7 @@ It is not confirmed if:
 - the map's version is below one that it has seen;
 - it was set up over a map that has already lived.
 
-**A directory that does not know the question,** since an older SDK built it, is another case. A keeper
+**A directory that cannot confirm the map** is another case. A keeper
 that was confirmed goes on answering, by the map's entries and version. But it begins no change there,
 and `repair` cannot confirm it there. `check` says `old-directory`. A restore of such a directory shows
 only if its version went back.
@@ -449,7 +448,7 @@ that it can do. It refuses if a shard does not answer or is not held, if the map
 shard above the highest number, or if a range is `lost` or `stale`.
 
 *While the keeper is not confirmed,* no row moves under the hold, and nobody can say yet what will become
-of a change. So a repair (from 0.20) asks first, then only takes away, then confirms, and only after that gives:
+of a change. So a repair asks first, then only takes away, then confirms, and only after that gives:
 
 1. **It compares,** for each range, the shard that the map names with every other that has rows there. No
    change counts as bringing them. If a shard serves what the map gives to another, mostly because the directory
@@ -504,7 +503,7 @@ end, also if the hold was lifted meanwhile: only then can a client have written.
 nothing: a list would be another one by the time that somebody has accepted it. The report says `not-held`, and
 `left-behind` for each range.
 
-> **From 0.20 you accept exactly the rows that were compared.** The value that you hand back has the
+> **You accept exactly the rows that were compared.** The value that you hand back has the
 > incarnations of the keeper and the directory, both shards with theirs, the range, the counts, the newest
 > version, and a digest over every key that differs with its version on both sides, shown or not. `repair`
 > compares again in the same call and goes on only if all of it is equal. A row that a client wrote since,
@@ -513,11 +512,7 @@ nothing: a list would be another one by the time that somebody has accepted it. 
 > read make no other list. (It has the map's version too, which says nothing here: a repair's own steps move
 > it.) The keeper keeps what was accepted (the last 200), and a later `repair` stops again as soon as anything
 > of it has changed: also if only the served side did. The digest finds changes; it is no proof against
-> somebody who forges one. A shard of 0.19 gives none, and judges expiry by its own clock: then the two shards
-> and the range are compared, as in 0.19, and the keeper keeps nothing.
->
-> In 0.19, what you accept is the two shards, their incarnations and the range: rows written since are
-> accepted unseen. Never lift the hold between the list and the `repair` that accepts it.
+> somebody who forges one. Never lift the hold between the list and the `repair` that accepts it.
 
 The list leaves out:
 
@@ -525,8 +520,8 @@ The list leaves out:
   sending;
 - keys that have expired, and keys with the same content under another version;
 - **a key that has a higher version on the named shard, though its last write was at the other one.** Each
-  shard counts its own versions. (A shard that was put back gives higher ones than any before, from 0.19.3.)
-- a pair in which one shard runs an older SDK. `Admin::advice` names these ranges (`Not
+  shard counts its own versions. (A shard that was put back gives higher ones than any before.)
+- a pair the operator could not compare. `Admin::advice` names these ranges (`Not
   compared`), and so does `repair` if it stops for others. **A `repair` that does not stop says nothing
   of them.** Ask for the advice of its report too.
 
@@ -586,7 +581,7 @@ compared by something that a restore does not bring back, or it is not kept.
 | The keeper: the source of its grant | The incarnation, stored with the grant |
 | The keeper: the map that a change was asked for | The version **and** the entries |
 | `repair`: every shard, the keeper, the directory | The incarnation, in the steps that change them |
-| The operator: the list of rows that was accepted | All that was compared, with a digest over the keys and their versions; before 0.20 the incarnations of both shards and the range |
+| The operator: the list of rows that was accepted | All that was compared, with a digest over the keys and their versions |
 | A client: its copy of the map | Only a hint. The shard decides. |
 
 **A new fact of this kind needs its line here.**
@@ -619,12 +614,12 @@ most, as if there were no answer, and is made again.
 
 ### Calls that arrive late
 
-The fields that name a copy may be missing, from a caller of an older SDK. Such a call is served, and
+The fields that name a copy may be missing. Such a call is served, and
 compared by what it has.
 
 | The late call | Why it does no harm |
 | --- | --- |
-| The keeper's change of the map | A grant that ends without a commit ends only once the directory has shut the change out. From 0.20.2 a repair that cancels a change past its fence waits for that too, before the target drops its copy and the range serves again: so the change is made with a server for the range, or never. While the directory does not answer, the source stays fenced |
+| The keeper's change of the map | A grant that ends without a commit ends only once the directory has shut the change out. A repair that cancels a change past its fence waits for that too, before the target drops its copy and the range serves again: so the change is made with a server for the range, or never. While the directory does not answer, the source stays fenced |
 | The keeper's note, after the change ended | Removed at the next question if the keeper knows that it ended. Otherwise it counts as a change that runs, until a `repair`. |
 | `commit` of a source that was put back since | Made, if the keeper has not heard of the restore: the source then learns that it runs. Refused otherwise. |
 | `begin` of such a source | Its next call ends the grant |
@@ -773,8 +768,7 @@ hold that has not reached every node are not in it.
   is for.
 - **One batch of a source's cleaning** can fall between its target's answer and a restore of that
   target. Those rows are in the target's history.
-- **A row's version can come again after a restore,** on another value, where a shard runs an SDK before 0.19.3.
-  And after a node's death, the version of a write with `durable: false` that was lost with it.
+- **A version can be reused** if the node dies and loses a write with `durable: false`.
 - **A clock** more than 31 s off could make the number of a change come again
   ([why](#what-the-keeper-checks)). The leases already need clocks within 1 s.
 - **`check` cannot know a shard that nobody names.** Give it the number from the bucket.
@@ -783,5 +777,5 @@ hold that has not reached every node are not in it.
 
 ### SDKs without these classes
 
-The SDKs for Go, Python, C and Zig call the map and its operator, and have no `check` or `repair` of their own:
+The SDKs for TypeScript, Go, Python, C and Zig call the map and its operator, and have no `check` or `repair` of their own:
 the operator is one component, built with the Rust SDK.

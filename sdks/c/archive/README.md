@@ -48,8 +48,7 @@ SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
 
 Keep `--stack-first` and the stack's size: a call stack that overflows then
 ends the event, instead of running over the actor's static data without an
-error. The commands of the archives up to 0.18.3 did not have them: build
-your actors again with this one.
+error.
 
 Then serve it with a `wasmkeep` binary of the same version:
 `wasmkeep serve --actor hits=actor.wasm`.

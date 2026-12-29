@@ -1,15 +1,21 @@
 # Roadmap
 
-What is released, what is being worked on, and what still needs a design
-or evidence. WasmKeep is **alpha**: releases suit side projects,
+WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
 published release is [0.27.0](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.27.0).
 
+<a id="built"></a>
+<a id="m0-hello-component"></a>
+<a id="m1-actors-on-one-node"></a>
+<a id="m2-cluster-and-durability"></a>
+<a id="m3-first-public-release"></a>
+<a id="m4-operating-a-cluster"></a>
+
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
-the next release. The [upgrade guides](docs/cluster-upgrades.md)
-state compatibility requirements; [benchmarks](docs/benchmarks.md) hold
-measured results. This roadmap describes priorities, not release dates or
+the next release. The [upgrade guide](docs/cluster-upgrades.md)
+explains compatibility requirements. See [benchmarks](docs/benchmarks.md)
+for measured results. This roadmap describes priorities, not release dates or
 a guarantee that every item will ship in the next version.
 
 ## Now
@@ -36,12 +42,10 @@ published tag are the release record. [Current limits](docs/limitations.md) list
 
 ## The way to 1.0
 
-WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, not by a date:
-
 | Step | What it tells you | What has to be true first |
 | --- | --- | --- |
-| **Alpha** | Side projects and internal tools are a good fit | Servers killed under load on the current release, no acknowledged durable write lost, and the result published: **reached with 0.18.2** ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)), tried again [on 0.19.0](bench/results/2026-12-25-v0.19.0-kill-test/README.md), and in part [on 0.20.1](bench/results/2026-12-26-v0.20.1-kill-test/README.md), [on 0.21.0](bench/results/2026-12-26-v0.21.0-kill-test/README.md) and [on 0.23.1](bench/results/2026-12-27-v0.23.1-kill-test/README.md) |
-| **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed: **they are, for every app built with 0.22** (since 0.19 in the Rust classes, and 0.22 has no others; shards in TypeScript that are deployed have to move to them); SQL limits hold inside one row and one sort (0.19); the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
+| **Alpha** | Side projects and internal tools are a good fit | Published [kill tests](docs/benchmarks.md#three-nodes-against-a-real-bucket) under load with no acknowledged durable write lost on a single node failure |
+| **Beta** | Real applications, with backups | Safe partial restores of sharded maps, SQL limits within a row and a sort, passing kill tests on each minor release and once on AWS S3, and weeks of use by applications |
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
 **Also before 1.0:** the releases [above](#next), and a support promise for 1.x: how long a version gets fixes.
@@ -56,9 +60,7 @@ Tell us [what you miss](https://github.com/WasmKeep/wasmkeep/issues).
 ## Beside the releases
 
 **Maintainability.** Reduce duplicated maintenance work and make large
-modules and release tooling easier to change. The largest test
-modules are split, and one script keeps the packaged copies of the WIT files
-the same; the larger source modules are still to do. Preserve existing SDK interfaces, generated artifacts and
+modules and release tooling easier to change. Preserve existing SDK interfaces, generated artifacts and
 compatibility checks. Each change must identify what it removes or
 simplifies and validate the affected behavior; moving files alone is not
 an improvement. This work has no release of its own and
@@ -71,8 +73,8 @@ not all gate the same patch:
 
 | Track | Remaining work | Completion evidence |
 | --- | --- | --- |
-| Moves by load | Keep the feature off by default while [#799](https://github.com/WasmKeep/wasmkeep/issues/799) remains open | Cumulative socket-budget coverage across live moves, plus ADR 0057's L1 and L4 cells passing on two releases |
-| Durable formats and upgrades | Complete the outstanding actor-local and SDK compatibility work in [#480](https://github.com/WasmKeep/wasmkeep/issues/480) | Documented migration and rollback behavior, with cross-version and cross-language tests where applicable |
+| Moves by load | Keep the feature off by default pending acceptance tests | [Moves share one socket budget](crates/wasmkeep-server/tests/cluster/load_moves.rs). [ADR 0057](docs/adr/0057-moving-running-actors-by-load.md) requires L1 and L4 to pass on two releases before proposing a change |
+| Durable formats and upgrades | Check changes to actor data and SDK formats against the [compatibility rules](docs/adr/0066-what-two-sdk-releases-share.md) | Documented migration and rollback behavior, with cross-version and cross-language tests where applicable |
 | Scaling patterns | Keep preview limits visible and validate improvements against the workloads in [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md) and [ADR 0049](docs/adr/0049-sharding-on-the-directory.md) | Published measurements meeting each pattern's acceptance criteria |
 | Storage efficiency | Finish and measure the remaining work in [ADR 0056](docs/adr/0056-storage-efficiency.md) | Request and object counts attributed by family, compared with the stated model and prior release |
 
@@ -111,7 +113,7 @@ not block the patch and maintenance batches above.
 - **More change-feed sinks** after PostgreSQL, using the same ordering
   and resume contract.
 - **More of `wasmkeep:connect`:** NATS subscriptions that wake actors,
-  connectors beyond the existing four, and a `wasi:sockets` grant per
+  additional connectors, and a `wasi:sockets` grant per
   class for a protocol no connector covers
   ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
 - **Isolation tiers per app:** a sandboxed process per app, then an
@@ -128,181 +130,14 @@ not block the patch and maintenance batches above.
   ([why](docs/deploy/three-nodes.md#one-region)).
 - **Other demand-led work:** additional client and guest languages,
   native key-value or queue interfaces, and vector search.
-- **M5, raw Linux workloads:** programs rather than components, behind
+- **Raw Linux workloads:** programs rather than components, behind
   the same routing and storage API.
-
-Automatic resharding and moves by load are already opt-in features of
-0.17.0, not demand-led proposals. Their limits and remaining acceptance
-work are described above.
 
 ## Not planned
 
 A hosted cloud, a global anycast network, Cloudflare Workers API
 compatibility, or our own JavaScript engine. WasmKeep is meant to be run by
 you, for standard Wasm components.
-
-## Built
-
-By milestone, the names the [design decisions](docs/adr) use. In `0.1.0`
-unless marked with a later release.
-
-### M0: Hello component
-
-A WebAssembly component served over HTTP with microsecond instantiation
-([measured](docs/benchmarks.md#wasmkeep-on-its-own)).
-
-### M1: Actors on one node
-
-One instance per name, events one at a time, SQLite per actor,
-hibernation, alarms, calls between actors, WebSockets that survive
-hibernation, `on-init` per version, hot reload with `wasmkeep dev`, and a
-Rust SDK ([concepts](docs/concepts.md)).
-
-### M2: Cluster and durability
-
-Several nodes on one S3-compatible bucket
-([running a cluster](docs/cluster.md)).
-
-- Replication of each actor's changes to the bucket as LTX files
-  ([ADR 0005](docs/adr/0005-replication-format-ltx-v3.md)).
-- Ownership: one lease per node since
-  [ADR 0020](docs/adr/0020-one-lease-per-node.md), which replaced a lease
-  per actor. A dead node's actors are free 15 to about 21 s after its last
-  write, then restored on another node.
-- Forwarding between nodes: HTTP, actor calls and WebSockets.
-- `wasmkeep deploy` and rolling upgrades of application code
-  ([ADR 0008](docs/adr/0008-deploy-and-rolling-upgrades.md)).
-- Every change to these protocols tested in deterministic simulation,
-  under thousands of seeded failures
-  ([ADR 0006](docs/adr/0006-simulation-tool.md)).
-- Soaked on real buckets, R2 and OVHcloud Object Storage: 36 kills under
-  load in four runs and twelve hours with 35 more, no acknowledged write
-  lost or duplicated
-  ([measured](docs/benchmarks.md#three-nodes-against-a-real-bucket)).
-
-### M3: First public release
-
-Languages, documentation, hardening, and `0.1.0`
-([changelog](docs/changelog/0.1.0.md)). What is left of it is under [Now](#now) and
-[Beside the releases](#beside-the-releases).
-
-- Languages: SDKs for Rust, TypeScript (QuickJS by default,
-  [ADR 0018](docs/adr/0018-quickjs-the-default-typescript-engine.md)),
-  Python, Go, C/C++ and Zig; D, MoonBit and C# are experimental
-  ([tiers and numbers](docs/languages.md)).
-- **Installable, in `0.2.0`**: the Rust, TypeScript and Python SDKs from
-  their registries (crates.io, npm, PyPI) and the Go module by its tag,
-  published by the release itself ([releasing](docs/releasing.md)); the C
-  and Zig SDKs as archives in the release; prebuilt example components,
-  so trying WasmKeep needs no toolchain; a getting-started path from a
-  release, not a clone ([languages](docs/languages.md)).
-- In `0.2.0`: a durable write on a cluster node no longer syncs to the
-  local disk as well as the bucket.
-- Mutual TLS between nodes by default
-  ([ADR 0011](docs/adr/0011-node-to-node-mtls.md)); alarms that survive
-  their node ([ADR 0009](docs/adr/0009-alarms-in-a-cluster.md)); a clean
-  shutdown hands a node's actors over at once.
-- Who may create an actor, per class
-  ([ADR 0010](docs/adr/0010-who-may-create-an-actor.md)); access rules and
-  configuration carried by `wasmkeep deploy`
-  ([ADR 0013](docs/adr/0013-access-rules-and-config-in-deploys.md));
-  outbound HTTP limited to public addresses.
-- Garbage collection of old history in the bucket
-  ([ADR 0012](docs/adr/0012-bucket-garbage-collection.md)).
-- `wasmkeep cluster status`, `fence` and `forget`; Prometheus metrics,
-  health and readiness endpoints, a
-  [Grafana dashboard](deploy/grafana/wasmkeep.json), and what actors print
-  in the node's log ([monitoring](docs/monitoring.md)).
-- A distroless image, a three-node Compose example
-  ([`deploy/compose/`](deploy/compose/README.md)), binaries and image
-  built and signed by CI, an SBOM, and an opt-in anonymous usage ping, off
-  by default ([what is sent](docs/telemetry.md)).
-- A documentation site with a generated API reference and deployment
-  guides; an internal security review in ten parts
-  ([security](docs/security.md)); the [legal basics](docs/legal.md); CI on
-  every pull request, with a benchmark regression check.
-- [Watch](examples/watch), an uptime monitor built on WasmKeep; and in `0.2.0` a comparison
-  with celld on one machine
-  ([WasmKeep and celld](docs/compared-with-celld.md)).
-
-### M4: Operating a cluster
-
-Started alongside M3; what is left of it is under [Now](#now) and
-[Beside the releases](#beside-the-releases). By subject, as it is today; the [changelog](CHANGELOG.md)
-says which release brought what.
-
-- **Apps.** A front for each app, deployed, versioned and rolled back with
-  its classes ([ADR 0023](docs/adr/0023-the-front.md)); each app owns its
-  actors' state
-  ([ADR 0022](docs/adr/0022-app-owned-state-and-the-one-time-migration.md));
-  a [project file](docs/project-file.md), `wasmkeep.toml`, and
-  `wasmkeep new`; [files](docs/files.md) and
-  [static assets](docs/static-assets.md); rate limits per node
-  ([ADR 0036](docs/adr/0036-per-node-ingress-rate-limits.md)); several apps
-  per process ([the node file](docs/reference/node-file.md)), for one
-  owner's apps and trusted tenants.
-- **Actors that move and end.** Draining a node and moving one actor
-  ([ADR 0014](docs/adr/0014-draining-a-node-and-moving-an-actor.md),
-  [ADR 0017](docs/adr/0017-moving-one-actor.md)); placement at wake-up
-  ([ADR 0041](docs/adr/0041-placement-at-wake-up.md)); moves by load, off by
-  default ([ADR 0057](docs/adr/0057-moving-running-actors-by-load.md));
-  deleting an actor or an app, and expiry of idle actors
-  ([ADR 0028](docs/adr/0028-actors-that-end.md)).
-- **Writes.** `strict` by default; `batched`
-  ([ADR 0034](docs/adr/0034-batched-plain-writes.md)) and `peer-held`
-  ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md))
-  per class ([what saved means](docs/what-saved-means.md)).
-- **Failover.** A request for a dead node's actor waits for the takeover
-  instead of being refused
-  ([what a caller sees](docs/failover-and-scaling.md)).
-- **Backups and data.** Online backup, whole-app and single-actor restore
-  ([back up and restore](docs/deploy/backup-and-restore.md)), export and
-  read-only SQL ([guide](docs/actor-data-access.md)), a
-  [change feed](docs/change-feed.md) to Parquet and PostgreSQL, a read-only
-  [inspector](docs/inspector.md).
-- **Upgrades.** One node at a time, ended by `wasmkeep cluster upgrade
-  finalize` ([ADR 0043](docs/adr/0043-rolling-upgrades.md),
-  [how](docs/cluster-upgrades.md)).
-- **Checks and telemetry.** `cluster diagnose` for what a
-  [bucket](docs/deploy/buckets.md) does, `cluster verify` for
-  [what it holds](docs/cluster-operations.md#verifying-a-bucket);
-  [metrics, alert rules](docs/monitoring.md) and optional traces
-  ([ADR 0044](docs/adr/0044-traces.md)).
-- **Secrets** sealed in the bucket, changed without a deploy or a restart
-  ([ADR 0016](docs/adr/0016-secrets-in-the-bucket.md)).
-- **What a cluster asks of its bucket.** Idle actors' history compacted
-  ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)), ended
-  actors' records and old node leases removed
-  ([ADR 0054](docs/adr/0054-ownership-records-that-are-removed.md)), and few
-  requests at rest
-  ([what an idle cluster asks](docs/cluster.md#what-an-idle-cluster-asks-of-the-bucket)).
-- **SDK patterns.** [Key-value and queues](docs/kv-and-queues.md),
-  [workflows](docs/workflows.md), a [database](docs/database.md) kept by one
-  actor, [typed clients](docs/typed-clients.md), several calls at once
-  ([ADR 0025](docs/adr/0025-calling-several-actors-at-once.md)).
-  [Languages](docs/languages.md) says which SDK has what.
-- **Sockets.** Rooms that wake where their sockets are
-  ([ADR 0024](docs/adr/0024-socket-home.md)), sockets through the front
-  ([ADR 0027](docs/adr/0027-sockets-through-the-front.md)), several actors
-  over one WebSocket
-  ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md)),
-  and a room past one actor
-  ([ADR 0040](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)):
-  4,500 clients at 10 messages/s with delivery p99 under 1 s, on three nodes
-  and a real bucket
-  ([measured on 0.8.0](docs/benchmarks.md#a-big-room-on-three-nodes-080)).
-- **Scaling patterns, in preview.** Aggregation trees
-  ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)) and
-  sharded maps, split and merged while they serve
-  ([guide](docs/kv-and-queues.md#a-store-on-a-map-preview)), by hand or,
-  opt-in, by size.
-- **Connections** ([guide](docs/connections.md)) to
-  [PostgreSQL](docs/connect-postgres.md), [MySQL and
-  MariaDB](docs/connect-mysql.md), [Redis and Valkey](docs/connect-redis.md)
-  and [NATS](docs/connect-nats.md), over a pool the node keeps, the URL never
-  in the guest.
-- **WASI 0.3 components**, experimental, beside 0.2 classes on a node started
-  with `--experimental-wasi-0-3` ([WASI 0.3](docs/wasi-0-3.md)).
 
 ## Stretch goal: the benchmark showdown
 

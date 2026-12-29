@@ -375,11 +375,10 @@ What it does not promise:
 - **A stop of all nodes while the bucket is slow** can leave the last
   acknowledged writes of an actor on its witness's disk alone. If a node's stop
   said `not complete`, keep the data directory of every node until they run
-  again. From 0.19.1 the witness then brings those writes into the bucket by
+  again. The witness then brings those writes into the bucket by
   itself, within about a minute for a few actors and some minutes for a
   thousand, whether or not anybody calls them (an actor whose name has more than
-  small letters, digits, `-`, `_` and `.`: after five minutes); before 0.19.1 only a call to the
-  actor does. `wasmkeep cluster verify` names the actors that still wait.
+  small letters, digits, `-`, `_` and `.`: after five minutes). `wasmkeep cluster verify` names the actors that still wait.
 - A backup or an export taken while writes are held only by the witness
   does not have them yet.
 - After a takeover from an unclean stop, the actor's tenure is strict

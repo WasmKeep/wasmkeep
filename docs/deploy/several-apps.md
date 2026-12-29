@@ -50,6 +50,25 @@ Start the node against the bucket where you deployed both apps.
 wasmkeep serve --bucket s3://live/prod --node-file node.toml
 ```
 
+Before moving to the next node, check **each app**. Run this on the
+node and look for `1` on every line, including one `wasmkeep_app_up`
+line for each app. A process can be ready while an app fails to start.
+
+```sh
+curl -s http://127.0.0.1:9100/metrics | grep -E '^wasmkeep_(app_up|ready)[{ ]'
+```
+
+Without metrics, check for HTTP 200 on each hostname. If an app fails,
+check the node's log for `the app's runtime did not start`. The node
+retries at most a minute apart.
+
+```sh
+for host in shop.example.com blog.example.com; do
+  curl -s -o /dev/null -w "$host %{http_code}\n" -H "Host: $host" \
+    http://10.0.0.11:8080/_wasmkeep/ready
+done
+```
+
 On the next two nodes, change the process id, both node ids and the
 advertised addresses. Keep the same limits. With traffic spread evenly,
 the shop gets 300 requests per second and up to 60 extra requests from

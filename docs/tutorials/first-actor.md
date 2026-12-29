@@ -432,3 +432,43 @@ For TypeScript, run `npm install <clone>/sdks/typescript` in place of
 `npm install` (and first `npm ci` in the clone's `sdks/typescript`). For Python,
 `.venv/bin/pip install <clone>/sdks/python` in place of `-r requirements.txt`. For
 Go, `go work init . <clone>/sdks/go` in place of `go mod tidy`.
+
+### Other ways to install
+
+On Linux, x86_64 or aarch64 (glibc 2.28 or newer). The latest version, into `~/.local/bin`:
+
+```bash
+curl -fsSL https://wasmkeep.dev/install.sh | sh
+```
+
+It checks the download's checksum, and its signature if you have cosign
+([the script](../../scripts/install.sh)). One fixed version, with the script of that release:
+
+```bash
+v=0.27.0
+curl -fsSL "https://raw.githubusercontent.com/WasmKeep/wasmkeep/v$v/scripts/install.sh" | sh -s -- --version "$v"
+```
+
+The [server image](../../deploy/compose/README.md#the-image-on-its-own)
+`ghcr.io/wasmkeep/wasmkeep:0.27.0` for linux/amd64 and linux/arm64 serves
+apps. Use the [toolchain image](../deploy/toolchain.md) to build them.
+
+### Try the counter without a compiler
+
+To try an actor with no toolchain at all, a release carries the counter example
+already built, in an archive with the ready classes that apps in every language use:
+
+```bash
+v=0.27.0
+c=wasmkeep-components-$v
+curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
+  tar xz --strip-components=1 "$c/counter.wasm"
+wasmkeep serve --actor counter=counter.wasm
+```
+
+It answers at `localhost:8080/actor/counter/<name>`, and keeps its data under
+`.wasmkeep/data/`. The same counter comes in five other languages:
+`counter-typescript.wasm`, `counter-python.wasm`, `counter-go.wasm` (TinyGo),
+`counter-c.wasm` and `counter-zig.wasm`. The archive's README says what else is
+in it, and `THIRD_PARTY_NOTICES-components.txt` there holds the notices of what is
+compiled into them.

@@ -1040,7 +1040,7 @@ fn require_rooted(
          was not migrated yet, stop every node, migrate it with the 0.8.1 binary \
          (`wasmkeep cluster migrate --bucket {bucket}`, then --apply; this version has no \
          `cluster migrate`, removed in 0.9.0), bring the cluster to 0.8.1, then \
-         upgrade one minor version at a time (docs/deploy/upgrading-before-0.15.md); if it \
+         upgrade one minor version at a time (docs/cluster-upgrades.md); if it \
          was, deploy {tenant}/{name} once with this version. Then start this node"
     );
     Ok(())

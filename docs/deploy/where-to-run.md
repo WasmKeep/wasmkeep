@@ -46,9 +46,13 @@ WebAssembly. Isolating tenants who may be hostile needs a stronger tier
 
 The files given to `--connection`, `--env`, `--front-env` and `--secrets-key` hold secrets,
 and the node checks who can open them ([security](../security.md#configuration-and-secrets)).
+On a host, check each file with `stat -L -c '%a %U:%G %n' FILE`.
+For a service-owned file use `chmod 600 FILE`. For a root-owned file use
+`chown root:GROUP FILE && chmod 640 FILE` with the service's group.
+
 The way Kubernetes and Docker Swarm mount a secret by default fails that
 check: root's, and readable by everyone (`0644`, `0444`). The node
-then refuses to start (0.17 read a `--connection` file, with a warning). The
+then refuses to start. The
 mode cannot be changed from inside the container:
 set it where the secret is mounted, readable by the server's group. The
 image runs as user and group 65532; the error gives the group of the
@@ -96,9 +100,7 @@ the service can read, which passes.
 These settings follow the documentation of Kubernetes and Docker; they were
 not run on a cluster.
 
-The secrets key (`--secrets-key`) is mounted the same way from 0.18. Until
-then a key its group can read was refused, which left a server that is not
-root no way to use one mounted by Kubernetes. The key opens the secrets of
+The secrets key (`--secrets-key`) is mounted the same way. The key opens the secrets of
 every app sealed with it: give it a secret of its own, mounted in the
 server's container only, since an `fsGroup` is every container's in the pod.
 65532 is the group of many images that do not run as root: on a host that
@@ -112,7 +114,7 @@ and a shared cloud VM: good for comparing commits, languages and
 runtimes, not for capacity claims. A three-node soak ran against R2 and OVHcloud Object Storage,
 from a desktop and from three VPS next to the bucket
 ([results](../benchmarks.md#three-nodes-against-a-real-bucket)): nothing
-lost over 36 kills in four runs, nor over 39 kills in two hours on 0.18.2
+lost over 36 kills in four runs, nor over 39 kills in a separate two-hour test
 ([results](../benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)).
 Put the nodes in the same region as the bucket: a
 durable write waits for one PUT (54 ms next to it, 587 ms from a desktop

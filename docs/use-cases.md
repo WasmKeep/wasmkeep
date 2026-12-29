@@ -133,8 +133,8 @@ a tool or a person, then acting again. That is an actor.
 **Limits today**, and how to work with them:
 
 - **30 s per event.** An event (a request, an alarm, a call) runs at most
-  30 s of wall-clock time; programs embedding WasmKeep can change it
-  (`ActorConfig::wall_per_event`), `wasmkeep serve` cannot yet. A long
+  30 s of wall-clock time with `wasmkeep serve`. Programs embedding WasmKeep
+  can change `ActorConfig::wall_per_event`. A long
   model call can reach it: stream the answer to the user over the
   WebSocket as it arrives, and split long work into steps (one tool call
   or model turn per event, the next one scheduled with an alarm or a
@@ -148,7 +148,7 @@ a tool or a person, then acting again. That is an actor.
 - **Language costs.** Python and TypeScript actors carry their runtime:
   more memory per resident agent than Rust, C or Zig; TypeScript on
   QuickJS, the default engine, uses about a fifth of StarlingMonkey's
-  (741 KB against 3.4 MB)
+  (742 KB against 3.46 MB in the counter test)
   ([languages](languages.md), [benchmarks](benchmarks.md)).
 
 ### Device twins and the edge
@@ -195,10 +195,9 @@ tenants is not promised today.
 
 ## Status
 
-WasmKeep is alpha. What exists and what is measured is in the
-[ROADMAP](../ROADMAP.md) and [benchmarks](benchmarks.md). Clustering has
-been soaked against Cloudflare R2 and OVHcloud Object Storage: three
-nodes, one killed every 3 minutes under load, 36 kills over four
-30-minute runs, nothing acknowledged lost
-([measured](benchmarks.md#three-nodes-against-a-real-bucket)). It has not
+WasmKeep is alpha. See the [roadmap](../ROADMAP.md) and [benchmarks](benchmarks.md).
+The [2026-12-29 test on 0.26.0](benchmarks.md#three-nodes-against-a-real-bucket)
+killed a process every three minutes on three servers. In 39 kills no
+acknowledged durable write was lost. Two plain ledger writes were lost.
+A separate test lost peer-held writes when both holders failed. WasmKeep has not
 yet carried real users' traffic.

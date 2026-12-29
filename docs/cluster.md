@@ -324,10 +324,10 @@ wait ended ([monitoring](monitoring.md)).
 ### What an idle cluster asks of the bucket
 
 With nothing to do, each process of a three-process cluster with one deployed
-app sends the following requests. This is 0.18.0's model at the
+app sends the following requests. The [request model](../bench/idle-requests.py) uses the
 default heartbeat and deploy/secrets check periods (3 s), with no actors,
 alarms, operator intents, secrets, restore/recreate markers or optional idle
-expiry, for an app [finalized](deploy/upgrading-to-0.17.md) at 0.17 or later. Startup, retries, changed deploys and lease lapses are excluded.
+expiry, for a [finalized app](cluster-upgrades.md). Startup, retries, changed deploys and lease lapses are excluded.
 
 | What | Requests | Per process, one app |
 | --- | --- | --- |
@@ -336,7 +336,7 @@ expiry, for an app [finalized](deploy/upgrading-to-0.17.md) at 0.17 or later. St
 | The operator's intents (drains, moves, actor deletes and restores) | 1 GET of `control/changed` a heartbeat period; four intent LISTs when it changes, or every minute | 0.333 GET/s, 0.067 LIST/s |
 | The alarm index | 1 LIST when an entry is due for the sweep, at most every 10 s and at least every minute; no GET with an empty index | 0.017 LIST/s with no alarms |
 | The app's change marker (`apps/<tenant>/<app>/changed`) | 1 GET every deploy check | 0.333 GET/s |
-| What the marker stands for: the deployed version (`current`), the deletion tombstone (`deleted`), the restore fence (`restoring`), the recreation and restoration markers (`recreated`, `restored`) and the secrets pointer (`secrets/current`, unless `--no-secrets`) | 1 GET each when the marker changes, or every minute. Below the app's floor 0.17 there is no marker, and each is read every check: 2.000 GET/s | 0.100 GET/s |
+| What the marker stands for: the deployed version (`current`), the deletion tombstone (`deleted`), the restore fence (`restoring`), the recreation and restoration markers (`recreated`, `restored`) and the secrets pointer (`secrets/current`, unless `--no-secrets`) | 1 GET each when the marker changes, or every minute. | 0.100 GET/s |
 | File usage (`state/<tenant>/<app>/blob-usage`) | 1 GET per minute on every node, even without files | 0.017 GET/s |
 | Released node lease removal, on the remover only (the lowest-id live node of each app) | 1 LIST of `nodes/` a round, every ttl plus grace (15 s), keys and dates only; no GET while no lease is old enough to judge | +0.067 LIST/s on that node, per app it removes for |
 | File sweep records (`blob-sweeps/`), on the collecting node only | 1 LIST per minute, even with no records. With a record due, the app's record format is also read, once per lease epoch (1 GET, and the nodes' heartbeats if it is enabled) | +0.017 LIST/s on that node |
@@ -551,19 +551,15 @@ Each actor's database follows it from node to node (ADR 0007):
 
 A `<name>.db.replaced` or `<name>.db.replaced.<n>` in a node's data
 directory is an older database of that actor, whole. No node reads it again.
-Most come from actors that left the node and came back. In 0.18 and before,
-each return could leave one, the size of the database, as in every rolling
-upgrade. From 0.19, only an actor back after the bucket's
+An actor returning after the bucket's
 [history retention](#history-in-the-bucket) (one hour by default) leaves
 one: the node can no longer tell that the bucket had all of it. The copies
 already there stay. In an encrypted app, a copy is also left if the bucket's
 object at that point is larger than 8 MiB.
 
 If a copy has no `-wal`, look at the copy with the next number too before you
-recover data from it. A node that stopped while it set a file aside, and was
-then put back on 0.18, can leave two: the first is the database without its
-latest writes, the second, with a `-wal` beside it, has them all. Take the one
-with the `-wal`.
+recover data from it. If there are two, the first can lack the
+latest writes. Check the second copy with its `-wal` before choosing one.
 
 Each node counts them, and the bytes they take, as `wasmkeep_local_copies`
 and `wasmkeep_local_copies_bytes` ([monitoring](monitoring.md)). To count
@@ -601,7 +597,7 @@ find "$DATA_DIR/state" -type f -regextype posix-extended \
   -regex '.*\.db\.replaced(\.[0-9]+)?(-wal|-shm)?' -mtime +30 -print -delete
 ```
 
-**Existing data does not join a cluster**, from 0.19. If an app was served without a
+**Existing data does not join a cluster**. If an app was served without a
 cluster (`serve --project`, a component or `--actor` alone, `--app` without `--node-id`),
 its data is in no bucket, and a start with `--node-id` over that data directory is
 refused. It names the directory and changes nothing in it. Go on without the cluster, or
@@ -609,10 +605,7 @@ give the node another `--data-dir`: the app then begins with what the bucket has
 ([start with a bucket](deploy/single-node.md#5-start-with-a-bucket)). If a cluster's
 node was started once without its cluster, move the directory that the refusal names out of
 the data directory: the node restores its actors from the bucket, without what was written
-alone. A node that joined
-its cluster with such data before 0.19 goes on. There, the first node to touch an actor
-decides its history when the bucket has none of it, so let the node that holds the
-databases serve each actor once before you remove its disk. A database replaced by
+alone. A database replaced by
 mistake can be recovered from `.replaced` (or a numbered `.replaced.<n>`), until the actor
 is deleted, so copy it elsewhere before then.
 
@@ -700,10 +693,10 @@ heartbeat, conditioned on the version it read last. So:
 - A first start, or a restart while the previous heartbeat is still live,
   waits those 15 s before `wasmkeep serve` listens (it logs "checking that
   no other process runs with this node id").
-- **A restart after a clean stop waits for nothing**, from 0.19: the node that
+- **A restart after a clean stop waits for nothing** when the node that
   stopped wrote in its lease that nothing it sent can still reach the bucket. If it
   could not say so (an actor or an upload that did not end in time, a request to
-  the bucket that got no answer in the last 40 s), if it ran 0.18 or before, or after
+  the bucket that got no answer in the last 40 s), or after
   a peer's fence, the next one waits until that lease's last write is 15 s old.
 - A restart while the old process still runs, or still finishes its
   graceful shutdown, waits 5 s for it to leave the data directory and is then
@@ -711,7 +704,7 @@ heartbeat, conditioned on the version it read last. So:
   data directory (`.locks/`) as long as it lives. On a file system without locks the
   node says so, and always waits the 15 s. Do not share a data directory between
   machines: NFS mounted with `nolock` gives each of them the lock. A server without a
-  cluster takes the same lock, from 0.19, and `wasmkeep dev` too.
+  cluster takes the same lock, and `wasmkeep dev` too.
 - If the bucket cannot be read, the node keeps retrying and does not
   start serving.
 - Two processes started within a moment of each other can both pass the
@@ -746,8 +739,8 @@ to that node and wakes the room there, so its clients stay connected. The
 record is released when the room's last socket there closes, so the room's
 next event may then wake it anywhere. A room parked like this stays on its
 node until then (a move or a drain closes its sockets, below); if its node
-dies, the room is free once the node is fenced, about 15 to 20 s with the
-defaults, like any actor of that node. If the record changes behind the
+dies, the room is free once the node is fenced, typically 15 to about
+16 s after its last heartbeat with the defaults, like any actor of that node. If the record changes behind the
 node's back anyway (a fault), the sockets close with 1012 when one of them next sends a message,
 or at the node's owner sweep (once a minute), so a client that only
 listens is closed too, a minute later at most (ten minutes for a room the
@@ -787,8 +780,7 @@ signature: HMAC-SHA256, keyed with a random secret the first node stores at
 path, body, calling actor, chain of waiting actors, the calling node's app,
 a timestamp and a nonce
 unique to each send (valid for a minute, and accepted once). Only a signed call's
-caller (`x-wasmkeep-caller`, and `x-wasmkeep-caller-incarnation` between
-nodes of 0.18 or later) and chain are believed, so a client cannot pass
+caller (`x-wasmkeep-caller`, and `x-wasmkeep-caller-incarnation` between nodes) and chain are believed, so a client cannot pass
 for an actor or reach an `internal` class, and a call cycle across nodes is
 refused instead of deadlocking. The secret itself never travels; a malformed
 one in the bucket stops calls between nodes rather than weakening them.
@@ -967,11 +959,10 @@ page keep their anchors here:
 
 ## Upgrading WasmKeep
 
-Upgrading the `wasmkeep` binary itself is on its own page,
-[Upgrading WasmKeep](cluster-upgrades.md#upgrading-wasmkeep). In short:
-one node at a time for the pairs of versions that a release's upgrading
-page names; between any other pair, stop every node, upgrade them all and
-start them all. Then finalize.
+Follow [Upgrading WasmKeep](cluster-upgrades.md) for the `wasmkeep` binary.
+In short: one node at a time from the last patch of the minor version before;
+between any other two versions, stop every node, upgrade them all and start
+them all. Then finalize.
 
 ## Several apps in one process
 

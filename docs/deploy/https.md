@@ -1,6 +1,6 @@
 # HTTPS without a proxy
 
-From 0.26 a node can serve HTTPS itself, with a certificate that you bring. It takes a
+A node can serve HTTPS itself, with a certificate that you bring. It takes a
 renewed certificate without a restart, and no connection closes for it.
 
 **Do you want this?** For one server with one name, [Caddy](single-node.md#4-put-a-reverse-proxy-in-front)

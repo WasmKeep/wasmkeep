@@ -1,8 +1,7 @@
 # What a kill test must contain
 
-For 0.19 and every minor release after it. The gates of each test are still
-written and committed before its first run, with the binary and the machines; this
-page says what they may not leave out, and why.
+For each minor release, write and commit the gates before the first run.
+Specify the binary and machines. This page lists what each test must cover.
 
 ## Two questions, for every actor of every class
 
@@ -12,24 +11,21 @@ page says what they may not leave out, and why.
    acknowledged within 120 s, in all classes and not only in the main one; and at
    the end every actor answers through every node.
 
-The first alone is not enough. In a run on 0.18.4 every write was in the bucket,
-`cluster verify --deep` called the bucket whole, and two `peer-held` actors were
-refused by all three nodes for good (cell B of the
-[slow reads](../results/2026-12-24-v0.18.3-restore-reads/gates.md)). `check.py`
-judges both, apart: an actor that cannot be read is not counted as lost writes.
+`check.py` judges durability and availability separately. An actor that
+cannot be read is not counted as lost writes.
 
 ## The cells
 
 | Cell | What it finds | How |
 | --- | --- | --- |
-| **Many deaths** | what a takeover under load loses | 2 h, a node killed every 180 s in turn, 39 kills, as on 0.4.2, 0.6.0 and 0.18.2 |
+| **Many deaths** | what a takeover under load loses | 2 h, a node killed every 180 s in turn, 39 kills |
 | **Old tenures, short history** | what only goes wrong once the history from the start of a tenure has been collected | `--history-retention-secs 300`; each node is left alone for at least 900 s before it is killed; every node killed twice |
 | **Old tenures, as shipped** | the same with the settings people have | the default retention (an hour); no node killed for 75 minutes, then each node once, 10 minutes apart |
-| **Apps that begin with this version** | what only an app on the new floor can use: scheduled jobs, files and state encrypted from the first write, the operator's limits | `apps.sh`, from 0.26: two apps that differ only in `--encrypt`, 12 kills, 180 s apart ([gates](../results/2026-12-29-v0.26.0-kill-test/gates.md#apps-that-begin-with-026)) |
-| **A node and its witness** | what a double loss gives up | 30 rounds of `pairs.py` ([gates](../results/2026-12-24-v0.18.3-two-nodes-lost/gates.md)) |
+| **Apps that begin with this version** | scheduled jobs, encryption of files and state from the first write, and limits per app | `apps.sh` runs two apps that differ only in `--encrypt`, 12 kills, 180 s apart ([gates](../results/2026-12-29-v0.26.0-kill-test/gates.md#apps-that-begin-with-026)) |
+| **A node and its witness** | what a double loss gives up | 30 rounds of `pairs.py` for the [full test](#what-a-minor-release-needs-again) |
 
-In the runs up to 0.18.4 each node died every 9 minutes. No node held an actor for
-as long as the history is kept, so nothing that needs an old tenure could show.
+Killing each node every nine minutes cannot test what happens when an
+actor stays on one node longer than the bucket keeps its history.
 
 ### Old tenures: what makes the cell valid
 
@@ -38,9 +34,7 @@ as long as the history is kept, so nothing that needs an old tenure could show.
   too, not only in the other one.
 - A third of the actors write steadily, once a second; a third write the same but
   pause for 30 s every 3 minutes; a third pause once, at half of the tenure. Steady
-  writes are not enough: on 0.18.4 a `peer-held` actor hardly ever takes a snapshot
-  while they last, so nothing of its history is collected, and a first attempt at
-  this cell found nothing for that reason.
+  writes alone may leave no opportunity for a snapshot and collection.
 - **Shown, not assumed:** just before each kill, the listing of the history of every
   actor on that node is kept. The kill counts for an actor only if its tenure is
   older than the retention, a snapshot was taken in it **and** no object of the first
@@ -65,8 +59,8 @@ as long as the history is kept, so nothing that needs an old tenure could show.
 
 ## Uploads that hang: the gates
 
-Rounds `hung` of `pairs.py`, judged by `pairs_check.py --hung N`. For classes with
-`writes = "peer-held"`, from 0.20: a node whose uploads fail gives an actor up and keeps
+Rounds `hung` of `pairs.py`, judged by `pairs_check.py --hung N`. For a class with
+`writes = "peer-held"`, a node whose uploads fail gives an actor up and keeps
 what it had acknowledged, so that it needs no witness to serve the actor again
 ([why](../../docs/protocols/witnesses.md)). Written before any run that counts.
 
@@ -104,44 +98,37 @@ upload was held; no actor of the kind above; none of them with a write that was 
 an error. At least 6 valid rounds, one after the other, so that both kinds of kill and of
 upload come with each other.
 
-A line can fail: `bench/test_pairs_check.py` breaks each in turn. And in rounds on one
-machine, with moto as the bucket: a build of `main` without the copy failed line 1 for all 11
-such actors of two rounds, none of which answered in 90 s. The first build with it failed it
-for one of 5, asked through the third node, whose own tries had been in the owner's way: 70.8 s.
-That was corrected before any release. After it 6 rounds passed: 34 such actors, each
-answered within 9.3 s, in the median 1.4 s asked through their node and 4.9 s through the third.
+`bench/test_pairs_check.py` breaks each condition in turn.
 
 ## What a minor release needs again
 
-The cells of [0.19.0](../results/2026-12-25-v0.19.0-kill-test/README.md), for a minor release
-that changes who may write or when a write is acknowledged:
+For a minor release that changes who may write or when a write is acknowledged,
+run the following tests.
 
 1. **Many deaths, 2 h: again, always.** It is the only one with every write mode, alarms and rooms.
 2. **A node and its witness: again,** 12 rounds, 4 of each ending, if the witness, takeovers or
    `accept-loss` changed; all 30 only if a record or the witness's store has a new form.
-3. **Uploads that hang: 6 rounds,** new in 0.20, and after that with 2.
-4. **Starts: again only if** the start check, the node lease or a clean stop changed. In 0.20
-   words and counters did, not the wait: a short one, one stop and one kill of each node. From
-   0.26 each node is stopped twice in a row (`stop2`): from 0.21 to 0.25 a stop within 40 s of a
-   start was never complete, and no cell looked (`--soon`).
+3. **Uploads that hang:** run six rounds whenever you run test 2.
+4. **Starts:** repeat if the start check, node lease or clean stop changed.
+   Stop each node twice in a row (`stop2`) and kill it once. Check that a
+   stop within 40 s of startup completes (`--soon`).
 5. **Old tenures, short history: again** if collection, snapshots or restores changed.
 6. **Old tenures, as shipped, 3 h: not again.** The short one shows the same with an option.
-7. **An upgrade under load** from the last release: with 1, from 0.21. The nodes begin with the
-   version before and come back as this one after their first death (`node.py --later`,
-   `upgrade.sh`), and both apps are finalized then.
+7. **An upgrade under load** during test 1. Start each node on the previous release
+   and restart it on the candidate after its first death (`node.py --later`,
+   `upgrade.sh`). Then finalize both apps.
 8. The end of a cell, the tampered run and the trial on one machine: with every cell.
 9. All of it on **the candidate's own file,** the one that is then published.
 10. A patch release: only the cell whose part it changes.
 11. **Apps that begin with this version: again** if jobs, encryption, files or the limits changed.
     Such an app cannot be in cell 1, whose nodes begin with the version before.
-12. **Side by side,** from 0.26: 2, 3 and 11 one after another beside 1. The machines were at
-    least 79 % idle in 0.25.0. Starts stays alone.
+12. Run tests 2, 3 and 11 in sequence alongside test 1. Run Starts alone.
 
 ## Not covered by any of these yet
 
 A network cut between nodes and a bucket that is slow or refuses (`relay.py` is
 there for both), machines instead of processes, operator commands during faults
-(delete, restore, move), an upgrade during the load, AWS S3.
+(delete, restore, move) and AWS S3.
 
 A stall of everything before one node's bucket is worth an ending of its own in `pairs.py`: a
 lease that runs out leaves its owner a copy of the kept writes too.

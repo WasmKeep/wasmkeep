@@ -4,8 +4,8 @@ Every actor has its own SQLite database. For tables several actors
 share (users, orders, a catalogue), the SDKs have a
 **database pattern**: one actor owns the tables, like a Cloudflare D1
 database, and the app's other actors and its front send it SQL with a
-client over `actors.call`. From 0.21 the class that owns the tables comes ready with a
-release, `db.wasm`; its clients are in Rust, TypeScript and [Python, Go, C and
+client over `actors.call`. The release includes `db.wasm`, the class
+that owns the tables. Its clients are in Rust, TypeScript and [Python, Go, C and
 Zig](#python-go-c-and-zig). It gets what every actor gets (replication,
 failover, the access rules) and has the same limits. Why, and the exact
 wire format, are in [ADR 0029](adr/0029-a-database-client-as-an-sdk-pattern.md).
@@ -143,18 +143,16 @@ wasmkeep_sdk::export!(Db);
 
 ### From a class of your own to the component
 
-TypeScript's `db.define`, `db.handle` and `db.migrate` went in 0.22; the client stays. A class that is deployed runs on.
+1. Give every client the same list of migrations as your Rust class and deploy both.
+2. Switch the class to `db.wasm`, move its limits and caller restrictions to the
+   component's configuration, and deploy. **Add no migration in this deploy.**
+   If you roll back, the previous class refuses to open a database with a longer
+   migration list. The database stays unavailable until the lists agree.
 
-1. With the SDK of 0.21, the last that has the class, give every client the same list as the class (`migrations`), and
-   deploy both.
-2. Give the class `db.wasm`, move `limits` and `allow` to its configuration, and deploy. **Add no migration in
-   this deploy:** after a rollback across it the old class would meet a longer list than its own, and the
-   database would be shut for as long as you are rolled back.
+The existing tables and applied migrations stay in place. To roll back, reverse
+the two deploys in order.
 
-The tables and what is applied stay as they are. In one step it works too, but while nodes change over
-(they ask for a new version every 3 s), a request from the new client to a class of before
-0.21 is refused, `400`, and runs nothing. The way back is the same two deploys the other way round.
-**What a component cannot do:** your own code beside `db.handle` in one transaction. Write such a class in Rust, or
+**What a component cannot do:** your own code beside `db::handle` in one transaction. Write such a class in Rust, or
 keep those tables in the storage of an actor of your own.
 
 ## The client
@@ -207,9 +205,8 @@ main.read([{ sql: "SELECT COUNT(*) FROM todos", rows: true }]);
 
 ### Python, Go, C and Zig
 
-The same calls, errors and texts, since 0.21, and the same list of migrations
-([above](#the-database-class)). The class itself is `db.wasm`, or one in Rust or
-TypeScript.
+These clients use the same calls, errors, messages and [migration list](#the-database-class).
+Use `db.wasm` or a class written in Rust.
 
 ```python
 from wasmkeep import db
@@ -339,24 +336,17 @@ of them).
 ## Limits
 
 - **Throughput**: one actor, one request at a time, so about one durable
-  write per bucket round trip (roughly 18 a second next to the bucket,
-  under 2 from a desktop to R2, from the
-  [actor soak](benchmarks.md#three-nodes-against-a-real-bucket); the
-  database pattern was not benchmarked on its own). Batch writes, and
+  write per bucket round trip. The database pattern was not benchmarked
+  on its own. Batch writes, and
   **split the data into more databases** (by tenant, region or key) when
   one is not enough. It is not a shared multi-writer database.
 - **Per request**, by default: a 4 MiB body, 100 statements, 100,000
   bytes of SQL and 100 parameters per statement, and an 8 MiB answer
   (blobs travel as hex, two bytes each). Over any, the request is refused
-  (`TooLarge`) and nothing is kept. A TypeScript database refuses an
-  answer whose values' lengths alone pass the cap before encoding any of
-  it, so the refusal costs next to nothing of the CPU budget below.
+  (`TooLarge`) and nothing is kept.
 - **The host's limits** bound every request too, since a request is one
   event of the database actor: its CPU budget and wall-clock time, each
-  statement's time and result size, and the database's size cap. A
-  TypeScript database spends more of the CPU budget encoding answers than
-  a Rust one, StarlingMonkey most: prefer the Rust class for large
-  answers.
+  statement's time and result size, and the database's size cap.
 - **Each request is one call**, which holds the caller's event while it
   runs.
 

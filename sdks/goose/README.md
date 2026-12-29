@@ -113,11 +113,9 @@ it, choose a `GOOSE_STACK` above your largest array, and limit what a request ca
   the program's own (a `.build` file) is not linked.
 - **Text is bytes.** SQLite takes a `u8` slice as text; wrap binary data in `blob(...)`.
 
-## Size and memory
+## Component size
 
-The counter is 75 KB. A resident counter takes a little more than C's: 183 to 201 KB with Goose and 148 to 181 KB with C,
-over six runs of each with 1,000 actors on one busy workstation (the growth of the server's resident memory, wasmkeep 0.18.3).
-These are measured by hand, not by `bench/run.sh`: a scale, not a benchmark.
+The counter is 75 KB.
 
 ## Tests
 

@@ -155,12 +155,11 @@ and goes on from there.
    pre-release, which starts `publish.yml`. It prints that run and stops.
    Never move or delete a tag: the module proxy and the registries keep
    what they saw. A tag whose own `release.yml` or `publish.yml` cannot
-   pass is left as it is, and the next patch version is released instead
-   (0.9.1 was).
+   pass is left as it is, and the next patch version is released instead.
 
    When the release commit's full suite fails and a fix has to land after
    it, `scripts/release.sh tag X.Y.Z --at <sha>` tags that later commit
-   instead (0.13.1 was tagged so, by hand). It accepts only a commit id
+   instead. It accepts only a commit id
    on `origin/main` (or the `--base` branch) that descends from the merge
    commit of `release: X.Y.Z`, whose `Cargo.toml` and every copy of the
    version the bump writes still say X.Y.Z, and whose `full suite`
@@ -229,9 +228,9 @@ of the same branch.
   request, and `scripts/release.sh tag X.Y.Z --base release/X.Y`.
 - The tag runs the branch's own copy of the workflows: backport a
   workflow fix to the branch before tagging. A patch of an older line
-  than the newest on npm needs the `publish.yml` of 0.13.1 or later, which
-  picks an npm distribution tag: an older copy publishes without one, and
-  npm refuses the version while crates.io and PyPI take it.
+  than the newest on npm needs a separate npm distribution tag. Check
+  that `publish.yml` selects one or npm can refuse the version while
+  crates.io and PyPI take it.
 - `docs.yml` publishes the patch's docs as the site, since the site shows
   the latest release.
 - Right after the tag, forward-port to `main` the pin it adds to
@@ -240,8 +239,7 @@ of the same branch.
   higher number. Take what it shipped out of `docs/changelog/unreleased.md`.
   If it is the newest release, `main` also takes its version, as
   `scripts/release_bump.py` writes it, and `ROADMAP.md` and
-  `docs/limitations.md` name it. A branch cut from 0.17.6 or earlier has the earlier layout,
-  one section in its `CHANGELOG.md`: copy the text to a page of that form.
+  `docs/limitations.md` reflect it.
 
 ## The changelog
 
@@ -280,9 +278,7 @@ first breaking change and its first other point.
 
 `scripts/check.sh` prints a warning, never a failure, when a page passes
 14,000 bytes, or `unreleased.md` 8,000: a longer page may not open in the GitHub
-mobile app. Released notes stay as they are. The pages
-`X.Y.md`, from 0.1 to 0.17, only keep older links working: a new version adds
-none.
+mobile app. Released notes stay as they are. Do not add a minor-version index page (`X.Y.md`).
 
 ## The mixed-version check
 
@@ -294,7 +290,7 @@ release's upgrade guide may say (below):
 
 ```bash
 ./scripts/mixed-version.sh            # from v0.26.1 to this checkout's version
-./scripts/mixed-version.sh v0.18.2    # or OLD_VERSION=v0.18.2
+./scripts/mixed-version.sh v0.26.1    # or OLD_VERSION=v0.26.1
 ```
 
 The checkout must report a different version from the old release. Each
@@ -302,23 +298,22 @@ release adds its SHA-256, from its signed `SHA256SUMS`, to the script, and
 becomes the default.
 
 What becomes of an app that is older than that is a drill of its own, a few minutes long:
-`./scripts/drills/old-app.sh` makes an app and a backup with the released v0.16.1, v0.17.6 and v0.18.7. It then
+`./scripts/drills/old-app.sh` makes an app and a backup with each of its pinned starting releases. It then
 checks that this checkout refuses the app without a write and restores the backup. The drill starts and
 finalizes the original app on the latest pinned patch of each intervening minor version. It checks that
 this checkout then serves the original writes. It runs nightly. Run it before tagging a release that
 removes a reader or moves the oldest floor.
 
-The old version must be 0.17.0 or later: for an older pair, use the script of
-the tag of its newer version. It runs in one of two modes, by
+Use a release pinned in the script. It runs in one of two modes, by
 the minor versions of the old release and of the checkout's build, and
 says which on its first line and in the report:
 
-- **The next minor version** (0.19.0 after v0.18.x): every phase below. It is the proof of
+- **The next minor version**: the phases below that apply to this pair. It is the proof of
   [ADR 0043, section 8](adr/0043-rolling-upgrades.md#8-how-the-mixed-version-check-becomes-the-proof),
   and the old release must be the last of its minor version. A new side
   two minor versions ahead is refused (exit 2): a cluster is upgraded one
   minor version at a time.
-- **The same minor version** (a patch: 0.18.2 after v0.18.1): the upgrade
+- **The same minor version** (a patch): the upgrade
   under load, one node back and up again, the four paths at the end of
   this section and both CLIs on the mixed cluster. Nothing is gated
   between two patches, so the gate, the returning old node, the tracing
@@ -353,11 +348,6 @@ for the next minor version, every phase counting in the exit status:
   and in the bucket. Then one tail is given up for good, and the check must miss
   exactly those writes. `MIXED_VERSION_ONLY=peer-held` runs this phase alone, in
   about five minutes; that is no pass of the check.
-- **A restore of the whole app counts** (0.20 after 0.19), on an app and a node of its own: the old
-  CLI's backup, restored in place by the new one. An actor that the old release runs first is as
-  before, one that the new one runs first starts at `.1` once and keeps it on the old release, and
-  both versions' `cluster verify` find the restored app whole. `MIXED_VERSION_ONLY=restore-counts`
-  runs it alone.
 - **Back and forward.** One node returns to the old release and goes up
   again, with the same checks, before anything is finalized.
 - **The gate**, on each format or key that the new minor version brings, if
@@ -402,12 +392,12 @@ uses the release build and overrides nothing.
 Before the bump, the next-minor phases can still be run:
 
 ```bash
-MIXED_VERSION_NEW_VERSION=0.19.0 ./scripts/mixed-version.sh v0.18.2
+MIXED_VERSION_NEW_VERSION=0.27.0 ./scripts/mixed-version.sh v0.26.1
 ```
 
 That builds the new side with the cargo feature `test-version` of
 `wasmkeep-cluster` and `WASMKEEP_TEST_VERSION` in the build's environment,
-read by its `build.rs` alone. The binary reports `0.19.0+test.<commit>`,
+read by its `build.rs` alone. The binary reports `0.27.0+test.<commit>`,
 warns at every `serve`, and is built into `target/mixed-version/build`,
 never `target/release`. No release build sets the feature, without it the
 variable is ignored, and nothing changes the version of a built binary;
@@ -420,8 +410,7 @@ The same feature runs the cluster suites, and the unit tests of the cluster,
 server and CLI crates, as the next minor release before
 the bump: `./scripts/next-release-suites.sh` (CI's "cluster suites as the
 next release" jobs, and without the TLS copy in `./scripts/check.sh --full`).
-Its nodes create a fresh app's upgrade floor at the next minor version
-(0.19 while the workspace version is 0.18.x), so every
+Its nodes create a fresh app's upgrade floor at the next minor version, so every
 format the release turns on is in force there, as it will be on the
 release's pull request. A test that fails only there blocks the release:
 fix it on `main` first.
@@ -457,13 +446,11 @@ failed, in any phase. The same run as an ignored test:
 `WASMKEEP_MIXED_VERSION=1 cargo nextest run -p wasmkeep-cli --test
 mixed_version --run-ignored only --no-capture`.
 
-A passing run does not by itself make a rolling upgrade supported. A
-release's upgrading page says whether it can be installed one node at a
-time, from this check's result, and claims a rolling upgrade only once the
-check has passed for it (before the tag, or after it for a release that
-changes nothing in the cluster). Without that statement the rule stays the
-one in [Upgrading WasmKeep](cluster-upgrades.md#upgrading-wasmkeep): stop every
-node, upgrade them all, start them all. After a release, add its SHA-256
+A minor release rewrites the first section of
+[Upgrading WasmKeep](cluster-upgrades.md) for its own pair of versions, in
+place of the pair before. It says "one node at a time" once the check has
+passed for that pair (before the tag, or after it for a release that changes
+nothing in the cluster), and "stop every node" otherwise. After a release, add its SHA-256
 to `PINNED_SHA256` at the top of the script and make it the default
 `OLD_VERSION`.
 
@@ -520,7 +507,7 @@ settings matter.
   branch, so it needs the same care as `main`.
 - **The names.** A registry can trust a workflow only for a package that
   exists, except PyPI. Reserve the crate and the npm package once, by
-  hand, with a placeholder version `0.0.0` that says so in its
+  hand, with a `0.0.0` placeholder that says so in its
   description: `cargo publish` of a crate named `wasmkeep-sdk`, and
   `npm publish` of `@wasmkeep/sdk`. Reserve the unscoped npm name
   `wasmkeep-ts` the same way, as a placeholder that points to

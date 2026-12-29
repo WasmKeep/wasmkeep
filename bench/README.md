@@ -260,7 +260,7 @@ then wait up to 30 seconds for admission before the timed publishing phase.
 Natural close codes and SDK backoff/recovery are always observed. Custom SDK
 fronts must expose the example's join/publish/history/stats JSON contract.
 
-Options for the 10,000-client run ([ADR 0040](../docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md), R8):
+Options for the 10,000-client run ([ADR 0040](../docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)):
 
 | Option | Meaning |
 |---|---|
@@ -344,6 +344,5 @@ Output goes only to the explicitly supplied `--out`, written through a
 partial file on completion. Keep raw runs in scratch storage. Publish only
 reviewed, redacted evidence under `bench/results/`, named
 `<date>-<commit>-room-group-<label>.json`, following the publication-path rules
-[above](#reproduce). The [0.7.0](../docs/benchmarks.md#a-big-room-on-three-nodes-070),
-[0.8.0](../docs/benchmarks.md#a-big-room-on-three-nodes-080) and
-[0.10.0](../docs/benchmarks.md#a-big-room-on-three-nodes-0100) runs were made with it.
+[above](#reproduce). See the [three-node test on 0.10.0](../docs/benchmarks.md#a-big-room-on-three-nodes-0100)
+from 2026-11-30.

@@ -77,7 +77,10 @@ REVIEWED_PATHS = {
     # Public ingress-policy grammar and literal HTTP route examples (ADR 0036).
     "docs/adr/0036-per-node-ingress-rate-limits.md": {"/api/*", "/api/", "/api", "/s", "/m", "/h"},
     # Addresses of pages that went, redirected by the site.
-    "docs/book.toml": {"/dogfood.html", *(f"/deploy/upgrading-to-0.{v}.html" for v in range(4, 15))},
+    "docs/book.toml": {
+        "/dogfood.html", "/benchmarks-archive.html", "/deploy/upgrading-before-0.15.html",
+        *(f"/deploy/upgrading-to-0.{v}.html" for v in range(4, 27)),
+    },
     "docs/adr/0029-a-database-client-as-an-sdk-pattern.md": {"/wasmkeep-db/v1/migrate"},
     "docs/designing-for-hot-actors.md": {"/stats", "/rooms/", "/rooms/lobby", "/rooms/lobby/join"},
     "docs/project-file.md": {"/signin", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},

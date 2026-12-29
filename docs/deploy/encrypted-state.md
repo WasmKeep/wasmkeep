@@ -1,15 +1,15 @@
 # Before you encrypt an app's state
 
-**From 0.22 you can have the state of an app's actors encrypted in the bucket**
+**You can have the state of an app's actors encrypted in the bucket**
 ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). It is off until you turn it
-on, app by app, with `wasmkeep state seal`, and there is no way back. [Files](../files.md) and
-static assets stay readable.
+on, app by app, with `wasmkeep state seal`, and there is no way back. Encrypt [files](encrypting-an-app.md#the-files-of-an-app-that-is-there-already) separately.
+Static assets stay readable.
 
 This page is what must be true before: rights, keys and jobs, with a check that changes
 nothing. How it goes from there, and what to do when something is wrong, is in
 [Encrypting an app's state, from start to end](encrypting-an-app.md).
 
-**An upgrade alone changes nothing and stops nothing.** An app that you do not encrypt
+An app that you do not encrypt
 needs none of this: a node whose credentials do not reach the data keys serves it as
 before. Once `state seal` has begun on an app, such a node
 refuses it (503) until it has the rights, also if the command stopped half way.
@@ -49,8 +49,7 @@ scripts.
 | 2 | The bucket did not answer: no verdict |
 
 A node looks for these rights by itself too: it logs a warning while they are missing and
-sets `wasmkeep_state_keys_denied`, and `state seal` refuses and names the nodes. Nodes of
-0.19 do not look, so that neither is there says nothing of them.
+sets `wasmkeep_state_keys_denied`, and `state seal` refuses and names the nodes.
 
 ## 1. Rights on the bucket
 
@@ -149,34 +148,24 @@ provider opens it.
 
 ## 5. Versions
 
-- **Every node of the app at 0.22 or later, and the upgrade
-  [finalized](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize).** The
-  command refuses until then. From the moment that the upgrade is finalized no older node
-  runs the app, encrypted or not.
+- **Finish the [upgrade](../cluster-upgrades.md) on every node** before encrypting.
 - **The app has the
   [recorded-head format](../cluster-upgrades.md#the-recorded-head-ownership-format).**
   `state seal` refuses without it. It is a one-way switch, made with the app's nodes
   stopped, so do it at a time of your choice: `wasmkeep app format --app acme/shop
   --enable`.
-- **0.19 to 0.21 do not serve an encrypted app**, whatever key they have: their nodes do not
-  start on one, and their commands write nothing into one. They read one, and its backups,
-  with the secrets key.
-- **Every machine with a `wasmkeep` of its own**: backup servers, CI, laptops. Before
-  0.19, `backup verify` and `restore` refuse a backup of an encrypted app (`unknown or
-  inconsistent backup format`), and `backup create` refuses an archive whose last run
-  is one. Once `state seal` has begun on an app, an older `backup create` completes no
-  backup of any app that it covers. It writes nothing wrong; it stops. Upgrade
-  these first: `state seal` refuses without `--backups-are-upgraded`, by which you say
-  that every machine that runs `wasmkeep backup` for this bucket is at 0.19 or later
-  and has the app's secrets key. Nothing can check that for you.
-- **A key change is finished by the version that began it**: `secrets rotate-key
-  --finish` of 0.17.5 or before knows nothing of data keys
-  ([why](../cluster-deploying.md#secrets-in-the-bucket)).
+- **Upgrade command hosts too**, including backup servers, CI and laptops.
+  With `--backups-are-upgraded` you confirm that every backup job for this
+  bucket runs the current command and has the app's secrets key. WasmKeep
+  cannot check that for you. A job that cannot read the floor of one
+  encrypted app completes no backup for any app it covers.
+- **Finish a key change with the version that began it**
+  ([secrets rotation](../cluster-deploying.md#secrets-in-the-bucket)).
 
 ## What encryption does not hide
 
 - **Names** of apps, classes and actors, sizes, times, ownership records, your components, static
-  assets and [files](../files.md) stay as they are. The ADR has
+  assets and any [files](../files.md) you have not encrypted remain visible. The ADR has
   [the whole list](../adr/0051-actor-state-encrypted-in-the-bucket.md#10-what-stays-visible).
 - **What was copied before**: backups from before, and the old versions of a bucket that keeps
   them, until a rule removes these ([above](#4-the-buckets-own-rules)).

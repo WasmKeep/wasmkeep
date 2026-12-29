@@ -3,7 +3,7 @@
 WasmKeep on one Linux machine, behind a reverse proxy that terminates TLS,
 run by systemd. This is the right setup for most projects: one node serves
 thousands of requests per second (see [benchmarks](../benchmarks.md)). It needs
-no bucket (from 0.19). **Decide before there is data that matters**: a bucket gives
+no bucket. **Decide before there is data that matters**: a bucket gives
 continuous off-machine copies, and the data of a server without one does not move
 into it ([step 5](#5-start-with-a-bucket)).
 
@@ -302,11 +302,12 @@ and changes nothing in it. Put `--project` back to go on with that data, or give
 a data directory of its own (made as in step 1, and added to `ReadWritePaths`), where it
 begins empty. The same holds for every app that was served
 without a cluster, by a component or `--actor` alone, or with `--app` and no
-`--node-id`, also before 0.19.
+`--node-id`.
 
 With `--node-id`, a start also checks its node id in the bucket before it
 listens, for up to 15 s: all of it the first time or after a crash, and
-after a clean stop only what is left of 15 s since the node stopped
+after a complete clean stop it need not wait. If the stop was incomplete,
+it waits until the last lease write is 15 s old
 ([why](../cluster.md#flags)).
 
 The last two flags give the node a cluster listener on loopback: nodes
@@ -326,7 +327,7 @@ Environment=AWS_ENDPOINT=https://<account>.r2.cloudflarestorage.com
 Secrets can then live in the bucket too, sealed
 ([Secrets in the bucket](../cluster-deploying.md#secrets-in-the-bucket)), and the
 node needs their key. The key file is `0600` and owned by the service's
-user, or, from 0.18, root's as an env file is (`0640`). If `/etc/wasmkeep` is not there yet
+user, or root's as an env file is (`0640`). If `/etc/wasmkeep` is not there yet
 ([step 2](#2-copy-the-project) makes it, and `install.sh --server` does not), make it first:
 
 ```bash
