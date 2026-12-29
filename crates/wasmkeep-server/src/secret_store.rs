@@ -797,7 +797,23 @@ impl SecretStore {
     ///   `stale_after`.
     /// - A bucket outage changes nothing: every node shares it, and leases
     ///   stop anyway.
-    pub async fn follow(
+    ///
+    /// The deploy follower waits for this one from the call on, not from its
+    /// first poll: a node that takes a deploy before it opens counts on it,
+    /// so call this before the app's deploys are followed.
+    pub fn follow(
+        self,
+        service: crate::ActorService,
+        keys: Vec<SecretsKey>,
+        opened: Option<u64>,
+        period: Duration,
+        stale_after: Duration,
+    ) -> impl Future<Output = ()> + Send {
+        service.app_reads().set_secrets_follower();
+        self.followed(service, keys, opened, period, stale_after)
+    }
+
+    async fn followed(
         self,
         service: crate::ActorService,
         keys: Vec<SecretsKey>,
@@ -818,7 +834,6 @@ impl SecretStore {
         // compile, say).
         let reads = service.app_reads();
         let mut settled_at: Option<u64> = None;
-        reads.set_secrets_follower();
         let mut passed: Option<u64> = None;
         loop {
             // The pass for the reads up to `passed` is over (every path
