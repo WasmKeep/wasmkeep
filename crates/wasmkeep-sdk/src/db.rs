@@ -602,7 +602,8 @@ fn decode(body: &[u8], limits: &Limits) -> Result<(Vec<Statement>, Option<Named>
 
 /// Whether `sql`'s first keyword controls a transaction (`BEGIN`,
 /// `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), skipping
-/// whitespace, comments and empty statements (`;`) as SQLite does. The
+/// whitespace, the byte order mark, comments and empty statements (`;`)
+/// as SQLite does. The
 /// handler refuses those: a `COMMIT` in the middle of a batch would keep
 /// the first half of it.
 pub fn controls_transaction(sql: &str) -> bool {
@@ -611,6 +612,8 @@ pub fn controls_transaction(sql: &str) -> bool {
     loop {
         match s.get(at) {
             Some(b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' | b';') => at += 1,
+            // The byte order mark is a space for SQLite's tokenizer, wherever it stands.
+            Some(0xef) if s[at + 1..].starts_with(&[0xbb, 0xbf]) => at += 3,
             Some(b'-') if s.get(at + 1) == Some(&b'-') => {
                 while s.get(at).is_some_and(|b| *b != b'\n') {
                     at += 1;
@@ -936,28 +939,70 @@ pub fn migrate(migrations: &[&str]) -> Result<usize, Error> {
                 message: "a migration may not control the transaction".into(),
             });
         }
-        apply(i, sql, now).map_err(fail(Some(i)))?;
+        apply(i, sql, now).map_err(|stopped| match stopped.kept {
+            true => Error::Call(may_be_kept(i, &stopped.error)),
+            false => fail(Some(i))(stopped.error),
+        })?;
     }
     Ok(migrations.len() - applied.len())
 }
 
+/// What is said of a migration whose commit was made here and is not known to be durable.
+#[cfg(feature = "actor")]
+pub(crate) fn may_be_kept(i: usize, e: &SqlError) -> String {
+    format!(
+        "migration {i} (from 0) may have been kept: {}. It is applied on this node; if it is \
+         lost, the next call applies it again",
+        e.message
+    )
+}
+
+/// A migration that did not end well.
+#[cfg(feature = "actor")]
+pub(crate) struct Stopped {
+    pub(crate) error: SqlError,
+    /// Its commit was made here and only the durability failed: the migration is applied on
+    /// this node and may stay so, as a write whose outcome is not known.
+    pub(crate) kept: bool,
+}
+
 /// Migration `i` and its row, in one durable transaction.
 #[cfg(feature = "actor")]
-fn apply(i: usize, sql: &str, now: u64) -> Result<(), SqlError> {
-    storage::exec("BEGIN", &[])?;
+fn apply(i: usize, sql: &str, now: u64) -> Result<(), Stopped> {
+    let mut storage = |sql: &str, params: &[Value], durable: bool| match durable {
+        true => storage::exec_durable(sql, params),
+        false => storage::exec(sql, params),
+    };
+    apply_on(&mut storage, i, sql, now)
+}
+
+/// Runs `(sql, params, durable)`.
+#[cfg(feature = "actor")]
+type RunSql<'a> = dyn FnMut(&str, &[Value], bool) -> Result<u64, SqlError> + 'a;
+
+/// [`apply`], on a storage of the caller's.
+#[cfg(feature = "actor")]
+fn apply_on(storage: &mut RunSql<'_>, i: usize, sql: &str, now: u64) -> Result<(), Stopped> {
+    let stopped = |error| Stopped { error, kept: false };
+    storage("BEGIN", &[], false).map_err(stopped)?;
     let row = [
         Value::Integer(i64::try_from(i).unwrap_or(i64::MAX)),
         Value::Text(sql.to_owned()),
         Value::Integer(i64::try_from(now).unwrap_or(i64::MAX)),
     ];
     let put = "INSERT INTO wasmkeep_db_migrations (version, sql, applied_at) VALUES (?1, ?2, ?3)";
-    let step = storage::exec(sql, &[])
-        .and_then(|_| storage::exec(put, &row))
-        .and_then(|_| storage::exec_durable("COMMIT", &[]));
-    if step.is_err() {
-        let _ = storage::exec("ROLLBACK", &[]);
+    let step = storage(sql, &[], false).and_then(|_| storage(put, &row, false));
+    if let Err(error) = step {
+        let _ = storage("ROLLBACK", &[], false);
+        return Err(stopped(error));
     }
-    step.map(drop)
+    let Err(error) = storage("COMMIT", &[], true) else {
+        return Ok(());
+    };
+    // A transaction still open was not committed: undo it. If none is, the commit was made
+    // here and only its durability failed.
+    let kept = storage("ROLLBACK", &[], false).is_err();
+    Err(Stopped { error, kept })
 }
 
 #[cfg(test)]
@@ -1220,5 +1265,96 @@ mod tests {
         ] {
             assert!(!controls_transaction(sql), "{sql:?}");
         }
+    }
+
+    /// A migration whose commit was made here, and only its durability failed, is not one
+    /// that failed: it is applied on this node, and may stay so.
+    #[test]
+    fn a_migration_whose_commit_is_not_known_durable_may_be_kept() {
+        let error = |message: &str| SqlError {
+            kind: SqlErrorKind::Internal,
+            message: message.into(),
+        };
+        // Which of the calls fail, by the SQL they start with.
+        let run = |fails: &'static [&'static str]| {
+            let mut seen = vec![];
+            let stopped = apply_on(
+                &mut |sql, _, durable| {
+                    seen.push(format!("{}{sql:.8}", if durable { "durable " } else { "" }));
+                    match fails.iter().any(|f| sql.starts_with(f)) {
+                        true => Err(error(sql)),
+                        false => Ok(0),
+                    }
+                },
+                3,
+                "CREATE TABLE t (a)",
+                7,
+            );
+            (stopped.err().map(|s| (s.kept, s.error.message)), seen)
+        };
+        let all = ["BEGIN", "CREATE T", "INSERT I", "durable COMMIT"];
+        assert_eq!(run(&[]), (None, all.map(str::to_owned).into()));
+        // The commit failed and the transaction is still open: it is undone.
+        let (stopped, seen) = run(&["COMMIT"]);
+        assert_eq!(stopped, Some((false, "COMMIT".into())));
+        assert_eq!(seen.last().unwrap(), "ROLLBACK");
+        // No transaction is left to undo: the commit was made here.
+        let (stopped, _) = run(&["COMMIT", "ROLLBACK"]);
+        assert_eq!(stopped, Some((true, "COMMIT".into())));
+        // A statement that failed is never kept, whatever the rollback says.
+        let (stopped, _) = run(&["CREATE", "ROLLBACK"]);
+        assert_eq!(stopped, Some((false, "CREATE TABLE t (a)".into())));
+        let (stopped, seen) = run(&["BEGIN"]);
+        assert_eq!(stopped, Some((false, "BEGIN".into())));
+        assert_eq!(seen.len(), 1);
+    }
+
+    /// What SQLite itself takes for a statement that ends a transaction, the check takes for
+    /// one: before the keyword SQLite reads spaces, comments, `;` and the byte order mark
+    /// (U+FEFF, which its tokenizer makes a space wherever it stands).
+    #[test]
+    fn what_sqlite_reads_as_the_end_of_a_transaction_is_refused() {
+        let before = [
+            "",
+            "\u{feff}",
+            " \u{feff}\n",
+            "\u{feff}\u{feff}",
+            "\u{feff};\u{feff}",
+            "/* a */\u{feff}-- b\n\u{feff}",
+            "\t\u{feff}\r\n\x0c",
+            // Not spaces for SQLite: no statement, or a name.
+            "\u{b}",
+            "\u{a0}",
+            "\u{fb00}",
+            "\u{feff}\u{fb00}",
+            "\u{2028}",
+        ];
+        let mut ended = 0;
+        for before in before {
+            for word in [
+                "COMMIT",
+                "end",
+                "Rollback",
+                "COMMIT TRANSACTION",
+                "SELECT 1",
+            ] {
+                let sql = format!("{before}{word}");
+                let conn = rusqlite::Connection::open_in_memory().unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                let ran = conn.prepare(&sql).and_then(|mut s| s.raw_execute());
+                if !conn.is_autocommit() {
+                    continue;
+                }
+                assert!(ran.is_ok(), "{sql:?}");
+                assert!(controls_transaction(&sql), "{sql:?}");
+                ended += 1;
+            }
+        }
+        // Seven of the twelve are read as spaces, with each of the four words.
+        assert_eq!(ended, 28);
+        assert!(!controls_transaction("\u{feff}SELECT 1"));
+        assert!(!controls_transaction("\u{fb00}COMMIT"));
+        // A mark that is cut short is the start of a name.
+        assert!(!controls_transaction("\u{feff}\u{fb00}COMMIT"));
     }
 }

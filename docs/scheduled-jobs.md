@@ -30,8 +30,9 @@ path = "/daily"
 ```
 
 Cron uses five fields, down to the minute, with lists, ranges and steps.
-`timezone` defaults to `UTC`. Optional `attempts` sets the saved-failure limit
-(1–100, default 12); `timeout_seconds` bounds one attempt (1–25, default 25).
+`timezone` defaults to `UTC`. A run gets at most `attempts` attempts including
+the first (1 to 100, default 12). `timeout_seconds` bounds the wait for one
+attempt (1 to 25 seconds, default 25).
 An app can declare up to 256 jobs. Each target must be an existing internal
 actor class in the project.
 
@@ -102,6 +103,14 @@ actual wake time, retry time, missed count and clock-ahead details. Times ending
 in `_ms` are Unix milliseconds. Use `show` to distinguish acceptance from
 execution: **manual run requested does not mean completed**.
 
+If `show nightly --json` reports `job.last.failed` as true, check the target's
+records and any outside provider for `job.last.run.run_id` before repeating
+the work. A timeout can leave the target running. If the work is still
+needed, use `wasmkeep app jobs run` as above with a **new request ID**.
+This starts a new manual run with its own time and run ID. It does not
+replay the failed date. If the date matters, reconcile that date in the app.
+Check `show` again for the result.
+
 A manual request ID is required and contains 1–128 UTF-8 bytes. The scheduler
 retains up to 64 accepted IDs for one day; after expiry, reusing an ID may start
 new work. Keep it and reuse it when retrying an uncertain submission. A duplicate request is acknowledged
@@ -119,10 +128,15 @@ meaning: try to save intent first, and warn if proceeding without it.
 
 ## Timing and version changes
 
-Jobs are at least once. One job has one active run, including retries. Failed
-calls retry with backoff; the target's saved ID prevents a repeated effect.
-After an outage the scheduler selects the latest missed occurrence, rather than
-replaying every occurrence. Starts have deterministic jitter of up to 59 seconds.
+One job has one active run, including retries. After a failure the scheduler
+waits and hands the run over again with the same `run_id` if attempts remain.
+It saves the start before sending the request. A crash between those steps
+can use up an attempt without a delivery. Even the last attempt can end
+this way, so the target can receive zero calls. A lost reply can also lead
+to duplicate calls. Save the ID with the effect to handle those safely.
+
+After an outage the scheduler selects only the latest missed occurrence.
+Starts have deterministic jitter of up to 59 seconds.
 
 UTC needs no zone file. Named zones use rules bundled in the immutable version;
 updating the machine's timezone data alone does not change deployed jobs.

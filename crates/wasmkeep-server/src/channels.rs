@@ -75,7 +75,8 @@ pub struct ChannelLimits {
     /// A channel with messages waiting and no credit for this long is
     /// closed (1008, `stalled`).
     pub stalled: Duration,
-    /// How long after `going` the socket is closed (1012).
+    /// Grace from flushing `going` to closing (1012), rounded up to the
+    /// whole seconds advertised on the wire.
     pub going: Duration,
     /// How often a socket checks for a drain, a new front and a stop.
     pub check_every: Duration,
@@ -305,6 +306,11 @@ impl ChannelShare {
 
 impl crate::socket_limits::ShareCharge for ChannelShare {
     fn charge(&self, n: usize) -> bool {
+        // Even the first message must fit a channel data frame. A local
+        // actor gets the usual send backpressure before it can queue it.
+        if n > MAX_MESSAGE {
+            return false;
+        }
         let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
         let mut socket = self.socket.lock();
         let share = self.socket.share;

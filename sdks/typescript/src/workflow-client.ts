@@ -2,14 +2,13 @@
 // an actor's own, so a front has it too (./front.ts).
 
 import { callKnown } from "./call";
-import { hex, toBytes } from "./wire";
+import { hex, lossy, toBytes } from "./wire";
 import { decodeStatus, type Status } from "./workflow-wire";
 
 export { type State, type Status } from "./workflow-wire";
 
 const PREFIX = "/wasmkeep-workflow/v1";
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 /** What can go wrong talking to an instance. `kind`: `unknown` (never
  * started, or deleted after its retention), `finished` (no more events),
@@ -40,7 +39,7 @@ export class Client {
       case 409:
         throw new WorkflowError("finished", "the workflow instance has finished");
       default:
-        throw new WorkflowError("refused", `refused (${r.reply.status}): ${decoder.decode(r.reply.body).trim()}`);
+        throw new WorkflowError("refused", `refused (${r.reply.status}): ${lossy(r.reply.body)}`);
     }
   }
 

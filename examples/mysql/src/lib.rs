@@ -5,7 +5,7 @@
 //!
 //! - `POST /orders` with an `Idempotency-Key` header and the item as the
 //!   body: places the order once per key. `201 placed <id>` the first
-//!   time, `200 already placed <id>` when the key was seen before.
+//!   time, `200 already placed <id>` for the same order, `409` for a conflict.
 //! - `GET /orders`: the customer's last ten orders, newest first.
 //!
 //! The table (docs/connect-mysql.md has it too):
@@ -26,7 +26,7 @@
 //! node, or this actor retrying after `timeout` or `unknown-outcome` all
 //! carry the same key, and `INSERT IGNORE` on the unique key places the
 //! order once. The id comes back from `exec` (`last-insert-id`) the first
-//! time, and from a read by key after that.
+//! time. A retry gets that id only after the stored key, customer and item match.
 
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
 use wasmkeep_sdk::mysql::{self, Error, params};
@@ -94,6 +94,10 @@ fn failed(e: &Error) -> Answer {
 }
 
 fn place(customer: &str, key: &str, item: &str) -> Answer {
+    // INSERT IGNORE can truncate a value that is too long for its column.
+    if customer.chars().count() > 128 {
+        return answer(400, "customer name too long\n");
+    }
     let placed = with_retry(|| {
         mysql::exec(
             BINDING,
@@ -111,18 +115,30 @@ fn place(customer: &str, key: &str, item: &str) -> Answer {
         Ok(_) => match with_retry(|| {
             mysql::query(
                 BINDING,
-                "SELECT id FROM orders WHERE idempotency_key = ?",
+                "SELECT id, idempotency_key, customer, item FROM orders WHERE idempotency_key = ?",
                 &params![key],
             )
         }) {
-            Ok(rows) => match rows.get(0, "id").and_then(mysql::Value::as_u64) {
-                Some(id) => answer(200, format!("already placed {id}\n")),
-                None => answer(500, "the key was seen, its order is gone\n"),
-            },
+            Ok(rows) => existing(&rows, customer, key, item),
             Err(e) => failed(&e),
         },
         Err(e) => failed(&e),
     }
+}
+
+fn existing(rows: &mysql::Rows, customer: &str, key: &str, item: &str) -> Answer {
+    let Some(id) = rows.get(0, "id").and_then(mysql::Value::as_u64) else {
+        return answer(500, "the key was seen, its order is gone\n");
+    };
+    // The unique index can use a case-insensitive collation.
+    let stored = |column| rows.get(0, column).and_then(mysql::Value::as_str);
+    if stored("idempotency_key") != Some(key)
+        || stored("customer") != Some(customer)
+        || stored("item") != Some(item)
+    {
+        return answer(409, "key already used for another order\n");
+    }
+    answer(200, format!("already placed {id}\n"))
 }
 
 fn list(customer: &str) -> Answer {
@@ -202,3 +218,29 @@ impl http::Guest for Orders {
 }
 
 wasmkeep_sdk::export!(Orders);
+
+#[test]
+fn only_the_same_order_gets_the_stored_id() {
+    let rows = mysql::Rows {
+        columns: ["id", "idempotency_key", "customer", "item"]
+            .map(|name| mysql::Column {
+                name: name.into(),
+                type_code: 0,
+                flags: 0,
+            })
+            .into(),
+        values: vec![params![42u64, "Ab", "Ada", "tea"]],
+    };
+    let same = existing(&rows, "Ada", "Ab", "tea");
+    assert_eq!(same.status, 200);
+    assert_eq!(same.text, "already placed 42\n");
+    for (customer, key, item) in [
+        ("Bob", "Ab", "tea"),
+        ("Ada", "Ab", "cake"),
+        ("Ada", "ab", "tea"),
+    ] {
+        let conflict = existing(&rows, customer, key, item);
+        assert_eq!(conflict.status, 409);
+        assert!(!conflict.text.contains("42"));
+    }
+}

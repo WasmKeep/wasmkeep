@@ -1276,7 +1276,11 @@ async fn a_removed_actors_files_on_a_node_that_held_it_before_are_reclaimed() {
     )
     .await;
     // Counted once (the nodes share the process: `a` removed its own files
-    // with the removal, not by a reclaim).
+    // with the removal, not by a reclaim), after the last file went.
+    within("the reclaim counted", Duration::from_secs(20), async || {
+        metric(&metrics_page().await, "wasmkeep_local_reclaimed_total") > 0
+    })
+    .await;
     let page = metrics_page().await;
     assert_eq!(metric(&page, "wasmkeep_local_reclaimed_total"), 1, "{page}");
     assert!(metric(&page, "wasmkeep_local_reclaimed_bytes_total") > 0);

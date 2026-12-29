@@ -941,6 +941,175 @@ impl ObjectStore for ListedBeforeTombstone {
     }
 }
 
+/// A bucket in which something happens at a chosen moment of a command.
+#[derive(Debug)]
+struct Meanwhile {
+    inner: Arc<dyn ObjectStore>,
+    /// A `deploy --recreate` and its first objects, right before the first
+    /// listing of the app's state that finds the app deleted.
+    recreate_at_listing: bool,
+    /// An `app delete` that begins a round, right before `--recreate` writes
+    /// its marker.
+    delete_at_recreated: bool,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+const NEW_OBJECTS: [&str; 2] = ["apps/default/shop/current", "state/default/shop/owners/c/n"];
+
+impl std::fmt::Display for Meanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "meanwhile")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Meanwhile {
+    async fn put_opts(
+        &self,
+        p: &object_store::path::Path,
+        b: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if self.delete_at_recreated
+            && p.as_ref().ends_with("/recreated")
+            && !self.done.swap(true, Ordering::SeqCst)
+        {
+            // Stamps are whole seconds on a real bucket; here the body differs.
+            app_ref(&self.inner).begin_round().await.unwrap();
+        }
+        self.inner.put_opts(p, b, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(p, o).await
+    }
+    fn delete_stream(
+        &self,
+        p: futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(p)
+    }
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        let state = p.is_some_and(|p| p.as_ref() == format!("state/{TENANT}/{APP}"));
+        if !(self.recreate_at_listing && state) {
+            return self.inner.list(p);
+        }
+        let (inner, done, p) = (Arc::clone(&self.inner), Arc::clone(&self.done), p.cloned());
+        futures_util::stream::once(async move {
+            let tombstone = format!("apps/{TENANT}/{APP}/deleted").into();
+            let deleted = inner.get(&tombstone).await.ok();
+            if let Some(deleted) = deleted
+                && !done.swap(true, Ordering::SeqCst)
+            {
+                // What `--recreate` does once the app is empty, and a deploy after it.
+                let body = deleted.bytes().await.unwrap();
+                let recreated = format!("apps/{TENANT}/{APP}/recreated").into();
+                inner.put(&recreated, body.into()).await.unwrap();
+                inner.delete(&tombstone).await.unwrap();
+                for key in NEW_OBJECTS {
+                    inner
+                        .put(&key.into(), b"new".to_vec().into())
+                        .await
+                        .unwrap();
+                }
+            }
+            inner.list(p.as_ref())
+        })
+        .flatten()
+        .boxed()
+    }
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+
+/// An `app delete` and a `deploy --recreate` at the same moment: the delete
+/// has read the tombstone, the app is created again and takes its first
+/// objects, and the delete lists. It removed them, and the marker that the
+/// new app's nodes compare their files with. Now it reads the tombstone once
+/// more right before it deletes, and leaves `recreated` alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_leaves_alone_an_app_created_again_before_its_listing() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&inner).await.unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let store: Arc<dyn ObjectStore> = Arc::new(Meanwhile {
+        inner: Arc::clone(&inner),
+        recreate_at_listing: true,
+        delete_at_recreated: false,
+        done: Arc::clone(&done),
+    });
+    let stopped = delete(&store).await.unwrap_err().to_string();
+    assert!(stopped.contains("incarnation changed"), "{stopped}");
+    assert!(done.load(Ordering::SeqCst));
+    let app = app_ref(&inner);
+    assert!(app.tombstone().await.unwrap().is_none());
+    assert!(app.was_recreated().await.unwrap());
+    for key in NEW_OBJECTS {
+        let body = inner.get(&key.into()).await.unwrap().bytes().await.unwrap();
+        assert_eq!(body.as_ref(), b"new", "{key}");
+    }
+}
+
+/// `deploy --recreate` waits out the mark that an `app delete` writes
+/// before each round of its deletes, as it waits out the tombstone; and
+/// it looks at the mark once more before it takes the
+/// tombstone away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recreate_waits_for_a_delete_that_is_at_work() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&inner).await.unwrap();
+    delete(&inner).await.unwrap();
+    let app = app_ref(&inner);
+    // The tombstone is old enough; a round of another `app delete` begins.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    app.begin_round().await.unwrap();
+    let too_soon = app.recreate(Duration::from_secs(2)).await.unwrap_err();
+    assert!(
+        too_soon.to_string().contains("may still land"),
+        "{too_soon}"
+    );
+
+    // And one that begins after the wait was over, before the tombstone goes.
+    let store: Arc<dyn ObjectStore> = Arc::new(Meanwhile {
+        inner: Arc::clone(&inner),
+        recreate_at_listing: false,
+        delete_at_recreated: true,
+        done: Arc::default(),
+    });
+    let at_work = app_ref(&store).recreate(Duration::ZERO).await.unwrap_err();
+    assert!(at_work.to_string().contains("is at work"), "{at_work}");
+    assert!(app.tombstone().await.unwrap().is_some());
+    assert!(app.recreate(Duration::ZERO).await.unwrap());
+}
+
 /// The tombstone is written before the app's keys are listed, not after:
 /// an app with a long history has hundreds of thousands of keys, and
 /// listing them all first held the tombstone back for minutes on a real

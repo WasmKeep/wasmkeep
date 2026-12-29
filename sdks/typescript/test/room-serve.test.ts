@@ -70,7 +70,7 @@ test("what a front makes of a request to a room, shared with Rust", () => {
         }
         assert.equal(got + (d.shared ? " shared" : ""), want, line);
     }
-    assert.deepEqual([asks, bodies], [164, 39]);
+    assert.deepEqual([asks, bodies], [170, 39]);
     assert.equal(message(new Uint8Array([...enc.encode('{"id":"k","body":"'), 0xff, ...enc.encode('"}')])), undefined, "no UTF-8");
 });
 test("a request goes to the room as it was decided", () => {

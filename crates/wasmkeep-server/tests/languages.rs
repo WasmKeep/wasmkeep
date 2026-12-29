@@ -1036,6 +1036,16 @@ async fn no_operator_limits_keep_replies_and_usage() {
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path(), &wasm).await;
     let usage = || wasmkeep_server::metrics::usage_snapshot("default", "default")[0];
+    // A server is not ready before it has looked at its disk once.
+    let begun = std::time::Instant::now();
+    while ask(server.addr, "GET", "/_wasmkeep/ready", "", &[])
+        .await
+        .status
+        != 200
+    {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never ready");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let before = usage();
     for (method, path, status, body) in [
         ("GET", "/_wasmkeep/health", 200, "ok\n"),

@@ -803,6 +803,48 @@ async fn a_client_may_send_as_many_headers_as_on_the_plain_port() {
     }
 }
 
+#[tokio::test]
+async fn idle_plain_listener_leaves_the_only_slot_for_https() {
+    let pair = made(&[NAME], (-1, 90));
+    let files = Files::new(&pair);
+    let client = trusting(&[&pair.0]);
+    let socket = wasmkeep_server::bind_port("127.0.0.1:0".parse().unwrap()).unwrap();
+    let at = socket.local_addr().unwrap();
+    let edge = Edge {
+        https: Some((socket, Arc::new(files.certificates()))),
+        http: None,
+    };
+    let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let mut server = Box::pin(wasmkeep_server::serve_with_edge(
+        plain,
+        None,
+        edge,
+        wasmkeep_server::App {
+            front: None,
+            actors: None,
+        },
+        async {
+            let _ = stopped.await;
+        },
+        ServeLimits {
+            max_connections: 1,
+            ..ServeLimits::default()
+        },
+    ));
+    // Poll both listeners before any client arrives.
+    assert!(futures_util::poll!(&mut server).is_pending());
+    let served = tokio::spawn(server);
+    let ask = get(at, &client, "/_wasmkeep/health", "");
+    let reply = tokio::time::timeout(Duration::from_secs(3), ask)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+}
+
 /// A stranger who says nothing does not hold up a stop.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_client_does_not_hold_up_a_stop() {

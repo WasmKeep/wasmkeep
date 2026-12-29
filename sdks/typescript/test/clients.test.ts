@@ -92,7 +92,7 @@ test("kv answers: conflict, refusal, malformed reply, failed call, long key", ()
   host(() => ok(new Uint8Array(3)));
   assert.throws(() => store.get("k"), kvError("refused", "shard answered 200: malformed reply from shard", 200));
   host(() => ok(new Uint8Array()));
-  assert.throws(() => store.put("k", "v"), kvError("refused", undefined, 200));
+  assert.throws(() => store.put("k", "v"), kvError("call", undefined, 200));
   const address = `kv/shard-${kv.shardFor("k", 4)}`;
   host(() => ({ fail: { tag: "timeout" } }));
   assert.throws(() => store.put("k", "v"), kvError("call", `call to ${address} timed out`));
@@ -168,6 +168,43 @@ test("list asks every shard and merges the pages", () => {
   assert.throws(() => store.list("", undefined, 10), kvError("refused", undefined, 409), "not a conflict");
 });
 
+test("legacy KV fetches the unframed value at the advertised version", () => {
+  const data = new Uint8Array((16 << 20) - 16).fill(122);
+  const descriptor = encodeEntry({ value: u64(data.length), version: 7, expiresAt: 1234 });
+  const calls = host((_, r) => ({ status: 206, headers: [], body: r.headers.length ? data : descriptor }));
+  assert.deepEqual(new kv.Client("old", 1).get("k"), { value: data, version: 7, expiresAt: 1234 });
+  assert.deepEqual(calls[1].request.headers, [["x-wasmkeep-kv-expect", "7"]]);
+});
+
+test("delayed replies spend the cache age", () => {
+  let clock = 0;
+  const saved = Date.now;
+  Date.now = () => clock;
+  try {
+    const store = new kv.Client("slow", 1).withReadCache(50);
+    const a = { value: b("A"), version: 1 };
+    const next = { value: b("B"), version: 2 };
+    for (const key of ["get", "absent", "put", "delete"]) {
+      clock = 0;
+      host(() => {
+        clock += 200;
+        if (key === "absent") return status(404);
+        return ok(key === "get" ? encodeEntry(a) : u64(1));
+      });
+      if (key === "put") assert.equal(store.put(key, "A"), 1);
+      else if (key === "delete") assert.equal(store.delete(key), true);
+      else assert.deepEqual(store.get(key), key === "absent" ? undefined : a);
+      clock = 201;
+      const calls = host(() => ok(encodeEntry(next)));
+      assert.deepEqual(store.get(key), next, key);
+      assert.deepEqual(store.get(key), next);
+      assert.equal(calls.length, 1);
+    }
+  } finally {
+    Date.now = saved;
+  }
+});
+
 test("the read cache serves get and follows this client's writes", () => {
   let value = "one";
   let version = 1;
@@ -202,12 +239,13 @@ test("the read cache serves get and follows this client's writes", () => {
   assert.equal(dec(cached.get("flag")), "theirs");
   assert.equal(after.length, 1);
   assert(before > 0);
-  // A ttl write caches its expiry.
+  // The shard started the TTL later than the caller sent the write.
   host(() => ok(u64(10)));
-  const now = Date.now();
-  cached.putWith("session", "s", { ttlMs: 5_000 });
-  const hit = cached.get("session");
-  assert(hit?.expiresAt !== undefined && hit.expiresAt >= now + 5_000 && hit.expiresAt <= Date.now() + 5_000);
+  cached.putWith("flag", "s", { ttlMs: 100 });
+  const live = { value: b("s"), version: 10, expiresAt: Date.now() + 250 };
+  const reads = host(() => ok(encodeEntry(live)));
+  assert.deepEqual(cached.get("flag"), live);
+  assert.equal(reads.length, 1);
 });
 
 test("every write drops the shared cached entry", () => {
@@ -231,10 +269,10 @@ test("every write drops the shared cached entry", () => {
   step(() => plain.delete("k"), "four");
   // A malformed acknowledgement, a refusal and a failed call drop it too.
   answer = () => ok(new Uint8Array());
-  step(() => assert.throws(() => cached.put("k", "x"), kvError("refused", undefined, 200)), "five");
-  step(() => assert.throws(() => plain.delete("k"), kvError("refused", undefined, 200)), "six");
+  step(() => assert.throws(() => cached.put("k", "x"), kvError("call", undefined, 200)), "five");
+  step(() => assert.throws(() => plain.delete("k"), kvError("call", undefined, 200)), "six");
   answer = () => status(500, "boom");
-  step(() => assert.throws(() => plain.put("k", "x"), kvError("refused", undefined, 500)), "seven");
+  step(() => assert.throws(() => plain.put("k", "x"), kvError("call", undefined, 500)), "seven");
   answer = () => ({ fail: { tag: "timeout" } });
   step(() => assert.throws(() => plain.put("k", "x"), kvError("call")), "eight");
   // An over-long key is refused before the cache is looked at.
@@ -263,7 +301,7 @@ test("queue send, sendDelayed and sendBatch", () => {
   assert.deepEqual(calls[2].request.body, new Writer().u64(3).bytes(b("a")).bytes(Uint8Array.of(1)).bytes(b("")).finish());
 
   host(() => ok(encodeCounts([1])));
-  assert.throws(() => jobs.sendBatch(["a", "b"]), queueError("refused", "queue answered 200: malformed reply from queue"));
+  assert.throws(() => jobs.sendBatch(["a", "b"]), queueError("call", "queue answered 200: malformed reply from queue"));
   host(() => status(413, "more than 1000 messages\n"));
   assert.throws(() => jobs.send("x"), queueError("refused", "queue answered 413: more than 1000 messages", 413));
   host(() => ({ fail: { tag: "timeout" } }));

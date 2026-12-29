@@ -102,6 +102,19 @@ pub fn form(first: &[u8]) -> Result<FileForm, SealedError> {
     Ok(FileForm::Sealed { header, number })
 }
 
+/// What a sealed file is sealed under, by its first [`PEEK_LEN`] bytes or more. `None`: it is no
+/// sealed file, or is cut short. It needs no key, so it proves nothing.
+#[must_use]
+pub fn under(first: &[u8]) -> Option<Form> {
+    let rest = first.strip_prefix(MAGIC)?.strip_prefix(&[FILE_FORM])?;
+    let (number, rest) = rest.split_first_chunk()?;
+    let (id, _) = rest.split_first_chunk()?;
+    Some(Form::Sealed {
+        number: u64::from_be_bytes(*number),
+        id: DataKeyId(*id),
+    })
+}
+
 /// Whether an object that begins so is a sealed file, by its first bytes alone.
 #[must_use]
 pub fn is_sealed(first: &[u8]) -> bool {

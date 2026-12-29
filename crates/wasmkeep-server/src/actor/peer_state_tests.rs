@@ -467,3 +467,84 @@ async fn a_parked_hold_wakes_drained_only_with_an_empty_backlog() {
         );
     }
 }
+
+/// A stale alarm hint is cleared on the bucket's word, not the witness's: while
+/// the backlog is not in the bucket, the bucket's state may still name the entry
+/// at that time, and an accepted loss would bring that state back. With the
+/// backlog landed, the entry goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_hint_is_not_cleared_while_the_backlog_is_not_in_the_bucket() {
+    const AT: u64 = 1_000;
+    let f = fixture().await;
+    let (bucket, cluster) = (Arc::clone(&f.bucket), Arc::clone(&f.cluster));
+    let (during, passed, after) = f
+        .mailboxes
+        .submit(&f.address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s, Arc::clone(&bucket)).await;
+                let generation = s.hold_generation().unwrap();
+                // The entry that the state in the bucket names.
+                cluster
+                    .put_new_alarm_entry(&s.address, AT, generation)
+                    .await
+                    .unwrap();
+                bucket.hold_segments(10);
+                // The event that moved the alarm: on the witness alone.
+                write(s).await;
+                let passed = s.clear_stale_hint(Some(AT), Some(None)).await;
+                let settle = tokio::time::Instant::now() + Duration::from_secs(5);
+                assert!(cluster.alarm_deletes_done(settle).await);
+                let during = cluster.alarm_entries_at(&s.address, AT, 10).await.unwrap();
+                bucket.open_gate();
+                let flushed = s
+                    .flush_to_barrier(Some(tokio::time::Instant::now() + Duration::from_secs(10)))
+                    .await;
+                assert_eq!(flushed, Some(Barrier::Flushed));
+                assert!(s.clear_stale_hint(Some(AT), Some(None)).await);
+                let settle = tokio::time::Instant::now() + Duration::from_secs(5);
+                assert!(cluster.alarm_deletes_done(settle).await);
+                let after = cluster.alarm_entries_at(&s.address, AT, 10).await.unwrap();
+                (during, passed, after)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        during.len(),
+        1,
+        "cleared with its replacement on the witness alone"
+    );
+    assert!(passed, "an entry left is no failed fence: the hold is kept");
+    assert!(after.is_empty(), "left once the bucket has the backlog");
+    f.hibernate().await;
+}
+
+/// The sweep of a deleted actor's files takes an actor for not deleted only once
+/// this hold's upload ends the history in the bucket. A fence that the witness
+/// alone has does not: an earlier hold's reset could still land above what the
+/// bucket has, and an accepted loss would leave that as the state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fence_on_the_witness_alone_does_not_end_the_history() {
+    let f = fixture().await;
+    let bucket = Arc::clone(&f.bucket);
+    let (held_back, held, landed) = f
+        .mailboxes
+        .submit(&f.address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s, Arc::clone(&bucket)).await;
+                bucket.hold_segments(10);
+                write(s).await;
+                let by = |ms| tokio::time::Instant::now() + Duration::from_millis(ms);
+                let held_back = s.ends_the_history(by(200)).await;
+                let held = s.held.as_ref().is_some_and(Held::is_valid);
+                bucket.open_gate();
+                (held_back, held, s.ends_the_history(by(10_000)).await)
+            })
+        })
+        .await
+        .unwrap();
+    assert!(!held_back, "sure of it with the fence on the witness alone");
+    assert!(held, "the hold is kept: the next sweep asks again");
+    assert!(landed, "sure once the bucket has the backlog");
+    f.hibernate().await;
+}

@@ -60,6 +60,40 @@ def u64(v):
 
 
 class KvClient(unittest.TestCase):
+    def test_legacy_kv(self):
+        data = b"z" * ((16 << 20) - 16)
+        descriptor = encode_entry(Entry(u64(len(data)), 7, 1234))
+        calls = host(lambda a, r: Response(206, data if r.headers else descriptor))
+        self.assertEqual(kv.Client("old", 1).get("k"), Entry(data, 7, 1234))
+        self.assertEqual(calls[1][3], [("x-wasmkeep-kv-expect", "7")])
+
+    def test_delayed_replies_spend_the_cache_age(self):
+        saved = kv._now_ms
+        self.addCleanup(setattr, kv, "_now_ms", saved)
+        kv._now_ms = lambda: clock
+        client = kv.Client("slow", 1).with_read_cache(50)
+        for key in ("get", "absent", "put", "delete"):
+            def delay(address, request):
+                nonlocal clock
+                clock += 200
+                if key == "absent":
+                    return status(404)
+                return ok(encode_entry(Entry(b"A", 1)) if key == "get" else u64(1))
+
+            clock = 0
+            host(delay)
+            if key == "put":
+                self.assertEqual(client.put(key, "A"), 1)
+            elif key == "delete":
+                self.assertTrue(client.delete(key))
+            else:
+                self.assertEqual(client.get(key), None if key == "absent" else Entry(b"A", 1))
+            clock = 201
+            calls = host(lambda a, r: ok(encode_entry(Entry(b"B", 2))))
+            for _ in range(2):
+                self.assertEqual(client.get(key), Entry(b"B", 2), key)
+            self.assertEqual(len(calls), 1)
+
     def assertKvError(self, f, kind, message=None, status=None):
         with self.assertRaises(kv.KvError) as cm:
             f()
@@ -114,9 +148,9 @@ class KvClient(unittest.TestCase):
         host(lambda a, r: ok(bytes(3)))
         self.assertKvError(lambda: store.get("k"), "refused", "shard answered 200: malformed reply from shard", 200)
         host(lambda a, r: ok(b""))
-        self.assertKvError(lambda: store.put("k", "v"), "refused", status=200)
+        self.assertKvError(lambda: store.put("k", "v"), "call", status=200)
         host(lambda a, r: ok(b""))
-        self.assertKvError(lambda: store.delete("k"), "refused", status=200)
+        self.assertKvError(lambda: store.delete("k"), "call", status=200)
 
         address = f"kv/shard-{kv.shard_for('k', 4)}"
         host(raises(fail("timeout")))
@@ -232,13 +266,13 @@ class KvClient(unittest.TestCase):
         after = host(lambda a, r: ok(encode_entry(Entry(b"applied", 10))))
         self.assertEqual(value(cached.get("flag")), b"applied")
         self.assertEqual(len(after), 1)
-        # A ttl write caches its expiry.
+        # A TTL write needs the expiry from the shard.
         host(lambda a, r: ok(u64(11)))
-        now = int(time.time() * 1000)
-        cached.put_with("session", "s", ttl_ms=5_000)
-        hit = cached.get("session")
-        self.assertIsNotNone(hit.expires_at)
-        self.assertTrue(now + 5_000 <= hit.expires_at <= int(time.time() * 1000) + 5_000)
+        cached.put_with("flag", "s", ttl_ms=100)
+        live = Entry(b"s", 11, int(time.time() * 1000) + 250)
+        reads = host(lambda a, r: ok(encode_entry(live)))
+        self.assertEqual(cached.get("flag"), live)
+        self.assertEqual(len(reads), 1)
 
     def test_every_write_drops_the_shared_cached_entry(self):
         state = {"value": b"one", "reply": lambda: ok(u64(1))}
@@ -268,10 +302,10 @@ class KvClient(unittest.TestCase):
         step(lambda: plain.delete("k"), b"four")
         # A malformed acknowledgement, a refusal and a failed call drop it too.
         state["reply"] = lambda: ok(b"")
-        step(lambda: self.assertKvError(lambda: cached.put("k", "x"), "refused", status=200), b"five")
-        step(lambda: self.assertKvError(lambda: plain.delete("k"), "refused", status=200), b"six")
+        step(lambda: self.assertKvError(lambda: cached.put("k", "x"), "call", status=200), b"five")
+        step(lambda: self.assertKvError(lambda: plain.delete("k"), "call", status=200), b"six")
         state["reply"] = lambda: status(500, "boom")
-        step(lambda: self.assertKvError(lambda: plain.put("k", "x"), "refused", status=500), b"seven")
+        step(lambda: self.assertKvError(lambda: plain.put("k", "x"), "call", status=500), b"seven")
 
         def failed():
             raise fail("timeout")
@@ -318,7 +352,7 @@ class QueueClient(unittest.TestCase):
 
         host(lambda a, r: ok(encode_counts([1])))
         self.assertQueueError(
-            lambda: jobs.send_batch(["a", "b"]), "refused", "queue answered 200: malformed reply from queue"
+            lambda: jobs.send_batch(["a", "b"]), "call", "queue answered 200: malformed reply from queue"
         )
         host(lambda a, r: status(413, "more than 1000 messages\n"))
         self.assertQueueError(lambda: jobs.send("x"), "refused", "queue answered 413: more than 1000 messages", 413)
@@ -350,7 +384,7 @@ class QueueClient(unittest.TestCase):
         with self.assertRaises(ValueError):
             inbox.lease(2**32, 1)
         host(lambda a, r: ok(encode_counts([])))
-        self.assertFalse(inbox.ack(leased[0]), "no flag back")
+        self.assertQueueError(lambda: inbox.ack(leased[0]), "call", status=200)  # missing flag
 
     def test_stats_and_dead_letters(self):
         dead = [DeadLetter(Message(2, 3, 5, b"fail"), 9, "attempts exhausted")]

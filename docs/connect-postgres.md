@@ -86,7 +86,8 @@ libpq's `target_session_attrs=read-write`: each new session is judged at
 its handshake, from the `in_hot_standby` and
 `default_transaction_read_only` that PostgreSQL 14 and later report as it
 starts, or else from one query (`pg_is_in_recovery()` and
-`transaction_read_only`). A standby, or a primary with
+`transaction_read_only`). An invalid role flag fails the handshake.
+A standby, or a primary with
 `default_transaction_read_only = on`, is closed and the next host tried.
 The host last seen taking writes is tried first. With no host taking
 writes, the call answers `unavailable` and nothing of it was sent; the
@@ -106,7 +107,9 @@ After a failover, without a restart:
   write refused with SQLSTATE 25006, `read only sql transaction`, or the
   status the server reports after a reload) is closed, with every other
   idle connection to that host, and the binding's writes go to the host
-  that takes them. The call that met the 25006 gets that error: the
+  that takes them. This also applies when a batch fails and the node
+  discards its session. The next query skips other idle sessions on the
+  demoted host. The call that met the 25006 gets that error: the
   server refused the write, so nothing of it was done. Retry it.
 
 A binding of one host keeps any server that answers
@@ -286,7 +289,11 @@ and holds each answer against Rust's: values, error kinds and texts.
   answers `unknown-outcome` (a `batch` cut so before its `COMMIT` was
   sent is rolled back). A `timeout-ms` of 0 or
   a deadline already past answers `timeout` without sending anything (the
-  SDKs still count it an unknown outcome: they cannot tell it apart). SQL
+  SDKs still count it an unknown outcome: they cannot tell it apart).
+  If time runs out during checkout, the node returns `unavailable`
+  without sending the statement. Once a statement or batch has a
+  confirmed answer, a stalled `DISCARD ALL` closes the connection
+  and the caller keeps the answer, including a confirmed commit. SQL
   with a NUL byte is refused before anything is sent.
 - The 4 MiB of request counts each parameter as at least 8 bytes (16 for
   one without text or bytes) plus its text or bytes, so a request under
@@ -339,8 +346,11 @@ What the node holds to, whatever the code does:
   event holds one: run the statement in the transaction); on another
   binding they run.
 - **A time limit**: 5 s from `begin` by default, `transaction-timeout-ms`
-  on the binding (1 to 10,000), and never past the event's deadline. The
-  node's own timer then rolls it back and gives the connection back,
+  on the binding (1 to 10,000), and never past the event's deadline.
+  Waiting for a connection and its handshake counts against that time.
+  If it runs out during acquisition, `begin` returns `unavailable`
+  without sending `BEGIN`. For an open transaction the node's timer
+  rolls it back and gives the connection back,
   whatever the event is doing (waiting on another actor, outbound HTTP, or
   running code), and every later call on it answers `timeout`. A statement
   still running then is cancelled; the `ROLLBACK` itself is given a second
@@ -493,10 +503,11 @@ ON CONFLICT (key) DO NOTHING
   ON CONFLICT (customer) DO UPDATE SET orders = customers.orders + 1
   ```
 
-  `exec` answers 1 when the order is new and 0 when the key was seen; a
-  retry, a resend or an event run twice answers 0 and changes nothing.
-  `examples/pg` does exactly this, retries once inside the event after an
-  unknown outcome, and answers a `503` with `Retry-After` when the outcome
+  `exec` answers 1 when the order is new and 0 when the key was seen.
+  On zero, read the saved customer and item by key. Confirm a retry only
+  if both match. Return `409` for a different order. `examples/pg` checks
+  both in the same batch, retries once inside the event after an unknown
+  outcome, and answers a `503` with `Retry-After` when the outcome
   stays unknown, so the client resends with the same key.
 - **Keep keys** at least as long as the oldest backup you may restore.
 - **Where the database must decide** (a write that must not happen after

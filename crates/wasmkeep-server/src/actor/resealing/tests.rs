@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)] // test code
 
 use super::*;
+use crate::replica::tests::PutFaults;
 use object_store::ObjectStoreExt as _;
 use wasmkeep_cluster::replication::{Segment, segment_key, snapshot_key};
 
@@ -95,7 +96,7 @@ struct App {
     cluster: Arc<Cluster>,
     goal: Goal,
     x: ActorAddress,
-    slow: Arc<object_store::throttle::ThrottledStore<object_store::memory::InMemory>>,
+    bucket: Arc<PutFaults>,
 }
 
 impl App {
@@ -114,11 +115,8 @@ impl App {
         use crate::secrets::SecretsKey;
         use crate::state_keys::{Current, StateKeys, Use};
         let key = SecretsKey::generate().unwrap();
-        let slow = Arc::new(object_store::throttle::ThrottledStore::new(
-            object_store::memory::InMemory::new(),
-            object_store::throttle::ThrottleConfig::default(),
-        ));
-        let store: Arc<dyn object_store::ObjectStore> = Arc::clone(&slow) as _;
+        let bucket = PutFaults::new();
+        let store: Arc<dyn object_store::ObjectStore> = bucket.clone();
         let mut config = ClusterConfig::over_one_client("b", "http://b-seals", Arc::clone(&store));
         config.idle_compaction = idle_compaction;
         config.history_retention = window;
@@ -182,7 +180,7 @@ impl App {
             cluster,
             goal,
             x,
-            slow,
+            bucket,
         };
         app.rests().await;
         app
@@ -567,13 +565,8 @@ async fn a_large_snapshot_gives_way() {
     app.grows().await;
     let version = app.version().await;
     let before = app.history().await;
-    let slow = |ms| {
-        let wait = Duration::from_millis(ms);
-        app.slow
-            .config_mut(|config| config.wait_put_per_call = wait);
-    };
     let flights = &app.cluster.periodic_flights;
-    let open = flights.hold_before_request_for_tests();
+    let request = app.bucket.stall_snapshot();
     let goal = app.goal;
     let take = Take::Listed {
         version,
@@ -592,11 +585,12 @@ async fn a_large_snapshot_gives_way() {
         started.elapsed()
     };
     assert!(flights.is_long(&app.x));
-    // Encoded by then, and its request on its way for longer than anything here waits.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    slow(1_500);
-    open.send_replace(true);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Encoding has finished and the bucket has the request. Only
+    // cancellation can end this PUT.
+    tokio::time::timeout(Duration::from_secs(30), request)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(flights.is_long(&app.x));
     let job = app
         .service
@@ -610,7 +604,6 @@ async fn a_large_snapshot_gives_way() {
     let took = started.elapsed();
     assert!(took < Duration::from_millis(700), "{took:?}");
     assert!(!flights.uploading(&app.x));
-    slow(0);
     app.rests().await;
     let after = app.history().await;
     assert_eq!(after.len(), before.len() + 1, "the write alone: {after:?}");

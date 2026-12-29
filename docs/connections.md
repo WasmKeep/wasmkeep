@@ -201,9 +201,11 @@ For the other connectors the guest receives the `unavailable` variant of `connec
 Its definition in the connector interface is that no byte of the call can
 have reached the server, so it is safe to retry. The SDKs expose it as a
 retryable error (Rust `Error::is_safe_to_retry()`, TypeScript
-`err.safeToRetry`). A call that passes its deadline after it was sent
-answers `timeout` instead: that is a different case, which may have run,
-and is retried only if the write is keyed ([the failure
+`err.safeToRetry`). The node checks the deadline again after checkout.
+If it has passed, the call returns `unavailable` without sending work.
+A sent call that times out waiting for its answer generally returns
+`timeout` (a lost SQL commit answer gives `unknown-outcome`). In either
+case the write may have run. Retry only a keyed write ([the failure
 model](connect-postgres.md#the-failure-model)).
 
 **When a server is down.** Each binding has a circuit breaker on each

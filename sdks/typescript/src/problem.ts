@@ -229,7 +229,7 @@ export function textFault(text: string): string | undefined {
 function preview(body: Uint8Array): string | undefined {
   if (body.length > 64 * 1024) return undefined;
   try {
-    const t = new TextDecoder("utf-8", { fatal: true }).decode(body);
+    const t = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
     return t.length > 512 ? t.slice(0, 512) : t;
   } catch {
     return undefined;

@@ -210,6 +210,14 @@ static bool page(const char *target, wk_serve_decision *d) {
   if (limit.ptr && !whole(limit, &rows)) return false;
   d->limit = rows < 1 ? 1 : rows > PAGE ? PAGE : (uint32_t)rows;
   d->has_after = e.ptr || n.ptr;
+  /* A browser client before 0.26 could come to hold `n = -1`, after a reset in a room with no
+   * message. It is before every position: the join has none, and the history is asked from
+   * 0.0, which the room answers with a reset that puts the page right. */
+  if (n.ptr && n.len == 2 && !memcmp(n.ptr, "-1", 2) && whole(e, &d->after.e)) {
+    d->has_after = d->op != WK_SERVE_JOIN;
+    d->after = (wk_room_position){0, 0};
+    return true;
+  }
   return !d->has_after || (whole(e, &d->after.e) && whole(n, &d->after.n));
 }
 

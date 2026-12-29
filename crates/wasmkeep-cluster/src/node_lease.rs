@@ -498,7 +498,7 @@ pub enum ReadEvent {
         /// Why the read precedes the held state.
         reason: BehindReason,
     },
-    /// Every read of one judgement was behind: nothing judged.
+    /// Every read was behind and at least one was older or superseded.
     Exhausted {
         /// The node.
         node: String,
@@ -881,8 +881,9 @@ fn refused_against(
 /// record free), shared by every [`Owners`] of the process ([ADR 0020],
 /// amendment on lease reads). It moves forward by [`older_than`]. A read
 /// made to judge a record free that returns a body older than the one held
-/// here is a stale read (the bucket or a cache in front of it serving an
-/// earlier version): it is read again, never trusted.
+/// here is read again, never trusted. A live body can arrive after a
+/// parallel read of the same instance's fence with the same date. This
+/// affects reporting only: it does not establish a stale bucket read.
 ///
 /// The newest held is never kept for ever on its date alone: once older
 /// bodies have been read continuously for the unpin window (ttl plus grace,
@@ -1158,15 +1159,28 @@ impl NewestReads {
         wall_ms: Option<u64>,
         config: &LeaseConfig,
     ) -> bool {
+        self.behind_reason(node, body, now_ms, wall_ms, config)
+            .is_some()
+    }
+
+    /// The reason is only for reporting. Either reason requires the same retry.
+    fn behind_reason(
+        &self,
+        node: &str,
+        body: &NodeLeaseObject,
+        now_ms: u64,
+        wall_ms: Option<u64>,
+        config: &LeaseConfig,
+    ) -> Option<BehindReason> {
         if self.fault == ReadFault::Off {
-            return false;
+            return None;
         }
         let unpin_ms = config.ttl_ms().saturating_add(config.grace_ms());
         let window_ms = self.window_ms(config);
         let mut newest = self.lock();
         let Some(held) = newest.get_mut(node) else {
             newest.insert(node.to_owned(), Newest::new(body));
-            return false;
+            return None;
         };
         // Any body read, older ones too, ends a run of absent answers.
         if self.fault != ReadFault::GoneIgnoresOlder {
@@ -1195,7 +1209,7 @@ impl NewestReads {
                 read_ms,
                 reason: BehindReason::OlderOrSuperseded,
             });
-            return true;
+            return Some(BehindReason::OlderOrSuperseded);
         }
         let strict = self.strict();
         if !refused_against(body, &held.body, window_ms, strict && held.unpinned) {
@@ -1204,7 +1218,7 @@ impl NewestReads {
                 held.replace(body, false, current(body, wall_ms, config));
             }
             held.confirm();
-            return false;
+            return None;
         }
         if self.keepable(body, wall_ms, config) {
             held.read_older(body, window_ms, strict);
@@ -1328,7 +1342,7 @@ impl NewestReads {
             self.report(event);
         }
         if !still_behind {
-            return false;
+            return None;
         }
         self.behind
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1338,7 +1352,7 @@ impl NewestReads {
             read_ms,
             reason,
         });
-        true
+        Some(reason)
     }
 
     /// Notes that a read made to judge a record found node `node`'s lease
@@ -1431,7 +1445,7 @@ impl NewestReads {
         self.lock().is_empty()
     }
 
-    /// Reports that every read of one judgement of node `node` was behind.
+    /// Reports a judgement exhausted by more than fence crossings alone.
     fn exhausted(&self, node: &str) {
         self.report(ReadEvent::Exhausted {
             node: node.to_owned(),
@@ -1443,8 +1457,8 @@ impl NewestReads {
         self.lock().get(node).map(|n| n.body.clone())
     }
 
-    /// How many reads were found older than the newest held, since the
-    /// start.
+    /// All reads refused since the start, including fence crossings.
+    /// Used by simulations to count retries regardless of cause.
     pub fn behind_count(&self) -> u64 {
         self.behind.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -2954,11 +2968,11 @@ pub struct Owners<B, C> {
     /// The app has enabled the recorded-head format (ADR 0035, section 5):
     /// acquisitions and releases write version 2.
     recorded_head: std::sync::atomic::AtomicBool,
-    /// The gate of `wasmkeep-owner 3` is open for the app (ADR 0046):
-    /// a record that carries a witness or a tail may be written.
-    witness_format: std::sync::atomic::AtomicBool,
-    /// When (this process's clock, ms) the gate was last read open.
-    witness_format_at: std::sync::atomic::AtomicU64,
+    /// Whether the gate of `wasmkeep-owner 3` was read open for the app (ADR
+    /// 0046: a record that carries a witness or a tail may be written), and
+    /// when (this process's steady clock, ms) the read that said so was
+    /// asked. One value: the word is never read with another read's time.
+    witness_format: std::sync::Mutex<(bool, u64)>,
     /// A simulation's deliberate fault.
     #[cfg(madsim)]
     fault: OwnersFault,
@@ -2994,8 +3008,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             config,
             unresolved_wait_ms: UNRESOLVED_WAIT_MS,
             recorded_head: std::sync::atomic::AtomicBool::new(false),
-            witness_format: std::sync::atomic::AtomicBool::new(false),
-            witness_format_at: std::sync::atomic::AtomicU64::new(0),
+            witness_format: std::sync::Mutex::new((false, 0)),
             reads: std::sync::Arc::default(),
             own: std::sync::Mutex::default(),
             report: None,
@@ -3044,6 +3057,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     async fn read_lease(&self, node: &str) -> LeaseRead {
         let key = format!("{}{node}", self.nodes_prefix);
         let mut last = None;
+        let mut saw_stale = false;
         for _ in 0..BEHIND_READS {
             let Ok(read) = self.bucket.get(&key).await else {
                 return LeaseRead::Unknown;
@@ -3053,22 +3067,24 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 return LeaseRead::Read(None);
             };
             let obj = NodeLeaseObject::decode(&body);
-            match &obj {
-                Some(o)
-                    if self.reads.behind_at(
-                        node,
-                        o,
-                        self.reads.monotonic_ms(),
-                        Some(self.clock.now_ms()),
-                        &self.config,
-                    ) =>
-                {
-                    last = obj;
-                }
-                _ => return LeaseRead::Read(obj),
-            }
+            let reason = obj.as_ref().and_then(|o| {
+                self.reads.behind_reason(
+                    node,
+                    o,
+                    self.reads.monotonic_ms(),
+                    Some(self.clock.now_ms()),
+                    &self.config,
+                )
+            });
+            let Some(reason) = reason else {
+                return LeaseRead::Read(obj);
+            };
+            saw_stale |= reason == BehindReason::OlderOrSuperseded;
+            last = obj;
         }
-        self.reads.exhausted(node);
+        if saw_stale {
+            self.reads.exhausted(node);
+        }
         if self.reads.fault() == ReadFault::ExhaustedJudged {
             return LeaseRead::Read(last);
         }
@@ -3145,11 +3161,33 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// stays pending: neither is written in an older version. A read open
     /// stands for [`WITNESS_FORMAT_TTL_MS`]; then the gate reads closed
     /// until it is read again, so an "open" never goes stale unbounded.
+    ///
+    /// For a word known as of now. The answer to a read that took time
+    /// goes through [`Self::witness_format_read`].
     pub fn set_witness_format(&self, open: bool) {
-        self.witness_format_at
-            .store(self.clock.steady_ms(), std::sync::atomic::Ordering::SeqCst);
-        self.witness_format
-            .store(open, std::sync::atomic::Ordering::SeqCst);
+        self.witness_format_read(open, self.clock.steady_ms());
+    }
+
+    /// [`Self::set_witness_format`] for an answer to a read of the gate asked
+    /// at `asked_ms` (this process's steady clock, read before the read was
+    /// sent). Whether the answer was kept.
+    ///
+    /// The answer stands from its question: what it says was true no later
+    /// than that, so the time of [`WITNESS_FORMAT_TTL_MS`] counts from
+    /// there, not from the answer's arrival. And reads are not made one at
+    /// a time: an answer to a question older than the one whose answer is
+    /// kept is dropped, or an "open" from before a node withdrew its word
+    /// would replace the "closed" read after it.
+    pub fn witness_format_read(&self, open: bool, asked_ms: u64) -> bool {
+        let mut kept = self
+            .witness_format
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if asked_ms < kept.1 {
+            return false;
+        }
+        *kept = (open, asked_ms);
+        true
     }
 
     /// Whether a hold of this process may write its record a second time
@@ -3166,12 +3204,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// Whether a record carrying a witness or a tail may be written: the
     /// gate was read open within [`WITNESS_FORMAT_TTL_MS`].
     pub fn witness_format(&self) -> bool {
-        let open = self
+        let (open, at) = *self
             .witness_format
-            .load(std::sync::atomic::Ordering::SeqCst);
-        let at = self
-            .witness_format_at
-            .load(std::sync::atomic::Ordering::SeqCst);
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fresh = self.clock.steady_ms().saturating_sub(at) < WITNESS_FORMAT_TTL_MS;
         #[cfg(madsim)]
         let fresh = fresh || self.fault == OwnersFault::FormatNeverStale;

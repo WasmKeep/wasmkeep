@@ -29,7 +29,7 @@ built() {
 # The index's platform digests and the directory's, sorted, compared.
 same() {
   local have want
-  have=$(jq -r '.manifests[]?.digest' "$1" | sort)
+  have=$(jq -er '.manifests[].digest' "$1" | sort) || return 1
   want=$(built "$2" | sort)
   [ -n "$want" ] && [ "$have" = "$want" ]
 }
@@ -46,8 +46,8 @@ image=$1 tag=$2 digests=$3 identity=$4
   echo "::error::expected two platform digests"; ls "$digests"; exit 1; }
 
 existing=$(mktemp)
-trap 'rm -f "$existing"' EXIT
-if [ "$tag" != dev ] && docker buildx imagetools inspect "$image:$tag" --raw > "$existing" 2>/dev/null; then
+trap 'rm -f "$existing" "$existing.err"' EXIT
+if [ "$tag" != dev ] && docker buildx imagetools inspect "$image:$tag" --raw > "$existing" 2>"$existing.err"; then
   if ! same "$existing" "$digests"; then
     echo "::error::$image:$tag exists already, with other images: a published version's image is not replaced (delete the tag by hand if it never was released)"
     echo "the tag holds:"; jq -r '.manifests[]?.digest' "$existing"
@@ -56,11 +56,22 @@ if [ "$tag" != dev ] && docker buildx imagetools inspect "$image:$tag" --raw > "
   fi
   echo "::notice::$image:$tag exists already with this run's images: resuming at its signature"
 else
+  # Only Buildx's missing-manifest response for this exact reference permits creation.
+  if [ "$tag" != dev ] && { [ -s "$existing" ] || [ "$(cat "$existing.err")" != "ERROR: $image:$tag: not found" ]; }; then
+    cat "$existing.err" >&2
+    echo "::error::could not establish that $image:$tag is absent" >&2
+    exit 1
+  fi
   mapfile -t sources < <(built "$digests" | sed "s|^|$image@|")
   docker buildx imagetools create -t "$image:$tag" "${sources[@]}"
 fi
 digest=$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest}}' | jq -r .digest)
-docker buildx imagetools inspect "$image@$digest"
+[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid index digest"; exit 1; }
+docker buildx imagetools inspect "$image@$digest" --raw > "$existing"
+same "$existing" "$digests" || {
+  echo "::error::$image@$digest does not hold this run's images"
+  exit 1
+}
 verify() {
   cosign verify "$image@$digest" --certificate-identity "$identity" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null

@@ -23,10 +23,12 @@ trap 'rm -rf "$out"' EXIT
 wit-bindgen d "$WIT" --world actor --out-dir "$out/gen" >/dev/null
 build() {
   "$LDC" -mtriple=wasm32-unknown-wasi -betterC -O2 -I"$out/gen" -I.. -od="$out/$1" -oq -c \
-    "$1.d" ../wasmkeep.d $(find "$out/gen/wit" -name '*.d')
+    "$1.d" ../wasmkeep.d "${@:2}" $(find "$out/gen/wit" -name '*.d')
   "$CC" --target=wasm32-wasi --sysroot="$SYSROOT" -mexec-model=reactor -nostartfiles \
     -Wl,--no-entry -Wl,--export-dynamic "$out/$1"/*.o -o "$out/$1.wasm"
 }
+build cache_test ../wasmkeep_clients.d ../wasmkeep_wire.d
+node ../../test/delayed-kv.mjs "$out/cache_test.wasm"
 build body_test
 node ../../test/fake-http.mjs "$out/body_test.wasm"
 build params_test

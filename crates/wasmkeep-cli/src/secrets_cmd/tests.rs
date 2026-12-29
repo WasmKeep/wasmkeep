@@ -74,8 +74,9 @@ mod finish {
 
     const LATER: u64 = 60_000;
 
+    /// How far past the bucket's clock: beyond the grace.
     fn now() -> u64 {
-        super::super::now_ms() + LATER
+        LATER
     }
 
     /// `--all`: an app sealed with another key is refused, the others

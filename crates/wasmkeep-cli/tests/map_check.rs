@@ -17,6 +17,15 @@ use object_store::ObjectStoreExt as _;
 #[path = "../src/backup/tests/s3.rs"]
 mod s3;
 use s3::S3;
+use wasmkeep_server::asks::{Ask, Call, Carried};
+
+const ASKS: &str = "prod/control/asks/";
+
+fn repair_of(body: &[u8], name: &str) -> bool {
+    matches!(Ask::decode(body).and_then(|ask| ask.call),
+        Some(Carried::Plain(Call::Map { map, op, .. })) if map == name && op == "repair")
+}
+
 #[path = "support/sealed_app.rs"]
 mod sealed_app;
 use sealed_app::{seal_app, secrets_key};
@@ -335,9 +344,7 @@ async fn a_map_with_a_part_put_back_is_not_clean() {
         }
         assert!(begun.elapsed().as_secs() < 200, "{out}{err}");
     }
-    shop.live.let_go();
-    std::thread::sleep(Duration::from_millis(500));
-    shop.live.hold_puts(None);
+    shop.live.release_puts();
     let begun = Instant::now();
     loop {
         let (_, out, err) = shop.check(&[]);
@@ -451,7 +458,21 @@ async fn a_repair_holds_the_maps_and_opens_those_that_are_clean() {
     }
     let left = shop.live.keys().await;
     let of_it = |k: &&String| k.contains("control/asks/") || k.contains("control/map-repair/");
-    assert_eq!(left.iter().find(of_it), None);
+    let note = "prod/control/map-repair/acme/shop";
+    assert_eq!(left.iter().filter(of_it).collect::<Vec<_>>(), [note]);
+    let body = shop
+        .live
+        .store
+        .get(&note.into())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"run": null, "by": "", "maps": []})
+    );
     // Each version that opened a map says which.
     let lifted = left.iter().filter(|k| k.ends_with("/lifted-holds"));
     assert_eq!(lifted.count(), 2, "by hand, and in the last run: {left:?}");
@@ -586,10 +607,14 @@ async fn a_map_that_is_not_clean_once_open_is_held_again() {
     let node = shop.two_maps();
     let moment = split_users(&shop, &node, 2);
     shop.keeper_back("users", true);
+    // Deploy 1 set up the map, 2 holds it and 3 lifts the hold. Block the
+    // first check in the open even if the lift finishes before we see its log.
+    shop.live.hold_matching(ASKS, |body| {
+        matches!(Ask::decode(body), Some(Ask { deploy: 3,
+            call: Some(Carried::Plain(Call::Map { op, .. })), .. }) if op == "check")
+    });
     let (mut run, log) = shop.repairs("repair.log", &["--map", "kv/users"]);
     says(&log, "Lifting the hold of kv/users");
-    // The check after the lift waits in the bucket's door meanwhile.
-    shop.live.hold_puts(Some("prod/control/asks/"));
     says(&log, "hold kv: lifted from users\n  deploy");
     let restore = ["actor", "restore", "directory/shard:users", "--app"];
     let how = ["--accept-lost-writes", "--accept-old-rows", "--no-wait"];
@@ -599,9 +624,7 @@ async fn a_map_that_is_not_clean_once_open_is_held_again() {
         assert!(begun.elapsed().as_secs() < 60, "it does not check");
         std::thread::sleep(Duration::from_millis(5));
     }
-    shop.live.let_go();
-    std::thread::sleep(Duration::from_millis(500));
-    shop.live.hold_puts(None);
+    shop.live.release_puts();
     let code = run.wait().unwrap().code();
     let out = std::fs::read_to_string(&log).unwrap();
     println!("{out}");
@@ -689,9 +712,7 @@ async fn a_repair_waits_until_a_silent_node_is_fenced() {
     std::thread::sleep(Duration::from_secs(10));
     let out = says(&log, fence);
     assert!(!out.contains("Every node runs with the hold"), "{out}");
-    shop.live.let_go();
-    std::thread::sleep(Duration::from_millis(500));
-    shop.live.hold_puts(None);
+    shop.live.release_puts();
     says(&log, "Every node runs with the hold");
     let lease = shop.live.store.get(&"prod/nodes/b".into()).await.unwrap();
     let lease = String::from_utf8(lease.bytes().await.unwrap().to_vec()).unwrap();
@@ -713,7 +734,9 @@ async fn a_repair_that_is_interrupted_says_what_is_held() {
     for map in ["orders", "users"] {
         shop.keeper_back(map, true);
     }
-    // Between the hold and the repair.
+    // Between the hold and the repair. Even a late interrupt must precede the first call.
+    shop.live
+        .hold_matching(ASKS, |body| repair_of(body, "orders"));
     let (mut run, log) = shop.repairs("first.log", &[]);
     says(&log, "Every node runs with the hold");
     assert_eq!(interrupt(&mut run), Some(1));
@@ -730,17 +753,15 @@ async fn a_repair_that_is_interrupted_says_what_is_held() {
 
     // Between the repair and the lift: the request for the second map waits in the
     // bucket's door.
+    shop.live
+        .hold_matching(ASKS, |body| repair_of(body, "users"));
     let (mut run, log) = shop.repairs("second.log", &[]);
     says(&log, "Every node runs with the hold");
-    shop.live.hold_puts(Some("prod/control/asks/"));
+    says(&log, "Repairing kv/users");
     let begun = Instant::now();
-    while !std::fs::read_to_string(&log)
-        .unwrap()
-        .contains("Repairing kv/users")
-    {
-        shop.live.let_go();
-        assert!(begun.elapsed().as_secs() < 120, "orders is not repaired");
-        std::thread::sleep(Duration::from_millis(20));
+    while shop.live.held() == 0 {
+        assert!(begun.elapsed().as_secs() < 60, "it does not ask for users");
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(interrupt(&mut run), Some(1));
     shop.live.hold_puts(None);
@@ -770,10 +791,11 @@ async fn a_node_that_starts_in_the_middle_of_a_repair_is_asked_first() {
     for map in ["orders", "users"] {
         shop.keeper_back(map, true);
     }
+    shop.live
+        .hold_matching(ASKS, |body| repair_of(body, "orders"));
     let (mut run, log) = shop.repairs("repair.log", &[]);
     says(&log, "Every node runs with the hold");
     // The request for the first map waits in the bucket's door until the node is there.
-    shop.live.hold_puts(Some("prod/control/asks/"));
     says(&log, "Repairing kv/orders");
     let begun = Instant::now();
     while shop.live.held() == 0 {
@@ -786,9 +808,7 @@ async fn a_node_that_starts_in_the_middle_of_a_repair_is_asked_first() {
     while !shop.good(&["cluster", "status"]).lines().any(live) {
         assert!(begun.elapsed().as_secs() < 60, "the new node is not live");
     }
-    shop.live.let_go();
-    std::thread::sleep(Duration::from_millis(500));
-    shop.live.hold_puts(None);
+    shop.live.release_puts();
     assert_eq!(run.wait().unwrap().code(), Some(0));
     let out = says(&log, "\nkv/users: clean, open");
     println!("{out}");

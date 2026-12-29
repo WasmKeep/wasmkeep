@@ -551,7 +551,7 @@ pub(super) async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     }
 }
 
-pub(super) fn binding(pool: u32, classes: &[&str]) -> Connection {
+pub(in crate::connect) fn binding(pool: u32, classes: &[&str]) -> Connection {
     Connection {
         kind: "postgres".into(),
         pool,

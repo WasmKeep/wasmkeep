@@ -148,15 +148,193 @@ async fn deep_refuses_a_bad_last_tag_past_the_first_part() {
     );
 }
 
+/// A run that lacks a data key, as versions before made one.
 #[tokio::test]
 async fn deep_names_a_missing_file_key() {
-    let app = begun().await;
-    let key = DataKey::new(7, DataKeyId::new([7; 16]), &[7; 32]);
-    let bytes = seal_file(&key, &name("seven"), "image/png", b"").unwrap();
-    let id = file_run(&app, "seven", &bytes).await;
+    let (app, _) = under_the_first_key().await;
+    let id = app.create(&[&app.file]).await.unwrap();
+    rewrite(&app, &id, |record, entries| {
+        without_key(record, 0);
+        entries.iter_mut().for_each(as_before);
+    })
+    .await;
     let error = deep(&app, &id).await.unwrap_err();
     let why = format!("{error:#}");
-    assert!(why.contains("seven") && why.contains("7"), "{why}");
+    assert!(why.contains("seven") && why.contains("0"), "{why}");
+}
+
+/// The file `seven` is under data key 0, and all of the history under data key 1.
+async fn under_the_first_key() -> (App, StateKeys) {
+    let app = begun().await;
+    let bytes = seal_file(&first_key(&app).await, &name("seven"), "image/png", b"").unwrap();
+    let kind = "application/octet-stream";
+    put_file(&app.f.source, &fresh_epoch(), FRONT, "seven", &bytes, kind).await;
+    let keys = StateKeys::new(app.f.source.clone(), "", "acme", "shop");
+    let own = std::slice::from_ref(&app.key);
+    keys.rotate(own, 0).await.unwrap();
+    sealed::reseal_all(&app.f.source, &app.key, 1, |_| true).await;
+    (app, keys)
+}
+
+/// Changes the app record and the file entries of a run, which is then whole again.
+async fn rewrite(app: &App, id: &str, change: impl FnOnce(&mut Value, &mut Vec<Value>)) {
+    let dest = &app.f.dest;
+    let run = load(dest, "", id).await.unwrap();
+    let (mut record, mut complete) = (run.apps[0].clone(), run.complete.clone());
+    let mut entries = files::entries(dest, "", &record).await.unwrap();
+    change(&mut record, &mut entries);
+    let at = text(&record["files"][0], "key").unwrap().to_owned();
+    let hash = json_put(dest, &at, &json!(entries), true).await.unwrap();
+    record["files"][0]["sha256"] = json!(hash);
+    let at = text(&complete["apps"][0], "key").unwrap().to_owned();
+    let hash = json_put(dest, &at, &record, true).await.unwrap();
+    complete["apps"][0]["sha256"] = json!(hash);
+    complete["format"] = json!(run_format([&record]).unwrap());
+    let at = format!("runs/{id}/complete");
+    let hash = json_put(dest, &at, &complete, true).await.unwrap();
+    for at in [format!("runs/{id}/root"), "latest".to_owned()] {
+        let root = json!({"run":id,"sha256":hash});
+        json_put(dest, &at, &root, true).await.unwrap();
+    }
+}
+
+/// An entry of a file from before a run said what it is under.
+fn as_before(entry: &mut Value) {
+    let entry = entry.as_object_mut().unwrap();
+    entry.remove("sealed");
+    entry.remove("plain");
+}
+
+fn without_key(record: &mut Value, number: u64) {
+    let carried = record[reading::CARRIED].as_object_mut().unwrap();
+    let of = format!("{number:016x}.");
+    let before = carried.len();
+    carried.retain(|name, _| !name.starts_with(&of));
+    assert!(carried.len() < before);
+}
+
+/// A run without the data key of one of its files is not made, also where that file was copied by
+/// an earlier run and is not read again. The key is lost, so it is said now and not at a restore.
+#[tokio::test]
+async fn a_run_without_the_key_of_a_file_is_not_made() {
+    for earlier in [None, Some(false), Some(true)] {
+        let (app, _) = under_the_first_key().await;
+        let mut latest_was = None;
+        if let Some(before) = earlier {
+            let id = app.create(&[&app.file]).await.unwrap();
+            app.verify(&id, &[&app.file]).await.unwrap();
+            if before {
+                rewrite(&app, &id, |_, entries| {
+                    entries.iter_mut().for_each(as_before)
+                })
+                .await;
+            }
+            latest_was = optional(&app.f.dest, "latest").await.unwrap();
+        }
+        lose_first_key(&app).await;
+        let made = app.create(&[&app.file]).await;
+        sealed::why(made, &["data key 0", "_front/main/0/seven", "no run"]);
+        assert_eq!(optional(&app.f.dest, "latest").await.unwrap(), latest_was);
+    }
+}
+
+/// The backup of what a restore in place replaces is one as well: the restore says which file is in
+/// its way, and goes on once that is gone. It brings the lost key back with the file.
+#[tokio::test]
+async fn a_restore_in_place_over_a_file_whose_key_is_lost_waits_for_it_to_go() {
+    let (app, keys) = under_the_first_key().await;
+    set_floor(&app.f.source, release()).await;
+    let id = app.create(&[&app.file]).await.unwrap();
+    lose_first_key(&app).await;
+    let own = std::slice::from_ref(&app.key);
+    assert!(keys.read(own, 0).await.is_err());
+    let mut args = restore_args(&id, true);
+    args.bucket = "s3://source".into();
+    args.deploy = Some(DeployChoice::Backup);
+    args.writer = Some(release());
+    args.secrets.files.push(app.file.clone());
+    let before = app.runs().await;
+    let refused = parallel::restore_now(&args, &app.f.dest, &app.f.source).await;
+    let says = ["data key 0", "_front/main/0/seven", "delete the file"];
+    sealed::why(refused, &says);
+    assert_eq!(app.runs().await, before);
+    let file = format!("state/acme/shop/blobs/{}/{FRONT}/seven", fresh_epoch());
+    app.f.source.delete(&Key::from(file)).await.unwrap();
+    parallel::restore_now(&args, &app.f.dest, &app.f.source)
+        .await
+        .unwrap();
+    keys.read(own, 0).await.unwrap();
+}
+
+/// Deletes the copies of data key 0. What reserves its number stays.
+async fn lose_first_key(app: &App) {
+    let copies = format!("{}{:016x}.", sealed::KEYS, 0);
+    for meta in list_bounded(&app.f.source, "").await.unwrap().into_values() {
+        let name = meta.location.as_ref();
+        if name.starts_with(&copies) && !name.ends_with(".id") {
+            app.f.source.delete(&meta.location).await.unwrap();
+        }
+    }
+}
+
+/// Another key under the number of the one that is needed is not that key.
+#[tokio::test]
+async fn a_run_with_another_key_of_the_files_number_is_not_made() {
+    let app = begun().await;
+    let key = DataKey::new(0, DataKeyId::new([7; 16]), &[7; 32]);
+    let bytes = seal_file(&key, &name("seven"), "image/png", b"").unwrap();
+    let kind = "application/octet-stream";
+    put_file(&app.f.source, &fresh_epoch(), FRONT, "seven", &bytes, kind).await;
+    let made = app.create(&[&app.file]).await;
+    sealed::why(made, &["data key 0", "_front/main/0/seven", "another key"]);
+    assert!(app.runs().await.is_empty());
+}
+
+/// Every verification asks for the data keys of the files, with the secrets key or without: by what
+/// the run says of each, and else by what it reads of them.
+#[tokio::test]
+async fn verify_refuses_a_run_without_the_key_of_a_file() {
+    for before in [false, true] {
+        let (app, _) = under_the_first_key().await;
+        let id = app.create(&[&app.file]).await.unwrap();
+        rewrite(&app, &id, |record, entries| {
+            without_key(record, 0);
+            if before {
+                entries.iter_mut().for_each(as_before);
+            }
+        })
+        .await;
+        for keys in [&[&*app.file][..], &[]] {
+            let refused = app.verify(&id, keys).await;
+            sealed::why(refused, &["data key 0", "_front/main/0/seven"]);
+            assert!(app.report(&id).await["refused"].is_string());
+        }
+    }
+}
+
+/// A run that does not say how its app is encrypted, and has a file that begins as an encrypted
+/// one does: nobody opened that, and a deep look says so. An app that never was may have such a
+/// file, and a run says of it that it is none.
+#[tokio::test]
+async fn deep_has_no_verdict_on_a_run_that_lacks_all_data_keys() {
+    let app = files_alone().await;
+    let id = app.create(&[&app.file]).await.unwrap();
+    rewrite(&app, &id, |record, entries| {
+        record.as_object_mut().unwrap().remove(reading::CARRIED);
+        entries.iter_mut().for_each(as_before);
+    })
+    .await;
+    let e = deep(&app, &id).await.unwrap_err();
+    assert_eq!(exit_code(&e), 2, "{e:#}");
+    sealed::why(Err::<(), _>(e), &["_front/main/0/document", "NOT opened"]);
+    let report = format!("runs/{id}/verified");
+    assert!(optional(&app.f.dest, &report).await.unwrap().is_none());
+
+    let plain = App::plain().await;
+    let key = DataKey::new(7, DataKeyId::new([7; 16]), &[7; 32]);
+    let bytes = seal_file(&key, &name("seven"), "image/png", b"").unwrap();
+    let id = file_run(&plain, "seven", &bytes).await;
+    assert_eq!(deep(&plain, &id).await.unwrap()["file_bodies"], 1);
 }
 
 #[tokio::test]
@@ -260,13 +438,18 @@ async fn refused(app: &App, id: &str, target: &Store) -> String {
 /// for its state, and not for its files where that is all that is.
 #[tokio::test]
 async fn a_run_in_the_clear_does_not_go_into_an_app_that_began_encrypted() {
-    for state_too in [true, false] {
+    // An empty one is in the clear as any other: nodes refuse it.
+    for (state_too, body) in [
+        (true, &b"in the clear"[..]),
+        (false, b"in the clear"),
+        (false, b""),
+    ] {
         let app = App::plain().await;
         set_floor(&app.f.source, release()).await;
         if !state_too {
             app.seal(Use::SealedOnly).await;
         }
-        let id = file_run(&app, "document", b"in the clear").await;
+        let id = file_run(&app, "document", body).await;
         let target: Store = Arc::new(object_store::memory::InMemory::new());
         let root = sealed::root();
         let line = crate::sealed_app::seal_line(&target, &root, &app.key, Use::SealedOnly).await;
@@ -361,4 +544,129 @@ async fn a_copy_does_not_publish_a_file_with_a_bad_chunk() {
                 .is_empty()
         );
     }
+}
+
+/// An app whose files are encrypted, restored in place over one that has some in the clear: from
+/// then on it would take none, and the backup of what was there could not be brought back. That is
+/// refused while the restore can still be given up. Without such a file it goes on.
+#[tokio::test]
+async fn an_in_place_restore_that_could_not_be_undone_is_refused_while_it_can_be_given_up() {
+    let app = begun().await;
+    set_floor(&app.f.source, release()).await;
+    let key = first_key(&app).await;
+    let bytes = seal_file(&key, &name("document"), "text/plain", b"production").unwrap();
+    let id = file_run(&app, "document", &bytes).await;
+    for body in [Some(&b"staging"[..]), Some(b""), None] {
+        let staging = App::plain().await;
+        set_floor(&staging.f.source, release()).await;
+        let target = staging.f.source.clone();
+        if let Some(body) = body {
+            put_file(&target, &fresh_epoch(), FRONT, "marker", body, "text/plain").await;
+        }
+        let state = async || {
+            let mut all = list_bounded(&target, "state/").await.unwrap();
+            all.retain(|_, meta| !meta.location.as_ref().contains("/state-keys/"));
+            all
+        };
+        let before = state().await;
+        let mut args = restore_args(&id, true);
+        args.deploy = Some(DeployChoice::Backup);
+        args.writer = Some(release());
+        args.secrets.files.push(app.file.clone());
+        let done = parallel::restore_now(&args, &app.f.dest, &target).await;
+        if body.is_none() {
+            done.unwrap();
+            assert_ne!(state().await, before);
+            continue;
+        }
+        let why = format!("{:#}", done.unwrap_err());
+        assert!(
+            why.contains("_front/main/0/marker")
+                && why.contains("--abort")
+                && why.contains("another prefix"),
+            "{why}"
+        );
+        assert_eq!(state().await, before);
+        let line = StateKeys::new(target.clone(), "", "acme", "shop");
+        assert!(line.current().await.unwrap().is_none());
+        // Run again it is the same, from the backup that was made.
+        let again = parallel::restore_now(&args, &app.f.dest, &target).await;
+        assert!(format!("{:#}", again.unwrap_err()).contains("--abort"));
+        args.abort = true;
+        parallel::restore_now(&args, &app.f.dest, &target)
+            .await
+            .unwrap();
+        assert_eq!(state().await, before);
+        assert_eq!(restored_epoch(&target).await, fresh_epoch());
+    }
+}
+
+/// An encrypted app of which only files were written.
+async fn files_alone() -> App {
+    let app = begun().await;
+    let gone = list_bounded(&app.f.source, "state/acme/shop/actors/").await;
+    for meta in gone.unwrap().into_values() {
+        app.f.source.delete(&meta.location).await.unwrap();
+    }
+    let key = first_key(&app).await;
+    let bytes = seal_file(&key, &name("document"), "text/plain", b"mine").unwrap();
+    put_file(
+        &app.f.source,
+        &fresh_epoch(),
+        FRONT,
+        "document",
+        &bytes,
+        "text/plain",
+    )
+    .await;
+    app
+}
+
+/// Its floor says that it is encrypted, and how is not to be read: a run would lack its data keys.
+#[tokio::test]
+async fn an_encrypted_app_whose_line_is_not_read_gets_no_run() {
+    let app = files_alone().await;
+    let lost: Store = Arc::new(object_store::memory::InMemory::new());
+    for (path, meta) in list_bounded(&app.f.source, "").await.unwrap() {
+        if !path.starts_with(sealed::KEYS) {
+            let body = sealed::body(&app.f.source, &meta.location).await;
+            put(&lost, &path, body, false).await.unwrap();
+        }
+    }
+    let denied = sealed::Failing::of(&app.f.source, "state-keys", sealed::denied);
+    for (source, says) in [
+        (denied, "credentials lack"),
+        (lost, "_front/main/0/document"),
+    ] {
+        let e = app
+            .create_from(&source, History::Head, &[])
+            .await
+            .unwrap_err();
+        let why = format!("{e:#}");
+        assert!(why.contains("upgrade floor") && why.contains(says), "{why}");
+        assert!(app.runs().await.is_empty());
+    }
+}
+
+/// Its files were not opened, and it has no actor that would say so.
+#[tokio::test]
+async fn without_the_key_a_run_of_files_alone_has_no_verdict() {
+    let app = files_alone().await;
+    let id = app.create(&[&app.file]).await.unwrap();
+    let e = app.verify(&id, &[]).await.unwrap_err();
+    assert_eq!(exit_code(&e), 2, "{e:#}");
+    assert!(
+        optional(&app.f.dest, &format!("runs/{id}/verified"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let keys = reading::Keys {
+        digests_only: true,
+        ..Default::default()
+    };
+    let report = app.verify_with(&id, keys).await.unwrap();
+    assert_eq!(report["verdict"], "digests only");
+    let report = app.verify(&id, &[&app.file]).await.unwrap();
+    assert!(report.get("verdict").is_none(), "{report}");
 }

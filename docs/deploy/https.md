@@ -112,9 +112,12 @@ have not tried certbot itself or a real authority yet: if something differs, ple
 ## What the node does
 
 - **A changed pair is taken when it is good:** both files are whole, the key is
-  the certificate's, it is valid now, and it is still for the names it served.
-  Else the one before is served on, and the log says why. The two files need not
-  change at the same moment.
+  the certificate's, it is valid now, and every app name and IP address it
+  served still has a valid certificate. Without an app table, every DNS name
+  and IP address on the previous certificate counts. If coverage would be
+  lost, the node keeps the old pair. The log and
+  `wasmkeep_https_certificate_refused` name each missing host.
+  The two files need not change at the same moment.
 - **A certificate that ends** is told in the log once a day from 14 days before,
   in `wasmkeep cluster status`, and by two
   [alerts](../monitoring.md#alerts-worth-having). After its end clients refuse

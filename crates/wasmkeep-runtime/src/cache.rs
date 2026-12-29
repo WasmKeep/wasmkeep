@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::hash::Hasher;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
@@ -12,6 +13,7 @@ use crate::{Error, Runtime};
 
 const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 1024;
+const REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
 const STALE_TEMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// On-disk cache of pre-compiled components, keyed by content.
@@ -20,11 +22,10 @@ const STALE_TEMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// target, compiler settings) and the component bytes, so a Wasmtime upgrade
 /// or a config change never loads an incompatible artifact; it misses and
 /// recompiles. A successful cache hit refreshes its artifact's modified time,
-/// best effort. At open and after a miss, artifacts least recently written
-/// or successfully loaded are pruned to at most 1 GiB and 1024 entries. An
-/// artifact larger than the byte limit is used without caching. Unlocked
-/// temporary files older than a day are removed too. Pruning is best effort;
-/// loaded components stay usable.
+/// at most once an hour, best effort. At open and on a miss, unused
+/// artifacts are pruned oldest first to at most 1 GiB and 1024 entries.
+/// An artifact that cannot fit beside the loaded versions is used without
+/// caching. Unlocked temporary files older than a day are removed too.
 /// The directory must be private to the node: anything in it is
 /// loaded as native code. So, on Unix, an entry is loaded only while the
 /// directory and the file belong to this process's user and neither its
@@ -38,11 +39,55 @@ pub struct ComponentCache {
     dir: PathBuf,
     /// Whether the directory's refusal has been logged.
     warned: Arc<AtomicBool>,
-    /// Serializes publication and pruning across clones.
-    maintenance: Arc<Mutex<()>>,
+    /// One lifetime per app version. Clones keep the same version loaded.
+    version: Arc<()>,
+    /// Components shared by all versions, such as the embedded scheduler.
+    shared: Arc<()>,
+    maintenance: Arc<Mutex<Loaded>>,
+}
+
+/// Serializes hits, publication and pruning across all apps on the node.
+/// The last handle for a version releases its entries, including on a
+/// failed deploy. A component may belong to several live versions.
+#[derive(Debug, Default)]
+struct Loaded(HashMap<String, Vec<Weak<()>>>);
+
+impl Loaded {
+    fn keep(&mut self, name: String, version: &Arc<()>) {
+        let versions = self.0.entry(name).or_default();
+        versions.retain(|v| v.strong_count() != 0);
+        let version = Arc::downgrade(version);
+        if !versions.iter().any(|v| v.ptr_eq(&version)) {
+            versions.push(version);
+        }
+    }
+
+    /// Takes `version` back from an entry that it could not load.
+    fn release(&mut self, name: &str, version: &Arc<()>) {
+        if let Some(versions) = self.0.get_mut(name) {
+            versions.retain(|v| v.strong_count() != 0 && v.as_ptr() != Arc::as_ptr(version));
+            if versions.is_empty() {
+                self.0.remove(name);
+            }
+        }
+    }
 }
 
 impl ComponentCache {
+    /// A separate app or candidate version using the same directory and
+    /// limits. Keep this handle while that version is installed.
+    pub fn for_version(&self) -> Self {
+        Self {
+            version: Arc::new(()),
+            ..self.clone()
+        }
+    }
+
+    /// Load a component that stays installed across all versions.
+    pub fn get_or_compile_shared(&self, wasm: &[u8]) -> Result<Component, Error> {
+        self.load(wasm, &self.shared)
+    }
+
     /// Opens a cache directory, creating it if needed (the owner's alone,
     /// mode 0700). The path is resolved once, here (a relative one from the
     /// current directory, symlinks to the real directory). A directory the
@@ -57,10 +102,14 @@ impl ComponentCache {
             runtime,
             dir,
             warned: Arc::default(),
+            version: Arc::default(),
+            shared: Arc::default(),
             maintenance: Arc::default(),
         };
         match checked::open_dir(&cache.dir) {
-            Ok(dir) => cache.prune(&dir),
+            Ok(dir) => {
+                cache.make_room(&dir, &mut Loaded::default(), 0);
+            }
             Err(why) => cache.warn_dir(&why),
         }
         checked::warn_ancestors(&cache.dir);
@@ -105,6 +154,10 @@ impl ComponentCache {
     /// without the cache. A failure to store the artifact is logged, and
     /// the component compiled is still returned.
     pub fn get_or_compile(&self, wasm: &[u8]) -> Result<Component, Error> {
+        self.load(wasm, &self.version)
+    }
+
+    fn load(&self, wasm: &[u8], version: &Arc<()>) -> Result<Component, Error> {
         // Before the cache: an artifact found there skips the compile.
         self.runtime.check_world(wasm)?;
         let dir = match checked::open_dir(&self.dir) {
@@ -116,13 +169,24 @@ impl ComponentCache {
         };
         let name = self.name_for(wasm);
         let path = self.dir.join(&name);
+        // Kept before it is read, so that no pruning takes it in between, and
+        // read without the lock: the apps of a node load side by side.
+        let maintenance = || self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
+        maintenance().keep(name.clone(), version);
         match checked::read_entry(&dir, &name) {
             checked::Entry::Bytes { bytes, file } => {
                 if let Ok(component) = self.deserialize(&bytes) {
                     // Touch the same handle that was checked and read, never
                     // a path that could now name another file. Recency is best
                     // effort: a read-only cache must still serve a valid hit.
-                    let _ = file.set_modified(SystemTime::now());
+                    let now = SystemTime::now();
+                    if let Ok(modified) = file.metadata().and_then(|m| m.modified())
+                        && now
+                            .duration_since(modified)
+                            .is_ok_and(|age| age >= REFRESH_AFTER)
+                    {
+                        let _ = file.set_modified(now);
+                    }
                     return Ok(component);
                 }
             }
@@ -132,21 +196,27 @@ impl ComponentCache {
                 "cached component not loaded: the file {why}; compiling it again"
             ),
         }
+        maintenance().release(&name, version);
         let artifact = self.runtime.precompile(wasm)?;
         {
-            let _maintenance = self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
-            // The compile succeeded: a cache that cannot store it costs a
-            // compile at the next start, not this one.
-            if artifact.len() as u64 <= MAX_CACHE_BYTES
-                && let Err(error) = write_atomically(&self.dir, &path, &artifact, &mut temp_names())
+            let mut loaded = maintenance();
+            // A concurrent compile may have published the same component.
+            if loaded
+                .0
+                .get(&name)
+                .is_some_and(|owners| owners.iter().any(|v| v.strong_count() != 0))
+                && checked::prunable_file(&dir, &name).is_ok()
             {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "compiled component not cached; it is compiled again at the next start"
-                );
+                loaded.keep(name, version);
+            } else if self.make_room(&dir, &mut loaded, artifact.len() as u64) {
+                match write_atomically(&self.dir, &path, &artifact, &mut temp_names()) {
+                    Ok(()) => loaded.keep(name, version),
+                    Err(error) => tracing::warn!(
+                        path = %path.display(), %error,
+                        "compiled component not cached; it is compiled again at the next start"
+                    ),
+                }
             }
-            self.prune(&dir);
         }
         // What was just compiled, not the file: nothing to check again.
         let component = self.deserialize(&artifact);
@@ -155,9 +225,20 @@ impl ComponentCache {
         component
     }
 
-    fn prune(&self, dir: &checked::Dir) {
-        if let Err(error) = prune(dir, SystemTime::now(), MAX_CACHE_BYTES, MAX_CACHE_ENTRIES) {
-            tracing::warn!(dir = %self.dir.display(), %error, "component cache pruning failed");
+    fn make_room(&self, dir: &checked::Dir, loaded: &mut Loaded, bytes: u64) -> bool {
+        let Some(limit) = MAX_CACHE_BYTES.checked_sub(bytes) else {
+            return false;
+        };
+        loaded
+            .0
+            .retain(|_, versions| versions.iter().any(|v| v.strong_count() != 0));
+        let entries = MAX_CACHE_ENTRIES - usize::from(bytes != 0);
+        match prune_unused(dir, SystemTime::now(), limit, entries, loaded) {
+            Ok(fits) => fits,
+            Err(error) => {
+                tracing::warn!(dir = %self.dir.display(), %error, "component cache pruning failed");
+                false
+            }
         }
     }
 
@@ -452,12 +533,13 @@ mod checked {
 
 /// Only names produced by this cache are candidates; unrelated files and
 /// non-regular entries are left alone. Removal uses the checked directory.
-fn prune(
+fn prune_unused(
     dir: &checked::Dir,
     now: SystemTime,
     max_bytes: u64,
     max_entries: usize,
-) -> std::io::Result<()> {
+    loaded: &Loaded,
+) -> std::io::Result<bool> {
     fn hex(s: &str, len: usize) -> bool {
         s.len() == len
             && s.bytes()
@@ -465,6 +547,8 @@ fn prune(
     }
     let mut artifacts = Vec::new();
     let mut total = 0_u64;
+    let mut count = 0;
+    let mut protected = 0_u64;
     for name in checked::names(dir)? {
         let temporary = name.strip_prefix(".tmp-").is_some_and(|s| hex(s, 16));
         let artifact = name.strip_suffix(".cwasm").is_some_and(|s| hex(s, 64));
@@ -488,11 +572,20 @@ fn prune(
             }
         } else {
             total = total.saturating_add(meta.len());
-            artifacts.push((modified, name, meta.len()));
+            count += 1;
+            if loaded.0.contains_key(&name) {
+                protected = protected.saturating_add(meta.len());
+            } else {
+                artifacts.push((modified, name, meta.len()));
+            }
         }
     }
+    // If even removing every unused entry would not make enough
+    // room, leave them for a later deploy.
+    if protected > max_bytes || count - artifacts.len() > max_entries {
+        return Ok(false);
+    }
     artifacts.sort_unstable();
-    let mut count = artifacts.len();
     for (_, name, size) in artifacts {
         if total <= max_bytes && count <= max_entries {
             break;
@@ -501,7 +594,7 @@ fn prune(
         total = total.saturating_sub(size);
         count -= 1;
     }
-    Ok(())
+    Ok(total <= max_bytes && count <= max_entries)
 }
 
 fn remove_if_present(dir: &checked::Dir, name: &str) -> std::io::Result<()> {
@@ -596,6 +689,43 @@ impl Hasher for Sha256Hasher {
 mod tests {
     use super::*;
 
+    fn prune(
+        dir: &checked::Dir,
+        now: SystemTime,
+        bytes: u64,
+        entries: usize,
+    ) -> std::io::Result<bool> {
+        prune_unused(dir, now, bytes, entries, &Loaded::default())
+    }
+
+    #[test]
+    fn a_recent_cache_hit_does_not_rewrite_the_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(&crate::RuntimeConfig {
+            max_instances: 8,
+            ..crate::RuntimeConfig::default()
+        })
+        .unwrap();
+        let cache = ComponentCache::new(runtime, dir.path()).unwrap();
+        let wasm = wat::parse_str(include_str!("../tests/fixtures/answer.wat")).unwrap();
+        cache.get_or_compile(&wasm).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(cache.path_for(&wasm))
+            .unwrap();
+        let now = SystemTime::now();
+        file.set_modified(now - Duration::from_secs(55 * 60))
+            .unwrap();
+        let modified = || file.metadata().unwrap().modified().unwrap();
+        let recent = modified();
+        cache.get_or_compile(&wasm).unwrap();
+        assert_eq!(modified(), recent);
+        file.set_modified(now - Duration::from_secs(65 * 60))
+            .unwrap();
+        cache.get_or_compile(&wasm).unwrap();
+        assert!(modified() > recent);
+    }
+
     #[test]
     fn a_cache_hit_keeps_an_old_artifact_ahead_of_an_unused_newer_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -673,6 +803,20 @@ mod tests {
             let huge = artifact(dir.path(), 4, max_bytes + 1, now);
             prune(&checked, now, max_bytes, max_entries).unwrap();
             assert!(!huge.exists());
+
+            // Either limit must count a loaded file, even though it cannot
+            // be a victim. Newer unpinned files go first in that case.
+            let active = artifact(dir.path(), 5, 6, now - Duration::from_secs(3));
+            let idle = artifact(dir.path(), 6, 6, now);
+            let mut loaded = Loaded::default();
+            let version = Arc::new(());
+            loaded.keep(
+                active.file_name().unwrap().to_str().unwrap().into(),
+                &version,
+            );
+            assert!(prune_unused(&checked, now, max_bytes, max_entries, &loaded).unwrap());
+            assert!(active.exists());
+            assert!(!idle.exists());
         }
     }
 

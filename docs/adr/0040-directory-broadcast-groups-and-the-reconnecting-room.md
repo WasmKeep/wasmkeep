@@ -270,7 +270,8 @@ answers from the client's `(e, n)`:
 |---|---|
 | on the line, inside the window | the messages after it, at most 256 KiB, `more`, and the head |
 | above the `base` of a later epoch `e'` (lost) | `lost: {e: e', base}`, then the messages from `base + 1` |
-| older than the window, or older than the 64 epochs kept without an exact retained row | `reset: {e, n}` of the first message kept, then the messages from there |
+| older than the window, or older than the 64 epochs kept without an exact retained row | `reset: {e, n}` of the first message kept, then the messages from there. With no message kept (from 0.26): the position after the head, so that a client, which stands one before a reset, stands at the head |
+| `0.0`, which a front asks for a page that sent `n=-1` (a client before 0.26, after a reset in a room with no message) | the same `reset`: the page is put right; its join is taken without a position |
 | absent (a new client) | the head only; `last = k` asks for the last `k` messages instead |
 
 **The browser's page (amended 2026-11-20).** The binary `history` above
@@ -424,6 +425,14 @@ a ping got no answer until a push came. A client that had received 373
 when a header-only push said 375 stayed at 373 until the next publish.
 A socket that joined the woken edge before that push already had its
 `ready` with `n: null` and gets no second one.
+
+(Amended 2026-12-29.) A header-only first push now tells that socket
+too, with the same `ready` carrying `b`. It read the head over HTTP
+before the push, and a message published between the two was in
+neither: it stayed behind until the next publish or its next keepalive.
+Told the head, it fetches the gap, and makes no request when it missed
+nothing. A first push that carries messages still sends it no second
+frame.
 
 (Amended 2026-11-23.) "First push" means the first since the instance
 started, whatever head it already has:

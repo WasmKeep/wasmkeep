@@ -155,7 +155,7 @@ func DecodeMappedEntry(body []byte) (*Entry, bool) {
 func mappedVersion(body []byte) (uint64, error) {
 	v, ok := wire.NewReader(body).U64()
 	if !ok {
-		return 0, badReply()
+		return 0, writeError(200, body)
 	}
 	return v, nil
 }
@@ -209,12 +209,15 @@ func (c *MapClient) PutWith(key string, value []byte, options PutOptions) (uint6
 		switch status {
 		case 200:
 			v, err := mappedVersion(body)
+			if err == nil && v == 0 {
+				return writeError(200, body)
+			}
 			version = v
 			return err
 		case 409:
 			return ErrConflict
 		}
-		return refused(status, body)
+		return writeError(status, body)
 	})
 	return version, err
 }
@@ -234,12 +237,15 @@ func (c *MapClient) deleteWith(key string, expect Expect) (bool, error) {
 		switch status {
 		case 200:
 			v, err := mappedVersion(body)
+			if v > 1 {
+				return writeError(200, body)
+			}
 			removed = v == 1
 			return err
 		case 409:
 			return ErrConflict
 		}
-		return refused(status, body)
+		return writeError(status, body)
 	})
 	return removed, err
 }

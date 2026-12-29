@@ -174,10 +174,17 @@ async fn deploy_swaps_the_job_snapshot_and_keeps_the_private_scheduler() {
     svc.shutdown(Duration::from_secs(3)).await;
 }
 
+/// Asks again while every place is taken: that answer says that nothing ran.
 async fn ask(svc: &ActorService, name: &str, op: &str, body: &[u8]) -> Json {
-    svc.job_command(svc.deploy_seq(), name, op, body)
-        .await
-        .unwrap()
+    let by = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match svc.job_command(svc.deploy_seq(), name, op, body).await {
+            Err(why)
+                if why.contains("actor capacity unavailable")
+                    && tokio::time::Instant::now() < by => {}
+            answer => return answer.unwrap(),
+        }
+    }
 }
 
 async fn apply(svc: &ActorService) {

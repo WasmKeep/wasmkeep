@@ -79,10 +79,14 @@ impl ActorService {
         config.deploy_seq = snapshot.current.seq;
         let scheduler = if let Some(bytes) = scheduler_bytes {
             let compiled = match config.component_cache.clone() {
-                Some(cache) => tokio::task::spawn_blocking(move || cache.get_or_compile(bytes))
-                    .await
-                    .map_err(|e| Error::Config(format!("compiling the platform scheduler: {e}")))
-                    .and_then(|result| result.map_err(Error::from)),
+                Some(cache) => {
+                    tokio::task::spawn_blocking(move || cache.get_or_compile_shared(bytes))
+                        .await
+                        .map_err(|e| {
+                            Error::Config(format!("compiling the platform scheduler: {e}"))
+                        })
+                        .and_then(|result| result.map_err(Error::from))
+                }
                 None => Err(Error::Config(
                     "a deployed scheduler requires a component cache".into(),
                 )),
@@ -552,6 +556,12 @@ impl ActorService {
             config.blob_links.clone(),
             mac,
         );
+        // Of an app whose files are encrypted, under the node's secrets keys alone (ADR
+        // 0063): the cluster secret lies in the bucket.
+        let links = match &cluster {
+            Some(c) => links.with_sealed(c.link_keys()),
+            None => links,
+        };
         let blobs = Arc::new(
             match &cluster {
                 Some(c) => crate::blobs::Blobs::on_bucket_with(
@@ -605,7 +615,7 @@ impl ActorService {
                 alarms: alarms.clone(),
                 linker,
                 runtime: factory_runtime,
-                component_cache: config.component_cache,
+                component_cache: std::sync::RwLock::new(config.component_cache),
                 cluster,
                 deploy_seq: std::sync::atomic::AtomicU64::new(config.deploy_seq),
                 deploy_wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -665,7 +675,7 @@ impl ActorService {
                 #[cfg(feature = "test-hooks")]
                 panic_next_request: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "test-hooks")]
-                alarms_held: tokio::sync::watch::Sender::new(false),
+                alarms_held: tokio::sync::watch::Sender::new(None),
             }),
         };
         service.inner.rate_limiter.reconcile(
@@ -891,7 +901,14 @@ impl ActorService {
             #[cfg(feature = "test-hooks")]
             {
                 let mut held = inner.alarms_held.subscribe();
-                let _ = held.wait_for(|h| !*h).await;
+                let _ = held
+                    .wait_for(|h| match h {
+                        None => true,
+                        Some(AlarmHold::All) => false,
+                        Some(AlarmHold::Class(class)) => *class != address.class(),
+                        Some(AlarmHold::After(through)) => delivery.hint <= *through,
+                    })
+                    .await;
             }
             let route = inner.cold_route(&address).await;
             if let Cold::Owner(owner) = route {

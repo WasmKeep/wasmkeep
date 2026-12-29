@@ -507,6 +507,13 @@ impl Drop for Starting {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+enum AlarmHold {
+    All,
+    Class(&'static str),
+    After(u64),
+}
+
 struct ServiceInner {
     /// The isolated scheduler reads a single deploy snapshot.
     scheduler: Option<std::sync::RwLock<Arc<scheduler::Version>>>,
@@ -539,7 +546,7 @@ struct ServiceInner {
     /// Kept so new class versions can be linked (`replace_class`).
     linker: Linker<ActorHost>,
     runtime: Runtime,
-    component_cache: Option<ComponentCache>,
+    component_cache: std::sync::RwLock<Option<ComponentCache>>,
     mailboxes: Mailboxes<ActorState>,
     alarms: AlarmHandle,
     cluster: Option<Arc<Cluster>>,
@@ -627,7 +634,7 @@ struct ServiceInner {
     panic_next_request: std::sync::atomic::AtomicBool,
     /// Holds alarm deliveries before they inspect the actor's owner (test hooks).
     #[cfg(feature = "test-hooks")]
-    alarms_held: tokio::sync::watch::Sender<bool>,
+    alarms_held: tokio::sync::watch::Sender<Option<AlarmHold>>,
 }
 
 impl ServiceInner {
@@ -776,9 +783,24 @@ impl ActorService {
         &self.inner.runtime
     }
 
-    /// The node's cache of compiled components ([`ActorConfig::component_cache`]).
-    pub(crate) fn component_cache(&self) -> Option<&ComponentCache> {
-        self.inner.component_cache.as_ref()
+    /// Protect a candidate version alongside the one still serving.
+    pub(crate) fn next_component_cache(&self) -> Option<ComponentCache> {
+        read_lock(&self.inner.component_cache)
+            .as_ref()
+            .map(ComponentCache::for_version)
+    }
+
+    /// Only release the previous version after a successful swap. Another
+    /// update may already have installed a different version.
+    pub(crate) fn installed_components(&self, seq: u64, cache: Option<ComponentCache>) {
+        let _classes = read_lock(&self.inner.classes);
+        if self.deploy_seq() == seq {
+            *self
+                .inner
+                .component_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = cache;
+        }
     }
 
     /// The rule the front door sees for an actor, to refuse early: the
@@ -809,19 +831,19 @@ impl ActorService {
     }
 
     /// `actors.call` from the front (ADR 0023): an inside call, with an
-    /// empty chain, given up after `limit`.
+    /// empty chain, given up at `deadline`.
     /// The response takes its bytes from `budget` (shared by the entries
     /// of a `calls.call-many`, ADR 0025).
     pub(crate) async fn front_call(
         &self,
         target: ActorAddress,
         request: CallRequest,
-        limit: Duration,
+        deadline: tokio::time::Instant,
         budget: &BodyBudget,
     ) -> Result<CallResponse, CallError> {
         let chain: Chain = Arc::from(Vec::new());
         Arc::clone(&self.inner)
-            .call(&Caller::Front, &chain, target, request, limit, budget)
+            .call_until(&Caller::Front, &chain, target, request, deadline, budget)
             .await
     }
 
@@ -1188,7 +1210,50 @@ impl ActorService {
     /// changing their timers or index entries. `false` releases all waiters.
     #[cfg(feature = "test-hooks")]
     pub fn hold_alarms_for_tests(&self, held: bool) {
-        self.inner.alarms_held.send_replace(held);
+        self.inner
+            .alarms_held
+            .send_replace(held.then_some(AlarmHold::All));
+    }
+
+    /// Tests: stop just this class before its next alarm, leaving other classes running.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_class_alarms_for_tests(&self, class: &'static str) {
+        self.inner
+            .alarms_held
+            .send_replace(Some(AlarmHold::Class(class)));
+    }
+
+    /// Tests: let alarms through up to this due time, holding later retries.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_alarms_after_for_tests(&self, through: u64) {
+        self.inner
+            .alarms_held
+            .send_replace(Some(AlarmHold::After(through)));
+    }
+
+    /// Tests: a delivery has reached the hold before routing.
+    #[cfg(feature = "test-hooks")]
+    pub fn alarm_held_for_tests(&self) -> bool {
+        self.inner.alarms_held.receiver_count() > 0
+    }
+
+    /// Tests: the timer's next wake or the current delivery's due time.
+    #[cfg(feature = "test-hooks")]
+    pub async fn alarm_time_for_tests(&self, class: &str, name: &str) -> Option<u64> {
+        self.inner
+            .alarms
+            .registered()
+            .await
+            .into_iter()
+            .find_map(|(address, at)| {
+                (address.class() == class && address.name() == name).then_some(at)
+            })
+    }
+
+    /// Tests: a job runs or waits in this actor's mailbox.
+    #[cfg(feature = "test-hooks")]
+    pub fn busy_for_tests(&self, class: &str, name: &str) -> bool {
+        ActorAddress::new("default", class, name).is_ok_and(|a| self.inner.mailboxes.busy(&a))
     }
 
     /// Tests: whether the request event armed by

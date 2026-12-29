@@ -407,6 +407,13 @@ fn page(op: Op, target: &str) -> Option<(Option<Position>, usize)> {
     };
     let after = match (e, n) {
         (None, None) => None,
+        // A browser client before 0.26 could come to hold `n = -1`, after a reset in a room
+        // with no message. It is before every position: the join has none, and the history is
+        // asked from 0.0, which the room answers with a reset that puts the page right.
+        (Some(e), Some("-1")) => {
+            whole(e)?;
+            (op != Op::Join).then_some(Position { e: 0, n: 0 })
+        }
         (e, n) => Some(Position {
             e: whole(e?)?,
             n: whole(n?)?,
@@ -524,7 +531,7 @@ mod tests {
             };
             assert_eq!(got, want, "{line}");
         }
-        assert_eq!((asks, bodies, skipped), (152, 39, 12));
+        assert_eq!((asks, bodies, skipped), (158, 39, 12));
     }
     #[test]
     fn only_a_room_that_was_not_reached_is_asked_again() {

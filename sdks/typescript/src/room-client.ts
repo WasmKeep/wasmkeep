@@ -64,8 +64,12 @@ export const HISTORY_PAGE = 256;
 export function backoff(k: number, random = Math.random, closeCode?: number): number {
     return random() * (k === 0 && (closeCode === 4801 || closeCode === 1012) ? 2000 : Math.min(30000, 500 * 2 ** Math.min(k, 16)));
 }
+/** A position as a server reads it. A client before 0.26 that was told a reset in a room with
+ * no message came to hold `n: -1`, and an app can have kept that: it was at 0. */
+const held = (p?: Position): Position | undefined => p && p.n < 0 ? { e: p.e, n: 0 } : p;
 export function joinURL(url: string, last?: Position): string {
     const u = new URL(url);
+    last = held(last);
     if (last) {
         u.searchParams.set("e", String(last.e));
         u.searchParams.set("n", String(last.n));
@@ -84,7 +88,7 @@ export class Receiver {
     private abort = new AbortController();
     /** Includes the in-flight frame. Strings are conservatively charged as UTF-16. */
     get pending() { return { frames: this.queue.length, bytes: this.bytes }; }
-    constructor(private options: ReceiverOptions, last?: Position) { this.last = last; }
+    constructor(private options: ReceiverOptions, last?: Position) { this.last = held(last); }
     cancel() {
         this.abort.abort();
         this.abort = new AbortController();
@@ -136,6 +140,8 @@ export class Receiver {
         this.last = p;
     }
     private async recover(signal: AbortSignal) {
+        // The app was told a reset in this recovery: the page goes on from where the room says.
+        let reset = false;
         for (;;) {
             const before = this.last;
             const h = await this.options.history(this.last, signal);
@@ -148,7 +154,10 @@ export class Receiver {
             }
             if (h.reset) {
                 this.options.onReset?.(h.reset);
-                this.last = { e: h.reset.e, n: h.reset.n - 1 };
+                // One before the first message that follows. A room before 0.26 with no message
+                // names its head, at 0 too: no position is below 0.
+                this.last = { e: h.reset.e, n: Math.max(0, h.reset.n - 1) };
+                reset = true;
             }
             for (const m of h.messages) {
                 // HTTP history is authoritative; a current-epoch head can precede
@@ -165,8 +174,10 @@ export class Receiver {
             if (h.more && before?.e === this.last?.e && before?.n === this.last?.n)
                 throw Error("invalid history progress");
             if (!h.more) {
-                // A clean epoch change with no new messages still advances the epoch.
-                if (!this.last || h.head.n === this.last.n)
+                // A clean epoch change with no new messages still advances the epoch. After a
+                // reset the head is where the page stands, whatever the reset named: a room
+                // before 0.26 with no message names the head itself, one before which is not it.
+                if (!this.last || h.head.n === this.last.n || (reset && this.last.n < h.head.n))
                     this.last = h.head;
                 return;
             }

@@ -1492,7 +1492,9 @@ impl ObjectStore for AtSwap {
             });
         }
         let mut got = self.inner.get_opts(p, o).await?;
-        if self.old_tombstone && p.as_ref() == "apps/default/shop/deleted" {
+        // The whole delete was long ago: its tombstone, and its last round of deletes.
+        let delete = ["apps/default/shop/deleted", "probe/delete/default/shop"];
+        if self.old_tombstone && delete.contains(&p.as_ref()) {
             got.meta.last_modified -= Duration::from_secs(120);
         }
         Ok(got)
@@ -2737,4 +2739,44 @@ async fn unsupported_job_timeout_is_refused_at_start_while_following_and_on_roll
         "{error}"
     );
     assert_eq!(app.current().await.unwrap().unwrap().version, "v3");
+}
+
+/// A second app needs space in the same cache after a version change.
+/// Only the retired version is disposable, even if its timestamp is newer.
+#[tokio::test]
+async fn cache_pruning_follows_the_installed_version() {
+    use std::time::SystemTime;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = deploy_runtime();
+    let cache =
+        wasmkeep_runtime::ComponentCache::new(runtime.clone(), dir.path().join("cache")).unwrap();
+    let mut config = ActorConfig::new(dir.path().join("data"));
+    config.no_alarms = true;
+    config.component_cache = Some(cache.for_version());
+    let service = ActorService::new(runtime.clone(), config, Vec::new()).unwrap();
+    let app = AppRef::new(Arc::new(InMemory::new()), "", "default", "shop");
+    for wasm in [counter_wasm(), test_actor_wasm()] {
+        app.deploy(&runtime, vec![("c".into(), wasm.to_vec())])
+            .await
+            .unwrap();
+        assert!(app.update(&service).await.unwrap());
+        assert!(cache.path_for(wasm).exists());
+    }
+    let current = cache.path_for(test_actor_wasm());
+    let old = cache.path_for(counter_wasm());
+    let file = std::fs::File::options().write(true).open(&current).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    let retired = std::fs::File::options().write(true).open(&old).unwrap();
+    retired
+        .set_len(1024 * 1024 * 1024 - file.metadata().unwrap().len())
+        .unwrap();
+    drop(retired);
+    drop(file);
+    let other = b"\0asm\x0d\0\x01\0";
+    cache.for_version().get_or_compile(other).unwrap();
+    assert!(cache.path_for(other).exists());
+    assert!(current.exists());
+    assert!(!old.exists());
+    service.shutdown(Duration::from_secs(3)).await;
 }

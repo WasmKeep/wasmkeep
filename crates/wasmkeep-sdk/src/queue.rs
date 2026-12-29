@@ -41,8 +41,9 @@
 //! ```
 //!
 //! Limits: a queue is one actor, so it handles one send, lease or delivery
-//! at a time, and each send waits for a durable write (a bucket round trip
-//! in a cluster): roughly 18 sends a second with nodes next to their
+//! at a time. Each send, lease or settlement that changes rows waits
+//! for one durable write per batch (a bucket round trip
+//! in a cluster). That allows roughly 18 writes a second with nodes next to their
 //! bucket, under 2 from a desktop to R2. Those figures are the durable
 //! write latencies measured on the actor soak, not on queues alone; see
 //! the [limits](https://github.com/wasmkeep/wasmkeep/blob/main/docs/kv-and-queues.md#limits).
@@ -60,15 +61,25 @@ use std::fmt;
 
 #[cfg(feature = "actor")]
 use crate::http::{self, IncomingRequest, Method, ResponseOutparam};
+#[cfg(test)]
+use crate::kv::test_store::{self as alarms, self as storage, now_ms, own};
 use crate::wire::{self, Reader, Writer};
 #[cfg(feature = "actor")]
-use crate::{SqlError, Value, alarms, now_ms, params, storage};
+use crate::{SqlError, Value, params};
+#[cfg(all(feature = "actor", not(test)))]
+use crate::{alarms, life::own, now_ms, storage};
 
 const PREFIX: &str = "/wasmkeep-queue/v1";
 /// The path a push delivery arrives on, at the consumer.
 pub const DELIVER_PATH: &str = "/wasmkeep-queue/v1/deliver";
 const DELAY: &str = "x-wasmkeep-queue-delay-ms";
 const MAX_BODY: usize = 16 * 1024 * 1024;
+// Leave room for the delivery frame, SQL results and a dead-letter reason.
+const MAX_MESSAGE: usize = MAX_BODY - 64 * 1024;
+// An older SDK stored larger ones. Up to this, one still fits in a lease, in
+// a delivery, and in its row and the listing once it is dead.
+#[cfg(feature = "actor")]
+const MAX_CARRIED: usize = MAX_BODY - 128;
 /// Messages one send may carry.
 pub const MAX_BATCH: usize = 1000;
 
@@ -206,11 +217,10 @@ pub struct DeadLetter {
 pub enum Error {
     /// The queue's database refused the operation.
     Storage(String),
-    /// The call to the queue failed, or the host answered that the request
-    /// may have run. For a send, the message may or may
-    /// not be queued.
+    /// A failed call or an uncertain write, including a missing or
+    /// malformed acknowledgement. A send may already be queued.
     Call(String),
-    /// The queue answered with an unexpected status.
+    /// A rejected mutation, or an unexpected answer to a read.
     Refused(u16, String),
 }
 
@@ -332,15 +342,17 @@ fn refused(status: u16, body: &[u8]) -> Error {
 }
 
 pub(crate) fn bad_reply() -> Error {
-    Error::Refused(200, "malformed reply from queue".into())
+    Error::Call("queue answered 200: malformed reply from queue".into())
 }
 
-/// A queue's answer: its body, or its refusal.
+/// A queue mutation may have committed even if the reply is an error.
 pub(crate) fn answered(r: crate::actors::Response) -> Result<Vec<u8>, Error> {
     if r.status == 200 {
         Ok(r.body)
-    } else {
+    } else if wire::rejected(r.status) {
         Err(refused(r.status, &r.body))
+    } else {
+        Err(Error::Call(refused(r.status, &r.body).to_string()))
     }
 }
 
@@ -367,6 +379,9 @@ impl Client {
     ) -> Result<Vec<u8>, Error> {
         let response =
             wire::call_known(&self.address, method, path, headers, body).map_err(Error::Call)?;
+        if method == "GET" && response.status != 200 {
+            return Err(refused(response.status, &response.body));
+        }
         answered(response)
     }
 
@@ -396,21 +411,24 @@ impl Client {
             encode_bodies(bodies),
         )?;
         let ids = decode_counts(&reply).ok_or_else(bad_reply)?;
-        if ids.len() != bodies.len() {
+        if ids.len() != bodies.len() || ids.contains(&0) {
             return Err(bad_reply());
         }
         Ok(ids)
     }
 
-    /// Leases up to `max` visible messages for `visibility_ms`.
+    /// Leases up to `max` visible messages for `visibility_ms`. A batch
+    /// is limited to 1,000 messages and the bytes that fit in one call.
     pub fn lease(&self, max: u32, visibility_ms: u64) -> Result<Vec<Message>, Error> {
         let path = format!("{PREFIX}/lease?max={max}&visibility_ms={visibility_ms}");
         let reply = self.call("POST", path, Vec::new(), Vec::new())?;
-        decode_messages(&reply).ok_or_else(bad_reply)
+        decode_messages(&reply)
+            .filter(|ms| ms.len() <= max as usize && ms.iter().all(|m| m.id != 0 && m.attempt != 0))
+            .ok_or_else(bad_reply)
     }
 
     /// Deletes a leased message. `false` if this lease is no longer current
-    /// (it ran out and the message was leased again, or was settled).
+    /// (it expired or was already settled).
     pub fn ack(&self, message: &Message) -> Result<bool, Error> {
         self.settle(&[(message.id, message.attempt, Outcome::Ack)])
             .map(|v| v.first() == Some(&true))
@@ -433,6 +451,9 @@ impl Client {
             encode_settlements(items),
         )?;
         let flags = decode_counts(&reply).ok_or_else(bad_reply)?;
+        if flags.len() != items.len() || flags.iter().any(|&f| f > 1) {
+            return Err(bad_reply());
+        }
         Ok(flags.into_iter().map(|f| f == 1).collect())
     }
 
@@ -446,7 +467,7 @@ impl Client {
                 in_flight,
                 dead,
             }),
-            _ => Err(bad_reply()),
+            _ => Err(bad_read_reply()),
         }
     }
 
@@ -458,8 +479,12 @@ impl Client {
             Vec::new(),
             Vec::new(),
         )?;
-        decode_dead(&reply).ok_or_else(bad_reply)
+        decode_dead(&reply).ok_or_else(bad_read_reply)
     }
+}
+
+fn bad_read_reply() -> Error {
+    Error::Refused(200, "malformed reply from queue".into())
 }
 
 fn encode_dead(items: &[DeadLetter]) -> Vec<u8> {
@@ -619,13 +644,32 @@ pub mod store {
     /// they are in a form this SDK does not read (`wasmkeep_schema`).
     pub fn init() -> Result<(), SqlError> {
         crate::schema::ensure_sql(&PATTERN)?;
+        init_tables()?;
+        crate::life::init(&mut crate::schema::Host).map_err(internal)
+    }
+
+    pub(super) fn init_tables() -> Result<(), SqlError> {
         storage::exec(PATTERN.tables[0].ddl, &[])?;
         storage::exec(
             "CREATE INDEX IF NOT EXISTS wasmkeep_queue_visible ON wasmkeep_queue (visible_at, id)",
             &[],
         )?;
+        // Additive to form 1. Older writers leave the marker alone but
+        // increment attempts, so a lease issued after rollback still works.
+        // Old rows cannot distinguish a prior retry from an outstanding lease.
+        if storage::query(
+            "SELECT 1 FROM pragma_table_info('wasmkeep_queue') WHERE name='settled_attempt'",
+            &[],
+        )?
+        .is_empty()
+        {
+            storage::exec(
+                "ALTER TABLE wasmkeep_queue ADD COLUMN settled_attempt INTEGER NOT NULL DEFAULT 0",
+                &[],
+            )?;
+        }
         storage::exec(PATTERN.tables[1].ddl, &[])?;
-        crate::life::init(&mut crate::schema::Host).map_err(internal)
+        Ok(())
     }
 
     fn internal(message: String) -> SqlError {
@@ -657,23 +701,26 @@ pub mod store {
         })
     }
 
-    /// Runs `f` in a (local, not durable) transaction: committed when it
-    /// returns `Ok`, rolled back otherwise.
-    fn in_transaction<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    // A batch that changed rows waits for one durable commit. Empty polls
+    // and stale settlements have nothing to publish.
+    fn in_transaction<T>(f: impl FnOnce() -> Result<(T, bool), Error>) -> Result<T, Error> {
         storage::exec("BEGIN", &[])?;
-        match f() {
-            Ok(v) => {
+        let result = f().and_then(|(value, durable)| {
+            if durable {
+                storage::exec_durable("COMMIT", &[])?;
+            } else {
                 storage::exec("COMMIT", &[])?;
-                Ok(v)
             }
-            Err(e) => {
-                let _ = storage::exec("ROLLBACK", &[]);
-                Err(e)
-            }
+            Ok(value)
+        });
+        if result.is_err() {
+            // A failed COMMIT may leave a transaction open.
+            let _ = storage::exec("ROLLBACK", &[]);
         }
+        result
     }
 
-    /// Queues `bodies` (at most [`MAX_BATCH`]) in one durable statement,
+    /// Queues `bodies` (at most [`MAX_BATCH`]) in one durable transaction,
     /// visible after `delay_ms`; returns their ids. With a push consumer,
     /// sets the alarm.
     pub fn send(config: &Config, bodies: &[Vec<u8>], delay_ms: u64) -> Result<Vec<u64>, Error> {
@@ -686,6 +733,9 @@ pub mod store {
                 format!("more than {MAX_BATCH} messages"),
             ));
         }
+        if bodies.iter().any(|b| b.len() > MAX_MESSAGE) {
+            return Err(Error::Refused(413, "message too large".into()));
+        }
         let now = now();
         let visible = now.saturating_add(delay_ms);
         // One multi-row INSERT: all or none, and one durable write.
@@ -696,18 +746,23 @@ pub mod store {
             sql.push_str(if i == 0 { "(?, ?, ?)" } else { ", (?, ?, ?)" });
             args.extend(params![body.as_slice(), int(now), int(visible)]);
         }
-        let own = crate::life::own();
-        counts_on(&mut crate::schema::Host, own.as_deref(), now).map_err(internal)?;
-        storage::exec_durable(&sql, &args)?;
-        // AUTOINCREMENT with one writer: one statement's rows take
-        // consecutive ids, ending at the last one inserted.
-        let rows = storage::query("SELECT last_insert_rowid() AS id", &[])?;
-        let last = uint(rows.get(0, "id"));
-        let first = last + 1 - bodies.len() as u64;
-        if config.consumer.is_some() {
-            wake_by(visible);
-        }
-        Ok((first..=last).collect())
+        let own = own();
+        in_transaction(|| {
+            counts_on(&mut crate::schema::Host, own.as_deref(), now).map_err(internal)?;
+            storage::exec(&sql, &args)?;
+            // AUTOINCREMENT with one writer: one statement's rows take
+            // consecutive ids, ending at the last one inserted.
+            let rows = storage::query("SELECT last_insert_rowid() AS id", &[])?;
+            let last = uint(rows.get(0, "id"));
+            if last < bodies.len() as u64 {
+                return Err(Error::Storage("missing inserted message id".into()));
+            }
+            let first = last + 1 - bodies.len() as u64;
+            if config.consumer.is_some() {
+                wake_by(visible);
+            }
+            Ok(((first..=last).collect(), true))
+        })
     }
 
     /// Sets the alarm to `at` unless one is already due by then.
@@ -719,7 +774,7 @@ pub mod store {
 
     /// Moves visible messages that had all their attempts to the
     /// dead-letter table.
-    fn bury_exhausted(config: &Config, now: u64) -> Result<(), Error> {
+    fn bury_exhausted(config: &Config, now: u64) -> Result<bool, Error> {
         let args = params![int(now), i64::from(config.max_attempts)];
         storage::exec(
             "INSERT OR REPLACE INTO wasmkeep_queue_dead
@@ -729,11 +784,134 @@ pub mod store {
              FROM wasmkeep_queue WHERE visible_at <= ?1 AND attempts >= ?2",
             &args,
         )?;
-        storage::exec(
+        let buried = storage::exec(
             "DELETE FROM wasmkeep_queue WHERE visible_at <= ?1 AND attempts >= ?2",
             &args,
         )?;
-        Ok(())
+        Ok(buried > 0)
+    }
+
+    /// Moves messages that no call can carry out of the first `max` visible
+    /// ones to the dead-letter table, before anything counts an attempt.
+    /// The largest rows leave no room for a reason: the listing gives it.
+    fn set_aside_too_large(max: u32, now: u64) -> Result<bool, Error> {
+        let mut changed = false;
+        loop {
+            let rows = storage::query(
+                "SELECT id FROM (SELECT id, length(body) AS size FROM wasmkeep_queue
+                 WHERE visible_at <= ?1 ORDER BY visible_at, id LIMIT ?2) WHERE size > ?3",
+                &params![
+                    int(now),
+                    i64::from(max.min(MAX_BATCH as u32)),
+                    MAX_CARRIED as i64
+                ],
+            )?;
+            if rows.is_empty() {
+                return Ok(changed);
+            }
+            for i in 0..rows.len() {
+                let id = int(uint(rows.get(i, "id")));
+                storage::exec(
+                    "INSERT OR REPLACE INTO wasmkeep_queue_dead
+                         (id, body, enqueued_at, attempts, failed_at, reason)
+                     SELECT id, body, enqueued_at, attempts, ?2, ''
+                     FROM wasmkeep_queue WHERE id = ?1",
+                    &params![id, int(now)],
+                )?;
+                storage::exec("DELETE FROM wasmkeep_queue WHERE id = ?1", &params![id])?;
+            }
+            changed = true;
+        }
+    }
+
+    /// Which rows a batch is of.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Of {
+        Visible,
+        Dead,
+        /// Without the bodies that no call can carry.
+        DeadForACall,
+    }
+
+    // Select the same ordered prefix twice, first without loading blobs.
+    // 1 KiB covers the result and column names, 512 bytes per row covers
+    // seven SQL cells and their allocations, more than the wire frame.
+    fn batch_rows(of: Of, limit: u32, now: u64) -> Result<crate::Rows, Error> {
+        let dead = of != Of::Visible;
+        let (tail, extra, bytes) = if dead {
+            (
+                "FROM wasmkeep_queue_dead ORDER BY failed_at, id LIMIT ?1",
+                ", failed_at, reason, length(body) AS stored",
+                " + length(CAST(reason AS BLOB))",
+            )
+        } else {
+            (
+                "FROM wasmkeep_queue WHERE visible_at <= ?2 ORDER BY visible_at, id LIMIT ?1",
+                "",
+                "",
+            )
+        };
+        let source = if of == Of::DeadForACall {
+            format!("CASE WHEN length(body) > {MAX_CARRIED} THEN x'' ELSE body END")
+        } else {
+            "body".into()
+        };
+        let mut args = params![i64::from(limit.min(MAX_BATCH as u32))];
+        if !dead {
+            args.push(int(now).into());
+        }
+        let sizes = storage::query(
+            &format!("SELECT length({source}){bytes} AS size {tail}"),
+            &args,
+        )?;
+        if sizes.is_empty() {
+            return Ok(sizes);
+        }
+        let mut left = MAX_BODY as u64 - 1024;
+        let mut count = 0;
+        for i in 0..sizes.len() {
+            let size = uint(sizes.get(i, "size"));
+            let Some(rest) = left.checked_sub(size + 512) else {
+                break;
+            };
+            left = rest;
+            count += 1;
+        }
+        // An old SDK could store a message that fits the wire but exceeds
+        // one SQL result. Read that first body in two parts, without ever
+        // skipping it for a smaller message.
+        let split = count == 0;
+        args[0] = Value::Integer(if split { 1 } else { count });
+        const HALF: usize = MAX_BODY / 2;
+        let body = if split {
+            format!("substr(body, 1, {HALF})")
+        } else {
+            source
+        };
+        let mut rows = storage::query(
+            &format!("SELECT id, {body} AS body, enqueued_at, attempts{extra} {tail}"),
+            &args,
+        )?;
+        if split {
+            let table = if dead {
+                "wasmkeep_queue_dead"
+            } else {
+                "wasmkeep_queue"
+            };
+            let rest = storage::query(
+                &format!("SELECT substr(body, {HALF} + 1) AS rest FROM {table} WHERE id = ?1"),
+                &params![int(uint(rows.get(0, "id")))],
+            )?;
+            let Some(Value::Blob(first)) = rows.values.first_mut().and_then(|r| r.get_mut(1))
+            else {
+                return Err(Error::Storage("missing message body".into()));
+            };
+            let Some(Value::Blob(last)) = rest.get(0, "rest") else {
+                return Err(Error::Storage("missing message tail".into()));
+            };
+            first.extend_from_slice(last);
+        }
+        Ok(rows)
     }
 
     /// Leases up to `max` visible messages until `visibility_ms` from now;
@@ -742,12 +920,9 @@ pub mod store {
         let now = now();
         let until = now.saturating_add(visibility_ms);
         in_transaction(|| {
-            bury_exhausted(config, now)?;
-            let rows = storage::query(
-                "SELECT id, body, enqueued_at, attempts FROM wasmkeep_queue
-                 WHERE visible_at <= ?1 ORDER BY visible_at, id LIMIT ?2",
-                &params![int(now), i64::from(max)],
-            )?;
+            let aside = set_aside_too_large(max, now)?;
+            let buried = bury_exhausted(config, now)?;
+            let rows = batch_rows(Of::Visible, max, now)?;
             let mut messages = Vec::with_capacity(rows.len());
             for i in 0..rows.len() {
                 let id = uint(rows.get(i, "id"));
@@ -767,22 +942,39 @@ pub mod store {
                         .to_vec(),
                 });
             }
-            Ok(messages)
+            let changed = aside || buried || !messages.is_empty();
+            Ok((messages, changed))
         })
     }
 
     /// Applies outcomes to leased messages; one flag per item, `true` where
     /// `(id, attempt)` was the current lease.
     pub fn settle(config: &Config, items: &[(u64, u32, Outcome)]) -> Result<Vec<bool>, Error> {
+        settle_leased(config, items, now())
+    }
+
+    /// `live_at`: a lease that ran out by then is no longer current. A push delivery gives 0:
+    /// the queue waits for the consumer in one event, so nobody leased its messages meanwhile,
+    /// and work that took longer than the visibility timeout is done all the same.
+    pub(super) fn settle_leased(
+        config: &Config,
+        items: &[(u64, u32, Outcome)],
+        live_at: u64,
+    ) -> Result<Vec<bool>, Error> {
         let now = now();
         let mut earliest = None::<u64>;
-        let flags = in_transaction(|| {
+        in_transaction(|| {
             let mut flags = Vec::with_capacity(items.len());
             for &(id, attempt, outcome) in items {
+                if attempt == 0 || id > i64::MAX as u64 {
+                    flags.push(false);
+                    continue;
+                }
                 let changed = match outcome {
                     Outcome::Ack => storage::exec(
-                        "DELETE FROM wasmkeep_queue WHERE id = ?1 AND attempts = ?2",
-                        &params![int(id), i64::from(attempt)],
+                        "DELETE FROM wasmkeep_queue WHERE id = ?1 AND attempts = ?2
+                         AND settled_attempt <> attempts AND visible_at > ?3",
+                        &params![int(id), i64::from(attempt), int(live_at)],
                     )?,
                     Outcome::Retry(delay) => {
                         // Out of attempts: visible at once, so the next lease
@@ -793,21 +985,26 @@ pub mod store {
                             delay.unwrap_or_else(|| config.backoff(attempt))
                         };
                         let at = now.saturating_add(delay);
-                        earliest = Some(earliest.map_or(at, |e| e.min(at)));
-                        storage::exec(
-                            "UPDATE wasmkeep_queue SET visible_at = ?3 WHERE id = ?1 AND attempts = ?2",
-                            &params![int(id), i64::from(attempt), int(at)],
-                        )?
+                        let changed = storage::exec(
+                            "UPDATE wasmkeep_queue SET visible_at = ?3, settled_attempt = attempts
+                             WHERE id = ?1 AND attempts = ?2
+                             AND settled_attempt <> attempts AND visible_at > ?4",
+                            &params![int(id), i64::from(attempt), int(at), int(live_at)],
+                        )?;
+                        if changed == 1 {
+                            earliest = Some(earliest.map_or(at, |e| e.min(at)));
+                        }
+                        changed
                     }
                 };
                 flags.push(changed == 1);
             }
-            Ok(flags)
-        })?;
-        if let (Some(at), Some(_)) = (earliest, &config.consumer) {
-            wake_by(at);
-        }
-        Ok(flags)
+            if let (Some(at), Some(_)) = (earliest, &config.consumer) {
+                wake_by(at);
+            }
+            let changed = flags.contains(&true);
+            Ok((flags, changed))
+        })
     }
 
     /// Message counts.
@@ -828,13 +1025,32 @@ pub mod store {
         })
     }
 
-    /// The oldest `limit` dead letters.
+    /// The oldest `limit` dead letters. Fewer when their bodies fill
+    /// 16 MiB, and one that alone is larger than a call can carry whole.
     pub fn dead_letters(limit: u32) -> Result<Vec<DeadLetter>, Error> {
-        let rows = storage::query(
-            "SELECT id, body, enqueued_at, attempts, failed_at, reason FROM wasmkeep_queue_dead
-             ORDER BY failed_at, id LIMIT ?1",
-            &params![i64::from(limit)],
-        )?;
+        dead_batch(Of::Dead, limit)
+    }
+
+    /// As [`Client::dead_letters`] gets them: a body that no call can carry
+    /// is left out, and the reason says so.
+    pub(super) fn dead_letters_for_a_call(limit: u32) -> Result<Vec<DeadLetter>, Error> {
+        dead_batch(Of::DeadForACall, limit)
+    }
+
+    fn reason(rows: &crate::Rows, i: usize) -> String {
+        let size = uint(rows.get(i, "stored"));
+        if size > MAX_CARRIED as u64 {
+            return format!(
+                "too large: {size} bytes do not fit in one call. The body is kept, \
+                 and the queue's own class reads it with dead_letters"
+            );
+        }
+        let reason = rows.get(i, "reason").and_then(Value::as_str);
+        reason.unwrap_or_default().to_owned()
+    }
+
+    fn dead_batch(of: Of, limit: u32) -> Result<Vec<DeadLetter>, Error> {
+        let rows = batch_rows(of, limit, 0)?;
         Ok((0..rows.len())
             .map(|i| DeadLetter {
                 message: Message {
@@ -848,11 +1064,7 @@ pub mod store {
                         .to_vec(),
                 },
                 failed_at: uint(rows.get(i, "failed_at")),
-                reason: rows
-                    .get(i, "reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                reason: reason(&rows, i),
             })
             .collect())
     }
@@ -917,7 +1129,7 @@ pub mod store {
                         .collect()
                 }
             };
-            settle(config, &items)?;
+            settle_leased(config, &items, 0)?;
         }
         // The next alarm: the earliest message to become visible. Messages
         // still ready make that now, so the next batch goes at once.
@@ -931,8 +1143,14 @@ pub mod store {
 
     /// Keeps the delivery error with each message about to be retried, so
     /// a dead letter says why.
-    fn record_failure(batch: &[Message], reason: &str) -> Result<(), Error> {
+    pub(super) fn record_failure(batch: &[Message], reason: &str) -> Result<(), Error> {
+        // A consumer error can itself fill a call. Keep room for the body
+        // when saving the failure and when moving the row to dead letters.
         for m in batch {
+            // Older bodies may leave less than 4 KiB. Reserve 96 bytes
+            // for the frame and the "attempts exhausted" prefix.
+            let limit = MAX_BODY.saturating_sub(m.body.len() + 96).min(4096);
+            let reason = &reason[..reason.floor_char_boundary(limit)];
             storage::exec(
                 "UPDATE wasmkeep_queue SET last_error = ?2 WHERE id = ?1",
                 &params![int(m.id), reason],
@@ -1009,7 +1227,7 @@ pub mod store {
             }
             (Method::Get, "/dead") => {
                 let limit = u32::try_from(number("limit").unwrap_or(100)).unwrap_or(u32::MAX);
-                dead_letters(limit).map(|d| encode_dead(&d))
+                dead_letters_for_a_call(limit).map(|d| encode_dead(&d))
             }
             _ => return (404, b"not a queue operation\n".to_vec()),
         };
@@ -1022,8 +1240,215 @@ pub mod store {
 }
 
 #[cfg(test)]
+mod upgrade_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue() -> Config {
+        store::init_tables().unwrap();
+        Config::new()
+    }
+
+    #[test]
+    fn push_send_commits_ids_and_earliest_alarm_together() {
+        let config = queue().consumer("worker/main");
+        assert_eq!(
+            store::send(&config, &[vec![1], vec![2]], 20).unwrap(),
+            [1, 2]
+        );
+        store::send(&config, &[vec![3]], 30).unwrap();
+        store::send(&config, &[vec![4]], 10).unwrap();
+        assert_eq!(
+            storage::DURABLE.take(),
+            [1020, 1020, 1010].map(|at| ("COMMIT".into(), Some(at)))
+        );
+    }
+
+    #[test]
+    fn a_failed_commit_returns_neither_ids_nor_leases() {
+        let c = queue().consumer("worker/main");
+        storage::FAIL_COMMIT.set(true);
+        assert!(matches!(
+            store::send(&c, &[vec![1]], 0),
+            Err(Error::Storage(_))
+        ));
+        assert_eq!(store::stats().unwrap().ready, 0);
+        assert_eq!(alarms::get_alarm(), None);
+        assert_eq!(store::send(&c, &[vec![1]], 0).unwrap(), [1]);
+        storage::FAIL_COMMIT.set(true);
+        assert!(matches!(store::lease(&c, 1, 100), Err(Error::Storage(_))));
+        assert_eq!(store::lease(&c, 1, 100).unwrap()[0].attempt, 1);
+    }
+
+    #[test]
+    fn only_a_live_unsettled_attempt_can_settle() {
+        use Outcome::{Ack, Retry};
+        let c = queue().max_attempts(2);
+        store::send(&c, &[vec![1], vec![2]], 0).unwrap();
+        assert_eq!(
+            store::settle(&c, &[(1, 0, Ack), (2, 0, Retry(None))]).unwrap(),
+            [false, false]
+        );
+        assert_eq!(store::lease(&c, 2, 10).unwrap().len(), 2);
+        let retry = (1, 1, Retry(Some(20)));
+        assert_eq!(
+            store::settle(&c, &[retry, retry, (1, 1, Ack)]).unwrap(),
+            [true, false, false]
+        );
+        storage::NOW.set(1010);
+        assert_eq!(
+            store::settle(&c, &[(2, 1, Ack), (2, 1, Retry(None))]).unwrap(),
+            [false, false]
+        );
+        let batch = store::lease(&c, 2, 100).unwrap();
+        assert_eq!((batch.len(), batch[0].id, batch[0].attempt), (1, 2, 2));
+        storage::NOW.set(1020);
+        assert_eq!(store::lease(&c, 2, 100).unwrap()[0].attempt, 2);
+        assert_eq!(
+            store::settle(
+                &c,
+                &[
+                    (1, 1, Ack),
+                    (1, 2, Retry(Some(100))),
+                    (1, 2, Ack),
+                    (2, 2, Ack)
+                ]
+            )
+            .unwrap(),
+            [false, true, false, true]
+        );
+        assert!(store::lease(&c, 2, 10).unwrap().is_empty());
+        let dead = store::dead_letters(2).unwrap();
+        assert_eq!(
+            (dead.len(), dead[0].message.id, dead[0].message.attempt),
+            (1, 1, 2)
+        );
+    }
+
+    /// A consumer that took longer than the visibility timeout: what it says counts, once.
+    #[test]
+    fn a_push_delivery_settles_after_its_deadline() {
+        use Outcome::{Ack, Retry};
+        let c = queue().consumer("worker/main");
+        store::send(&c, &[vec![1], vec![2]], 0).unwrap();
+        assert_eq!(store::lease(&c, 2, 10).unwrap().len(), 2);
+        storage::NOW.set(1500);
+        let said = [(1, 1, Ack), (2, 1, Retry(Some(50)))];
+        assert_eq!(store::settle(&c, &said).unwrap(), [false, false]);
+        assert_eq!(store::settle_leased(&c, &said, 0).unwrap(), [true, true]);
+        assert_eq!(store::settle_leased(&c, &said, 0).unwrap(), [false, false]);
+        assert!(store::lease(&c, 2, 10).unwrap().is_empty());
+        storage::NOW.set(1550);
+        assert_eq!(store::lease(&c, 2, 10).unwrap()[0].attempt, 2);
+    }
+
+    #[test]
+    fn old_lease_survives_upgrade_and_retry_consumes_it() {
+        storage::exec(store::PATTERN.tables[0].ddl, &[]).unwrap();
+        storage::exec(
+            "INSERT INTO wasmkeep_queue(body,enqueued_at,visible_at,attempts)
+             VALUES(x'01',900,1100,1)",
+            &[],
+        )
+        .unwrap();
+        let c = queue();
+        store::init_tables().unwrap();
+        assert_eq!(
+            store::settle(&c, &[(1, 1, Outcome::Retry(Some(1)))]).unwrap(),
+            [true]
+        );
+        assert_eq!(store::settle(&c, &[(1, 1, Outcome::Ack)]).unwrap(), [false]);
+        // A rolled-back SDK updates only attempts and visibility on lease.
+        storage::NOW.set(1001);
+        storage::exec(
+            "UPDATE wasmkeep_queue SET attempts=2, visible_at=1200 WHERE id=1",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(store::settle(&c, &[(1, 2, Outcome::Ack)]).unwrap(), [true]);
+    }
+
+    #[test]
+    fn lease_commits_the_whole_batch_once_before_returning() {
+        let c = queue().max_attempts(2);
+        store::send(&c, &[vec![1], vec![2]], 0).unwrap();
+        storage::DURABLE.take();
+        let batch = store::lease(&c, 2, 10).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(storage::DURABLE.take(), [("COMMIT".into(), None)]);
+        storage::NOW.set(1010);
+        assert_eq!(store::lease(&c, 2, 10).unwrap()[0].attempt, 2);
+        assert_eq!(store::settle(&c, &[(1, 1, Outcome::Ack)]).unwrap(), [false]);
+        storage::NOW.set(1020);
+        assert!(store::lease(&c, 2, 10).unwrap().is_empty());
+        assert_eq!(store::dead_letters(2).unwrap().len(), 2);
+        assert_eq!(
+            storage::DURABLE.take().len(),
+            2,
+            "one re-lease and one burial"
+        );
+        assert!(store::lease(&c, 2, 10).unwrap().is_empty());
+        assert!(storage::DURABLE.take().is_empty());
+    }
+
+    #[test]
+    fn large_batches_lease_an_ordered_prefix_and_leave_the_rest_ready() {
+        let c = queue().max_attempts(1);
+        for i in 1..=9 {
+            store::send(&c, &[vec![i; 2 << 20]], 10).unwrap();
+        }
+        storage::NOW.set(1010);
+        for ids in [1..=7, 8..=9] {
+            let ms = store::lease(&c, 10, 100).unwrap();
+            assert_eq!(
+                ms.iter().map(|m| m.id).collect::<Vec<_>>(),
+                ids.collect::<Vec<_>>()
+            );
+            assert!(
+                ms.iter()
+                    .all(|m| m.attempt == 1 && u64::from(m.body[0]) == m.id)
+            );
+            assert!(encode_messages(&ms).len() <= MAX_BODY);
+        }
+        storage::NOW.set(1110);
+        assert!(store::lease(&c, 10, 100).unwrap().is_empty());
+        assert_eq!(store::stats().unwrap().dead, 9);
+        assert_eq!(store::dead_letters(10).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn an_oversize_message_refuses_the_whole_send() {
+        let c = queue().consumer("worker/main");
+        assert!(matches!(
+            store::send(&c, &[vec![1], vec![0; MAX_BODY - 12]], 0),
+            Err(Error::Refused(413, _))
+        ));
+        assert_eq!(store::stats().unwrap().ready, 0);
+        assert!(storage::DURABLE.take().is_empty());
+    }
+
+    #[test]
+    fn a_legacy_large_message_fits_in_one_delivery() {
+        let c = queue();
+        storage::exec(
+            "INSERT INTO wasmkeep_queue(body,enqueued_at,visible_at) VALUES(zeroblob(?1),900,900)",
+            &params![(MAX_BODY - 128) as i64],
+        )
+        .unwrap();
+        let ms = store::lease(&c, 10, 100).unwrap();
+        assert_eq!(ms[0].body.len(), MAX_BODY - 128);
+        assert!(encode_messages(&ms).len() <= MAX_BODY);
+        store::record_failure(&ms, &"error".repeat(1000)).unwrap();
+        drop(ms);
+        storage::NOW.set(1100);
+        let c = c.max_attempts(1);
+        assert!(store::lease(&c, 10, 100).unwrap().is_empty());
+        let dead = store::dead_letters(1).unwrap();
+        assert_eq!(dead[0].message.body.len(), MAX_BODY - 128);
+        assert!(encode_dead(&dead).len() <= MAX_BODY);
+    }
 
     #[test]
     fn backoff_doubles_and_caps() {

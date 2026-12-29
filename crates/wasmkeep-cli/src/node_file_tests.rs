@@ -1329,3 +1329,31 @@ fn sql_limits_can_only_tighten_the_nodes_budget() {
         );
     }
 }
+
+#[test]
+fn resident_floors_after_descriptor_budgeting() {
+    let mut file = parse_any(
+        &format!(
+            "{LISTEN}{}{}",
+            app("acme/shop", "shop-1", "min-resident = 63"),
+            app("acme/blog", "blog-1", "min-resident = 63")
+        ),
+        at(),
+    )
+    .unwrap();
+    let wanted = wasmkeep_server::fds::resident_limit(1000, 100);
+    let requested = wasmkeep_server::fds::Budget {
+        public_connections: 1024,
+        cluster_connections: wasmkeep_server::fds::CLUSTER_CONNECTIONS,
+        resident_actors: wanted,
+        socket_sessions: 50_000,
+    };
+    let budget = |file: &NodeFile| crate::serve_many::process_budget(file, requested, Some(1024));
+    let err = budget(&file).unwrap_err().to_string();
+    for detail in ["min-resident", "126", "1024", "63"] {
+        assert!(err.contains(detail), "{err}");
+    }
+    file.apps[0].min_resident = Some(31);
+    file.apps[1].min_resident = Some(32);
+    assert_eq!(budget(&file).unwrap().0.resident_actors, 63);
+}

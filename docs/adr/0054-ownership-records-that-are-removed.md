@@ -1653,7 +1653,7 @@ What the build found, and what it changed in the record above.
     | `blobs/`: the files of an incarnation that ended; `blob-sweeps/`: its record | DELETE | Never written again: the incarnation is in the key |
     | `blob-usage`: the app's count of bytes | PUT | An older count holds until the next one |
     | `secrets/`: a sealed version | DELETE | Never written again: numbers only go up |
-    | `probe/` | PUT, DELETE | Named at random for each check |
+    | `probe/` | PUT, DELETE | Named at random for each check. `probe/delete/<tenant>/<app>`, which `app delete` writes, is only put: a late one makes a `--recreate` wait longer |
 
     Commands that write to the bucket themselves have the same duty. Of `wasmkeep deploy`,
     the collection and the removal of a tombstone (`--recreate`) go through a client that

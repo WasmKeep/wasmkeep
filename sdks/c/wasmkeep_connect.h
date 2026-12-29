@@ -506,8 +506,8 @@ void wk_redis_replies_free(wk_redis_reply *out, size_t count);
 
 /* Why the last call failed, beside wk_error_kind() and wk_error():
  * - server: the server's permissions refused the message (the node's text);
- * - no-responders: nobody listens (no subscriber for a request, no stream for a
- *   publish to a stream): nothing was kept, safe to retry;
+ * - no-responders is a bare 503. Retry only if your services never send
+ *   that status themselves.
  * - jetstream: the stream refused the message and did not keep it (`code`, and
  *   `err_code`: 10071 for a wrong last sequence);
  * - not-allowed: the binding does not exist, this class is not listed, it has no
@@ -526,7 +526,7 @@ typedef struct wk_nats_error {
   uint16_t code;        /* for jetstream, else 0 */
   uint16_t err_code;    /* for jetstream, else 0 */
   bool unknown_outcome; /* the message may have been delivered or kept: send it again only if it is keyed */
-  bool safe_to_retry;   /* nothing was published */
+  bool safe_to_retry;   /* for no-responders, assumes no service sends a bare 503 */
 } wk_nats_error;
 wk_nats_error wk_nats_last_error(void);
 

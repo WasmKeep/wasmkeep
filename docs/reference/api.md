@@ -1462,7 +1462,7 @@ A JetStream stream's acknowledgement of a published message.
 | Case | |
 | --- | --- |
 | `server(string)` | The server refused the message: `Permissions Violation for Publish to "orders"`. |
-| `no-responders` | Nobody listens: no subscriber for a request, or no stream for a publish that asked for its acknowledgement. Nothing was kept. |
+| `no-responders` | The no-responders status. Retry only if your services never send a bare 503 themselves. |
 | `jetstream(jetstream-error)` | The stream refused the message, and did not keep it. |
 | `connect(connect-error)` |  |
 

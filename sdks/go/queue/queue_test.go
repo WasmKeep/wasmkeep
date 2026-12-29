@@ -99,10 +99,10 @@ func TestSendSendDelayedAndSendBatch(t *testing.T) {
 
 	answerWith = &answer{status: 200, body: encodeCounts([]uint64{1})}
 	_, err = jobs.SendBatch([][]byte{[]byte("a"), []byte("b")})
-	expectErr(t, err, ErrRefused, "queue answered 200: malformed reply from queue", 200)
+	expectErr(t, err, ErrCall, "queue answered 200: malformed reply from queue", 200)
 	answerWith = &answer{status: 200, body: encodeCounts(nil)}
 	_, err = jobs.Send([]byte("x"))
-	expectErr(t, err, ErrRefused, "", 200)
+	expectErr(t, err, ErrCall, "", 200)
 	answerWith = &answer{status: 413, body: []byte("more than 1000 messages\n")}
 	_, err = jobs.Send([]byte("x"))
 	expectErr(t, err, ErrRefused, "queue answered 413: more than 1000 messages", 413)

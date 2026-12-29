@@ -62,3 +62,19 @@ fn a_death_that_does_not_come_fails_the_test() {
     app.node_dies(After::Save("orders/other"));
     app.post(ORDERS).body("tea").send_until_answered();
 }
+
+#[test]
+fn a_key_cannot_confirm_a_different_order() {
+    let app = TestApp::start(".");
+    let post = |item: &str| {
+        app.post(ORDERS)
+            .header("idempotency-key", "k1")
+            .body(item)
+            .send_until_answered()
+            .status()
+    };
+    assert_eq!(post("tea"), 200);
+    assert_eq!(post("cake"), 409);
+    assert_eq!(post("tea"), 200);
+    assert_eq!(orders(&app), "tea\n");
+}

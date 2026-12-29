@@ -210,8 +210,16 @@ impl Connection {
         let deadline = ask.call.deadline;
         self.broken = true;
         let mut submitted = false;
-        let done = tokio::time::timeout_at(deadline, self.exchange(ask, &mut submitted)).await;
+        let mut refusal = None;
+        let done =
+            tokio::time::timeout_at(deadline, self.exchange(ask, &mut submitted, &mut refusal))
+                .await;
         let gone = self.written.load(Ordering::SeqCst) != before;
+        if !matches!(done, Ok(Ok(_)))
+            && let Some(error) = refusal
+        {
+            return Err(error);
+        }
         match done {
             Ok(Ok(answer)) => {
                 self.broken = !answer.kept;
@@ -229,7 +237,12 @@ impl Connection {
         }
     }
 
-    async fn exchange(&mut self, ask: Ask<'_>, submitted: &mut bool) -> Result<Answer, Broke> {
+    async fn exchange(
+        &mut self,
+        ask: Ask<'_>,
+        submitted: &mut bool,
+        refusal: &mut Option<Error>,
+    ) -> Result<Answer, Broke> {
         let (payload, now) = (sign::sha256(&ask.body), Moment::at(ask.call.now));
         let mut headers = ask.headers;
         headers.push(("host", self.target.authority()));
@@ -256,6 +269,7 @@ impl Connection {
         };
         let path = http::uri::PathAndQuery::try_from(path)
             .map_err(|_| Broke::Refused("the key cannot be sent"))?;
+        let put = ask.method == Method::PUT;
         let mut request = http::Request::new(Full::new(ask.body));
         *request.method_mut() = ask.method;
         *request.uri_mut() = http::Uri::from(path);
@@ -302,6 +316,23 @@ impl Connection {
         let closes = text(&head.headers, &header::CONNECTION)
             .is_some_and(|said| said.to_ascii_lowercase().contains("close"));
         let mut kept = head.version == http::Version::HTTP_11 && !closes;
+        // Keep a definitive refusal even if reading its diagnostic text
+        // fails. Other statuses can require the error code to classify.
+        if put && head.status == StatusCode::PRECONDITION_FAILED {
+            *refusal = Some(Error::Conflict);
+        } else if head.status == StatusCode::TOO_MANY_REQUESTS {
+            *refusal = Some(Error::unavailable("the bucket asks for fewer requests"));
+        }
+        // A successful write's body is only useful for session reuse.
+        if ask.effect == Effect::Writes && success && !hyper::body::Body::is_end_stream(&body) {
+            return Ok(Answer {
+                error: answer::Refusal::default(),
+                status: head.status,
+                headers: head.headers,
+                body: Bytes::new(),
+                kept: false,
+            });
+        }
         let mut read = BytesMut::new();
         while let Some(frame) = body.frame().await {
             let Ok(data) = frame.map_err(|_| Broke::Cut)?.into_data() else {
@@ -442,13 +473,16 @@ impl Connection {
                 }
                 Err(self.refusal(answer, Effect::Reads))
             }
-            (StatusCode::RANGE_NOT_SATISFIABLE, Some(_)) => {
-                // In a header, or in the document alone.
-                let said = content_range(&answer.headers).map(|(_, size)| size);
-                match said.or(answer.error.size) {
-                    Some(size) => Ok(Some((info(&answer.headers, size), Bytes::new()))),
-                    None => Err(self.refusal(answer, Effect::Reads)),
+            (StatusCode::RANGE_NOT_SATISFIABLE, Some((from, _))) => {
+                let header = content_range(&answer.headers).map(|(_, size)| size);
+                let Some(size) = header.or(answer.error.size) else {
+                    return Err(self.refusal(answer, Effect::Reads));
+                };
+                if from < size || answer.error.size.is_some_and(|n| n != size) {
+                    return Err(odd("the range refusal contradicts the object size"));
                 }
+                // The headers describe the error document, not the object.
+                Ok(Some((info(&HeaderMap::new(), size), Bytes::new())))
             }
             (StatusCode::PARTIAL_CONTENT, Some((from, len))) => {
                 let said = content_range(&answer.headers);

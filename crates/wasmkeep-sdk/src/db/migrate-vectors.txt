@@ -34,6 +34,9 @@ migrated|200|{"results":[]}|error database answered 200: malformed reply from da
 migrated|200|not JSON|error database answered 200: malformed reply from database
 migrated|409|{"error":"migration-failed","statement":1,"message":"migration 1 (from 0) failed: syntax error: near \"CREAT\": syntax error"}|error database answered 409: migration 1 (from 0) failed: syntax error: near "CREAT": syntax error
 migrated|409|{"error":"migrations-differ","statement":0,"message":"migration 0 (from 0) is another one here"}|error database answered 409: migration 0 (from 0) is another one here
+# A migration whose commit was made, and is not known to be durable: not one that failed, and
+# not an answer of the database's either, but a call whose outcome is not known.
+migrated|500|{"error":"unknown-outcome","statement":1,"message":"migration 1 (from 0) may have been kept: upload failed"}|error migration 1 (from 0) may have been kept: upload failed
 migrated|403|{"error":"forbidden","message":"no"}|error database answered 403: no
 migrated|413|{"error":"too-large","message":"request body over 9 bytes"}|error too large: request body over 9 bytes
 migrated|404|{"error":"not-found","message":"no such path /x"}|error database answered 404: no such path /x (a database class that is older than this client takes no migrations from it: deploy db.wasm of 0.21 or later, or leave them out of the client)

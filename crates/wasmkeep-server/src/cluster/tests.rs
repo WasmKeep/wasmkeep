@@ -531,6 +531,10 @@ async fn an_unready_node_leaves_command_claims_for_ready_nodes() {
         Err(object_store::Error::NotFound { .. })
     ));
     assert!(b.claim_ask(&key).await.unwrap());
+    // A delayed check must not let the first node take the same call.
+    a.app_checked();
+    assert!(!a.claim_ask(&key).await.unwrap());
+    a.expect_app_check();
     let body = store.get(&claimed).await.unwrap().bytes().await.unwrap();
     assert_eq!(&body[..], b"b\n");
 

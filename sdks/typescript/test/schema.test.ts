@@ -28,7 +28,7 @@ const PATTERNS: Pattern[] = [WORKFLOW];
 const NOTE: Pattern = { name: "note", version: 1, tables: [{ name: "note", ddl: "CREATE TABLE IF NOT EXISTS note (id INTEGER PRIMARY KEY, said TEXT NOT NULL)", columns: [["id", "INTEGER"], ["said", "TEXT"]] }] };
 
 type Columns = [string, string][];
-interface Form { pattern: string; version: number; sdks: string[]; tables: { table: string; columns: Columns }[] }
+interface Form { pattern: string; version: number; sdks: string[]; tables: { table: string; columns: Columns; added?: Columns }[] }
 const fixture = JSON.parse(readFileSync("../../conformance/schema/patterns.json", "utf8")) as { record: { table: string; columns: Columns }; patterns: Form[] };
 const listed = (sdk: string) => fixture.patterns.filter(p => p.sdks.includes(sdk)).map(p => ({ pattern: p.pattern, version: p.version, tables: p.tables }));
 const declared = (p: Pattern) => ({ pattern: p.name, version: p.version, tables: p.tables.map(t => ({ table: t.name, columns: t.columns.map(([c, ty]) => [c, ty]) })) });
@@ -154,6 +154,22 @@ test("a table of the same form with more or fewer columns opens", () => {
     ensure(db, WORKFLOW);
     ensure(db, NOTE);
     assert.equal(db.changes(), before);
+});
+
+test("every form opens with columns added to it", () => {
+    // One that a later release added, or will: an SDK that does not know it
+    // opens the table, and writes nothing.
+    for (const form of fixture.patterns.filter(p => p.sdks.includes("typescript"))) {
+        const p = PATTERNS.find(q => q.name === form.pattern)!;
+        const db = new Db();
+        db.create(p);
+        for (const t of form.tables)
+            for (const [column, type] of [...(t.added ?? []), ["of_a_later_release", "INTEGER"]])
+                db.db.exec(`ALTER TABLE ${t.table} ADD COLUMN ${column} ${type} NOT NULL DEFAULT 0`);
+        const before = db.changes();
+        ensure(db, p);
+        assert.equal(db.changes(), before);
+    }
 });
 
 test("a pattern's init checks the form first", () => {

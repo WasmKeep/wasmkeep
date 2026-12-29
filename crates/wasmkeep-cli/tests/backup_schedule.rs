@@ -255,6 +255,80 @@ async fn missing_key_after_publication() {
     t.refused().await;
 }
 
+/// The body of an encrypted file is damaged where the app keeps it. The archive has the very bytes,
+/// and no restore would take them: that is no verified backup, and nothing is removed for it.
+#[tokio::test]
+async fn an_encrypted_file_that_does_not_open_is_not_verified() {
+    use wasmkeep_server::sealed::{ObjectName, file::seal_file};
+    use wasmkeep_server::state_keys::Use;
+    let t = Timer::new().await;
+    let (key, _) = sealed_app::secrets_key(t.dir.path(), "shop.key");
+    let root = wasmkeep_cluster::state_root::StateRoot::new("prod", "acme", "shop");
+    let app = sealed_app::seal_app(&t.live.store, &root, &key, Use::SealedOnly).await;
+    sealed_app::seal_files(&app, &key).await;
+    let data_key = app.read(std::slice::from_ref(&key), 0).await.unwrap();
+    let epoch = wasmkeep_server::blobs::epoch(None, None);
+    let files = format!("prod/state/acme/shop/blobs/{epoch}/_front/main/0");
+    t.live
+        .store
+        .delete(&Key::from(format!("{files}/file")))
+        .await
+        .unwrap();
+    // The name is the app's. What the journal says is not made of it.
+    let name = ObjectName::file(&root, "_front/main/0", "secrets key");
+    let good = seal_file(&data_key, &name, "text/plain", b"hello").unwrap();
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let at = Key::from(format!("{files}/secrets key"));
+    let given = ["--secrets-key", "shop.key"];
+    for (body, result) in [(good, "verified"), (bad, "failed")] {
+        t.live.store.put(&at, body.into()).await.unwrap();
+        let before = t.state();
+        let mut timer = t.start(&given);
+        let state = t.wait(&mut timer, result).await;
+        timer.kill().await.unwrap();
+        let id = state["id"].as_str().unwrap();
+        let report = Key::from(format!("shop/runs/{id}/verified"));
+        let report = t.archive.store.get(&report).await.unwrap();
+        let report: Value = serde_json::from_slice(&report.bytes().await.unwrap()).unwrap();
+        if result == "verified" {
+            assert_eq!(report["sealed_files_opened"], 1);
+            // The next slot is due.
+            let mut next = state.clone();
+            next["next"] = json!(next["next"].as_u64().unwrap() - 5 * 3600);
+            t.write(&next);
+        } else {
+            assert_eq!(state["last_verified"], before["last_verified"]);
+            assert_eq!(report["refused"], "archive verification failed");
+        }
+    }
+}
+
+/// The archive's check ends long after the copy began. How old the backup is counts from there: a
+/// run that is verified late, or again, is no newer for it.
+#[tokio::test]
+async fn a_backup_verified_late_is_as_old_as_its_copy() {
+    let t = Timer::new().await;
+    let pending = t.interrupt("/verified", &[]).await;
+    let id = pending["id"].as_str().unwrap();
+    let complete = Key::from(format!("shop/runs/{id}/complete"));
+    let complete = t.archive.store.get(&complete).await.unwrap();
+    let complete: Value = serde_json::from_slice(&complete.bytes().await.unwrap()).unwrap();
+    let began = complete["began_ms"].as_u64().unwrap() / 1000;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let mut timer = t.start(&[]);
+    let state = t.wait(&mut timer, "verified").await;
+    timer.kill().await.unwrap();
+    assert!(state["last_verified"].as_u64().unwrap() >= began + 2);
+    let metrics = fs::read_to_string(t.dir.path().join("shop.prom")).unwrap();
+    let first = metrics.lines().next().unwrap();
+    assert_eq!(state["copy_began"], began);
+    assert!(
+        first.ends_with(&format!(" {began}")),
+        "{first}, not {began}"
+    );
+}
+
 #[tokio::test]
 async fn partial_latest_is_never_success() {
     let t = Timer::new().await;
@@ -298,15 +372,15 @@ async fn one_process_and_only_the_last_missed_slot() {
     assert_eq!(
         metrics,
         format!(
-            "wasmkeep_backup_last_verified_timestamp_seconds{{tenant=\"acme\",app=\"shop\"}} {}\nwasmkeep_backup_alert_after_seconds{{tenant=\"acme\",app=\"shop\"}} 93600\n",
-            state["last_verified"]
+            "wasmkeep_backup_verified_copy_timestamp_seconds{{tenant=\"acme\",app=\"shop\"}} {}\nwasmkeep_backup_alert_after_seconds{{tenant=\"acme\",app=\"shop\"}} 93600\n",
+            state["copy_began"]
         )
     );
     first.kill().await.unwrap();
     // The clock went back. The saved high water mark stays ahead of it.
     let mut future = state.clone();
     future["next"] = json!(next + 50 * 3600);
-    future["last_verified"] = json!(next + 49 * 3600);
+    future["copy_began"] = json!(next + 49 * 3600);
     t.write(&future);
     assert!(
         !t.command()
@@ -328,7 +402,7 @@ async fn one_process_and_only_the_last_missed_slot() {
     assert_eq!(t.state(), future);
     backward.kill().await.unwrap();
     let mut old = state;
-    old["last_verified"] = json!(old["last_verified"].as_u64().unwrap() - 27 * 3600);
+    old["copy_began"] = json!(old["copy_began"].as_u64().unwrap() - 27 * 3600);
     t.write(&old);
     assert!(
         !t.command()

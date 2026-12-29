@@ -248,3 +248,9 @@ test("a third-party input codec that throws makes that entry invalid-request, no
   const bb = c.call("a/5", badBody);
   assert(!bb.ok && bb.failure.kind === "invalid-request");
 });
+
+test("a leading U+FEFF cannot turn a non-JSON reply into a typed success", () => {
+  const { c } = client(() => ({ status: 200, headers: {}, body: enc.encode('\uFEFF{"count":1}') }));
+  const r = c.call("a/b", addItem, { sku: "s", qty: 1 });
+  assert(!r.ok && r.failure.kind === "invalid-response");
+});

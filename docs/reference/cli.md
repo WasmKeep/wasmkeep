@@ -25,6 +25,25 @@ Usage: `wasmkeep [OPTIONS] <COMMAND>`
 | `--operator <NAME>` |  | Declare who makes a recorded change. |
 | `--malloc-arena-max <MALLOC_ARENA_MAX>` | `cores, clamped to 2..8` | glibc arena cap before threads start; 0 preserves glibc/environment defaults. |
 
+### `wasmkeep logs`
+
+Read one app's system journal on this machine or across SSH hosts
+
+Usage: `wasmkeep logs [OPTIONS] --app <TENANT/APP>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--app <TENANT/APP>` |  | Read only this TENANT/APP |
+| `--nodes <NODES>` |  | File of node names, SSH host aliases and system units |
+| `--local` |  | Run journalctl here without SSH |
+| `--read-journal` |  | Fixed SSH command. |
+| `--unit <UNIT>` |  | System service on this host. |
+| `--since <SINCE>` | `10m` | How far back to start |
+| `--follow` |  | Keep reading until Ctrl-C |
+| `--actor <CLASS/NAME>` |  | Read one actor |
+| `--level <LEVEL>` | `trace` | Minimum severity. One of: trace, debug, info, warn, error. |
+| `--json` |  | Print one JSON object per event |
+
 ### `wasmkeep inspect`
 
 Open a local, read-only bucket inspector
@@ -123,8 +142,8 @@ Usage: `wasmkeep backup schedule [OPTIONS] --state <STATE>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `--state <STATE>` |  | Local directory for this app's lock and state |
-| `--status` |  | Print the last verified time and exit. |
-| `--alert-after-hours <ALERT_AFTER_HOURS>` | `26` | Fail status if the last verification is older than this |
+| `--status` |  | Print how old the last verified backup is, and exit. |
+| `--alert-after-hours <ALERT_AFTER_HOURS>` | `26` | Fail status if the last verified backup is older than this, in hours |
 | `--app <APP>` |  | One app, TENANT/APP |
 | `--bucket <BUCKET>` |  | Source s3://BUCKET[/PREFIX]. Uses the process environment |
 | `--to <TO>` |  | Archive s3://BUCKET[/PREFIX]. Use a prefix just for this app |
@@ -206,6 +225,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `[COMPONENT]` | | The front: a stateless component (.wasm exporting wasi:http/incoming-handler) for every path outside /actor/ and /_wasmkeep/. It may call the --actor classes with actors.call, and read its values (--front-env) with env.get. |
+| `--log-format <LOG_FORMAT>` | `text` | Write plain text or one JSON event per line to stderr. One of: text, json. |
 | `--assets-cache-bytes <ASSETS_CACHE_BYTES>` | `1073741824` | Process-wide static asset disk cache ceiling in bytes |
 | `--project <PATH>` |  | Serve a project file on this one node, without a bucket: PATH is `wasmkeep.toml` or its directory. |
 | `--actor <CLASS=PATH>` |  | Actor class served at `/actor/<CLASS>/<name>/...`, as CLASS=PATH to a component implementing the wasmkeep:actor world. |

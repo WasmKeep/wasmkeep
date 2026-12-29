@@ -15,12 +15,15 @@ char fake_header[512];
 
 const char *wk_error(void) { return ""; }
 const char *wk_error_kind(void) { return ""; }
-int64_t wk_now_ms(void) { return 1000; }
+int64_t fake_now = 1000, fake_delay;
+size_t fake_length;
+int64_t wk_now_ms(void) { return fake_now; }
 
 bool wk_call_with_headers(const char *address, const char *method, const char *path, const wk_header *headers,
                           size_t count, const void *body, size_t body_len, wk_call_response *out) {
   (void)method, (void)headers, (void)count;
   fake_calls++;
+  fake_now += fake_delay;
   snprintf(fake_address, sizeof fake_address, "%s", address);
   snprintf(fake_path, sizeof fake_path, "%s", path);
   /* As it is, NULs and all, and zeros after it. */
@@ -28,7 +31,7 @@ bool wk_call_with_headers(const char *address, const char *method, const char *p
   if (body) memcpy(fake_body, body, body_len < sizeof fake_body ? body_len : sizeof fake_body - 1);
   memset(out, 0, sizeof *out);
   out->status = fake_status;
-  out->body = wk_bytes_dup(fake_answer, strlen(fake_answer));
+  out->body = wk_bytes_dup(fake_answer, fake_length ? fake_length : strlen(fake_answer));
   out->raw_ = (void *)out->body.ptr;
   return true;
 }

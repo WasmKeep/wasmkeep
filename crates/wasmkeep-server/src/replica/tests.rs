@@ -281,6 +281,8 @@ pub(crate) struct PutFaults {
     /// flight as long as a test wants, landing when it says.
     gate_next: std::sync::atomic::AtomicU32,
     gate: tokio::sync::Semaphore,
+    /// Report the next snapshot PUT and leave it pending until cancelled.
+    snapshot: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// The next listings never yield (a bucket that stalls).
     hang_list_next: std::sync::atomic::AtomicU32,
 }
@@ -303,6 +305,7 @@ impl PutFaults {
             on_put: std::sync::Mutex::new(None),
             gate_next: std::sync::atomic::AtomicU32::new(0),
             gate: tokio::sync::Semaphore::new(0),
+            snapshot: Default::default(),
             hang_list_next: std::sync::atomic::AtomicU32::new(0),
         })
     }
@@ -311,6 +314,12 @@ impl PutFaults {
     /// bucket held still.
     pub(crate) fn hold_segments(&self, n: u32) {
         self.gate_next.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn stall_snapshot(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (sent, started) = tokio::sync::oneshot::channel();
+        *self.snapshot.lock().unwrap() = Some(sent);
+        started
     }
 
     /// Lets one gated segment upload go on and land.
@@ -344,6 +353,13 @@ impl ObjectStore for PutFaults {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        if location.as_ref().contains("/snapshot/") {
+            let stall = self.snapshot.lock().unwrap().take();
+            if let Some(sent) = stall {
+                let _ = sent.send(());
+                std::future::pending::<()>().await;
+            }
+        }
         if location.as_ref().contains("/wal/") {
             let n = self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             if n == self.call_at_put.load(std::sync::atomic::Ordering::SeqCst)
@@ -1532,6 +1548,7 @@ fn a_periodic_snapshots_attempt_is_short_whatever_the_database() {
 /// through the pause before its resend.
 async fn pauses_without_its_place(fail_get_next: u32, cut_get_next: u32) {
     let store = Arc::new(PutFaults {
+        snapshot: Default::default(),
         inner: InMemory::new(),
         hang_next: 0.into(),
         land_then_hang_next: 0.into(),

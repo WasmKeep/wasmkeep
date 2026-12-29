@@ -61,7 +61,7 @@ export class IncomingBody {
             left = left.subarray(part.length);
             return part;
         }
-        return { read, subscribe: () => disposable, ...disposable };
+        return { read, blockingRead: read, subscribe: () => disposable, ...disposable };
     }
     static finish(_b: IncomingBody) {
         return { get: () => ({ tag: "ok", val: { tag: "ok", val: undefined } }), subscribe: () => disposable, ...disposable };
@@ -92,3 +92,7 @@ export function handle(request: OutgoingRequest, _options: RequestOptions) {
 }
 
 export function poll(pollables: unknown[]) { return Uint32Array.from(pollables.keys()); }
+
+// Importing toRequest also links the response side of the handler.
+export class OutgoingResponse {}
+export class ResponseOutparam {}

@@ -36,8 +36,8 @@ const c = @import("wasmkeep_c");
 /// Why a call failed; `wk.lastError()` says it in words, and `lastFailure()`
 /// what it means for a retry.
 /// - `Server`: the server's permissions refused the message (the node's text);
-/// - `NoResponders`: nobody listens (no subscriber for a request, no stream for
-///   a publish to a stream): nothing was kept, safe to retry;
+/// - `NoResponders` is a bare 503. Retry only if your services never send
+///   that status themselves.
 /// - `JetStream`: the stream refused the message and did not keep it
 ///   (`lastFailure().code()`, and `errCode()`: 10071 for a wrong last sequence);
 /// - `NotAllowed`: the binding does not exist, this class is not listed, it has
@@ -87,7 +87,8 @@ pub const Failure = struct {
         return self.raw.unknown_outcome;
     }
 
-    /// Nothing was published: sending it again cannot deliver it twice.
+    /// True for Unavailable and NoResponders. For NoResponders, retry
+    /// only if your services never send a bare 503 themselves.
     pub fn safeToRetry(self: *const Failure) bool {
         return self.raw.safe_to_retry;
     }

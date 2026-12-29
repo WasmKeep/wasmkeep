@@ -446,6 +446,71 @@ async fn owner_match_is_enforced_before_publication() {
     }
 }
 
+/// A released record at the listed head's own generation that records where its
+/// hold's acknowledged writes ended, below the listed head: the newest segment
+/// landed after the hold gave it up, and was never acknowledged.
+#[tokio::test]
+async fn a_head_past_the_recorded_end_of_its_generation_does_not_match_the_owner() {
+    use wasmkeep_cluster::recorded_head::{Completeness, Position, RecordedHead};
+    let mut f = Fixture::new().await;
+    // The segment that its hold gave up, landed since.
+    f.increment(1, 2, 1, 200).await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner_key = StorePath::from(f.root.bucket_key(Family::Owners, "c/a%25%20b"));
+    let export = async |out: &std::path::Path| {
+        let options = Options {
+            max_bytes: 1 << 20,
+            tmpdir: Some(dir.path()),
+            require_owner_match: true,
+            opener: None,
+        };
+        export_with_options(&f.store, &f.root, &f.actor, Point::Head, out, options).await
+    };
+    let put = async |head: Position, completeness: Completeness| {
+        let record = wasmkeep_cluster::node_lease::OwnerRecord {
+            generation: 1,
+            holder: None,
+            recorded: Some(RecordedHead {
+                head,
+                set_at: 1,
+                completeness,
+                ..RecordedHead::UNKNOWN
+            }),
+        };
+        let body = PutPayload::from(record.encode());
+        f.store.put(&owner_key, body).await.unwrap();
+    };
+    let at = |txid: u64| Position::Known {
+        generation: 1,
+        txid,
+        checksum: 7,
+    };
+    // Where the history ends, read with a record that carries no head.
+    let plain = wasmkeep_cluster::node_lease::OwnerRecord {
+        generation: 1,
+        holder: None,
+        recorded: None,
+    };
+    let body = PutPayload::from(plain.encode());
+    f.store.put(&owner_key, body).await.unwrap();
+    let head = export(&dir.path().join("first")).await.unwrap().listed_head;
+    assert_eq!(head.generation, 1);
+    assert!(head.txid > 1);
+    put(at(head.txid - 1), Completeness::Complete).await;
+    let out = dir.path().join("past");
+    let result = export(&out).await;
+    assert!(
+        matches!(result, Err(Error::OwnerMismatch { .. })),
+        "{result:?}"
+    );
+    assert!(!out.exists());
+    // A lower bound says nothing of what came after it; the head itself matches.
+    put(at(head.txid - 1), Completeness::LowerBound).await;
+    assert!(export(&dir.path().join("bound")).await.is_ok());
+    put(at(head.txid), Completeness::Complete).await;
+    assert!(export(&dir.path().join("exact")).await.is_ok());
+}
+
 /// A record with a tail (version 3, ADR 0046) vouches for nothing: the
 /// witness may hold acknowledged writes above the listed head, so an
 /// export that requires the owner's match is refused even at a matching

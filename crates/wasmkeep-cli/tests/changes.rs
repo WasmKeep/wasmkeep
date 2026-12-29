@@ -461,7 +461,8 @@ async fn denied_intent_names_the_key_and_stops_before_upload() {
     let writes: Vec<_> = bucket
         .taken()
         .into_iter()
-        .filter(|s| s.starts_with("PUT "))
+        // The probe that tells the bucket's time is no part of the change.
+        .filter(|s| s.starts_with("PUT ") && !s.contains("/probe/clock/"))
         .collect();
     assert_eq!(writes.len(), 1, "{writes:?} {error}");
     let key = writes[0].strip_prefix("PUT ").unwrap();
@@ -819,6 +820,14 @@ async fn emergency_commands_try_once_before_the_first_write() {
             .skip(before)
             .filter(|s| s.starts_with("PUT ") || s.starts_with("DELETE "))
             .collect();
+        // Whether the node still lives is told by the bucket's time, which
+        // takes a probe. A forced drain and a fence do not ask.
+        let probe = |s: &String| s.contains(" probe/clock/");
+        assert!(
+            args[0] == "actor" || !writes.iter().any(probe),
+            "{writes:?}"
+        );
+        let writes: Vec<_> = writes.into_iter().filter(|s| !probe(s)).collect();
         assert_eq!(writes.len(), 1, "{writes:?}");
         assert!(writes[0].starts_with("PUT changes/"));
     }

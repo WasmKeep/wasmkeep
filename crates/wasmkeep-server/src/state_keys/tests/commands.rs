@@ -1410,7 +1410,13 @@ async fn a_denied_request_is_never_read_as_damage() {
             assert!(at >= 10, "{at}");
             break;
         }
+        // The probe of the bucket's clock is removed as well as may be: it is outside the app.
+        let probe = |denied: &Option<String>| {
+            let denied = denied.as_deref().unwrap_or_default();
+            denied.starts_with("DELETE prod/probe/clock/")
+        };
         match said {
+            Ok(_) if probe(&store.denied.lock().unwrap()) => {}
             Ok(_) => panic!("went on after {:?}", store.denied.lock().unwrap()),
             Err(OperateError::App(_)) => {}
             Err(OperateError::Keys(e)) => assert!(denied(&e), "at {at}: {e}"),
@@ -1811,6 +1817,43 @@ pub(super) fn node_saying(id: &str, version: &str, words: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// An app on `store` at the release that seals state, with one node of it whose
+/// heartbeat is dated `at_ms`, and which announces no secrets key.
+async fn beside_a_node_without_a_key(store: Arc<dyn ObjectStore>, at_ms: u64) -> Operator {
+    let app = StateKeys::new(Arc::clone(&store), "prod", "acme", "shop");
+    put_at(&app, FLOOR, &floor::encode(NEXT)).await;
+    put_at(&app, FORMAT, app_format::ENABLED_BODY).await;
+    let heartbeat = format!(
+        "wasmkeep-node 3\nlive test\n{at_ms}\nn1\nhttp://10.0.0.9:8080\n{NEXT}.0\nacme/shop\n\n\n\
+         serving\nsecrets\ntake sealed-state\n"
+    );
+    put_at(&app, "prod/nodes/n1", heartbeat.as_bytes()).await;
+    Operator::new(store, "/prod/", "acme", "shop").with_built(NEXT)
+}
+
+/// Which nodes are live is told by the bucket's clock, not by the clock of the
+/// machine that the command runs on. With that one 11 s ahead, a node that wrote
+/// its heartbeat this second was taken for stopped, and the app was encrypted
+/// beside a node that has no secrets key. With it a minute behind, a node that
+/// stopped half a minute ago was taken for live.
+#[tokio::test]
+async fn the_nodes_beside_a_seal_are_live_by_the_buckets_clock() {
+    use crate::apps::skewed::Skewed;
+    let keys = two_keys();
+    let here = crate::alarm::now_ms();
+    // This machine is 11 s ahead: the bucket, and the node, say 11 s less.
+    let operator = beside_a_node_without_a_key(Skewed::behind(11_000), here - 11_000).await;
+    let sealed = operator.seal(&keys, &keys[0], Wait::none()).await;
+    let Err(OperateError::NodesNotReady(nodes)) = sealed else {
+        panic!("{sealed:?}");
+    };
+    assert!(nodes[0].contains("n1"), "{nodes:?}");
+    // This machine is a minute behind, and the node stopped 30 s ago.
+    let operator = beside_a_node_without_a_key(Skewed::ahead(60_000), here + 30_000).await;
+    let sealed = operator.seal(&keys, &keys[0], Wait::none()).await;
+    assert!(sealed.is_ok(), "{sealed:?}");
+}
+
 /// `state seal` as the release that has it will run it: one line, forward, and
 /// again without harm. Refused, with nothing written, for an app that cannot be
 /// read by every node of it.
@@ -2126,6 +2169,35 @@ async fn a_slow_answer_does_not_keep_the_mark_from_going_back() {
     assert!(back > 5, "{back}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn sealing_an_encrypted_app_bounds_a_stalled_mark_repair() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    put_at(&app, FLOOR, &floor::encode(NEXT)).await;
+    let remark = Arc::new(StalledRemark {
+        sealed: body_of(&app, CURRENT).await.unwrap(),
+        attempts: 0.into(),
+        hang_count: usize::MAX,
+        landed: false,
+        slow_unmark: false,
+    });
+    let raced = raced(&app, |plan| plan.remark = Some(remark.clone())).await;
+    let operator =
+        Operator::new(Arc::new(Meanwhile(raced)), "prod", "acme", "shop").with_built(NEXT);
+    let err = tokio::time::timeout(
+        Duration::from_secs(36),
+        operator.seal(&keys, &keys[0], Wait::none()),
+    )
+    .await
+    .expect("the repair must have its own timeout")
+    .unwrap_err();
+    assert!(matches!(err, OperateError::MarkMayBeOff(_)), "{err}");
+    assert!(err.to_string().contains("state status"));
+    assert!(err.to_string().contains("state seal"));
+    assert!(remark.attempts.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
 /// A store with no request timeout must not hide the recovery outcome forever.
 #[tokio::test(start_paused = true)]
 async fn stalled_mark_restoration_is_bounded_and_reports_uncertainty() {
@@ -2161,6 +2233,8 @@ async fn stalled_mark_restoration_is_bounded_and_reports_uncertainty() {
             assert_eq!(after.marked().await, Ok(Marked::Sealed));
         } else {
             assert!(matches!(result, OperateError::MarkMayBeOff(_)), "{result}");
+            assert!(result.to_string().contains("mark may be off"), "{result}");
+            assert!(!result.to_string().contains("Nothing written"), "{result}");
             assert!(result.to_string().contains("state status"));
             assert!(result.to_string().contains("`wasmkeep state seal` again"));
             assert_eq!(after.marked().await, Ok(Marked::Never));
@@ -2197,7 +2271,12 @@ async fn giving_up_without_an_answer_says_that_the_mark_may_be_gone() {
             break;
         }
         let said = said.unwrap_err();
-        assert!(matches!(said, OperateError::MarkMayBeOff(_)), "{said}");
+        // The probe of the bucket's clock comes first: nothing was begun.
+        if !matches!(said, OperateError::MarkMayBeOff(_)) {
+            assert!(said.to_string().contains("nothing written"), "{said}");
+            assert_eq!(app_in(bucket.clone()).marked().await, Ok(Marked::Sealed));
+            continue;
+        }
         for part in ["state status", "`wasmkeep state seal` again"] {
             assert!(said.to_string().contains(part), "{said}");
         }
@@ -2798,6 +2877,34 @@ async fn a_line_that_nodes_saw_unused_stays_unused() {
     let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
     let written = operator.rewrite(&keys, &plan, lost(0, false)).await;
     assert_eq!(written, Ok(unused));
+}
+
+/// Nor does it say on the floor that the app is encrypted: its nodes would refuse it.
+#[tokio::test]
+async fn a_line_written_again_as_unused_does_not_mark_the_floor() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let unused = current(0, 0, Use::Unused);
+    node_with(&app, "n1", serving(&keys, Some(unused))).await;
+    damage(&app, None).await;
+    assert!(matches!(app.marked().await, Ok(Marked::Never)));
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    assert_eq!(
+        operator.rewrite(&keys, &plan, lost(0, false)).await,
+        Ok(unused)
+    );
+    assert!(matches!(app.marked().await, Ok(Marked::Never)));
+    // One that says `sealed` does.
+    damage(&app, None).await;
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    let only = Lost {
+        sealed_only: true,
+        ..lost(0, false)
+    };
+    let written = operator.rewrite(&keys, &plan, only).await.unwrap();
+    assert_eq!(written.used, Use::SealedOnly);
+    assert!(matches!(app.marked().await, Ok(Marked::Sealed)));
 }
 
 /// Every live node must be able to serve the app encrypted, and is named with

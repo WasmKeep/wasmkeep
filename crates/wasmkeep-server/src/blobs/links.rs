@@ -16,7 +16,7 @@ use object_store::signer::{SignedUrlOptions, Signer};
 use ring::hmac;
 use wasmkeep_wit::wasmkeep::actor::blobs::BlobError;
 
-use super::token::{Grant, Token};
+use super::token::{Grant, Sealed, Token};
 use super::{Namespace, now_ms};
 
 /// A download link's default life.
@@ -127,6 +127,8 @@ pub(crate) struct Links {
     pub(crate) settings: LinkSettings,
     mac: MacSource,
     derived: OnceLock<hmac::Key>,
+    /// The keys of the links of an app whose files are encrypted ([`Sealed`]).
+    sealed: Sealed,
 }
 
 impl std::fmt::Debug for Links {
@@ -158,7 +160,28 @@ impl Links {
             settings,
             mac,
             derived: OnceLock::new(),
+            sealed: Sealed::new(Vec::new()),
         }
+    }
+
+    /// The same links, those of an app whose files are encrypted signed and checked under
+    /// `keys`: one for each secrets key of the node.
+    pub(crate) fn with_sealed(mut self, keys: Sealed) -> Self {
+        self.sealed = keys;
+        self
+    }
+
+    /// The keys of the links of an app whose files are encrypted, if the node has a
+    /// secrets key.
+    pub(crate) fn sealed(&self) -> Result<&Sealed, String> {
+        if self.sealed.is_empty() {
+            return Err(
+                "the app's files are encrypted, and this node has no secrets key to sign a \
+                 link to one with (--secrets-key)"
+                    .into(),
+            );
+        }
+        Ok(&self.sealed)
     }
 
     /// The MAC key of this app runtime's node links, if it has one: from
@@ -190,16 +213,18 @@ impl Links {
         })
     }
 
-    /// A node link for `grant` on `ns`'s `key`, alive `secs`.
+    /// A node link for `grant` on `ns`'s `key`, alive `secs`. `encrypted`: the app's
+    /// files are, so the link is signed under the node's secrets keys, never under what
+    /// the bucket holds.
     pub(crate) fn node_link(
         &self,
         ns: &Namespace,
         key: &str,
         secs: u32,
         grant: Grant,
+        encrypted: bool,
     ) -> Result<(String, u64), BlobError> {
         let base = self.base()?;
-        let mac = self.key().map_err(BlobError::Unavailable)?;
         let expires_at_ms = now_ms() + u64::from(secs) * 1_000;
         let token = Token {
             tenant: self.tenant.clone(),
@@ -210,10 +235,14 @@ impl Links {
             expires_at_ms,
             grant,
         };
-        Ok((
-            format!("{base}{NODE_LINK_PATH}{}", token.seal(mac)),
-            expires_at_ms,
-        ))
+        let spelled = if encrypted {
+            let keys = self.sealed().map_err(BlobError::Unavailable)?;
+            let spelled = token.seal_under(keys);
+            spelled.ok_or_else(|| BlobError::Unavailable("the link cannot be signed".into()))?
+        } else {
+            token.seal(self.key().map_err(BlobError::Unavailable)?)
+        };
+        Ok((format!("{base}{NODE_LINK_PATH}{spelled}"), expires_at_ms))
     }
 
     /// A presigned download of `path`, overriding every header the object

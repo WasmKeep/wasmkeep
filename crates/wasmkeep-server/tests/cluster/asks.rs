@@ -160,6 +160,8 @@ async fn a_node_has_settled_once_the_events_of_before_the_hold_have_ended() {
         let r = send_runnable(addr, "POST", &format!("/actor/{class}/x/plain"), "").await;
         assert_eq!(r.status, 200, "{}", r.body);
     }
+    let both = || ["t", "other"].map(|class| node.service.busy_for_tests(class, "x"));
+    eventually("the two writes have ended", async || both() == [false; 2]).await;
     let slow = |path: &'static str| {
         tokio::spawn(async move {
             let r = send(addr, "POST", path, "").await;
@@ -168,7 +170,7 @@ async fn a_node_has_settled_once_the_events_of_before_the_hold_have_ended() {
     };
     let of_the_class = slow("/actor/t/x/sleep?ms=16000");
     let of_another = slow("/actor/other/x/sleep?ms=28000");
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    eventually("both requests are under way", async || both() == [true; 2]).await;
     let hold = wasmkeep_server::env::parse("WASMKEEP_SHARD_HOLD=users,orders\n").unwrap();
     let held = wasmkeep_server::apps::Changes {
         config: vec![("t".to_owned(), Some(hold))],

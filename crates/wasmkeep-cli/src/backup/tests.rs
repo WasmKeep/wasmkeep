@@ -6,6 +6,7 @@ use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 mod before_clear;
 mod beside_restore;
 mod bodies;
+mod content_type;
 mod from_env;
 mod late;
 mod moved;
@@ -3507,6 +3508,11 @@ async fn an_actor_of_any_name_is_found_in_a_backup() {
     }
 }
 
+/// Content of an archive that no run names.
+fn orphan() -> String {
+    format!("data/{}", digest(b"orphan"))
+}
+
 fn prune_time() -> u128 {
     now_ms().unwrap() + 25 * 60 * 60 * 1000
 }
@@ -3564,7 +3570,7 @@ async fn prune_refuses_running_create_and_collects_abandoned_runs() {
     json_put(
         &f.dest,
         "runs/abandoned/started",
-        &json!({"started_ms":now_ms().unwrap()}),
+        &json!({"started_ms":now_ms().unwrap(),"run":"abandoned"}),
         false,
     )
     .await
@@ -3628,7 +3634,7 @@ async fn prune_interruption_each_mutation_and_lost_response() {
             let f = Fixture::new().await;
             let old = f.create().await;
             let latest = f.create().await;
-            put(&f.dest, "data/orphan", b"orphan".to_vec(), false)
+            put(&f.dest, &orphan(), b"orphan".to_vec(), false)
                 .await
                 .unwrap();
             let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3959,6 +3965,168 @@ async fn prune_prefix_isolation() {
     verify_now(&f.dest, "", &outside, None).await.unwrap();
 }
 
+/// A prefix that is no archive, and one with something else beside the runs: nothing is removed
+/// there, and nothing written.
+#[tokio::test]
+async fn prune_leaves_alone_what_is_not_of_an_archive() {
+    let f = Fixture::new().await;
+    f.create().await;
+    let refused = async |store: &Store, names: &str| {
+        let before = list_bounded(store, "").await.unwrap();
+        let e = prune::execute(store, "", 0, prune_time())
+            .await
+            .unwrap_err();
+        let why = format!("{e:#}");
+        assert!(why.contains(names), "{why}");
+        assert_eq!(list_bounded(store, "").await.unwrap(), before);
+    };
+    let empty = || -> Store { Arc::new(object_store::memory::InMemory::new()) };
+    let copy = async |from: &Store, to: &Store, below: &str| {
+        for (path, meta) in list_bounded(from, "").await.unwrap() {
+            let body = from.get(&meta.location).await.unwrap();
+            let body = body.bytes().await.unwrap().to_vec();
+            put(to, &format!("{below}{path}"), body, false)
+                .await
+                .unwrap();
+        }
+    };
+    // Another app's archive one folder down, and the prefix has none.
+    for below in ["data/", "runs/", "shop/"] {
+        let store = empty();
+        copy(&f.dest, &store, below).await;
+        refused(&store, "no backup archive").await;
+        // A key that only looks like one of an archive.
+        let blob = format!("data/{}", digest(b"x"));
+        if below == "shop/" {
+            put(&store, &blob, b"x".to_vec(), false).await.unwrap();
+            refused(&store, "no backup archive").await;
+        }
+    }
+    // The same beside an archive.
+    for below in ["data/", "runs/", "runs/prod/", "data/x/"] {
+        let store = empty();
+        copy(&f.dest, &store, "").await;
+        copy(&f.dest, &store, below).await;
+        refused(&store, below).await;
+    }
+    // A digest is written in small letters.
+    let other = format!("data/{}", digest(b"x").to_uppercase());
+    put(&f.dest, &other, b"x".to_vec(), false).await.unwrap();
+    refused(&f.dest, &other).await;
+}
+
+/// Under `runs/` a folder that no backup began is somebody's own, also where its names could be
+/// those of a run. Prune of either kind leaves it, and what is not of a run's form stops it.
+#[tokio::test]
+async fn prune_removes_no_run_that_no_backup_wrote() {
+    let f = Fixture::new().await;
+    let old = f.create().await;
+    let kept = f.create().await;
+    let theirs = [
+        "runs/team/app/reports/2026",
+        "runs/team/files/reports/2026/00000001",
+        "runs/team/actors/00000001",
+        "runs/other/started",
+        "runs/other/app/reports/2026",
+        "runs/third/complete",
+        "runs/third/verified",
+    ];
+    for path in theirs {
+        put(&f.dest, path, b"the only copy".to_vec(), false)
+            .await
+            .unwrap();
+    }
+    // Another run's start says nothing of this one.
+    let start = read(&f.dest, &format!("runs/{old}/started"), META_MAX).await;
+    put(&f.dest, "runs/copied/started", start.unwrap(), false)
+        .await
+        .unwrap();
+    // `third` is not taken for the newest complete run.
+    prune::execute(&f.dest, "", 1, prune_time()).await.unwrap();
+    prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
+    for path in theirs.iter().chain([&"runs/copied/started"]) {
+        assert!(optional(&f.dest, path).await.unwrap().is_some(), "{path}");
+    }
+    assert!(load(&f.dest, "", &old).await.is_err());
+    verify_now(&f.dest, "", &kept, None).await.unwrap();
+    // A schedule's prune finds no start for some of them, which is no fault of the archive.
+    prune::scheduled(&f.dest, "", 1, &kept).await.unwrap();
+
+    for path in [
+        "runs/team/app/reports/2026/only-copy",
+        "runs/team/app/reports",
+        "runs/team/files/reports/2026",
+        "runs/team/files/reports/2026/first",
+        "runs/team/actors/one",
+        "runs/team/actors/0000001",
+        "runs/team/root/x",
+    ] {
+        put(&f.dest, path, b"x".to_vec(), false).await.unwrap();
+        let before = list_bounded(&f.dest, "").await.unwrap();
+        let e = prune::execute(&f.dest, "", 0, prune_time()).await;
+        let e = format!("{:#}", e.expect_err(path));
+        assert!(e.contains(path) && e.contains("Nothing was removed"), "{e}");
+        assert_eq!(list_bounded(&f.dest, "").await.unwrap(), before);
+        f.dest.delete(&Key::from(path)).await.unwrap();
+    }
+}
+
+/// The first backup of an archive did not end: what it left goes.
+#[tokio::test]
+async fn prune_takes_an_archive_whose_first_backup_did_not_end() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    for path in ["latest", &format!("runs/{id}/complete")] {
+        f.dest.delete(&Key::from(path)).await.unwrap();
+    }
+    prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
+    for left in ["runs/", "data/"] {
+        assert!(list_bounded(&f.dest, left).await.unwrap().is_empty());
+    }
+}
+
+/// A restore that was given up did not end well for whoever asks by its ID.
+#[tokio::test]
+async fn an_aborted_restore_is_not_done() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    let faulty: Store = Arc::new(FailMutation {
+        inner: target.clone(),
+        count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        fail: 12,
+        lost: false,
+        stray: false,
+    });
+    let mut args = restore_args(&id, false);
+    args.deploy = Some(DeployChoice::Backup);
+    let run = async |args: &Restore, target: &Store| {
+        restore::execute(args, &f.dest, "", target, "", std::time::Duration::ZERO).await
+    };
+    run(&args, &faulty).await.unwrap_err();
+    let journal = read(&target, "apps/acme/shop/restoring", META_MAX).await;
+    let journal: Value = serde_json::from_slice(&journal.unwrap()).unwrap();
+    assert_eq!(journal["phase"], "copy");
+    let operation = journal["nonce"].as_str().unwrap().to_owned();
+    let marker = || optional(&target, "apps/acme/shop/restored");
+    assert_eq!(marker().await.unwrap().unwrap(), operation.as_bytes());
+    args.abort = true;
+    run(&args, &target).await.unwrap();
+    args.abort = false;
+    args.resume = Some(operation.clone());
+    let e = run(&args, &target).await.unwrap_err();
+    assert!(e.to_string().contains(&operation), "{e:#}");
+    // Still one that no node saw before: what it keeps of the app goes.
+    let after = marker().await.unwrap().unwrap();
+    assert_ne!(after, operation.as_bytes());
+    // The same restore, begun again, is done when it is.
+    args.resume = None;
+    run(&args, &target).await.unwrap();
+    let done = String::from_utf8(marker().await.unwrap().unwrap()).unwrap();
+    args.resume = Some(done);
+    run(&args, &target).await.unwrap();
+}
+
 #[tokio::test]
 async fn prune_cannot_enter_between_create_complete_and_latest() {
     let f = Fixture::new().await;
@@ -3993,7 +4161,8 @@ async fn prune_cannot_enter_between_create_complete_and_latest() {
 async fn prune_exact_age_boundary_preserves_then_collects() {
     let f = Fixture::new().await;
     f.create().await;
-    put(&f.dest, "runs/abandoned/started", b"{}".to_vec(), false)
+    let started = json!({"run":"abandoned"});
+    json_put(&f.dest, "runs/abandoned/started", &started, false)
         .await
         .unwrap();
     let stamp = f
@@ -4013,21 +4182,21 @@ async fn prune_exact_age_boundary_preserves_then_collects() {
             .is_none()
     );
 
-    put(&f.dest, "data/orphan", b"orphan".to_vec(), false)
+    put(&f.dest, &orphan(), b"orphan".to_vec(), false)
         .await
         .unwrap();
     let stamp = f
         .dest
-        .head(&Key::from("data/orphan"))
+        .head(&Key::from(orphan()))
         .await
         .unwrap()
         .last_modified
         .timestamp_millis() as u128;
     let boundary = stamp + 24 * 60 * 60 * 1000;
     prune::execute(&f.dest, "", 0, boundary).await.unwrap();
-    assert!(optional(&f.dest, "data/orphan").await.unwrap().is_some());
+    assert!(optional(&f.dest, &orphan()).await.unwrap().is_some());
     prune::execute(&f.dest, "", 0, boundary + 1).await.unwrap();
-    assert!(optional(&f.dest, "data/orphan").await.unwrap().is_none());
+    assert!(optional(&f.dest, &orphan()).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -4822,7 +4991,7 @@ impl ObjectStore for CountBlobGets {
         p: &Key,
         o: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if p.as_ref().contains("/blobs/") {
+        if p.as_ref().contains("/blobs/") && !o.head {
             self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         self.inner.get_opts(p, o).await

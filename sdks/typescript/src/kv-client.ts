@@ -2,7 +2,7 @@
 // too (./front.ts).
 
 import { callKnown } from "./call";
-import { MapClient } from "./kv-map-client";
+import { MapClient, written } from "./kv-map-client";
 export { MapClient, type Answered, type MapEntry, type MapExpect, type MapPutOptions } from "./kv-map-client";
 export { READ_CACHE_BYTES, READ_CACHE_ENTRIES } from "./wire";
 import {
@@ -118,9 +118,8 @@ export class Client {
   }
 
   /** Serve `get` from an in-memory cache in this actor's instance when the
-   * entry was read less than `maxAgeMs` ago. This actor's own writes
-   * through the client update the cache, so it reads its own writes; other
-   * actors' writes show up within `maxAgeMs`. The cache is shared by the
+   * entry was read less than `maxAgeMs` ago. After a TTL write, the next get
+   * asks the shard for the expiry. Other actors' writes show up within `maxAgeMs`. The cache is shared by the
    * instance's clients of a class: a write through any of them, cached or
    * not, drops the key's cached entry first. It holds at most
    * `READ_CACHE_ENTRIES` entries and `READ_CACHE_BYTES` bytes; a larger
@@ -139,8 +138,8 @@ export class Client {
     return `${this.class}\0${String.fromCharCode(...key)}`;
   }
 
-  private remember(key: Uint8Array, entry: Entry | undefined): void {
-    if (this.cacheMs > 0) CACHE.insert(this.cacheKey(key), Date.now(), entry);
+  private remember(key: Uint8Array, sent: number, entry: Entry | undefined): void {
+    if (this.cacheMs > 0) CACHE.insert(this.cacheKey(key), sent, entry);
   }
 
   /** Drops the key's cached entry, whether or not this client caches: the
@@ -167,16 +166,31 @@ export class Client {
   getFresh(key: string | Uint8Array): Entry | undefined {
     const k = toBytes(key);
     checkKey(k);
-    const r = callKnown(this.address(k), "GET", `${PREFIX}/k/${hex(k)}`, [], new Uint8Array());
+    const sent = this.cacheMs ? Date.now() : 0;
+    const path = `${PREFIX}/k/${hex(k)}`;
+    const r = callKnown(this.address(k), "GET", path, [], new Uint8Array());
     if ("error" in r) throw new KvError("call", r.error);
     let entry: Entry | undefined;
-    if (r.reply.status === 200) {
+    if (r.reply.status === 200 || r.reply.status === 206) {
       entry = decodeEntry(r.reply.body);
       if (entry === undefined) throw badReply();
+      if (r.reply.status === 206) {
+        // A legacy value fits only without its frame. Fetch it at this version.
+        const size = new Reader(entry.value).u64();
+        const limit = 16n << 20n;
+        if (entry.value.length !== 8 || size === undefined || size <= limit - 20n || size > limit) throw badReply();
+        const raw = callKnown(this.address(k), "GET", path, [[EXPECT, String(entry.version)]], new Uint8Array());
+        if ("error" in raw) throw new KvError("call", raw.error);
+        if (raw.reply.status !== 206) throw refused(raw.reply.status, raw.reply.body);
+        if (raw.reply.body.length !== Number(size)) throw badReply();
+        // Larger than the entire cache. Drop any previous entry without copying the body.
+        this.invalidate(k);
+        return { ...entry, value: raw.reply.body };
+      }
     } else if (r.reply.status !== 404) {
       throw refused(r.reply.status, r.reply.body);
     }
-    this.remember(k, entry && { ...entry, value: entry.value.slice() });
+    this.remember(k, sent, entry && { ...entry, value: entry.value.slice() });
     return entry;
   }
 
@@ -202,20 +216,12 @@ export class Client {
     ];
     if (options.ttlMs !== undefined) headers.push([TTL, toU64(options.ttlMs).toString()]);
     this.invalidate(k);
-    const sent = Date.now();
+    const sent = this.cacheMs ? Date.now() : 0;
     const r = callKnown(this.address(k), "PUT", `${PREFIX}/k/${hex(k)}`, headers, v);
     if ("error" in r) throw new KvError("call", r.error);
-    if (r.reply.status === 200) {
-      const raw = new Reader(r.reply.body).u64();
-      if (raw === undefined || raw > BigInt(Number.MAX_SAFE_INTEGER)) throw badReply();
-      const version = Number(raw);
-      const entry: Entry = { value: v.slice(), version };
-      if (options.ttlMs !== undefined) entry.expiresAt = sent + options.ttlMs;
-      this.remember(k, entry);
-      return version;
-    }
-    if (r.reply.status === 409) throw new KvError("conflict");
-    throw refused(r.reply.status, r.reply.body);
+    const version = Number(written(r.reply.status, r.reply.body, false, false));
+    if (options.ttlMs === undefined) this.remember(k, sent, { value: v.slice(), version });
+    return version;
   }
 
   /** Removes `key`; `true` if it was there. */
@@ -234,16 +240,12 @@ export class Client {
     checkKey(k);
     const headers: [string, string][] = [[EXPECT, encodeExpect(expect)]];
     this.invalidate(k);
+    const sent = this.cacheMs ? Date.now() : 0;
     const r = callKnown(this.address(k), "DELETE", `${PREFIX}/k/${hex(k)}`, headers, new Uint8Array());
     if ("error" in r) throw new KvError("call", r.error);
-    if (r.reply.status === 200) {
-      const removed = new Reader(r.reply.body).u64();
-      if (removed === undefined) throw badReply();
-      this.remember(k, undefined);
-      return removed === 1n;
-    }
-    if (r.reply.status === 409) throw new KvError("conflict");
-    throw refused(r.reply.status, r.reply.body);
+    const removed = written(r.reply.status, r.reply.body, true, false);
+    this.remember(k, sent, undefined);
+    return removed === 1n;
   }
 
   /** Up to `limit` keys starting with `prefix`, in byte order, after

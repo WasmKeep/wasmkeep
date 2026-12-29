@@ -157,7 +157,7 @@ pub const Client = struct {
     }
 
     /// Serve `get` from this instance's cache for up to `max_age_ms`;
-    /// this actor's own writes through the client update it. Any write to
+    /// after a TTL write the next get asks the shard for the expiry. A write to
     /// a key, through a client with or without a cache, drops its cached
     /// entry first. The cache holds at most 4,096 entries and 4 MiB; a
     /// larger value is not cached.

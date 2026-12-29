@@ -49,7 +49,7 @@ fn served(all: &Certificates) -> String {
 }
 
 fn refused(all: &Certificates) -> Option<String> {
-    all.pairs[0].looked.lock().unwrap().1.clone()
+    all.pairs[0].looked.lock().unwrap().why.clone()
 }
 
 /// Nothing of the key's body, nor of a line of it, is in `text`.
@@ -218,25 +218,67 @@ fn a_certificate_of_a_little_later_is_taken_then() {
     assert_ne!(served(&all), old);
 }
 
-/// Without a table of hostnames nobody says which names count: only a certificate for
-/// other names altogether is another server's.
 #[test]
-fn without_hostnames_only_a_strangers_certificate_is_refused() {
-    let files = Files::of(&made(&["www.shop.test", "old.test"], (-1, 30)));
-    let all = load(&files, &[]).unwrap();
-    let mut old = served(&all);
-    for (names, taken) in [
-        (&["www.shop.test"][..], true),
-        (&["other.test"], false),
-        (&["*.shop.test"], true),
-    ] {
-        let (cert, key) = made(names, (-1, 90));
+fn a_renewal_cannot_drop_a_served_name_until_restart() {
+    for hosts in [&[][..], &["www.shop.test", "old.test"]] {
+        let files = Files::of(&made(&["www.shop.test", "old.test"], (-1, 30)));
+        let all = Arc::new(load(&files, hosts).unwrap());
+        *SERVED.lock().unwrap() = Arc::downgrade(&all);
+        let old = served(&all);
+        for names in [&["www.shop.test"][..], &["other.test"], &["*.shop.test"]] {
+            let (cert, key) = made(names, (-1, 90));
+            files.cert(&cert);
+            files.key(&key);
+            all.look_again();
+            assert_eq!(served(&all), old, "{names:?}");
+            assert!(all.covers("old.test"));
+            assert!(refused(&all).unwrap().contains("old.test"));
+            let page = crate::metrics::render(crate::metrics::Gauges::default());
+            assert!(page.contains(r#"wasmkeep_https_certificate_refused{name="old.test"} 1"#));
+        }
+        let restarted = load(&files, &["www.shop.test"]).unwrap();
+        assert!(!restarted.covers("old.test"));
+        let (cert, key) = made(&["*.shop.test", "old.test"], (-1, 90));
         files.cert(&cert);
         files.key(&key);
         all.look_again();
-        assert_eq!(served(&all) != old, taken, "{names:?}");
-        old = served(&all);
+        assert_ne!(served(&all), old);
+        assert!(all.states().iter().all(|s| !s.refused));
     }
+}
+
+#[test]
+fn another_pair_can_keep_a_name_but_the_last_one_cannot_drop_it() {
+    let a = Files::of(&made(&["shop.test", "www.shop.test"], (-1, 30)));
+    let b = Files::of(&made(&["*.shop.test"], (-1, 30)));
+    let all = Certificates::load(vec![a.files.clone(), b.files.clone()], vec![]).unwrap();
+    let old = served(&all);
+    for files in [&a, &b] {
+        let (cert, key) = made(&["shop.test"], (-1, 90));
+        files.cert(&cert);
+        files.key(&key);
+    }
+    all.look_again();
+    assert_ne!(served(&all), old);
+    assert!(all.covers("www.shop.test"));
+    assert!(
+        all.states()
+            .iter()
+            .any(|s| s.name == "*.shop.test" && s.refused)
+    );
+}
+
+#[test]
+fn an_expired_fallback_cannot_keep_a_name_working() {
+    let a = Files::of(&made(&["shop.test", "www.shop.test"], (-1, 30)));
+    let b = Files::of(&made(&["*.shop.test"], (-90, -1)));
+    let all = Certificates::load(vec![a.files.clone(), b.files.clone()], vec![]).unwrap();
+    let old = served(&all);
+    let (cert, key) = made(&["shop.test"], (-1, 90));
+    a.cert(&cert);
+    a.key(&key);
+    all.look_again();
+    assert_eq!(served(&all), old);
 }
 
 #[test]
@@ -334,4 +376,50 @@ fn a_folder_that_others_write_in_is_refused() {
     assert!(e.contains("can be exchanged"), "{e}");
     set(0o755);
     load(&other, &[]).unwrap();
+}
+
+#[test]
+fn a_renewal_cannot_drop_the_last_ip_address() {
+    for ip in ["192.0.2.1", "2001:db8::1"] {
+        for hosts in [&[][..], &["shop.test", ip]] {
+            let files = Files::of(&made(&["shop.test", ip], (-1, 30)));
+            let all = Arc::new(load(&files, hosts).unwrap());
+            *SERVED.lock().unwrap() = Arc::downgrade(&all);
+            let old = served(&all);
+            let (cert, key) = made(&["shop.test"], (-1, 90));
+            files.cert(&cert);
+            files.key(&key);
+            all.look_again();
+            assert_eq!(served(&all), old);
+            assert!(all.covers(ip));
+            assert!(refused(&all).unwrap().contains(ip));
+            let page = crate::metrics::render(crate::metrics::Gauges::default());
+            assert!(page.contains(&format!(
+                r#"wasmkeep_https_certificate_refused{{name="{ip}"}} 1"#
+            )));
+            let (cert, key) = made(&["shop.test", ip], (-1, 90));
+            files.cert(&cert);
+            files.key(&key);
+            all.look_again();
+            assert_ne!(served(&all), old);
+            assert!(all.states().iter().all(|state| !state.refused));
+        }
+    }
+}
+
+#[test]
+fn an_ip_fallback_must_be_current() {
+    for valid in [false, true] {
+        let ip = "192.0.2.1";
+        let files = Files::of(&made(&["shop.test", ip], (-1, 30)));
+        let other = Files::of(&made(&[ip], if valid { (-1, 30) } else { (-30, -1) }));
+        let all =
+            Certificates::load(vec![files.files.clone(), other.files.clone()], vec![]).unwrap();
+        let old = served(&all);
+        let (cert, key) = made(&["shop.test"], (-1, 90));
+        files.cert(&cert);
+        files.key(&key);
+        all.look_again();
+        assert_eq!(served(&all) != old, valid);
+    }
 }

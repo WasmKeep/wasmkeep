@@ -1,5 +1,5 @@
 {
-  "about": "The forms of the SDKs' own tables in an actor's database (issue 480). The record table holds one row per pattern naming the version of the form its tables are in; no row is version 1, the form the 0.14.0 SDKs wrote. An SDK refuses a pattern whose row names a version it does not know (later than its own, below 1, or not an integer), or whose existing tables declare a column of its form with another type, and writes the row only when it creates the pattern's tables. Two forms with the same pattern and version and different sdks are the same tables as each SDK writes them: their column types differ, so neither reads the other's; `typescript-0.21` is the last TypeScript SDK that wrote that form, which databases still have. Each SDK's tests check that the forms it declares are the ones listed here for it, and that its CREATE TABLE statements give these columns.",
+  "about": "The forms of the SDKs' own tables in an actor's database (issue 480). The record table holds one row per pattern naming the version of the form its tables are in; no row is version 1, the form the 0.14.0 SDKs wrote. An SDK refuses a pattern whose row names a version it does not know (later than its own, below 1, or not an integer), or whose existing tables declare a column of its form with another type, and writes the row only when it creates the pattern's tables. Two forms with the same pattern and version and different sdks are the same tables as each SDK writes them: their column types differ, so neither reads the other's; `typescript-0.21` is the last TypeScript SDK that wrote that form, which databases still have. `added` names the columns that a later release added to a table of the same version, each with a default: an SDK that does not know one opens the table all the same, and its rows get the default, so a class can go back to it (`queue-0.25.0.json` has what the queue of 0.25.0 runs). Each SDK's tests check that the forms it declares are the ones listed here for it, and that its CREATE TABLE statements give these columns.",
   "record":{ "table": "wasmkeep_schema", "columns": [["pattern", "TEXT"], ["version", "INTEGER"]] },
   "patterns": [
     {
@@ -47,7 +47,7 @@
     {
       "pattern": "queue", "version": 1, "sdks": ["rust"],
       "tables": [
-        { "table": "wasmkeep_queue", "columns": [["id", "INTEGER"], ["body", "BLOB"], ["enqueued_at", "INTEGER"], ["visible_at", "INTEGER"], ["attempts", "INTEGER"], ["last_error", "TEXT"]] },
+        { "table": "wasmkeep_queue", "columns": [["id", "INTEGER"], ["body", "BLOB"], ["enqueued_at", "INTEGER"], ["visible_at", "INTEGER"], ["attempts", "INTEGER"], ["last_error", "TEXT"]], "added": [["settled_attempt", "INTEGER"]] },
         { "table": "wasmkeep_queue_dead", "columns": [["id", "INTEGER"], ["body", "BLOB"], ["enqueued_at", "INTEGER"], ["attempts", "INTEGER"], ["failed_at", "INTEGER"], ["reason", "TEXT"]] }
       ]
     },

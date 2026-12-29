@@ -37,8 +37,9 @@ a slot. Stagger apps to spread the load.
 The default is `--history head`. Use `--history all` for retained history.
 Each actor has its own point in time. A write still held only by a peer can
 be absent. The timer saves the slot and ID before copying. It reads that
-ID back from the archive and checks every actor and file body. Only a full
-verification updates the last verified time. A partial run can change
+ID back from the archive and checks every actor and file body. It opens each
+encrypted file to its end, as `verify --deep` does. Only a full
+verification updates `last_verified` and `copy_began`. A partial run can change
 `latest`. Never use that pointer as proof.
 
 After a crash the timer checks the pending ID again. It retries storage
@@ -99,9 +100,13 @@ sudo -u wasmkeep-backup wasmkeep backup schedule --status \
 
 Status reads local state even when the service is stopped. It exits nonzero
 before the first verification, for a future time or after the age limit.
-The default is 26 hours. Set the limit on the service too to change the
+**The age counts from `copy_began`**, when the copy of the last verified run
+began, and not from `last_verified`, when its check ended. A run that is
+checked late or again is no newer. The default limit is 26 hours: the time
+between two runs, and what one takes. Set the limit on the service too to change the
 threshold in the metrics file. The `WasmKeepBackupStale` rule in
-`deploy/prometheus/alerts.yml` uses the last verified time. Monitor the
+`deploy/prometheus/alerts.yml` uses the same time, in
+`wasmkeep_backup_verified_copy_timestamp_seconds`. Monitor the
 exporter from another machine. Alert on a missing series for each expected
 app, including a new runner that has never been scraped.
 
@@ -438,6 +443,9 @@ clear. The command says so before it changes anything. Restore it into another p
 **`backup verify --deep`** checks every file digest and opens sealed files with
 the run's data keys. It checks the name and every chunk. It names a file that
 does not open, and one in the clear in an app that takes none.
+It gives no verdict, and exits 2, when a file begins as an encrypted one does and the
+run does not say how its app was encrypted: it could not open that file. A run made by
+0.26 or later says it. Make a new one in place of an older one.
 The report gives the number opened in `sealed_files_opened`. Use `--deep`
 without `--sample`, `--skip-file-bodies` or `--digests-only`.
 
@@ -455,7 +463,7 @@ to check all the chunks before a restore.
   run: give every app's key (`--secrets-key` is repeatable), or back the apps
   up one by one.
 - **`verify` without the key, or with another, gives no verdict** and exits 2,
-  as `cluster verify --deep` does. Without one it still checks that every object
+  as `cluster verify --deep` does, also for an app that has files and no actors. Without one it still checks that every object
   is the one that was archived, by its digest, and that the run has the data key
   of each; a run that fails that is an error (1).
   With `--digests-only` that is all that was asked for: it exits 0, and its
@@ -466,13 +474,17 @@ to check all the chunks before a restore.
   encrypted is verified in full, with that flag too.
 - **An encrypted object that nothing accounts for ends the run**: its data key
   is gone, or what says that the app is encrypted is. No run is completed, and
-  `latest` stays. This holds for objects that an earlier run archived and this
-  one does not read again. An object that is damaged fails its actor, as in any
+  `latest` stays. This holds for files too, and for objects that an earlier run archived
+  and this one does not read again. The error names the data key, and the file that needs it.
+  Bring the key back from an earlier backup, or delete that file: nothing else opens it.
+  A restore in place stops there too, since the backup it makes of the live app first could
+  not be opened: delete that file and run the restore again, or restore into an empty prefix. An object that is damaged fails its actor, as in any
   app.
 - **The credentials for the live bucket** need GET and LIST on
   `formats/<tenant>/<app>/state-keys/` too. Without them an app that is not
-  encrypted is backed up as before, with a warning, and an encrypted object
-  ends the run. Any other failure to read there is an error.
+  encrypted is backed up as before, with a warning. Of one that is, by its
+  upgrade floor or an object of its history, no backup is made: it would lack the
+  data keys. Any other failure to read there is an error.
 
 **Restoring one:**
 
@@ -523,6 +535,10 @@ to check all the chunks before a restore.
 - **A `sealed-only` app restored in place into one that was not** is `sealed`
   afterwards: plain history is read again, since the undo run may hold some.
   The output says so, and gives the command that ends it.
+- **An app whose files are all encrypted, restored in place over one that has a file in
+  the clear**, is refused: the app would take no such file from then on, so the undo backup
+  could not be restored. The state is still there. End it with `--abort`, and restore
+  into another prefix.
 - **A backup from before a data key was changed**: what is encrypted under a
   number that the app no longer takes is encrypted again as it is written.
   If that key had leaked, whoever held it could have put objects in the archive
@@ -536,7 +552,7 @@ to check all the chunks before a restore.
   a secrets key that `secrets rotate-key --finish` gave up for the target. That
   last one is known only where it ran: an app that is not encrypted yet, or is new,
   has no such mark, so check that the key you give is one that your nodes hold.
-- **What a run cannot bring back**: history whose data key is gone from the
+- **What a run cannot bring back**: history or a file whose data key is gone from the
   bucket before the run was made (no run is completed then), and anything at all
   once the secrets key is lost.
 - `actor restore --from` takes the same two flags. It writes an actor of an
@@ -567,6 +583,14 @@ wasmkeep backup prune --from s3://archive/prod --keep-runs 7
 Run with the archive account's `AWS_*` settings. Prune opens only the
 archive. It needs LIST, GET, PUT and DELETE there. It writes no operator
 history and needs no app credentials.
+
+`--from` is the prefix that `backup create --to` was given. Without `latest` or
+a run there, or with an object under `runs/` or `data/` that no backup writes,
+prune names what it found, and removes and writes nothing. So do not put one
+archive into a folder `data` or `runs` of another.
+A folder under `runs/` whose names could be those of a run goes only if its
+`started` or `complete` names that run, as a backup writes them. Prune says which
+other folders it leaves alone.
 
 The retention rule keeps the newest N complete runs by run ID (UTC start time,
 with the random suffix breaking ties). It also always keeps `latest`, complete
@@ -1007,7 +1031,7 @@ above before any recovery command.
 | `prepare` | Original state has not been cleared. Retry the original options after fixing archive permissions/corrupt actors, optionally `--force` for explicitly accepted missing undo coverage. Or run `backup restore --abort --from ARCHIVE --bucket TARGET --app TENANT/APP`; it needs no archive reads or writes and keeps original bucket state, **except that, before 0.18.0, an app loses its files if the restore is in place** (above). For an empty-root restore it instead cleans partial state and restored deploy/secrets, as in later phases. |
 | `clear` | For an empty-root restore, run `backup restore --abort --from ARCHIVE --bucket TARGET --app TENANT/APP` to return to an empty state root. For an in-place restore, state may be partly deleted. Retry the original options, or restore the pinned `before_restore` run with `--in-place --deploy backup`. The fence stays closed. |
 | `copy` | State or deploy may be partial, including conflicting stray keys. An empty-root restore can always use `--abort`, even if its archive run is lost; it has no undo run. For an in-place restore, abort is refused. Retry after repairing a transient error, or select the pinned undo run as below. Undo returns the journal to `clear`, removes failed-copy state and deploy payloads, preserves generation floors, and copies the undo under the same fence. |
-| `abort` | Empty-root cleanup was interrupted. Rerun `--abort`; normal resume is refused. Cleanup is idempotent and the fence remains until it completes. |
+| `abort` | Empty-root cleanup was interrupted. Rerun `--abort`; normal resume is refused. Cleanup is idempotent and the fence remains until it completes. Afterwards `--resume` with that operation ID fails and says that it was aborted. |
 | Undo `clear` / `copy` | Rerun the exact undo options. The journal now pins the undo run and resumes that operation. Partial undo again requires `--force`; actors not covered remain absent. |
 
 ```bash
@@ -1607,7 +1631,8 @@ app's actor state is under its own root, `state/<tenant>/<app>/` (written
 | `formats/<tenant>/<app>/` | The app's [upgrade floor](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize), its recorded-head setting and its data keys | By the operator's commands; the floor of a new app by its first node |
 | `cluster/migration`, `cluster/migrated/<tenant>`, `cluster/removed/<tenant>` | Left by the one-time move of the bucket's data to 0.4.0 ([how](upgrading-before-0.15.md)) | By `cluster migrate` of 0.4 to 0.8; read only since |
 | `R leases/<class>/<name>` | One small marker per actor, left by nodes up to 0.9 | No longer; nodes ignore them |
-| `probe/` | The object a node's start check writes to test conditional writes | Deleted right after the check |
+| `probe/` | The object a node's start check writes to test conditional writes, and the one a command writes under `probe/clock/` to read the bucket's clock | Deleted right after |
+| `probe/delete/<tenant>/<app>` | When `app delete` last began to delete objects of that app; `deploy --recreate` waits for it | By `app delete`; one small object that stays |
 | `diagnose/` | Scratch objects of `wasmkeep cluster diagnose` ([buckets](buckets.md)) | Deleted when the run ends |
 
 An app backup excludes `usage/`. A restore leaves any saved usage at the

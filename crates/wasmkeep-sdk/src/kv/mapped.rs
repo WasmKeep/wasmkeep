@@ -67,7 +67,7 @@ fn middle_half_sql() -> String {
 }
 /// The largest value a mapped shard stores: the call's 16 MiB cap less room
 /// for a page's framing, so that any row can move as a page of its own.
-pub const MAX_MAPPED_VALUE: usize = MAX_BODY - 64 * 1024;
+pub const MAX_MAPPED_VALUE: usize = MAX_VALUE;
 
 /// The key-value store's rows, as a change moves them: the value, its
 /// version and its expiry travel with the key.

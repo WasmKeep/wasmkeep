@@ -156,7 +156,9 @@ own in `state-keys/current`, with an oldest number that is taken, beside the one
 - **`backup create` copies the bytes as they are,** by their SHA-256, with the content type
   that the bucket has. A sealed file goes through it unchanged, and `restore` writes it
   under the new epoch, where it opens, since the epoch is not bound. A run of an app whose
-  state is encrypted carries the data keys already.
+  state is encrypted carries the data keys already. Each file's entry says which one it is under
+  (`sealed`, as for an object of history), by its first bytes, and no run is made without that key.
+  `backup verify` asks the same of every run, also without the secrets key.
   `backup verify --deep` checks every name and every chunk with those keys.
   Restore checks which keys the files need before changing the app. It refuses
   a target that does not take one of them, and files in the clear for a target that takes none.
@@ -248,6 +250,47 @@ given out as it lies there.
 tries that again, nor `unavailable`: the app does, if it wants to.
 
 **Links lead to nodes.** A link to the bucket itself would give out the sealed bytes.
+
+**And they are signed under the secrets key, not under what the bucket holds.** A link to a node
+([ADR 0030](0030-files-and-static-assets.md), section 4) of any other app is signed under a key
+derived from `cluster/secret`, which lies in the bucket in the clear. Whoever can read the bucket
+can make one. For an app whose files lie there in the clear too that gives away nothing to read.
+For this one it would give every file, through a node that opens it, and a way to write new ones.
+So, for an app whose files are encrypted:
+
+- **A link is of a second form** (`2` in the record's first byte, at the same path): the same
+  record, signed with HMAC-SHA256 under a key that HKDF-SHA256 derives from a secrets key for
+  this use and this bucket prefix, tenant and app alone. The bucket never holds a secrets key.
+- **A link of the first form is refused** (`403`), also when its signature holds and it has not
+  expired: it is checked under the cluster's key first, without a request to the bucket, and then
+  the node asks how the app's files stand. While it cannot tell, it answers `503` and takes none.
+  No released version encrypted files, so no link of the first form to such an app was ever
+  given out.
+- **Several secrets keys.** A node signs under each secrets key that it holds, the first eight,
+  one tag each, and takes a link that any of its own keys signed. A change of the secrets key
+  goes node by node, twice (the new key added, then the old one removed): at each step every
+  node holds a key that every other holds, so a link from any node is good on any other, in
+  whatever order the keys were given. Once the old key is off every node, nothing it signed
+  opens anything. A link lives an hour at most.
+- **A node without a secrets key** makes no such link (`unavailable`, saying why) and takes
+  none (`403`). It cannot open the app's state or files either, and serves nothing of it.
+- **When the answer changes under a running node.** How the files stand is asked for each
+  link that is made and each that is taken, as for a read. From the moment a node reads that
+  the files are encrypted, it signs the second form and refuses the first, the ones it made
+  itself with them. Today that moment is the app's first deploy.
+- **A restore, and an app created again,** have another epoch, which is in the record: a link
+  from before is refused for that, as it always was. The secrets key may be the same.
+- **What whoever holds a secrets key can do** is what they could before: they open the files
+  without a node.
+
+**An app whose state is encrypted and whose files are not** (every one that was encrypted with
+0.22 to 0.25) keeps links of the first form. Its files lie in the clear, so a link shows nothing
+that the bucket does not. But whoever can read the bucket and reach a node can write through one:
+a new file under any key that is free, of any actor's, up to the app's limits. They cannot replace
+or delete a file, nor read or change the app's state. This is so for every app whose files are
+not encrypted, and it stays so until such an app can have its files encrypted
+([#967](https://github.com/WasmKeep/wasmkeep/issues/967)). An app that takes uploads by links
+should not trust a file for being there.
 
 **A deploy's static assets are not sealed.** They are public by their nature, lie under the
 deployed version and are nobody's upload. What a front keeps with `blobs` is a file like an

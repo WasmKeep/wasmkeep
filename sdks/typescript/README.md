@@ -539,9 +539,10 @@ nats.text(reply); // nats.header(reply, "Content-Type")
 - **Its own module**, imported only by a component that calls it.
 - **Payloads** are strings (UTF-8) or bytes; headers an object or a list
   of pairs.
-- **Errors** throw `nats.NatsError`: `server`, `no-responders` (nothing
-  kept), `jetstream` (with `code` and `errCode`), and the connector kinds
-  `pg`'s have, with `safeToRetry` and `unknownOutcome`.
+- **Errors** throw `nats.NatsError`: `server`, `no-responders` (a bare
+  503), `jetstream` (with `code` and `errCode`), and the connector kinds
+  `pg`'s have, with `safeToRetry` and `unknownOutcome`. Retry `no-responders`
+  only if your services never send a bare 503 themselves.
 
 The host never sends a message twice: key a publish into a stream that
 may be retried with a `Nats-Msg-Id` header. The Rust SDK's `nats` module

@@ -221,7 +221,9 @@ What it checks:
 What it does not check:
 
 - Secrets (`apps/<tenant>/<app>/secrets/`), the cluster secret, and the
-  requests under `moves/`, `deletes/`, `restores/` and `control/` (from 0.21 also `control/asks/` and `control/map-repair/`, only during `wasmkeep map check` and `map repair`).
+  requests under `moves/`, `deletes/`, `restores/` and `control/` (from 0.21 also `control/asks/` during `wasmkeep map check` and `map repair`).
+  A repair leaves its note under `control/map-repair/` with no active run,
+  even when no maps remain held. The next repair replaces it conditionally.
 - The bodies of files (`blobs/`). They are listed and counted, never
   read, with or without `--deep`: nothing in the bucket says what a
   file should hold.
@@ -1324,8 +1326,9 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
    app's secrets in a backup open with that key alone.
 3. **The tombstone stays.** `wasmkeep deploy --app acme/legacy --recreate
    ...` uses the name again: it removes the tombstone only once nothing
-   else is left under the two prefixes, and not within 40 s of the
-   delete. An app whose state was encrypted takes its secrets key too, with
+   else is left under the two prefixes, and not within 41 s of the moment
+   the last `app delete` began to delete objects, which that command
+   writes down under `probe/delete/<tenant>/<app>`. An app whose state was encrypted takes its secrets key too, with
    `--secrets-key` ([why](deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again)).
    A node whose data directory still
    holds files of the app from before the delete (it was down throughout)

@@ -102,6 +102,57 @@ refuses() { # what, what it says, arguments; and all is as it was
 alone() { [ "$(ls -A "$d")" = wasmkeep ]; }
 asked_nothing() { [ ! -s "$t/asked" ]; }
 
+# While the first rename waits, another installer dies just after staging.
+# A leftover from an earlier install must also stay untouched.
+d=$t/race
+mkdir "$d"
+echo leftover >"$d/wasmkeep.new"
+export INSTALL_SCRIPT REAL_MV REAL_INSTALL
+INSTALL_SCRIPT="$script" REAL_MV="$(command -v mv)" REAL_INSTALL="$(command -v install)"
+stub install '
+"$REAL_INSTALL" "$@" || exit 1
+if [ "${INTERRUPT:-}" = yes ]; then
+  for file do stage=$file; done
+  echo "$stage" >"$T/interrupted"
+  kill -KILL "$PPID"
+fi'
+stub mv '
+TMPDIR=$T INTERRUPT=yes sh "$INSTALL_SCRIPT" --version 0.10.0 --dir "$T/race" >"$T/other" 2>&1 || :
+exec "$REAL_MV" "$@"'
+run --version 0.11.0 --dir "$d"
+check "the first installer publishes its own checked binary" [ "$status:$("$d/wasmkeep" --version)" = "0:wasmkeep 0.11.0" ]
+check "a previous staging file stays untouched" grep -qx leftover "$d/wasmkeep.new"
+check "the interrupted install had a stage of its own" test -f "$(cat "$t/interrupted")"
+rm "$t/bin/install" "$t/bin/mv"
+check "the interrupted stage was not used" grep -qF 'wasmkeep 0.10.0' "$(cat "$t/interrupted")"
+
+# A newer installer finishes while this one is still staging.
+d=$t/newer
+mkdir "$d"
+stub install '
+"$REAL_INSTALL" "$@" || exit 1
+if [ "${OTHER:-}" != yes ]; then
+  OTHER=yes sh "$INSTALL_SCRIPT" --version 0.11.0 --dir "$T/newer" >"$T/other" 2>&1
+fi'
+run --version 0.10.0 --dir "$d"
+check "the target is checked again under the lock" said "newer than 0.10.0"
+check "the newer installer wins" [ "$("$d/wasmkeep" --version)" = "wasmkeep 0.11.0" ]
+check "a refusal leaves no stage or lock" alone
+rm "$t/bin/install"
+
+d=$t/locked
+mkdir "$d" "$d/wasmkeep.lock"
+refuses "a competing installer cannot publish or release the lock" "cannot lock" --version 0.11.0 --dir "$d"
+
+d=$t/damaged
+mkdir "$d"
+stub install '
+"$REAL_INSTALL" "$@" || exit 1
+for file do stage=$file; done
+echo "# changed" >>"$stage"'
+refuses "a different file with the right version" "differs from the download" --version 0.11.0 --dir "$d"
+rm "$t/bin/install"
+
 echo "the binary alone, as $(id -un)"
 d=$t/there
 check "the script is whole: every version in it is $own" [ "$(grep -c "^version=$own\$" "$script")" = 1 ]
@@ -127,6 +178,7 @@ for v in 1.2 1.2.3.4 latest 1..2 ../../x 1.2.x ''; do
 done
 refuses "an unknown word" "unknown: --sever" --sever
 
+refuses "same version still needs cosign" "needs cosign 3" --require-signature --version 0.11.0 --dir "$d"
 refuses "no cosign, and a signature is required" "needs cosign 3, and none is here" --require-signature --dir "$d"
 stub cosign 'echo "GitVersion:    v2.4.1"'
 refuses "nor does cosign 2 do" "needs cosign 3, and v2.4.1 is here" --require-signature --dir "$d"
@@ -141,7 +193,13 @@ check "and that is said" said "its signature says"
 rm -rf "$d"
 installs "and that satisfies --require-signature" "0.11.0" --require-signature --version 0.11.0 --dir "$d"
 check "for this tag" grep -q -- "refs/tags/v0.11.0 .*token.actions.githubusercontent.com .*SHA256SUMS\$" "$t/cosign"
+rm "$t/cosign"
+installs "same version is checked" "0.11.0" --require-signature --version 0.11.0 --dir "$d"
+check "cosign checked this release again" grep -q -- "refs/tags/v0.11.0 " "$t/cosign"
+echo '# changed' >>"$d/wasmkeep"
+refuses "another binary reporting the same version" "differs from the signed release" --require-signature --version 0.11.0 --dir "$d"
 stub cosign '[ "$1" = version ] && { echo "GitVersion:    v3.0.2"; exit; }; echo "no matching signatures" >&2; exit 1'
+refuses "bad signature with the same version" "the signature of the release is not right" --require-signature --version 0.11.0 --dir "$d"
 refuses "a signature that is not right" "the signature of the release is not right" --dir "$d"
 rm "$t/bin/cosign"
 
@@ -240,6 +298,9 @@ rm "$t/bin/install"
 check "a step that fails ends it" [ "$status" != 0 ]
 check "without half a unit" [ ! -e "$unit" ]
 middle=$(all)
+run --server --yes --require-signature --version 0.10.0
+check "the same server binary still needs cosign" said "needs cosign 3"
+check "nothing provisioned without a signature" [ "$status" != 0 ] && check "still no unit" [ ! -e "$unit" ]
 run --server --yes --version 0.10.0
 check "the next run goes on" [ "$status" = 0 ]
 check "and changes nothing of the first" [ "$middle" = "$(all | grep -v "^$unit ")" ]

@@ -322,6 +322,15 @@ func (a *ask) page(target string) bool {
 		return true
 	}
 	epoch, okE := whole(e)
+	// A browser client before 0.26 could come to hold `n = -1`, after a reset in a room with
+	// no message. It is before every position: the join has none, and the history is asked
+	// from 0.0, which the room answers with a reset that puts the page right.
+	if n == "-1" && okE {
+		if a.op != "join" {
+			a.after = &Position{}
+		}
+		return true
+	}
 	number, okN := whole(n)
 	a.after = &Position{E: epoch, N: number}
 	return okE && okN

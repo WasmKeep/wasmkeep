@@ -80,8 +80,8 @@ declare module 'wasmkeep:connect/nats@0.1.0' {
     val: string,
   }
   /**
-   * Nobody listens: no subscriber for a request, or no stream for a
-   * publish that asked for its acknowledgement. Nothing was kept.
+   * The no-responders status. Retry only if your services never
+   * send a bare 503 themselves.
    */
   export interface ErrorNoResponders {
     tag: 'no-responders',

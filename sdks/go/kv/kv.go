@@ -109,6 +109,16 @@ func refused(status uint16, body []byte) error {
 	return &Error{Kind: Refused, Status: status, Detail: wire.Lossy(body)}
 }
 
+func writeError(status uint16, body []byte) error {
+	switch status {
+	case 200:
+		return &Error{Kind: Call, Status: status, Detail: badReply().Error()}
+	case 400, 403, 404, 405, 413, 503:
+		return refused(status, body)
+	}
+	return &Error{Kind: Call, Status: status, Detail: refused(status, body).Error()}
+}
+
 func callFailed(err error) error {
 	return &Error{Kind: Call, Detail: err.Error()}
 }
@@ -164,9 +174,9 @@ func New(class string, shards uint32, c call.Caller) *Client {
 }
 
 // WithReadCache serves [Client.Get] from an in-memory cache in this
-// actor's instance when the entry was read less than maxAgeMs ago. This
-// actor's own writes through the client update the cache, so it reads its
-// own writes; other actors' writes show up within maxAgeMs. The cache is
+// actor's instance when the entry was read less than maxAgeMs ago. After a TTL
+// write the next Get asks the shard for the expiry. Other actors' writes
+// show up within maxAgeMs. The cache is
 // shared by the instance's clients of a class: a write through any of
 // them, cached or not, drops the key's cached entry first. It holds at most
 // [ReadCacheEntries] entries and [ReadCacheBytes] bytes; a larger value is
@@ -190,9 +200,9 @@ func (c *Client) cacheKey(key string) string {
 	return c.class + "\x00" + key
 }
 
-func (c *Client) remember(key string, entry *Entry) {
+func (c *Client) remember(key string, sent uint64, entry *Entry) {
 	if c.cacheMs > 0 {
-		cache.insert(c.cacheKey(key), nowMs(), entry)
+		cache.insert(c.cacheKey(key), sent, entry)
 	}
 }
 
@@ -221,23 +231,45 @@ func (c *Client) GetFresh(key string) (*Entry, error) {
 	if err := checkKey(key); err != nil {
 		return nil, err
 	}
-	status, body, err := c.call(c.address(key), "GET", prefix+"/k/"+wire.Hex([]byte(key)), [][2]string{}, []byte{})
+	sent := nowMs()
+	path := prefix + "/k/" + wire.Hex([]byte(key))
+	status, body, err := c.call(c.address(key), "GET", path, [][2]string{}, []byte{})
 	if err != nil {
 		return nil, callFailed(err)
 	}
 	var entry *Entry
 	switch status {
-	case 200:
+	case 200, 206:
 		e, ok := decodeEntry(body)
 		if !ok {
 			return nil, badReply()
+		}
+		if status == 206 {
+			// A legacy value fits only without its frame.
+			const limit = 16 << 20
+			size, ok := wire.NewReader(e.Value).U64()
+			if !ok || len(e.Value) != 8 || size <= limit-20 || size > limit {
+				return nil, badReply()
+			}
+			headers := [][2]string{{hdrExpect, Version(e.Version).encode()}}
+			status, raw, err := c.call(c.address(key), "GET", path, headers, []byte{})
+			if err != nil {
+				return nil, callFailed(err)
+			}
+			if status != 206 {
+				return nil, refused(status, raw)
+			}
+			if uint64(len(raw)) != size {
+				return nil, badReply()
+			}
+			e.Value = raw
 		}
 		entry = e
 	case 404:
 	default:
 		return nil, refused(status, body)
 	}
-	c.remember(key, entry)
+	c.remember(key, sent, entry)
 	return entry, nil
 }
 
@@ -277,26 +309,17 @@ func (c *Client) PutWith(key string, value []byte, options PutOptions) (uint64, 
 	switch status {
 	case 200:
 		version, ok := wire.NewReader(body).U64()
-		if !ok {
-			return 0, badReply()
+		if !ok || len(body) != 8 || version == 0 {
+			return 0, writeError(status, body)
 		}
-		entry := &Entry{Value: value, Version: version}
-		if options.TTLMs != nil {
-			entry.ExpiresAt = saturatingAdd(sent, *options.TTLMs)
+		if options.TTLMs == nil {
+			c.remember(key, sent, &Entry{Value: value, Version: version})
 		}
-		c.remember(key, entry)
 		return version, nil
 	case 409:
 		return 0, ErrConflict
 	}
-	return 0, refused(status, body)
-}
-
-func saturatingAdd(a, b uint64) uint64 {
-	if a+b < a {
-		return ^uint64(0)
-	}
-	return a + b
+	return 0, writeError(status, body)
 }
 
 // Delete removes key; true if it was there.
@@ -316,6 +339,7 @@ func (c *Client) deleteWith(key string, expect Expect) (bool, error) {
 	}
 	headers := [][2]string{{hdrExpect, expect.encode()}}
 	c.invalidate(key)
+	sent := nowMs()
 	status, body, err := c.call(c.address(key), "DELETE", prefix+"/k/"+wire.Hex([]byte(key)), headers, []byte{})
 	if err != nil {
 		return false, callFailed(err)
@@ -323,15 +347,15 @@ func (c *Client) deleteWith(key string, expect Expect) (bool, error) {
 	switch status {
 	case 200:
 		removed, ok := wire.NewReader(body).U64()
-		if !ok {
-			return false, badReply()
+		if !ok || len(body) != 8 || removed > 1 {
+			return false, writeError(status, body)
 		}
-		c.remember(key, nil)
+		c.remember(key, sent, nil)
 		return removed == 1, nil
 	case 409:
 		return false, ErrConflict
 	}
-	return false, refused(status, body)
+	return false, writeError(status, body)
 }
 
 // List returns up to limit keys starting with prefix, in byte order. It

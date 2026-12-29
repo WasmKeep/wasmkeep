@@ -28,7 +28,6 @@ from .wire import (
     MAX_KEY_LEN,
     READ_CACHE_BYTES,
     READ_CACHE_ENTRIES,
-    U64_MAX,
     Data,
     Entry,
     Expect,
@@ -140,9 +139,9 @@ class Client:
 
     def with_read_cache(self, max_age_ms: int) -> "Client":
         """Serve `get` from an in-memory cache in this actor's instance when
-        the entry was read less than `max_age_ms` ago. This actor's own
-        writes through the client update the cache, so it reads its own
-        writes; other actors' writes show up within `max_age_ms`. The cache
+        the entry was read less than `max_age_ms` ago. After a TTL write,
+        the next get asks the shard for the expiry. Other actors' writes
+        show up within `max_age_ms`. The cache
         is shared by the instance's clients of a class: a write through any
         of them, cached or not, drops the key's cached entry first. It holds
         at most `READ_CACHE_ENTRIES` entries and `READ_CACHE_BYTES` bytes; a
@@ -158,9 +157,9 @@ class Client:
     def _cache_key(self, key: bytes) -> bytes:
         return self.class_name.encode() + b"\0" + key
 
-    def _remember(self, key: bytes, entry: Optional[Entry]) -> None:
+    def _remember(self, key: bytes, sent: int, entry: Optional[Entry]) -> None:
         if self._cache_ms > 0:
-            _CACHE.insert(self._cache_key(key), _now_ms(), entry)
+            _CACHE.insert(self._cache_key(key), sent, entry)
 
     def _invalidate(self, key: bytes) -> None:
         # Whether or not this client caches: the cache is shared by the
@@ -191,15 +190,27 @@ class Client:
         """The entry at `key`, always asking the shard."""
         k = to_bytes(key)
         _check_key(k)
+        sent = _now_ms() if self._cache_ms else 0
         status, body = self._call(k, "GET", {}, b"")
         entry: Optional[Entry] = None
-        if status == 200:
+        if status in (200, 206):
             entry = decode_entry(body)
             if entry is None:
                 raise _bad_reply()
+            if status == 206:
+                # A legacy value fits only without its frame.
+                size = int.from_bytes(entry.value, "big")
+                if len(entry.value) != 8 or not (16 << 20) - 20 < size <= (16 << 20):
+                    raise _bad_reply()
+                status, raw = self._call(k, "GET", {_EXPECT: str(entry.version)}, b"")
+                if status != 206:
+                    raise _refused(status, raw)
+                if len(raw) != size:
+                    raise _bad_reply()
+                entry = Entry(raw, entry.version, entry.expires_at)
         elif status != 404:
             raise _refused(status, body)
-        self._remember(k, entry)
+        self._remember(k, sent, entry)
         return entry
 
     def put(self, key: Data, value: Data) -> int:
@@ -235,18 +246,12 @@ class Client:
         headers = {_EXPECT: encode_expect(expect), _DURABLE: "1" if durable else "0"}
         if ttl_ms is not None:
             headers[_TTL] = str(check_u64(ttl_ms, "ttl_ms"))
-        sent = _now_ms()
+        sent = _now_ms() if self._cache_ms else 0
         status, body = self._call(k, "PUT", headers, v)
-        if status == 200:
-            version = Reader(body).u64()
-            if version is None:
-                raise _bad_reply()
-            expires_at = None if ttl_ms is None else min(sent + ttl_ms, U64_MAX)
-            self._remember(k, Entry(v, version, expires_at))
-            return version
-        if status == 409:
-            raise KvError("conflict")
-        raise _refused(status, body)
+        version = _written(status, body, mapped=False)
+        if ttl_ms is None:
+            self._remember(k, sent, Entry(v, version))
+        return version
 
     def delete(self, key: Data) -> bool:
         """Removes `key`; True if it was there."""
@@ -260,16 +265,11 @@ class Client:
     def _delete_with(self, key: Data, expect: Expect) -> bool:
         k = to_bytes(key)
         _check_key(k)
+        sent = _now_ms() if self._cache_ms else 0
         status, body = self._call(k, "DELETE", {_EXPECT: encode_expect(expect)}, b"")
-        if status == 200:
-            removed = Reader(body).u64()
-            if removed is None:
-                raise _bad_reply()
-            self._remember(k, None)
-            return removed == 1
-        if status == 409:
-            raise KvError("conflict")
-        raise _refused(status, body)
+        removed = _written(status, body, delete=True, mapped=False)
+        self._remember(k, sent, None)
+        return removed == 1
 
     def list(self, prefix: Data = b"", after: Optional[Data] = None, limit: int = 100) -> List[bytes]:
         """Up to `limit` keys starting with `prefix`, in byte order, after
@@ -475,13 +475,13 @@ class MapClient:
 
     def delete(self, key: Data) -> bool:
         """Removes `key`; True if it was there."""
-        return self._send(key, "DELETE", {_EXPECT: encode_expect("any")}, b"", lambda s, b: _written(s, b) == 1)
+        return self._send(key, "DELETE", {_EXPECT: encode_expect("any")}, b"", lambda s, b: _written(s, b, delete=True) == 1)
 
     def delete_if(self, key: Data, version: int) -> bool:
         """Removes `key` only if it holds `version`; `KvError` "conflict"
         otherwise."""
         expect = encode_expect(check_u64(version, "version"))
-        return self._send(key, "DELETE", {_EXPECT: expect}, b"", lambda s, b: _written(s, b) == 1)
+        return self._send(key, "DELETE", {_EXPECT: expect}, b"", lambda s, b: _written(s, b, delete=True) == 1)
 
     def list(self, prefix: Data = b"", after: Optional[Data] = None, limit: int = 100) -> List[bytes]:
         """Up to `limit` keys starting with `prefix`, in byte order, after
@@ -536,14 +536,17 @@ class MapClient:
             raise _convert(e) from None
 
 
-def _written(status: int, body: bytes) -> int:
+def _written(status: int, body: bytes, *, delete: bool = False, mapped: bool = True) -> int:
     """A mapped shard's answer to a write that is not a refusal: the new
     version (a put) or whether the key was there (a delete)."""
     if status == 409:
         raise KvError("conflict")
     if status != 200:
-        raise _refused(status, body)
+        error = _refused(status, body)
+        if status in (400, 403, 404, 405, 413, 503):
+            raise error
+        raise KvError("call", str(error), status)
     v = Reader(body).u64()
-    if v is None:
-        raise _bad_reply()
+    if v is None or (not mapped and len(body) != 8) or (v > 1 if delete else v == 0):
+        raise KvError("call", str(_bad_reply()), 200)
     return v

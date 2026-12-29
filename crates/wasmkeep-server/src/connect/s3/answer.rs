@@ -30,6 +30,7 @@ fn walk(
 ) -> Result<(), &'static str> {
     const NOT_XML: &str = "it is not XML";
     let mut reader = quick_xml::Reader::from_reader(xml);
+    reader.config_mut().expand_empty_elements = true;
     let (mut path, mut text, mut is_leaf) = (Vec::new(), String::new(), false);
     loop {
         match reader.read_event().map_err(|_| NOT_XML)? {
@@ -96,8 +97,20 @@ pub(super) fn page(
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
             let mut open = open.borrow_mut();
             match path.as_slice() {
-                ["ListBucketResult", "IsTruncated"] => more = text == "true",
-                ["ListBucketResult", "EncodingType"] => encoded = text == "url",
+                ["ListBucketResult", "IsTruncated"] => {
+                    more = match text.trim() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => return Err("it has an invalid truncation flag"),
+                    };
+                }
+                ["ListBucketResult", "EncodingType"] => {
+                    encoded = match text.trim() {
+                        "url" => true,
+                        "" => false,
+                        _ => return Err("it names an unknown key encoding"),
+                    };
+                }
                 ["ListBucketResult", "Contents", "Key"] => open.key = Some(text.to_owned()),
                 ["ListBucketResult", "Contents", "Size"] => {
                     open.size = Some(text.parse().map_err(|_| "it has a size that is none")?);
@@ -111,6 +124,12 @@ pub(super) fn page(
             Ok(())
         },
         |path| {
+            if path.len() == 3
+                && path[0] == "ListBucketResult"
+                && matches!(path[1].as_str(), "IsTruncated" | "EncodingType")
+            {
+                return Err("a listing flag contains another element");
+            }
             if path.len() == 1 {
                 root = path.iter().any(|name| name == "ListBucketResult");
             }

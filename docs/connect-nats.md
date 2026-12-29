@@ -174,7 +174,7 @@ holds: **a message the app must not send twice needs a key.**
 | Error | What it means | Send it again? |
 | --- | --- | --- |
 | `server` | The server refused the message (permissions); nothing was published | After fixing the cause |
-| `no-responders` | Nobody listens: no subscriber for a request, no stream for a publish to a stream; nothing was kept. Read from the server's own `503` status (no description, no body, no header but `Nats-Subject`); a responder that answers a `503` itself, with a description or a header of its own, is `unknown-outcome` | Yes |
+| `no-responders` | A bare `503` usually means there is no subscriber or stream for the subject. | Only if your services never send a bare `503` themselves |
 | `jetstream` | The stream refused the message and did not keep it | After fixing the cause |
 | `not-allowed` | No such binding, another kind, the class is not listed, no URL, or a refused subject or header; nothing sent | No |
 | `unavailable` | Nothing was sent: `pool busy`, `breaker open`, `node busy`, `not held`, the connect failed | Yes |
@@ -182,11 +182,29 @@ holds: **a message the app must not send twice needs a key.**
 | `unknown-outcome` | The connection broke once a byte may have left; a stream's answer could not be read, carried a status or passed the caps; or a request's reply carried a status: it may have been delivered or kept | Only if keyed |
 | `too-large` | The message passed a limit (not sent), or a request's reply passed the binding's caps (the request went) | A publish: no; a request: only if keyed |
 
+**When a 503 is safe to retry.** The server sends `NATS/1.0 503` with no
+description, no payload and at most a `Nats-Subject` header. A service
+can send exactly that reply after acting on a request. The SDK retry
+flag assumes your services never do this. If they can, treat
+`no-responders` as an unknown outcome and use a key. A description,
+another header or a payload makes a 503 an `unknown-outcome`.
+
+JetStream may omit `duplicate` for a fresh publish. A present value
+must be a boolean. A malformed acknowledgement gives `unknown-outcome`.
+The node rejects an `INFO` message with malformed capability flags
+or an invalid payload limit. Omitted fields still use their defaults.
+
 **How to key a message.** For a stream, a `Nats-Msg-Id` header from the
 caller's request (never from a counter in the actor's database), with
 the stream's duplicate window (`duplicate_window`, two minutes by
 default) longer than any retry: a resend within it is kept once, and the
-acknowledgement says `duplicate`. Core NATS keeps nothing and has no
+acknowledgement says `duplicate`. The stream compares only the ID across
+all its subjects. To confirm a retry, keep the subject and payload with
+the key and check both. Without that record, [`examples/nats`](../examples/nats)
+answers `409` on any duplicate, even a retry after a lost answer. Check
+the original order before taking further action.
+
+Core NATS keeps nothing and has no
 duplicate check: a subscriber that must not act twice keys what it does
 itself. `examples/nats` keys each order by the client's `Idempotency-Key`,
 retries once inside the event after an unknown outcome, and answers a
@@ -227,8 +245,11 @@ sequence and `duplicate`) is the server's, passed to the guest as sent.
 As for PostgreSQL ([pool sizing](connect-postgres.md#pool-sizing)): one
 pool per node, app and binding, at most `pool` connections, closed after
 60 s idle; a call waits at most 1 s for a connection. One connection runs
-one call at a time. A call leaves nothing running on the server, so a
-connection closed after a timeout frees its slot at once. A connection
+one call at a time. A deadline reached during checkout leaves the message
+unsent (`unavailable`). If cleanup of a reply subscription stalls, the
+node closes the session and returns the known answer. A call leaves
+nothing running on the server, so a connection closed after a timeout
+frees its slot at once. A connection
 whose server announced lame duck mode is not handed out again. The
 server's `max_connections` (or the account's) is the hard ceiling; size
 it above nodes × `pool` per binding, or, with

@@ -480,7 +480,9 @@ impl<S: Store> Core<S> {
         };
         let mut from = None;
         if let Some(p) = after {
-            if p.e > epoch.e || p.e == 0 || (p.e == epoch.e && p.n > head.n) {
+            // 0.0 is before every position: a front asks with it for a page that lost its own,
+            // and it is answered a reset, as any position older than what is kept.
+            if p.e > epoch.e || (p.e == 0 && p.n != 0) || (p.e == epoch.e && p.n > head.n) {
                 return Err("invalid position".into());
             }
             let oldest = epochs.first().ok_or("missing epoch")?.e;
@@ -507,7 +509,15 @@ impl<S: Store> Core<S> {
                     .is_empty())
             };
             if (p.e < oldest && !kept()?) || first.is_some_and(|f| n.saturating_add(1) < f.n) {
-                h.reset = Some(first.unwrap_or(head));
+                // Where the page goes on: the first message kept, or with none the position
+                // after the head. A client stands one before what this names, which then is
+                // the head; the head itself would leave it one short, and below 0 in a room
+                // that has had no message, where no request of it is accepted any more.
+                let next = Position {
+                    e: head.e,
+                    n: head.n.saturating_add(1),
+                };
+                h.reset = Some(first.unwrap_or(next));
                 from = first.map(|f| f.n);
             } else {
                 from = Some(n.saturating_add(1));

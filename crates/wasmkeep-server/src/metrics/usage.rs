@@ -132,9 +132,9 @@ pub const USAGE_FIELDS: [&str; 21] = [
 ];
 
 /// Read the live counters without resetting them or rounding to seconds.
-pub fn usage_snapshot(tenant: &str, app: &str) -> [u64; USAGE_FIELDS.len()] {
+pub fn usage_snapshot(tenant: &str, app: &str) -> [u128; USAGE_FIELDS.len()] {
     let u = usage(tenant, app);
-    let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    let read = |n: &AtomicU64| u128::from(n.load(Ordering::Relaxed));
     let [get, head, put, delete, list, copy, rename, multipart] =
         u.bucket.calls.each_ref().map(read);
     [
@@ -142,7 +142,7 @@ pub fn usage_snapshot(tenant: &str, app: &str) -> [u64; USAGE_FIELDS.len()] {
         read(&u.actor_ns),
         read(&u.front_ns),
         read(&u.sql_ns),
-        u64::try_from(u.residence.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        u.residence.elapsed().as_nanos(),
         read(&u.client.sent),
         read(&u.client.received),
         read(&u.service.sent),
@@ -160,4 +160,29 @@ pub fn usage_snapshot(tenant: &str, app: &str) -> [u64; USAGE_FIELDS.len()] {
         rename,
         multipart,
     ]
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn residence_keeps_counting_past_u64_nanoseconds() {
+    use wasmkeep_runtime::{ActorAddress, MailboxConfig, Mailboxes};
+    let boxes = Mailboxes::new(
+        MailboxConfig {
+            idle_timeout: Duration::from_secs(300 * 86400),
+            ..Default::default()
+        },
+        |_| async { Ok(()) },
+    );
+    boxes.count_residence(usage("long", "lived").residence.clone());
+    for i in 0..800 {
+        let address = ActorAddress::new("long", "counter", i.to_string()).unwrap();
+        boxes
+            .submit(&address, |_| Box::pin(async {}))
+            .await
+            .unwrap();
+    }
+    let elapsed = Duration::from_secs(268 * 86400);
+    tokio::time::advance(elapsed).await;
+    let sample = usage_snapshot("long", "lived");
+    assert_eq!(sample[4], 800 * elapsed.as_nanos());
 }

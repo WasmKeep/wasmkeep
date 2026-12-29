@@ -382,11 +382,15 @@ impl Edge {
     /// The first push's placement, at `h` (the head it starts from: before
     /// its messages, or the head of a header-only one). Sockets opened before
     /// any head are fetching their position over HTTP: live frames follow
-    /// from there. Sockets kept through a hibernation start there too; with
-    /// no messages to show it, each is told with one `ready` carrying `b`.
+    /// from there. Sockets kept through a hibernation start there too. With
+    /// no messages to show it, each of both is told with one `ready` carrying
+    /// `b`: a socket that opened before read the head over HTTP, and what was
+    /// published between that and this push is in neither.
     fn place(&mut self, p: &Push, h: Position, kept: &[u64], io: &mut impl SocketIo) {
-        for c in self.cursors.values_mut().filter(|c| c.unplaced) {
+        let mut told = kept.to_vec();
+        for (id, c) in self.cursors.iter_mut().filter(|(_, c)| c.unplaced) {
             *c = Cursor::at(h.n);
+            told.push(*id);
         }
         if !p.messages.is_empty() {
             // Its frames carry each message's own position (and epoch):
@@ -396,19 +400,21 @@ impl Edge {
             }
             return;
         }
+        told.sort_unstable();
+        told.dedup();
         let ready = format!(
             "{{\"t\":\"ready\",\"e\":{},\"b\":{},\"n\":{}}}",
             h.e, p.base, h.n
         );
-        for id in kept {
-            match io.send(*id, &ready) {
+        for id in told {
+            match io.send(id, &ready) {
                 SendResult::Ok => {
-                    self.cursors.insert(*id, Cursor::at(h.n));
+                    self.cursors.insert(id, Cursor::at(h.n));
                 }
                 // Like a `behind` that cannot be queued: the client would
                 // never learn where it stands.
                 SendResult::Backpressure => {
-                    io.close(*id, 4802);
+                    io.close(id, 4802);
                     self.slow += 1;
                 }
                 SendResult::Gone => {}

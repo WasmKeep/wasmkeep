@@ -39,6 +39,17 @@ mkdir .cargo app data cache
 printf '[patch.crates-io]\nwasmkeep-sdk = { path = "%s" }\n' "$root/crates/wasmkeep-sdk" > .cargo/config.toml
 "$wasmkeep" new hits --lang rust >/dev/null
 cd hits
+# Give the counter a file of its own. Each PUT replaces the previous bytes.
+sed -i '/let written = match/i\
+        if request.path_with_query().unwrap_or_default().ends_with("/file") {\
+            use wasmkeep_sdk::blobs::{self, PutOptions};\
+            if matches!(request.method(), Method::Put) {\
+                let body: &[u8] = if blobs::get("photo").unwrap().is_none() { b"first" } else { b"second" };\
+                blobs::put("photo", body, &PutOptions::new()).unwrap();\
+            }\
+            let (_, body) = blobs::get("photo").unwrap().unwrap();\
+            return http::respond(out, 200, "text/plain", &body);\
+        }' counter/src/lib.rs
 build() { (cd counter && cargo build --quiet --release --target wasm32-wasip2); }
 build
 run pack-rust
@@ -84,6 +95,43 @@ if OUT=$(snapshot "$work/damaged" "$work/none"); then fail "a damaged database w
 [ ! -e "$work/none" ] || fail "a failed snapshot left a directory that looks whole"
 if OUT=$(snapshot "$work/nowhere" "$work/none"); then fail "a missing directory was copied"; fi
 echo "  ok: it fails loudly"
+# Make the server change a file exactly after its index was copied.
+url="localhost:$port/actor/counter"
+is "$(curl -fsS -X PUT "$url/hello/file")" first
+mkdir "$work/bin"
+SQLITE=$(command -v sqlite3)
+export SQLITE
+cat >"$work/bin/sqlite3" <<'SQL'
+#!/usr/bin/env bash
+set -eu
+"$SQLITE" "$@"
+if [[ $* == *".backup "*index.db* && ! -e $MARK ]]; then
+  curl -fsS -X PUT "$CHANGE" > "$MARK"
+fi
+SQL
+chmod +x "$work/bin/sqlite3"
+for actor in hello other; do
+  # Replacement removes the referenced body. Creation adds a new index
+  # after the first directory walk. Neither copy may be published.
+  if OUT=$(PATH="$work/bin:$PATH" MARK="$work/$actor" CHANGE="$url/$actor/file" \
+      snapshot "$work/data" "$work/race-$actor"); then
+    fail "published a snapshot while $actor changed its files: $OUT"
+  fi
+  if [ "$actor" = hello ]; then expect 'referenced by'; else expect 'database list changed'; fi
+  [ -s "$work/$actor" ] || fail "the file did not change during the copy"
+  [ ! -e "$work/race-$actor" ] || fail "a failed snapshot was published"
+done
+is "$(cat "$work/hello")" second
+is "$(cat "$work/other")" first
+is "$(snapshot "$work/data" "$work/files")" "4 databases copied to $work/files"
+# A damaged body still has the right id. SQLite integrity alone cannot detect it.
+body=$(find "$work/files/state" -type f -path '*/f/*' -print -quit)
+printf x > "$body"
+if OUT=$(snapshot "$work/files" "$work/damaged-copy"); then fail "copied a short body"; fi
+expect 'wrong size'
+[ ! -e "$work/damaged-copy" ] || fail "a short body was published"
+# Take a fresh, intact copy for the restore below.
+is "$(snapshot "$work/data" "$work/intact")" "4 databases copied to $work/intact"
 # Later than the copy: not in it.
 is "$(curl -s -X POST "localhost:$port/actor/counter/hello")" 3
 stop
@@ -92,6 +140,12 @@ cp -a "$work/copy/state" "$work/restored/"
 serve "$work/restored" $((port + 1))
 is "$(curl -s "localhost:$((port + 1))/actor/counter/hello")" 2
 is "$(curl -s "localhost:$((port + 1))/actor/counter/other")" 1
+stop
+mkdir "$work/restored-files"
+cp -a "$work/intact/state" "$work/restored-files/"
+serve "$work/restored-files" $((port + 1))
+is "$(curl -fsS "localhost:$((port + 1))/actor/counter/hello/file")" second
+is "$(curl -fsS "localhost:$((port + 1))/actor/counter/other/file")" first
 stop
 
 # 7. A new version: the files copied over the old ones, and a restart.

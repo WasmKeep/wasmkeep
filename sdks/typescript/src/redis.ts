@@ -305,7 +305,7 @@ export function atomic(binding: string, commands: readonly Command[], options: O
   return results(host(() => wk.atomic(binding, wire, wireOptions(options))));
 }
 
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** A bulk or status string as UTF-8 text; `undefined` for any other reply,
  * or bytes that are not UTF-8. */

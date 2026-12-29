@@ -30,8 +30,12 @@ fn app(id: u128, start: &str) -> App {
     App::new("acme".into(), "shop".into(), "east-1".into(), id, at(start))
 }
 
-fn totals(n: u64) -> Totals {
+fn daily(n: u64) -> Daily {
     std::array::from_fn(|i| (i as u64 + 1) * n)
+}
+
+fn totals(n: u64) -> Totals {
+    daily(n).map(u128::from)
 }
 
 #[test]
@@ -43,7 +47,7 @@ fn later_versions_keep_form_one_meanings_and_zero_retired_counts_breaks_need_a_n
         interval: INTERVAL,
         closed: true,
         samples: vec![start + 300, start + 600],
-        totals: totals(13),
+        totals: daily(13),
     };
     let text = record.encode();
     assert_eq!(Record::decode(text.as_bytes(), day).unwrap(), record);
@@ -113,7 +117,7 @@ async fn kill_loses_only_unsaved_work_and_restart_does_not_double_count() {
     ])
     .await;
     let result: Value = serde_json::from_str(&json).unwrap();
-    for (field, n) in FIELDS.iter().zip(totals(11)) {
+    for (field, n) in FIELDS.iter().zip(daily(11)) {
         assert_eq!(result["apps"][0][field], n);
     }
     let csv = read(&["--all", "--data-dir", "d", "--month", "2026-12", "--csv"]).await;
@@ -541,7 +545,7 @@ async fn silence_must_exceed_twice_the_larger_interval_at_either_end() {
                 interval,
                 closed: true,
                 samples: vec![time],
-                totals: totals(1),
+                totals: daily(1),
             };
             let body = record.encode();
             let key = Key::from(format!("usage/acme/shop/2026-12-27/{node}-{time:032x}"));
@@ -615,7 +619,7 @@ async fn sample_on_the_boundary_delay_only_the_put_and_skip_the_delay_on_stop() 
         tokio::time::sleep(Duration::from_secs(2)).await;
         let first = saved(&store).await;
         assert_eq!(first.samples, [at("2026-12-27T00:05:00Z").timestamp()]);
-        assert_eq!(first.totals, before);
+        assert_eq!(first.totals.map(u128::from), before);
 
         // The second sample has been taken but its offset has not passed.
         tokio::time::sleep(Duration::from_secs(245)).await;
@@ -625,7 +629,7 @@ async fn sample_on_the_boundary_delay_only_the_put_and_skip_the_delay_on_stop() 
         assert!(stop.elapsed() < Duration::from_secs(1));
         let last = saved(&store).await;
         assert!(last.closed);
-        assert_eq!(last.totals, usage_snapshot("acme", "shop"));
+        assert_eq!(last.totals.map(u128::from), usage_snapshot("acme", "shop"));
         assert_ne!(last.totals, first.totals);
         assert_eq!(last.samples.len(), 2);
         assert_eq!(last.samples[0], first.samples[0]);
@@ -648,7 +652,7 @@ async fn stop_during_a_slow_put_loses_at_most_the_last_sample() {
     tokio::join!(worker, async {
         tokio::time::sleep(Duration::from_secs(20)).await;
         let first = saved(&store).await;
-        assert_eq!(first.totals, usage_snapshot("acme", "shop"));
+        assert_eq!(first.totals.map(u128::from), usage_snapshot("acme", "shop"));
         service.app_keys().await.unwrap();
         // The next PUT runs from second 302 to 312.
         tokio::time::sleep(Duration::from_secs(285)).await;
@@ -656,6 +660,49 @@ async fn stop_during_a_slow_put_loses_at_most_the_last_sample() {
         writer.finish().await;
         assert_eq!(stop.elapsed(), Duration::from_secs(2));
         assert_eq!(saved(&store).await, first);
-        assert_ne!(first.totals, usage_snapshot("acme", "shop"));
+        assert_ne!(first.totals.map(u128::from), usage_snapshot("acme", "shop"));
     });
+}
+
+#[tokio::test]
+async fn monthly_usage_exceeds_u64_without_changing_day_records() {
+    let store = bucket();
+    let end = at("2026-12-27T05:00:00Z");
+    for id in 0..2 {
+        let mut a = app(id, "2026-12-27T04:00:00Z");
+        let mut counts = Totals::default();
+        counts[4] = u128::from(u64::MAX);
+        a.sample(end, counts, true);
+        a.flush(&store, &root("")).await.unwrap();
+    }
+    for (format, expected) in [
+        ("--json", "\"resident_ns\":36893488147419103230"),
+        ("--csv", ",36893488147419103230,"),
+        ("", "10248191.1521"),
+    ] {
+        let mut flags = vec!["--all", "--data-dir", "d", "--month", "2026-12"];
+        if !format.is_empty() {
+            flags.push(format);
+        }
+        let text = report::read(&args(&flags), &store, "", end).await.unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn midnight_subtracts_wide_counters_before_narrowing_the_day() {
+    let mut a = app(1, "2026-12-27T23:55:00Z");
+    let mut counts = Totals::default();
+    counts[4] = u128::from(u64::MAX);
+    a.sample(at("2026-12-28T00:00:00Z"), counts, false);
+    counts[4] += 123;
+    a.sample(at("2026-12-29T00:00:00Z"), counts, false);
+    assert_eq!(a.pending[1].1.totals[4], 123);
+    assert!(a.pending[1].1.encode().contains("\nresident_ns 123\n"));
+    counts[4] += u128::from(u64::MAX) + 1;
+    a.sample(at("2026-12-30T00:00:00Z"), counts, false);
+    assert_eq!(a.pending.len(), 2);
+    counts[4] += 456;
+    a.sample(at("2026-12-30T00:05:00Z"), counts, false);
+    assert_eq!(a.current.totals[4], 456);
 }

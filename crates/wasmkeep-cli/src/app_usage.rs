@@ -17,7 +17,9 @@ pub(crate) use report::{Args, run, today};
 pub(crate) use writer::Writer;
 
 type Store = Arc<dyn ObjectStore>;
-type Totals = [u64; FIELDS.len()];
+type Totals = [u128; FIELDS.len()];
+// ADR 0059 keeps the daily record readable by older nodes.
+type Daily = [u64; FIELDS.len()];
 const INTERVAL: u32 = 300;
 const HEADER: &str = "wasmkeep-usage 1";
 
@@ -29,7 +31,7 @@ struct Record {
     interval: u32,
     samples: Vec<i64>,
     closed: bool,
-    totals: Totals,
+    totals: Daily,
 }
 
 impl Record {
@@ -39,7 +41,7 @@ impl Record {
             interval: INTERVAL,
             samples: Vec::new(),
             closed: false,
-            totals: Totals::default(),
+            totals: Daily::default(),
         }
     }
 

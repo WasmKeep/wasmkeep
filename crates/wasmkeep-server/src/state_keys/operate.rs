@@ -199,15 +199,14 @@ pub enum OperateError {
         object: String,
     },
     /// It is too late to give it up.
-    #[error(
-        "the app is encrypted in the bucket, or may be: {0}. That is for good. Nothing written"
-    )]
+    #[error("the app is encrypted in the bucket, or may be: {0}. That is for good")]
     Encrypted(String),
-    /// The mark of the app's floor was to go, and what became of it is not known.
+    /// A write may have left an encrypted app without its floor mark.
     #[error(
-        "{0}. The app's upgrade floor may say no more that the app is, or was about to be, \
-         encrypted. Look with `wasmkeep state status` when the bucket answers again. If the app is \
-         encrypted, run `wasmkeep state seal` again, which puts that back; if not, run this again"
+        "{0}. The encryption mark may be off the app's upgrade floor. \
+         `wasmkeep state status` shows whether it is missing when the bucket answers again. \
+         If the app is encrypted, run `wasmkeep state seal` again to restore the mark. \
+         If it is still unencrypted, retry the original command"
     )]
     MarkMayBeOff(String),
     /// The app's secrets key is being changed, and not every one was given.
@@ -592,7 +591,9 @@ impl Operator {
             && current.used > Use::Unused
         {
             self.try_copy(copy).await?;
-            self.keys.mark().await?;
+            self.restore_mark(Instant::now())
+                .await
+                .map_err(|e| OperateError::MarkMayBeOff(e.to_string()))?;
             self.keys.announce().await?;
             return Ok(Sealed {
                 current,
@@ -660,7 +661,9 @@ impl Operator {
         };
         self.keys.advance(secrets, from, current).await?;
         // Somebody who gave it up may have taken the mark off right before ([`Self::give_up`]).
-        self.keys.mark().await?;
+        self.restore_mark(Instant::now())
+            .await
+            .map_err(|e| OperateError::MarkMayBeOff(e.to_string()))?;
         Ok(Sealed {
             current,
             already: false,
@@ -772,19 +775,26 @@ impl Operator {
                 Err(e) => Err(OperateError::MarkMayBeOff(e.to_string())),
             };
         };
-        // Once whatever happens, however long the rest took: then for as long as there is time.
-        // Nodes wait longer before they believe that the mark is gone.
-        let mut back = super::within(MARK_ATTEMPT, 1, self.keys.mark()).await;
-        while back.is_err() && began.elapsed() + MARK_AGAIN < MARK_BACK_WITHIN {
-            tokio::time::sleep(MARK_AGAIN).await;
-            back = super::within(MARK_ATTEMPT, 1, self.keys.mark()).await;
-        }
+        let back = self.restore_mark(began).await;
         match (back, unmarked) {
             (Ok(()), Ok(())) => Err(why),
             // It is there now. What takes it off may still be on its way.
-            (Err(e), _) | (Ok(()), Err(e)) => {
-                Err(OperateError::MarkMayBeOff(format!("{why}; and {e}")))
+            (Err(e), _) | (Ok(()), Err(e)) => Err(OperateError::MarkMayBeOff(format!(
+                "{why}. The floor update failed or could not be confirmed ({e})"
+            ))),
+        }
+    }
+
+    /// A sealed app needs its mark even if the preceding requests took
+    /// the whole retry window. A lost answer can hide a successful write,
+    /// so every attempt starts with a fresh read of the floor.
+    async fn restore_mark(&self, began: Instant) -> Result<(), StateKeyError> {
+        loop {
+            let back = super::within(MARK_ATTEMPT, 1, self.keys.mark()).await;
+            if back.is_ok() || began.elapsed() + MARK_AGAIN >= MARK_BACK_WITHIN {
+                return back;
             }
+            tokio::time::sleep(MARK_AGAIN).await;
         }
     }
 
@@ -1201,7 +1211,10 @@ impl StateKeys {
         for key in keys {
             self.add_copy(key, current.number, &plain).await?;
         }
-        self.mark().await?;
+        // As `replace_current`: a line that says `unused` marks nothing.
+        if current.used > Use::Unused {
+            self.mark().await?;
+        }
         let key = super::data_key(current.number, &plain);
         let next = current.sign(&key, &self.place())?.encode();
         let mut last = None;

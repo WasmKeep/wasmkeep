@@ -9,9 +9,10 @@ Its client can also start and follow a named run.
 
 **A handler may run twice.** Both calls have the same key. Pass
 `Step::key` to the provider as its idempotency key. The provider must
-apply the effect once and return the same answer on each retry. Keep
-the key for as long as the work can come back. A lost reply can leave
-a real payment behind, even if the run later fails or is cancelled.
+apply the effect once and return the same answer on each retry. It must
+reject the same key with different work. Keep the key for as long as the
+work can come back. A lost reply can leave a real payment behind, even
+if the run later fails or is cancelled.
 
 ## Deploy the engine and a handler
 

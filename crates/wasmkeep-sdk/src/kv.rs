@@ -53,7 +53,7 @@ pub use crate::shard::Route;
 use crate::shard::{Failure, Io, Live, Names, Reply, covers_once, parse_refusal, routed};
 use crate::wire::{self, Reader, Writer};
 #[cfg(feature = "actor")]
-use crate::{SqlError, Value, alarms, params, storage};
+use crate::{SqlError, Value, params};
 
 /// Keys are at most this long (bytes).
 pub const MAX_KEY_LEN: usize = 1024;
@@ -65,6 +65,10 @@ const DURABLE: &str = "x-wasmkeep-kv-durable";
 /// Request bodies a shard accepts: a value plus framing, under the 16 MB
 /// `actors.call` cap.
 const MAX_BODY: usize = 16 * 1024 * 1024;
+// Version, expiry and the byte string's length.
+const MAX_FRAMED_VALUE: usize = MAX_BODY - 20;
+/// Largest new value, leaving space for SQL results and call framing.
+pub const MAX_VALUE: usize = MAX_BODY - 64 * 1024;
 
 /// A stored value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,12 +166,10 @@ pub enum Error {
     KeyTooLong,
     /// The shard's database refused the operation.
     Storage(String),
-    /// The call to the shard failed, or the host answered that the request
-    /// may have run: the outcome of a write is then not
-    /// known (it may have applied). Re-read before retrying a conditional
-    /// write.
+    /// A failed call or an uncertain write, including a missing or malformed
+    /// acknowledgement. Re-read before retrying a conditional write.
     Call(String),
-    /// The shard answered with an unexpected status.
+    /// A rejected mutation, or an unexpected answer to a read.
     Refused(u16, String),
     /// On a map: the key's range stayed refused (a change was moving it)
     /// for the client's whole retry time. The operation was not applied.
@@ -268,8 +270,9 @@ impl Client {
 
     /// Serve [`get`](Self::get) from an in-memory cache in this actor's
     /// instance when the entry was read less than `max_age_ms` ago. This
-    /// actor's own writes through the client update the cache, so it reads
-    /// its own writes; other actors' writes show up within `max_age_ms`.
+    /// client's writes update the cache. After a TTL write the next get
+    /// asks the shard for the entry and its expiry. Other actors' writes
+    /// show up within `max_age_ms`.
     /// The cache is shared by the instance's clients of a class: a write
     /// through any of them, cached or not, drops the key's cached entry
     /// first. It holds at most [`READ_CACHE_ENTRIES`] entries and
@@ -329,15 +332,42 @@ impl Client {
     fn get_fresh_on(&self, io: &mut impl ClientIo, key: &[u8]) -> Result<Option<Entry>, Error> {
         check_key(key)?;
         let path = format!("{PREFIX}/k/{}", wire::hex(key));
+        let now = io.now_ms();
         let response = io
             .call(&self.address(key), "GET", path, Vec::new(), Vec::new())
             .map_err(Error::Call)?;
         let entry = match response.status {
             200 => Some(decode_entry(&response.body).ok_or_else(bad_reply)?),
+            206 => {
+                // A legacy value fits only without framing. The first reply
+                // carries its length in place of its bytes. Pin the second
+                // call to this version and require the entire raw body.
+                let mut entry = decode_entry(&response.body).ok_or_else(bad_reply)?;
+                let size =
+                    u64::from_be_bytes(entry.value.as_slice().try_into().map_err(|_| bad_reply())?);
+                if size <= MAX_FRAMED_VALUE as u64 || size > MAX_BODY as u64 {
+                    return Err(bad_reply());
+                }
+                let headers = vec![(EXPECT.to_owned(), entry.version.to_string())];
+                let path = format!("{PREFIX}/k/{}", wire::hex(key));
+                let raw = io
+                    .call(&self.address(key), "GET", path, headers, Vec::new())
+                    .map_err(Error::Call)?;
+                if raw.status != 206 {
+                    return Err(refused(raw.status, &raw.body));
+                }
+                if raw.body.len() as u64 != size {
+                    return Err(bad_reply());
+                }
+                // Larger than the entire cache. Drop any previous entry
+                // without copying another 16 MiB just to discard it.
+                self.invalidate(key);
+                entry.value = raw.body;
+                return Ok(Some(entry));
+            }
             404 => None,
             s => return Err(refused(s, &response.body)),
         };
-        let now = io.now_ms();
         self.remember(key, now, entry.clone());
         Ok(entry)
     }
@@ -396,29 +426,25 @@ impl Client {
         }
         let path = format!("{PREFIX}/k/{}", wire::hex(key));
         self.invalidate(key);
-        let sent = io.now_ms();
+        let now = io.now_ms();
         let response = io
             .call(&self.address(key), "PUT", path, headers, value.to_vec())
             .map_err(Error::Call)?;
-        match response.status {
-            200 => {
-                let version = Reader::new(&response.body).u64().ok_or_else(bad_reply)?;
-                let expires_at = options.ttl_ms.map(|t| sent.saturating_add(t));
-                let now = io.now_ms();
-                self.remember(
-                    key,
-                    now,
-                    Some(Entry {
-                        value: value.to_vec(),
-                        version,
-                        expires_at,
-                    }),
-                );
-                Ok(version)
-            }
-            409 => Err(Error::Conflict),
-            s => Err(refused(s, &response.body)),
+        let version = written(response.status, &response.body, false, false)?;
+        // Only the shard knows when the TTL started. The next get
+        // fills the cache with the expiry it reports.
+        if options.ttl_ms.is_none() {
+            self.remember(
+                key,
+                now,
+                Some(Entry {
+                    value: value.to_vec(),
+                    version,
+                    expires_at: None,
+                }),
+            );
         }
+        Ok(version)
     }
 
     /// Removes `key`; `true` if it was there.
@@ -437,19 +463,13 @@ impl Client {
         let path = format!("{PREFIX}/k/{}", wire::hex(key));
         let headers = vec![(EXPECT.to_owned(), expect.encode())];
         self.invalidate(key);
+        let now = io.now_ms();
         let response = io
             .call(&self.address(key), "DELETE", path, headers, Vec::new())
             .map_err(Error::Call)?;
-        match response.status {
-            200 => {
-                let removed = Reader::new(&response.body).u64().ok_or_else(bad_reply)? == 1;
-                let now = io.now_ms();
-                self.remember(key, now, None);
-                Ok(removed)
-            }
-            409 => Err(Error::Conflict),
-            s => Err(refused(s, &response.body)),
-        }
+        let removed = written(response.status, &response.body, true, false)? == 1;
+        self.remember(key, now, None);
+        Ok(removed)
     }
 
     /// Up to `limit` keys starting with `prefix`, in byte order, after
@@ -838,23 +858,25 @@ pub(crate) fn mapped_get(status: u16, body: &[u8]) -> Result<Option<Entry>, Erro
     }
 }
 
-/// A mapped shard's answer to a put that is not a refusal: the new version.
-pub(crate) fn mapped_put(status: u16, body: &[u8]) -> Result<u64, Error> {
+// Mapped v1 permits trailing extension fields (ADR 0049).
+fn written(status: u16, body: &[u8], delete: bool, mapped: bool) -> Result<u64, Error> {
     match status {
-        200 => Reader::new(body).u64().ok_or_else(bad_reply),
+        200 => Reader::new(body)
+            .u64()
+            .filter(|&n| (mapped || body.len() == 8) && if delete { n <= 1 } else { n != 0 })
+            .ok_or_else(|| Error::Call(bad_reply().to_string())),
         409 => Err(Error::Conflict),
-        s => Err(refused(s, body)),
+        s if wire::rejected(s) => Err(refused(s, body)),
+        s => Err(Error::Call(refused(s, body).to_string())),
     }
 }
 
-/// A mapped shard's answer to a delete that is not a refusal: whether the
-/// key was there.
+pub(crate) fn mapped_put(status: u16, body: &[u8]) -> Result<u64, Error> {
+    written(status, body, false, true)
+}
+
 pub(crate) fn mapped_delete(status: u16, body: &[u8]) -> Result<bool, Error> {
-    match status {
-        200 => Ok(Reader::new(body).u64().ok_or_else(bad_reply)? == 1),
-        409 => Err(Error::Conflict),
-        s => Err(refused(s, body)),
-    }
+    written(status, body, true, true).map(|n| n == 1)
 }
 
 fn refused(status: u16, body: &[u8]) -> Error {
@@ -1038,7 +1060,11 @@ impl http::Guest for Shard {
 /// export [`Shard`].
 #[cfg(feature = "actor")]
 pub mod shard {
+    #[cfg(test)]
+    use super::test_store::{self as storage, self as alarms, now_ms, own};
     use super::*;
+    #[cfg(not(test))]
+    use crate::{alarms, life::own, storage};
 
     /// How many expired keys one alarm deletes; more are left to the next.
     const PURGE_BATCH: u32 = 500;
@@ -1104,7 +1130,7 @@ pub mod shard {
             let q = "UPDATE wasmkeep_kv_meta SET seq = max(seq, ?1) WHERE id = 1";
             crate::schema::Sql::exec(db, q, &params![version])
         };
-        let (db, own) = (&mut crate::schema::Host, crate::life::own());
+        let (db, own) = (&mut crate::schema::Host, own());
         crate::life::counts_on(db, "kv", own.as_deref(), now_ms(), raise).map_err(Error::Storage)
     }
 
@@ -1161,7 +1187,9 @@ pub mod shard {
     pub(super) fn get_in(t: Table, key: &[u8]) -> Result<Option<Entry>, Error> {
         let rows = storage::query(
             &format!(
-                "SELECT value, version, expires_at FROM {}
+                "SELECT CASE WHEN length(value) > {MAX_VALUE} THEN substr(value, 1, {MAX_VALUE})
+                        ELSE value END AS value, length(value) AS size,
+                        version, expires_at FROM {}
                  WHERE key = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
                 t.kv
             ),
@@ -1170,11 +1198,31 @@ pub mod shard {
         if rows.is_empty() {
             return Ok(None);
         }
-        let value = rows
+        let mut value = rows
             .get(0, "value")
             .and_then(Value::as_bytes)
-            .unwrap_or_default()
+            .ok_or_else(|| Error::Storage("missing value".into()))?
             .to_vec();
+        // A row written before the size limit can need a second result.
+        // No other event runs between the two queries. Test expiry once.
+        let size = as_u64(rows.get(0, "size")).unwrap_or(0);
+        if size > MAX_VALUE as u64 {
+            let rest = storage::query(
+                &format!(
+                    "SELECT substr(value, {MAX_VALUE} + 1) AS tail FROM {} WHERE key = ?1",
+                    t.kv
+                ),
+                &params![key],
+            )?;
+            value.extend_from_slice(
+                rest.get(0, "tail")
+                    .and_then(Value::as_bytes)
+                    .ok_or_else(|| Error::Storage("missing value tail".into()))?,
+            );
+        }
+        if value.len() as u64 != size {
+            return Err(Error::Storage("incomplete value".into()));
+        }
         let version = as_u64(rows.get(0, "version")).unwrap_or(0);
         let expires_at = as_u64(rows.get(0, "expires_at"));
         Ok(Some(Entry {
@@ -1182,6 +1230,17 @@ pub mod shard {
             version,
             expires_at,
         }))
+    }
+
+    fn live_version(t: Table, key: &[u8]) -> Result<Option<u64>, Error> {
+        let rows = storage::query(
+            &format!(
+                "SELECT version FROM {} WHERE key = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
+                t.kv
+            ),
+            &params![key, now()],
+        )?;
+        Ok(as_u64(rows.get(0, "version")))
     }
 
     /// Runs one write, durably if asked. Each operation ends in exactly one
@@ -1224,9 +1283,12 @@ pub mod shard {
         options: PutOptions,
     ) -> Result<u64, Error> {
         check_key(key)?;
+        if value.len() > MAX_VALUE {
+            return Err(Error::Refused(413, "value too large".into()));
+        }
         let now = now_ms();
         let expires_at = options.ttl_ms.map(|t| now.saturating_add(t));
-        let current = get_in(t, key)?.map(|e| e.version);
+        let current = live_version(t, key)?;
         if !options.expect.allows(current) {
             return Err(Error::Conflict);
         }
@@ -1280,7 +1342,7 @@ pub mod shard {
         durable: bool,
     ) -> Result<bool, Error> {
         check_key(key)?;
-        let current = get_in(t, key)?.map(|e| e.version);
+        let current = live_version(t, key)?;
         if !expect.allows(current) {
             return Err(Error::Conflict);
         }
@@ -1417,6 +1479,25 @@ pub mod shard {
         http::respond(out, status, content_type, &body);
     }
 
+    // Only old rows can exceed the framed response limit. Split metadata
+    // from data, so no client ever splices bytes from different versions.
+    pub(super) fn get_reply(key: &[u8], expect: Expect) -> Result<(u16, Vec<u8>), Error> {
+        let Some(mut e) = get(key)? else {
+            return Ok((404, b"no such key\n".to_vec()));
+        };
+        if let Expect::Version(version) = expect {
+            if version != e.version || e.value.len() <= MAX_FRAMED_VALUE {
+                return Err(Error::Conflict);
+            }
+            return Ok((206, e.value));
+        }
+        if e.value.len() > MAX_FRAMED_VALUE {
+            e.value = (e.value.len() as u64).to_be_bytes().to_vec();
+            return Ok((206, encode_entry(&e)));
+        }
+        Ok((200, encode_entry(&e)))
+    }
+
     fn serve(request: &IncomingRequest) -> (u16, Vec<u8>) {
         let path = request.path_with_query().unwrap_or_default();
         let Some(rest) = path.strip_prefix(PREFIX) else {
@@ -1435,12 +1516,9 @@ pub mod shard {
             };
             let durable = wire::header(&headers, DURABLE) != Some("0");
             match method {
-                Method::Get => get(&key).map(|e| match e {
-                    Some(e) => (200, encode_entry(&e)),
-                    None => (404, b"no such key\n".to_vec()),
-                }),
+                Method::Get => get_reply(&key, expect),
                 Method::Put => {
-                    let Some(value) = http::read_body(request, MAX_BODY) else {
+                    let Some(value) = http::read_body(request, MAX_VALUE) else {
                         return (413, b"value too large\n".to_vec());
                     };
                     let ttl_ms = match ttl_header(&headers) {
@@ -1500,3 +1578,6 @@ pub use on_map::{KvStore, MAX_MAPPED_VALUE, MappedShard, mapped};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod test_store;

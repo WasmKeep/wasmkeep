@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,35 +55,52 @@ test("a failed build removes its bundle too", () => {
   assert.deepEqual(r.temp, []);
 });
 
-/**
- * The process ids of `pid`'s children, where /proc lists them (Linux, where
- * CI runs these tests); elsewhere the interruption tests check the exit and
- * the files only.
- */
-function children(pid: number): number[] | undefined {
+// The build starts esbuild and jco. Match executable names, since the
+// bundle and even the checkout can be under a directory named "esbuild".
+const proc = existsSync("/proc/self/task");
+type Child = { pid: number; name: string };
+
+function children(pid: number): Child[] {
+  if (!proc) {
+    const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid=,comm="], { encoding: "utf8" });
+    return rows.trim().split("\n").flatMap((line) => {
+      const [, child, parent, name] = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/) ?? [];
+      return Number(parent) === pid ? [{ pid: Number(child), name: name.split("/").pop()! }] : [];
+    });
+  }
+  // Linux lists a child under the thread that started it.
+  const dir = `/proc/${pid}/task`;
   try {
-    return readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").split(" ").filter(Boolean).map(Number);
+    return readdirSync(dir).flatMap((tid) => {
+      try {
+        const ids = readFileSync(`${dir}/${tid}/children`, "utf8");
+        return ids.trim().split(" ").filter(Boolean).map((id) => {
+          const [exe, script, command] = readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0");
+          const jco = script?.endsWith("/jco.js") && command === "componentize";
+          return { pid: Number(id), name: jco ? "jco" : exe.split("/").pop()! };
+        });
+      } catch {
+        return []; // The thread or a child ended.
+      }
+    });
   } catch {
-    return undefined;
+    return [];
   }
 }
 
-/** `pid`'s descendants, but esbuild's service process (which ends with the build). */
-function descendants(pid: number): number[] {
-  return (children(pid) ?? []).flatMap((c) => {
-    let cmdline = "";
-    try {
-      cmdline = readFileSync(`/proc/${c}/cmdline`, "utf8");
-    } catch {
-      return [];
-    }
-    return cmdline.includes("esbuild") ? [] : [c, ...descendants(c)];
-  });
+function descendants(pid: number): Child[] {
+  return children(pid).flatMap((child) =>
+    child.name === "esbuild" ? [] : [child, ...descendants(child.pid)],
+  );
 }
 
 /** Whether `pid` runs (a zombie, already ended, does not). */
 function running(pid: number): boolean {
   try {
+    if (!proc) {
+      const state = execFileSync("ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" }).trim();
+      return state.length > 0 && !state.startsWith("Z");
+    }
     return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
   } catch {
     return false;
@@ -108,7 +125,7 @@ for (const [engine, signals] of [
   ["starlingmonkey", 3],
 ] as const) {
   test(`a build signalled ${signals === 1 ? "once" : `${signals} times`} while componentizing (${engine}) stops jco and what it started, then removes its bundle`, async () => {
-    const root = mkdtempSync(join(tmpdir(), "wasmkeep-build-temp-"));
+    const root = mkdtempSync(join(tmpdir(), "wasmkeep-esbuild-temp-"));
     let tree: number[] = [];
     try {
       const outDir = join(root, "out");
@@ -126,33 +143,42 @@ for (const [engine, signals] of [
           "-o",
           join(outDir, "out.wasm"),
         ],
-        { stdio: ["ignore", "ignore", "ignore"], env: { ...process.env, TMPDIR: temp } },
+        { stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, TMPDIR: temp } },
       );
-      const exited = new Promise<{ code: number | null; signal: string | null }>((done) =>
-        parent.on("exit", (code, signal) => done({ code, signal })),
-      );
+      let ended = false;
+      const exited = new Promise<{ code: number | null; signal: string | null }>((done) => {
+        parent.on("exit", (code, signal) => {
+          ended = true;
+          done({ code, signal });
+        });
+      });
       try {
         const pid = parent.pid!;
-        // The bundle is written, and (where /proc says) jco is running, with
-        // Wizer under it for StarlingMonkey; then give the engine time to
-        // reach the actor's never-ending module code.
-        await until("the bundle", 60_000, () =>
-          readdirSync(temp).some((d) => existsSync(join(temp, d, "src", ".wasmkeep-actor.js"))),
-        );
-        if (children(pid) !== undefined) {
-          await until("jco", 60_000, () => descendants(pid).length >= (engine === "quickjs" ? 1 : 2));
+        const what = engine === "quickjs" ? "jco" : "jco and Wizer";
+        await until(what, 60_000, () => {
+          if (ended) return true;
+          if (!readdirSync(temp).some((d) => existsSync(join(temp, d, "src", ".wasmkeep-actor.js")))) return false;
+          const found = descendants(pid);
+          tree = found.map((child) => child.pid);
+          const jco = proc ? "jco" : process.execPath.split("/").pop();
+          return found.some((c) => c.name === jco)
+            && (engine === "quickjs" || found.some((c) => c.name === "wizer"));
+        });
+        if (ended) {
+          const { code, signal } = await exited;
+          assert.fail(`build exited before ${what} was ready (${code ?? signal})`);
         }
-        await new Promise((r) => setTimeout(r, 2000));
-        tree = descendants(pid);
         parent.kill("SIGTERM");
         for (let i = 1; i < signals; i++) {
           await new Promise((r) => setTimeout(r, 10 * i));
           parent.kill("SIGTERM");
         }
+        let timer: number | undefined;
         const result = await Promise.race([
           exited,
-          new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 15_000)),
+          new Promise<"timeout">((r) => { timer = setTimeout(() => r("timeout"), 15_000); }),
         ]);
+        clearTimeout(timer);
         assert(result !== "timeout", "the build did not exit after SIGTERM");
         assert.deepEqual(result, { code: 143, signal: null });
         assert.deepEqual(readdirSync(temp), []);

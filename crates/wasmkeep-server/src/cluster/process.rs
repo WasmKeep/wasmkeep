@@ -417,12 +417,14 @@ fn report_lease_read(event: &wasmkeep_cluster::node_lease::ReadEvent) {
         ReadEvent::Behind {
             reason: BehindReason::FenceCrossing,
             ..
-        } => (&m.lease_reads_behind, 3),
-        ReadEvent::Behind { .. } => (&m.lease_reads_behind, 0),
-        ReadEvent::Exhausted { .. } => (&m.lease_reads_stale, 1),
-        ReadEvent::Unpinned { .. } => (&m.lease_reads_unpinned, 2),
+        } => (None, 3),
+        ReadEvent::Behind { .. } => (Some(&m.lease_reads_behind), 0),
+        ReadEvent::Exhausted { .. } => (Some(&m.lease_reads_stale), 1),
+        ReadEvent::Unpinned { .. } => (Some(&m.lease_reads_unpinned), 2),
     };
-    crate::metrics::inc(counter);
+    if let Some(counter) = counter {
+        crate::metrics::inc(counter);
+    }
     let now = crate::cluster_tls::now_ms();
     let last = WARNED[slot].load(Ordering::Relaxed);
     if now.saturating_sub(last) < LEASE_READ_WARN_MS
@@ -1123,7 +1125,7 @@ mod tests {
         }
         assert_eq!(
             counter.load(std::sync::atomic::Ordering::Relaxed),
-            before + 3
+            before + 1
         );
         let logged = std::fs::read_to_string(log.path()).unwrap();
         let lines: Vec<_> = logged.lines().collect();

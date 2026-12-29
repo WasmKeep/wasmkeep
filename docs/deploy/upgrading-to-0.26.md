@@ -63,6 +63,13 @@ No actor is moved to even out the load until every node has one version.
 
 So create no app between steps 4 and 6 with every node of 0.25 stopped, if you may still go back.
 
+**Going back with an app that has queues.** This is about your app's code, and not about the nodes. A queue class that you
+build with the SDK of 0.26 adds a column to its table. You can deploy the build with the SDK of 0.25 again, at any time and
+as often as you like: it leaves the column alone, no message is lost, and a worker can still acknowledge what it holds
+([what happens to leases](../kv-and-queues.md#consistency-and-failure)). What comes back are the faults of the old queue: a
+lease that is forgotten in a crash, a push that waits for the next send, and a message close to 16 MiB that stops its
+queue. If such a large one was already moved to the dead letters, the old SDK cannot list them.
+
 **Before you put a node back, take what is new out of its settings.** 0.25 does not know it, and does not start:
 
 - the options for HTTPS (`--https-listen`, `--http-listen`, `--tls-cert`, `--tls-key`, `--acme-webroot`,
@@ -119,7 +126,7 @@ bucket: in [our kill test of 0.25.0](../../bench/results/2026-12-28-v0.25.0-kill
 the median, in place of 7. A node of 0.25 went on until the disk was full.
 
 **So look at the disk of each node before you upgrade.** With less than 1 GiB free, or a twentieth of the disk if that is less, a
-node keeps nothing. It then logs so once, and `wasmkeep_witness_reserve_missing` is 1
+node cannot set the 4 MiB aside, and holds nothing for others until it can. It then logs so once, and `wasmkeep_witness_reserve_missing` is 1
 ([details](../protocols/witnesses.md#a-full-disk)).
 
 ### Creating an encrypted app again

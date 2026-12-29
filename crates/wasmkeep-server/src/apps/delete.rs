@@ -14,6 +14,12 @@ use super::DeployError;
 /// Removal rounds at most, each a listing and its deletes.
 const ROUNDS: usize = 10;
 
+/// How long after a look at the app's tombstone its deletes are still sent:
+/// half of what `deploy --recreate` waits after the mark that the
+/// look began with ([`LATE_WRITES`]). Counted on a clock that goes on while
+/// the machine sleeps.
+const ROUND: Duration = Duration::from_secs(20);
+
 /// What `wasmkeep app delete` was asked.
 #[derive(Debug, Clone)]
 pub struct DeleteApp {
@@ -67,6 +73,29 @@ macro_rules! bail {
 #[allow(clippy::too_many_arguments)]
 pub async fn delete_app(
     store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    tenant: &str,
+    name: &str,
+    args: &DeleteApp,
+    say: &mut (dyn FnMut(String) + Send),
+    poll: Duration,
+    settle: Duration,
+) -> Result<String, DeployError> {
+    let once = Arc::clone(&store);
+    delete_app_through(store, once, prefix, tenant, name, args, say, poll, settle).await
+}
+
+/// [`delete_app`], the deletes of the app's keys sent through `once`: a
+/// client of the same bucket that sends no request twice. One that repeats
+/// a delete for minutes could send it into an app that was created again
+/// meanwhile.
+///
+/// # Errors
+/// As [`delete_app`].
+#[allow(clippy::too_many_arguments)]
+pub async fn delete_app_through(
+    store: Arc<dyn ObjectStore>,
+    once: Arc<dyn ObjectStore>,
     prefix: &str,
     tenant: &str,
     name: &str,
@@ -211,7 +240,7 @@ pub async fn delete_app(
                 since_ms.saturating_add(u64::try_from(args.late.as_millis()).unwrap_or(u64::MAX));
             let now = now();
             if now >= quiet_at {
-                let late = late_listings(&store, &app, &shown, id, now).await;
+                let late = late_listings(&store, &app, &shown, id).await;
                 return Ok(format!(
                     "Deleted {shown}: {removed} object(s) removed. The tombstone stays; \
                      `wasmkeep deploy --recreate` uses the name again. The secrets key, if \
@@ -227,7 +256,8 @@ pub async fn delete_app(
             rounds <= ROUNDS,
             "{shown}: objects keep appearing under its prefixes; run the command again"
         );
-        app.delete_keys(&keys).await?;
+        let steady = wasmkeep_cluster::lease::steady_ms;
+        delete_listed(&app, once.as_ref(), &keys, &tombstone, settle, &steady).await?;
         removed += keys.len();
         tokio::time::sleep(settle).await;
         // A node started while the command waited: it stops on the
@@ -252,17 +282,68 @@ pub async fn delete_app(
     }
 }
 
+/// Deletes `keys`, as listed under a tombstone that read `tombstone`, in
+/// rounds that a `deploy --recreate` cannot fall into. Each round writes a
+/// mark ([`super::AppRef::begin_round`]), which `--recreate` waits [`LATE_WRITES`] after
+/// and looks at once more before it takes the tombstone away; then reads the
+/// tombstone; then sends deletes for [`ROUND`] from before the mark's
+/// write, by `steady`, a clock that counts the time a machine sleeps. So a
+/// command that stood still, for a minute or a night, sends nothing into an
+/// app that was created again meanwhile.
+///
+/// What is left: a command that stands still between its look at the clock
+/// and the one request after it, a request that reaches the bucket much
+/// later than it was sent, and a `--recreate` of a version that does not
+/// wait for the mark, within [`ROUND`] of a look.
+pub(super) async fn delete_listed(
+    app: &super::AppRef,
+    once: &dyn ObjectStore,
+    keys: &[String],
+    tombstone: &str,
+    settle: Duration,
+    steady: &(dyn Fn() -> u64 + Sync),
+) -> Result<(), DeployError> {
+    let round = u64::try_from(ROUND.as_millis()).unwrap_or(u64::MAX);
+    let (mut rest, mut idle) = (keys, 0);
+    while !rest.is_empty() {
+        let began = steady();
+        app.begin_round().await?;
+        // A `--recreate` between its last look at the mark and its delete
+        // of the tombstone gets this long to end.
+        tokio::time::sleep(settle.min(ROUND / 4)).await;
+        ensure!(
+            app.tombstone().await?.as_deref() == Some(tombstone),
+            "app incarnation changed; delete stopped"
+        );
+        let left = || {
+            let gone = steady().saturating_sub(began);
+            (gone < round).then(|| Duration::from_millis(round - gone))
+        };
+        let done = app.delete_keys_within(rest, once, &left).await?;
+        rest = &rest[done..];
+        idle = if done == 0 { idle + 1 } else { 0 };
+        ensure!(
+            idle < 3,
+            "{}: no delete was answered within {} s of a look at the app, three times (a slow \
+             bucket, or this machine stood still): what is left stays. Run the command again",
+            app.name(),
+            ROUND.as_secs()
+        );
+    }
+    Ok(())
+}
+
 /// When the listings that remove late uploads are due (ADR 0030, section 5,
 /// decision 1): one hour and 25 hours after the tombstone, by its
-/// last-modified time (the bucket's clock). An upload through a link issued
-/// before the delete may land that late. Each run of the command removes
-/// what is there; this says which listings are still to come.
-async fn late_listings(
+/// last-modified time, and now by the date of an object written now: both
+/// the bucket's clock. An upload through a link issued before the delete
+/// may land that late. Each run of the command removes what is there; this
+/// says which listings are still to come.
+pub(super) async fn late_listings(
     store: &Arc<dyn ObjectStore>,
     app: &super::AppRef,
     shown: &str,
     id: &str,
-    now_ms: u64,
 ) -> String {
     use object_store::ObjectStoreExt as _;
     const HOUR: u64 = 60 * 60 * 1_000;
@@ -271,6 +352,18 @@ async fn late_listings(
     };
     let at = u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0);
     let resume = format!("wasmkeep app delete --app {shown} --bucket ... --resume {id}");
+    let now_ms = match app.bucket_now().await {
+        Ok(now) => now,
+        // Never by this machine's clock instead: one that is ahead would say
+        // that nothing is left to wait for.
+        Err(why) => {
+            return format!(
+                "Files: uploads through links issued before the delete may still land. The \
+                 bucket's clock was not read ({why}), so this cannot say how long: run \
+                 `{resume}` one hour after the delete, and again 25 hours after it."
+            );
+        }
+    };
     let left = |due: u64| (due.saturating_sub(now_ms)).div_ceil(60_000);
     let (first, last) = (at + HOUR, at + 25 * HOUR);
     if now_ms < first {
@@ -390,9 +483,11 @@ async fn live_ids(
     tenant: &str,
     name: &str,
 ) -> Result<Vec<String>, DeployError> {
-    Ok(super::live_nodes(Arc::clone(store), prefix, tenant, name)
-        .await?
-        .into_iter()
-        .map(|n| n.id)
-        .collect())
+    Ok(
+        super::readers::live_nodes_now(Arc::clone(store), prefix, tenant, name)
+            .await?
+            .into_iter()
+            .map(|n| n.id)
+            .collect(),
+    )
 }

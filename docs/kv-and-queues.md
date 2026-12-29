@@ -56,8 +56,14 @@ kv.delete("user:43")?;
 let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte order
 ```
 
-- **Keys** are bytes, up to 1 KiB (`&str` works). **Values** up to what one
-  call carries (16 MB; keep them small).
+- **Keys** are bytes, up to 1 KiB (`&str` works). **Values** up to
+  16 MiB less 64 KiB. This leaves room for the SQL result and reply.
+  The fixed shard reads larger values written by older releases in parts.
+  For values over 16 MiB less 20 bytes, upgrade both shard and client.
+  The first reply gives the version, expiry and length. A second call
+  reads the bytes at that version. If the key changes or expires between
+  calls, the read fails and you can retry it. The shard can replace or
+  delete a value without loading the old one.
 - **Shards**: a key lives in shard `fnv1a(key) % n`. Every caller must use
   the same `n`, and changing it needs a migration, so pick it generously
   (shards cost nothing while idle).
@@ -72,8 +78,12 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
   that fits in 64 bits is answered `400`: the write is refused rather than
   stored without expiry.
 - **Read cache**: `Client::with_read_cache(ms)` serves `get` from memory
-  in the caller's instance for up to `ms`; the caller's own writes through
-  that client update it; `get_fresh` skips it. The cache is shared by the
+  in the caller's instance for up to `ms`. Age starts just before sending
+  the get, put or delete, including when the cached answer is absence.
+  A put without a TTL updates it
+  and a delete caches absence. After a put with a TTL, the next `get` asks
+  the shard for the value and its expiry. The TTL starts when the shard
+  runs the write. `get_fresh` skips the cache. The cache is shared by the
   instance's clients of a class, and every write to a key, through any of
   them (with or without a cache, whatever its outcome), drops the key's
   cached entry before it is sent. It holds at most 4,096 entries and 4 MiB
@@ -456,7 +466,23 @@ for message in inbox.lease(10, 30_000)? {     // up to 10, hidden for 30 s
 `Config` sets the batch size (10), the visibility timeout (30 s), the
 attempts before a message is dead-lettered (5) and the retry backoff (1 s
 doubling to 5 min). `Client::stats` counts ready, delayed, in-flight and
-dead messages; `Client::dead_letters` lists the dead ones with the reason.
+dead messages. `Client::dead_letters` lists the dead ones with the reason.
+
+A message can hold up to 16 MiB less 64 KiB. A send takes at most
+1,000 messages, and the whole request including framing must fit in
+16 MiB. One oversized message rejects the whole send. A lease, a push
+delivery or a dead-letter listing can return fewer rows than requested.
+It takes the first messages in order that fit the byte budget, up to
+1,000. A message left for the next batch keeps its attempt count.
+The queue keeps up to 4 KiB of a consumer's error for the dead letter,
+less if an older message needs the space.
+
+An SDK before 0.26 stored messages up to almost 16 MiB. One very close to that
+stopped its queue: every lease failed on it, and those behind it waited. Now
+it goes out if it is at least 128 bytes below 16 MiB. A larger one fits in no call. The queue
+moves it to the dead letters without counting an attempt, and goes on. `dead_letters`
+of a client lists it with an empty body and the reason `too large: ... bytes`; the
+queue's own class gets the whole body from `store::dead_letters`.
 
 ## TypeScript
 
@@ -518,8 +544,8 @@ with these differences:
 - **Numbers, not 64-bit integers.** Versions, ids, times and counts are
   `number`s. The wire still carries 64-bit integers; a version or id past
   2^53 - 1 (which a shard or queue does not reach in practice) makes the
-  reply malformed (`KvError`/`QueueError` kind `refused`, status 200)
-  instead of being rounded.
+  reply malformed. A malformed write reply raises `call`, a malformed
+  read reply raises `refused`.
 - **Errors are exceptions**: `KvError` (`kind`: `conflict`,
   `key-too-long`, `storage`, `call`, `refused`, with `status` for
   `refused`) and `QueueError` (`storage`, `call`, `refused`), with the
@@ -803,8 +829,7 @@ differences:
   messages, dead letters) is freed with its `_free` function; returned
   bytes are NUL-terminated as well. Clients borrow their class name or
   address. `wk_queue_send_batch` and `wk_queue_settle` write into arrays
-  the caller sizes; `settle` marks items the queue's reply leaves out as
-  not current.
+  the caller sizes. A missing settlement flag fails the call.
 - **Keys and values are `wk_bytes`** (`wk_str` for a C string), 64-bit
   integers are `uint64_t`, and options are optional pointers (`NULL`: an
   absent key for `compare_and_set`, the queue's backoff for `retry`).
@@ -1041,18 +1066,37 @@ The differences from Rust:
   a send and the caller's own database. If the caller's event fails after
   calling, the call's write stays: treat it as a side effect, like
   outbound HTTP.
-- **A failed call is ambiguous.** `Error::Call` on a write or a send means
-  it may have applied: the call failed or timed out, or the host answered
-  for it with `x-wasmkeep-outcome: unknown` (its node was lost under the
-  request). `Refused` means it did not. Re-read before retrying a compare-and-set; a send
-  retried after a lost reply may queue the message twice.
-- **At-least-once delivery.** A message may be delivered again after a
-  lost ack, a lease that ran out, a failed push call or a failover, with
-  the same `id` and a higher `attempt`. Record the ids you handled when a
-  duplicate would matter, in the same event as the work.
-- **Stale acks are ignored.** An ack or retry names its lease
-  (`id`, `attempt`); once the message is leased again, the old one does
-  nothing.
+- **A failed call is ambiguous.** A queue operation or KV write that
+  returns `Error::Call` may have taken effect. This includes a timeout,
+  an answer marked `x-wasmkeep-outcome: unknown`, a storage failure
+  (even after commit) and a malformed acknowledgement. For a mutation,
+  `Refused` means the request was rejected before the write. Re-read before
+  retrying a compare-and-set. A repeated send may queue a second copy.
+- **Delivery can repeat.** A push send commits the messages and the
+  earliest alarm together. A lease commits the attempt and visibility
+  deadline before returning or calling the push consumer. After a lost
+  ack, expiry or failover, redelivery uses the same `id` and a higher
+  `attempt`. A lost lease reply still consumes an attempt. Record the
+  ids you handled in the same event as the work.
+- **Only a live lease settles.** An ack or retry names its lease
+  (`id`, `attempt`). It returns `false` for attempt zero, at or after the
+  visibility deadline, or once that lease has settled. The first
+  successful retry consumes the lease without spending another attempt.
+  A push delivery is not held to the deadline: the queue waits for the
+  consumer, and nobody else can lease the messages meanwhile.
+  After the last attempt, the next lease moves the message to dead letters.
+- **Upgrades and rollback.** The queue adds a `settled_attempt` column.
+  Older SDKs ignore it and still increment the attempt on each lease.
+  A worker can finish a live lease across an upgrade or a rollback. A
+  rollback restores the older settlement rules. Rows that an SDK before 0.26 wrote
+  cannot distinguish a scheduled retry from a live lease. So if a worker
+  returned a message with a delay before the upgrade, and then
+  acknowledges the same attempt after all, the message is deleted, as it was
+  before 0.26. That ends when the delay is over. The other
+  choice was to refuse the acknowledgement of every lease that is out at the upgrade: then work
+  that is done would be done again, for every queue, to guard against a worker that says
+  both of one attempt. Before restoring a historical snapshot, stop workers and discard
+  outstanding leases. A restore can rewind attempts on existing rows.
 - **A message id is never used again,** not after `wasmkeep actor restore`
   either (from 0.19.3): a queue that was put back goes on from the clock, so
   its ids jump once, to about 1,798,000,000,000,000. A worker's ack for a
@@ -1079,7 +1123,12 @@ The differences from Rust:
   ([measured](benchmarks.md#three-nodes-against-a-real-bucket)): roughly
   18 writes a second next to the bucket, under 2 from a desktop to R2.
   Those figures come from the actor soak; shards and queues were not
-  benchmarked on their own. Spread
+  benchmarked on their own. Each send, lease or settlement that changes
+  rows waits for one durable write per batch. An empty poll that moves
+  nothing to dead letters skips that wait. At 54 ms per write, one queue
+  could lease about 18 batches a second in isolation, or about 9 if each
+  lease is followed by one batch settlement, before sends, consumer time
+  and other work. Allow for the commit time in the visibility timeout. Spread
   hot keys over more shards, split a busy queue into several (by key
   hash), batch sends, or use local writes where losing the last write in a
   node crash is acceptable.

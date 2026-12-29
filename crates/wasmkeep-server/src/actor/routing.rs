@@ -543,6 +543,27 @@ impl ServiceInner {
         limit: Duration,
         budget: &BodyBudget,
     ) -> Result<CallResponse, CallError> {
+        self.call_until(
+            caller,
+            chain,
+            target,
+            request,
+            tokio::time::Instant::now() + limit,
+            budget,
+        )
+        .await
+    }
+
+    /// Preserve the original deadline across admission, tracing and routing.
+    pub(super) async fn call_until(
+        self: Arc<Self>,
+        caller: &Caller,
+        chain: &Chain,
+        target: ActorAddress,
+        request: CallRequest,
+        deadline: tokio::time::Instant,
+        budget: &BodyBudget,
+    ) -> Result<CallResponse, CallError> {
         let me = match caller {
             Caller::Actor(me, ..) => Some(me),
             Caller::Front | Caller::Command => None,
@@ -559,7 +580,7 @@ impl ServiceInner {
         // have landed meanwhile. build_request drops the private header.
         let job_budget;
         let mut dispatch = None;
-        let (limit, budget) = if self.scheduler.is_some()
+        let (deadline, budget) = if self.scheduler.is_some()
             && let Some(me) = me.filter(|a| a.class() == SCHEDULER_CLASS)
         {
             let version = self
@@ -589,11 +610,13 @@ impl ServiceInner {
             });
             job_budget = BodyBudget::job();
             (
-                limit.min(Duration::from_secs(job.timeout_seconds.into())),
+                deadline.min(
+                    tokio::time::Instant::now() + Duration::from_secs(job.timeout_seconds.into()),
+                ),
                 &job_budget,
             )
         } else {
-            (limit, budget)
+            (deadline, budget)
         };
         if me == Some(&target) || chain.contains(&target) {
             return Err(CallError::Reentrant);
@@ -613,7 +636,7 @@ impl ServiceInner {
         let mut span = crate::traces::call(target.class(), target.name());
         let traced = span.recording();
         let answer = span
-            .run(self.call_traced(caller, chain, target, request, limit, budget, dispatch))
+            .run(self.call_traced(caller, chain, target, request, deadline, budget, dispatch))
             .await;
         if traced {
             match &answer {
@@ -635,7 +658,7 @@ impl ServiceInner {
         chain: &Chain,
         target: ActorAddress,
         request: CallRequest,
-        limit: Duration,
+        deadline: tokio::time::Instant,
         budget: &BodyBudget,
         dispatch: Option<crate::cluster::JobDispatch>,
     ) -> Result<CallResponse, CallError> {
@@ -663,6 +686,16 @@ impl ServiceInner {
         let chain: Chain = Arc::from(chain);
         let waiting = Arc::clone(&chain);
 
+        // timeout_at polls its inner future first, even when the timer
+        // has expired. Check again before dispatch, including retries.
+        let check_deadline = || {
+            if tokio::time::Instant::now() >= deadline {
+                Err(CallError::Timeout)
+            } else {
+                Ok(())
+            }
+        };
+        check_deadline()?;
         let call = async {
             let route = self.event_route(&target).await;
             let mut req = req;
@@ -680,6 +713,7 @@ impl ServiceInner {
                 && let Some(cluster) = &self.cluster
                 && !self.goes_home(cluster, &target)
             {
+                check_deadline()?;
                 match self
                     .place_call(cluster, &target, &waiting, req, budget, head)
                     .await
@@ -702,6 +736,7 @@ impl ServiceInner {
             // it for another owner: it did not run there.
             let mut resent = false;
             loop {
+                check_deadline()?;
                 if let Some(to) = owner.take()
                     && let Some(cluster) = &self.cluster
                 {
@@ -783,6 +818,7 @@ impl ServiceInner {
                         };
                         let copy = apart.then(|| copy_request(&sent));
                         let asked = cluster.peer_instance(&peer);
+                        check_deadline()?;
                         match cluster.call(&peer, &target, &waiting, sent).await {
                             Ok(response) if not_run_by_peer(&response) => {
                                 // Not a peer that saw another owner: the
@@ -845,7 +881,7 @@ impl ServiceInner {
                 };
             }
         };
-        tokio::time::timeout(limit, call)
+        tokio::time::timeout_at(deadline, call)
             .await
             .unwrap_or(Err(CallError::Timeout))
     }
@@ -1082,10 +1118,17 @@ pub(super) fn build_request(
     Ok(req)
 }
 
-/// Whether `name` is in the host's `x-wasmkeep-` range (any case).
+/// Whether `name` is in the host's `x-wasmkeep-` range, in any case and with `_` for any
+/// `-` of the prefix: many a library reads `x_wasmkeep_caller` as `x-wasmkeep-caller`, so
+/// what is removed from a request is removed in both spellings, on every port.
 pub(crate) fn is_wasmkeep_header(name: &str) -> bool {
-    name.get(..WASMKEEP_PREFIX.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(WASMKEEP_PREFIX))
+    let prefix = WASMKEEP_PREFIX.as_bytes();
+    name.as_bytes().get(..prefix.len()).is_some_and(|given| {
+        let same = |(given, own): (&u8, &u8)| {
+            given.eq_ignore_ascii_case(own) || (*own == b'-' && *given == b'_')
+        };
+        given.iter().zip(prefix).all(same)
+    })
 }
 
 /// The names in the `x-wasmkeep-` range that guests send each other on
@@ -1177,26 +1220,33 @@ pub(super) async fn collect_response(
     // Counted as it arrives, so that the entries of a batch together
     // never hold more than the budget. Without a length, which entry of a
     // batch fails depends on arrival order (ADR 0025).
-    let mut taken = 0usize;
-    let mut bytes = Vec::new();
-    let read = async {
-        while let Some(frame) = body.frame().await {
-            let frame =
-                frame.map_err(|e| CallError::Failed(format!("reading the response body: {e}")))?;
-            if let Ok(data) = frame.into_data() {
-                if !budget.take(data.len()) {
-                    return Err(CallError::TooLarge);
-                }
-                taken += data.len();
-                bytes.extend_from_slice(&data);
+    // A timeout drops this future in the middle of a frame wait. Refund
+    // partial bodies on cancellation as well as on a read error.
+    struct PartialBody<'a> {
+        budget: &'a BodyBudget,
+        taken: usize,
+    }
+    impl Drop for PartialBody<'_> {
+        fn drop(&mut self) {
+            if self.taken != 0 {
+                self.budget.give(self.taken);
             }
         }
-        Ok(())
-    };
-    if let Err(e) = read.await {
-        budget.give(taken);
-        return Err(e);
     }
+    let mut partial = PartialBody { budget, taken: 0 };
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame =
+            frame.map_err(|e| CallError::Failed(format!("reading the response body: {e}")))?;
+        if let Ok(data) = frame.into_data() {
+            if !budget.take(data.len()) {
+                return Err(CallError::TooLarge);
+            }
+            partial.taken += data.len();
+            bytes.extend_from_slice(&data);
+        }
+    }
+    partial.taken = 0;
     let body = bytes;
     // The SDK step marker is the only guest reply header in the
     // reserved range that reaches the caller (ADR 0023).
@@ -1257,6 +1307,25 @@ mod budget_tests {
             .unwrap();
         assert_eq!(reply.status, 201);
         assert!(reply.body.is_empty() && reply.headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_collector_refunds_partial_body() {
+        use futures_util::{StreamExt, stream};
+        use http_body_util::{BodyExt, StreamBody};
+        let budget = BodyBudget::one();
+        let frame = hyper::body::Frame::data(bytes::Bytes::from(vec![0; 9 << 20]));
+        let stream = stream::iter([Ok(frame)]).chain(stream::pending());
+        let response = Response::new(StreamBody::new(stream).boxed_unsync());
+        let mut collecting = Box::pin(collect_response(response, &budget, false));
+        assert!(futures_util::poll!(&mut collecting).is_pending());
+        assert_eq!(budget.left(), 7 << 20);
+        drop(collecting);
+        let sibling = collect_response(answer(8 << 20, None), &budget, false)
+            .await
+            .unwrap();
+        assert_eq!(sibling.body.len(), 8 << 20);
+        assert_eq!(budget.left(), 8 << 20);
     }
 
     #[tokio::test]

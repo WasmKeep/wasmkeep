@@ -9,7 +9,6 @@ use std::collections::BTreeSet;
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
-use wasmkeep_cluster::control::Keys as _;
 use wasmkeep_cluster::lease::{Bucket as _, BucketError, Version};
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::state_root::StateRoot;
@@ -53,6 +52,8 @@ impl Said {
 pub(super) struct Note<'a> {
     keys: &'a ObjectStoreBucket,
     key: String,
+    /// This run, also once `said` no longer names it.
+    own: String,
     said: Said,
     version: Version,
     /// The run that this one took over.
@@ -104,6 +105,7 @@ impl<'a> Note<'a> {
         Ok(Self {
             keys,
             key,
+            own: run.to_owned(),
             said,
             version,
             before,
@@ -128,29 +130,40 @@ impl<'a> Note<'a> {
         self.write().await
     }
 
+    /// A write of this run that was cut off (Ctrl-C) or whose answer was lost may have
+    /// landed all the same: the note is then this run's still, under a version that it does
+    /// not know. That one is read and written on.
     async fn write(&mut self) -> anyhow::Result<()> {
-        let written = self
-            .keys
-            .replace(&self.key, self.said.encode(), &self.version);
-        self.version = written.await.map_err(|e| match e {
-            BucketError::Conflict => anyhow::anyhow!(
-                "another `map repair` has taken this one over, or an answer of the bucket was \
-                 lost: this run stops"
-            ),
-            e => anyhow::anyhow!("writing the note of map repair: {e}: this run stops"),
-        })?;
-        Ok(())
+        let body = self.said.encode();
+        for _ in 0..3 {
+            let written = self.keys.replace(&self.key, body.clone(), &self.version);
+            match written.await {
+                Ok(version) => {
+                    self.version = version;
+                    return Ok(());
+                }
+                Err(BucketError::Conflict) => {}
+                Err(e) => anyhow::bail!("writing the note of map repair: {e}: this run stops"),
+            }
+            let found = self.keys.get(&self.key).await;
+            let found = found.context("reading the note of map repair: this run stops")?;
+            let Some((there, version)) = found else { break };
+            let mine = Said::decode(&there)
+                .is_some_and(|said| said.run.as_deref() == Some(self.own.as_str()));
+            if !mine && there[..] != body[..] {
+                break;
+            }
+            self.version = version;
+        }
+        anyhow::bail!("another `map repair` has taken this one over: this run stops")
     }
 
-    /// Ends the run. Without a map in it, the note goes.
+    /// Release by conditional write alone. Even an empty note may belong
+    /// to the next run by the time an unconditional delete arrives.
     pub(super) async fn end(mut self) -> anyhow::Result<()> {
         self.said.run = None;
-        self.write().await?;
-        if self.said.maps.is_empty() {
-            let gone = self.keys.delete(&self.key).await;
-            gone.map_err(|e| anyhow::anyhow!("deleting the note of map repair: {e}"))?;
-        }
-        Ok(())
+        self.said.by.clear();
+        self.write().await
     }
 }
 
@@ -159,6 +172,66 @@ mod tests {
     use super::*;
     use object_store::memory::InMemory;
     use std::sync::Arc;
+    use wasmkeep_cluster::control::Keys as _;
+
+    /// Ctrl-C in the middle of a write: it landed, and the run never saw the answer. The
+    /// run still ends itself, so that the next one starts without `--take-over`.
+    #[tokio::test]
+    async fn a_write_that_was_cut_off_does_not_keep_the_run_open() {
+        let keys = ObjectStoreBucket::new(Arc::new(InMemory::new()), "p/");
+        let root = StateRoot::new("p", "t", "a");
+        let users = BTreeSet::from(["kv/users".to_owned()]);
+        for held in [users, BTreeSet::new()] {
+            let mut one = Note::begin(&keys, &root, "1", "me".into(), false)
+                .await
+                .unwrap();
+            let before = one.version.clone();
+            one.set(held.clone()).await.unwrap();
+            one.version = before;
+            one.end().await.unwrap();
+            let mut two = Note::begin(&keys, &root, "2", "me".into(), false)
+                .await
+                .unwrap();
+            assert_eq!(two.maps(), &held);
+            two.set(BTreeSet::new()).await.unwrap();
+            two.end().await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_release_is_the_next_runs_starting_version() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+        // Only DELETE waits. Poll the first run through its conditional
+        // release, let the next acquire and record a hold, then finish it.
+        let store = ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig {
+                wait_delete_per_call: std::time::Duration::from_secs(1),
+                ..Default::default()
+            },
+        );
+        let keys = ObjectStoreBucket::new(Arc::new(store), "p/");
+        let root = StateRoot::new("p", "t", "a");
+        let begin = async |run: &str| {
+            Note::begin(&keys, &root, run, run.into(), false)
+                .await
+                .unwrap()
+        };
+        let first = begin("1").await;
+        let mut ending = std::pin::pin!(first.end());
+        let released = futures_util::poll!(&mut ending);
+        let mut second = begin("2").await;
+        let held = BTreeSet::from(["kv/users".to_owned()]);
+        second.set(held.clone()).await.unwrap();
+        match released {
+            std::task::Poll::Ready(result) => result.unwrap(),
+            std::task::Poll::Pending => ending.await.unwrap(),
+        }
+        second.still_mine().await.unwrap();
+        second.end().await.unwrap();
+        assert_eq!(begin("3").await.maps(), &held);
+    }
 
     #[tokio::test]
     async fn one_run_at_a_time_and_the_maps_stay_noted() {
@@ -189,7 +262,17 @@ mod tests {
         assert_eq!(three.maps(), &users);
         three.set(BTreeSet::new()).await.unwrap();
         three.end().await.unwrap();
-        assert_eq!(keys.list_keys("control/").await.unwrap(), []);
+        let key = "control/map-repair/t/a";
+        let keys_left = keys.list_keys("control/").await.unwrap();
+        assert_eq!(
+            keys_left
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            [key]
+        );
+        let (body, _) = keys.get(key).await.unwrap().unwrap();
+        assert_eq!(Said::decode(&body), Some(Said::default()));
         begin("4", false).await.unwrap();
     }
 }

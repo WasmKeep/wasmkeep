@@ -85,7 +85,7 @@ export function decodeShardView(body: Uint8Array): ShardView {
         }
         const own = r.bytes();
         if (own && own.length)
-            view.incarnation = new TextDecoder().decode(own);
+            view.incarnation = new TextDecoder('utf-8', { ignoreBOM: true }).decode(own);
         const sdk = own ? r.u64() : undefined;
         if (sdk)
             view.sdk = sdk;

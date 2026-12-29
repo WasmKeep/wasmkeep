@@ -84,7 +84,7 @@ export interface AutoStatus {
     found: string;
 }
 export function autoOff(): AutoStatus { return { state: { state: 'off' }, lastAt: 0n, found: '' }; }
-const dec = new TextDecoder('utf-8', { fatal: true });
+const dec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 function str(r: Reader): string { return dec.decode(r.bytes() ?? invalid()); }
 export function decodeAutoStatus(body: Uint8Array): AutoStatus {
     const r = new Reader(body);

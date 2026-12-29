@@ -2737,6 +2737,54 @@ fn a_lease_gone_for_the_window_is_kept() {
     assert!(off.is_empty());
 }
 
+#[test]
+fn only_crossings_exhaust_the_same_reads_without_reporting_a_stale_bucket() {
+    use crate::lease::tests::{At, Mem, run};
+    use std::sync::{Arc, Mutex};
+    let mem = Mem::default();
+    let t = std::cell::Cell::new(100_000);
+    let held = NodeLeaseObject {
+        state: NodeState::Fenced,
+        instance: Some("i".into()),
+        written_at_ms: 90_000,
+    };
+    let live = NodeLeaseObject {
+        state: NodeState::Live,
+        ..held.clone()
+    };
+    let older = NodeLeaseObject {
+        written_at_ms: live.written_at_ms - 1,
+        ..live.clone()
+    };
+    mem.overwrite("nodes/b", Some(&live.encode()));
+    for old_reads in 0..=BEHIND_READS {
+        if old_reads != 0 {
+            *mem.serve_stale.borrow_mut() =
+                Some(("nodes/b".into(), older.encode(), old_reads as u32));
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let reads = NewestReads::new().with_report(move |e| seen.lock().unwrap().push(e.clone()));
+        reads.observe("b", &held, &cfg());
+        let owners =
+            Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg()).with_reads(Arc::new(reads));
+        assert!(matches!(run(owners.read_lease("b")), LeaseRead::Stale));
+        assert_eq!(owners.reads().newest("b"), Some(held.clone()));
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, ReadEvent::Behind { .. }))
+                .count(),
+            BEHIND_READS
+        );
+        assert_eq!(
+            events.contains(&ReadEvent::Exhausted { node: "b".into() }),
+            old_reads != 0
+        );
+    }
+}
+
 /// A stale read of a predecessor's body never frees a record its
 /// current instance holds, once this process has read that instance's
 /// lease: b's i1 stopped cleanly long ago, b runs as i2 and holds the
@@ -4030,6 +4078,30 @@ mod peers {
         a.set_recorded_head(true);
         a.set_witness_format(true);
         a
+    }
+
+    /// Reads of the gate are not made one at a time. The answer to a question
+    /// asked earlier, arriving later, does not replace the answer to a later
+    /// one; and an answer stands from its question, not from its arrival.
+    #[test]
+    fn the_gate_keeps_the_answer_to_the_latest_question() {
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        // Asked at 2 000: every node announces `witness`. Slow to answer.
+        // Asked at 3 000, answered at 4 000: one no longer does.
+        t.set(4_000);
+        assert!(a.witness_format_read(false, 3_000));
+        t.set(5_000);
+        assert!(!a.witness_format_read(true, 2_000), "an older answer kept");
+        assert!(!a.witness_format(), "open again by an answer from before");
+        // An answer that took 4 s stands for what is left of its 10 s.
+        t.set(9_000);
+        assert!(a.witness_format_read(true, 5_000));
+        t.set(5_000 + WITNESS_FORMAT_TTL_MS - 1);
+        assert!(a.witness_format());
+        t.set(5_000 + WITNESS_FORMAT_TTL_MS);
+        assert!(!a.witness_format(), "dated from its arrival");
     }
 
     /// A second write that names a witness needs the gate of version 3 open;

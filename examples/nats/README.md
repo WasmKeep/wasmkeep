@@ -14,7 +14,10 @@ the client's `Idempotency-Key` header and sends it as `Nats-Msg-Id`, and
 the stream keeps the message once within its duplicate window. A client
 that resends after a lost answer, an event run again on another node, or
 the actor's own retry after `timeout` or `unknown-outcome` all publish it
-once; the acknowledgement says `duplicate` after the first.
+once within that window. JetStream checks the ID alone across the stream.
+The actor cannot verify the customer or item from a duplicate acknowledgement,
+so it answers `409` even for a genuine retry. Check the original order before
+sending anything else. A fresh key can publish the order twice.
 
 ## Run it
 
@@ -42,13 +45,14 @@ Then:
 
 ```bash
 curl -X POST -H 'Idempotency-Key: 7f3a' -d 'tea' localhost:8080/actor/orders/ada/orders   # 201 stream ORDERS seq 1
-curl -X POST -H 'Idempotency-Key: 7f3a' -d 'tea' localhost:8080/actor/orders/ada/orders   # 200 already published seq 1
+curl -X POST -H 'Idempotency-Key: 7f3a' -d 'tea' localhost:8080/actor/orders/ada/orders   # 409 check the original order
 curl 'localhost:8080/actor/orders/ada/quote?item=tea'                                     # price: 4.20
 ```
 
 A `503` with `Retry-After` means nothing was published (`unavailable`)
 or the outcome is unknown: resend the same request, with the same key.
-Without the stream the publish answers `503 nobody listens`.
+Without the stream the publish answers `503 no responders (bare 503)`.
+Retry that status only if your services never send a bare 503 themselves.
 
 The class is `access = "open"` to keep the example short: anyone can
 publish an order for any customer. A real app puts a front, or an access

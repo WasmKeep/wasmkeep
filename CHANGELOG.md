@@ -7,7 +7,7 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 ## Unreleased
 
 - **Encrypted files for an app that begins encrypted:** `deploy --encrypt` now covers an app's files as well as its state. Backups carry them, `verify --deep` opens each, and `deploy --recreate` gives the new app a new key. An app that is already there cannot be switched yet.
-- **Scheduled jobs** from the project file run once per date, also when a node dies during a run; `wasmkeep app jobs` shows, pauses and runs them. `wasmkeep backup schedule` makes backups on a schedule.
+- **Scheduled jobs** from the project file; `wasmkeep app jobs` shows, pauses and runs them. A run that fails is handed over again with the same run ID, up to a number of attempts, so it can arrive more than once. `wasmkeep backup schedule` makes backups on a schedule.
 - **Limits for each app,** SQL time and its queue included, so one busy app does not slow down the others on the same nodes.
 - **`wasmkeep logs`** and a cluster page in the inspector; a node with a full disk keeps room to recover.
 

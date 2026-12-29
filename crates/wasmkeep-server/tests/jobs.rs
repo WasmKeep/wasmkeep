@@ -405,3 +405,37 @@ async fn a_cached_read_is_stale_for_others_writes_but_not_for_its_own() {
     request(addr, "DELETE", reader, &[], "").await;
     assert_eq!(request(addr, "GET", &cached, &[], "").await.status, 404);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_kv_value_crosses_the_actor_call_limit_with_its_frame() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path().join("state/default/default/actors/kv");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shard = wasmkeep_sdk::kv::shard_for(b"k", 4);
+    let size = (16 << 20) - 16;
+    let mut value = vec![b'a'; size];
+    value[size - 1] = b'z';
+    {
+        let db = rusqlite::Connection::open(dir.join(format!("shard-{shard}.db"))).unwrap();
+        db.execute_batch("CREATE TABLE wasmkeep_kv (key BLOB PRIMARY KEY, value BLOB NOT NULL,
+            version INTEGER NOT NULL, expires_at INTEGER) WITHOUT ROWID;
+            CREATE TABLE wasmkeep_kv_meta (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
+            INSERT INTO wasmkeep_kv_meta VALUES(1,7);").unwrap();
+        db.execute(
+            "INSERT INTO wasmkeep_kv VALUES (x'6b', ?, 7, NULL)",
+            [&value],
+        )
+        .unwrap();
+    }
+    let (addr, _stop) = start(data.path()).await;
+    let reply = request(addr, "GET", &format!("{APP}/kv/k"), &[], "").await;
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        &reply.body[..reply.body.len().min(200)]
+    );
+    assert_eq!(reply.etag.as_deref(), Some("7"));
+    assert_eq!(reply.body.len(), size);
+    assert!(reply.body.as_bytes() == value);
+}

@@ -165,13 +165,15 @@ impl FrontHost {
         let Some(deadline) = deadline else {
             return Err(CallError::Timeout);
         };
-        let limit = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if limit.is_zero() {
+        if tokio::time::Instant::now() >= deadline {
             return Err(CallError::Timeout);
         }
-        let _waiting =
-            Waits::enter(waits, &target, bounds).map_err(|busy| CallError::Failed(busy.into()))?;
-        service.front_call(target, request, limit, budget).await
+        let waiting = Waits::enter(waits, &target, bounds);
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CallError::Timeout);
+        }
+        let _waiting = waiting.map_err(|busy| CallError::Failed(busy.into()))?;
+        service.front_call(target, request, deadline, budget).await
     }
 }
 
@@ -1986,6 +1988,63 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code
 
     use super::*;
+
+    #[tokio::test]
+    async fn front_deadline_includes_admission_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::test_runtime();
+        let wasm = crate::guests::build_guest("tests/guests/test-actor", "test_actor");
+        let component = crate::guests::compile(&runtime, &wasm);
+        let service = ActorService::new(
+            runtime,
+            crate::ActorConfig::new(dir.path()),
+            vec![("t".into(), component, wasm)],
+        )
+        .unwrap();
+        let waits = Arc::new(Waits::default());
+        let bounds = Bounds {
+            per_node: 1,
+            per_actor: 1,
+        };
+        let call = async |method: &str, deadline| {
+            let request = CallRequest {
+                method: method.into(),
+                path: "/plain".into(),
+                headers: vec![],
+                body: vec![],
+            };
+            FrontHost::entry(
+                &service,
+                &waits,
+                bounds,
+                "t/room".into(),
+                request,
+                deadline,
+                &BodyBudget::one(),
+            )
+            .await
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = waits.clone();
+        let holder = std::thread::spawn(move || {
+            let _lock = held.0.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        rx.recv().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let result = call("POST", Some(deadline)).await;
+        holder.join().unwrap();
+        assert!(matches!(result, Err(CallError::Timeout)), "{result:?}");
+        assert_eq!(service.resident(), 0);
+        let read = call(
+            "GET",
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read.body, b"0\n");
+    }
 
     /// Links as a front, traps in its start function.
     const TRAPPING_FRONT: &str = r#"(component

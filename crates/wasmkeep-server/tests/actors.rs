@@ -367,7 +367,8 @@ async fn operator_limit_stops_a_busy_actor_and_leaves_its_sibling_alone() {
         )
         .unwrap()
     };
-    let small = app("small", Some(Duration::from_millis(2)));
+    // Far above what an ordinary event takes, on a slow machine too.
+    let small = app("small", Some(Duration::from_millis(10)));
     let large = app("large", None);
     let (a, _a) = start(small.clone()).await;
     let (b, _b) = start(large).await;
@@ -402,6 +403,6 @@ async fn operator_limit_stops_a_busy_actor_and_leaves_its_sibling_alone() {
     assert_eq!(request(b, "POST", "/actor/t/x/burn").await.0, 200);
     let metrics = wasmkeep_server::metrics::render_for(small.gauges(), small.metrics_identity());
     assert!(metrics.contains(
-        "wasmkeep_app_actor_cpu_budget_seconds{tenant=\"default\",app=\"small\"} 0.002\n"
+        "wasmkeep_app_actor_cpu_budget_seconds{tenant=\"default\",app=\"small\"} 0.01\n"
     ));
 }

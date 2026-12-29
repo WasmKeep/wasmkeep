@@ -115,12 +115,23 @@ impl App {
         let roll = day > self.day;
         let midnight = day.and_time(chrono::NaiveTime::MIN).and_utc().timestamp();
         let current = &mut self.current;
-        current.totals = std::array::from_fn(|i| totals[i].saturating_sub(self.baseline[i]));
+        // Never publish a truncated day. Even if it cannot be represented,
+        // roll the baseline at midnight so the next day can be saved.
+        for (i, value) in current.totals.iter_mut().enumerate() {
+            let delta = totals[i].saturating_sub(self.baseline[i]);
+            let Ok(n) = u64::try_from(delta) else {
+                tracing::warn!(tenant = %self.tenant, app = %self.app, day = %self.day,
+                    field = FIELDS[i], "daily usage exceeds u64, keeping the last saved sample");
+                current.totals = Daily::default();
+                break;
+            };
+            *value = n;
+        }
         current.closed = roll || stopping;
         self.sampled_at = at.timestamp();
         if roll {
             let mut sealed = std::mem::replace(current, Record::new(midnight));
-            if sealed.totals != Totals::default() {
+            if sealed.totals != Daily::default() {
                 sealed
                     .samples
                     .push(sealed.start.div_euclid(86400) * 86400 + 86400);
@@ -148,7 +159,7 @@ impl App {
             }
         };
         let mut result = Ok(());
-        if self.current.totals != Totals::default() {
+        if self.current.totals != Daily::default() {
             // Include this checkpoint in the body. Remember it only on
             // success, even when the whole batch times out during the PUT.
             let current = &mut self.current;

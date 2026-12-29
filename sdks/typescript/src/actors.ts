@@ -14,7 +14,7 @@ export { CallError } from "./errors";
 import { HeaderList, firstValues, pairsOf, type HeadersInit } from "./headers";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** A request to another actor. */
 export interface CallRequest {

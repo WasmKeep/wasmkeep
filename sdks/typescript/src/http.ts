@@ -433,7 +433,7 @@ function fetched(it: Item, truncated = false): Fetched {
     bytes.set(c, at);
     at += c.length;
   }
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   return {
     truncated,
     status: it.status!,

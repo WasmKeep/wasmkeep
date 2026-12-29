@@ -50,7 +50,7 @@ export const clearAsk = (highest: bigint, shard: bigint, lo: bigint, how: Clear)
         w.u64(how.rows).bytes(toBytes(how.of));
 };
 export function decodeAnswer(body: Uint8Array): OperatorAnswer {
-    const r = new Reader(body), num = () => r.u64() ?? invalid(), bytes = () => r.bytes() ?? invalid(), text = () => new TextDecoder().decode(bytes());
+    const r = new Reader(body), num = () => r.u64() ?? invalid(), bytes = () => r.bytes() ?? invalid(), text = () => new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes());
     const clean = num() === 1n, lines: Finding[] = [];
     for (let n = num(); n > 0n; n--) {
         const blocks = num() === 1n;

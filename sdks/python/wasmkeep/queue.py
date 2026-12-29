@@ -103,6 +103,10 @@ def _bad_reply() -> QueueError:
     return QueueError("refused", "malformed reply from queue", 200)
 
 
+def _bad_mutation() -> QueueError:
+    return QueueError("call", str(_bad_reply()), 200)
+
+
 class Client:
     """Reaches one queue actor."""
 
@@ -116,7 +120,10 @@ class Client:
         except CallFailed as e:
             raise QueueError("call", str(e)) from None
         if status != 200:
-            raise QueueError("refused", lossy(reply), status)
+            error = QueueError("refused", lossy(reply), status)
+            if method == "GET" or status in (400, 403, 404, 405, 413, 503):
+                raise error
+            raise QueueError("call", str(error), status)
         return reply
 
     def send(self, body: Data) -> int:
@@ -127,7 +134,7 @@ class Client:
         """Queues `body`, visible after `delay_ms`."""
         ids = self._send([body], delay_ms)
         if not ids:
-            raise _bad_reply()
+            raise _bad_mutation()
         return ids[0]
 
     def send_batch(self, bodies: Sequence[Data]) -> List[int]:
@@ -139,8 +146,8 @@ class Client:
         headers = {_DELAY: str(check_u64(delay_ms, "delay_ms"))}
         payload = encode_bodies([to_bytes(b) for b in bodies])
         ids = decode_counts(self._call("POST", f"{_PREFIX}/send", headers, payload))
-        if ids is None or len(ids) != len(bodies):
-            raise _bad_reply()
+        if ids is None or len(ids) != len(bodies) or 0 in ids:
+            raise _bad_mutation()
         return ids
 
     def lease(self, max: int, visibility_ms: int) -> List[Message]:  # noqa: A002 - Rust's name
@@ -150,14 +157,13 @@ class Client:
             f"&visibility_ms={check_u64(visibility_ms, 'visibility_ms')}"
         )
         messages = decode_messages(self._call("POST", path, {}, b""))
-        if messages is None:
-            raise _bad_reply()
+        if messages is None or len(messages) > max or any(not m.id or not m.attempt for m in messages):
+            raise _bad_mutation()
         return messages
 
     def ack(self, message: Message) -> bool:
         """Deletes a leased message. False if this lease is no longer
-        current (it ran out and the message was leased again, or was
-        settled). Any object with `id` and `attempt` will do."""
+        current (it expired or was already settled). Any object with `id` and `attempt` will do."""
         return self.settle([Settlement(message.id, message.attempt, "ack")])[:1] == [True]
 
     def retry(self, message: Message, delay_ms: Optional[int] = None) -> bool:
@@ -170,8 +176,8 @@ class Client:
         """Settles several leased messages in one call; one flag per item,
         True where the lease was current."""
         flags = decode_counts(self._call("POST", f"{_PREFIX}/settle", {}, encode_settlements(items)))
-        if flags is None:
-            raise _bad_reply()
+        if flags is None or len(flags) != len(items) or any(f > 1 for f in flags):
+            raise _bad_mutation()
         return [f == 1 for f in flags]
 
     def stats(self) -> Stats:

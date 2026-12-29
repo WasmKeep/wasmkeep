@@ -128,7 +128,8 @@ fn signup(wf: &mut Run, input: &Signup) -> Result<Value, Stop> {
   more than once. An event no wait consumes stays until the workflow
   finishes.
 - **One event runs as far as it can**: recorded positions are lookups,
-  loaded in one query; new steps run one after another until the workflow
+  loaded in bounded pages so the history can exceed one SQL result.
+  New steps run one after another until the workflow
   waits, finishes, or the event has used a set share of its wall-clock
   time, when the alarm (already set to now) continues it in a new event.
 
@@ -219,9 +220,9 @@ helper in its SDK (over `wasi:http/outgoing-handler`, as the Rust SDK's
 
 - **Each event has the actor's budgets**: 50 ms of CPU and 30 s of wall
   clock. Replay costs a lookup and a decode per recorded position, in
-  every event: O(n) per event, O(n²) over a workflow's life. Measured for
-  a Rust guest: about 1.5 µs a recorded step, 7.7 ms for a run over 5,000
-  ([benchmarks](../benchmarks.md#workflow-replay-against-recorded-steps));
+  every event: O(n) per event, O(n²) over a workflow's life. Before paging,
+  a Rust guest took about 1.5 µs per recorded step, 7.7 ms for 5,000
+  ([benchmarks](../benchmarks.md#workflow-replay-against-recorded-steps)).
   TypeScript is not measured yet, and decoding is about 1.6× slower on
   QuickJS. A workflow expected to run tens of thousands of steps should
   end and start a new instance with its state ("continue as new", left

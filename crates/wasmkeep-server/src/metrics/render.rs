@@ -712,13 +712,13 @@ pub(super) fn render_page(
     counter(
         &mut out,
         "wasmkeep_lease_reads_behind_total",
-        "Node lease reads behind the newest known state, including live bodies read across a known fence: read again.",
+        "Older or superseded node lease bodies read again. Excludes live reads crossing a fence of the same instance and date.",
         m.lease_reads_behind.load(Ordering::Relaxed),
     );
     counter(
         &mut out,
         "wasmkeep_lease_reads_stale_total",
-        "Ownership judgements refused because every node lease read was behind the newest known state.",
+        "Ownership judgements refused because every lease read was behind and at least one was older or superseded. Fence crossings alone do not count.",
         m.lease_reads_stale.load(Ordering::Relaxed),
     );
     counter(

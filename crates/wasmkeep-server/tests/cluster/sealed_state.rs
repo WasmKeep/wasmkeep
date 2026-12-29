@@ -1543,11 +1543,10 @@ async fn creating_an_encrypted_app_again_can_be_cut_off_and_needs_to_know() {
     assert_eq!(stands().await, (2, 2, Use::SealedOnly));
     assert!(given.tombstone().await.unwrap().is_some());
     assert!(deploy(&store).await.is_err(), "it is still deleted");
-    // As for every app: it says to finish the delete first.
-    let again = given.recreate(Duration::ZERO).await.unwrap_err();
-    assert!(again.to_string().contains("wasmkeep app delete"), "{again}");
-    delete(&store).await.unwrap();
+    // Run again, it goes on, without another `app delete`: what the first run
+    // left, its `recreated`, is written over.
     assert!(recreate_when_quiet(&given, late).await);
+    assert!(given.tombstone().await.unwrap().is_none());
     // The data key that was drawn for it is good: no other is drawn.
     assert_eq!(stands().await, (2, 2, Use::SealedOnly));
     deploy(&store).await.unwrap();

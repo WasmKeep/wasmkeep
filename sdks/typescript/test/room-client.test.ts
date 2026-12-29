@@ -94,6 +94,27 @@ const settle = async () => {
     for (let i = 0; i < 20; i++)
         await Promise.resolve();
 };
+test("a reset in a room with no message leaves the page at the head", async () => {
+    // What a room answers: before 0.26, its head; from 0.26, the position after it.
+    for (const [head, reset] of [[0, 0], [0, 1], [7, 7], [7, 8]]) {
+        const resets: unknown[] = [], delivered: number[] = [], asked: unknown[] = [];
+        let page: object = { head: { e: 70, n: head }, reset: { e: 70, n: reset }, messages: [], more: false };
+        const r = new Receiver({ onReset(p) { resets.push(p); }, onMessage(p) { delivered.push(p.n); },
+            history: async (p) => { asked.push(p); return page as any; } }, { e: 1, n: head });
+        await r.receive({ t: "ready", e: 70, n: null });
+        assert.deepEqual(resets, [{ e: 70, n: reset }]);
+        assert.deepEqual(r.last, { e: 70, n: head });
+        // And the next message is the next one: no gap, no request.
+        page = { head: { e: 70, n: head + 1 }, messages: [], more: false };
+        await r.receive({ t: "m", e: 70, b: 0, n: head + 1, m: [{ a: 0, d: "first" }] });
+        assert.deepEqual(delivered, [head + 1]);
+        assert.equal(asked.length, 1);
+    }
+});
+test("a position below 0, which a client before 0.26 could come to hold, is taken as 0", () => {
+    assert.deepEqual(new Receiver({ history: async () => { throw Error("not asked"); } }, { e: 3, n: -1 }).last, { e: 3, n: 0 });
+    assert.equal(joinURL("wss://example/join", { e: 3, n: -1 }), "wss://example/join?e=3&n=0");
+});
 test("clock: keepalive, timeout, moved jitter, stable reset, cancellation", async () => {
     const clock = new FakeClock(), sockets: FakeSocket[] = [], urls: string[] = [];
     const c = new RoomClient({ join: "wss://x/join", history: "https://x/history", clock, random: () => .5, socket: url => { urls.push(url); const s = new FakeSocket(); sockets.push(s); return s; } });
@@ -474,6 +495,23 @@ test("a client that joins a woken edge before its first push fetches history onc
     assert.equal(urls.length, 1);
     assert.deepEqual(seen, [4, 5]);
     c.close();
+});
+test("a client that joined before a first push without messages is told the head, and fetches what it lacks", async () => {
+    for (const told of [4, 5]) {
+        const clock = new FakeClock(), ws = new FakeSocket(), urls: string[] = [], seen: number[] = [];
+        const pages = [{ head: { e: 1, n: 4 }, messages: [{ position: { e: 1, n: 4 }, at: 0, body: "4" }], more: false },
+            { head: { e: 1, n: 5 }, messages: [{ position: { e: 1, n: 5 }, at: 0, body: "5" }], more: false }];
+        const c = new RoomClient({ join: "wss://x/join", history: "https://x/history", last: { e: 1, n: 3 }, clock, random: () => .5, socket: () => ws, onMessage: p => { seen.push(p.n); },
+            fetch: (async (url: string) => { urls.push(new URL(url).searchParams.get("after")!); return new Response(JSON.stringify(pages.shift())); }) as typeof fetch });
+        c.connect();
+        ws.onopen?.();
+        ws.frame({ t: "ready", e: 0, n: null });
+        // wake-vectors.txt: 5 was published after the client read the head, before the push.
+        ws.frame({ t: "ready", e: 1, b: 0, n: told });
+        await settle();
+        assert.deepEqual([urls, seen], told === 4 ? [["1.3"], [4]] : [["1.3", "1.4"], [4, 5]]);
+        c.close();
+    }
 });
 test("an announced position more than one epoch ahead, or behind the client's epoch, is a gap", async () => {
     const queries: unknown[] = [], lost: number[][] = [];

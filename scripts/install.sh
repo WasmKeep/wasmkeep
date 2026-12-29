@@ -127,10 +127,10 @@ is_root() { [ "$(id -u)" = 0 ]; }
 # Says a command and runs it, as root.
 as_root() {
   if is_root; then
-    say "  $*"
+    say "  $*" >&2
     "$@"
   else
-    say "  sudo $*"
+    say "  sudo $*" >&2
     sudo "$@"
   fi
 }
@@ -216,13 +216,42 @@ download() {
 # Puts $new at $to in one step: beside it first, asked for its version there, then renamed.
 # "$@" is what runs a command: as_root, or nothing.
 put_binary() {
-  "$@" install -m 755 "$new" "$to.new" || refuse "$to.new cannot be written"
-  said=$(version_of "$to.new") || said=
+  released=$(sha256sum <"$new") || refuse "cannot read $new"
+  stage=$("$@" mktemp "$to.new.XXXXXXXX") || refuse "cannot stage beside $to"
+  "$@" install -m 755 "$new" "$stage" || refuse "$stage cannot be written"
+  staged=$(sha256sum <"$stage") || refuse "cannot read $stage"
+  [ "$staged" = "$released" ] || refuse "the staged binary differs from the download: $to was not changed"
+  said=$(version_of "$stage") || said=
   if [ "$said" != "$version" ]; then
-    "$@" rm -f "$to.new"
     refuse "the new binary does not run here, or is not $version (it said '$said'): $to was not changed"
   fi
-  "$@" mv -f "$to.new" "$to"
+  # The target may have changed during the download. Serialize the final
+  # version check and rename. Never break another installer's lock.
+  "$@" mkdir "$to.lock" || refuse "cannot lock $to. If an installer died, remove $to.lock only after all installers have stopped"
+  locked=true
+  check_target
+  if $replace; then
+    "$@" mv -f "$stage" "$to"
+    stage=
+  else
+    installed=$(sha256sum <"$to") || refuse "cannot read $to"
+    [ "$installed" = "$released" ] || refuse "$to differs from the download of $version: nothing was changed"
+    "$@" rm -f "$stage"
+    stage=
+  fi
+  unlock "$@"
+}
+
+unlock() {
+  # Give up ownership before removal so a signal cannot remove a successor's lock.
+  locked=false
+  "$@" rmdir "$to.lock"
+}
+
+cleanup() {
+  if [ -n "$stage" ]; then "$@" rm -f "$stage"; fi
+  if $locked; then unlock "$@"; fi
+  rm -rf "$work"
 }
 
 ask() {
@@ -311,8 +340,10 @@ server() {
   fi
   if $write_unit; then
     unit_text >"$work/unit"
-    as_root install -m 0644 -o root -g root "$work/unit" "$unit.new"
-    as_root mv -f "$unit.new" "$unit"
+    stage=$(as_root mktemp "$unit.new.XXXXXXXX")
+    as_root install -m 0644 -o root -g root "$work/unit" "$stage"
+    as_root mv -f "$stage" "$unit"
+    stage=
     # Where systemd runs: not while an image is built.
     if [ -d /run/systemd/system ]; then
       as_root systemctl daemon-reload
@@ -396,10 +427,21 @@ main() {
   to=$dir/wasmkeep
   check_target
   work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
+  stage='' locked=false
+  if [ "$mode" = server ]; then
+    trap 'cleanup as_root' EXIT
+  else
+    trap 'cleanup' EXIT
+  fi
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
 
+  if $require && ! $replace; then
+    download
+    installed=$(sha256sum <"$to") || refuse "cannot read $to"
+    released=$(sha256sum <"$new") || refuse "cannot read $new"
+    [ "$installed" = "$released" ] || refuse "$to differs from the signed release of $version: nothing was changed"
+  fi
   if [ "$mode" = server ]; then
     server
     return

@@ -487,6 +487,31 @@ fn entry(key: &str) -> String {
 }
 
 #[test]
+fn list_flags_do_not_default_on_malformed_values() {
+    for (flag, more) in [("1", true), ("0", false), ("true", true), ("false", false)] {
+        let xml = listing(&format!(
+            "{}<IsTruncated>{flag}</IsTruncated>",
+            entry("in/key")
+        ));
+        let page = document::page(xml.as_bytes(), "in/", "", 3).unwrap();
+        assert_eq!(page.next.is_some(), more);
+    }
+    for field in [
+        "<IsTruncated>yes</IsTruncated>",
+        "<IsTruncated/>",
+        "<IsTruncated><value>true</value></IsTruncated>",
+        "<EncodingType><name>url</name></EncodingType>",
+        "<EncodingType>base64</EncodingType>",
+    ] {
+        let xml = listing(&format!("{}{field}", entry("in/key")));
+        assert!(
+            document::page(xml.as_bytes(), "in/", "", 3).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn a_page_is_read() {
     let keys = [entry("in/a//b"), entry("in/a+b%2Bc%26"), entry("in/z/")].concat();
     let xml = listing(&format!(
@@ -940,6 +965,31 @@ async fn what_is_not_there_is_none() {
 }
 
 #[tokio::test]
+async fn a_416_requires_eof_and_carries_only_the_object_size() {
+    let status = "416 Range Not Satisfiable";
+    let range = "Content-Range: bytes */10\r\n";
+    let size = b"<Error><ActualObjectSize>10</ActualObjectSize></Error>";
+    let server = Server::with(vec![
+        whole(status, range, b""),
+        whole(status, "", size),
+        whole(status, range, b"<Error><ActualObjectSize>12</ActualObjectSize></Error>"),
+        whole(status, "Content-Type: application/xml\r\nETag: error\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n", size),
+    ]).await;
+    let mut c = server.connect().await;
+    for from in [2, 2, 10] {
+        let said = bucket(c.get("a", Some((from, 3)), call!()).await.unwrap_err());
+        assert_eq!(said.1, "UnexpectedAnswer");
+    }
+    let (info, body) = c.get("a", Some((10, 3)), call!()).await.unwrap().unwrap();
+    assert!(body.is_empty());
+    assert_eq!(info.size, 10);
+    assert_eq!(
+        (info.content_type, info.etag, info.modified_ms),
+        (None, None, None)
+    );
+}
+
+#[tokio::test]
 async fn a_range_is_what_was_asked_for() {
     let part = |range: &str, body: &[u8]| {
         whole(
@@ -1062,6 +1112,17 @@ async fn a_condition_that_does_not_hold() {
         "{split:?}"
     );
     assert_eq!(server.asked().len(), 6);
+
+    let server = Server::with(vec![send(
+        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 2\r\n\r\nx",
+    )])
+    .await;
+    let mut c = server.connect().await;
+    assert_eq!(
+        c.put("a", "t".into(), "a/b", absent, call!(300)).await,
+        Err(Error::Conflict)
+    );
+    assert!(!c.reusable());
 }
 
 #[tokio::test]
@@ -1112,17 +1173,18 @@ async fn a_refusal_has_its_code_and_none_of_the_credentials() {
 async fn a_write_whose_outcome_is_not_known_says_so() {
     let half = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf";
     for (reply, write, read) in [
-        (Reply::Last(Vec::new()), BROKE, BROKE),
-        (Reply::Last(half.to_vec()), BROKE, BROKE),
-        (Reply::Last(b"HTTP/1.1 2".to_vec()), BROKE, BROKE),
+        (Reply::Last(Vec::new()), Some(BROKE), BROKE),
+        // The bucket has said that it is written: only the rest is missing.
+        (Reply::Last(half.to_vec()), None, BROKE),
+        (Reply::Last(b"HTTP/1.1 2".to_vec()), Some(BROKE), BROKE),
         (
             refused("500 Internal Server Error", "InternalError"),
-            "the bucket answered 500",
+            Some("the bucket answered 500"),
             "the bucket answered 500",
         ),
         (
             refused("503 Service Unavailable", "ServiceUnavailable"),
-            "the bucket answered 503",
+            Some("the bucket answered 503"),
             "the bucket answered 503",
         ),
     ] {
@@ -1134,7 +1196,7 @@ async fn a_write_whose_outcome_is_not_known_says_so() {
         let server = Server::with(vec![reply, again]).await;
         let mut c = server.connect().await;
         let put = c.put("a", "t".into(), "a/b", Condition::Any, call!()).await;
-        assert_eq!(put, Err(unknown(write)));
+        assert_eq!(put, write.map_or(Ok(None), |why| Err(unknown(why))));
         let mut c = server.connect().await;
         assert_eq!(c.get("a", None, call!()).await, Err(unavailable(read)));
         assert_eq!(server.asked().len(), 2, "each went out once");
@@ -1153,6 +1215,22 @@ async fn a_bucket_that_asks_for_fewer_requests_did_nothing() {
         let put = c.put("a", "t".into(), "a/b", Condition::Any, call!()).await;
         assert_eq!(put, Err(unavailable("the bucket asks for fewer requests")));
     }
+}
+
+#[tokio::test]
+async fn s3_write_status_survives_an_unfinished_body() {
+    let reply = || send("HTTP/1.1 200 OK\r\nETag: e\r\nContent-Length: 9\r\n\r\nx");
+    let server = Server::with(vec![reply(), reply()]).await;
+    let mut c = server.connect().await;
+    assert_eq!(
+        c.put("a", "t".into(), "a/b", Condition::Any, call!(300))
+            .await,
+        Ok(Some("e".into()))
+    );
+    assert!(!c.reusable());
+    let mut c = server.connect().await;
+    assert_eq!(c.delete("a", call!(300)).await, Ok(()));
+    assert!(!c.reusable());
 }
 
 /// What is written is written, whatever the server says beside it.

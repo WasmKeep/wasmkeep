@@ -51,6 +51,7 @@ use super::wire::{Io, ReadError};
 use crate::secrets::Endpoint;
 
 pub(super) mod cluster;
+mod replay;
 pub(super) mod sentinel;
 
 use cluster::{Redirect, Topology};
@@ -735,6 +736,13 @@ impl Conn {
         self.sentinel.is_some() && self.role_checked.elapsed() >= sentinel::ROLE_RECHECK
     }
 
+    /// A refresh may have replaced this endpoint during ROLE or handoff.
+    pub(super) fn still_primary(&self) -> bool {
+        self.sentinel
+            .as_ref()
+            .is_none_or(|p| p.is_current(self.at.as_ref()))
+    }
+
     /// Sentinel mode: the server was found not to be the primary.
     pub(super) fn on_replica(&self) -> bool {
         self.on_replica
@@ -855,7 +863,7 @@ impl Conn {
     /// for the binding), and the redirects that name a node it now knows
     /// are learned. Bounded by a short wait of its own; a failure leaves
     /// the answers read and the connection closed after the call.
-    async fn settle(&mut self) {
+    pub(super) async fn settle(&mut self) {
         if self.unknown.is_empty() {
             return;
         }
@@ -1094,14 +1102,15 @@ impl Conn {
         &mut self,
         args: &[Vec<u8>],
         budget: &mut Budget,
+        end: tokio::time::Instant,
         sent: &mut bool,
     ) -> Result<Answer, ReadError> {
         let mut out = Vec::new();
         encode(&mut out, args);
+        super::wire::before_send(end)?;
         *sent = true;
         self.send(&out).await?;
         let answer = self.read_reply(budget).await?.map(|nodes| Reply { nodes });
-        self.settle().await;
         Ok(answer)
     }
 
@@ -1110,19 +1119,20 @@ impl Conn {
         &mut self,
         commands: &[Vec<Vec<u8>>],
         budget: &mut Budget,
+        end: tokio::time::Instant,
         sent: &mut bool,
     ) -> Result<Vec<Answer>, ReadError> {
         let mut out = Vec::new();
         for args in commands {
             encode(&mut out, args);
         }
+        super::wire::before_send(end)?;
         *sent = true;
         self.send(&out).await?;
         let mut answers = Vec::with_capacity(commands.len());
         for _ in commands {
             answers.push(self.read_reply(budget).await?.map(|nodes| Reply { nodes }));
         }
-        self.settle().await;
         Ok(answers)
     }
 
@@ -1138,19 +1148,7 @@ impl Conn {
         &mut self,
         commands: &[Vec<Vec<u8>>],
         budget: &mut Budget,
-        phase: &mut Phase,
-    ) -> Result<Result<Vec<Answer>, Refusal>, ReadError> {
-        let answer = self.atomic_once(commands, budget, phase).await;
-        if answer.is_ok() {
-            self.settle().await;
-        }
-        answer
-    }
-
-    async fn atomic_once(
-        &mut self,
-        commands: &[Vec<Vec<u8>>],
-        budget: &mut Budget,
+        end: tokio::time::Instant,
         phase: &mut Phase,
     ) -> Result<Result<Vec<Answer>, Refusal>, ReadError> {
         // The answers before `EXEC`'s are the node's, not the guest's:
@@ -1173,6 +1171,7 @@ impl Conn {
         }
         let mut out = Vec::new();
         encode(&mut out, &[b"MULTI".to_vec()]);
+        super::wire::before_send(end)?;
         self.send(&out).await?;
         match self.read_reply(&mut control()).await? {
             Ok(nodes) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "OK") => {}
@@ -1192,6 +1191,13 @@ impl Conn {
             encode(&mut out, args);
         }
         encode(&mut out, &[b"EXEC".to_vec()]);
+        super::wire::before_send(end)?;
+        // MULTI waited for a reply. Sentinel may have named another
+        // primary meanwhile. Close this open transaction without EXEC.
+        if !self.still_primary() {
+            self.spoiled = true;
+            return Ok(Err(Refusal::Transient(sentinel::NOT_PRIMARY.into())));
+        }
         *phase = Phase::Exec;
         self.send(&out).await?;
         let mut queued_error = None;
