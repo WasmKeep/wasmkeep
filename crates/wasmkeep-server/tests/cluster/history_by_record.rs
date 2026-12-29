@@ -16,7 +16,7 @@ use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::replication::{Listing, Segment, SegmentId, plan_restore, segment_key};
 
 /// The version whose nodes go by the record: this build's own, once it has it.
-fn new_minor() -> Minor {
+pub(crate) fn new_minor() -> Minor {
     let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
     this.max(wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE)
 }
@@ -29,7 +29,7 @@ async fn finalize_at(store: &Arc<dyn ObjectStore>, floor: Minor) {
 }
 
 /// A bucket with the app in it, whose records carry the head: finalized at `floor`.
-async fn bucket_at(floor: Minor) -> Arc<dyn ObjectStore> {
+pub(crate) async fn bucket_at(floor: Minor) -> Arc<dyn ObjectStore> {
     use object_store::ObjectStoreExt as _;
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let format = StorePath::from(wasmkeep_cluster::app_format::key("", "default", "default"));
@@ -40,7 +40,7 @@ async fn bucket_at(floor: Minor) -> Arc<dyn ObjectStore> {
     shared
 }
 
-fn goes_by_record(config: &mut ActorConfig) {
+pub(crate) fn goes_by_record(config: &mut ActorConfig) {
     config.cluster.as_mut().unwrap().version = Some(format!("{}.0", new_minor()));
 }
 
@@ -56,7 +56,7 @@ async fn listed(store: &Arc<dyn ObjectStore>) -> Listing {
 }
 
 /// The head and stamp of x's record.
-async fn stamped(store: &Arc<dyn ObjectStore>) -> (SegmentId, u64, Requirement) {
+pub(crate) async fn stamped(store: &Arc<dyn ObjectStore>) -> (SegmentId, u64, Requirement) {
     let recorded = record(store).await.unwrap().recorded.unwrap();
     let Position::Known {
         generation, txid, ..
@@ -71,6 +71,12 @@ async fn stamped(store: &Arc<dyn ObjectStore>) -> (SegmentId, u64, Requirement) 
     };
     let head = SegmentId { generation, txid };
     (head, recorded.set_at, requirement)
+}
+
+/// Whom x's record names, and its generation.
+pub(crate) async fn held_at(store: &Arc<dyn ObjectStore>) -> (Option<String>, u64) {
+    let now = record(store).await.unwrap();
+    (now.holder.map(|(node, _)| node), now.generation)
 }
 
 /// The nodes of an order in which two holds in a row are lost with an upload on its way.
@@ -210,7 +216,7 @@ async fn released_by(store: &Arc<dyn ObjectStore>, node: Node) {
 
 /// How many ownership records this process's nodes wrote once more before an actor ran, and
 /// how many they could not.
-async fn anchors() -> (u64, u64) {
+pub(crate) async fn anchors() -> (u64, u64) {
     let page = metrics_page().await;
     let of = |outcome: &str| {
         let series = format!(
@@ -319,12 +325,14 @@ async fn anchor_fails_on(node: &Node) {
 }
 
 /// The bucket refuses the anchor: the event is not run, nothing is added to the history,
-/// and the actor is given up. The next node opens it.
+/// and the actor is given up. Nobody was told what that hold restored, so its release keeps
+/// the head and stamp that it found, and the next node anchors, and opens the actor.
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_refused_anchor_the_event_is_not_run_and_the_next_node_opens() {
     let mut order = Order::new(new_minor()).await;
     order.two_lost().await;
     let first = order.lands(0).await;
+    let found = record(&order.shared).await.unwrap();
     let shared = Arc::clone(&order.shared);
     let refusing = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
     *refusing.anchors.lock().unwrap() = Some(Anchors::Refused);
@@ -333,8 +341,18 @@ async fn after_a_refused_anchor_the_event_is_not_run_and_the_next_node_opens() {
     anchor_fails_on(&c).await;
     let plan = plan_restore(&listed(&order.shared).await).unwrap();
     assert_eq!(plan.head(), first.id, "nothing was written");
+    eventually("the hold's release", async || {
+        let now = record(&order.shared).await.unwrap();
+        now.holder.is_none() && now.generation > found.generation
+    })
+    .await;
+    let kept = record(&order.shared).await.unwrap().recorded.unwrap();
+    let found = found.recorded.unwrap();
+    assert_eq!((kept.head, kept.set_at), (found.head, found.set_at));
+    let before = anchors().await;
     let d = order.node("d").await;
     assert_eq!(read_on(&d, "d").await, "2");
+    assert_eq!(anchors().await, (before.0 + 1, before.1));
     // The second hold's upload changes nothing of it any more.
     order.lands(1).await;
     stop_listening(d).await;
@@ -498,4 +516,213 @@ async fn an_empty_tail_behind_a_late_upload_is_resolved() {
     assert_eq!(r.body.trim(), "1", "what the second hold's reader was told");
     let r = send(t.node(last).addr, "POST", PATH, "").await;
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+}
+
+/// A hold that first brought a witness's tail to the bucket, and then anchors: the hold
+/// before it was lost between the two, so the tail is of an earlier one than the last. What
+/// the record says after it is the end with the tail in it, by the hold's own stamp, and no
+/// tail any more. A clean hand-over after it writes nothing more, and nothing is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_that_brought_a_tail_to_the_bucket_anchors_what_it_makes() {
+    if !over_tls() {
+        return;
+    }
+    let mut t = trio_on(
+        bucket_at(new_minor()).await,
+        None,
+        None,
+        &|config: &mut ActorConfig| goes_by_record(config),
+    )
+    .await;
+    let (witness, other) = owned_by_a(&t).await;
+    let of_a = record(&t.shared).await.unwrap().generation;
+    backlog_on_a(&t, 4).await;
+    t.kill("a");
+    let lost = lost_with_the_tail_on_its_way(&t, other).await;
+    let before = anchors().await;
+
+    let r = served_by(&t, witness, Duration::from_secs(30)).await;
+    assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
+    let now = record(&t.shared).await.unwrap();
+    assert!(now.generation > lost);
+    assert_eq!(now.tail(), None, "it is in the bucket");
+    let (head, stamp, _) = stamped(&t.shared).await;
+    assert_eq!(stamp, now.generation);
+    assert_eq!(head.generation, of_a, "the tail's own end");
+    let listing = listed(&t.shared).await;
+    assert_eq!(plan_restore(&listing).unwrap().head(), head);
+    assert_eq!(anchors().await, (before.0 + 1, before.1));
+    let r = send(t.node(witness).addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "5"), "{}", r.body);
+    let i = t.index(witness);
+    released_by(&t.shared, t.nodes.remove(i)).await;
+    let (_, stamp, _) = stamped(&t.shared).await;
+    assert_eq!(stamp, now.generation);
+}
+
+/// `node` takes x over, whose tail it brings to the bucket, and is lost with those uploads
+/// on their way: the generation of its hold.
+async fn lost_with_the_tail_on_its_way(t: &Trio, node: &str) -> u64 {
+    let taker = t.index(node);
+    t.flaky[taker].hold_wal_puts.send_replace(true);
+    let addr = t.node(node).addr;
+    let asking = tokio::spawn(async move {
+        loop {
+            let _ = poll_get(addr, PATH).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    eventually("the second hold brings the tail", async || {
+        t.flaky[taker].held_wal_puts.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    asking.abort();
+    t.kill(node);
+    let lost = record(&t.shared).await.unwrap();
+    assert!(lost.tail().is_some(), "{lost:?}");
+    lost.generation
+}
+
+/// The same, and the bucket refuses the anchor. That hold ran nothing, but it brought
+/// acknowledged writes to the bucket and its record lets go of the tail: so its release says
+/// how far they reach, by its own stamp. The next hold has them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_that_lets_go_of_a_tail_names_a_head_that_reaches_it() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio_on(
+        bucket_at(new_minor()).await,
+        None,
+        None,
+        &|config: &mut ActorConfig| goes_by_record(config),
+    )
+    .await;
+    let (witness, other) = owned_by_a(&t).await;
+    let of_a = record(&t.shared).await.unwrap().generation;
+    backlog_on_a(&t, 4).await;
+    t.kill("a");
+    let lost = lost_with_the_tail_on_its_way(&t, other).await;
+    let last = &t.flaky[t.index(witness)];
+    *last.anchors.lock().unwrap() = Some(Anchors::Refused);
+    let failed = anchors().await.1;
+    let started = std::time::Instant::now();
+    while anchors().await.1 == failed {
+        let r = poll_get(t.node(witness).addr, PATH).await;
+        assert_ne!(r.status, 200, "{}", r.body);
+        assert!(started.elapsed() < Duration::from_secs(30), "{}", r.body);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eventually("the hold's release", async || {
+        let now = record(&t.shared).await.unwrap();
+        now.holder.is_none() && now.generation > lost
+    })
+    .await;
+    let now = record(&t.shared).await.unwrap();
+    assert_eq!(now.tail(), None);
+    let (head, stamp, _) = stamped(&t.shared).await;
+    assert_eq!((head.generation, stamp), (of_a, now.generation));
+    assert_eq!(plan_restore(&listed(&t.shared).await).unwrap().head(), head);
+    *last.anchors.lock().unwrap() = None;
+    let r = served_by(&t, witness, Duration::from_secs(20)).await;
+    assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
+}
+
+/// Nobody answers for the uploads of the tail: whether they are in the bucket is not known.
+/// So the hold's release says nothing of them: the record keeps the tail, and the head and
+/// stamp that it had. The next hold brings the tail again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tail_whose_uploads_are_not_known_to_be_there_stays_in_the_record() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio_on(
+        bucket_at(new_minor()).await,
+        None,
+        None,
+        &|config: &mut ActorConfig| goes_by_record(config),
+    )
+    .await;
+    let (witness, other) = owned_by_a(&t).await;
+    backlog_on_a(&t, 4).await;
+    let found = record(&t.shared).await.unwrap();
+    // The witness would take the actor over, and has the writes at hand.
+    keep_from_taking(&t, witness);
+    t.kill("a");
+    let taker = &t.flaky[t.index(other)];
+    let all = taker.wal_left.swap(0, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let now = loop {
+        let r = poll_get(t.node(other).addr, PATH).await;
+        // While its lease lasts, a answers for the actor.
+        let from = r.node.as_deref();
+        assert!(r.status != 200 || from == Some("a"), "{from:?}: {}", r.body);
+        let now = record(&t.shared).await.unwrap();
+        if now.generation > found.generation && now.holder.is_none() {
+            break now;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{now:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let tail = now.tail().map(|t| (t.node.as_str(), t.generation));
+    assert_eq!(tail, Some((witness, found.generation)));
+    let of = |r: &wasmkeep_cluster::node_lease::OwnerRecord| {
+        let recorded = r.recorded.as_ref().unwrap();
+        (recorded.head, recorded.set_at)
+    };
+    assert_eq!(of(&now), of(&found));
+    taker.wal_left.store(all, Ordering::SeqCst);
+    let r = served_by(&t, other, Duration::from_secs(30)).await;
+    assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
+    assert_eq!(record(&t.shared).await.unwrap().tail(), None);
+}
+
+/// A hold that was anchored names a witness after it, and acknowledges a write that only
+/// that witness has. The node is lost before its upload: the next hold has the write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_on_the_witness_after_an_anchor_is_found_by_the_next_hold() {
+    use object_store::ObjectStoreExt as _;
+    if !over_tls() {
+        return;
+    }
+    let mut t = trio_on(
+        bucket_at(new_minor()).await,
+        None,
+        None,
+        &|config: &mut ActorConfig| goes_by_record(config),
+    )
+    .await;
+    owned_by_a(&t).await;
+    released_by(&t.shared, t.nodes.remove(0)).await;
+    // A hold in between that restored nothing: its release keeps what it found.
+    let mut between = record(&t.shared).await.unwrap();
+    between.generation += 1;
+    let key = StorePath::from(test_key(Family::Owners, "t/x"));
+    t.shared.put(&key, between.encode().into()).await.unwrap();
+
+    let before = anchors().await;
+    let r = send_reachable(t.nodes[0].addr, "GET", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    assert_eq!(anchors().await, (before.0 + 1, before.1));
+    // Where the holder is: the first node is gone from `nodes`, not from `flaky`.
+    let (holder, last) = match r.node.as_deref() {
+        Some("b") => ((0, 1), (1, "c")),
+        node => {
+            assert_eq!(node, Some("c"));
+            ((1, 2), (0, "b"))
+        }
+    };
+    eventually("the hold names a witness", async || {
+        record(&t.shared).await.unwrap().witness().is_some()
+    })
+    .await;
+    level_started("default").await;
+    let bucket = &t.flaky[holder.1];
+    bucket.hold_wal_puts.send_replace(true);
+    let r = send(t.nodes[holder.0].addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+    assert!(bucket.held_wal_puts.load(Ordering::SeqCst) > 0);
+    bucket.down.store(true, Ordering::SeqCst);
+    let read = read_on(&t.nodes[last.0], last.1).await;
+    assert_eq!(read, "2", "the acknowledged write survived");
 }

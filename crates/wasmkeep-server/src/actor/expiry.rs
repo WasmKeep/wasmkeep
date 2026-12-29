@@ -69,6 +69,7 @@ use wasmkeep_cluster::expiry::{
     Budget, Listed, PAGES_PER_PASS, PARALLEL, VISITS_PER_ROUND, deleted_at_head, due, next_cursor,
     surely_idle_ms,
 };
+use wasmkeep_cluster::local_heads::Requirement;
 use wasmkeep_cluster::node_lease::Hold;
 use wasmkeep_cluster::replication::{Listing, SegmentId};
 use wasmkeep_cluster::state_root::Family;
@@ -215,7 +216,9 @@ impl DeletedRecords {
         let wrote = super::compaction::wrote(hold);
         // A release that keeps a tail (ADR 0046) points at acknowledged
         // writes the bucket may lack: the actor may have state again.
-        let tail = !matches!(hold.head.peers.released_tail(hold.generation), Ok(None));
+        let says = Requirement::released(hold, false);
+        let kept = hold.head.released_tail(says.as_ref(), hold.generation);
+        let tail = !matches!(kept, Ok(None));
         let still = !tail
             && !wrote
             && match mark {

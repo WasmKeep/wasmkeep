@@ -43,17 +43,21 @@ pub struct Stamp {
 impl Stamp {
     /// The stamp of a record's head; `None` for a head that is not known.
     pub fn of(recorded: &Requirement) -> Option<Self> {
-        let end = match recorded.head {
-            Position::Known {
-                generation, txid, ..
-            } => SegmentId { generation, txid },
-            Position::Empty => EMPTY,
-            Position::Unknown => return None,
-        };
         Some(Self {
             hold: recorded.set_at,
-            end,
+            end: end_of(recorded.head)?,
         })
+    }
+}
+
+/// Where a history with this head ends; `None` for a head that is not known.
+pub fn end_of(head: Position) -> Option<SegmentId> {
+    match head {
+        Position::Known {
+            generation, txid, ..
+        } => Some(SegmentId { generation, txid }),
+        Position::Empty => Some(EMPTY),
+        Position::Unknown => None,
     }
 }
 
@@ -147,8 +151,17 @@ pub fn is_settled(end: SegmentId, hold: u64, stamp: Option<Stamp>, had_record: b
     if end == EMPTY {
         return !had_record;
     }
-    let before = hold.checked_sub(1);
-    before == Some(end.generation) || stamp.is_some_and(|s| before == Some(s.hold) && s.end == end)
+    hold.checked_sub(1) == Some(end.generation) || stamped_just_before(end, hold, stamp)
+}
+
+/// Whether the hold just before `hold` stamped `end`. Then `hold` may put its own
+/// generation there without having told anything, and the one after it finds a settled
+/// history: no hold lies between whose upload could be on its way.
+///
+/// What a hold that ran nothing goes by, the idle pass's among them. Not that the hold
+/// before wrote the end: who restores nothing cannot tell.
+pub fn stamped_just_before(end: SegmentId, hold: u64, stamp: Option<Stamp>) -> bool {
+    stamp.is_some_and(|s| hold.checked_sub(1) == Some(s.hold) && s.end == end)
 }
 
 /// Whether a reader that holds nothing may keep or write back a history that ends at

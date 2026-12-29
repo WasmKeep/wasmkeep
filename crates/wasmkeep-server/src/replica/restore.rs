@@ -1287,11 +1287,16 @@ impl Replica {
         // Asked once for the hold: its tail's resolution, its restore and whether it must be
         // anchored before it tells anything go by one answer.
         let mut by_record = match cluster.history_by_record().await {
-            Ok(open) => ByRecord {
-                open,
-                recorded: floor.filter(|_| open),
-                left_out: 0,
-            },
+            Ok(open) => {
+                if open {
+                    lease.goes_by_record();
+                }
+                ByRecord {
+                    open,
+                    recorded: floor.filter(|_| open),
+                    left_out: 0,
+                }
+            }
             Err(why) => {
                 crate::metrics::inc(&crate::metrics::METRICS.restore_failures);
                 return Err(ReplicaError::Bucket(format!(

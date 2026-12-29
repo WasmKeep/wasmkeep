@@ -34,7 +34,7 @@ use object_store::path::Path as StorePath;
 use wasmkeep_cluster::node_lease::OwnerRecord;
 
 #[path = "history_by_record.rs"]
-mod by_record;
+pub(crate) mod by_record;
 #[path = "witness_owed.rs"]
 mod owed;
 #[path = "witness_rewrite.rs"]

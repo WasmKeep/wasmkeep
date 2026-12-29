@@ -215,8 +215,81 @@ pub struct HoldHead {
     /// Its record is known to carry a head with the hold's own generation as the stamp: a
     /// second write of it landed, of whatever kind. The hold is anchored (ADR 0068).
     pub anchored: bool,
+    /// What its release may say of the history, in an app that goes by its records.
+    pub by_record: ByRecord,
     /// Its witness and tail (ADR 0046).
     pub peers: Peers,
+}
+
+/// What a hold did that its release goes by, in an app that goes by its records (ADR 0068,
+/// section 4). In another one the release of a verified hold always stamps what it verified.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ByRecord {
+    /// The app does, as the hold found before it restored or listed: the epoch of this
+    /// node's lease then. `None`: it does not, or nobody asked.
+    pub since: Option<u64>,
+    /// It went on to run the actor, so what it restored may have been told.
+    pub activated: bool,
+    /// How many objects of its own it sent to the history of which it is not known whether
+    /// they are there, or may still land.
+    pub unconfirmed: u32,
+    /// It restored nothing, and by its own listing the history still ends where the hold
+    /// just before it stamped ([`passes_on`]).
+    pub passes_on: bool,
+}
+
+impl HoldHead {
+    /// Whether the release of a hold that verified `head` says that it took `head` as the
+    /// actor's history, with its own generation as the stamp.
+    ///
+    /// In an app that goes by its records, one that ended before it activated told nobody,
+    /// and what it found stays, but for three that know more than the record does (ADR
+    /// 0068, section 4):
+    ///
+    /// - it wrote `head` itself: the bucket answered for it, or it was read back;
+    /// - it brought a witness's tail to the bucket, which `head` reaches, and its record
+    ///   lets go of the tail;
+    /// - the hold just before stamped this very head.
+    ///
+    /// None of them with an object of its own of which nobody knows what became: the next
+    /// hold would be settled by the stamp, and tell what that object then goes on from.
+    ///
+    /// `stands`: this node's lease is the one it did that in, and is valid.
+    pub fn took(&self, head: Position, generation: u64, stands: bool) -> bool {
+        if self.by_record.since.is_none() || self.by_record.activated || self.anchored {
+            return true;
+        }
+        let own = matches!(head, Position::Known { generation: g, .. } if g == generation);
+        let passes_on = || {
+            let stamp = self.inherited.as_ref().and_then(crate::ancestry::Stamp::of);
+            let end = crate::ancestry::end_of(head);
+            let stamped = crate::ancestry::stamped_just_before;
+            self.peers.tail.is_none() && end.is_some_and(|e| stamped(e, generation, stamp))
+        };
+        stands
+            && self.by_record.unconfirmed == 0
+            && (own || self.peers.tail_resolved || passes_on())
+    }
+
+    /// The tail that the hold's release keeps, which says `requirement` of the history
+    /// ([`Peers::released_tail`]). A tail that was resolved stays all the same if that is
+    /// not the hold's own word: then nothing else says how far those acknowledged writes
+    /// reach.
+    ///
+    /// # Errors
+    /// As [`Peers::released_tail`].
+    pub fn released_tail(
+        &self,
+        requirement: Option<&crate::local_heads::Requirement>,
+        generation: u64,
+    ) -> Result<Option<Tail>, BothKept> {
+        let kept = self.peers.released_tail(generation)?;
+        let own = requirement.is_some_and(|r| r.set_at == generation);
+        if self.by_record.since.is_some() && !own {
+            return Ok(kept.or(self.peers.tail));
+        }
+        Ok(kept)
+    }
 }
 
 /// An upload completed when its hold could no longer acknowledge it: the
@@ -299,6 +372,67 @@ pub fn verify(
     // A verified activation starts a new idle period at its release.
     hold.head.idle_since_ms = None;
     Ok(())
+}
+
+/// The hold found that the app goes by its records, in `epoch` of this node's lease, before
+/// it restored or listed ([`ByRecord::since`]).
+pub fn goes_by_record(cell: &Mutex<Option<Hold>>, epoch: u64) {
+    on_record(cell, |by| by.since = Some(epoch));
+}
+
+/// The hold goes on to run the actor ([`ByRecord::activated`]). Nothing for one that ended:
+/// what it runs then is acknowledged to nobody.
+pub fn activated(cell: &Mutex<Option<Hold>>) {
+    on_record(cell, |by| by.activated = true);
+}
+
+/// An object of the hold's own goes to the history now ([`ByRecord::unconfirmed`]).
+pub fn sending(cell: &Mutex<Option<Hold>>) {
+    on_record(cell, |by| by.unconfirmed = by.unconfirmed.saturating_add(1));
+}
+
+/// What became of one that was sent ([`sending`]) is known: it is there, and acknowledged
+/// before this, or it is not and will not land.
+pub fn answered(cell: &Mutex<Option<Hold>>) {
+    on_record(cell, |by| by.unconfirmed = by.unconfirmed.saturating_sub(1));
+}
+
+fn on_record(cell: &Mutex<Option<Hold>>, change: impl FnOnce(&mut ByRecord)) {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hold) = guard.as_mut() {
+        change(&mut hold.head.by_record);
+    }
+}
+
+/// What an idle pass's own `listing`, taken in its hold, says of the stamp it found
+/// ([`ByRecord::passes_on`]). Each listing says it anew.
+///
+/// Never for a record whose tail is not resolved (what the witness has may go on from that
+/// end), nor for a hold that restored: that one knows more ([`HoldHead::took`]).
+pub fn passes_on(cell: &Mutex<Option<Hold>>, listing: &crate::replication::Listing) {
+    use crate::ancestry::{Stamp, decide, stamped_just_before};
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(hold) = guard.as_mut() else {
+        return;
+    };
+    let head = &mut hold.head;
+    head.by_record.passes_on = false;
+    if head.by_record.since.is_none()
+        || head.acknowledged.is_some()
+        || head.peers.tail.is_some()
+        || head.peers.witness.is_some()
+    {
+        return;
+    }
+    let Ok(decided) = decide(listing.clone(), head.inherited.as_ref()) else {
+        return;
+    };
+    let stamp = head.inherited.as_ref().and_then(Stamp::of);
+    head.by_record.passes_on = stamped_just_before(decided.plan.head(), hold.generation, stamp);
 }
 
 /// After the hold resolved its tail (ADR 0046, rule 2: sealed, uploaded,
@@ -688,5 +822,80 @@ mod tests {
                 "the frozen head is the last successful acknowledgement"
             );
         }
+    }
+
+    /// ADR 0068, section 4: what an idle pass's listing says of the stamp it found. Its
+    /// release then moves the stamp on to the pass, with the head as it was.
+    #[test]
+    fn an_idle_pass_moves_the_stamp_on_only_from_the_hold_just_before() {
+        use crate::local_heads::Requirement;
+        use crate::recorded_head::{Completeness, NodeName, StoreId, Tail};
+        use crate::replication::{Listing, Segment, SegmentId, segment_key, snapshot_key};
+        let id = |generation, txid| SegmentId { generation, txid };
+        let segment = |generation, txid, parent_generation| {
+            segment_key(&Segment {
+                id: id(generation, txid),
+                parent_generation,
+            })
+        };
+        let history = |more: Option<String>| {
+            let mut keys = vec![snapshot_key(id(1, 1)), segment(1, 2, 1)];
+            keys.extend(more);
+            Listing::from_keys(keys.iter().map(String::as_str))
+        };
+        let found = |set_at| Requirement {
+            head: Position::Known {
+                generation: 1,
+                txid: 2,
+                checksum: 14,
+            },
+            set_at,
+            completeness: Completeness::Complete,
+        };
+        let pass = |set_at| {
+            let c = cell();
+            c.lock().unwrap().as_mut().unwrap().head.inherited = Some(found(set_at));
+            goes_by_record(&c, 1);
+            c
+        };
+        let says = |c: &Mutex<Option<Hold>>| {
+            Requirement::released(c.lock().unwrap().as_ref().unwrap(), true).unwrap()
+        };
+        let c = pass(2);
+        assert_eq!(says(&c), found(2), "it did not list yet");
+        passes_on(&c, &history(None));
+        assert_eq!(says(&c), found(3));
+        // Of a hold below the stamp, off the chain: left out.
+        passes_on(&c, &history(Some(segment(1, 3, 0))));
+        assert_eq!(says(&c), found(3));
+        // The hold before went on from the end that it stamped: the record does not say.
+        // Each listing says it anew.
+        passes_on(&c, &history(Some(segment(2, 3, 1))));
+        assert_eq!(says(&c), found(2));
+        passes_on(&c, &history(None));
+        let ended = end(&c).unwrap();
+        assert_eq!(
+            Requirement::released(&ended, false),
+            Some(found(2)),
+            "no lease"
+        );
+        // An older stamp: a hold lies between.
+        let c = pass(1);
+        passes_on(&c, &history(None));
+        assert_eq!(says(&c), found(1));
+        // A tail may go on from there.
+        let c = pass(2);
+        c.lock().unwrap().as_mut().unwrap().head.peers.tail = Some(Tail {
+            node: NodeName::new("w").unwrap(),
+            store: StoreId([1; 16]),
+            generation: 2,
+        });
+        passes_on(&c, &history(None));
+        assert_eq!(says(&c), found(2));
+        // An app that does not go by its records.
+        let c = pass(2);
+        c.lock().unwrap().as_mut().unwrap().head.by_record = ByRecord::default();
+        passes_on(&c, &history(None));
+        assert_eq!(says(&c), found(2));
     }
 }

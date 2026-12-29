@@ -1,6 +1,6 @@
 # 0068. Which history is an actor's
 
-- Status: proposed, 2026-12-29. **Being built:** steps 1 to 4 of the [order below](#the-order-of-the-code) are there,
+- Status: proposed, 2026-12-29. **Being built:** steps 1 to 5 of the [order below](#the-order-of-the-code) are there,
   behind the gate of section 6, which no app passes before 0.28. The rest is not. There is a model of it,
   `sim/tests/support/settled.rs` (run by `sim/tests/madsim_gated.rs`), and two of its premises are pinned on nodes
   (`tests/cluster/witness_stamp.rs`).
@@ -54,8 +54,15 @@ ADR 0035's. Nothing is added to the history. The anchor is the one "no witness" 
 
 **4. Who else writes the stamp.**
 
-- *A release* after the hold activated stamps its own generation on the head it verified. One before that keeps the
-  head and stamp it found.
+- *A release* after the hold activated stamps its own generation on the head it verified. A hold that ends before it
+  activated keeps the head and stamp it found, but for three, which stamp what they verified:
+  - one whose own object the bucket confirmed: the delete of an idle expiry;
+  - one that brought a witness's tail to the bucket. Its record lets go of the tail, so it names a head that reaches it;
+  - one that found the stamp of the hold just before it on this very end: a look of the idle expiry.
+
+  None of the three does so with an object of its own whose outcome is not known, since that object could land above what
+  the next hold tells, nor once its node's lease is over. Then all stays as it was found, the tail too. Nothing of the
+  chain that was found is deleted before the hold's own object is confirmed.
 - *The idle pass* keeps what it finds. It writes its own generation only if the stamp is of the hold just before it
   and still names the end by the pass's own listing, and never on a record whose tail is not resolved.
 - *`accept-loss`* gives up what the witness alone had. The head and stamp stay as the bucket proved them.
@@ -91,9 +98,10 @@ copy a branch that the app left out. The upgrade page says so; tools are upgrade
 
 ## What it costs
 
-A hand-over after a clean release, with idle passes between or without: nothing. After a hold that died having uploaded
-something of its own: nothing. After a hold that died or gave up without one: one conditional write of the record, at
-the next wake, once. While the bucket refuses history objects only, readers are still served.
+A hand-over after a clean release, with idle passes or looks of the idle expiry between or without: nothing. After a
+hold that died having uploaded something of its own: nothing. After a hold that died or gave up without one: one
+conditional write of the record, at the next wake, once. While the bucket refuses history objects only, readers are
+still served.
 
 ## The order of the code
 
@@ -105,12 +113,12 @@ Each step is one commit with its test. The model's `decide`, `is_settled` and `c
 | 2 | The capability and the gate's row | A node below the floor, and one that passed its checks before the floor was written, keep the gate shut | The witness gate; the mixed-version test |
 | 3 | Restore, tail resolution and the encrypted restore ask the decision | Fault 2 on nodes; an empty tail behind a late upload | The count of left-out objects; a lagging listing still ends in `503`; the two simulations of a collected segment under a snapshot |
 | 4 | The anchor, and that it is never taken back | Fault 1 on nodes; a refused anchor is "not run" and the next node opens; a lost answer to a landed anchor | A record's bytes are never written twice in a tenure; naming a witness; the golden traces (a clean hand-over writes no more) |
-| 5 | Release and idle pass | A wake after an idle pass writes no record more; a pass after an unverified release keeps the stamp | Idle collection's guards |
+| 5 | Release and idle pass | A wake after an idle pass writes no record more; a pass after an unverified release keeps the stamp; each of the three releases of section 4, and each with an object whose outcome is not known | Idle collection's guards |
 | 6 | `accept-loss` keeps head and stamp | Both killed, then a late upload of the hold in between | A record converted from version 1 still says "unknown" |
 | 7 | Readers and backup | A backup beside a hold that has listed and not anchored says "provisional"; a provisional run is refused by restore | Read-only credentials without `owners/` can still look |
 | 8 | `actor restore --txid` binds its source | A source staged from the branch left out is refused by the node | `--if-head`; restores from an archive |
 | 9 | Born with it, restored with it, switched while running | The switch under writes on three nodes, one killed mid-way; its model first | A version 1 writer is still refused over a version 2 record |
-| 10 | The docs: what saved means, hand-over, upgrade, backup | The docs build | |
+| 10 | The docs: what saved means, hand-over, upgrade (a hold taken before the gate opened is not anchored, so a read can be taken back once more, as in 0.27), backup | The docs build | |
 
 ADR 0067's gate, when it is built, opens to what was restored if 2 says settled, and waits for the anchor otherwise.
 

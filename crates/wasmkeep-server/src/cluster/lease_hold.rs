@@ -1386,7 +1386,7 @@ impl LeaseHold {
                 .release_attempt()
                 .min(left.max(Duration::from_millis(50)));
             let invalid = !cluster.node_lease_valid();
-            let answer = tokio::time::timeout(bound, cluster.owners.release_answer(&hold))
+            let answer = tokio::time::timeout(bound, cluster.release_now(&hold))
                 .await
                 .unwrap_or(ReleaseAnswer::PENDING);
             let (sent, written) = (answer.released, answer.written);
@@ -2034,6 +2034,15 @@ impl Cluster {
         self.lease_attempt.min(Duration::from_secs(1))
     }
 
+    /// One try at the release of `hold`. What a hold that ran nothing may say of the history
+    /// is asked last, right before the write: this node's lease must be the one it was
+    /// acquired in, without a lapse since (ADR 0068, section 4).
+    async fn release_now(&self, hold: &Hold) -> ReleaseAnswer {
+        let since = hold.head.by_record.since;
+        let stands = || since.is_none_or(|epoch| self.validity.valid_in(epoch));
+        self.owners.release_answer_if(hold, stands).await
+    }
+
     /// One release, bounded by [`Self::release_attempt`]. One sent while
     /// this node's lease is not valid, with a hold in hand, is counted if
     /// it lands (ADR 0020, section 1, amendment of 2026-11-14): sent
@@ -2055,7 +2064,7 @@ impl Cluster {
             return Released::Pending;
         }
         let invalid = !self.node_lease_valid();
-        let answer = tokio::time::timeout(self.release_attempt(), self.owners.release_answer(hold))
+        let answer = tokio::time::timeout(self.release_attempt(), self.release_now(hold))
             .await
             .unwrap_or(ReleaseAnswer::PENDING);
         let (sent, written) = (answer.released, answer.written);
@@ -2892,6 +2901,33 @@ impl LeaseView {
         let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
         cell.as_ref()
             .is_some_and(|hold| hold.head.recorded && !hold.is_settled(end))
+    }
+
+    /// The app goes by its records, as this hold finds before it restores or lists
+    /// ([`hold_cell::goes_by_record`]).
+    pub(crate) fn goes_by_record(&self) {
+        hold_cell::goes_by_record(&self.cell, self.epoch);
+    }
+
+    /// The hold goes on to run the actor ([`hold_cell::activated`]).
+    pub(crate) fn activated(&self) {
+        hold_cell::activated(&self.cell);
+    }
+
+    /// An object of the hold's own goes to the history ([`hold_cell::sending`]).
+    pub(crate) fn sending(&self) {
+        hold_cell::sending(&self.cell);
+    }
+
+    /// What became of one is known ([`hold_cell::answered`]).
+    pub(crate) fn answered(&self) {
+        hold_cell::answered(&self.cell);
+    }
+
+    /// What an idle pass's own listing says of the stamp it found
+    /// ([`hold_cell::passes_on`]).
+    pub(crate) fn passes_on(&self, listing: &wasmkeep_cluster::replication::Listing) {
+        hold_cell::passes_on(&self.cell, listing);
     }
 
     /// Whether the hold's record is known to carry its own stamp; `None` once it ended.

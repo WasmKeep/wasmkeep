@@ -15,8 +15,8 @@
 //! ([`wasmkeep_cluster::ancestry`]): what is left out before anything is planned, whether a
 //! hold's history is settled, and what a tool may keep. The anchor (the record written once
 //! more, before the component is instantiated) is written here as the server does it. What
-//! the server does not have yet is marked `to take over`: a hold that ends before it ran
-//! anything, an idle pass and `accept-loss` that keep the head and stamp they found.
+//! the server does not have yet is marked `to take over`: an `accept-loss` that keeps the
+//! head and stamp it found.
 //!
 //! Five servers run the same steps: the released one, the first repair (a row in the
 //! history), the repair tried for `0.26.1`, the design's second draft, and the design.
@@ -504,9 +504,8 @@ impl World {
     /// A hold ends having settled nothing of its own: what the record keeps.
     ///
     /// What the record holds now, so an anchor of this hold that landed, though the hold
-    /// believed that it failed, is not taken back: so does the server. To take over: that it
-    /// is kept as it is when no anchor landed (the server's release stamps the head that the
-    /// hold verified). The second draft wrote what the hold had inherited.
+    /// believed that it failed, is not taken back: so does the server. The second draft wrote
+    /// what the hold had inherited.
     fn release_as_it_was(&mut self, generation: u64, before: &Record) {
         let now = self.record.clone().unwrap_or_default();
         match self.rule {
@@ -914,9 +913,11 @@ impl World {
         let (generation, before) = self.acquire();
         let (id, key, body) = Self::segment(generation, EMPTY, 0, vec![Row::Reset]);
         match self.put(key, body, how) {
+            // Its own object, and the bucket answered for it.
             Upload::Answered => self.end(generation, id, true),
-            Upload::OnItsWay | Upload::Lost => self.dies(),
-            Upload::Refused => self.release_as_it_was(generation, &before),
+            Upload::Lost => self.dies(),
+            // Not known to be there: the release says nothing of it.
+            Upload::OnItsWay | Upload::Refused => self.release_as_it_was(generation, &before),
         }
     }
 

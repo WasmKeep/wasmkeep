@@ -158,7 +158,8 @@ impl UploadTarget {
         }
         if self.holds(&key, held).await? {
             tracing::info!(object = %location, "a segment of the tail was in the bucket already, sealed otherwise");
-            return self.acknowledged(None);
+            let still = self.lease.acknowledge(None);
+            return still.map_err(|_| ReplicaError::Late);
         }
         sent
     }
@@ -285,12 +286,17 @@ impl UploadTarget {
         }
         let location = StorePath::from(format!("{}{}", self.prefix, object.key()));
         let sent = self.create(&location, &object)?;
+        self.lease.sending();
         let reason = match timeout_at(until, sent).await {
             // A snapshot at the head: a check, never an advance.
             Ok(Ok(_)) => return self.acknowledged(None),
             Ok(Err(object_store::Error::AlreadyExists { .. })) => {
                 match self.other(&location, until).await {
-                    Ok(()) => return Err(ReplicaError::Exists),
+                    Ok(()) => {
+                        // Nothing lands on a key that is taken.
+                        self.lease.answered();
+                        return Err(ReplicaError::Exists);
+                    }
                     Err(why) => why,
                 }
             }
@@ -379,6 +385,7 @@ impl UploadTarget {
         // sent again after a pause that grows, until the deadline.
         let mut stalled = 0;
         let mut pause = self.upload_idle / 10;
+        let mut counted = false;
         loop {
             let until = if stalled + 1 >= UPLOAD_ATTEMPTS {
                 deadline
@@ -386,6 +393,9 @@ impl UploadTarget {
                 deadline.min(Instant::now() + first.saturating_mul(1 << stalled))
             };
             let sent = self.create(&location, object)?;
+            if !std::mem::replace(&mut counted, true) {
+                self.lease.sending();
+            }
             match timeout_at(until, sent).await {
                 Ok(Ok(_)) => return self.acknowledged(advance),
                 Ok(Err(object_store::Error::AlreadyExists { .. })) => {
@@ -399,11 +409,17 @@ impl UploadTarget {
                         // nothing.
                         ReadBack::Other if self.sealing.looks_first() => {
                             return Err(match self.other(&location, deadline).await {
-                                Ok(()) => ReplicaError::Exists,
+                                Ok(()) => {
+                                    self.lease.answered();
+                                    ReplicaError::Exists
+                                }
                                 Err(why) => ReplicaError::Bucket(format!("{location}: {why}")),
                             });
                         }
-                        ReadBack::Other => return Err(ReplicaError::Exists),
+                        ReadBack::Other => {
+                            self.lease.answered();
+                            return Err(ReplicaError::Exists);
+                        }
                         ReadBack::Refused(e) => return Err(e),
                         ReadBack::Missing => {
                             last = "refused as existing, yet not there".into();
@@ -437,7 +453,13 @@ impl UploadTarget {
                         }
                     }
                 }
-                Ok(Err(e)) if definite(&e) => return Err(ReplicaError::Bucket(e.to_string())),
+                Ok(Err(e)) if definite(&e) => {
+                    // Refused, and no attempt before it may still land.
+                    if stalled == 0 && *resends == 0 {
+                        self.lease.answered();
+                    }
+                    return Err(ReplicaError::Bucket(e.to_string()));
+                }
                 // A failure a resend may get past (a reset connection, a
                 // 5xx once the client's own retries are spent): an attempt
                 // used, sent again after a pause; a resend that meets an
@@ -552,9 +574,10 @@ impl UploadTarget {
     /// cell (ADR 0035, section 2), so an ending hold freezes it or this is
     /// late.
     fn acknowledged(&self, advance: Option<Position>) -> Result<(), ReplicaError> {
-        self.lease
-            .acknowledge(advance)
-            .map_err(|_| ReplicaError::Late)
+        let acknowledged = self.lease.acknowledge(advance);
+        // After it, not before: between the two the hold has its own head.
+        self.lease.answered();
+        acknowledged.map_err(|_| ReplicaError::Late)
     }
 }
 

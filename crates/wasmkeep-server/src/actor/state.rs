@@ -1647,8 +1647,8 @@ impl ActorState {
     }
 
     /// Before the hold's first guest code: anchors what it restored, if that is not settled
-    /// (ADR 0068, section 3). After the first snapshot of an empty history, so that the
-    /// record names what the bucket has.
+    /// (ADR 0068, section 3), and says that the hold goes on to run the actor. After the
+    /// first snapshot of an empty history, so that the record names what the bucket has.
     ///
     /// # Errors
     /// Why nothing may run in this hold.
@@ -1656,9 +1656,11 @@ impl ActorState {
         let (Some(cluster), Some(slot)) = (self.cluster.clone(), self.replica().cloned()) else {
             return Ok(());
         };
-        let Some(lease) = slot.lock().await.unanchored() else {
+        let (lease, waits) = slot.lock().await.unanchored();
+        if !waits {
+            lease.activated();
             return Ok(());
-        };
+        }
         let anchored = cluster.anchor_hold(&self.address, &lease).await;
         let outcome = if anchored.is_ok() {
             "written"
@@ -1668,6 +1670,7 @@ impl ActorState {
         crate::metrics::anchored(&self.app_labels, outcome);
         match &anchored {
             Ok(()) => {
+                lease.activated();
                 tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), "wrote the actor's ownership record again before it runs: a hold before this one was lost, and an upload of it may still land");
             }
             Err(why) => {

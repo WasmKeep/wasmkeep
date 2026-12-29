@@ -3407,6 +3407,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 idle_since_ms: attempted.recorded.as_ref().and_then(|r| r.idle_since_ms),
                 first_record: false,
                 anchored: false,
+                by_record: Default::default(),
                 peers: crate::hold_cell::Peers {
                     witness: attempted.witness().copied(),
                     tail: attempted.tail().copied(),
@@ -3843,10 +3844,17 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// landed with its answer lost from a superseded one judges on that
     /// read, and sends none of its own (#724).
     pub async fn release_answer(&self, hold: &Hold) -> ReleaseAnswer {
+        self.release_answer_if(hold, || true).await
+    }
+
+    /// [`Self::release_answer`]. `stands` is asked right before the write: whether this
+    /// node's lease is still the one the hold was acquired in. If not, a hold that ran
+    /// nothing says nothing of the history ([`crate::hold_cell::HoldHead::took`]).
+    pub async fn release_answer_if(&self, hold: &Hold, stands: impl Fn() -> bool) -> ReleaseAnswer {
         // Before it is sent: a resolver's release is of a record no hold
         // was given for.
         self.note_own(&hold.key, hold.generation, false);
-        let answer = self.send_release(hold).await;
+        let answer = self.send_release(hold, stands).await;
         // The record names this process there no more, unless that is not
         // known (no answer, a record not readable).
         if answer.released != Released::Pending && answer.read_back != Some(ReadBack::Unreadable) {
@@ -3855,49 +3863,24 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         answer
     }
 
-    async fn send_release(&self, hold: &Hold) -> ReleaseAnswer {
-        // ADR 0035, section 1: a hold acquired in version 2 releases with
-        // what it froze (complete if verified, else what it inherited,
-        // stamp unchanged) and its carried idle origin.
-        let mut recorded = hold.head.recorded.then(|| {
-            Requirement::stored(Requirement::frozen(hold), false, hold.head.idle_since_ms)
-        });
-        // ADR 0046, rules 3, 5 and 7: the tail it keeps, in version 3 or
-        // not written at all.
-        let Ok(tail) = hold.head.peers.released_tail(hold.generation) else {
+    async fn send_release(&self, hold: &Hold, stands: impl Fn() -> bool) -> ReleaseAnswer {
+        let Some(body) = self.released_body(hold, Requirement::released(hold, stands())) else {
             return ReleaseAnswer::PENDING;
         };
-        if let Some(tail) = tail {
-            match recorded.as_mut() {
-                Some(r) if self.witness_format() => r.tail = Some(tail),
-                _ => return ReleaseAnswer::PENDING,
-            }
-        }
-        // Never a record no reader could decode (a permanent refusal of
-        // the actor), nor one that decodes to less: kept pending, nothing
-        // written.
-        let Ok(body) = checked(&OwnerRecord {
-            holder: None,
-            generation: hold.generation,
-            recorded,
-        }) else {
-            return ReleaseAnswer::PENDING;
-        };
-        match self
-            .bucket
-            .replace(&hold.key, body.clone(), &hold.version)
-            .await
-        {
+        match self.bucket.replace(&hold.key, body, &hold.version).await {
             Ok(version) => ReleaseAnswer::sent(Released::Released, Some(version)),
             Err(BucketError::Unavailable(_)) => ReleaseAnswer::PENDING,
             Err(BucketError::Conflict) => {
                 // The hold was writing its own record again, and that write
                 // landed with the hold not knowing: the record is exactly
                 // the attempt, under a version the hold never took. The
-                // release is sent again on that version. It writes what it
-                // would have: nothing was acknowledged on a witness since
-                // the attempt started.
+                // release is sent again on that version, with the stamp that
+                // is there now (ADR 0068, section 3). Nothing was
+                // acknowledged on a witness since the attempt started.
                 if let Some(version) = self.attempt_landed(hold).await {
+                    let Some(body) = self.released_body(hold, Requirement::frozen(hold)) else {
+                        return ReleaseAnswer::PENDING;
+                    };
                     return match self.bucket.replace(&hold.key, body, &version).await {
                         Ok(version) => ReleaseAnswer::sent(Released::Released, Some(version)),
                         Err(BucketError::Unavailable(_)) => ReleaseAnswer::PENDING,
@@ -3909,6 +3892,32 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 self.still_this_hold(&hold.key, hold.generation).await
             }
         }
+    }
+
+    /// The bytes of `hold`'s release that says `requirement` of the history, with the idle
+    /// origin that the hold carries (ADR 0035, section 1), and the tail it keeps (ADR 0046,
+    /// rules 3, 5 and 7), in version 3 or not at all. `None`: it cannot be written now, or
+    /// is a record that no reader could decode (a permanent refusal of the actor) or that
+    /// decodes to less.
+    fn released_body(&self, hold: &Hold, requirement: Option<Requirement>) -> Option<Vec<u8>> {
+        let tail = hold
+            .head
+            .released_tail(requirement.as_ref(), hold.generation)
+            .ok()?;
+        let stored = || Requirement::stored(requirement, false, hold.head.idle_since_ms);
+        let mut recorded = hold.head.recorded.then(stored);
+        if let Some(tail) = tail {
+            match recorded.as_mut() {
+                Some(r) if self.witness_format() => r.tail = Some(tail),
+                _ => return None,
+            }
+        }
+        checked(&OwnerRecord {
+            holder: None,
+            generation: hold.generation,
+            recorded,
+        })
+        .ok()
     }
 
     /// The record a hold at `generation` writes over its own for
@@ -4280,6 +4289,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                             idle_since_ms: r.recorded.as_ref().and_then(|x| x.idle_since_ms),
                             first_record: false,
                             anchored: false,
+                            by_record: Default::default(),
                             // ADR 0046: what its bytes carried is kept, as
                             // by any hold that says nothing (a tail, or its
                             // witness as a tail at this generation): a hold

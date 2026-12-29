@@ -57,6 +57,84 @@ fn a_verified_hold_freezes_a_complete_head_stamped_with_its_generation() {
     assert_eq!(Requirement::frozen(&hold(7, None, None)), None);
 }
 
+/// ADR 0068, section 4, in an app that goes by its records: a hold that ended before it ran
+/// the actor keeps the head, the stamp and the tail that it found, but for three that know
+/// more, and none of these with an object of its own that may still land, or once the lease
+/// it did that in is over.
+#[test]
+fn a_hold_that_told_nothing_says_only_what_it_proved() {
+    use crate::hold_cell::{ByRecord, Peers};
+    use crate::recorded_head::{NodeName, StoreId, Tail};
+    let found = |set_at| {
+        Some(Requirement {
+            head: at(4, 9),
+            set_at,
+            completeness: Completeness::Complete,
+        })
+    };
+    let ran_nothing = |acknowledged, set_at| {
+        let mut h = hold(7, Some(acknowledged), found(set_at));
+        h.head.by_record.since = Some(1);
+        h
+    };
+    let own = |h: &Hold| {
+        Some(Requirement {
+            head: h.head.acknowledged.unwrap(),
+            set_at: 7,
+            completeness: Completeness::Complete,
+        })
+    };
+    let tail = Tail {
+        node: NodeName::new("w").unwrap(),
+        store: StoreId([1; 16]),
+        generation: 5,
+    };
+    let left = |h: &Hold, stands| {
+        let says = Requirement::released(h, stands);
+        (says, h.head.released_tail(says.as_ref(), 7).unwrap())
+    };
+
+    // Whatever it verified, by an older stamp or by one that names another end.
+    for h in [ran_nothing(at(4, 9), 5), ran_nothing(at(5, 12), 6)] {
+        assert_eq!(left(&h, true), (h.head.inherited, None));
+        assert_eq!(Requirement::frozen(&h), h.head.inherited);
+    }
+
+    let wrote = ran_nothing(at(7, 10), 5);
+    let mut brought = ran_nothing(at(5, 12), 4);
+    brought.head.peers = Peers {
+        tail: Some(tail),
+        tail_resolved: true,
+        ..Peers::default()
+    };
+    let moves_on = ran_nothing(at(4, 9), 6);
+    for h in [wrote, brought.clone(), moves_on] {
+        assert_eq!(left(&h, true), (own(&h), None));
+        assert_eq!(Requirement::frozen(&h), own(&h));
+        let kept = (h.head.inherited, h.head.peers.tail);
+        assert_eq!(left(&h, false), kept, "its lease is over");
+        let mut sent = h.clone();
+        sent.head.by_record.unconfirmed = 1;
+        assert_eq!(left(&sent, true), kept, "one of its own may still land");
+        assert_eq!(Requirement::frozen(&sent), h.head.inherited);
+        // One that ran the actor, one whose record says so already, and an app that does
+        // not go by its records: always its own word.
+        sent.head.by_record.activated = true;
+        assert_eq!(left(&sent, false), (own(&h), None));
+        sent.head.by_record.activated = false;
+        sent.head.anchored = true;
+        assert_eq!(left(&sent, false), (own(&h), None));
+        sent.head.anchored = false;
+        sent.head.by_record = ByRecord::default();
+        assert_eq!(left(&sent, false), (own(&h), None));
+    }
+
+    // A tail that is not resolved stays, and the stamp of the hold just before with it.
+    let mut waits = ran_nothing(at(4, 9), 6);
+    waits.head.peers.tail = Some(tail);
+    assert_eq!(left(&waits, true), (found(6), Some(tail)));
+}
+
 /// The heart of case 2: a re-acquire while the release of H is still
 /// queued, in flight or pending, with the record still at H's
 /// generation, carries H.

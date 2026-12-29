@@ -89,14 +89,39 @@ impl Requirement {
     /// complete, established in its own generation (the head itself may
     /// be older). An unverified one proves only what it inherited,
     /// unchanged, stamp included; nothing if it inherited nothing.
+    ///
+    /// In an app that goes by its records, so does a verified one that ended before it told
+    /// anything ([`HoldHead::took`](crate::hold_cell::HoldHead::took)). But one whose second
+    /// write of its record was sent counts as landed while it is not known: the stamp may be
+    /// in the bucket, and is never taken back.
     pub fn frozen(hold: &Hold) -> Option<Self> {
-        match hold.head.acknowledged {
-            Some(head) => Some(Self {
-                head,
-                set_at: hold.generation,
+        let sent = hold.head.peers.rewrite.is_some_and(|attempt| attempt.sent);
+        Self::left(hold, sent, true)
+    }
+
+    /// What the release of an ended hold writes, if no second write of its record landed
+    /// unseen: [`Self::frozen`] without that doubt. The release is conditional on the version
+    /// that the hold knows, so a write that did land is found by it.
+    ///
+    /// `stands`: see [`HoldHead::took`](crate::hold_cell::HoldHead::took).
+    pub fn released(hold: &Hold, stands: bool) -> Option<Self> {
+        Self::left(hold, false, stands)
+    }
+
+    fn left(hold: &Hold, stamped: bool, stands: bool) -> Option<Self> {
+        let (own, head) = (hold.generation, &hold.head);
+        match (head.acknowledged, head.inherited) {
+            (Some(at), _) if stamped || head.took(at, own, stands) => Some(Self {
+                head: at,
+                set_at: own,
                 completeness: Completeness::Complete,
             }),
-            None => hold.head.inherited,
+            // An idle pass, whose own listing still ends there.
+            (None, Some(found)) if head.by_record.passes_on && stands => Some(Self {
+                set_at: own,
+                ..found
+            }),
+            (_, found) => found,
         }
     }
 }

@@ -1187,7 +1187,9 @@ impl ActorState {
             armed = Some(generation);
         }
         // Unverified: it releases with the requirement it inherited, and
-        // with the idle origin its acquisition carried.
+        // with the idle origin its acquisition carried. In an app that goes
+        // by its records the stamp moves on to this hold, if its listing
+        // ends where the hold before it left the history (ADR 0068).
         let returned = hold.release().await;
         let key = cluster.owner_key(&self.address);
         // Superseded in the pass: a try cut off at its bound may have
@@ -1274,6 +1276,10 @@ async fn compact_under(
             Compacted::Retry(why) => failed_under(cluster, hold, &waiting, why),
             refused => (refused, None),
         };
+    }
+    // What its release may say of the history (ADR 0068). Not known: it keeps the stamp.
+    if cluster.history_by_record().await == Ok(true) {
+        hold.view().goes_by_record();
     }
     let deadline = std::time::Instant::now() + PASS_DEADLINE;
     let limits = cluster.idle_passes.limits();
