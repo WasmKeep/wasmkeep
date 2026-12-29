@@ -188,6 +188,24 @@ class Versions(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('no [workspace.package] version', result.stderr)
 
+    def roadmap(self, now, planned):
+        rows = ''.join(f'| **{version}** | A theme | Work |\n' for version in planned)
+        (self.root / 'ROADMAP.md').write_text(
+            f'# Roadmap\n\n**[0.1.0](old.md)**\n\n## Now\n\n**[{now}](a.md)** does it. Before it, **[1.1.0](b.md)**.\n\n'
+            f'## Next\n\n| Release | Theme | Work |\n| --- | --- | --- |\n{rows}\n## Later\n\n| **1.1** | no plan |\n')
+
+    def test_a_roadmap_of_this_release_or_of_the_next_passes(self):
+        for now, planned in (('1.2.0', ['1.3', '1.10']), ('1.3.0', ['1.4'])):
+            self.roadmap(now, planned)
+            result = self.check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_roadmap_that_lags_behind_fails(self):
+        self.roadmap('1.1.0', ['1.3'])
+        self.fails('ROADMAP.md: Now begins with 1.1, this is 1.2.3')
+        self.roadmap('1.2.0', ['1.2', '1.3'])
+        self.fails('ROADMAP.md: Next still plans 1.2, this is 1.2.3')
+
 
 if __name__ == '__main__':
     unittest.main()
