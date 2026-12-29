@@ -1,0 +1,145 @@
+# 0068. Which history is an actor's
+
+- Status: proposed, 2026-12-29. **Nothing is built.** There is a model of it, `sim/tests/support/settled.rs` (run by
+  `sim/tests/madsim_gated.rs`), and two of its premises are pinned on nodes (`tests/cluster/witness_stamp.rs`). The code
+  comes in 0.28 at the earliest, in the [order below](#the-order-of-the-code).
+- Follows: [ADR 0007](0007-replication-protocol.md), [ADR 0012](0012-bucket-garbage-collection.md),
+  [ADR 0035](0035-a-recorded-head-on-hand-over.md) (the recorded head), [ADR 0043](0043-rolling-upgrades.md) (floors and
+  gates), [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md) (witnesses, `accept-loss`),
+  [ADR 0067](0067-answers-held-until-their-write-is-durable.md) (its G7 and G8)
+- Would amend, if accepted: ADR 0035 (every app has the recorded head; what a stamp means; what leaves an object out),
+  ADR 0046 (`accept-loss` keeps the bucket's head) and ADR 0007 (what a restore reads).
+
+## Context
+
+A node that dies with an upload under way leaves an object that can land later. Nothing bounds how much later: the
+client gives the request up, a proxy may still deliver it. Four faults come from that one fact.
+
+1. **A read is taken back.** Two holds in a row die with an upload under way, the second built without the first. The
+   first lands, a third hold restores it and answers a read. The second lands: it is of a later hold, so the next restore
+   takes it. No acknowledged write is lost, but somebody was told. Shown on nodes.
+2. **An actor that no node opens.** In an app whose records carry the head, the third hold records what it restored
+   with its own stamp. After the second upload lands, every node refuses: the recorded head is not visible. Shown on nodes.
+3. **A late reset hides a first snapshot.** The planner takes any segment before every snapshot.
+4. **Tools read another branch.** Backup, export, `actor restore --txid`, history and feed plan from the listing alone,
+   and the witness tail's resolution takes the listing's head as the position to reach.
+
+A row written by the hold above what it restored (tried first) repairs the first only, costs an upload on most wakes, and
+breaks in six other orders. Leaving the late object out after a failed proof (tried second) repairs the second only.
+
+## Decision
+
+**1. One decision, in `wasmkeep-cluster`, for everybody.** Given the listing and the ownership record as read (or
+none), it answers which objects count, where the history ends, and how far that is proven.
+
+- *Which objects count.* The record says "head `H`, stamp `S`": hold `S` took `H` as the actor's history. An object of a
+  hold below `S` that is not on the chain to `H` is on a branch nobody built on, and is left out before anything is
+  planned, counted as left out. If the chain to `H` is not all listed, nothing is left out, and the proof of ADR 0035
+  decides as today.
+- *Where it ends.* The planner is not changed: the segment under a snapshot is kept, as ADR 0012 says.
+- *How far it is proven.* See 2 for a hold and 5 for a reader. There is no third test, and no clock in either.
+
+**2. Settled, for a hold `h` that has just acquired:** the end was written by hold `h - 1`, or the record's stamp is
+`h - 1` and names this end. An actor that never had a record is settled when its history is empty. Nothing else is.
+
+**3. Otherwise the hold anchors.** It writes its record once more, "head `E`, stamp `h`", before the component is
+instantiated, start functions included. It is the conditional write that names a witness today, and the stored form is
+ADR 0035's. Nothing is added to the history. The anchor is the one "no witness" rewrite of a tenure.
+
+- If it fails before any guest code ran, the event is **not run**, and the actor is released. This is the only "not
+  run" of a failed answer; once guest code ran in the hold, a failed answer is "unknown" (ADR 0067, G7).
+- **A landed anchor is never taken back.** A release that finds its own attempt landed writes that stamp, not the one
+  it inherited; a hold whose write was confirmed checks its cell and its lease again before it activates.
+
+**4. Who else writes the stamp.**
+
+- *A release* after the hold activated stamps its own generation on the head it verified. One before that keeps the
+  head and stamp it found.
+- *The idle pass* keeps what it finds. It writes its own generation only if the stamp is of the hold just before it
+  and still names the end by the pass's own listing, and never on a record whose tail is not resolved.
+- *`accept-loss`* gives up what the witness alone had. The head and stamp stay as the bucket proved them.
+
+**5. A reader is certified by the record, or provisional.** It reads the record, lists, and reads the record again.
+Certified: the record did not change, and its stamp names the end, or the end was written by the record's own
+generation. Everything else is provisional, also with no record or one that cannot be read, and is shown as such.
+
+- Whatever keeps or writes back refuses a provisional history: backup's normal restore (a run marks each actor), `actor
+  restore`, undo. Looking is allowed: export, sql, history, inspect, feed and verify print the standing.
+- `actor restore --txid` names its source by its chain's end and checksum, not by a transaction number. The serving
+  hold checks that the source is on its own chain before it replaces anything.
+
+**6. One gate.** The planner's filter, the anchor, the stamps of 4 and the reader's test turn on together, per app:
+its upgrade floor is at this release **and** every live node of it has said that it can, as for witnesses. Until then
+all of it is the released behaviour.
+
+**7. Every app has the recorded head.** A new app is born with it. A restored app gets it before its state is
+exposed, and a run says in its format that it needs it, so an older `backup restore` refuses the run. An older app is
+switched while it runs: the floor is raised and confirmed, the setting is published, every live node drains the holds
+it took without it and says so, and the gate opens once each has said so or is fenced.
+
+A tool of 0.26 or older that reads a live bucket checks nothing there: it plans from the listing alone and can show or
+copy a branch that the app left out. The upgrade page says so; tools are upgraded with the nodes.
+
+## What it does not promise
+
+- **Only what came from the bucket, or was acknowledged as durable, is never taken back.** An event that made no
+  durable write is answered while its segment is on its way, in a strict class too (pinned on nodes). What it said can
+  be gone at the next restore, as ever.
+- An object that lands after its actor was removed and created again is under the rules of ADR 0054, as before.
+- Two readers are consistent with each other only when both are certified.
+
+## What it costs
+
+A hand-over after a clean release, with idle passes between or without: nothing. After a hold that died having uploaded
+something of its own: nothing. After a hold that died or gave up without one: one conditional write of the record, at
+the next wake, once. While the bucket refuses history objects only, readers are still served.
+
+## The order of the code
+
+Each step is one commit with its test. The model's `decide`, `is_settled` and `certified` are taken over as they are.
+
+| | Step | Its test | Must not break |
+| --- | --- | --- | --- |
+| 1 | The decision as a pure function; the model calls it | Unit tests; `madsim_gated` at 20,000 seeds | `plan_restore` and `prove` unchanged |
+| 2 | The capability and the gate's row | A node below the floor, and one that passed its checks before the floor was written, keep the gate shut | The witness gate; the mixed-version test |
+| 3 | Restore, tail resolution and the encrypted restore ask the decision | Fault 2 on nodes; an empty tail behind a late upload | The count of left-out objects; a lagging listing still ends in `503`; the two simulations of a collected segment under a snapshot |
+| 4 | The anchor, and that it is never taken back | Fault 1 on nodes; a refused anchor is "not run" and the next node opens; a lost answer to a landed anchor | A record's bytes are never written twice in a tenure; naming a witness; the golden traces (a clean hand-over writes no more) |
+| 5 | Release and idle pass | A wake after an idle pass writes no record more; a pass after an unverified release keeps the stamp | Idle collection's guards |
+| 6 | `accept-loss` keeps head and stamp | Both killed, then a late upload of the hold in between | A record converted from version 1 still says "unknown" |
+| 7 | Readers and backup | A backup beside a hold that has listed and not anchored says "provisional"; a provisional run is refused by restore | Read-only credentials without `owners/` can still look |
+| 8 | `actor restore --txid` binds its source | A source staged from the branch left out is refused by the node | `--if-head`; restores from an archive |
+| 9 | Born with it, restored with it, switched while running | The switch under writes on three nodes, one killed mid-way; its model first | A version 1 writer is still refused over a version 2 record |
+| 10 | The docs: what saved means, hand-over, upgrade, backup | The docs build | |
+
+ADR 0067's gate, when it is built, opens to what was restored if 2 says settled, and waits for the anchor otherwise.
+
+## The model
+
+Five servers run the same steps: the released one, the row in the history, the late object left out after a failed
+proof, an earlier draft of this record, and this one. Each written order is found in the server it was found in, and not
+here. The earlier draft is kept because four orders break it: half an hour of silence taken as a proof, `accept-loss`
+after a witness that held nothing, a backup beside a hold that has listed and not yet anchored, and a restore to a point
+staged in that window. A landed anchor that is taken back is found with that fault put into this design.
+
+On 20,000 drawn runs (holds that die with uploads under way or stop between their listing and their anchor, landings at
+any time, idle passes, tools, `accept-loss`, a bucket that refuses writes) nothing told was taken back, the actor always
+opened, and no tool kept another branch: 88,132 anchors for 459,541 answers, with one hold in four dying.
+
+Not in it: a real witness (only the position its resolution takes), batched uploads, encrypted apps, two nodes at once,
+and the switch of 7, which gets its own model before step 9.
+
+## Alternatives
+
+- **A row in the history.** The bucket would explain itself to a reader without the record. It costs an upload where
+  this costs a record write, makes work for the idle pass, and still needs the record's rule for fault 2.
+- **Waiting out late uploads.** There is no bound to wait for.
+- **A planner that ends at a snapshot above a segment.** Not needed once a late reset is left out by its chain, and it
+  would change what collection may delete.
+- **Documenting it.** Enough for a read; not for backup and `actor restore --txid`, which can make the other branch the
+  live one, nor for ADR 0067.
+
+## Open
+
+- The switch of 7 has no model yet, and no test of a node that restarts in the middle of it.
+- How `backup --history all` records the selected ancestry beside the objects it keeps.
+- Whether an encrypted app's own look and this decision become one pass over the listing.

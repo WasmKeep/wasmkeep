@@ -263,3 +263,4 @@
 - [0065 SQLite work per app](adr/0065-sqlite-work-per-app.md)
 - [0066 What two SDK releases share](adr/0066-what-two-sdk-releases-share.md)
 - [0067 Answers held until their write is durable](adr/0067-answers-held-until-their-write-is-durable.md)
+- [0068 Which history is an actor's](adr/0068-which-history-is-an-actors.md)
