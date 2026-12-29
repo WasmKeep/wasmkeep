@@ -425,7 +425,41 @@ impl SecretStore {
     /// successor's write) or was written above `current` (by a command that
     /// may still be running) less than `retention` ago. Returns how many
     /// were deleted.
-    pub async fn delete_old(
+    ///
+    /// Ages are told by the bucket's clock ([`Self::bucket_now`]), never by
+    /// the caller's: one that runs ahead would delete what a command beside
+    /// it has just written and not yet made current.
+    pub async fn delete_old(&self, retention: Duration) -> Result<usize, SecretStoreError> {
+        let now_ms = self.bucket_now().await?;
+        self.delete_old_at(now_ms, retention).await
+    }
+
+    /// A lower bound of the bucket's clock now, in ms: the stamp of a probe
+    /// object this writes (outside every app, removed after). A stamp is
+    /// never later than its write, so nothing reads as older than it is.
+    ///
+    /// # Errors
+    /// The bucket did not take the probe, or did not show it.
+    pub async fn bucket_now(&self) -> Result<u64, SecretStoreError> {
+        let slash = if self.prefix.is_empty() { "" } else { "/" };
+        let probe = StorePath::from(format!(
+            "{}{slash}probe/clock/{}",
+            self.prefix,
+            wasmkeep_cluster::control::new_request_id()
+        ));
+        self.store
+            .put(&probe, PutPayload::from_static(b"wasmkeep clock probe\n"))
+            .await
+            .map_err(bucket)?;
+        let read = self.store.head(&probe).await;
+        // Best effort: a probe left behind is outside every app.
+        let _ = self.store.delete(&probe).await;
+        let stamp = read.map_err(bucket)?.last_modified.timestamp_millis();
+        Ok(u64::try_from(stamp).unwrap_or(0))
+    }
+
+    /// [`Self::delete_old`] at `now_ms` of the bucket's clock.
+    async fn delete_old_at(
         &self,
         now_ms: u64,
         retention: Duration,
@@ -479,6 +513,9 @@ impl SecretStore {
     /// Everything else of another key's, and every object that cannot be
     /// parsed or is too large to be one, is left and counted. Without
     /// `current`, nothing is deleted.
+    ///
+    /// `now_ms` is the bucket's clock ([`Self::bucket_now`]), not the
+    /// caller's: the objects' ages are held against it.
     pub async fn retire_other_keys(
         &self,
         key: &SecretsKey,
