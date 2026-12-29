@@ -40,6 +40,7 @@ struct Log {
     slow_put: Option<String>,
     /// Every PUT under this prefix waits to be let go.
     hold: Option<String>,
+    matching: Option<fn(&[u8]) -> bool>,
     /// The same, but each has landed: its answer waits.
     hold_answers: Option<String>,
     hold_suffix: Option<String>,
@@ -258,7 +259,25 @@ impl S3 {
     pub fn hold_puts(&self, prefix: Option<&str>) {
         let mut log = self.log.lock().unwrap();
         log.hold = prefix.map(str::to_owned);
+        log.matching = None;
         log.held = 0;
+    }
+
+    /// Only hold PUTs whose bodies match, leaving earlier steps of a command alone.
+    pub fn hold_matching(&self, prefix: &str, matches: fn(&[u8]) -> bool) {
+        let mut log = self.log.lock().unwrap();
+        log.hold = Some(prefix.into());
+        log.matching = Some(matches);
+        log.held = 0;
+    }
+
+    /// Let current and future PUTs through in one step.
+    pub fn release_puts(&self) {
+        let mut log = self.log.lock().unwrap();
+        log.hold = None;
+        log.matching = None;
+        log.held = 0;
+        log.let_go += 1;
     }
 
     /// How many PUTs wait.
@@ -370,7 +389,8 @@ impl S3 {
         if stalled {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
-        let failing = failing || method == "PUT" && self.refused_after_a_wait(key.as_deref()).await;
+        let failing =
+            failing || method == "PUT" && self.refused_after_a_wait(key.as_deref(), &body).await;
         if most == Some(false) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -423,14 +443,14 @@ impl S3 {
     }
 
     /// Waits while a PUT of `key` is held. Whether it is refused then.
-    async fn refused_after_a_wait(&self, key: Option<&str>) -> bool {
+    async fn refused_after_a_wait(&self, key: Option<&str>, body: &[u8]) -> bool {
         let names = |log: &Log| {
             let hold = log.hold.as_ref().zip(key);
             hold.is_some_and(|(prefix, key)| key.starts_with(prefix))
         };
         let turn = {
             let mut log = self.log.lock().unwrap();
-            if !names(&log) {
+            if !names(&log) || log.matching.is_some_and(|matches| !matches(body)) {
                 return false;
             }
             log.held += 1;

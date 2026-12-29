@@ -13,6 +13,7 @@ mod guests;
 #[path = "support/skips.rs"]
 mod skips;
 struct Server {
+    service: ActorService,
     addr: SocketAddr,
     stop: oneshot::Sender<()>,
     join: tokio::task::JoinHandle<()>,
@@ -21,6 +22,7 @@ impl Server {
     async fn stop(self) {
         self.stop.send(()).unwrap();
         self.join.await.unwrap();
+        self.service.hold_alarms_for_tests(false);
     }
 }
 async fn start(data: &std::path::Path, guest: &[u8]) -> Server {
@@ -74,6 +76,7 @@ async fn start_configured(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel();
+    let control = service.clone();
     let join = tokio::spawn(async move {
         wasmkeep_server::serve(listener, service, async {
             let _ = stopped.await;
@@ -81,7 +84,12 @@ async fn start_configured(
         .await
         .unwrap();
     });
-    Server { addr, stop, join }
+    Server {
+        service: control,
+        addr,
+        stop,
+        join,
+    }
 }
 async fn request(addr: SocketAddr, path: &str) -> (u16, String) {
     tokio::time::timeout(Duration::from_secs(10),async {
@@ -514,15 +522,35 @@ fn directory() -> Vec<u8> {
 fn db(data: &std::path::Path, actor: &str) -> std::path::PathBuf {
     data.join(format!("state/default/default/actors/{actor}.db"))
 }
-/// How many batches a stopped node has sealed and not had confirmed, and how many
-/// series wait to be sealed.
+/// Count both tables at the same SQLite snapshot, without waking the leaf.
 fn unsent(data: &std::path::Path, leaf: &str) -> (i64, i64) {
-    let open = rusqlite::Connection::open(db(data, leaf)).unwrap();
-    let count = |table: &str| {
-        let sql = format!("SELECT count(*) FROM wasmkeep_aggregate_{table}");
-        open.query_row(&sql, [], |r| r.get(0)).unwrap()
-    };
-    (count("outbox"), count("pending"))
+    let open = rusqlite::Connection::open_with_flags(
+        db(data, leaf),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    open.query_row(
+        "SELECT (SELECT count(*) FROM wasmkeep_aggregate_outbox),
+                (SELECT count(*) FROM wasmkeep_aggregate_pending)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+async fn wait_leaf(data: &std::path::Path, ready: impl Fn((i64, i64)) -> bool) {
+    let started = tokio::time::Instant::now();
+    loop {
+        let counts = unsent(data, "leaf/tree.0");
+        if ready(counts) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "leaf stuck at (sealed, pending) = {counts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 /// The root's gaps: batches that it saw were missing.
 async fn gaps(addr: SocketAddr) -> String {
@@ -563,12 +591,15 @@ async fn typescript_leaf_stopped_in_a_flush_is_ended_by_the_released_node() {
     shape(server.addr, 3).await;
     assert_eq!(command(server.addr, "add/tree/100/3").await, "ok");
     until(server.addr, "read/tree", "100,100,0,0").await;
+    wait_leaf(data.path(), |counts| counts == (0, 0)).await;
     server.stop().await;
     // The root held: the sum class runs the directory's code, which refuses.
     let held: [&[u8]; 4] = [&leaf, &directory, &directory, &driver];
     let server = start_classes(data.path(), held, 16 << 20).await;
     assert_eq!(command(server.addr, "spread/tree/1000/8").await, "ok");
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // The unreachable root cannot confirm a batch. The outbox fills
+    // before all 1,000 series can be sealed.
+    wait_leaf(data.path(), |(sealed, pending)| sealed > 0 && pending > 0).await;
     server.stop().await;
     let (sealed, pending) = unsent(data.path(), "leaf/tree.0");
     assert!(
@@ -611,7 +642,7 @@ async fn typescript_root_skips_what_the_released_node_sends_again() {
     let server = start_classes(data.path(), held, 16 << 20).await;
     // Two batches, so that nothing is left to seal under a new number.
     assert_eq!(command(server.addr, "spread/tree/250/8").await, "ok");
-    tokio::time::sleep(Duration::from_secs(7)).await;
+    wait_leaf(data.path(), |(sealed, pending)| sealed >= 2 && pending == 0).await;
     server.stop().await;
     let (sealed, pending) = unsent(data.path(), "leaf/tree.0");
     assert!(
@@ -642,7 +673,7 @@ async fn typescript_root_skips_what_the_released_node_sends_again() {
     assert!(field(2) >= 2, "sent again and skipped: {stats}");
     assert_eq!(field(3), 0, "no gaps: {stats}");
     // A flush of the root, then one of the leaf, which hears that all is durable.
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    wait_leaf(data.path(), |counts| counts == (0, 0)).await;
     server.stop().await;
     assert_eq!(unsent(data.path(), "leaf/tree.0").0, 0);
 }
@@ -691,8 +722,7 @@ async fn the_released_node_is_told_by_configuration() {
 }
 
 /// A tree in TypeScript whose root took a batch and was stopped before its next flush, 2 s
-/// later, which confirms it: where, and how many batches it took and confirmed. On a slow
-/// machine that flush can come first.
+/// later, which confirms it: where, and how many batches it took and confirmed.
 async fn root_stopped_after_a_batch(
     [leaf, sum, directory, driver]: [&[u8]; 4],
 ) -> (tempfile::TempDir, i64, i64) {
@@ -706,8 +736,11 @@ async fn root_stopped_after_a_batch(
     let blind: [&[u8]; 4] = [leaf, sum, leaf, driver];
     let server = start_classes(data.path(), blind, 16 << 20).await;
     assert_eq!(command(server.addr, "setup/tree/8").await, "ok");
+    // The leaf and driver must still fire, but the root must not confirm
+    // the incoming batch before the server stops.
+    server.service.hold_class_alarms_for_tests("sum");
     assert_eq!(command(server.addr, "add/tree/10/1").await, "ok");
-    // Its next flush is 2 s after it took the batch.
+    // Its next flush would confirm the batch.
     until(server.addr, "read/tree", "10,10,0,0").await;
     let stats = command(server.addr, "stats/tree").await;
     assert_eq!(stats.split(',').next(), Some("3"), "not grown: {stats}");
@@ -731,17 +764,10 @@ async fn typescript_root_stopped_before_it_confirms_is_taken_over_by_the_release
     let node = released_node();
     let driver = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
     let classes: [&[u8]; 4] = [&leaf, &sum, &directory, &driver];
-    let mut made = root_stopped_after_a_batch(classes).await;
-    for _ in 0..4 {
-        if made.1 > made.2 {
-            break;
-        }
-        made = root_stopped_after_a_batch(classes).await;
-    }
-    let (data, have, durable) = made;
+    let (data, have, durable) = root_stopped_after_a_batch(classes).await;
     assert!(
         have > durable,
-        "stopped too late each time: {have} taken, {durable} confirmed"
+        "stopped too late: {have} taken, {durable} confirmed"
     );
     assert!(unsent(data.path(), "leaf/tree.0").0 > 0);
 
@@ -750,7 +776,7 @@ async fn typescript_root_stopped_before_it_confirms_is_taken_over_by_the_release
     assert_eq!(command(server.addr, "add/tree/80/8").await, "ok");
     until(server.addr, "read/tree", "90,90,0,0").await;
     assert_eq!(gaps(server.addr).await, "0");
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    wait_leaf(data.path(), |counts| counts == (0, 0)).await;
     server.stop().await;
     assert_eq!(unsent(data.path(), "leaf/tree.0"), (0, 0));
 }

@@ -2,12 +2,22 @@
 
 use super::*;
 
+/// The reply can precede the event's last index and replication work.
+async fn event_ended(node: &Node, name: &str) {
+    eventually("the event ended", async || {
+        !node.service.busy_for_tests("t", name)
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_alarm_set_before_a_startup_error_is_indexed_and_fires_elsewhere() {
     // on-init sets an alarm, then recording that it ran fails. The alarm
     // reaches the bucket either way; it must also be in the alarm index,
     // or no node finds it once a is gone (ADR 0009).
     let p = pair(Duration::from_secs(30), Duration::from_secs(30)).await;
+    // Only the successor may deliver, even if the cut comes late.
+    p.a.service.hold_alarms_for_tests(true);
     wasmkeep_storage::faults::fail_next("set_meta:init_version");
     let r = send(p.a.addr, "GET", "/actor/t/alarm-on-init-1/fired", "").await;
     assert_eq!(
@@ -15,7 +25,7 @@ async fn an_alarm_set_before_a_startup_error_is_indexed_and_fires_elsewhere() {
         "the injected fault fails the event: {}",
         r.body
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    event_ended(&p.a, "alarm-on-init-1").await;
     p.flaky.down.store(true, Ordering::SeqCst);
 
     // As in orphaned_alarm_fires: due in 1.5 s, overdue once a's lease ran
@@ -29,6 +39,7 @@ async fn an_alarm_set_before_a_startup_error_is_indexed_and_fires_elsewhere() {
         (200, "1"),
         "the alarm set by on-init never fired on b"
     );
+    p.a.service.hold_alarms_for_tests(false);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -47,14 +58,18 @@ async fn an_alarm_from_single_node_data_is_indexed_before_its_first_upload() {
         test_actor_wasm(),
         Duration::from_secs(30),
         "",
-        |config| config.cluster = None,
+        |config| {
+            config.cluster = None;
+            // Preserve the pending alarm for the node that joins the cluster.
+            config.no_alarms = true;
+        },
     )
     .await;
     let set = std::time::Instant::now();
     let r = send(alone.addr, "POST", "/actor/t/joined/alarm?in=6000", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     drop(alone);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    after_stopped(da.path()).await;
     joined_before_0_19(da.path());
 
     // a joins with that data; b shares the bucket. a fires no alarm
@@ -192,9 +207,11 @@ async fn a_node_without_alarms_does_not_sweep_but_a_normal_node_does() {
     .await;
     settle().await;
 
+    // Only the successor may deliver, even if the cut comes late.
+    a.service.hold_alarms_for_tests(true);
     let r = send(a.addr, "POST", "/actor/t/Room%201/alarm?in=1500", "").await;
     assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    event_ended(&a, "Room 1").await;
     down.store(true, Ordering::SeqCst);
 
     // Overdue by about 2.7 s; give several sweep periods.
@@ -214,6 +231,7 @@ async fn a_node_without_alarms_does_not_sweep_but_a_normal_node_does() {
         (200, "1"),
         "the normal node fired it"
     );
+    a.service.hold_alarms_for_tests(false);
 }
 
 /// A draining node offers its alarms to a peer. A peer started with alarms
@@ -477,8 +495,9 @@ async fn a_failing_alarm_is_retried_by_its_owner_not_taken_over() {
     settle().await;
 
     send(a.addr, "POST", "/actor/t/x/fail-next?n=2", "").await;
-    let started = tokio::time::Instant::now();
     let original_due = epoch_ms() + 200;
+    a.service
+        .hold_alarms_after_for_tests(u64::try_from(original_due).unwrap());
     send(
         a.addr,
         "POST",
@@ -489,26 +508,44 @@ async fn a_failing_alarm_is_retried_by_its_owner_not_taken_over() {
     // After the first failure the index lists the retry only: the entry
     // for the original time was replaced, not left behind. Publication
     // precedes retirement, so wait out their valid two-entry interval.
-    let listed = alarm_index(&store, |keys| {
-        keys.len() == 1 && entry_due(&keys[0]) > original_due
+    let mut listed = Vec::new();
+    eventually("only the retry is indexed", async || {
+        listed = alarm_index(&store, |_| true).await;
+        listed.len() == 1 && entry_due(&listed[0]) > original_due
     })
     .await;
     assert_eq!(listed.len(), 1, "one entry, the retry: {listed:?}");
     assert!(entry_due(&listed[0]) > original_due, "{listed:?}");
-    // Attempts at ~0.2 s and ~1.2 s fail; the next is due at ~3.2 s. At
-    // 2.4 s the original time is 2.2 s overdue (past ttl + grace), so a
-    // sweep keyed on it would already have run a third attempt.
-    // Waiting for the index must not move this checkpoint past a retry.
-    tokio::time::sleep_until(started + Duration::from_millis(2_400)).await;
-    let r = send(a.addr, "GET", "/actor/t/x/attempts", "").await;
-    assert_eq!(r.body.trim(), "2", "the backoff held");
-    tokio::time::sleep(Duration::from_millis(3_600)).await;
+    a.service.hold_alarms_for_tests(false);
+    // Read the guest's recorded times after delivery. A poll at 2.4 s
+    // could see either one attempt or all three on a busy machine.
+    wait_unindexed(&store, "x", Duration::from_secs(30)).await;
     let r = send(a.addr, "GET", "/actor/t/x/attempts", "").await;
     assert_eq!(r.node.as_deref(), Some("a"), "the actor stayed on a");
     assert_eq!(
         (r.status, r.body.trim()),
         (200, "3"),
         "two failures, one success"
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        da.path().join(test_dir("t")).join("x.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut query = db
+        .prepare("SELECT at FROM attempts ORDER BY rowid")
+        .unwrap();
+    let times: Vec<i64> = query
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let [first, second, third] = times[..] else {
+        panic!("{times:?}")
+    };
+    assert!(
+        second >= first + 1_000 && third >= second + 2_000,
+        "the backoff held: {times:?}"
     );
     assert!(alarm_index(&store, <[String]>::is_empty).await.is_empty());
 }
@@ -752,6 +789,8 @@ async fn er04_a_leftover_entry_cannot_bring_back_an_actor_its_alarm_deleted() {
     let b = node_with("b", db.path(), &shared, idle, "t", test_actor_wasm()).await;
     settle().await;
 
+    // Only the successor may deliver, even if the cut comes late.
+    a.service.hold_alarms_for_tests(true);
     let name = "alarm-on-init-d";
     let r = send(
         a.addr,
@@ -772,7 +811,11 @@ async fn er04_a_leftover_entry_cannot_bring_back_an_actor_its_alarm_deleted() {
     };
     // Let the event's upload land, then cut a off: b takes the actor over
     // through the index.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    event_ended(&a, name).await;
+    assert_eq!(
+        index_entries_for(&shared, name).await.as_slice(),
+        std::slice::from_ref(&indexed)
+    );
     down.store(true, Ordering::SeqCst);
 
     // The leftover: a tagged entry of a's generation, a second before the
@@ -810,6 +853,7 @@ async fn er04_a_leftover_entry_cannot_bring_back_an_actor_its_alarm_deleted() {
         (200, "0"),
         "the deleted actor was brought back by its leftover entry"
     );
+    a.service.hold_alarms_for_tests(false);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -838,12 +882,12 @@ async fn er04_an_alarm_the_index_could_not_record_is_not_replicated() {
 
     // The response goes out before the event finishes: let that finish
     // (it reads the same meta) before arming the fault for the next one.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    event_ended(&a, "x").await;
     wasmkeep_storage::faults::fail_next("meta:alarm_indexed");
     let due = epoch_ms() + 60_000;
     let r = send(a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
     assert_eq!(r.status, 200);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    event_ended(&a, "x").await;
     let indexed = indexed_at(&store, due).await;
     let r = send(a.addr, "GET", "/actor/t/x/alarm", "").await;
     assert!(
@@ -876,14 +920,18 @@ async fn er04_a_delete_is_replicated_even_if_the_index_bookkeeping_fails() {
     let r = send(a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
     assert_eq!(r.status, 200);
     wait_indexed_at(&store, due).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    event_ended(&a, "x").await;
 
+    assert!(
+        !a.service.busy_for_tests("t", "x"),
+        "the previous event can still take the fault"
+    );
     wasmkeep_storage::faults::fail_next("set_meta:alarm_indexed");
     assert_eq!(
         send(a.addr, "POST", "/actor/t/x/delete", "").await.status,
         200
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    event_ended(&a, "x").await;
     let r = send(a.addr, "GET", "/actor/t/x/alarm", "").await;
     assert_eq!(
         (r.status, r.body.trim()),
@@ -985,23 +1033,28 @@ async fn er04_a_late_commit_cannot_bring_back_an_alarm_whose_entry_was_cleared()
     settle().await;
     let r = send(a.addr, "POST", "/actor/t/x/fired", "").await;
     assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    event_ended(&a, "x").await;
 
-    let started = std::time::Instant::now();
-    fa.delay_wal_ms.store(5_000, Ordering::SeqCst);
+    // The upload must outlive the request, even if a drops its future.
+    fa.strand_wal_puts.store(1, Ordering::SeqCst);
     let due = epoch_ms() + 300;
     let r = send(a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
     assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
     wait_indexed_at(&shared, due).await;
-    // Let the event's upload start (it is held 5 s), then cut a off.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    eventually("the segment reached the bucket", async || {
+        fa.strand_wal_puts.load(Ordering::SeqCst) == 0
+    })
+    .await;
     fa.down.store(true, Ordering::SeqCst);
 
-    // b or c delivers the overdue entry and finds it stale.
+    // Only once b or c has retired the stale entry may a's upload land.
     wait_unindexed(&shared, "x", Duration::from_secs(10)).await;
-    // a's upload lands.
-    let landed = Duration::from_millis(6_000).saturating_sub(started.elapsed());
-    tokio::time::sleep(landed).await;
+    fa.land_stranded.send_replace(true);
+    eventually("the late segment landed", async || {
+        fa.stranded_landed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(fa.stranded_landed.load(Ordering::SeqCst), 1);
     let indexed = !index_entries_for_x(&shared).await.is_empty();
 
     // A lapsed node lease can give a 503 while ownership settles. A
@@ -1299,8 +1352,12 @@ async fn rearming_every_event(batched: bool) -> (u32, u32, u32, u32) {
     let path = format!("/actor/t/{name}/alarm?in=60000");
     let r = send(a.addr, "POST", &path, "").await;
     assert_eq!(r.status, 200, "{}", r.body);
-    // The first event's uploads (a batched one's after its answer).
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Take the baseline only after the first index entry and segment.
+    event_ended(&a, name).await;
+    eventually("the first round reached the bucket", async || {
+        writes.now().0 > 0 && !index_entries_for(&shared, name).await.is_empty()
+    })
+    .await;
     let before = writes.now();
     // Then rounds, each re-arming 60 s from now: a little later each time.
     let events = 20;
@@ -1316,14 +1373,15 @@ async fn rearming_every_event(batched: bool) -> (u32, u32, u32, u32) {
         "the rounds took longer than the sweep period: {:?}",
         started.elapsed()
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    event_ended(&a, name).await;
+    drop(a);
+    after_stopped(data.path()).await;
     let after = writes.now();
     assert_eq!(
         index_entries_for(&shared, name).await.len(),
         1,
         "one entry lists the alarm"
     );
-    drop(a);
     (
         events,
         after.0 - before.0,
@@ -1444,6 +1502,8 @@ async fn a_kept_earlier_entry_still_brings_the_alarm_to_another_node() {
     .await;
     settle().await;
 
+    // Only the successor may deliver, even if the cut comes late.
+    a.service.hold_alarms_for_tests(true);
     let name = "kept";
     let first = epoch_ms() + 1_500;
     let second = first + 300;
@@ -1458,7 +1518,7 @@ async fn a_kept_earlier_entry_still_brings_the_alarm_to_another_node() {
         assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
     }
     // Moved 300 ms later, within the 1 s window: the first entry stays.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    event_ended(&a, name).await;
     assert_eq!(entry_dues(&shared, name).await, vec![first]);
     down.store(true, Ordering::SeqCst);
 
@@ -1474,6 +1534,7 @@ async fn a_kept_earlier_entry_still_brings_the_alarm_to_another_node() {
         "the alarm fired once on b"
     );
     wait_unindexed(&shared, name, Duration::from_secs(5)).await;
+    a.service.hold_alarms_for_tests(false);
     drop(a);
 }
 
@@ -1547,7 +1608,7 @@ async fn window_edge(batched: bool) {
 async fn a_delivery_that_finds_a_kept_entry_early_writes_the_true_one() {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let data = tempfile::tempdir().unwrap();
-    // A lease of 3 s and a sweep period of 3 s: a window of 3 s.
+    // Keep the later alarm within the window even on a delayed delivery.
     let a = node_configured(
         "a",
         data.path(),
@@ -1559,24 +1620,24 @@ async fn a_delivery_that_finds_a_kept_entry_early_writes_the_true_one() {
         "",
         |c| {
             let cluster = c.cluster.as_mut().unwrap();
-            cluster.lease = LeaseConfig::new(3_000, 200, 200, 100).unwrap();
-            cluster.alarm_sweep = Duration::from_secs(3);
+            cluster.lease = LeaseConfig::new(15_000, 200, 200, 100).unwrap();
+            cluster.alarm_sweep = Duration::from_secs(15);
         },
     )
     .await;
     settle().await;
     let name = "early";
+    a.service.hold_alarms_for_tests(true);
     let e = epoch_ms() + 1_500;
     let r = send(a.addr, "POST", &format!("/actor/t/{name}/alarm?at={e}"), "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     wait_dues(&shared, name, &[e]).await;
-    // 700 ms before it is due, an event sets the alarm 2 s later and stays
-    // in the guest for 1.2 s: the timer's delivery for `e` waits behind it.
-    tokio::time::sleep(Duration::from_millis(
-        u64::try_from((e - 700).saturating_sub(epoch_ms())).unwrap(),
-    ))
+    // The old delivery is in flight when the event moves the alarm.
+    eventually("the first delivery is held", async || {
+        a.service.alarm_held_for_tests()
+    })
     .await;
-    let later = 2_000 + u64::try_from(e - epoch_ms()).unwrap_or(0);
+    let later = 8_000;
     let r = send(
         a.addr,
         "POST",
@@ -1586,9 +1647,10 @@ async fn a_delivery_that_finds_a_kept_entry_early_writes_the_true_one() {
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.starts_with("ok"), "{}", r.body);
-    // The delivery came early, ran nothing, and put the true entry; the
-    // kept one is gone.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    event_ended(&a, name).await;
+    assert_eq!(entry_dues(&shared, name).await, vec![e]);
+    // The early delivery must replace the kept entry without running the handler.
+    a.service.hold_alarms_for_tests(false);
     let committed: u128 = send(a.addr, "GET", &format!("/actor/t/{name}/alarm"), "")
         .await
         .body
@@ -1596,6 +1658,7 @@ async fn a_delivery_that_finds_a_kept_entry_early_writes_the_true_one() {
         .parse()
         .unwrap();
     assert!(committed > e + 1_500, "the alarm moved: {committed}");
+    wait_dues(&shared, name, &[committed]).await;
     assert!(
         epoch_ms() < committed,
         "the check came after the alarm was due"
@@ -1604,10 +1667,7 @@ async fn a_delivery_that_finds_a_kept_entry_early_writes_the_true_one() {
     let r = send(a.addr, "GET", &format!("/actor/t/{name}/fired"), "").await;
     assert_eq!(r.body.trim(), "0", "the early delivery ran the handler");
     // At its own time it fires once, and its entry goes.
-    tokio::time::sleep(Duration::from_millis(
-        u64::try_from(committed.saturating_sub(epoch_ms())).unwrap() + 500,
-    ))
-    .await;
+    wait_unindexed(&shared, name, Duration::from_secs(30)).await;
     let r = send(a.addr, "GET", &format!("/actor/t/{name}/fired"), "").await;
     assert_eq!(r.body.trim(), "1", "the alarm fired once at its time");
     wait_unindexed(&shared, name, Duration::from_secs(5)).await;
@@ -2185,7 +2245,7 @@ fn deploy_class(
 async fn an_alarm_of_a_class_that_cannot_start(
     dir: &Path,
     adjust: impl FnOnce(&mut ActorConfig),
-) -> Node {
+) -> (Node, u64) {
     let flaky = Arc::new(Flaky::new(
         Arc::new(InMemory::new()),
         Arc::new(AtomicBool::new(false)),
@@ -2197,10 +2257,36 @@ async fn an_alarm_of_a_class_that_cannot_start(
     settle().await;
     flaky.delay_wal_ms.store(50, Ordering::SeqCst);
     let broken = test_actor_class(&a, true);
-    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=300", "").await;
+    a.service.hold_alarms_for_tests(true);
+    let due = now_ms() + 300;
+    let r = send(a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     deploy_class(&a, 2, &broken, true);
-    a
+    a.service.hold_alarms_after_for_tests(due);
+    (a, due)
+}
+
+/// A failed start changes the timer but leaves the alarm in SQLite alone.
+/// Asking the guest for its status here would itself try to start it.
+async fn retry_after(node: &Node, before: u64) -> u64 {
+    let mut due = 0;
+    eventually("a later retry of t/x", async || {
+        due = node
+            .service
+            .alarm_time_for_tests("t", "x")
+            .await
+            .unwrap_or(0);
+        due > before
+    })
+    .await;
+    due
+}
+
+async fn delivered(node: &Node) {
+    eventually("the alarm of t/x has ended", async || {
+        node.service.alarm_time_for_tests("t", "x").await.is_none()
+    })
+    .await;
 }
 
 /// How often `on-init` ran for `x`, once its class starts again.
@@ -2213,52 +2299,55 @@ async fn inits(node: &Node) -> u32 {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_alarm_of_an_actor_that_cannot_start_waits_its_pause() {
     let dir = tempfile::tempdir().unwrap();
-    let a = an_alarm_of_a_class_that_cannot_start(dir.path(), |_| {}).await;
-    // The alarm was set just before. Compiled now: a busy machine takes seconds for it.
-    let set = tokio::time::Instant::now();
+    let (a, mut due) = an_alarm_of_a_class_that_cannot_start(dir.path(), |_| {}).await;
     let (broken, mended) = (test_actor_class(&a, true), test_actor_class(&a, false));
-    // Due at 0.3 s, then after 1 s, 2 s and 4 s: three tries.
-    tokio::time::sleep_until(set + Duration::from_millis(5_000)).await;
-    // A deploy that mends nothing: one try within a second, then the next pause, of 8 s.
+    // Each failed start registers its own pause, measured from when it
+    // actually ran. A slow delivery can only move the next time later.
+    for pause in [1_000, 2_000, 4_000] {
+        a.service.hold_alarms_after_for_tests(due);
+        let retry = retry_after(&a, due).await;
+        assert!(
+            retry >= due + pause,
+            "retry at {retry}, due {due}, pause {pause}"
+        );
+        due = retry;
+    }
+    // A deploy makes it try again, without resetting the failure count.
+    let again = now_ms();
     deploy_class(&a, 3, &broken, true);
-    let again = tokio::time::Instant::now();
-    tokio::time::sleep_until(again + Duration::from_millis(4_600)).await;
-    deploy_class(&a, 4, &mended, false);
-    // What was due by then, however long the machine stood still. `late`: from the alarm to `set`.
-    let late = Duration::from_secs(1);
-    let before = [300, 1_300, 3_300, 7_300, 15_300, 31_300];
-    let before = before
-        .iter()
-        .filter(|ms| Duration::from_millis(**ms) <= again - set + late);
-    let after = u32::from(again.elapsed() + late >= Duration::from_secs(8));
-    let due = u32::try_from(before.count()).unwrap() + 1 + after;
-    // And the first start. The mended class has the bytes of that one, for which `on-init` ran
-    // already.
-    let n = inits(&a).await;
+    a.service.hold_alarms_after_for_tests(due);
+    let retry = retry_after(&a, due).await;
     assert!(
-        (4..=1 + due).contains(&n),
-        "on-init ran {n} times, {due} tries were due"
+        retry >= again + 8_000,
+        "retry at {retry}, deployed at {again}"
     );
+    deploy_class(&a, 4, &mended, false);
+    a.service.hold_alarms_for_tests(false);
+    delivered(&a).await;
+    // The first start, three failures, then one more under deploy 3.
+    assert_eq!(inits(&a).await, 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deploy_that_mends_a_class_delivers_its_waiting_alarms_soon() {
     let dir = tempfile::tempdir().unwrap();
     let minute = |config: &mut ActorConfig| config.alarm_retry_initial = Duration::from_secs(60);
-    let a = an_alarm_of_a_class_that_cannot_start(dir.path(), minute).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (a, due) = an_alarm_of_a_class_that_cannot_start(dir.path(), minute).await;
+    let retry = retry_after(&a, due).await;
     // A request finds the class broken too, and does not bring the alarm forward.
     let r = send(a.addr, "GET", "/actor/t/x/inits", "").await;
     assert_eq!(r.status, 500, "{}", r.body);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    event_ended(&a, "x").await;
+    assert_eq!(a.service.alarm_time_for_tests("t", "x").await, Some(retry));
     // Other code alone, as `wasmkeep dev` puts it in: tried soon, and broken still.
     let mut wasm = test_actor_wasm().to_vec();
     wasm.extend([0, 2, 1, b'y']);
     let component = a.service.runtime().compile(&wasm).unwrap();
     a.service.replace_class("t", &component, &wasm).unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.service.hold_alarms_for_tests(false);
+    retry_after(&a, retry).await;
     deploy_test_actor(&a, 3, false);
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    delivered(&a).await;
     // Read before anything that this request does could deliver it.
     let r = send(a.addr, "GET", "/actor/t/x/fired", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "not delivered");
@@ -2281,7 +2370,9 @@ async fn a_new_secret_delivers_the_alarms_that_waited_for_it() {
     .await;
     settle().await;
     let class = test_actor_class(&a, false);
-    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=300", "").await;
+    a.service.hold_alarms_for_tests(true);
+    let due = now_ms() + 300;
+    let r = send(a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     // The class needs a value that nobody has set: not run, and tried again after 5 minutes.
     let needs = std::collections::BTreeSet::from(["TOKEN".to_owned()]);
@@ -2294,13 +2385,14 @@ async fn a_new_secret_delivers_the_alarms_that_waited_for_it() {
             &std::collections::BTreeMap::from([("t".to_owned(), needs)]),
         )
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.service.hold_alarms_for_tests(false);
+    retry_after(&a, due).await;
     let r = send(a.addr, "GET", "/actor/t/x/fired", "").await;
     assert_ne!(r.status, 200, "the class ran without its value");
     let mut secrets = wasmkeep_server::secrets::SecretSet::default();
     secrets.set("t", "TOKEN", "x").unwrap();
     a.service.apply_secrets(secrets);
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    delivered(&a).await;
     // Read before anything that this request does could deliver it.
     let r = send(a.addr, "GET", "/actor/t/x/fired", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "not delivered");

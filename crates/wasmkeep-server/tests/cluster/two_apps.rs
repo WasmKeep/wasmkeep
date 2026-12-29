@@ -58,7 +58,8 @@ struct Proc {
     public: SocketAddr,
     cluster: SocketAddr,
     services: Arc<std::sync::Mutex<HashMap<String, ActorService>>>,
-    _stop: oneshot::Sender<()>,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Proc {
@@ -262,7 +263,7 @@ async fn process_limited(
     }
     let (stop, stopped) = oneshot::channel::<()>();
     let stopped = Arc::new(tokio::sync::Mutex::new(Some(stopped)));
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _ = supervisor
             .serve_apps(
                 Listeners {
@@ -296,7 +297,8 @@ async fn process_limited(
         public: public_addr,
         cluster: cluster_addr,
         services,
-        _stop: stop,
+        stop,
+        task,
     };
     if wait {
         eventually("every app started", async || {
@@ -1700,8 +1702,14 @@ async fn a_restart_says_hello_to_its_own_apps_peers_only() {
         }
     }
     let before = bad_signatures();
-    drop(p2);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let old = p2.public;
+    drop(p2.services);
+    drop(p2.stop);
+    tokio::time::timeout(Duration::from_secs(30), p2.task)
+        .await
+        .expect("the old process did not stop")
+        .unwrap();
+    assert!(!listens(old).await, "the old process still serves");
     let p2 = process(&store, d2.path(), &OTHER).await;
     for host in ["shop.test", "blog.test"] {
         let r = to_reachable(p2.public, host, "GET", "/actor/counter/alice").await;

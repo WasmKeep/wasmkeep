@@ -675,7 +675,7 @@ impl ActorService {
                 #[cfg(feature = "test-hooks")]
                 panic_next_request: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "test-hooks")]
-                alarms_held: tokio::sync::watch::Sender::new(false),
+                alarms_held: tokio::sync::watch::Sender::new(None),
             }),
         };
         service.inner.rate_limiter.reconcile(
@@ -901,7 +901,14 @@ impl ActorService {
             #[cfg(feature = "test-hooks")]
             {
                 let mut held = inner.alarms_held.subscribe();
-                let _ = held.wait_for(|h| !*h).await;
+                let _ = held
+                    .wait_for(|h| match h {
+                        None => true,
+                        Some(AlarmHold::All) => false,
+                        Some(AlarmHold::Class(class)) => *class != address.class(),
+                        Some(AlarmHold::After(through)) => delivery.hint <= *through,
+                    })
+                    .await;
             }
             let route = inner.cold_route(&address).await;
             if let Cold::Owner(owner) = route {

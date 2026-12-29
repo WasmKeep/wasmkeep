@@ -507,6 +507,13 @@ impl Drop for Starting {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+enum AlarmHold {
+    All,
+    Class(&'static str),
+    After(u64),
+}
+
 struct ServiceInner {
     /// The isolated scheduler reads a single deploy snapshot.
     scheduler: Option<std::sync::RwLock<Arc<scheduler::Version>>>,
@@ -627,7 +634,7 @@ struct ServiceInner {
     panic_next_request: std::sync::atomic::AtomicBool,
     /// Holds alarm deliveries before they inspect the actor's owner (test hooks).
     #[cfg(feature = "test-hooks")]
-    alarms_held: tokio::sync::watch::Sender<bool>,
+    alarms_held: tokio::sync::watch::Sender<Option<AlarmHold>>,
 }
 
 impl ServiceInner {
@@ -1203,7 +1210,50 @@ impl ActorService {
     /// changing their timers or index entries. `false` releases all waiters.
     #[cfg(feature = "test-hooks")]
     pub fn hold_alarms_for_tests(&self, held: bool) {
-        self.inner.alarms_held.send_replace(held);
+        self.inner
+            .alarms_held
+            .send_replace(held.then_some(AlarmHold::All));
+    }
+
+    /// Tests: stop just this class before its next alarm, leaving other classes running.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_class_alarms_for_tests(&self, class: &'static str) {
+        self.inner
+            .alarms_held
+            .send_replace(Some(AlarmHold::Class(class)));
+    }
+
+    /// Tests: let alarms through up to this due time, holding later retries.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_alarms_after_for_tests(&self, through: u64) {
+        self.inner
+            .alarms_held
+            .send_replace(Some(AlarmHold::After(through)));
+    }
+
+    /// Tests: a delivery has reached the hold before routing.
+    #[cfg(feature = "test-hooks")]
+    pub fn alarm_held_for_tests(&self) -> bool {
+        self.inner.alarms_held.receiver_count() > 0
+    }
+
+    /// Tests: the timer's next wake or the current delivery's due time.
+    #[cfg(feature = "test-hooks")]
+    pub async fn alarm_time_for_tests(&self, class: &str, name: &str) -> Option<u64> {
+        self.inner
+            .alarms
+            .registered()
+            .await
+            .into_iter()
+            .find_map(|(address, at)| {
+                (address.class() == class && address.name() == name).then_some(at)
+            })
+    }
+
+    /// Tests: a job runs or waits in this actor's mailbox.
+    #[cfg(feature = "test-hooks")]
+    pub fn busy_for_tests(&self, class: &str, name: &str) -> bool {
+        ActorAddress::new("default", class, name).is_ok_and(|a| self.inner.mailboxes.busy(&a))
     }
 
     /// Tests: whether the request event armed by
