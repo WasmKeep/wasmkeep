@@ -6,6 +6,11 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **Before you finalize a cluster to 0.27, upgrade every machine that runs `wasmkeep` commands,** a backup host too: an older `wasmkeep backup` does not read the new floor record of an encrypted app and completes no run.
+- **Encrypt the files of an app that is already there,** while it is served: `wasmkeep state seal --files`, in three steps, once its state is encrypted.
+- **Dead letters page by page,** from any place, and their deletion, in every SDK with a queue client. A class built with an older SDK now says so instead of answering `404`.
+- **A release has 7 files, not 50:** the ready-made components are in one archive, and one signature covers every file.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.26.1 (2026-12-29)
