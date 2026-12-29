@@ -31,6 +31,27 @@ pub(super) enum Answer {
 const JUDGE_WAIT: Duration = Duration::from_secs(60);
 
 impl ActorState {
+    /// Whether this hold's own upload ends the history in the bucket: the
+    /// fence, uploaded.
+    ///
+    /// A tenure with a witness (ADR 0046) acknowledges its fence before the
+    /// bucket has it. Its backlog is waited for, until `by`: a hold taken
+    /// for this judgement writes its fence each time, so an answer that only
+    /// looked would never come. Past `by` there is no answer yet and the hold
+    /// stays as it is; the next sweep asks again.
+    pub(super) async fn ends_the_history(&mut self, by: tokio::time::Instant) -> bool {
+        if !self.fence().await {
+            return false;
+        }
+        if !self.peer_held() {
+            return true;
+        }
+        matches!(
+            self.flush_to_acknowledged_head(Some(by)).await,
+            Some(Barrier::Flushed)
+        )
+    }
+
     /// Judges a sweep record of `recorded` incarnation (`listed`, as the
     /// pass listed it): `None` when this job could not tell (held
     /// elsewhere, a refused or failed acquisition or restore, a fence not
@@ -123,7 +144,10 @@ impl ActorState {
             }
             // It is the state only once this hold's own upload ends the
             // history: until then a late reset could still land.
-            Judged::NotDeleted => self.fence().await,
+            Judged::NotDeleted => {
+                let by = self.upload_deadline().await;
+                self.ends_the_history(by).await
+            }
         };
         // Last, after the restore's verification and the fence: the
         // release writes the idle origin the record had (decision 8).

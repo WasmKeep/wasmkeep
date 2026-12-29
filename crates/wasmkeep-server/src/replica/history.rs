@@ -193,6 +193,31 @@ fn vouches_for(record: &wasmkeep_cluster::node_lease::OwnerRecord, head: Segment
         })
 }
 
+/// Whether a released record at the listed head's own generation says that its
+/// hold's acknowledged writes ended elsewhere (`--require-owner-match`): it
+/// carries a complete recorded head (ADR 0035), and that is not the listed head.
+/// The object at the listed head then landed after the hold gave it up (an
+/// upload without an answer), or was written by nobody this record knows: no
+/// client was told that it is there.
+///
+/// A lower bound says nothing of what was acknowledged after it, and a held
+/// record's holder may still write: neither refuses.
+fn past_recorded_end(record: &wasmkeep_cluster::node_lease::OwnerRecord, head: SegmentId) -> bool {
+    use wasmkeep_cluster::recorded_head::{Completeness, Position};
+    record.holder.is_none()
+        && record.generation == head.generation
+        && record.recorded.as_ref().is_some_and(|r| {
+            r.completeness == Completeness::Complete
+                && match r.head {
+                    Position::Known {
+                        generation, txid, ..
+                    } => (generation, txid) != (head.generation, head.txid),
+                    Position::Empty => true,
+                    Position::Unknown => false,
+                }
+        })
+}
+
 /// Export with scratch placement and optional ownership-hint enforcement.
 pub async fn export_with_options(
     store: &Arc<dyn ObjectStore>,
@@ -328,14 +353,25 @@ async fn export_mode(
                 let pointed = record
                     .as_ref()
                     .and_then(wasmkeep_cluster::takeover::pointer);
+                let past = record
+                    .as_ref()
+                    .is_some_and(|r| past_recorded_end(r, result.listed_head));
                 result.owner_recorded = record.and_then(|owner| owner.recorded);
                 if options.require_owner_match
                     && (pointed.is_some()
+                        || past
                         || (result.owner_generation != Some(result.listed_head.generation)
                             && !vouched))
                 {
                     let listed = result.listed_head.generation;
                     let why = match (pointed, result.owner_generation) {
+                        (None, Some(_)) if past => format!(
+                            "the actor's ownership record says where the acknowledged writes \
+                             of generation {listed} ended ({:?}), and the listed head ({:?}) is \
+                             not there: the newest segment was never acknowledged",
+                            result.owner_recorded.as_ref().map(|r| r.head),
+                            result.listed_head
+                        ),
                         (Some((node, _, generation)), _) => format!(
                             "the actor's ownership record names a witness, node {}, which may \
                              have acknowledged writes of generation {generation} that this \

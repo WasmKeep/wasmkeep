@@ -620,8 +620,9 @@ pub(crate) struct Cluster {
     refusal_logged: Mutex<HashMap<&'static str, u64>>,
     /// Actors' ownership records, as this process (ADR 0020).
     pub(crate) owners: Owners<ObjectStoreBucket, SystemClock>,
-    /// When the gate of `wasmkeep-owner 3` was last read, and whether it
-    /// was open (ADR 0046): [`Owners::set_witness_format`] follows it.
+    /// When the read of the gate of `wasmkeep-owner 3` that is kept was
+    /// asked, and whether it found the gate open (ADR 0046):
+    /// [`Owners::witness_format_read`] follows it.
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,

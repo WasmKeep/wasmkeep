@@ -4032,6 +4032,30 @@ mod peers {
         a
     }
 
+    /// Reads of the gate are not made one at a time. The answer to a question
+    /// asked earlier, arriving later, does not replace the answer to a later
+    /// one; and an answer stands from its question, not from its arrival.
+    #[test]
+    fn the_gate_keeps_the_answer_to_the_latest_question() {
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        // Asked at 2 000: every node announces `witness`. Slow to answer.
+        // Asked at 3 000, answered at 4 000: one no longer does.
+        t.set(4_000);
+        assert!(a.witness_format_read(false, 3_000));
+        t.set(5_000);
+        assert!(!a.witness_format_read(true, 2_000), "an older answer kept");
+        assert!(!a.witness_format(), "open again by an answer from before");
+        // An answer that took 4 s stands for what is left of its 10 s.
+        t.set(9_000);
+        assert!(a.witness_format_read(true, 5_000));
+        t.set(5_000 + WITNESS_FORMAT_TTL_MS - 1);
+        assert!(a.witness_format());
+        t.set(5_000 + WITNESS_FORMAT_TTL_MS);
+        assert!(!a.witness_format(), "dated from its arrival");
+    }
+
     /// A second write that names a witness needs the gate of version 3 open;
     /// any needs the recorded head.
     #[test]

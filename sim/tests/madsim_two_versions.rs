@@ -1280,3 +1280,74 @@ fn a_deploy_that_skips_the_gate_is_caught() {
         first.unwrap()
     );
 }
+
+/// Reads of the gate that overlap, on the real `Owners`: each is asked, sees the
+/// gate at some moment while it runs, and answers later; the gate closes once,
+/// for good (a node withdraws `witness`). `late`: the answers are taken as they
+/// arrive, each dated from its arrival, as before the answers were ordered by
+/// their questions.
+///
+/// The invariant: `Owners` never reads the gate open
+/// [`WITNESS_FORMAT_TTL_MS`] or more after it closed. Returns whether it held.
+fn overlapping_gate_reads(seed: u64, late: bool) -> bool {
+    Runtime::with_seed_and_config(seed, Default::default()).block_on(async move {
+        START.with(|s| s.set(Some(madsim::time::Instant::now())));
+        let mut rng = Rng::new(seed ^ 0x6a7e);
+        let mem = Mem {
+            objects: Arc::default(),
+            rng: Arc::new(Mutex::new(Rng::new(seed ^ 0x6a7f))),
+        };
+        let o = owners(&mem, "n1", "n1-0", Broken::None);
+        let start = SimClock.steady_ms();
+        let closes = start + 2_000 + rng.below(20_000);
+        // (when it answers, when it was asked, what it saw).
+        let mut answers: Vec<(u64, u64, bool)> = (0..12)
+            .map(|_| {
+                let asked = start + rng.below(30_000);
+                // Two requests, each up to a lease attempt: seen during the
+                // first or the second, answered after both.
+                let seen = asked + rng.below(4_000);
+                let answered = seen + rng.below(4_000);
+                (answered, asked, seen < closes)
+            })
+            .collect();
+        answers.sort_unstable();
+        let mut answers = answers.into_iter().peekable();
+        let end = start + 30_000 + 8_000 + 2 * WITNESS_FORMAT_TTL_MS;
+        let mut held = true;
+        while SimClock.steady_ms() < end {
+            let now = SimClock.steady_ms();
+            while let Some((_, asked, open)) = answers.next_if(|(at, _, _)| *at <= now) {
+                if late {
+                    o.set_witness_format(open);
+                } else {
+                    o.witness_format_read(open, asked);
+                }
+            }
+            held &= !o.witness_format() || now < closes + WITNESS_FORMAT_TTL_MS;
+            sleep(Duration::from_millis(100)).await;
+        }
+        held
+    })
+}
+
+/// A slow read of the gate never keeps it open past the time a read stands for,
+/// whatever the order of the answers.
+#[test]
+fn overlapping_gate_reads_never_outlive_a_closed_gate() {
+    for seed in 0..seeds() {
+        assert!(overlapping_gate_reads(seed, false), "seed {seed}");
+    }
+}
+
+/// Answers taken in the order they arrive, dated from their arrival: an "open"
+/// from before the gate closed replaces the "closed" read after it, or stands
+/// for longer than a read does.
+#[test]
+fn gate_answers_taken_as_they_arrive_are_caught() {
+    let caught = (0..seeds())
+        .filter(|seed| !overlapping_gate_reads(*seed, true))
+        .count();
+    assert!(caught > 0, "answers taken as they arrive were never caught");
+    eprintln!("gate answers as they arrive: caught in {caught} seeds");
+}

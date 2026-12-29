@@ -1520,7 +1520,11 @@ impl Cluster {
     /// every live node of it announces `witness`
     /// ([`wasmkeep_cluster::upgrade::gate`]). Read at most every
     /// [`WITNESS_GATE_TTL`] unless `again`; a read without an answer keeps
-    /// what was last read. [`Owners::set_witness_format`] follows it.
+    /// what was last read. [`Owners::witness_format_read`] follows it.
+    ///
+    /// Several reads may be under way at once. Each answer is dated from
+    /// before its read was sent, and one whose question is older than the
+    /// answer kept is dropped: the answer is then the one kept.
     pub(crate) async fn witness_gate(&self, again: bool) -> bool {
         let cached = *self.witness_gate.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((at, open)) = cached
@@ -1529,13 +1533,21 @@ impl Cluster {
         {
             return open;
         }
+        // Before the read: what it answers was true no later than this.
+        let asked = (tokio::time::Instant::now(), self.owners.steady_ms());
         let Some(open) = self.read_witness_gate().await else {
             return self.owners.witness_format();
         };
-        self.owners.set_witness_format(open);
-        *self.witness_gate.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((tokio::time::Instant::now(), open));
-        open
+        let mut kept = self.witness_gate.lock().unwrap_or_else(|p| p.into_inner());
+        match *kept {
+            Some((at, newer)) if at > asked.0 => newer,
+            _ if self.owners.witness_format_read(open, asked.1) => {
+                *kept = Some((asked.0, open));
+                open
+            }
+            // Another reader of the gate (a test's) set a later word there.
+            _ => self.owners.witness_format(),
+        }
     }
 
     /// Before a release that must keep a pointer (ADR 0046, rule 7): the
