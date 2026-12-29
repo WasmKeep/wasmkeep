@@ -4,8 +4,8 @@
   2026-12-22; see [Amendment of 2026-12-22](#amendment-of-2026-12-22); the mark of the
   floor carries a count from 0.27, see
   [Amendment of 2026-12-29](#amendment-of-2026-12-29-a-mark-that-never-returns)). An operator turns it
-  on, app by app ([how](../deploy/encrypting-an-app.md)). Files are not encrypted
-  ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
+  on, app by app ([how](../deploy/encrypting-an-app.md)). Files have a record of
+  their own: [ADR 0063](0063-files-encrypted-in-the-bucket.md).
 - Milestone: `0.14.0` for this record, `0.22` for the build, which this record calls "the
   release that builds it".
 - Follows: [ADR 0005](0005-replication-format-ltx-v3.md) (segments are
