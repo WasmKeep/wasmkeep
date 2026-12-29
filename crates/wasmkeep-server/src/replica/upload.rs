@@ -742,6 +742,16 @@ impl Replica {
     /// It needs no checksum guard: it chains on the acknowledged head's
     /// checksum by construction, whatever the database it replaces.
     pub(crate) async fn ship_reset(&mut self, all: Changes) -> Result<(), ReplicaError> {
+        self.ship_reset_if(all, &|| true).await
+    }
+
+    /// [`Self::ship_reset`], if `still` says so once all that has to end
+    /// before it has ended: right before it is sent. Nothing is, otherwise.
+    pub(crate) async fn ship_reset_if(
+        &mut self,
+        all: Changes,
+        still: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), ReplicaError> {
         // A periodic snapshot still uploading ends first: one that landed
         // after the reset (and the erasure after it) would bring back what
         // the reset erases. One whose attempt was given up counts as ended
@@ -763,6 +773,9 @@ impl Replica {
         // In a tenure with a witness, only on an empty backlog, and in the
         // bucket before it returns (ADR 0046): its meaning does not change.
         self.drain_backlog(None).await?;
+        if !still() {
+            return Err(ReplicaError::Local("too late for this reset".into()));
+        }
         // The database that would count it is gone with this.
         self.put_back = None;
         let changes = Changes {

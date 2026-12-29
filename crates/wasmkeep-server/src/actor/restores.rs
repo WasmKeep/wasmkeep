@@ -115,6 +115,8 @@ enum Restored {
 // Retain the validated image and exact precondition across socket draining.
 // Close callbacks may write, which must conflict with a conditional restore.
 struct Prepared {
+    // The app that it was asked for.
+    app: Option<String>,
     hold: Option<Hold>,
     // For a restore to a moment: that moment, and the head that nothing of before it
     // may follow. The one that was looked at, then this hold's fence.
@@ -251,6 +253,21 @@ fn deploy_ends(hold: HoldNow) -> Option<Restored> {
     }
 }
 
+/// Why a restore of an actor of another app is not carried out.
+const ANOTHER_APP: &str = "the app was deleted and created again, or restored as a whole, since \
+     this restore was asked for: ask for it again if it is still needed";
+
+/// How a restore ends, or waits, by the app that its actor was read of; `None`: it goes
+/// on. While the app is deleted or restored it waits: what comes after is another one.
+async fn app_ends(cluster: &Cluster, app: Option<&str>) -> Option<Restored> {
+    let app = app?;
+    match cluster.fresh_app_epoch().await {
+        Ok(now) if now == app => None,
+        Ok(_) => Some(Restored::End("refused", ANOTHER_APP.into())),
+        Err(_) => Some(Restored::Retry),
+    }
+}
+
 /// Why a request that a node had stalled on is not carried out.
 const TOO_OLD: &str = "the request is older than it may live, so that nothing says any more \
      whether it was carried out; ask for the restore again if it is still needed (a command \
@@ -259,16 +276,23 @@ const TOO_OLD: &str = "the request is older than it may live, so that nothing sa
 /// Whether the request has ended meanwhile, or that cannot be read; `None`: it
 /// goes on.
 async fn request_ends(cluster: &Cluster, intent: &RestoreIntent) -> Option<Restored> {
-    use wasmkeep_cluster::control::{RESTORE_TTL_MS, asked_at_ms, still_lives};
-    let asked = asked_at_ms(&intent.id, intent.written_at_ms);
-    if !still_lives(asked, now_ms(), RESTORE_TTL_MS) {
-        return Some(Restored::End("refused", TOO_OLD.into()));
+    let too_old = || (!may_live(intent)).then(|| Restored::End("refused", TOO_OLD.into()));
+    if let Some(ended) = too_old() {
+        return Some(ended);
     }
     match cluster.restore_request_ended(&intent.key()).await {
-        Ok(false) => None,
+        // The look takes its time.
+        Ok(false) => too_old(),
         Ok(true) => Some(Restored::Gone),
         Err(_) => Some(Restored::Retry),
     }
+}
+
+/// Whether the request is still young enough to be carried out.
+fn may_live(intent: &RestoreIntent) -> bool {
+    use wasmkeep_cluster::control::{RESTORE_TTL_MS, asked_at_ms, still_lives};
+    let asked = asked_at_ms(&intent.id, intent.written_at_ms);
+    still_lives(asked, now_ms(), RESTORE_TTL_MS)
 }
 
 impl ActorState {
@@ -578,7 +602,10 @@ impl ActorState {
             Err(_) => return Restored::Retry,
         };
         let head = slot.lock().await.head();
-        // Asked again just before the replacement; here before anything is closed.
+        // Both asked again just before the replacement; here before anything is closed.
+        if let Some(ended) = app_ends(&cluster, request.app.as_deref()).await {
+            return ended;
+        }
         if let Some(ended) = self.hold_ends(&cluster, request.hold.as_ref()).await {
             return ended;
         }
@@ -693,6 +720,7 @@ impl ActorState {
         self.finish_restore(
             intent,
             Box::new(Prepared {
+                app: request.app.clone(),
                 hold: request.hold.clone(),
                 moment: request.moment.map(|m| Moment { last: head, ..m }),
                 built: Some(built),
@@ -942,7 +970,11 @@ impl ActorState {
         // Claimed before it is looked for: a word that lands from now on that it did
         // not happen is refused, and whoever ends it later finds the claim.
         let mut claim = None;
-        let stops = match self.hold_ends(&cluster, prepared.hold.as_ref()).await {
+        let ends = match app_ends(&cluster, prepared.app.as_deref()).await {
+            None => self.hold_ends(&cluster, prepared.hold.as_ref()).await,
+            ended => ended,
+        };
+        let stops = match ends {
             None => {
                 let claimed = RestoreState::Claimed {
                     generation,
@@ -969,7 +1001,9 @@ impl ActorState {
         }
         self.end_capture_at_barrier().await;
         let mut replica = slot.lock().await;
-        if replica.ship_reset(all.clone()).await.is_err() {
+        // One that grew too old while uploads ended before it is found so by the next pass.
+        let in_time = || may_live(intent);
+        if (replica.ship_reset_if(all.clone(), &in_time).await).is_err() {
             drop(replica);
             self.abandon("restore replacement was not acknowledged");
             return Restored::Retry;

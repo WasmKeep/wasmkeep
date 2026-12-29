@@ -22,6 +22,7 @@
 
 use super::reading::{self, Address, Held, Reading};
 use super::*;
+use object_store::ObjectStoreExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wasmkeep_server::sealed::{DataKey, Form, ObjectName, seal};
 use wasmkeep_server::secrets::SecretsKey;
@@ -84,6 +85,8 @@ pub(super) struct Settled<'a> {
     pub(super) opener: history::Opener,
     /// What a run with data keys brought, and how the target stands now.
     adopted: Option<(Adoption, Current, DataKey)>,
+    /// How the target stood then, whatever the run brought.
+    stood: Option<Current>,
     again: AtomicU64,
 }
 
@@ -119,6 +122,17 @@ impl Target {
             now: None,
             unread: Some(unread),
         })
+    }
+
+    /// Reads the target as its nodes do: one whose data keys folder may not be
+    /// read, as an app that is not encrypted.
+    async fn reader(&self) -> anyhow::Result<history::Opener> {
+        let mut opener = self.opener();
+        if let Err(history::Error::Denied(_)) = opener.look().await {
+            opener = history::Opener::new(&self.store, &self.root, Vec::new());
+        }
+        opener.look().await?;
+        Ok(opener)
     }
 
     /// How the app stands in the target. Reads only. Any doubt is an error: a
@@ -323,17 +337,19 @@ impl<'a> Plan<'a> {
 
     /// Whether nodes that read what an encrypted app is made of are all that
     /// can serve the target once its floor is `raise`, or what it is now: the
-    /// gate of whoever encrypts an app (ADR 0043, section 2). Reads only.
+    /// gate of whoever encrypts an app (ADR 0043, section 2). Which nodes are
+    /// live is told at `now_ms`. Reads only.
     pub(super) async fn gate(
         &self,
         app: &apps::AppRef,
         raise: Option<wasmkeep_cluster::app_format::floor::Minor>,
+        now_ms: u64,
     ) -> anyhow::Result<()> {
         use wasmkeep_cluster::upgrade;
         if self.held.is_none() {
             return Ok(());
         }
-        let readers = app.readers().await?;
+        let readers = app.readers_at(now_ms).await?;
         let floor = raise.map_or_else(|| readers.floor().clone(), |floor| Ok(Some(floor)));
         let sealed = (!self.files.sealed.is_empty()).then_some("wasmkeep-sealed 2");
         let forms = ["wasmkeep-state-key 1", "wasmkeep-sealed 1"];
@@ -422,15 +438,10 @@ impl<'a> Plan<'a> {
                 Some(adopted.map_err(|e| self.refused(&e))?)
             }
         };
-        // As its nodes read it: one whose data keys folder may not be read, as an
-        // app that is not encrypted.
-        let mut opener = target.opener();
-        if let Err(history::Error::Denied(_)) = opener.look().await {
-            opener = history::Opener::new(&target.store, &target.root, Vec::new());
-        }
-        opener.look().await?;
+        let opener = target.reader().await?;
         Ok(Settled {
             plan: self,
+            stood: opener.stands().await,
             opener,
             adopted,
             again: AtomicU64::new(0),
@@ -442,7 +453,9 @@ impl Settled<'_> {
     /// Writes the archived `object`, `tail` of the actor under `actor` in the
     /// run, whose bytes were read, to `path` of the target. One that is there
     /// already must be the same: the same bytes, or the same file for one that
-    /// is sealed again, since no two sealings are alike.
+    /// is sealed again, since no two sealings are alike. That file under a data
+    /// key that the app takes no more is what this restore wrote before the line
+    /// moved on: it is replaced, on the condition that it is still there.
     pub(super) async fn write(
         &self,
         reading: &Reading,
@@ -469,12 +482,45 @@ impl Settled<'_> {
         let file = digest(&ltx);
         let name = ObjectName::history(&self.plan.target.root, of.0, of.1, of.2);
         let sealed = seal(key, &name, ltx).with_context(|| format!("encrypting {path}"))?;
-        let created = restore::create(store, path, sealed).await?;
-        if let Some((found, e)) = created {
+        if restore::create(store, path, sealed.clone())
+            .await?
+            .is_some()
+        {
+            let at = Key::parse(path)?;
+            let there = store.get(&at).await?;
+            let version = object_store::UpdateVersion {
+                e_tag: there.meta.e_tag.clone(),
+                version: there.meta.version.clone(),
+            };
+            let size = there.meta.size;
+            ensure!(
+                size <= STORED_MAX,
+                "restore conflict at {path}: {size} bytes are there"
+            );
+            let found = there.bytes().await?;
+            // By what it holds, whatever key it is under: the archive says what is right.
+            let any = history::Place::Archive;
+            let there = self
+                .opener
+                .open_read(of, found.clone(), OBJECT_MAX, any)
+                .await;
+            let there = there.with_context(|| format!("restore conflict at {path}"))?;
+            ensure!(
+                digest(&there) == file,
+                "restore conflict at {path}: another object is there"
+            );
             let live = history::Place::Live;
-            let there = self.opener.open_read(of, found.into(), OBJECT_MAX, live);
-            let there = there.await?;
-            ensure!(digest(&there) == file, "restore conflict at {path}: {e}");
+            let taken = self.opener.open_read(of, found, OBJECT_MAX, live).await;
+            if taken.is_err() {
+                let options = PutOptions {
+                    mode: PutMode::Update(version),
+                    ..PutOptions::default()
+                };
+                let again = store.put_opts(&at, sealed.into(), options);
+                again.await.with_context(|| {
+                    format!("{path}: encrypting again what this restore wrote there before")
+                })?;
+            }
         }
         self.again.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -484,8 +530,44 @@ impl Settled<'_> {
     /// restored into an empty root takes plain history no more, if it did not
     /// where the run was made and the run holds none. In place it never does,
     /// since the run that undoes this may hold some. Returns what to say.
-    pub(super) async fn finish(&self, in_place: bool) -> anyhow::Result<Vec<String>> {
+    ///
+    /// Refused if the app stands otherwise than when the first object was
+    /// written: a `--finish` that had read the history before may have moved it
+    /// beside this restore, and nodes would never read again what it brought.
+    /// `undo`: the run that brings back what this one replaced.
+    pub(super) async fn finish(
+        &self,
+        in_place: bool,
+        undo: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
         let app = &self.plan.target.app;
+        let stands = self.plan.target.reader().await?.stands().await;
+        if stands != self.stood {
+            let shown = |line: Option<Current>| {
+                line.map_or_else(
+                    || "not encrypted".into(),
+                    |line| format!("`{}`", line.shown()),
+                )
+            };
+            let back = undo.map_or_else(
+                || "let the app go with --abort".to_owned(),
+                |undo| {
+                    format!(
+                        "restore backup run {undo} with --in-place --deploy backup: the app is as \
+                         before this restore then"
+                    )
+                },
+            );
+            bail!(
+                "{app} was {} when this restore began to write, and is {} now: another command, \
+                 such as `wasmkeep state seal --finish`, changed that meanwhile, and the app may \
+                 no longer take what was restored. The restore still holds {app}: no node serves \
+                 it. Run the same command again: it checks all of it against that. If it is \
+                 refused, {back}",
+                shown(self.stood),
+                shown(stands)
+            );
+        }
         let plain = self.plan.holds.plain;
         let mut says = Vec::new();
         let again = self.again.load(Ordering::Relaxed);

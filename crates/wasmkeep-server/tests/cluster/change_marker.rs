@@ -57,7 +57,10 @@ impl Watched {
     }
 
     /// [`Self::over`], each read of `secrets/current` taking `delay`.
-    fn slow_secrets(inner: &Arc<dyn ObjectStore>, delay: Duration) -> Arc<dyn ObjectStore> {
+    pub(super) fn slow_secrets(
+        inner: &Arc<dyn ObjectStore>,
+        delay: Duration,
+    ) -> Arc<dyn ObjectStore> {
         Arc::new(Self {
             inner: Arc::clone(inner),
             reads: Arc::default(),

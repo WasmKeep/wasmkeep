@@ -234,6 +234,16 @@ back too, as it was when it was deleted: rare, since a removal deletes the histo
 run it. Move their folders away, and keep them until you are sure. One that you want back
 after all needs only a request.
 
+### A restore at the same time
+
+What a `wasmkeep backup restore` brings may be in the clear, and after `--finish` the app would
+refuse it. So only one of the two is at work at a time. While a restore is, or if one was cut off,
+`--finish` refuses and writes nothing: let the restore end, then run `--finish` again. A restore
+waits for a `--finish`, for a minute at most if that one was cut off.
+
+A `--finish` from before 0.26.1 does not shut a restore out: do not run one beside it. If they meet
+all the same, the restore fails and says what to do.
+
 ### Afterwards
 
 If a node had ended without a word, it is named, with one more thing to do: run

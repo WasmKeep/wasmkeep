@@ -205,6 +205,13 @@ async fn execute_in(
     wasmkeep_cluster::upgrade::this_minor()
         .and_then(|this| readers.writer(this))
         .map_err(|why| anyhow::anyhow!("{served}: {why}; nothing written"))?;
+    // Which app this is, before anything of the actor is read: one that is deleted and
+    // created again from here on is another, whatever its actors are called.
+    let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
+    let of_app = epoch_of(&keys, &tenant, &app).await?;
+    // After the markers: a restore of the whole app writes its own first and removes its
+    // fence last, so what is read from here on is of the app that they name.
+    app_ref.check_not_deleted().await?;
     ensure!(
         !keys
             .list_keys(&wasmkeep_server::history_folder(&root, &class, &name))
@@ -277,7 +284,6 @@ async fn execute_in(
             None,
         )
     };
-    let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
     if class == wasmkeep_server::apps::jobs::SCHEDULER_CLASS {
         let state = wasmkeep_cli::backup::scheduler_state(&path, &export.verification, &app)?;
         let current = app_ref
@@ -490,7 +496,7 @@ async fn execute_in(
     } else {
         bytes
     };
-    let request = wasmkeep_cluster::actor_restore::Request {
+    let mut request = wasmkeep_cluster::actor_restore::Request {
         source: format!(
             "{source} {}:{}",
             export.position.generation, export.position.txid
@@ -499,6 +505,7 @@ async fn execute_in(
         page_size,
         checksum,
         if_head,
+        app: Some(of_app),
         hold,
         moment: match point {
             Point::At(ms) if archive.is_none() => Some(wasmkeep_cluster::actor_restore::Moment {
@@ -515,6 +522,29 @@ async fn execute_in(
     if let Err(e) = keys.put_large(&staged, bytes).await {
         let _ = keys.delete(&staged).await;
         return Err(anyhow::Error::from(e).context("sending the staged database"));
+    }
+    // Reading the actor and sending it took their time. The app last: with an older node
+    // there, nobody looks at it after this.
+    let look = async {
+        let old = nodes_that_refuse_its_app(&store, &prefix, (&tenant, &app)).await?;
+        still_the_app(&app_ref, &keys, (&tenant, &app), request.app.as_deref()).await?;
+        anyhow::Ok(old)
+    };
+    match look.await {
+        Ok(None) => {}
+        Ok(Some(old)) => {
+            eprintln!(
+                "warning: this restore does not say which app it is for, since these nodes would \
+                 refuse it: {old}. Until it has ended, do not delete and create {served} again, nor \
+                 restore the whole app: it would still be carried out then, over an actor of the \
+                 new app. From 0.26.1 on nodes look."
+            );
+            request.app = None;
+        }
+        Err(e) => {
+            let _ = keys.delete(&staged).await;
+            return Err(e.context("Nothing was asked for"));
+        }
     }
     // Before the request: whatever fails from here on, a node may carry it out.
     println!("Operation ID: {id}");
@@ -549,6 +579,52 @@ async fn execute_in(
         change.requested();
     }
     Ok(())
+}
+
+/// Refused if the app is not the one whose epoch was `epoch` any more, or is deleted or
+/// restored now. The markers first: whoever changes one has the tombstone or the fence there
+/// from before that until after it.
+async fn still_the_app(
+    of: &wasmkeep_server::apps::AppRef,
+    keys: &impl control::Keys,
+    (tenant, app): (&str, &str),
+    epoch: Option<&str>,
+) -> anyhow::Result<()> {
+    let now = epoch_of(keys, tenant, app).await?;
+    of.check_not_deleted().await?;
+    ensure!(
+        epoch == Some(now.as_str()),
+        "{tenant}/{app} was deleted and created again, or restored as a whole, while the actor was \
+         read: ask again if the restore is still needed"
+    );
+    Ok(())
+}
+
+/// The live nodes of the app that would refuse a request which says which app it is for,
+/// named; `None`: every one reads it.
+async fn nodes_that_refuse_its_app(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    (tenant, app): (&str, &str),
+) -> anyhow::Result<Option<String>> {
+    let readers = wasmkeep_server::apps::Readers::read(store.clone(), prefix, tenant, app).await?;
+    let old = readers
+        .live()
+        .filter(|node| !wasmkeep_cluster::actor_restore::reads_app(&node.version));
+    let old: Vec<_> = old
+        .map(|node| format!("{} ({})", node.id, node.version))
+        .collect();
+    Ok((!old.is_empty()).then(|| old.join(", ")))
+}
+
+/// Which app `tenant/app` is now: its epoch, by its markers.
+async fn epoch_of(keys: &impl control::Keys, tenant: &str, app: &str) -> anyhow::Result<String> {
+    let marker = async |name| keys.get_body(&format!("apps/{tenant}/{app}/{name}")).await;
+    let (recreated, restored) = (marker("recreated").await?, marker("restored").await?);
+    Ok(wasmkeep_server::blobs::epoch(
+        recreated.as_deref(),
+        restored.as_deref(),
+    ))
 }
 
 /// Opens the history of the app that an actor is restored into, and says what the
@@ -912,6 +988,158 @@ mod tests {
             found.push((tail, body, request.size));
         }
         found
+    }
+
+    /// The request says which app its actor was read of. Beside a live node that would
+    /// refuse such a one, it is of the form that the node carries out, and does not.
+    #[tokio::test]
+    async fn a_request_says_which_app_it_is_for() {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        let requests = async |live: &Store| {
+            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
+            let mut found = Vec::new();
+            for (key, _) in keys.list_keys("state/t/a/restores/").await.unwrap() {
+                if !key.ends_with(".ltx") {
+                    found.push(keys.get_body(&key).await.unwrap().unwrap());
+                }
+            }
+            found
+        };
+        let this = wasmkeep_cluster::VERSION;
+        let this_reads = wasmkeep_cluster::actor_restore::reads_app(this);
+        let before = wasmkeep_cluster::upgrade::this_minor().unwrap().previous();
+        let before = format!("{}.0", before.unwrap());
+        let old_reads = wasmkeep_cluster::actor_restore::reads_app(&before);
+        for (marker, node, says) in [
+            (None, None, true),
+            (Some("again"), Some(this), this_reads),
+            (Some("again"), Some(&*before), old_reads),
+        ] {
+            let live = small_app().await;
+            if let Some(body) = marker {
+                let at = Path::from("apps/t/a/recreated");
+                live.put(&at, body.into()).await.unwrap();
+            }
+            if let Some(version) = node {
+                let body = old_node(version);
+                live.put(&Path::from("nodes/n9"), body.into())
+                    .await
+                    .unwrap();
+            }
+            restore_actor(&live, None, &[]).await.unwrap();
+            let filed = requests(&live).await;
+            assert_eq!(filed.len(), 1, "{node:?}");
+            let request = wasmkeep_cluster::actor_restore::Request::decode(&filed[0]).unwrap();
+            let app = wasmkeep_server::blobs::epoch(marker.map(str::as_bytes), None);
+            assert_eq!(request.app, says.then_some(app), "{node:?}");
+            let form = if says { "restore 4\n" } else { "restore 3\n" };
+            let head = format!("wasmkeep-{form}");
+            assert!(filed[0].starts_with(head.as_bytes()), "{node:?}");
+        }
+    }
+
+    /// A bucket in which the app becomes another once the staged database is written, and a
+    /// node of 0.26.0 is there from then on.
+    #[derive(Debug)]
+    struct Becomes {
+        inner: Store,
+        marker: &'static str,
+    }
+    impl std::fmt::Display for Becomes {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Becomes")
+        }
+    }
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for Becomes {
+        async fn put_opts(
+            &self,
+            at: &object_store::path::Path,
+            body: object_store::PutPayload,
+            options: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            use object_store::ObjectStoreExt as _;
+            let put = self.inner.put_opts(at, body, options).await?;
+            if at.as_ref().ends_with(".ltx") {
+                self.inner.put(&self.marker.into(), "again".into()).await?;
+                let node = old_node("0.26.0");
+                self.inner.put(&"nodes/n9".into(), node.into()).await?;
+            }
+            Ok(put)
+        }
+        async fn put_multipart_opts(
+            &self,
+            at: &object_store::path::Path,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(at, options).await
+        }
+        async fn get_opts(
+            &self,
+            at: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(at, options).await
+        }
+        fn delete_stream(
+            &self,
+            at: futures_util::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(at)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A live node of `t/a` that runs `version`.
+    fn old_node(version: &str) -> String {
+        let now = restore_guard::now_ms();
+        format!(
+            "wasmkeep-node 3\nlive beef\n{now}\nn9\nhttp://127.0.0.1:9\n{version}\nt/a\n\n\n\
+             serving\n\ntake front\n"
+        )
+    }
+
+    /// The app is restored as a whole, or created again, while the actor is read: no request is
+    /// filed, whichever node would carry it out, and nothing staged is left.
+    #[tokio::test]
+    async fn nothing_is_asked_of_an_app_that_became_another_meanwhile() {
+        for marker in ["apps/t/a/restored", "apps/t/a/recreated"] {
+            let inner = small_app().await;
+            let live: Store = std::sync::Arc::new(Becomes {
+                inner: inner.clone(),
+                marker,
+            });
+            let refused = restore_actor(&live, None, &[]).await.unwrap_err();
+            let said = format!("{refused:#}");
+            assert!(said.contains("Nothing was asked for"), "{marker}: {said}");
+            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(inner, "");
+            let left = keys.list_keys("state/t/a/restores/").await.unwrap();
+            assert_eq!(left, [], "{marker}");
+        }
     }
 
     /// The upgrade floor of `t/a`, which was never encrypted.

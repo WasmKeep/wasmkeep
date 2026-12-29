@@ -11,6 +11,29 @@ use crate::replication::SegmentId;
 /// not know the number refuses the request and replaces nothing.
 pub const HEADER: &str = "wasmkeep-restore 3";
 
+/// The first line of a request that says which app it was made for
+/// ([`Request::app`]): the node looks whether it is still that one.
+pub const HEADER_APP: &str = "wasmkeep-restore 4";
+
+/// The first version whose nodes read a request under [`HEADER_APP`]: major,
+/// minor and patch.
+const READS_APP: (u32, u32, u32) = (0, 26, 1);
+
+/// Whether a node whose heartbeat says `version` reads a request under
+/// [`HEADER_APP`]. One built from this very checkout does, whatever its number,
+/// if it is no release: a release says its number alone, and one of the number
+/// that this checkout still has may be older. One that does not read it refuses
+/// such a request and replaces nothing.
+pub fn reads_app(version: &str) -> bool {
+    let read = || {
+        let mut parts = version.split(['-', '+']).next()?.split('.');
+        let mut next = || parts.next()?.parse::<u32>().ok();
+        Some((next()?, next()?, next()?))
+    };
+    let this_build = version == crate::VERSION && version.contains('+');
+    this_build || read().is_some_and(|found| found >= READS_APP)
+}
+
 /// Validated description of a staged LTX snapshot. No credentials belong here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -24,6 +47,10 @@ pub struct Request {
     pub checksum: u64,
     /// Optional compare-and-replace head.
     pub if_head: Option<SegmentId>,
+    /// The app that the actor was read of, by its epoch: another one once the app
+    /// was deleted and created again, or restored as a whole. `None`: by a command
+    /// that does not say, or beside a node that would not read it.
+    pub app: Option<String>,
     /// Of an actor of a sharded map: the deploy (`seq` of the app's `current`)
     /// under which the map was held. Every deploy and rollback raises it, so
     /// another one is found out, whether or not it held the map again.
@@ -86,8 +113,12 @@ impl Request {
     pub fn encode(&self) -> Vec<u8> {
         let hold = self.hold.as_ref().map(Hold::encode).unwrap_or_default();
         let moment = self.moment.as_ref().map(Moment::encode);
+        let (header, app) = match &self.app {
+            Some(app) => (HEADER_APP, format!("app {app}\n")),
+            None => (HEADER, String::new()),
+        };
         format!(
-            "{HEADER}\n{}\n{} {} {}\n{}\n{hold}{}",
+            "{header}\n{}\n{} {} {}\n{}\n{app}{hold}{}",
             self.source,
             self.size,
             self.page_size,
@@ -104,9 +135,11 @@ impl Request {
             return None;
         }
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-        if lines.next()? != HEADER {
-            return None;
-        }
+        let names_app = match lines.next()? {
+            HEADER => false,
+            HEADER_APP => true,
+            _ => return None,
+        };
         let source = lines.next()?.to_owned();
         if source.is_empty() {
             return None;
@@ -134,6 +167,16 @@ impl Request {
                 txid: txid.parse().ok()?,
             })
         };
+        let app = if names_app {
+            let app = lines.next()?.strip_prefix("app ")?;
+            let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+            if app.len() != 16 || !app.bytes().all(hex) {
+                return None;
+            }
+            Some(app.to_owned())
+        } else {
+            None
+        };
         // Each at most once, in this order.
         let mut more = lines.next();
         let mut hold = None;
@@ -154,6 +197,7 @@ impl Request {
             page_size,
             checksum,
             if_head,
+            app,
             hold,
             moment,
         })
@@ -218,6 +262,28 @@ mod tests {
         assert_eq!(replay(Some("5 a"), None, 9, "a"), Some("done"));
     }
     #[test]
+    fn a_node_says_by_its_version_whether_it_reads_the_app_of_a_request() {
+        // A build of this very checkout, which says so; not the release of its number.
+        if crate::VERSION.contains('+') {
+            assert!(reads_app(crate::VERSION));
+        }
+        for (version, reads) in [
+            ("0.26.1", true),
+            ("0.26.1-rc1", true),
+            ("0.27.0", true),
+            ("1.0.0+build", true),
+            ("0.26.0", false),
+            ("0.26.0+0123456789ab", false),
+            ("0.25.0", false),
+            ("0.19.7", false),
+            ("0.26", false),
+            ("", false),
+            ("next", false),
+        ] {
+            assert_eq!(reads_app(version), reads, "{version}");
+        }
+    }
+    #[test]
     fn actor_restore_request_roundtrip_and_validation() {
         let request = Request {
             source: "backup run-1 4:8".into(),
@@ -228,6 +294,7 @@ mod tests {
                 generation: 5,
                 txid: 10,
             }),
+            app: None,
             hold: None,
             moment: None,
         };
@@ -265,7 +332,7 @@ mod tests {
             hold: Some(Hold { seq: 7, part: None }),
             ..held
         };
-        assert_eq!(Request::decode(&unread.encode()), Some(unread));
+        assert_eq!(Request::decode(&unread.encode()), Some(unread.clone()));
         for (was, is) in [
             ("hold 7 shard:seen=3", "hold"),
             ("hold 7 shard:seen=3", "hold 7 "),
@@ -274,6 +341,34 @@ mod tests {
             ("hold 7", "held 7"),
             ("seen=3\n", "seen=3\nhold 8\n"),
             (HEADER, "wasmkeep-restore 2"),
+        ] {
+            let other = body.replace(was, is);
+            assert!(Request::decode(other.as_bytes()).is_none(), "{other}");
+        }
+        // The same with the app that it is of: all of it in its order.
+        let of_app = Request {
+            app: Some("0123456789abcdef".into()),
+            moment,
+            ..unread
+        };
+        let body = String::from_utf8(of_app.encode()).unwrap();
+        assert!(
+            body.starts_with("wasmkeep-restore 4\n")
+                && body.ends_with("\n5:10\napp 0123456789abcdef\nhold 7\nat -7 5:9\n"),
+            "{body}"
+        );
+        assert_eq!(Request::decode(body.as_bytes()), Some(of_app));
+        for (was, is) in [
+            ("app 0123456789abcdef\n", ""),
+            ("app 0123456789abcdef", "app 0123456789ABCDEF"),
+            ("app 0123456789abcdef", "app 0123456789abcde"),
+            ("app 0123456789abcdef", "app 0123456789abcdef x"),
+            (
+                "app 0123456789abcdef\nhold 7",
+                "hold 7\napp 0123456789abcdef",
+            ),
+            // A node that reads no `app` must not take it for the form it knows.
+            (HEADER_APP, HEADER),
         ] {
             let other = body.replace(was, is);
             assert!(Request::decode(other.as_bytes()).is_none(), "{other}");

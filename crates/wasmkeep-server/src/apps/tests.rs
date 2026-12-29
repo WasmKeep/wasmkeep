@@ -1657,7 +1657,7 @@ async fn a_pre_jobs_floor_refuses_manifest_11_publish_and_restore() {
     for begun in [true, false] {
         let manifests = [two_classes(), manifest.clone()];
         let error = app
-            .check_restore(Some(minor), &manifests, begun)
+            .check_restore(Some(minor), &manifests, begun, crate::alarm::now_ms())
             .await
             .unwrap_err()
             .to_string();

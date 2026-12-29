@@ -761,7 +761,7 @@ pub(crate) fn wrote(hold: &Hold) -> bool {
 }
 
 /// Why the app's markers stop a pass ([`Cluster::fresh_app_epoch`]).
-enum Markers {
+pub(super) enum Markers {
     /// Deleted or restoring: the entry is dropped.
     Gone(String),
     /// Not read (the bucket did not answer): tried again later.
@@ -884,7 +884,7 @@ impl Cluster {
     /// bucket (ADR 0030, section 2: `recreated` and `restored`), or why the
     /// pass compacts nothing: the app has a tombstone or is restoring, or
     /// the bucket did not answer.
-    async fn fresh_app_epoch(&self) -> Result<String, Markers> {
+    pub(super) async fn fresh_app_epoch(&self) -> Result<String, Markers> {
         let root = self.state_root();
         let mut bodies = Vec::new();
         for marker in ["deleted", "restoring", "recreated", "restored"] {

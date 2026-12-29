@@ -46,6 +46,7 @@ pub mod hold;
 mod lost;
 mod manifest;
 mod readers;
+pub mod restore_lock;
 #[cfg(test)]
 mod tests;
 use crate::access::AccessRules;
@@ -349,7 +350,7 @@ pub(crate) async fn write_marker(
 
 /// Left by `deploy --recreate` (the tombstone's body): a node whose local
 /// files of the app hold another value removes them before it serves.
-const RECREATED: &str = "recreated";
+pub(crate) const RECREATED: &str = "recreated";
 
 /// The local copy of [`RECREATED`], in the app's folder under the data
 /// directory.

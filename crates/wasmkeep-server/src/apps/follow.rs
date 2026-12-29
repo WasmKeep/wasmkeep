@@ -160,6 +160,11 @@ const LOCAL_FAILURES_BEHIND: u32 = 3;
 /// over a read of the app's keys, before it applies a version.
 const SECRETS_WAIT: Duration = Duration::from_secs(2);
 
+/// How long a node that is about to open waits for the bucket's answer about
+/// `current`, once the check of the app has its own: a late answer is
+/// worth waiting for, a silent bucket is not.
+const CURRENT_WAIT: Duration = Duration::from_secs(2);
+
 /// Longest wait between attempts after a failed update.
 const FOLLOW_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
@@ -326,20 +331,64 @@ impl AppRef {
         }
     }
 
-    /// Until a check sent while the lease is valid settles it: `true` once
-    /// the app has no tombstone and was not created again since this node
-    /// prepared its local files (acquisitions may go on); `false` once this
-    /// node stopped serving it.
+    /// Opens the node, at its start and after every lapse of its lease (ADR
+    /// 0028, section 5, "How a node opens"): `true` once acquisitions may go
+    /// on, `false` once this node stopped serving the app.
+    ///
+    /// One round: the lease is valid, in an epoch; the app is checked
+    /// ([`Self::still_ours`]) and `current` read, both under it; then
+    ///
+    /// - the app is not this node's: it stops;
+    /// - `current` names a deploy later than the node runs, which this call
+    ///   did not try yet: it is taken, the secrets first as for any deploy,
+    ///   and another round follows (the build takes a while: a later deploy
+    ///   may have landed, the lease may have lapsed);
+    /// - else the node opens, for that epoch only: a lease that lapsed since
+    ///   the round began opens nothing, and another round follows.
+    ///
+    /// A deploy is tried once here, so the rounds end: one that cannot be
+    /// built is the loop's, with its backoff, and the node serves the one it
+    /// has, as it does when the bucket says nothing of `current` within
+    /// [`CURRENT_WAIT`] of the check's answer.
     async fn app_check(&self, service: &ActorService) -> bool {
+        // The latest deploy that this call tried to take.
+        let mut tried = service.deploy_seq();
         loop {
-            if !service.lease_valid_now() {
+            let Some(epoch) = service.lease_epoch_if_valid() else {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
-            }
-            match self.still_ours(service.local_app_dir()).await {
+            };
+            let (ours, current) = self.ours_and_current(service).await;
+            match ours {
+                // The version this node started with, or had when its lease
+                // lapsed, may be from before a deploy: it read `current`,
+                // then compiled, or stood still. An actor acquired now would
+                // run under it until the next check, a period later; a
+                // deploy that holds a map (`map repair`) counts on no node
+                // doing so.
+                Ok(true) if current.is_some_and(|seq| seq > tried.max(service.deploy_seq())) => {
+                    tried = current.unwrap_or(tried);
+                    let reads = service.app_reads();
+                    reads.read_now();
+                    reads.wait_for_secrets(SECRETS_WAIT).await;
+                    match self.update(service).await {
+                        Err(DeployError::Deleted(_)) => {
+                            self.stop(service).await;
+                            return false;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "a newer deploy could not be taken before this node serves; it serves the one it has, and tries again");
+                        }
+                        // It may be a later one than was seen.
+                        Ok(_) => tried = tried.max(service.deploy_seq()),
+                    }
+                }
                 Ok(true) => {
-                    service.app_checked();
-                    return true;
+                    if service.app_checked_in(epoch) {
+                        return true;
+                    }
+                    // The lease lapsed since this round began: nothing was
+                    // read under the one that the node has now.
                 }
                 Ok(false) => {
                     self.stop(service).await;
@@ -351,6 +400,38 @@ impl AppRef {
                 }
             }
         }
+    }
+
+    /// [`Self::still_ours`], and the sequence that `current` names, both
+    /// begun together. `current` has [`CURRENT_WAIT`] after the check's
+    /// answer, and no more: a bucket that is silent about it, or fails, says
+    /// nothing (`None`, as an app with no deploy), and does not hold a start
+    /// back for longer than that.
+    async fn ours_and_current(
+        &self,
+        service: &ActorService,
+    ) -> (Result<bool, DeployError>, Option<u64>) {
+        let ours = self.still_ours(service.local_app_dir());
+        let current = self.current();
+        tokio::pin!(ours, current);
+        let mut read = None;
+        let ours = loop {
+            tokio::select! {
+                // `current` first: a bucket that answers at once would
+                // otherwise end the check before the read was begun.
+                biased;
+                current = &mut current, if read.is_none() => read = Some(current),
+                ours = &mut ours => break ours,
+            }
+        };
+        if read.is_none() && matches!(ours, Ok(true)) {
+            read = tokio::time::timeout(CURRENT_WAIT, current).await.ok();
+        }
+        let seq = match read {
+            Some(Ok(current)) => current.map(|c| c.seq),
+            _ => None,
+        };
+        (ours, seq)
     }
 
     /// Stops `service` for an app that is no longer this node's. Only a

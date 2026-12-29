@@ -318,10 +318,19 @@ async fn a_backup_verified_late_is_as_old_as_its_copy() {
     tokio::time::sleep(Duration::from_millis(2100)).await;
     let mut timer = t.start(&[]);
     let state = t.wait(&mut timer, "verified").await;
+    // The metrics are written right after the state.
+    let copy = async || loop {
+        let metrics = fs::read_to_string(t.dir.path().join("shop.prom")).unwrap();
+        let first = metrics.lines().next().unwrap().to_owned();
+        if !first.ends_with(" 0") {
+            return first;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let first = tokio::time::timeout(Duration::from_secs(20), copy()).await;
+    let first = first.expect("the metrics never have a verified copy");
     timer.kill().await.unwrap();
     assert!(state["last_verified"].as_u64().unwrap() >= began + 2);
-    let metrics = fs::read_to_string(t.dir.path().join("shop.prom")).unwrap();
-    let first = metrics.lines().next().unwrap();
     assert_eq!(state["copy_began"], began);
     assert!(
         first.ends_with(&format!(" {began}")),

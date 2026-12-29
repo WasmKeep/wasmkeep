@@ -109,10 +109,16 @@ async fn restore_fence_stops_nodes_and_invalidates_offline_files() {
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !wasmkeep_server::apps::live_nodes(store.clone(), "", "default", "shop")
-            .await
-            .unwrap()
-            .is_empty()
+        while !wasmkeep_server::apps::live_nodes(
+            store.clone(),
+            "",
+            "default",
+            "shop",
+            super::now_ms(),
+        )
+        .await
+        .unwrap()
+        .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -290,6 +296,7 @@ async fn actor_restore_replaces_at_a_new_head_and_survives_a_second_node() {
         page_size: all.page_size,
         checksum: all.post_apply.value(),
         if_head: None,
+        app: None,
         hold: None,
         moment: None,
     };
@@ -445,6 +452,7 @@ async fn actor_restore_refuses_absent_conflicting_corrupt_and_other_page_size() 
             page_size,
             checksum: 1,
             if_head,
+            app: None,
             hold: None,
             moment: None,
         };
@@ -545,6 +553,7 @@ pub(super) async fn actor_restore_stage_at(
         page_size: all.page_size,
         checksum: all.post_apply.value(),
         if_head: None,
+        app: None,
         hold: None,
         moment: None,
     };
@@ -1539,6 +1548,77 @@ async fn actor_restore_finds_a_deploy_out_until_it_replaces() {
     assert_eq!(read(a.addr, "lifted").await, "2");
 }
 
+/// A restore is of the app that its actor was read of: not carried out in one
+/// that was created again since, over an actor of the same name, nor while that
+/// cannot be read. A request of a command that does not say is carried out.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_is_not_carried_out_in_an_app_created_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let recreated = "apps/default/default/recreated";
+    let again = Key::from(recreated);
+    store.put(&again, "again".into()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &seen, lease, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "born", 1).await;
+    let mut stage = actor_restore_stage(&store, "born").await;
+    let more = async || send(a.addr, "POST", "/actor/t/born/durable", "").await.body;
+    assert_eq!(more().await.trim(), "2");
+    // Of the app before.
+    stage.1.app = Some(wasmkeep_server::blobs::epoch(None, None));
+    let key = actor_restore_submit(&store, "born", "1111111111111111", &stage).await;
+    let why = actor_restore_outcome(&store, &key, "refused").await;
+    assert!(why.contains("created again"), "{why}");
+    assert_eq!(read(a.addr, "born").await, "2");
+    // Of this one. The bucket does not answer: neither carried out nor given up.
+    stage.1.app = Some(wasmkeep_server::blobs::epoch(Some(b"again"), None));
+    *flaky.fail_gets_of.lock().unwrap() = Some(recreated.to_owned());
+    let key = actor_restore_submit(&store, "born", "2222222222222222", &stage).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(store.head(&Key::from(key.clone())).await.is_ok());
+    assert_eq!(read(a.addr, "born").await, "2");
+    *flaky.fail_gets_of.lock().unwrap() = None;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(read(a.addr, "born").await, "1");
+    assert_eq!(more().await.trim(), "2");
+    // By a command before 0.26.1.
+    stage.1.app = None;
+    let key = actor_restore_submit(&store, "born", "3333333333333333", &stage).await;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(read(a.addr, "born").await, "1");
+}
+
+/// It is asked again just before the replacement, as the deploy is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_restore_finds_another_app_out_until_it_replaces() {
+    use futures_util::StreamExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &store, lease, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "over", 1).await;
+    let mut stage = actor_restore_stage(&store, "over").await;
+    let write = send(a.addr, "POST", "/actor/t/over/durable", "").await;
+    assert_eq!(write.body.trim(), "2");
+    stage.1.app = Some(wasmkeep_server::blobs::epoch(None, None));
+    let url = format!("ws://{}/actor/t/over", a.addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let key = actor_restore_submit(&store, "over", "3333333333333333", &stage).await;
+    // It closes the sockets once it has looked, and goes on 5 s later.
+    let close = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+    let close = close.unwrap().unwrap().unwrap();
+    assert!(close.is_close(), "{close:?}");
+    let restored = Key::from("apps/default/default/restored");
+    store.put(&restored, "0123".into()).await.unwrap();
+    let _ = ws.close(None).await;
+    drop(ws);
+    let why = actor_restore_outcome(&store, &key, "refused").await;
+    assert!(why.contains("restored as a whole"), "{why}");
+    assert_eq!(read(a.addr, "over").await, "2");
+}
+
 /// The node that carries a conditional restore out may first have to take the
 /// actor over: nothing that a client wrote has moved the head then.
 #[tokio::test(flavor = "multi_thread")]
@@ -1750,6 +1830,55 @@ async fn a_restore_request_older_than_it_may_live_restores_nothing() {
     let why = actor_restore_outcome_as(&store, &key, "refused").await;
     assert!(why.contains("older than it may live"), "{why}");
     assert_eq!(read(a.addr, "aged").await, "2", "restored");
+}
+
+/// The last look for the request goes past the time that it may live, and finds it: the
+/// time is asked after the look too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_request_that_grows_old_in_the_last_look_restores_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "looked", 1).await;
+    let stage = actor_restore_stage(&store, "looked").await;
+    let r = send(a.addr, "POST", "/actor/t/looked/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    let id = "00000000000000c2";
+    let key = restore_request_key("looked", id);
+    let ttl = Duration::from_millis(wasmkeep_cluster::control::RESTORE_TTL_MS);
+    let left = Duration::from_secs(5);
+    *flaky.listed_aged.lock().unwrap() = Some((key.clone(), ttl - left));
+    // Between the first look and the last one the staged database is read.
+    let (entered, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *flaky.hold_next_get_of.lock().unwrap() = Some(HeldRequest {
+        key: format!("{key}.ltx"),
+        entered,
+        release: released,
+    });
+    actor_restore_submit(&store, "looked", id, &stage).await;
+    let held = tokio::time::timeout(left, held).await;
+    held.expect("a never read it").unwrap();
+    let read_at = tokio::time::Instant::now();
+    let (entered, held) = oneshot::channel();
+    let (let_go, released) = oneshot::channel();
+    *flaky.hold_next_list_of.lock().unwrap() = Some(super::HeldListing {
+        prefix: key.rsplit_once('/').unwrap().0.to_owned(),
+        entered,
+        release: released,
+    });
+    tokio::time::sleep(left - Duration::from_millis(400)).await;
+    release.send(()).unwrap();
+    let held = tokio::time::timeout(Duration::from_secs(1), held).await;
+    held.expect("no last look").unwrap();
+    tokio::time::sleep_until(read_at + left + Duration::from_millis(100)).await;
+    let_go.send(()).expect("it was not waited for");
+    let why = actor_restore_outcome_as(&store, &key, "refused").await;
+    assert!(why.contains("older than it may live"), "{why}");
+    assert_eq!(read(a.addr, "looked").await, "2", "restored");
 }
 
 /// `a`'s replacement stalls, and `a` is gone. The request is removed while `b` is
@@ -2382,10 +2511,16 @@ async fn restore_quiet_wait_counts_from_a_stopped_nodes_last_write() {
     follow.abort();
     drop(node);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !wasmkeep_server::apps::live_nodes(store.clone(), "", "default", "shop")
-            .await
-            .unwrap()
-            .is_empty()
+        while !wasmkeep_server::apps::live_nodes(
+            store.clone(),
+            "",
+            "default",
+            "shop",
+            super::now_ms(),
+        )
+        .await
+        .unwrap()
+        .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2589,7 +2724,7 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
     // node, which it names as one that cannot serve the app, then the app.
     let check = AppRef::new(Arc::clone(&target), "", "default", "shop")
         .as_version(NINETEEN)
-        .check_restore(Some(NINETEEN), &[], false)
+        .check_restore(Some(NINETEEN), &[], false, super::now_ms())
         .await
         .unwrap();
     assert_eq!(check.shut_out, ["old (default/default, 0.18.6)"]);
@@ -2738,10 +2873,16 @@ async fn a_restore_in_place_then_a_delete_and_recreate_keeps_generations_above()
     assert!(deleted_history >= 2, "{deleted_history}");
     stop(b, follow).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !wasmkeep_server::apps::live_nodes(store.clone(), "", "default", "shop")
-            .await
-            .unwrap()
-            .is_empty()
+        while !wasmkeep_server::apps::live_nodes(
+            store.clone(),
+            "",
+            "default",
+            "shop",
+            super::now_ms(),
+        )
+        .await
+        .unwrap()
+        .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

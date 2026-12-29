@@ -106,22 +106,39 @@ pub(super) async fn acquire_lock(
     path: &str,
     binding: &Value,
 ) -> anyhow::Result<(object_store::UpdateVersion, String)> {
+    use apps::restore_lock;
     let path = Key::parse(path)?;
-    let mode = match store.get(&path).await {
-        Ok(current) => {
-            let version = object_store::UpdateVersion {
-                e_tag: current.meta.e_tag.clone(),
-                version: current.meta.version.clone(),
-            };
-            let bytes = current.bytes().await?;
-            ensure!(
-                bytes.starts_with(b"unlocked "),
-                "operation already locked at {path}; stop the old CLI and wait 40 seconds before clearing only this lock"
-            );
-            PutMode::Update(version)
+    let mut end = restore_lock::Watch::default();
+    let mut said = false;
+    let mode = loop {
+        match store.get(&path).await {
+            Ok(current) => {
+                let version = object_store::UpdateVersion {
+                    e_tag: current.meta.e_tag.clone(),
+                    version: current.meta.version.clone(),
+                };
+                let bytes = current.bytes().await?;
+                if bytes.starts_with(b"unlocked ") {
+                    break PutMode::Update(version);
+                }
+                match end.is_over(&bytes) {
+                    Some(true) => break PutMode::Update(version),
+                    Some(false) => {
+                        if !std::mem::replace(&mut said, true) {
+                            eprintln!(
+                                "`wasmkeep state seal --finish` or `rotate-key --finish` of the app is at work, or was cut off: waiting for a minute at most"
+                            );
+                        }
+                        tokio::time::sleep(restore_lock::LOOK_EVERY).await;
+                    }
+                    None => bail!(
+                        "operation already locked at {path}; stop the old CLI and wait 40 seconds before clearing only this lock"
+                    ),
+                }
+            }
+            Err(object_store::Error::NotFound { .. }) => break PutMode::Create,
+            Err(e) => return Err(e.into()),
         }
-        Err(object_store::Error::NotFound { .. }) => PutMode::Create,
-        Err(e) => return Err(e.into()),
     };
     let nonce = wasmkeep_cluster::control::new_request_id();
     let body = encode_bounded(&json!({"holder":nonce,"binding":binding}), META_MAX - 1)?;
@@ -177,10 +194,41 @@ async fn save_journal(store: &Store, path: &str, journal: &Value) -> anyhow::Res
     replace_conditional(store, path, encode_bounded(journal, META_MAX - 1)?).await
 }
 
-async fn nodes(args: &Restore, store: &Store, prefix: &str) -> anyhow::Result<()> {
+/// "Now" by the bucket's clock, or a moment before: the date of the lock that this command
+/// has just written, and the time since. Which nodes run is told by it, as every command that
+/// writes tells it (ADR 0028, amendment of 2026-12-29): by the clock of a machine that is
+/// ahead, a node that runs has stopped.
+struct BucketClock {
+    stored_ms: u64,
+    /// When it was read, by a clock that goes on while the machine sleeps.
+    read_ms: u64,
+}
+
+impl BucketClock {
+    /// `lock` is the lock's key, once it is held.
+    async fn of(store: &Store, lock: &str) -> anyhow::Result<Self> {
+        let stored_ms = stored_ms(store, lock).await?;
+        ensure!(
+            stored_ms > 0,
+            "the bucket gave no usable date for {lock}, just written: this command tells by it which nodes run, and does not go by this machine's clock instead"
+        );
+        Ok(Self {
+            stored_ms,
+            read_ms: wasmkeep_cluster::lease::steady_ms(),
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        let since = wasmkeep_cluster::lease::steady_ms().saturating_sub(self.read_ms);
+        self.stored_ms.saturating_add(since)
+    }
+}
+
+/// Refuses while a node of the app runs, at `now_ms`, or the app is deleted.
+async fn nodes(args: &Restore, store: &Store, prefix: &str, now_ms: u64) -> anyhow::Result<()> {
     let (tenant, app) = &args.app;
     ensure!(
-        apps::live_nodes(Arc::clone(store), prefix, tenant, app)
+        apps::live_nodes(Arc::clone(store), prefix, tenant, app, now_ms)
             .await?
             .is_empty(),
         "live nodes still serve {tenant}/{app}; stop them before restoring"
@@ -1065,8 +1113,13 @@ async fn execute_in(
             "operation {id} was aborted: {name} was not restored; nothing changed"
         );
         ensure!(
+            journal["undoes"].as_str() != Some(id),
+            "operation {id} is being undone, by operation {}; nothing changed",
+            journal["nonce"].as_str().unwrap_or("unknown")
+        );
+        ensure!(
             journal["nonce"].as_str() == Some(id),
-            "operation {id} is unknown or no longer active; nothing changed"
+            "operation {id} is unknown or no longer active: it never began, or it was undone, or {name} was restored again since; nothing changed"
         );
     }
     if let Some(id) = journal["nonce"].as_str() {
@@ -1093,7 +1146,7 @@ async fn execute_in(
             // Refused before the lock and its wait, if it is.
             marker_before(target, &base, &name, &state_root(tp, &name), &journal).await?;
         }
-        nodes(args, target, tp).await?;
+        nodes(args, target, tp, now_ms()?).await?;
         if let Some(change) = change {
             change
                 .begin_with_details(journal["run"].as_str(), None)
@@ -1102,12 +1155,13 @@ async fn execute_in(
         let lock = key(&base, "restore-lock");
         let (version, nonce) = acquire_lock(target, &lock, &journal["binding"]).await?;
         let result = async {
+            let clock = BucketClock::of(target, &lock).await?;
             ensure!(
                 optional(target, &fence).await? == existing,
                 "restore changed while acquiring lock"
             );
             tokio::time::sleep(late).await;
-            nodes(args, target, tp).await?;
+            nodes(args, target, tp, clock.now_ms()).await?;
             if empty_root {
                 // Persist cancellation before deleting anything: a failed cleanup
                 // must be retried with --abort, never resumed as a partial copy.
@@ -1118,7 +1172,7 @@ async fn execute_in(
                 if journal["binding"]["deploy"] == "Backup" {
                     clear_deploy(target, &base, lanes).await?;
                 }
-                nodes(args, target, tp).await?;
+                nodes(args, target, tp, clock.now_ms()).await?;
                 // The marker stays another one than the app had before, so no node goes on with
                 // what it keeps of the app. It is not this restore's either: that one is done
                 // for whoever finds its own.
@@ -1435,7 +1489,9 @@ async fn execute_in(
     if let Some(endpoint) = archive_endpoint {
         binding["from_endpoint"] = json!(endpoint);
     }
-    nodes(args, target, tp).await?;
+    // Before the lock nothing is written, so the bucket's clock is not known: this look and
+    // the check below go by this machine's, and both are repeated once it is.
+    nodes(args, target, tp, now_ms()?).await?;
     wasi3_nodes(args, target, tp, &wasi3).await?;
     let floor_note = |check: &apps::RestoreCheck| -> Option<String> {
         let floor = check.raise?;
@@ -1449,7 +1505,7 @@ async fn execute_in(
     // the state root is this restore's, whatever version began it.
     let begun = |journal: &Value| journal["phase"] == "clear" || journal["phase"] == "copy";
     let checked = gated
-        .check_restore(archived_floor, &manifests, begun(&journal))
+        .check_restore(archived_floor, &manifests, begun(&journal), now_ms()?)
         .await;
     let checked = if existing.is_some() && !begun(&journal) {
         checked.context(
@@ -1510,7 +1566,9 @@ async fn execute_in(
     });
     let plan = Plan::new(&into, &reading, &id, places, actors, &run.files)?;
     let adoption = plan.check().await.map_err(unchanged)?;
-    plan.gate(&gated, checked.raise).await.map_err(unchanged)?;
+    plan.gate(&gated, checked.raise, now_ms()?)
+        .await
+        .map_err(unchanged)?;
     for note in plan.notes(adoption.as_ref()) {
         eprintln!("{note}");
     }
@@ -1561,8 +1619,9 @@ async fn execute_in(
     }
     let (lock_version, lock_nonce) = acquire_lock(target, &lock, &binding).await?;
     let result = async {
-        nodes(args, target, tp).await?;
-        gated.check_restore(archived_floor, &manifests, begun(&journal)).await?;
+        let clock = BucketClock::of(target, &lock).await?;
+        nodes(args, target, tp, clock.now_ms()).await?;
+        gated.check_restore(archived_floor, &manifests, begun(&journal), clock.now_ms()).await?;
         ensure!(optional(target, &fence).await? == existing, "restore changed while acquiring lock; retry");
         if existing.is_none() {
             ensure!(args.in_place || list_bounded(target, &state).await?.is_empty(),
@@ -1574,6 +1633,10 @@ async fn execute_in(
             journal["run"] = json!(id);
             journal["phase"] = json!("clear");
             journal["undoing"] = json!(true);
+            // An operation of its own: else who asks for the one that it undoes is told that
+            // it was done. Once per undo, since a retry finds its run in the journal.
+            journal["undoes"] = journal["nonce"].take();
+            journal["nonce"] = json!(wasmkeep_cluster::control::new_request_id());
             save_journal(target, &fence, &journal).await?;
         }
         if existing.is_none() {
@@ -1594,21 +1657,17 @@ async fn execute_in(
         // The fence and `restored` are written: then the marker. The quiet
         // wait below does not count on it (it waits on the node leases).
         announce(target, tp, &args.app).await?;
-        nodes(args, target, tp).await?;
+        nodes(args, target, tp, clock.now_ms()).await?;
         // The quiet wait (ADR 0033): until no write an old holder of the app
         // sent can still land. Every time is a bucket stamp, never a node's
         // clock against this one's. Expired live leases are fenced first, so
         // the listing after it carries the fence's stamp.
         apps::fence_app_nodes(target, tp, &args.app.0, &args.app.1, &mut |_| {}).await?;
-        // The bucket's clock: `restored` was written just above, so its stamp
-        // plus the time since this read is at most the bucket's now.
-        let probe = stored_ms(target, &key(&base, "restored")).await?;
-        let probed = tokio::time::Instant::now();
         let fence_stored = stored_ms(target, &fence).await?;
         let mut listed = app_nodes(target, tp, &name).await?;
         let mut settled = false;
         for _ in 0..wasmkeep_cluster::restore_fence::QUIET_ROUNDS {
-            let bucket_now = probe.saturating_add(u64::try_from(probed.elapsed().as_millis())?);
+            let bucket_now = clock.now_ms();
             let wait = wasmkeep_cluster::restore_fence::quiet_wait_ms(
                 listed.complete && !args.force, listed.newest_ms, fence_stored, bucket_now, late_ms);
             if wait > 0 {
@@ -1626,7 +1685,7 @@ async fn execute_in(
         }
         ensure!(settled, "a node of {name} still writes its node lease ({}); stop it before restoring",
             listed.seen.keys().cloned().collect::<Vec<_>>().join(", "));
-        nodes(args, target, tp).await?;
+        nodes(args, target, tp, clock.now_ms()).await?;
 
         if journal["phase"] == "prepare" {
             // The app may have been encrypted since the first look, up to the end
@@ -1771,18 +1830,18 @@ async fn execute_in(
         // a resume in clear or copy included: the nodes are listed again
         // after it, then the gate runs on the floor the target now has.
         // `--abort` leaves the floor.
-        let checked = gated.check_restore(archived_floor, &manifests, begun(&journal)).await?;
-        gated.settle_restored_floor(checked.raise).await?;
+        let checked = gated.check_restore(archived_floor, &manifests, begun(&journal), clock.now_ms()).await?;
+        gated.settle_restored_floor(checked.raise, clock.now_ms()).await?;
         if let Some(floor) = checked.raise {
             println!("Upgrade floor of {name} set to {floor}: no node of an older version starts for it.{}",
                 floor_note(&checked).map(|note| format!(" So {note}.")).unwrap_or_default());
-            ensure!(gated.check_restore(archived_floor, &manifests, begun(&journal)).await?.raise.is_none(),
+            ensure!(gated.check_restore(archived_floor, &manifests, begun(&journal), clock.now_ms()).await?.raise.is_none(),
                 "the upgrade floor of {name} changed while it was written; run the restore again");
         }
         // The data keys of a run that is encrypted: before the state it
         // replaces is removed, so that a bucket that refuses them has lost
         // nothing, and before its history. On every run, a resume included.
-        plan.gate(&gated, None).await?;
+        plan.gate(&gated, None, clock.now_ms()).await?;
         let settled = plan.settle().await?;
         // Here no node is live, and nothing that one sent may still land. Also on a resume,
         // which finds it written or writes it.
@@ -1792,7 +1851,7 @@ async fn execute_in(
             println!("{name} records heads here from now on, for good (`wasmkeep app format`): an encrypted app needs it.");
         }
         if journal["phase"] == "clear" {
-            nodes(args, target, tp).await?;
+            nodes(args, target, tp, clock.now_ms()).await?;
             if journal["undoing"] == true {
                 clear_deploy(target, &base, lanes).await?;
             }
@@ -1804,7 +1863,7 @@ async fn execute_in(
             save_journal(target, &fence, &journal).await?;
         }
         ensure!(journal["phase"] == "copy", "unknown restore phase");
-        nodes(args, target, tp).await?;
+        nodes(args, target, tp, clock.now_ms()).await?;
         // History first: every actor's, whole, before anything below.
         let (mut actors, mut objects) = (0, 0);
         for path in &run.actors {
@@ -1858,7 +1917,7 @@ async fn execute_in(
         // every run: a resume in clear removed it with the app's state.
         let restored = wasmkeep_cluster::restored_to::RestoredTo {
             generation: collected.saturating_sub(1),
-            at_ms: probe.saturating_add(u64::try_from(probed.elapsed().as_millis())?),
+            at_ms: clock.now_ms(),
             id: text(&journal, "nonce")?.to_owned(),
         };
         wasmkeep_cluster::restored_to::write(&keys, &wasmkeep_cluster::restored_to::key(&root), &restored)
@@ -1882,7 +1941,7 @@ async fn execute_in(
         let namespaces = blob_namespaces(&run, &source_root)?;
         let files = files::restore_app(archive, ap, app, &reading, namespaces, target, &base, &state, lanes).await?;
         if files > 0 { println!("Restored {files} files of {name}; each written after its actor's row, so a file may be newer than the rows that name it."); }
-        nodes(args, target, tp).await?;
+        nodes(args, target, tp, clock.now_ms()).await?;
         if choice == DeployChoice::Backup {
             // A collection of the app (`wasmkeep deploy`, `assets collect`)
             // sends no delete once the fence is there, and one it sent before
@@ -1897,7 +1956,7 @@ async fn execute_in(
                     || optional(target, &key(&base, "current")).await?.is_some()
                     || target.list(Some(&Key::parse(key(&base, "_assets"))?))
                         .try_next().await?.is_some());
-            let bucket_now = probe.saturating_add(u64::try_from(probed.elapsed().as_millis())?);
+            let bucket_now = clock.now_ms();
             let quiet_at = fence_stored
                 .saturating_add(wasmkeep_cluster::restore_fence::STAMP_RESOLUTION_MS)
                 .saturating_add(late_ms);
@@ -1953,12 +2012,12 @@ async fn execute_in(
                 println!("Sealed secrets are bound to their prefix: run wasmkeep secrets reset for {name}.");
             }
         }
-        nodes(args, target, tp).await?;
+        nodes(args, target, tp, clock.now_ms()).await?;
         lanes.step("checking the restored actors", actors, objects);
         let keepers =
             verify_target(&run, &source_root, target, &settled.opener, &state, lanes).await?;
         // How the app stands, once all of it was read back and before a node may.
-        let says = settled.finish(args.in_place).await?;
+        let says = settled.finish(args.in_place, journal["before_restore"].as_str()).await?;
         // Once the fence is gone a node may write: nothing of this restore
         // may land after it, on a file or a pointer written since.
         wait_settled(&settle, late_ms, "A write of this restore got no answer: opening the app in").await;
@@ -2071,6 +2130,37 @@ pub(super) async fn imports_blobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a `state seal --finish` that was cut off left is waited out, and nobody has to take
+    /// it away. Any other holder is refused at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_was_cut_off_holds_no_restore_up_for_long() {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let binding = json!({"run":"r"});
+        let left = json!({"binding":{"operation":"state-finish"},"holder":"0123456789abcdef"});
+        json_put(&store, "lock", &left, false).await.unwrap();
+        let began = tokio::time::Instant::now();
+        let (_, nonce) = acquire_lock(&store, "lock", &binding).await.unwrap();
+        let took = began.elapsed().as_secs();
+        assert!((60..90).contains(&took), "{took}");
+        let now = optional(&store, "lock").await.unwrap().unwrap();
+        assert!(String::from_utf8(now).unwrap().contains(&nonce));
+        assert!(acquire_lock(&store, "lock", &binding).await.is_err());
+        assert_eq!(began.elapsed().as_secs(), took);
+    }
+
+    /// The time since the lock was read is told by a clock that counts the machine's sleep,
+    /// which `Instant` does not: by that one the bucket's dates would run ahead of "now".
+    #[tokio::test(start_paused = true)]
+    async fn the_buckets_clock_goes_on_while_the_machine_sleeps() {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        acquire_lock(&store, "lock", &json!({})).await.unwrap();
+        let clock = BucketClock::of(&store, "lock").await.unwrap();
+        // The test's `Instant` alone.
+        tokio::time::advance(Duration::from_secs(3_600)).await;
+        let ahead = clock.now_ms() - stored_ms(&store, "lock").await.unwrap();
+        assert!(ahead < 60_000, "{ahead}");
+    }
 
     #[tokio::test]
     async fn restore_late_unlock_cannot_release_the_next_holder() {

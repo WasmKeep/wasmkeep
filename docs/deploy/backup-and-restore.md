@@ -796,8 +796,10 @@ an upload in flight on a node that crashed or froze, landing after the restore
 cleared or copied the state. The command first fences every expired `live`
 lease of the app, then lists `nodes/` and reads the node lease of each of the
 app's nodes. It measures every time on the bucket's clock, from the
-`Last-Modified` stamps of these objects and of its own `restored` marker,
-never from a node's clock or the operator's:
+`Last-Modified` stamps of these objects and of the lock that it holds, never
+from a node's clock or the operator's. By the same clock it tells, from the
+lock on, which nodes still run (from 0.26.1; before, by the operator's, and on a
+machine more than a few seconds ahead a node that ran passed for stopped):
 
 - **No node of the app has a node lease here** (a restore into a fresh prefix,
   as the drill does): no wait. A node acquires an actor only after its node
@@ -988,7 +990,10 @@ After an error, rerun with the same options; the journal pins the run even
 if `latest` moved. A process killed while holding
 `apps/<tenant>/<app>/restore-lock` requires an operator to confirm that the
 old restore process is stopped, wait at least 40 seconds for its outstanding
-requests, delete **only that lock**, and rerun. An unlocked lock record is
+requests, delete **only that lock**, and rerun. From 0.26.1, `state seal
+--finish` and `state rotate-key --finish` take the same lock for a moment, and
+nobody has to clear theirs: a restore waits for it, for a minute at most if the
+command was killed. An unlocked lock record is
 reused conditionally. Ordinary exits hold the lock for 40 seconds after a
 request that got no answer, and release it at once when every request was
 answered (above), so a late deletion cannot remove a later restore fence. If
@@ -1032,7 +1037,7 @@ above before any recovery command.
 | `clear` | For an empty-root restore, run `backup restore --abort --from ARCHIVE --bucket TARGET --app TENANT/APP` to return to an empty state root. For an in-place restore, state may be partly deleted. Retry the original options, or restore the pinned `before_restore` run with `--in-place --deploy backup`. The fence stays closed. |
 | `copy` | State or deploy may be partial, including conflicting stray keys. An empty-root restore can always use `--abort`, even if its archive run is lost; it has no undo run. For an in-place restore, abort is refused. Retry after repairing a transient error, or select the pinned undo run as below. Undo returns the journal to `clear`, removes failed-copy state and deploy payloads, preserves generation floors, and copies the undo under the same fence. |
 | `abort` | Empty-root cleanup was interrupted. Rerun `--abort`; normal resume is refused. Cleanup is idempotent and the fence remains until it completes. Afterwards `--resume` with that operation ID fails and says that it was aborted. |
-| Undo `clear` / `copy` | Rerun the exact undo options. The journal now pins the undo run and resumes that operation. Partial undo again requires `--force`; actors not covered remain absent. |
+| Undo `clear` / `copy` | Rerun the exact undo options. The undo has an operation ID of its own from 0.26.1; `--resume` with the ID of the restore that it undoes fails and names it. The journal now pins the undo run and resumes that operation. Partial undo again requires `--force`; actors not covered remain absent. |
 
 ```bash
 wasmkeep backup restore --from s3://archive/prod --bucket s3://live/prod \

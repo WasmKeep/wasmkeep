@@ -134,6 +134,19 @@ pub enum OperateError {
         .0.join(", ")
     )]
     Asked(Vec<String>),
+    /// A restore of the whole app holds its lock.
+    #[error(
+        "a restore of the whole app is at work, or was cut off: it holds {0}. What it brings may be \
+         in the clear, or under an older data key. Let it end, or go on with it (`wasmkeep backup \
+         restore` says how), then run this again. Nothing written"
+    )]
+    Restoring(String),
+    /// The end was sent, and the time in which it may act passed without an answer.
+    #[error(
+        "the bucket did not say in time whether it took the new state-keys/current. Run this again \
+         in a minute: it says how the app stands, and goes on from there"
+    )]
+    NoAnswerInTime,
     /// Something still needs what the app would take no more.
     #[error("{0}")]
     Left(Box<Left>),

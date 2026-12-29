@@ -870,7 +870,26 @@ hand; what is stored has what that needs (section 2).
       back what it had said, and whether the whole app was restored since, which may have
       brought objects behind where the reading was (the id in `restored-to`, read at 3
       too). If so it begins again at 2, three times at most;
-   6. the line, on the condition that it is still the one of 1.
+   6. the lock of a restore of the whole app, `restore-lock`, which every version of
+      `backup restore` takes before it writes anything, and holds until its fence is gone.
+      The fence is another object than the line, so no condition covers both, and a look on
+      each side leaves a moment between the last look and the write. Held by a restore, it
+      refuses. Under it the command looks once more for the fence of a restore that was cut
+      off, and for one that ended since 5, after which it begins again at 2. Held by another
+      `--finish`, it waits, and asks 5 again before each try;
+   7. the line, on the condition that it is still the one of 1, and the lock is let go.
+
+   **The lock of a `--finish` that was cut off holds nobody up for long.** The command sends
+   nothing later than 20 seconds from before it asked for the lock, by a clock that counts
+   the machine's sleep, and what it had sent lands within 40 more. So a restore, or another
+   `--finish`, that has seen the same lock of a `--finish` for those 60 seconds takes it
+   over. The command itself leaves the lock there if the bucket did not say whether it took
+   the line. An older `backup restore` refuses such a lock, and says to clear it by hand.
+
+   **Not covered:** a `--finish` from before 0.26.1 takes no lock. So `backup restore` still
+   looks at the line as its last step before it takes its fence away, and fails if it is
+   another one than it began with. An older `--finish` whose write lands after that look is
+   seen by neither.
 
    So `rotate-key --finish` can end a rotation while plain objects are left, which need no
    key; it says how many, and that whoever can write to the bucket needs none either until
