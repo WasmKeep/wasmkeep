@@ -2412,6 +2412,9 @@ impl Cluster {
     }
 }
 
+#[path = "witness/reserve.rs"]
+pub(crate) mod reserve;
+
 /// Atomic replacement in the destination directory. Only committed names
 /// are read. An installation or a removal syncs the one directory it
 /// changed, and the parent of each directory created since the last sync,
@@ -2432,6 +2435,41 @@ struct RealDisk {
     /// Nanoseconds spent in fsyncs (a file's, then its installation's and
     /// its parents'), added up until the store's state reads them.
     fsync_ns: Arc<AtomicU64>,
+    /// The room kept for landings and seals.
+    reserve: reserve::Reserve,
+}
+/// Why a file was not staged.
+enum Unstaged {
+    /// The disk, or the user's part of it, is full.
+    Full(Error),
+    Other(Error),
+}
+impl From<Unstaged> for Error {
+    fn from(why: Unstaged) -> Self {
+        match why {
+            Unstaged::Full(e) | Unstaged::Other(e) => e,
+        }
+    }
+}
+/// [`io`], telling a full disk from the rest.
+fn unstaged(doing: &str, path: &Path) -> impl FnOnce(std::io::Error) -> Unstaged {
+    move |e| {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        let full = matches!(e.kind(), StorageFull | QuotaExceeded);
+        let e = io(doing, path)(e);
+        if full {
+            Unstaged::Full(e)
+        } else {
+            Unstaged::Other(e)
+        }
+    }
+}
+#[derive(Debug)]
+enum Synced {
+    No,
+    Yes,
+    /// It failed, and is not tried again: a second one can say that all is well when it is not.
+    Failed(Error),
 }
 #[derive(Debug)]
 enum Pending {
@@ -2439,7 +2477,7 @@ enum Pending {
         key: PathBuf,
         temp: PathBuf,
         file: File,
-        synced: bool,
+        synced: Synced,
     },
     Remove(PathBuf),
 }
@@ -2480,7 +2518,9 @@ impl RealDisk {
             )),
             std::fs::TryLockError::Error(e) => io("locking", &path)(e),
         })?;
+        let data = root.parent().unwrap_or(&root).to_path_buf();
         let mut disk = Self {
+            reserve: reserve::Reserve::open(&data),
             root,
             _lock: lock,
             pending: None,
@@ -2607,41 +2647,24 @@ impl Disk for RealDisk {
         Ok(out)
     }
     fn stage(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
-        if self.pending.is_some() {
-            return Err(Error::Disk(format!("{key} while another file is staged")));
+        Ok(self.write(key, bytes)?)
+    }
+    fn stage_kept(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
+        // Before it is tried: a rename that finds no room for its folder has begun to install,
+        // and the store then refuses everything until the node starts again.
+        if self.reserve.kept() && self.reserve.short() {
+            self.reserve.give_back();
         }
-        let key = self.root.join(key);
-        let parent = key.parent().ok_or(Error::Invalid)?;
-        // Each directory created is remembered until its parent is synced.
-        let mut missing = Vec::new();
-        let mut dir = parent;
-        while !dir.exists() {
-            missing.push(dir.to_path_buf());
-            dir = dir.parent().ok_or_else(|| odd(&key))?;
-        }
-        for dir in missing.into_iter().rev() {
-            match fs::create_dir(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(io("creating", &dir)(e)),
+        match self.write_synced(key, bytes) {
+            Err(Unstaged::Full(_)) if self.reserve.kept() => {
+                self.reserve.give_back();
+                Ok(self.write_synced(key, bytes)?)
             }
-            self.unsynced.push(dir);
+            staged => Ok(staged?),
         }
-        let temp = parent.join(".pending");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temp)
-            .map_err(io("opening", &temp))?;
-        file.write_all(bytes).map_err(io("writing", &temp))?;
-        self.pending = Some(Pending::Write {
-            key,
-            temp,
-            file,
-            synced: false,
-        });
-        Ok(())
+    }
+    fn keeps_room(&mut self) -> bool {
+        self.reserve.keep()
     }
     fn sync_file(&mut self, key: &str) -> Result<(), Error> {
         let started = std::time::Instant::now();
@@ -2664,6 +2687,87 @@ impl Disk for RealDisk {
     }
 }
 impl RealDisk {
+    /// [`Self::write`], and the file synced: a file system that finds out only then that it is
+    /// full still installed nothing. Any other error is [`Disk::sync_file`]'s to tell, after
+    /// which the store refuses everything.
+    fn write_synced(&mut self, key: &str, bytes: &[u8]) -> Result<(), Unstaged> {
+        self.write(key, bytes)?;
+        let started = std::time::Instant::now();
+        let synced = match &mut self.pending {
+            Some(Pending::Write { file, synced, .. }) => {
+                let done = file.sync_all();
+                #[cfg(test)]
+                let done = tests::refuses_sync(&self.root).map_or(done, Err);
+                match done.map_err(unstaged("syncing", &self.root.join(key))) {
+                    Err(Unstaged::Other(e)) => {
+                        *synced = Synced::Failed(e);
+                        Ok(())
+                    }
+                    done => {
+                        *synced = Synced::Yes;
+                        done
+                    }
+                }
+            }
+            _ => Ok(()),
+        };
+        self.synced_for(started);
+        if synced.is_err()
+            && let Some(Pending::Write { temp, .. }) = self.pending.take()
+        {
+            let _ = fs::remove_file(temp);
+        }
+        synced
+    }
+    /// Writes the file beside where it is to be.
+    fn write(&mut self, key: &str, bytes: &[u8]) -> Result<(), Unstaged> {
+        if self.pending.is_some() {
+            let busy = format!("{key} while another file is staged");
+            return Err(Unstaged::Other(Error::Disk(busy)));
+        }
+        let key = self.root.join(key);
+        let parent = key.parent().ok_or(Unstaged::Other(Error::Invalid))?;
+        #[cfg(test)]
+        if let Some(error) = tests::refuses(&self.root) {
+            return Err(unstaged("writing", &key)(error));
+        }
+        // Each directory created is remembered until its parent is synced.
+        let mut missing = Vec::new();
+        let mut dir = parent;
+        while !dir.exists() {
+            missing.push(dir.to_path_buf());
+            dir = dir.parent().ok_or_else(|| Unstaged::Other(odd(&key)))?;
+        }
+        for dir in missing.into_iter().rev() {
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(unstaged("creating", &dir)(e)),
+            }
+            self.unsynced.push(dir);
+        }
+        let temp = parent.join(".pending");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp)
+            .map_err(unstaged("opening", &temp))?;
+        file.write_all(bytes).map_err(|e| {
+            // What was written of it takes room that somebody else needs.
+            let _ = fs::remove_file(&temp);
+            unstaged("writing", &temp)(e)
+        })?;
+        self.pending = Some(Pending::Write {
+            key,
+            temp,
+            file,
+            synced: Synced::No,
+        });
+        Ok(())
+    }
+}
+impl RealDisk {
     fn synced_for(&self, started: std::time::Instant) {
         let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.fsync_ns.fetch_add(ns, Ordering::Relaxed);
@@ -2676,8 +2780,13 @@ impl RealDisk {
                 synced,
                 ..
             }) if *target == self.root.join(key) => {
+                match synced {
+                    Synced::Yes => return Ok(()),
+                    Synced::Failed(e) => return Err(e.clone()),
+                    Synced::No => {}
+                }
                 file.sync_all().map_err(io("syncing", target))?;
-                *synced = true;
+                *synced = Synced::Yes;
                 Ok(())
             }
             _ => Err(Error::Disk(format!("{key} is not the file staged"))),
@@ -2689,7 +2798,7 @@ impl RealDisk {
             Pending::Write {
                 key,
                 temp,
-                synced: true,
+                synced: Synced::Yes,
                 ..
             } => {
                 fs::rename(temp, &key).map_err(io("installing", &key))?;

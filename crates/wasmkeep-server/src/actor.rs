@@ -55,6 +55,7 @@ mod deploys;
 mod disk;
 mod drain;
 mod expiry;
+pub(crate) use disk::{disk_is_low, disk_space};
 pub(crate) use expiry::DeletedRecords;
 mod held;
 mod host;

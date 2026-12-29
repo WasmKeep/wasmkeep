@@ -18,7 +18,13 @@ pub struct Image {
     pub fail_at: Option<usize>,
     pub fail_after: bool,
     calls: usize,
+    /// How many more files the disk takes; `None`: any.
+    pub free: Option<usize>,
+    /// Whether [`KEPT`] files' room is kept for landings and seals.
+    pub kept: bool,
 }
+/// The room that a disk with an end keeps for landings and seals, in files.
+pub const KEPT: usize = 3;
 #[derive(Debug, Clone, Default)]
 pub struct MemoryDisk(pub Arc<Mutex<Image>>);
 impl MemoryDisk {
@@ -56,6 +62,11 @@ impl Disk for MemoryDisk {
         Ok(self.0.lock().unwrap().durable.clone())
     }
     fn stage(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
+        if let Some(free) = &mut self.0.lock().unwrap().free {
+            *free = free
+                .checked_sub(1)
+                .ok_or_else(|| Error::Disk("no space left".into()))?;
+        }
         self.action(format!("write {key}"), |d| {
             d.staged.insert(key.into(), Some(bytes.to_vec()));
             d.synced.insert(key.into(), false);
@@ -84,7 +95,29 @@ impl Disk for MemoryDisk {
     fn remove(&mut self, key: &str) -> Result<(), Error> {
         self.action(format!("remove {key}"), |d| {
             d.staged.insert(key.into(), None);
+            d.free = d.free.map(|free| free + 1);
         })
+    }
+    fn stage_kept(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
+        {
+            let mut d = self.0.lock().unwrap();
+            if d.free == Some(0) && std::mem::take(&mut d.kept) {
+                d.free = Some(KEPT);
+                d.events.push("give back".into());
+            }
+        }
+        self.stage(key, bytes)
+    }
+    fn keeps_room(&mut self) -> bool {
+        let mut d = self.0.lock().unwrap();
+        match d.free {
+            Some(free) if !d.kept && free > 2 * KEPT => {
+                d.free = Some(free - KEPT);
+                d.kept = true;
+            }
+            _ => {}
+        }
+        d.free.is_none() || d.kept
     }
 }
 pub fn position(txid: u64) -> Position {

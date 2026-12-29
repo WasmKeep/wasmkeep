@@ -26,7 +26,7 @@ pub(super) async fn sample_disk(service: std::sync::Weak<ServiceInner>, dir: std
             return;
         };
         // Unreadable (no such directory yet, say): not counted as full.
-        let low = space.is_some_and(|(free, total)| free < DISK_LOW_WATER.min(total / 20));
+        let low = space.is_some_and(|(free, total)| disk_is_low(free, total));
         inner.disk_low.store(low, Ordering::Release);
         inner
             .disk_sampled_ms
@@ -36,9 +36,14 @@ pub(super) async fn sample_disk(service: std::sync::Weak<ServiceInner>, dir: std
     }
 }
 
+/// Whether a disk of `total` bytes with `free` left is almost full.
+pub(crate) fn disk_is_low(free: u64, total: u64) -> bool {
+    free < DISK_LOW_WATER.min(total / 20)
+}
+
 /// Free and total bytes of the file system holding `dir` (or the nearest
 /// existing parent); `None` if it cannot be read.
-pub(super) fn disk_space(dir: &std::path::Path) -> Option<(u64, u64)> {
+pub(crate) fn disk_space(dir: &std::path::Path) -> Option<(u64, u64)> {
     let existing = dir.ancestors().find(|d| d.exists())?;
     let st = rustix::fs::statvfs(existing).ok()?;
     let block = st.f_frsize.max(1);
