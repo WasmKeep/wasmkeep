@@ -200,7 +200,8 @@ async fn save_journal(store: &Store, path: &str, journal: &Value) -> anyhow::Res
 /// ahead, a node that runs has stopped.
 struct BucketClock {
     stored_ms: u64,
-    read: tokio::time::Instant,
+    /// When it was read, by a clock that goes on while the machine sleeps.
+    read_ms: u64,
 }
 
 impl BucketClock {
@@ -213,13 +214,13 @@ impl BucketClock {
         );
         Ok(Self {
             stored_ms,
-            read: tokio::time::Instant::now(),
+            read_ms: wasmkeep_cluster::lease::steady_ms(),
         })
     }
 
     fn now_ms(&self) -> u64 {
-        let since = u64::try_from(self.read.elapsed().as_millis());
-        self.stored_ms.saturating_add(since.unwrap_or(u64::MAX))
+        let since = wasmkeep_cluster::lease::steady_ms().saturating_sub(self.read_ms);
+        self.stored_ms.saturating_add(since)
     }
 }
 
