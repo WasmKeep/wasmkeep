@@ -23,6 +23,8 @@ cannot be read is not counted as lost writes.
 | **Old tenures, as shipped** | the same with the settings people have | the default retention (an hour); no node killed for 75 minutes, then each node once, 10 minutes apart |
 | **Apps that begin with this version** | scheduled jobs, encryption of files and state from the first write, and limits per app | `apps.sh` runs two apps that differ only in `--encrypt`, 12 kills, 180 s apart ([gates](../results/2026-12-29-v0.26.0-kill-test/gates.md#apps-that-begin-with-026)) |
 | **A node and its witness** | what a double loss gives up | 30 rounds of `pairs.py` for the [full test](#what-a-minor-release-needs-again) |
+| **Paused owner** | whether the former owner can acknowledge after takeover | `live.py paused`, four stops under ledger load, one with uploads in flight |
+| **Moving clock** | what a step or drift changes for owners and alarms | `live.py clock`, one process only, with the driver's clock left alone |
 
 Killing each node every nine minutes cannot test what happens when an
 actor stays on one node longer than the bucket keeps its history.
@@ -56,6 +58,51 @@ actor stays on one node longer than the bucket keeps its history.
 3. The nodes stop; the bucket is read again; `cluster verify --deep`.
 4. Whatever `verify` calls whole must have answered in step 2. If not, that is a
    failure of its own.
+
+## A live owner: the gates
+
+[Run both cells](README.md). Use a new app on a fresh prefix for each cell, the
+default lease (10 s, 2 s safety, 5 s grace), no placement, three nodes. Each
+round starts new strict, batched and peer-held ledgers on a. Send distinct
+durable ids through a and b, even during the fault. Keep the client of a
+waiting across a stop. Count a 200 with its number, by the answering
+`x-wasmkeep-node`, including replies to earlier requests. A forward is
+credited to its owner. Sample ownership independently and require a named
+witness on the peer-held ledger. An acknowledgement from a after the first
+peer acknowledgement or peer ownership observation fails, even on a
+request sent before the stop. A final read can wake an idle actor on a
+again. Accept that only with a newer generation there before the probe.
+
+- **Paused.** SIGSTOP for 4, 11, 17 and 32 seconds, SIGCONT of the same
+  process. No takeover in the first two stops. In the last two, require a
+  fence and a higher generation on another node, with a durable answer
+  before continuing. In the last, hold a segment PUT at the relay, see it
+  held on both sides of SIGSTOP and let it land while the sender is stopped.
+- **Moving clock.** Prove interception on the actual serving process first,
+  by a lease dated 5 s ahead, a local warning, a peer warning and a return
+  to time. Require the library mapped in that PID. Step by both signs of
+  3 s, 30 s and 1 h, returning to zero between rounds. Also ramp by 100 ms
+  every half second to +3 s. Record `cluster status --json` on the driver.
+  Require the signed `clock_ms`, a warning naming a and the
+  direction when live, a future date and lease warning when ahead, and a
+  stale lease for dates more than 10 s behind. A clock warning alone does
+  not stop a node. The final round combines both faults. Stop a for 20 s
+  (up to 46 s to observe takeover of all three ledgers), put its clock
+  back an hour before continuing it and check the time of its fence log.
+  Arm a distinct alarm on a before each fault, require delivery
+  and report the interval between the last observation of zero and the
+  first of a firing, relative to the due time on the driver. Repeats are
+  reported (delivery is at least once).
+
+Fail either cell for any missing evidence, a number acknowledged for two ids,
+an old-owner acknowledgement after observed takeover, an unreadable actor,
+or a ledger mismatch (including duplicates, gaps and unsent ids). Check the
+bucket, all three routes and a further write through each, then the stopped
+bucket and deep verification. Only at the first bucket read, a peer-held
+ledger may lack a trailing run of writes still on the witness
+([contract](../../docs/protocols/witnesses.md)). Require a to serve again, restarting only
+after an explained fence. Keep failures. A synthetic stale reply and a
+missing alarm must each turn a passing verdict red.
 
 ## Uploads that hang: the gates
 
