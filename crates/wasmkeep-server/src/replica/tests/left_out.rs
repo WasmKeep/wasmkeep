@@ -410,6 +410,7 @@ fn only_a_complete_record_says_that_the_last_object_is_not_needed() {
     use wasmkeep_cluster::replication::Plan;
     let id = |generation, txid| SegmentId { generation, txid };
     let floor = |completeness| Requirement {
+        in_bucket: None,
         head: Position::Known {
             generation: 1,
             txid: 2,

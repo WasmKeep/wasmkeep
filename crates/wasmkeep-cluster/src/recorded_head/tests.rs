@@ -21,6 +21,7 @@ fn the_adr_example_decodes_and_encodes_byte_for_byte() {
     assert_eq!(
         r.recorded,
         Some(RecordedHead {
+            in_bucket: None,
             loss_accepted: None,
             head: known(41, 187, 0x09ab_cdef_0123_4567),
             set_at: 42,
@@ -43,6 +44,7 @@ fn every_valid_form_round_trips() {
             None,
             5,
             RecordedHead {
+                in_bucket: None,
                 loss_accepted: None,
                 head: Position::Empty,
                 set_at: 5,
@@ -56,6 +58,7 @@ fn every_valid_form_round_trips() {
             held.clone(),
             6,
             RecordedHead {
+                in_bucket: None,
                 loss_accepted: None,
                 head: Position::Empty,
                 set_at: 5,
@@ -69,6 +72,7 @@ fn every_valid_form_round_trips() {
             held.clone(),
             9,
             RecordedHead {
+                in_bucket: None,
                 loss_accepted: None,
                 head: known(4, 1, 0),
                 set_at: 7,
@@ -82,6 +86,7 @@ fn every_valid_form_round_trips() {
             None,
             u64::MAX,
             RecordedHead {
+                in_bucket: None,
                 loss_accepted: None,
                 head: known(u64::MAX, u64::MAX, u64::MAX),
                 set_at: u64::MAX,
@@ -426,6 +431,71 @@ fn a_migration_tombstone_is_never_a_record() {
             Some(OwnerObject::Record(OwnerRecord::decode(&body).unwrap()))
         );
     }
+}
+
+/// ADR 0068: what the bucket has of a head that a witness may have alone is one line more,
+/// after the tail and before an accepted loss, and only beside a tail. It is another head of
+/// the same stamp.
+#[test]
+fn what_the_bucket_has_is_one_line_more_beside_a_tail() {
+    let tail = Tail {
+        node: NodeName::new("w").unwrap(),
+        store: StoreId([1; 16]),
+        generation: 41,
+    };
+    let mut r = OwnerRecord::decode(EXAMPLE).unwrap();
+    let alone = r.encode();
+    r.recorded.as_mut().unwrap().tail = Some(tail);
+    let recorded = r.recorded.unwrap();
+    let Position::Known {
+        generation, txid, ..
+    } = recorded.head
+    else {
+        unreachable!("{recorded:?}")
+    };
+    let before = r.encode();
+    let line = |said: &str| format!("in-bucket {said}\n").into_bytes();
+    let there = Position::Known {
+        generation,
+        txid: txid - 1,
+        checksum: 0xab,
+    };
+    let known = format!("{generation} {} 00000000000000ab", txid - 1);
+    for (at, said) in [(there, known.as_str()), (Position::Empty, "empty")] {
+        let said = line(said);
+        for (loss, last) in [(None, &b""[..]), (Some(40), b"loss-accepted 40\n")] {
+            let recorded = r.recorded.as_mut().unwrap();
+            (recorded.in_bucket, recorded.loss_accepted) = (Some(at), loss);
+            let body = r.encode();
+            assert_eq!(body, [before.as_slice(), &said, last].concat());
+            assert_eq!(OwnerRecord::decode(&body), Some(r.clone()));
+        }
+        assert_eq!(
+            OwnerRecord::decode(&[alone.as_slice(), &said].concat()),
+            None
+        );
+        let turned = [before.as_slice(), b"loss-accepted 40\n", &said].concat();
+        assert_eq!(OwnerRecord::decode(&turned), None);
+        let twice = [before.as_slice(), &said, &said].concat();
+        assert_eq!(OwnerRecord::decode(&twice), None);
+    }
+    let above = format!("{} 3 00000000000000ab", recorded.set_at + 1);
+    let head = String::from_utf8(before.clone()).unwrap();
+    let head = head.lines().find_map(|l| l.strip_prefix("head ")).unwrap();
+    for wrong in [
+        "unknown",
+        "",
+        "-",
+        "4 3",
+        "0 3 00000000000000ab",
+        &above,
+        head,
+    ] {
+        let body = [before.as_slice(), &line(wrong)].concat();
+        assert_eq!(OwnerRecord::decode(&body), None, "{wrong:?}");
+    }
+    r = OwnerRecord::decode(&before).unwrap();
+    assert_eq!(r.recorded.unwrap().in_bucket, None);
 }
 
 /// ADR 0068: an accepted loss is one line more, the last one, in version 2 and in version 3.

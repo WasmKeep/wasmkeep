@@ -728,6 +728,13 @@ pub(crate) fn recorded_line(
         ),
         (None, None) => (2, String::new()),
     };
+    let there = match r.in_bucket {
+        None | Some(Position::Unknown) => String::new(),
+        Some(Position::Empty) => " The bucket had confirmed nothing of it.".to_owned(),
+        Some(Position::Known {
+            generation, txid, ..
+        }) => format!(" The bucket had confirmed it up to generation {generation}, txid {txid}."),
+    };
     let lost = r.loss_accepted.map_or_else(String::new, |of| {
         format!(
             " An operator gave up writes of generation {of} (`wasmkeep actor accept-loss`): this \
@@ -736,7 +743,7 @@ pub(crate) fn recorded_line(
     });
     Some(format!(
         "Recorded head (wasmkeep-owner {version}): {head}, set at generation {}, {phase}; a \
-         hint, not proof of what this listing holds.{pointer}{lost}",
+         hint, not proof of what this listing holds.{pointer}{there}{lost}",
         r.set_at
     ))
 }
@@ -776,6 +783,11 @@ mod recorded_tests {
         assert!(line.contains("gave up writes of generation 3"), "{line}");
         // Version 3: labelled as such, with its pointer.
         let tail = recorded_line(Some(&RecordedHead {
+            in_bucket: Some(Position::Known {
+                generation: 4,
+                txid: 7,
+                checksum: 0xcd,
+            }),
             tail: Some(wasmkeep_cluster::recorded_head::Tail {
                 node: wasmkeep_cluster::recorded_head::NodeName::new("w").unwrap(),
                 store: wasmkeep_cluster::recorded_head::StoreId([0xab; 16]),
@@ -789,7 +801,8 @@ mod recorded_tests {
                 && tail.contains("tail on w")
                 && tail.contains(&"ab".repeat(16))
                 && tail.contains("generation 4")
-                && tail.contains("accept-loss"),
+                && tail.contains("accept-loss")
+                && tail.contains("confirmed it up to generation 4, txid 7"),
             "{tail}"
         );
     }

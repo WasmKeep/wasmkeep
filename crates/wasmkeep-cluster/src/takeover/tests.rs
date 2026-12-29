@@ -489,6 +489,7 @@ fn record(holder: Option<(&str, &str)>, witness: bool, tail_gen: Option<u64>) ->
         holder: holder.map(|(n, i)| (n.to_owned(), i.to_owned())),
         generation: 6,
         recorded: Some(RecordedHead {
+            in_bucket: None,
             loss_accepted: None,
             head: Head::Known {
                 generation: 5,
@@ -522,7 +523,7 @@ fn accepting_a_loss_clears_both_fields_and_the_head_one_generation_up() {
                 store: RecordStore([7; 16]),
                 generation,
                 written_at: 7,
-                head_kept: false,
+                head: Kept::Unknown,
             })
         );
         let after = OwnerRecord::decode(&bucket.0.lock().unwrap().clone().unwrap().0).unwrap();
@@ -755,8 +756,10 @@ fn what_the_owner_kept_stands_in_for_a_silent_witness_only() {
 }
 
 /// ADR 0068, section 4: in an app that goes by its records an accepted loss keeps the head
-/// and stamp that the bucket has, and says whose writes were given up. A head that is only
-/// on the store given up is kept by nobody: no hold would ever reach it.
+/// and stamp that the bucket has, and says whose writes were given up. Of a head that is only
+/// on the store given up, the same stamp stays on the last one that the bucket confirmed to
+/// that hold, if the record names it and it is there. Otherwise none is kept: no hold would
+/// ever reach it.
 #[test]
 fn an_accepted_loss_by_record_keeps_only_a_head_that_the_bucket_has() {
     let id = |generation, txid| SegmentId { generation, txid };
@@ -777,10 +780,15 @@ fn an_accepted_loss_by_record_keeps_only_a_head_that_the_bucket_has() {
             "k",
             |_| true,
             async |_, _| Ok(true),
-            async || listing.expect("nothing to list for"),
+            async || listing.expect("it always lists"),
         ));
         let after = bucket.0.lock().unwrap().clone().unwrap().0;
         (loss, OwnerRecord::decode(&after).unwrap())
+    };
+    let at_2 = Head::Known {
+        generation: 5,
+        txid: 2,
+        checksum: 8,
     };
     let held = record(Some(("a", "i")), true, None);
     let own_tail = record(None, false, Some(6));
@@ -789,30 +797,56 @@ fn an_accepted_loss_by_record_keeps_only_a_head_that_the_bucket_has() {
     unknown.recorded.as_mut().unwrap().head = Head::Unknown;
     unknown.recorded.as_mut().unwrap().set_at = 0;
     let there = || Some(Ok(up_to(3, 0)));
+    let up_to_2 = || Some(Ok(up_to(2, 0)));
+    // The hold had that much from the bucket's own answers.
+    let mut behind = own_tail.clone();
+    behind.recorded.as_mut().unwrap().in_bucket = Some(at_2);
+    let mut from_nothing = own_tail.clone();
+    from_nothing.recorded.as_mut().unwrap().in_bucket = Some(Head::Empty);
+    // Beside it, one of a hold of before that was left out, on a base that is gone.
+    let left_out = |last| {
+        let mut listing = up_to(last, 0);
+        listing.segments.push(Segment {
+            id: id(5, 9),
+            parent_generation: 4,
+        });
+        Some(Ok(listing))
+    };
     for (r, listing, of, kept) in [
-        (&held, there(), 6, true),
-        (&held, Some(Ok(up_to(2, 0))), 6, false),
-        (&own_tail, there(), 6, true),
+        (&held, there(), 6, Kept::Recorded),
+        (&held, up_to_2(), 6, Kept::Unknown),
+        (&own_tail, there(), 6, Kept::Recorded),
         // More than the head: it is on the way to the end.
-        (&own_tail, Some(Ok(up_to(4, 0))), 6, true),
-        (&own_tail, Some(Ok(up_to(2, 0))), 6, false),
-        (&own_tail, Some(Ok(Listing::default())), 6, false),
-        // The hold that stamped it had it from the bucket.
-        (&earlier_tail, None, 4, true),
-        (&unknown, None, 4, false),
+        (&own_tail, Some(Ok(up_to(4, 0))), 6, Kept::Recorded),
+        (&own_tail, up_to_2(), 6, Kept::Unknown),
+        (&own_tail, Some(Ok(Listing::default())), 6, Kept::Unknown),
+        (&behind, there(), 6, Kept::Recorded),
+        (&behind, up_to_2(), 6, Kept::InBucket),
+        (&behind, left_out(3), 6, Kept::Recorded),
+        (&behind, left_out(2), 6, Kept::InBucket),
+        (&behind, Some(Ok(up_to(1, 0))), 6, Kept::Unknown),
+        (&from_nothing, up_to_2(), 6, Kept::InBucket),
+        // Whoever stamped it: it is asked of the bucket.
+        (&earlier_tail, there(), 4, Kept::Recorded),
+        (&earlier_tail, up_to_2(), 4, Kept::Unknown),
+        (&unknown, there(), 4, Kept::Unknown),
     ] {
         let (loss, after) = accept(r, listing);
         let Loss::Accepted(given) = loss.unwrap() else {
             panic!("{r:?}");
         };
-        assert_eq!((given.generation, given.head_kept), (of, kept), "{r:?}");
+        assert_eq!((given.generation, given.head), (of, kept), "{r:?}");
         let mut expected = RecordedHead {
             loss_accepted: Some(of),
             ..RecordedHead::UNKNOWN
         };
-        if kept {
-            let was = r.recorded.unwrap();
-            (expected.head, expected.set_at) = (was.head, was.set_at);
+        let was = r.recorded.unwrap();
+        match kept {
+            Kept::Recorded => (expected.head, expected.set_at) = (was.head, was.set_at),
+            Kept::InBucket => {
+                (expected.head, expected.set_at) = (was.in_bucket.unwrap(), was.set_at);
+            }
+            Kept::Unknown => {}
         }
         assert_eq!((&after.holder, after.generation), (&None, 7));
         assert_eq!(after.recorded, Some(expected));
@@ -827,7 +861,7 @@ fn an_accepted_loss_by_record_keeps_only_a_head_that_the_bucket_has() {
         assert_eq!(over(&later, of - 1), Some(Over::Record));
         // Until the next one.
         later.recorded.as_mut().unwrap().tail = Some(tail(8));
-        let (_, again) = accept(&later, None);
+        let (_, again) = accept(&later, there());
         assert_eq!(again.recorded.unwrap().loss_accepted, Some(8));
     }
     // A listing that fails, or whose history is not whole, says nothing of the head.

@@ -2320,7 +2320,8 @@ fn accept_loss_by_node_gives_up_only_that_nodes_pointers() {
 
 /// ADR 0068: in an app that goes by its records, the head that the bucket has stays with its
 /// stamp, and the record says whose writes were given up. One that only the witness had
-/// goes. A history that is not whole is left alone.
+/// goes, for the one that the record says the bucket has, if it is there. A history that is
+/// not whole is left alone.
 #[test]
 fn accept_loss_by_record_keeps_the_head_that_the_bucket_has() {
     use clap::Parser as _;
@@ -2361,7 +2362,20 @@ fn accept_loss_by_record_keeps_the_head_that_the_bucket_has() {
         generation: 5,
         recorded: Some(found),
     };
-    for (name, segments) in [("gone", &[2][..]), ("there", &[2, 3]), ("torn", &[3])] {
+    let at_2 = Position::Known {
+        generation: 4,
+        txid: 2,
+        checksum: 8,
+    };
+    let mut behind = record.clone();
+    behind.recorded.as_mut().unwrap().in_bucket = Some(at_2);
+    for (name, segments) in [
+        ("behind", &[2][..]),
+        ("gone", &[2]),
+        ("there", &[2, 3]),
+        ("torn", &[3]),
+    ] {
+        let record = if name == "behind" { &behind } else { &record };
         put(owner(name), record.encode());
         let folder = format!("wk/state/acme/shop/actors/c/{name}");
         let at = |txid| SegmentId {
@@ -2384,10 +2398,11 @@ fn accept_loss_by_record_keeps_the_head_that_the_bucket_has() {
         unreachable!()
     };
     let lines = accept_loss_lines(&rt, &args, &store).unwrap();
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    assert!(lines[0].contains("c/gone: gave up") && lines[0].contains("with no recorded head"));
-    assert!(lines[1].contains("c/there: gave up") && lines[1].contains("which the bucket has"));
-    assert!(lines[2].contains("c/torn: left alone"), "{lines:?}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[0].contains("c/behind: gave up") && lines[0].contains("had confirmed before"));
+    assert!(lines[1].contains("c/gone: gave up") && lines[1].contains("with no recorded head"));
+    assert!(lines[2].contains("c/there: gave up") && lines[2].contains("which the bucket has"));
+    assert!(lines[3].contains("c/torn: left alone"), "{lines:?}");
     let read = |name: &str| {
         let key = Path::from(owner(name));
         let body = rt.block_on(async { store.get(&key).await.unwrap().bytes().await.unwrap() });
@@ -2398,6 +2413,12 @@ fn accept_loss_by_record_keeps_the_head_that_the_bucket_has() {
         ..RecordedHead::UNKNOWN
     };
     assert_eq!(read("gone").recorded, Some(marked));
+    let kept = RecordedHead {
+        head: at_2,
+        set_at: found.set_at,
+        ..marked
+    };
+    assert_eq!(read("behind").recorded, Some(kept));
     let kept = RecordedHead {
         head: found.head,
         set_at: found.set_at,

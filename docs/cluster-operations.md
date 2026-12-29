@@ -905,7 +905,8 @@ watches it for that long, 15 s, once for each node), the command writes it one g
 up, naming nobody, with no witness and no recorded head, and prints the
 actor, the node and store given up and the generation whose writes they
 may have held. In an app finalized at 0.28 or later, a recorded head that the
-bucket has stays in the record, which also says which generation's writes
+bucket has stays in the record, or else the last one that the bucket had
+confirmed before those writes. The record also says which generation's writes
 were given up. If the history in the bucket is not whole, the command says so
 and leaves that actor alone. A record held by a live node is left alone, and so is one
 that changed while it was read; run the command again. Each actor's line

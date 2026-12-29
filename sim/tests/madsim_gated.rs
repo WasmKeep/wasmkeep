@@ -436,6 +436,7 @@ fn a_late_upload_without_its_parent() {
         },
         set_at: 5,
         completeness: Completeness::Complete,
+        in_bucket: None,
     };
     assert!(settled::decide(Rule::StuckRepair, listing(), Some(&floor)).is_err());
     let (_, plan) = settled::decide(Rule::Designed, listing(), Some(&floor)).unwrap();

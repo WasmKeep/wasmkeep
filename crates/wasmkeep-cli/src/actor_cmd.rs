@@ -661,7 +661,7 @@ async fn accept_loss_recorded(
 ) -> anyhow::Result<()> {
     use wasmkeep_cluster::replication::Listing;
     use wasmkeep_cluster::state_root::{Family, StateRoot};
-    use wasmkeep_cluster::takeover::{Loss, accept_loss, accept_loss_by_record, pointer};
+    use wasmkeep_cluster::takeover::{Kept, Loss, accept_loss, accept_loss_by_record, pointer};
     let Operator { out, say, ask } = operator;
     let mut out = |line: String| {
         out(&line).map_err(|e| {
@@ -848,10 +848,11 @@ async fn accept_loss_recorded(
                         given.generation,
                         given.node.as_str(),
                         given.written_at,
-                        if given.head_kept {
-                            "with the recorded head it had, which the bucket has"
-                        } else {
-                            "with no recorded head"
+                        match given.head {
+                            Kept::Recorded => "with the recorded head it had, which the bucket has",
+                            Kept::InBucket =>
+                                "with the last head that the bucket had confirmed before those writes",
+                            Kept::Unknown => "with no recorded head",
                         }
                     ))?;
                 }

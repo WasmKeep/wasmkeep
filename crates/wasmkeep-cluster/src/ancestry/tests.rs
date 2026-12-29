@@ -17,6 +17,7 @@ fn known(generation: u64, txid: u64) -> Position {
 /// The record says: hold `hold` took `head`.
 fn says(head: Position, hold: u64) -> Requirement {
     Requirement {
+        in_bucket: None,
         head,
         set_at: hold,
         completeness: Completeness::Complete,

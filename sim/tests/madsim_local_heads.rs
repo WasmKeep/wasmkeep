@@ -537,6 +537,7 @@ fn simulate(seed: u64, breaks: Breaks, case: Case) -> Outcome {
             head: h_at(txid),
             set_at: g1,
             completeness: wasmkeep_cluster::recorded_head::Completeness::Complete,
+            in_bucket: None,
         };
         KEPT.with(|k| *k.borrow_mut() = Some(want));
         let fail = |out: &mut Outcome, why: String| {

@@ -287,6 +287,7 @@ fn requirement(stamp: Stamp) -> Requirement {
         head: known(stamp.1),
         set_at: stamp.0,
         completeness: Completeness::Complete,
+        in_bucket: None,
     }
 }
 

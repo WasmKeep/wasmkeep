@@ -72,8 +72,12 @@ idle-since -
 | 6 | `complete`: the head covers all that was acknowledged; only on a released record. `lower-bound`: more may have been acknowledged. |
 | 7 | `idle-since <milliseconds>`: since when the actor counts as idle, if that is earlier than the object's own date. Otherwise `-`. |
 
-One more line may be the last: `loss-accepted <generation>`, after
-[an accepted loss](witnesses.md#accepting-a-loss) in an app finalized at 0.28 or later.
+In an app finalized at 0.28 or later, two more lines may follow, in this order:
+
+- `in-bucket <generation> <transaction> <checksum>`, or `in-bucket empty`: how far the
+  bucket has the head, where [a witness](witnesses.md#in-the-ownership-record) may have the
+  rest. Only beside a tail, and never the head itself.
+- `loss-accepted <generation>`, after [an accepted loss](witnesses.md#accepting-a-loss).
 
 A record must have exactly these lines, in this form. For a known head, the head's
 generation is at most `set-at`, and `set-at` is at most the record's generation. A

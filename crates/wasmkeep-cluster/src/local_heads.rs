@@ -40,6 +40,9 @@ pub struct Requirement {
     pub set_at: u64,
     /// Whether it covers every acknowledgement of its holder.
     pub completeness: Completeness,
+    /// The last position that the bucket confirmed to its holder, or the one that hold began
+    /// from, where `head` may be on a witness only (ADR 0068, section 4).
+    pub in_bucket: Option<Position>,
 }
 
 impl Requirement {
@@ -51,6 +54,18 @@ impl Requirement {
             head: r.head,
             set_at: r.set_at,
             completeness: r.completeness,
+            in_bucket: r.in_bucket,
+        })
+    }
+
+    /// What is left of it once the witness that may have the rest is given up: the same
+    /// stamp, on the last head that the bucket confirmed. `None` if it names no such head.
+    pub fn without_the_witness(&self) -> Option<Self> {
+        Some(Self {
+            head: self.in_bucket?,
+            completeness: Completeness::LowerBound,
+            in_bucket: None,
+            ..*self
         })
     }
 
@@ -78,6 +93,7 @@ impl Requirement {
                     _ => Completeness::LowerBound,
                 },
                 idle_since_ms,
+                in_bucket: r.in_bucket,
                 ..RecordedHead::UNKNOWN
             },
         }
@@ -114,13 +130,14 @@ impl Requirement {
                 head: at,
                 set_at: own,
                 completeness: Completeness::Complete,
+                in_bucket: head.behind(at),
             }),
             // An idle pass, whose own listing still ends there.
             (None, Some(found)) if head.by_record.passes_on && stands => Some(Self {
                 set_at: own,
                 ..found
             }),
-            (_, found) => found,
+            (_, found) => head.brought(own).or(found),
         }
     }
 }

@@ -3323,6 +3323,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 .and_then(|b| b.recorded.as_ref())
                 .and_then(|r| r.idle_since_ms)
                 .or(idle_origin_ms);
+            let said = Requirement::stored(inherited, true, idle);
             RecordedHead {
                 tail,
                 witness,
@@ -3330,7 +3331,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 loss_accepted: before
                     .and_then(|b| b.recorded.as_ref())
                     .and_then(|r| r.loss_accepted),
-                ..Requirement::stored(inherited, true, idle)
+                in_bucket: said.in_bucket.filter(|_| tail.is_some()),
+                ..said
             }
         }))
     }
@@ -3406,6 +3408,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             died_at_ms: None,
             head: HoldHead {
                 acknowledged: None,
+                in_bucket: None,
                 inherited,
                 recorded: attempted.recorded.is_some(),
                 idle_since_ms: attempted.recorded.as_ref().and_then(|r| r.idle_since_ms),
@@ -3909,9 +3912,13 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             .head
             .released_tail(requirement.as_ref(), hold.generation)
             .ok()?;
-        let stored = || RecordedHead {
-            loss_accepted: hold.head.loss_accepted,
-            ..Requirement::stored(requirement, false, hold.head.idle_since_ms)
+        let stored = || {
+            let said = Requirement::stored(requirement, false, hold.head.idle_since_ms);
+            RecordedHead {
+                loss_accepted: hold.head.loss_accepted,
+                in_bucket: said.in_bucket.filter(|_| tail.is_some()),
+                ..said
+            }
         };
         let mut recorded = hold.head.recorded.then(stored);
         if let Some(tail) = tail {
@@ -3954,6 +3961,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 set_at,
                 completeness: crate::recorded_head::Completeness::LowerBound,
                 idle_since_ms: attempt.idle_since_ms,
+                // Nothing that it acknowledged is on the witness only.
+                in_bucket: None,
                 loss_accepted: attempt.loss_accepted,
                 witness: attempt.witness,
                 tail: None,
@@ -4294,6 +4303,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                         died_at_ms: None,
                         head: HoldHead {
                             acknowledged: None,
+                            in_bucket: None,
                             inherited: Requirement::of_record(&r),
                             recorded: true,
                             idle_since_ms: r.recorded.as_ref().and_then(|x| x.idle_since_ms),

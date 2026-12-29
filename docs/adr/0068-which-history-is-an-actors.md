@@ -64,13 +64,19 @@ head is another.
   - one that found the stamp of the hold just before it on this very end: a look of the idle expiry.
 
   None of the three does so with an object of its own whose outcome is not known, since that object could land above what
-  the next hold tells, nor once its node's lease is over. Then all stays as it was found, the tail too. Nothing of the
-  chain that was found is deleted before the hold's own object is confirmed.
+  the next hold tells, nor once its node's lease is over. Then the head and stamp stay as they were found. But one that
+  brought a tail to the bucket, and verified it there, still names that end, by the stamp of the hold that wrote it, and
+  lets go of the tail: the next hold is not settled by such a stamp, and nobody waits for a witness whose writes are in the
+  bucket. Nothing of the chain that was found is deleted before the hold's own object is confirmed.
+- *A release with writes on its witness* names the last one acknowledged, which the bucket may not have. So a witness that
+  lost its disk and says "nothing" is noticed: no restore reaches that head. Beside the tail the record then has one
+  optional line, behind the gate of 6: `in-bucket <head>`, the last head that the bucket confirmed to this hold, or the
+  one it began from. Everybody who writes the record carries it with the tail, and it goes with it.
 - *The idle pass* keeps what it finds. It writes its own generation only if the stamp is of the hold just before it
   and still names the end by the pass's own listing, and never on a record whose tail is not resolved.
-- *`accept-loss`* gives up what the witness alone had. The head and stamp stay if the bucket has that head, by 1; else
-  the head is unknown, and the next hold anchors. A hold that ended with writes on its witness stamped the last of them,
-  and nobody could reach that head once the witness is gone. The record then says `loss-accepted <generation>`, one
+- *`accept-loss`* gives up what the witness alone had. It always lists. The head and stamp stay if the bucket has that
+  head, by 1; else the head of `in-bucket` takes its place, by the same stamp, if the bucket has that one, so that what this
+  stamp left out stays out; else the head is unknown, and the next hold anchors. The record then says `loss-accepted <generation>`, one
   optional line behind the gate of 6: whose writes were given up. Everybody who writes the record carries it, until the
   next accepted loss replaces it. Nothing is decided by it: it is what a witness that comes back can be told.
 
@@ -101,8 +107,8 @@ copy a branch that the app left out. The upgrade page says so; tools are upgrade
   durable write is answered while its segment is on its way, in a strict class too (pinned on nodes). What it said can
   be gone at the next restore, as ever.
 - An object that lands after its actor was removed and created again is under the rules of ADR 0054, as before.
-- After an accepted loss whose recorded head only the lost witness had, the record has no head. An upload of an earlier
-  hold that lands before the next hold anchors is taken once.
+- After an accepted loss the record has no head if the bucket has neither of the two that it named, or if it was written
+  before the gate opened. An upload of an earlier hold that landed at any time before the next hold anchors is taken once.
 - Two readers are consistent with each other only when both are certified.
 
 ## What it costs
@@ -123,7 +129,7 @@ Each step is one commit with its test. The model's `decide`, `is_settled` and `c
 | 3 | Restore, tail resolution and the encrypted restore ask the decision | Fault 2 on nodes; an empty tail behind a late upload | The count of left-out objects; a lagging listing still ends in `503`; the two simulations of a collected segment under a snapshot |
 | 4 | The anchor, and that it is never taken back | Fault 1 on nodes; a refused anchor is "not run" and the next node opens; a lost answer to a landed anchor | A record's bytes are never written twice in a tenure; the witness that the record names, and naming one; the golden traces (a clean hand-over writes no more) |
 | 5 | Release and idle pass | A wake after an idle pass writes no record more; a pass after an unverified release keeps the stamp; each of the three releases of section 4, and each with an object whose outcome is not known | Idle collection's guards |
-| 6 | `accept-loss` keeps a head that the bucket has, and its stamp, and marks the loss | Both killed, then a late upload of the hold in between; a head that only the witness had; every writer carries the mark | A record converted from version 1 still says "unknown" |
+| 6 | `accept-loss` keeps a head that the bucket has, and its stamp, and marks the loss | Both killed, then a late upload of the hold in between; a head that only the witness had, with one left out before it; a witness that comes back empty is still refused; every writer carries both lines | A record converted from version 1 still says "unknown" |
 | 7 | Readers and backup | A backup beside a hold that has listed and not anchored says "provisional"; a provisional run is refused by restore | Read-only credentials without `owners/` can still look |
 | 8 | `actor restore --txid` binds its source | A source staged from the branch left out is refused by the node | `--if-head`; restores from an archive |
 | 9 | Born with it, restored with it, switched while running | The switch under writes on three nodes, one killed mid-way; its model first | A version 1 writer is still refused over a version 2 record |

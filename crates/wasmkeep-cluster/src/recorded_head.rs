@@ -187,6 +187,11 @@ pub struct RecordedHead {
     /// An idle origin carried from an earlier release (Unix ms); `None`:
     /// the object's own last-modified time.
     pub idle_since_ms: Option<u64>,
+    /// Beside a tail whose tenure ended with writes on the witness only: the last head that
+    /// the bucket confirmed to that tenure, or the one it began from (ADR 0068, section 4).
+    /// It is what is left of [`Self::head`], and of its stamp, if the witness is given up.
+    /// Only in an app that goes by its records, as the next one.
+    pub in_bucket: Option<Position>,
     /// The generation whose writes an operator gave up last (`actor accept-loss`, ADR 0068):
     /// the bucket may never have held what a store has of it. Carried by every record after
     /// that one, until the next accepted loss. Only in an app that goes by its records: an
@@ -208,6 +213,7 @@ impl RecordedHead {
         set_at: 0,
         completeness: Completeness::LowerBound,
         idle_since_ms: None,
+        in_bucket: None,
         loss_accepted: None,
         witness: None,
         tail: None,
@@ -257,23 +263,29 @@ impl RecordedHead {
         let loss_ok = self
             .loss_accepted
             .is_none_or(|of| of > 0 && of < generation);
-        position_ok && phase_ok && peers_ok && loss_ok
+        // Another head than the recorded one, of the same stamp, and only while a tail says
+        // where the rest of it may be.
+        let bucket_ok = self.in_bucket.is_none_or(|at| {
+            let known = matches!(self.head, Position::Known { .. });
+            let of = Self {
+                head: at,
+                completeness: Completeness::LowerBound,
+                in_bucket: None,
+                ..*self
+            };
+            known
+                && self.tail.is_some()
+                && at != self.head
+                && at != Position::Unknown
+                && of.valid_for(generation, held)
+        });
+        position_ok && phase_ok && peers_ok && loss_ok && bucket_ok
     }
 
     /// The lines after the generation, each ending in a newline.
     pub(crate) fn encode_lines(&self, out: &mut String) {
         use std::fmt::Write as _;
-        match self.head {
-            Position::Unknown => out.push_str("unknown\n"),
-            Position::Empty => out.push_str("empty\n"),
-            Position::Known {
-                generation,
-                txid,
-                checksum,
-            } => {
-                let _ = writeln!(out, "head {generation} {txid} {checksum:016x}");
-            }
-        }
+        encode_position(self.head, "head ", out);
         let _ = writeln!(out, "set-at {}", self.set_at);
         out.push_str(self.completeness.as_str());
         out.push('\n');
@@ -285,6 +297,10 @@ impl RecordedHead {
         }
         if self.carries() {
             self.encode_peers(out);
+        }
+        if let Some(at) = self.in_bucket {
+            out.push_str("in-bucket ");
+            encode_position(at, "", out);
         }
         if let Some(generation) = self.loss_accepted {
             let _ = writeln!(out, "loss-accepted {generation}");
@@ -312,8 +328,8 @@ impl RecordedHead {
     }
 
     /// Parses the four lines after the generation, and in version 3
-    /// (`v3`) the `witness` and `tail` lines after them; then, if it is there,
-    /// the one of an accepted loss. Strictness (no
+    /// (`v3`) the `witness` and `tail` lines after them; then, if they are there,
+    /// the one of the head that the bucket has and the one of an accepted loss. Strictness (no
     /// extra or missing lines, canonical numbers, lowercase hex, a
     /// version 3 record that carries something) is checked by the caller
     /// comparing the re-encoding with the stored bytes.
@@ -321,30 +337,7 @@ impl RecordedHead {
         mut lines: impl Iterator<Item = &'a str>,
         v3: bool,
     ) -> Option<Self> {
-        let head = match lines.next()? {
-            "unknown" => Position::Unknown,
-            "empty" => Position::Empty,
-            line => {
-                let rest = line.strip_prefix("head ")?;
-                let mut parts = rest.split(' ');
-                let generation = number(parts.next()?)?;
-                let txid = number(parts.next()?)?;
-                let checksum = parts.next()?;
-                if parts.next().is_some()
-                    || checksum.len() != 16
-                    || !checksum
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return None;
-                }
-                Position::Known {
-                    generation,
-                    txid,
-                    checksum: u64::from_str_radix(checksum, 16).ok()?,
-                }
-            }
-        };
+        let head = decode_position(lines.next()?, "head ")?;
         let set_at = number(lines.next()?.strip_prefix("set-at ")?)?;
         let completeness = Completeness::parse(lines.next()?)?;
         let idle_since_ms = match lines.next()?.strip_prefix("idle-since ")? {
@@ -383,7 +376,15 @@ impl RecordedHead {
         } else {
             (None, None)
         };
-        let loss_accepted = match lines.next() {
+        let mut next = lines.next();
+        let in_bucket = match next.and_then(|line| line.strip_prefix("in-bucket ")) {
+            None => None,
+            Some(at) => {
+                next = lines.next();
+                Some(decode_position(at, "")?)
+            }
+        };
+        let loss_accepted = match next {
             None => None,
             Some(line) => Some(number(line.strip_prefix("loss-accepted ")?)?),
         };
@@ -395,11 +396,54 @@ impl RecordedHead {
             set_at,
             completeness,
             idle_since_ms,
+            in_bucket,
             loss_accepted,
             witness,
             tail,
         })
     }
+}
+
+/// One position and a newline; `known` goes before the numbers of a known one.
+fn encode_position(at: Position, known: &str, out: &mut String) {
+    use std::fmt::Write as _;
+    match at {
+        Position::Unknown => out.push_str("unknown\n"),
+        Position::Empty => out.push_str("empty\n"),
+        Position::Known {
+            generation,
+            txid,
+            checksum,
+        } => {
+            let _ = writeln!(out, "{known}{generation} {txid} {checksum:016x}");
+        }
+    }
+}
+
+/// What [`encode_position`] wrote, without the newline.
+fn decode_position(line: &str, known: &str) -> Option<Position> {
+    let rest = match line {
+        "unknown" => return Some(Position::Unknown),
+        "empty" => return Some(Position::Empty),
+        line => line.strip_prefix(known)?,
+    };
+    let mut parts = rest.split(' ');
+    let generation = number(parts.next()?)?;
+    let txid = number(parts.next()?)?;
+    let checksum = parts.next()?;
+    if parts.next().is_some()
+        || checksum.len() != 16
+        || !checksum
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some(Position::Known {
+        generation,
+        txid,
+        checksum: u64::from_str_radix(checksum, 16).ok()?,
+    })
 }
 
 /// A canonical decimal: digits only, no sign, no leading zero, no overflow.

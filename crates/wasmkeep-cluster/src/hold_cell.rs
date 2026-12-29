@@ -214,6 +214,10 @@ pub struct HoldHead {
     /// The verified, acknowledged position: `None` until the restore was
     /// verified, then the last position an acknowledged upload reached.
     pub acknowledged: Option<Position>,
+    /// How much of [`Self::acknowledged`] the bucket has, as it said: what the restore
+    /// verified, then each upload that it answered for. Behind it while acknowledged writes
+    /// are on the witness only.
+    pub in_bucket: Option<Position>,
     /// The requirement this hold inherited at acquisition (ADR 0035,
     /// section 2: from this process's local evidence, and later the
     /// record's): what its restore must reach, and what it freezes again,
@@ -291,6 +295,43 @@ impl HoldHead {
             && (own || self.peers.tail_resolved || passes_on())
     }
 
+    /// What the hold's release says beside a head at `at` of what the bucket has
+    /// ([`Requirement::in_bucket`](crate::local_heads::Requirement::in_bucket)): nothing if
+    /// that is `at` itself, or in an app that does not go by its records.
+    pub(crate) fn behind(&self, at: Position) -> Option<Position> {
+        self.by_record.since?;
+        let known = matches!(at, Position::Known { .. });
+        self.in_bucket.filter(|there| known && *there != at)
+    }
+
+    /// What the release of a hold that may not say that it took the history
+    /// ([`Self::took`]) says of a tail that it brought to the bucket: the end that it
+    /// verified, which reaches the tail's, by the stamp of the hold that wrote that end.
+    /// The hold that the tail is of took it so far, or one after it that had the tail. The
+    /// record then lets go of the tail, and nobody asks its witness again for what is in the
+    /// bucket.
+    ///
+    /// The stamp is below the hold's own, so the next hold is not settled by it. `None` if
+    /// the end is the hold's own, or is not of the tail and not the one it found: then the
+    /// record keeps the tail.
+    pub(crate) fn brought(&self, generation: u64) -> Option<crate::local_heads::Requirement> {
+        self.by_record.since?;
+        let tail = self.peers.tail.filter(|_| self.peers.tail_resolved)?;
+        let (at, found) = (self.acknowledged?, self.inherited?);
+        let of = match at {
+            Position::Known { generation, .. } => generation,
+            Position::Empty | Position::Unknown => 0,
+        };
+        let set_at = found.set_at.max(of).max(tail.generation);
+        ((of >= tail.generation || at == found.head) && of < generation && set_at < generation)
+            .then_some(crate::local_heads::Requirement {
+                head: at,
+                set_at,
+                completeness: crate::recorded_head::Completeness::LowerBound,
+                in_bucket: None,
+            })
+    }
+
     /// The tail that the hold's release keeps, which says `requirement` of the history
     /// ([`Peers::released_tail`]). A tail that was resolved stays all the same if that is
     /// not the hold's own word: then nothing else says how far those acknowledged writes
@@ -304,7 +345,8 @@ impl HoldHead {
         generation: u64,
     ) -> Result<Option<Tail>, BothKept> {
         let kept = self.peers.released_tail(generation)?;
-        let own = requirement.is_some_and(|r| r.set_at == generation);
+        let brought = self.brought(generation);
+        let own = requirement.is_some_and(|r| r.set_at == generation || Some(*r) == brought);
         if self.by_record.since.is_some() && !own {
             return Ok(kept.or(self.peers.tail));
         }
@@ -341,8 +383,20 @@ pub fn acknowledge(
             return Err(Late);
         }
         hold.head.acknowledged = Some(position);
+        hold.head.in_bucket = Some(position);
     }
     Ok(())
+}
+
+/// The bucket answered for a write that was acknowledged on the witness before, up to
+/// `position` ([`HoldHead::in_bucket`]). Nothing for a hold that ended.
+pub fn reached_the_bucket(cell: &Mutex<Option<Hold>>, position: Position) {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hold) = guard.as_mut() {
+        hold.head.in_bucket = Some(position);
+    }
 }
 
 /// [`acknowledge`] for a write the witness holds and the bucket may not
@@ -389,6 +443,7 @@ pub fn verify(
         return Err(Late);
     }
     hold.head.acknowledged = Some(position);
+    hold.head.in_bucket = Some(position);
     // A verified activation starts a new idle period at its release.
     hold.head.idle_since_ms = None;
     Ok(())
@@ -888,6 +943,7 @@ mod tests {
             Listing::from_keys(keys.iter().map(String::as_str))
         };
         let found = |set_at| Requirement {
+            in_bucket: None,
             head: Position::Known {
                 generation: 1,
                 txid: 2,

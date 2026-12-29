@@ -454,7 +454,10 @@ head. The writes that only the witness had are given up. This cannot be undone.
 
 In an app finalized at 0.28 or later, the head and its `set-at` stay if the bucket has
 that head ([ADR 0068](../adr/0068-which-history-is-an-actors.md)). One that only the
-witness had becomes `unknown`: no restore would ever reach it. The record then has a last
+witness had goes: no restore would ever reach it. The record names in its line `in-bucket`
+the last head that the bucket had confirmed to that hold, and this one takes its place,
+with the same `set-at`. So an upload that was left out before is not taken for the history
+now. With neither in the bucket the head is `unknown`. The record then has a last
 line, `loss-accepted <generation>`: whose writes were given up. Every later record of the
 actor carries it, until the next accepted loss.
 
