@@ -71,6 +71,11 @@
 
 ### Fixed
 
+- **An alarm of a `peer-held` class could stay undelivered after an accepted loss.** An alarm that came due
+  just as an event moved or cleared it had its old index entry removed while that event was on the witness
+  alone. If owner and witness were then both lost and the loss accepted, the state that came back still had
+  the old alarm, and nothing listed it. The entry now stays until the bucket has the event.
+
 - **Security: a header `x_wasmkeep_caller`, with `_` for `-`, reached an actor and the front** on
   `--listen`, in a process of one app, since 0.1.0. The node removed only `x-wasmkeep-…`. Some
   libraries read both spellings as one, so a client behind a proxy that lets such headers
