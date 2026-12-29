@@ -46,6 +46,7 @@ pub mod hold;
 mod lost;
 mod manifest;
 mod readers;
+pub mod restore_lock;
 #[cfg(test)]
 mod tests;
 use crate::access::AccessRules;
@@ -531,14 +532,9 @@ impl AppRef {
             .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned()))
     }
 
-    /// Whether a restore of the whole app holds its fence.
-    pub(crate) async fn is_restoring(&self) -> Result<bool, DeployError> {
-        Ok(self.get("restoring").await?.is_some())
-    }
-
     /// Refuse destructive app operations while a restore holds its fence.
     pub(super) async fn check_not_restoring(&self) -> Result<(), DeployError> {
-        if !start_allowed(false, self.is_restoring().await?) {
+        if !start_allowed(false, self.get("restoring").await?.is_some()) {
             return Err(DeployError::Refused(format!(
                 "{} is restoring",
                 self.name()

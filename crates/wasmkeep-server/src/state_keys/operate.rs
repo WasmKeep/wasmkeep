@@ -134,20 +134,19 @@ pub enum OperateError {
         .0.join(", ")
     )]
     Asked(Vec<String>),
-    /// The end was written, and the whole app was restored beside it: what that brought was
-    /// not looked at.
+    /// A restore of the whole app holds its lock.
     #[error(
-        "{}. This command had read the history before that, and state-keys/current may say `{}` \
-         now, for good: an object of the restore in the clear, or under an older data key, is \
-         refused then, and its actor does not open. {}. Running this again looks at nothing",
-        .what.why(), .line.shown(), .what.remedy()
+        "a restore of the whole app is at work, or was cut off: it holds {0}. What it brings may be \
+         in the clear, or under an older data key. Let it end, or go on with it (`wasmkeep backup \
+         restore` says how), then run this again. Nothing written"
     )]
-    BesideRestore {
-        /// The line as it was to be written.
-        line: Current,
-        /// How far the restore was.
-        what: Beside,
-    },
+    Restoring(String),
+    /// The end was sent, and the time in which it may act passed without an answer.
+    #[error(
+        "the bucket did not say in time whether it took the new state-keys/current. Run this again \
+         in a minute: it says how the app stands, and goes on from there"
+    )]
+    NoAnswerInTime,
     /// Something still needs what the app would take no more.
     #[error("{0}")]
     Left(Box<Left>),
@@ -311,52 +310,6 @@ pub enum OperateError {
     /// The bucket or a data key.
     #[error(transparent)]
     Keys(#[from] StateKeyError),
-}
-
-/// A restore of the whole app that was seen only after the line was written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Beside {
-    /// It has not ended.
-    Going,
-    /// It has: its id, as in the app's `restored`.
-    Ended(Option<String>),
-    /// The bucket did not say.
-    Unknown(String),
-}
-
-impl Beside {
-    fn why(&self) -> String {
-        match self {
-            Self::Going => "the whole app is being restored since the last look".into(),
-            Self::Ended(_) => "the whole app was restored since the last look".into(),
-            Self::Unknown(why) => {
-                format!(
-                    "whether the whole app was restored since the last look is not known: {why}"
-                )
-            }
-        }
-    }
-
-    fn remedy(&self) -> String {
-        let undo = |id: Option<&str>| {
-            format!(
-                "If an actor does not open, stop the app's nodes and restore the backup run that \
-                 the archive names in before-restore/{}, with --in-place --deploy backup: the app \
-                 is as before that restore then",
-                id.unwrap_or("<its operation id>")
-            )
-        };
-        match self {
-            // One before 0.26.1 does not look, and ends as if all were well.
-            Self::Going => format!(
-                "Let it end: before it opens the app, the restore says what to do if it saw \
-                 this. {}",
-                undo(None)
-            ),
-            Self::Ended(id) => undo(id.as_deref()),
-            Self::Unknown(_) => format!("If nobody restored it, all is well. {}", undo(None)),
-        }
-    }
 }
 
 impl OperateError {

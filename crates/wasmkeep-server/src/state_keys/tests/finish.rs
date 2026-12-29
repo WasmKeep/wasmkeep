@@ -542,50 +542,108 @@ async fn a_whole_app_restore_that_ends_meanwhile_is_seen() {
     assert_eq!(app.line().await, SEALED);
 }
 
-/// The restore of the whole app begins, or begins and ends, between the last look for one
-/// and the line. The line is written, and that restore may not have seen it: the end is
-/// never reported as if all were well, and what is said names the way back.
+/// The end and a restore of the whole app shut each other out: while one holds the app's
+/// lock no line is written, and what a restore did before the lock was taken is found under it.
 #[tokio::test]
-async fn a_whole_app_restore_beside_the_line_is_seen() {
+async fn an_end_and_a_whole_app_restore_shut_each_other_out() {
+    let app = sealed().await;
+    // Its rotation, whose end has the same race.
+    let rotated = app.operator.rotate(&app.keys, None, Wait::none()).await;
+    rotated.unwrap();
     let restored = wasmkeep_cluster::restored_to::RestoredTo {
         generation: 1,
         at_ms: 5,
         id: "0123456789abcdef".into(),
     };
     let at = wasmkeep_cluster::restored_to::key(&StateRoot::new("", "acme", "shop"));
-    let fence = ("prod/apps/acme/shop/restoring".to_owned(), b"{}".to_vec());
     let ended = (format!("prod/{at}"), restored.encode());
-    let before = "before-restore/0123456789abcdef";
-    for (brings, says) in [
-        (fence, ["is being restored", "the restore says what to do"]),
-        (ended, ["was restored", before]),
+    let fence = ("prod/apps/acme/shop/restoring".to_owned(), b"{}".to_vec());
+    let held = br#"{"binding":{"run":"r"},"holder":"0123456789abcdef"}"#;
+    let lets_go = |body: &[u8]| body.starts_with(b"unlocked ");
+    for (what, line) in [
+        (Finish::Rotation, current(1, 1, Use::Sealed)),
+        (Finish::Conversion, current(1, 1, Use::SealedOnly)),
     ] {
-        let app = sealed().await;
-        // Its rotation, whose end has the same race.
-        let rotated = app.operator.rotate(&app.keys, None, Wait::none()).await;
-        rotated.unwrap();
-        for what in [Finish::Rotation, Finish::Conversion] {
-            let follows = Some(("current".to_owned(), vec![brings.clone()]));
-            *app.bucket.follows.lock().unwrap() = follows;
-            let refused = app.finish(what).await.unwrap_err();
-            let said = refused.to_string();
-            for part in says {
-                assert!(said.contains(part), "{part}: {said}");
-            }
-            assert!(!said.contains("othing written"), "{said}");
-            assert_eq!(app.line().await, refused_line(&refused), "{said}");
-            app.deletes(&brings.0).await;
-        }
-        assert_eq!(app.line().await, current(1, 1, Use::SealedOnly));
+        let before = app.line().await;
+        put_at(&app.app, RESTORE_LOCK, held).await;
+        let parts = ["restore of the whole app", RESTORE_LOCK, "Nothing written"];
+        app.refused(what, &parts).await;
+        app.deletes(RESTORE_LOCK).await;
+
+        // One that was cut off left its fence, just before the lock was taken.
+        let follows = |raw: &Raw| Some(("restore-lock".to_owned(), vec![raw.clone()]));
+        *app.bucket.follows.lock().unwrap() = follows(&fence);
+        let said = app.finish(what).await.unwrap_err().to_string();
+        assert!(said.contains("restoring"), "{said}");
+        assert_eq!(app.line().await, before);
+        assert!(lets_go(&all(&app.app).await[RESTORE_LOCK]));
+        app.deletes(&fence.0).await;
+
+        // One that began and ended by then: all is read once more.
+        *app.bucket.follows.lock().unwrap() = follows(&ended);
+        let said = std::sync::Mutex::new(String::new());
+        let say = |line: &str| said.lock().unwrap().push_str(line);
+        let wait = Wait {
+            say: &say,
+            ..app.wait()
+        };
+        let done = app.operator.finish(what, &app.keys, wait).await.unwrap();
+        assert_eq!((done.current, app.line().await), (line, line));
+        assert!(said.lock().unwrap().contains("was restored meanwhile"));
+        assert!(lets_go(&all(&app.app).await[RESTORE_LOCK]));
+        app.deletes(&ended.0).await;
     }
 }
 
-/// The line that an end was written with beside a restore.
-fn refused_line(e: &OperateError) -> Current {
-    match e {
-        OperateError::BesideRestore { line, .. } => *line,
-        e => panic!("{e}"),
-    }
+/// The command dies with its lock, and what it had sent may still land. Nobody has to take the
+/// lock away: another one goes on once nothing of that command can come any more.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_was_cut_off_leaves_no_lock_that_holds() {
+    let app = sealed().await;
+    let left = br#"{"binding":{"operation":"state-finish"},"holder":"0123456789abcdef"}"#;
+    put_at(&app.app, RESTORE_LOCK, left).await;
+    let began = tokio::time::Instant::now();
+    let done = app.finish(Finish::Conversion).await.unwrap();
+    assert_eq!(done.current, current(0, 0, Use::SealedOnly));
+    let took = began.elapsed().as_secs();
+    assert!((60..90).contains(&took), "{took}");
+}
+
+/// A node that may not stay beside the end begins while the command waits for a lock that was
+/// left: what was asked before the wait is asked again after it.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_begins_while_the_lock_is_waited_for_is_seen() {
+    let app = sealed().await;
+    let before = app.line().await;
+    let left = br#"{"binding":{"operation":"state-finish"},"holder":"0123456789abcdef"}"#;
+    put_at(&app.app, RESTORE_LOCK, left).await;
+    let (ended, ()) = tokio::join!(app.finish(Finish::Conversion), async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        super::commands::live_node(&app.app, "n9", "0.18.0").await;
+    });
+    let said = ended.unwrap_err().to_string();
+    assert!(said.contains("n9"), "{said}");
+    assert_eq!(app.line().await, before);
+}
+
+/// The line's write gets no answer: the lock stays, since it may land yet.
+#[tokio::test]
+async fn an_end_without_an_answer_keeps_its_lock() {
+    let app = sealed().await;
+    let nth = {
+        let (probe, plan) = (sealed().await, 0);
+        let before = probe.bucket.plan().writes;
+        probe.finish(Finish::Conversion).await.unwrap();
+        // The line, then the marker, then the lock is let go.
+        (probe.bucket.plan().writes - before - 3) + plan
+    };
+    let from = app.bucket.plan().writes;
+    app.bucket.plan().fault = Some((from + nth, Fault::LostThenDown));
+    app.finish(Finish::Conversion).await.unwrap_err();
+    assert!(app.bucket.heal().await);
+    assert_eq!(app.line().await, current(0, 0, Use::SealedOnly));
+    let lock = all(&app.app).await[RESTORE_LOCK].clone();
+    assert!(String::from_utf8(lock).unwrap().contains("state-finish"));
 }
 
 /// The whole app was restored by a version that left no word of it, and encrypted since.

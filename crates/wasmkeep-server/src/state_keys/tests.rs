@@ -93,6 +93,9 @@ struct Bucket {
 /// The record of the app's upgrade floor.
 const FLOOR: &str = "prod/formats/acme/shop/floor";
 
+/// The lock of a restore of the whole app.
+const RESTORE_LOCK: &str = "prod/apps/acme/shop/restore-lock";
+
 /// An object's name and body.
 type Raw = (String, Vec<u8>);
 
@@ -154,6 +157,7 @@ impl ObjectStore for Bucket {
                 at.as_ref().starts_with("prod/probe/")
                     || at.as_ref() == format!("{FOLDER}/current")
                     || at.as_ref() == FLOOR
+                    || at.as_ref() == RESTORE_LOCK
             }
             PutMode::Overwrite => {
                 // Its date is all that it says.
