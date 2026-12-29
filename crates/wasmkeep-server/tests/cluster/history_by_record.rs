@@ -1065,3 +1065,164 @@ async fn late_upload_on(store: &Arc<dyn ObjectStore>, of: u64, head: SegmentId) 
     store.put(&key, body.into()).await.unwrap();
     late.id
 }
+
+/// A backup, and whoever reads the bucket, takes the history that the nodes take: by the
+/// record that the third hold wrote, not by the listing, whose newest object is of a branch
+/// that nobody built on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_and_a_backup_take_the_history_that_the_nodes_take() {
+    use wasmkeep_server::history::{self, standing::Standing};
+    let mut order = Order::new(new_minor()).await;
+    order.two_lost().await;
+    let first = order.lands(0).await;
+    let shared = Arc::clone(&order.shared);
+    let third = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
+    let c = order.node_on("c", third.clone()).await;
+    assert_eq!(read_on(&c, "c").await, "2");
+    third.down.store(true, Ordering::SeqCst);
+    let second = order.lands(1).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "default", "default");
+    let x = wasmkeep_runtime::ActorAddress::new("default", "t", "x").unwrap();
+    let out = dir.path().join("x.db");
+    let read = history::export(
+        &order.shared,
+        &root,
+        &x,
+        history::Point::Head,
+        &out,
+        1 << 30,
+    );
+    let read = read.await.unwrap();
+    assert_eq!(
+        (read.position, &read.standing),
+        (first.id, &Standing::Certified)
+    );
+    assert_eq!(read.left_out, 1);
+
+    // The same in an archive that keeps every object of the bucket. These nodes run a
+    // component of their own: a backup wants a deploy.
+    for (key, body) in [
+        ("current", "v1 1 3\n"),
+        ("v1/manifest", "wasmkeep-manifest 1\n"),
+    ] {
+        use object_store::ObjectStoreExt as _;
+        let key = StorePath::from(format!("apps/default/default/{key}"));
+        order.shared.put(&key, body.into()).await.unwrap();
+    }
+    let archive: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let args = ["create", "--bucket", "s3://live", "--to", "s3://archive"];
+    let args = [&args[..], &["--app", "default/default", "--history", "all"]].concat();
+    super::super::restore::archive_command(&args, &order.shared, &archive).await;
+    let runs = bucket_keys(&archive).await;
+    let entries = runs.iter().filter(|k| k.contains("/actors/"));
+    let mut said = String::new();
+    for key in entries {
+        use object_store::ObjectStoreExt as _;
+        let body = archive.get(&StorePath::from(key.as_str())).await.unwrap();
+        said.push_str(&String::from_utf8_lossy(&body.bytes().await.unwrap()));
+    }
+    // Each entry is a string of the archive's own.
+    let said = said.replace("\\\"", "\"");
+    assert!(said.contains(&segment_key(&second)), "kept: {said}");
+    let by = format!("\"set_at\":{}", stamped(&order.shared).await.1);
+    assert!(said.contains("\"read_by\"") && said.contains(&by), "{said}");
+    assert!(!said.contains("\"provisional\":\""), "{said}");
+    drop(c);
+}
+
+/// A restore of the whole app writes each actor's record: the first node that opens one has
+/// nothing to write before it answers, and a backup made before that is certified.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_app_opens_without_an_anchor() {
+    use super::super::app_delete::{app_node_following_as, deploy};
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store).await.unwrap();
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&store), "");
+    let floor_key = floor::relative_key("default", "shop");
+    floor::raise(&bucket, &floor_key, new_minor())
+        .await
+        .unwrap();
+    let format = StorePath::from(wasmkeep_cluster::app_format::key("", "default", "shop"));
+    let body = wasmkeep_cluster::app_format::ENABLED_BODY.to_vec();
+    store.put(&format, body.into()).await.unwrap();
+    markers_cleaned(&store, "default", "shop").await;
+
+    let version = format!("{}.0", new_minor());
+    let dir = tempfile::tempdir().unwrap();
+    let node = app_node_following_as("a", dir.path(), &store, Some(&version));
+    let (a, follow) = node.await.unwrap();
+    for n in ["1", "2"] {
+        let r = send_runnable(a.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, n), "{}", r.body);
+    }
+    follow.abort();
+    stop_listening(a).await;
+    let owner = StorePath::from("state/default/shop/owners/t/x");
+    let owner_now = async || {
+        let body = store.get(&owner).await.unwrap().bytes().await.unwrap();
+        wasmkeep_cluster::node_lease::OwnerRecord::decode(&body).unwrap()
+    };
+    eventually("the release of a clean stop", async || {
+        owner_now().await.holder.is_none()
+    })
+    .await;
+    let before = owner_now().await;
+
+    let archive: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let create = ["create", "--bucket", "s3://live", "--to", "s3://archive"];
+    let create = [&create[..], &["--app", "default/shop"]].concat();
+    let run = super::super::restore::archive_command(&create, &store, &archive).await;
+    let run = run.unwrap();
+    restore_in_place(&run, &archive, &store).await;
+    let restored = owner_now().await;
+    assert_eq!(restored.holder, None);
+    assert!(restored.generation > before.generation);
+    let recorded = restored.recorded.unwrap();
+    assert_eq!(recorded.set_at, restored.generation);
+    assert_eq!(recorded.head, before.recorded.unwrap().head);
+    // Not refused: nothing in it is provisional, though no node has seen the actor since.
+    let again = super::super::restore::archive_command(&create, &store, &archive).await;
+    restore_in_place(&again.unwrap(), &archive, &store).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = app_node_following_as("b", dir.path(), &store, Some(&version));
+    let (b, follow) = node.await.unwrap();
+    let r = send_runnable(b.addr, "GET", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+    let held = owner_now().await;
+    assert!(held.holder.is_some());
+    let page = metrics_page().await;
+    let of_shop =
+        |l: &&str| l.starts_with("wasmkeep_ownership_anchors_total{") && l.contains("\"shop\"");
+    for line in page.lines().filter(of_shop) {
+        assert!(line.ends_with(" 0"), "{line}");
+    }
+    follow.abort();
+}
+
+/// `backup restore --in-place` of default/shop, by the version of these tests' nodes.
+async fn restore_in_place(run: &str, archive: &Arc<dyn ObjectStore>, live: &Arc<dyn ObjectStore>) {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: wasmkeep_cli::backup::Command,
+    }
+    let args = ["backup", "restore", "--from", "s3://archive", "--run", run];
+    let rest = [
+        "--app",
+        "default/shop",
+        "--bucket",
+        "s3://live",
+        "--in-place",
+    ];
+    let cli = Cli::parse_from([&args[..], &rest].concat());
+    let command = cli.command.as_version(new_minor());
+    let quiet = Duration::from_millis(10);
+    wasmkeep_cli::backup::execute_with_stores(&command, archive, "", live, "", quiet)
+        .await
+        .unwrap();
+}

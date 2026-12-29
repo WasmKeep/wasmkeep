@@ -11,7 +11,7 @@ use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::replication::{Listing, plan_restore};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_runtime::ActorAddress;
-use wasmkeep_server::history::{self, Opener, Point};
+use wasmkeep_server::history::{self, Opener, Point, standing};
 use wasmkeep_storage::{ActorDb, SqlValue};
 
 /// The largest database that is looked into. A directory has 4,096 entries of 2 KiB at
@@ -223,7 +223,14 @@ impl Bucket<'_> {
     /// How much of the actor's history is read to have its database as it is now.
     async fn size(&self, actor: &ActorAddress) -> anyhow::Result<u64> {
         let folder = wasmkeep_server::history_folder(self.root, actor.class(), actor.name());
-        let objects = history::list_objects(self.store, &self.root.whole(&folder)).await?;
+        let tail = wasmkeep_storage::encode_segment(actor.name());
+        let owner = standing::owner_of(self.root, &format!("{}/{tail}", actor.class()));
+        let folder = self.root.whole(&folder);
+        let gate = standing::Gate::of(self.store, self.root).await;
+        let list = || history::list_objects(self.store, &folder);
+        let objects = standing::look(self.store, &owner, &gate, list)
+            .await?
+            .objects;
         let listing = Listing::from_keys(objects.keys().map(String::as_str));
         let read = plan_restore(&listing)
             .ok()

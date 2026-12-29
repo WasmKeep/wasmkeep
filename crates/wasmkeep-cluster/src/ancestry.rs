@@ -95,9 +95,13 @@ pub fn decide(mut listing: Listing, recorded: Option<&Requirement>) -> Result<De
 /// plans: takes out of `listing` what is of a hold below the stamp and not on the chain
 /// to its end, and says how many objects these were.
 pub fn leave_out(listing: &mut Listing, recorded: Option<&Requirement>) -> usize {
-    let Some(stamp) = recorded.and_then(Stamp::of) else {
-        return 0;
-    };
+    recorded
+        .and_then(Stamp::of)
+        .map_or(0, |stamp| leave_out_by(listing, stamp))
+}
+
+/// [`leave_out`] by the stamp alone: for whoever kept it with the objects, as a backup does.
+pub fn leave_out_by(listing: &mut Listing, stamp: Stamp) -> usize {
     let Some(chain) = chain_to(listing, stamp.end) else {
         return 0;
     };

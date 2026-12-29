@@ -1,6 +1,6 @@
 # 0068. Which history is an actor's
 
-- Status: proposed, 2026-12-29. **Being built:** steps 1 to 6 of the [order below](#the-order-of-the-code) are there,
+- Status: proposed, 2026-12-29. **Being built:** steps 1 to 7 of the [order below](#the-order-of-the-code) are there,
   behind the gate of section 6, which no app passes before 0.28. The rest is not. There is a model of it,
   `sim/tests/support/settled.rs` (run by `sim/tests/madsim_gated.rs`), and two of its premises are pinned on nodes
   (`tests/cluster/witness_stamp.rs`).
@@ -82,10 +82,34 @@ head is another.
 
 **5. A reader is certified by the record, or provisional.** It reads the record, lists, and reads the record again.
 Certified: the record did not change, and its stamp names the end, or the end was written by the record's own
-generation. Everything else is provisional, also with no record or one that cannot be read, and is shown as such.
+generation. Everything else is provisional, also with no record or one that cannot be read, and is shown as such; but for
+one case of no record, below.
 
 - Whatever keeps or writes back refuses a provisional history: backup's normal restore (a run marks each actor), `actor
-  restore`, undo. Looking is allowed: export, sql, history, inspect, feed and verify print the standing.
+  restore`. Looking is allowed: export, sql, history, inspect, feed and verify print the standing. An operator can say
+  `--accept-provisional` to either restore from an archive. The refusal says how many actors of how many, names them, and
+  says what the flag means.
+- **An undo is not refused, whatever is marked in it.** Its run is listed after the restore's fence is confirmed and every
+  lease of the app is over. Nobody can tell anything from then on, and what was told before was acknowledged or came from
+  the bucket: it is in the listing, read by the decision.
+- **A restore of a whole app writes the record of each actor** before the fence goes, if the app goes by its records:
+  nobody holds it, its head is what was restored, and both its generation and its stamp are the app's new generation floor.
+  That is above every hold of before, so a late upload of one of them is left out, and just below the first hold after,
+  which is settled. The write is only-if-absent and gives the same bytes on a resume, since the floor is in the journal; the
+  old records went with the state. Idle expiry counts from the restore.
+- **An app restored by an older version has no such records.** An actor without one is certified if everything listed is of
+  a generation that the restore brought back (`restored-to`), and that marker is the same before and after the listing. No
+  hold has read the actor since the restore: each writes a record first. So nothing was told that a backup could contradict.
+- **What stays provisional.** An actor whose hold wrote and died, taken over by one that only read: that one is settled by
+  2 and writes no record, so the actor is provisional until it writes or releases, or, if that one dies too, until the next
+  wake. And each actor of an older app, until it is woken once. A nightly run would carry some for months, and the flag be
+  typed without a thought. So the idle pass takes such an actor, proves its history, and stamps it once (step 9, and its
+  model).
+- **A run keeps by which record each actor was read** (its head and stamp), and whether that was certain. An archive of
+  `--history all` keeps the objects that were left out too, and whoever reads it asks the same decision. That is format 4
+  of a run, written only when an app in it goes by its records. `create` looks at each provisional actor once more before
+  it copies the app's files, since a file may not be older than the row that names it. It says how many are left, and ends
+  with 0.
 - `actor restore --txid` names its source by its chain's end and checksum, not by a transaction number. The serving
   hold checks that the source is on its own chain before it replaces anything.
 
@@ -130,9 +154,9 @@ Each step is one commit with its test. The model's `decide`, `is_settled` and `c
 | 4 | The anchor, and that it is never taken back | Fault 1 on nodes; a refused anchor is "not run" and the next node opens; a lost answer to a landed anchor | A record's bytes are never written twice in a tenure; the witness that the record names, and naming one; the golden traces (a clean hand-over writes no more) |
 | 5 | Release and idle pass | A wake after an idle pass writes no record more; a pass after an unverified release keeps the stamp; each of the three releases of section 4, and each with an object whose outcome is not known | Idle collection's guards |
 | 6 | `accept-loss` keeps a head that the bucket has, and its stamp, and marks the loss | Both killed, then a late upload of the hold in between; a head that only the witness had, with one left out before it; a witness that comes back empty is still refused; every writer carries both lines | A record converted from version 1 still says "unknown" |
-| 7 | Readers and backup | A backup beside a hold that has listed and not anchored says "provisional"; a provisional run is refused by restore | Read-only credentials without `owners/` can still look |
+| 7 | Readers and backup, and the records that a restore writes | A backup beside a hold that has listed and not anchored says "provisional"; a provisional run is refused by restore, an undo is not; a restore that is stopped and run again writes the same records; an archive of all history is read by the decision | Read-only credentials without `owners/` can still look; a run with the gate shut is as before |
 | 8 | `actor restore --txid` binds its source | A source staged from the branch left out is refused by the node | `--if-head`; restores from an archive |
-| 9 | Born with it, restored with it, switched while running | The switch under writes on three nodes, one killed mid-way; its model first | A version 1 writer is still refused over a version 2 record |
+| 9 | Born with it, restored with it, switched while running; the idle pass proves and stamps every sleeping actor that is provisional | The switch under writes on three nodes, one killed mid-way; a pass that stamps beside a wake; the model of both first | A version 1 writer is still refused over a version 2 record |
 | 10 | The docs: what saved means, hand-over, upgrade (a hold taken before the gate opened is not anchored, so a read can be taken back once more, as in 0.27), backup | The docs build | |
 
 ADR 0067's gate, when it is built, opens to what was restored if 2 says settled, and waits for the anchor otherwise.
@@ -164,6 +188,6 @@ and the switch of 7, which gets its own model before step 9.
 
 ## Open
 
-- The switch of 7 has no model yet, and no test of a node that restarts in the middle of it.
-- How `backup --history all` records the selected ancestry beside the objects it keeps.
+- The switch of 7 has no model yet, and no test of a node that restarts in the middle of it. Nor has an idle pass that
+  stamps what it did not write.
 - Whether an encrypted app's own look and this decision become one pass over the listing.

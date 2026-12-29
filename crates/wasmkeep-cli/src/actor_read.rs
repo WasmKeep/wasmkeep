@@ -3,6 +3,7 @@ use anyhow::Context;
 use clap::{Args, ValueEnum};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use wasmkeep_server::history::standing::{self, Standing};
 use wasmkeep_server::history::{self, Point};
 use wasmkeep_storage::{Rows, SqlValue};
 
@@ -238,7 +239,12 @@ fn report(result: &history::Export) {
         },
         result.raw_checksum
     );
+    for line in standing_lines(&result.standing, result.left_out) {
+        eprintln!("{line}");
+    }
     match result.owner_generation {
+        // Said above, and by more than the generations.
+        _ if result.standing.name().is_some() => {}
         Some(g) if g == result.listed_head.generation => eprintln!(
             "Owner generation matches ({g}); this is a hint, not proof of acknowledgement. The newest segment may still be an unacknowledged tip."
         ),
@@ -267,6 +273,28 @@ fn report(result: &history::Export) {
             "Probably deleted: no application tables (no replacement label from this writer)."
         );
     }
+}
+
+/// How far what was read is certain, in an app that goes by its ownership records.
+fn standing_lines(standing: &Standing, left_out: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    match standing {
+        Standing::ByListing => return lines,
+        Standing::Certified => lines.push(
+            "Certified: the actor's ownership record says that its history ends there.".to_owned(),
+        ),
+        Standing::Provisional(why) => lines.push(format!(
+            "Warning: provisional: {why}. It may lack the last writes that a node had told, or \
+             hold some that the app leaves out. The \
+             actor's next write settles it, or its next sleep after a wake."
+        )),
+    }
+    if left_out > 0 {
+        lines.push(format!(
+            "{left_out} objects were left out: uploads of earlier holds that no later one built on."
+        ));
+    }
+    lines
 }
 
 fn text_value(value: &SqlValue) -> String {
@@ -444,7 +472,11 @@ pub(crate) fn history(args: &HistoryArgs) -> anyhow::Result<()> {
         let encoded = wasmkeep_storage::encode_segment(actor.name());
         let tail = format!("{}/{encoded}", actor.class());
         let prefix = format!("{}/", root.bucket_key(Family::History, &tail));
-        let objects = history::list_objects(&store, &prefix).await?;
+        let gate = standing::Gate::of(&store, &root).await;
+        let owner = standing::owner_of(&root, &tail);
+        let list = || history::list_objects(&store, &prefix);
+        let looked = standing::look(&store, &owner, &gate, list).await?;
+        let objects = &looked.objects;
         let listing = Listing::from_keys(objects.keys().map(String::as_str));
         let plan = plan_restore(&listing)?;
         anyhow::ensure!(plan.head().txid != 0, "actor has no retained history");
@@ -463,7 +495,15 @@ pub(crate) fn history(args: &HistoryArgs) -> anyhow::Result<()> {
             .filter(|s| chain.contains(&s.id))
             .count()
             + snapshots.len();
-        let mut result = serde_json::json!({"head":{"generation":plan.head().generation,"txid":plan.head().txid}, "oldest_txid":oldest.map(|id|id.txid), "snapshots":snapshots,"objects":objects.len(),"bytes":objects.values().map(|m|m.size).sum::<u64>(),"off_chain":objects.len().saturating_sub(on_chain)});
+        let listed = objects.len() + looked.left_out.len();
+        let bytes: u64 = objects
+            .values()
+            .chain(looked.left_out.values())
+            .map(|m| m.size)
+            .sum();
+        let mut result = serde_json::json!({"head":{"generation":plan.head().generation,"txid":plan.head().txid}, "oldest_txid":oldest.map(|id|id.txid), "snapshots":snapshots,"objects":listed,"bytes":bytes,"off_chain":listed.saturating_sub(on_chain)});
+        let standing = looked.standing(plan.head());
+        standing.say(looked.left_out.len(), &mut result);
         let head_key = listing
             .segments
             .iter()

@@ -15,7 +15,7 @@ use rights::Rights;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use wasmkeep_cluster::replication::{Listing, SegmentId, plan_restore, segment_key, snapshot_key};
-use wasmkeep_server::history;
+use wasmkeep_server::history::{self, standing};
 use wasmkeep_server::state_keys::{Current, Use};
 use wasmkeep_storage::{Rows, SqlValue, decode_segment, encode_segment};
 
@@ -130,6 +130,21 @@ fn head(objects: &BTreeMap<String, ObjectMeta>) -> anyhow::Result<(SegmentId, St
         None => serde_json::json!(["size-time", meta.size, meta.last_modified.to_rfc3339()]),
     };
     Ok((position, identity.to_string()))
+}
+
+/// Before the identity of a head that was read as provisional (ADR 0068): the next poll
+/// looks at the actor again, though its objects are the same.
+const PROVISIONAL: char = '?';
+
+/// Said once by a poll that wrote states of `count` actors which are provisional.
+fn say_provisional(count: usize) {
+    if count > 0 {
+        eprintln!(
+            "{count} of the states written are provisional: the actor's ownership record does not \
+             say yet that its history ends there. Each is looked at again by the next poll, and \
+             written again if it was another."
+        );
+    }
 }
 
 struct Changed {
@@ -336,6 +351,7 @@ async fn poll_inner(
         eprintln!("app is restoring or deleted; poll writes nothing");
         return Ok(2);
     }
+    let gate = &standing::Gate::of(store, &root).await;
     let incarnation = serde_json::to_string(&markers[2..])?;
     let app_changed = recorded
         .as_ref()
@@ -353,6 +369,7 @@ async fn poll_inner(
     );
     let history_prefix = format!("{}/", history_prefix.trim_end_matches('/'));
     let mut failed = false;
+    let mut provisional = 0;
     let mut changed = Vec::new();
     let mut row_bytes = 0usize;
     {
@@ -411,6 +428,7 @@ async fn poll_inner(
                         args,
                         store,
                         &opener,
+                        gate,
                         &scratch,
                         history_prefix,
                         actor_prefix,
@@ -451,6 +469,7 @@ async fn poll_inner(
                             row_bytes = 0;
                         }
                         row_bytes += actor_bytes;
+                        provisional += usize::from(actor.identity.starts_with(PROVISIONAL));
                         changed.push(actor);
                         checkpoint("listed")?;
                     }
@@ -467,6 +486,7 @@ async fn poll_inner(
     if !changed.is_empty() {
         commit_batch(&mut db, &out, rights, changed, checkpoint)?;
     }
+    say_provisional(provisional);
     if !failed {
         db.execute("UPDATE feed SET incarnation=?1 WHERE id=1", [&incarnation])?;
     }
@@ -959,6 +979,7 @@ async fn read_changed(
     args: &Args,
     store: &Arc<dyn ObjectStore>,
     opener: &history::Opener,
+    gate: &standing::Gate,
     scratch: &std::path::Path,
     history_prefix: &str,
     actor_prefix: String,
@@ -1032,14 +1053,35 @@ async fn read_changed(
             }));
         }
     }
-    // An incomplete plan is retried by the reader below.
-    if !new_incarnation
-        && let Ok((position, identity)) = head(&objects)
-        && old.as_ref().is_some_and(|o| {
-            o.position == position && o.identity == identity && !(o.kind == "deleted" && missing)
-        })
+    let written_before = |position: SegmentId, identity: &str| {
+        !new_incarnation
+            && old.as_ref().is_some_and(|o| {
+                o.position == position
+                    && o.identity == identity
+                    && !(o.kind == "deleted" && missing)
+            })
+    };
+    // An incomplete plan is retried by the reader below. One that was provisional has
+    // another identity, and is looked at.
+    if let Ok((position, identity)) = head(&objects)
+        && written_before(position, &identity)
     {
         return Ok(None);
+    }
+    // The same as written: a later upload was left out, or it is provisional still, or was.
+    // Nothing is written again for that, and no object read to find it out.
+    let as_written = |objects: &BTreeMap<String, ObjectMeta>| {
+        head(objects).is_ok_and(|(position, identity)| {
+            written_before(position, &identity)
+                || written_before(position, &format!("{PROVISIONAL}{identity}"))
+        })
+    };
+    if !gate.is_shut() && old.is_some() {
+        let owner = standing::owner_of(opener.root(), &format!("{class}/{written}"));
+        let list = || history::list_objects(store, &actor_prefix);
+        if as_written(&standing::look(store, &owner, gate, list).await?.objects) {
+            return Ok(None);
+        }
     }
     let temp = crate::private_tempdir_in(scratch)?;
     let path = temp.path().join("actor.db");
@@ -1048,12 +1090,16 @@ async fn read_changed(
         opener,
         class,
         &written,
+        gate,
         objects,
         &path,
         args.max_bytes,
     )
     .await?;
-    let (position, identity) = head(&objects)?;
+    let (position, mut identity) = head(&objects)?;
+    if !gate.is_shut() && as_written(&objects) {
+        return Ok(None);
+    }
     let label = export.verification.replaced.clone();
     let (kind, reason) = classify(
         old.as_ref(),
@@ -1063,6 +1109,9 @@ async fn read_changed(
         new_incarnation,
         &objects,
     );
+    if export.standing.why().is_some() {
+        identity.insert(0, PROVISIONAL);
+    }
     let name = name()?;
     let connection =
         Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1200,7 +1249,8 @@ fn classify(
         head,
     );
     // Identity changes at an identical position cannot prove descent.
-    if !(head == old.position && identity != old.identity)
+    let before = old.identity.trim_start_matches(PROVISIONAL);
+    if !(head == old.position && identity != before)
         && chain.iter().any(|p| {
             *p == old.position
                 || (p.generation != 0

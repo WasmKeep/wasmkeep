@@ -185,6 +185,10 @@ What it checks:
   `actors/` that is no actor's history object (a directory marker from a
   sync tool, a stray file) is a problem too: `backup create` and `feed`
   stop at one.
+  In an app that [goes by its ownership
+  records](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is), objects that the
+  record leaves out are no part of the plan, and the actors that are provisional
+  are counted. That is no problem.
 - **Alarms.** Each entry of the alarm index names an actor that has
   history or an ownership record.
 - **Files.** The count of stored files and each sweep record of a deleted

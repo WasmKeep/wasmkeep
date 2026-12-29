@@ -54,7 +54,7 @@ use wasmkeep_cluster::replication::{
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::{alarm_index, app_format, blob_sweep};
 use wasmkeep_server::file_inventory::file_epoch;
-use wasmkeep_server::history;
+use wasmkeep_server::history::{self, standing};
 use wasmkeep_server::sealed::{Form, SealedError};
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{StateKeys, Use};
@@ -231,6 +231,9 @@ pub struct AppReport {
     /// Those whose listed head is past a complete recorded head: writes
     /// that reached the bucket and were not acknowledged before a release.
     pub past_recorded_head: u64,
+    /// Those whose record was read and does not say yet that their history ends where it
+    /// does (ADR 0068): `backup create` marks them, until a wake settles them.
+    pub provisional: u64,
     /// Those that a live node holds and whose record names a witness: writes
     /// acknowledged just now may be on those two nodes only, as is normal.
     pub held_with_witness: u64,
@@ -403,6 +406,7 @@ impl Report {
                     "without_record": a.without_record,
                     "deep_checked": a.deep_checked,
                     "past_recorded_head": a.past_recorded_head,
+                    "provisional": a.provisional,
                     "held_with_witness": a.held_with_witness,
                     "history_objects": a.history_objects,
                     "history_bytes": a.history_bytes,
@@ -504,6 +508,13 @@ impl Report {
                         ""
                     }
                 );
+                if a.provisional > 0 {
+                    out.push_str(
+                        "  provisional: its ownership record does not say yet that its history \
+                         ends where it does. Its next write settles it, or its next sleep after a \
+                         wake\n",
+                    );
+                }
             }
         }
         for a in self.apps.iter().filter(|_| self.actor.is_none()) {
@@ -566,6 +577,14 @@ impl Report {
                     out,
                     "  {} without an ownership record, {} with a head past the recorded one",
                     a.without_record, a.past_recorded_head
+                );
+            }
+            if a.provisional > 0 {
+                let _ = writeln!(
+                    out,
+                    "  {} provisional: the ownership record does not say yet that the history ends \
+                     where it does. The next write of each settles it, or its next sleep after a wake",
+                    a.provisional
                 );
             }
             let _ = writeln!(
@@ -966,6 +985,8 @@ struct Actor {
     record_read: bool,
     /// See [`AppReport::held_with_witness`].
     held_with_witness: bool,
+    /// See [`AppReport::provisional`].
+    provisional: bool,
     record_absent: bool,
     deep: bool,
     /// `--deep`, and nothing opens its app's history.
@@ -981,6 +1002,8 @@ struct AppView {
     /// Whether the app records heads; `None` when its setting did not
     /// read, and nothing is concluded from a record's version.
     recorded_head: Option<bool>,
+    /// Whether it goes by its ownership records.
+    gate: standing::Gate,
     /// The setting, read again, says the app records heads now (`wasmkeep
     /// app format --enable` ran meanwhile).
     enabled_since: std::sync::atomic::AtomicBool,
@@ -1391,20 +1414,34 @@ impl Run {
         self.add(found);
         report.recorded_head = recorded_head == Some(true);
         let key = app_format::floor::key_of(&root);
+        // Without a floor that opens it, or without heads in the records, the gate of ADR 0068
+        // is shut: nothing more to read.
+        let opens_at = |floor| wasmkeep_cluster::upgrade::history_by_record(Ok(floor), []).is_ok();
+        let mut may_be_open = true;
         match self.read(&key, MAX_RECORD).await {
             Read::Body(body) => match app_format::floor::decode_record(Some(&body)) {
                 Ok(record) => {
+                    may_be_open = opens_at(record.map(|record| record.floor));
                     report.floor = record.map(|record| record.floor.to_string());
                     let marked = record.is_some_and(|record| record.sealed);
                     self.add(unmarked(&key, marked, report));
                 }
                 Err(e) => self.add([problem(spelled(&key), "format", e.to_string())]),
             },
-            Read::Absent => self.add(unmarked(&key, false, report)),
+            Read::Absent => {
+                may_be_open = opens_at(None);
+                self.add(unmarked(&key, false, report));
+            }
             Read::Failed(why, lost) => self.add([failed(spelled(&key), "format", why, lost)]),
         }
+        let gate = if may_be_open && recorded_head != Some(false) {
+            standing::Gate::of(&self.store, &root).await
+        } else {
+            standing::Gate::Shut
+        };
         Some(AppView {
             root,
+            gate,
             recorded_head,
             enabled_since: std::sync::atomic::AtomicBool::new(false),
             opener,
@@ -2014,6 +2051,7 @@ impl Run {
         while let Some(actor) = sampled.next().await {
             report.records_read += u64::from(actor.record_read);
             report.held_with_witness += u64::from(actor.held_with_witness);
+            report.provisional += u64::from(actor.provisional);
             report.without_record += u64::from(actor.record_absent);
             report.deep_checked += u64::from(actor.deep);
             report.past_recorded_head += u64::from(actor.past_recorded_head);
@@ -2032,18 +2070,19 @@ impl Run {
         listed: Option<Objects>,
         full: bool,
     ) -> Actor {
-        let folder = format!(
-            "{}/",
-            view.root
-                .bucket_key(Family::History, &format!("{class}/{encoded}"))
-        );
-        let mut listed = listed;
+        let tail = format!("{class}/{encoded}");
+        let folder = format!("{}/", view.root.bucket_key(Family::History, &tail));
+        let owner = standing::owner_of(&view.root, &tail);
+        let list = || history::list_objects(&self.store, &folder);
+        // Where the app goes by its records the listing alone tells less than a node knows:
+        // enough for an actor whose record is not read, while it shows no problem.
+        let mut listed = listed.filter(|_| !full || view.gate.is_shut());
         let mut actor = Actor::default();
         for attempt in 0..ATTEMPTS {
-            let objects = match listed.take() {
-                Some(objects) => objects,
-                None => match history::list_objects(&self.store, &folder).await {
-                    Ok(objects) => objects,
+            let looked = match listed.take() {
+                Some(objects) => standing::Looked::by_listing(objects),
+                None => match standing::look(&self.store, &owner, &view.gate, list).await {
+                    Ok(looked) => looked,
                     Err(e) => {
                         return Actor {
                             problems: vec![unread(spelled(&folder), "history", e.to_string())],
@@ -2053,7 +2092,7 @@ impl Run {
                 },
             };
             actor = self
-                .actor_once(view, class, encoded, &folder, &objects, full)
+                .actor_once(view, class, encoded, &folder, &looked, full)
                 .await;
             if !actor.again || attempt + 1 == ATTEMPTS {
                 break;
@@ -2069,14 +2108,16 @@ impl Run {
         class: &str,
         encoded: &str,
         folder: &str,
-        objects: &Objects,
+        looked: &standing::Looked,
         full: bool,
     ) -> Actor {
+        let objects = &looked.objects;
+        let held = || objects.values().chain(looked.left_out.values());
         let spelled_folder = spelled(folder);
         let at = |rel: &str| format!("{spelled_folder}/{rel}");
         let mut actor = Actor {
-            objects: objects.len() as u64,
-            bytes: objects.values().map(|m| m.size).sum(),
+            objects: held().count() as u64,
+            bytes: held().map(|m| m.size).sum(),
             ..Actor::default()
         };
         let listing = Listing::from_keys(objects.keys().map(String::as_str));
@@ -2119,6 +2160,7 @@ impl Run {
         let mut chain: Vec<(String, SegmentId, bool)> = Vec::new();
         if let Some(plan) = &plan {
             actor.planned = plan.head() != EMPTY;
+            actor.provisional = full && looked.standing(plan.head()).why().is_some();
             if let Some(id) = plan.snapshot {
                 chain.push((snapshot_key(id), id, true));
             }
@@ -2591,6 +2633,7 @@ impl Run {
             let Some(actor) = actor else { continue };
             report.records_read += u64::from(actor.record_read);
             report.held_with_witness += u64::from(actor.held_with_witness);
+            report.provisional += u64::from(actor.provisional);
             report.deep_checked += u64::from(actor.deep);
             self.add(actor.problems);
         }
@@ -2846,6 +2889,7 @@ fn tally(report: &mut AppReport, actor: &Actor) {
     );
     report.records_read += u64::from(actor.record_read);
     report.held_with_witness += u64::from(actor.held_with_witness);
+    report.provisional += u64::from(actor.provisional);
     report.without_record += u64::from(actor.record_absent);
     report.deep_checked += u64::from(actor.deep);
     report.past_recorded_head += u64::from(actor.past_recorded_head);

@@ -201,6 +201,7 @@ Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BU
 | `--abort` |  | Cancel an empty-root restore before opening; in-place restores only in prepare |
 | `--deploy <DEPLOY>` |  | Which code and secrets the app has afterwards: those in the backup, or the ones it has now. One of: backup, keep. |
 | `--skip-file-bodies` |  | With --in-place: do not read the content of the backup's files, nor of those the undo backup carries over, before the old state is removed. |
+| `--accept-provisional` |  | Restore a run in which actors of the app are provisional: these may lack the last writes that a node had told, or hold a branch that the app left out. |
 | `--force` |  | Allow old nodes and a partial undo backup, with a warning; never live nodes |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 | `--from-secrets-key <FILE>` |  | The secrets key file that the backup's app had, for an app that is encrypted, when it is not the target's: a backup of another cluster, or one from before the secrets key was changed. |
@@ -628,6 +629,7 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | `--if-head <IF_HEAD>` |  | Refuse if the owner's flushed head changed (GEN:TXID) |
 | `--wait <WAIT>` | `120` | Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes |
 | `--no-wait` |  | Return immediately; the request remains live for 50 minutes |
+| `--accept-provisional` |  | With --from: restore an actor that the run marks as provisional: it may lack the last writes that a node had told, or hold a branch that the app left out. |
 | `--accept-lost-writes` |  | Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range |
 | `--accept-old-rows` |  | Restore a shard or the directory of a sharded map to before a split or a merge it was in: old rows may be served, or healthy shards lose their ranges, and nothing can tell; or two parts of a map may serve the same range |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |

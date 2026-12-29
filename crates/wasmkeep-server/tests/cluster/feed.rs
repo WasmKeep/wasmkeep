@@ -195,6 +195,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
         e.key.starts_with("state/default/default/actors/")
             || e.key.starts_with("apps/default/default/")
             || e.key == "formats/default/default/state-keys/current"
+            || e.key == "formats/default/default/floor"
     }));
     let keys = wasmkeep_server::history::list_objects(&store, "state/default/default/actors/t/a/")
         .await
@@ -210,8 +211,8 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     let plan_b = wasmkeep_cluster::replication::plan_restore(&listing).unwrap();
     assert_eq!(
         first.iter().filter(|e| e.op == Op::Get).count(),
-        // Four markers, and whether the app is sealed.
-        5 + plan_a.segments.len()
+        // Four markers, the app's upgrade floor, and whether the app is sealed.
+        6 + plan_a.segments.len()
             + usize::from(plan_a.snapshot.is_some())
             + plan_b.segments.len()
             + usize::from(plan_b.snapshot.is_some())
@@ -222,8 +223,8 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     let second = log.lock().unwrap().clone();
     assert_eq!(second.iter().filter(|e| e.op == Op::List).count(), 1);
-    // Four markers, and whether the app is sealed.
-    assert_eq!(second.iter().filter(|e| e.op == Op::Get).count(), 5);
+    // Four markers, the app's upgrade floor, and whether the app is sealed.
+    assert_eq!(second.iter().filter(|e| e.op == Op::Get).count(), 6);
     assert_eq!(
         std::fs::read_dir(output.path().join("_wk_states"))
             .unwrap()
@@ -497,7 +498,7 @@ async fn feed_snapshot_head_preserves_commit_stamp() {
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     let log = log.lock().unwrap();
     assert_eq!(log.iter().filter(|e| e.op == Op::List).count(), 1);
-    assert_eq!(log.iter().filter(|e| e.op == Op::Get).count(), 7);
+    assert_eq!(log.iter().filter(|e| e.op == Op::Get).count(), 8);
     use parquet::file::reader::{FileReader, SerializedFileReader};
     use parquet::record::Field;
     let file = std::fs::read_dir(out.path().join("_wk_states"))
@@ -673,7 +674,7 @@ async fn feed_f4_delete_restore_and_absent() {
             .iter()
             .filter(|e| e.op == Op::Get)
             .count(),
-        5
+        6
     );
     assert_eq!(
         write_after_delete(node.addr, "/actor/t/a/durable").await,

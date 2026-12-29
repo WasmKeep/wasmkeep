@@ -1530,3 +1530,56 @@ async fn verify_accepts_tzif1() {
     let report = check(&store, true).await;
     assert_eq!(report.exit_code(), 0, "{}", report.to_text());
 }
+
+/// In an app that goes by its ownership records (ADR 0068) an upload that the record leaves
+/// out is no part of what a restore would read, and an actor whose record does not say yet
+/// where its history ends is counted, and no problem.
+#[tokio::test]
+async fn an_app_that_goes_by_its_records_is_checked_by_them() {
+    let store = whole_bucket().await;
+    let root = root();
+    let owner = root.bucket_key(Family::Owners, "c/a");
+    let minor = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    let (format, floor) = (app_format::key_of(&root), app_format::floor::key_of(&root));
+    put(&store, &format, app_format::ENABLED_BODY.to_vec()).await;
+    put(&store, &floor, app_format::floor::encode(minor)).await;
+    let record = |generation, set_at, txid, fill| {
+        OwnerRecord {
+            holder: None,
+            generation,
+            recorded: Some(RecordedHead {
+                set_at,
+                ..complete(txid, fill)
+            }),
+        }
+        .encode()
+    };
+    // Hold 3 has the end of hold 1, and told nobody; it says so later.
+    for (stamp, txid, provisional) in [(1, 2, 1), (3, 3, 0)] {
+        let body = record(3, stamp, txid, u8::try_from(txid).unwrap());
+        put(&store, &owner, body).await;
+        for deep in [false, true] {
+            let report = check(&store, deep).await;
+            assert!(report.whole(), "{}", report.to_text());
+            assert_eq!(report.apps[0].provisional, provisional);
+            assert_eq!(report.to_json()["apps"][0]["provisional"], provisional);
+            let said = report.to_text().contains("1 provisional: ");
+            assert_eq!(said, provisional == 1, "{}", report.to_text());
+        }
+    }
+    // What hold 2 had on its way lands, and does not follow what is there.
+    let late = segment_key(&wasmkeep_cluster::replication::Segment {
+        id: SegmentId {
+            generation: 2,
+            txid: 4,
+        },
+        parent_generation: 1,
+    });
+    let actor = root.bucket_key(Family::History, "c/a");
+    put(&store, &format!("{actor}/{late}"), segment(4, 7, 8)).await;
+    for deep in [false, true] {
+        let report = check(&store, deep).await;
+        assert!(report.whole(), "{}", report.to_text());
+        assert_eq!(report.apps[0].provisional, 0);
+    }
+}

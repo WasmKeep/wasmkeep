@@ -25,6 +25,8 @@ use crate::sealed::{ObjectName, Opened};
 
 mod opener;
 pub use opener::{Opener, Place, TAKEN_NO_MORE};
+pub mod standing;
+use standing::{Gate, Looked, Standing};
 
 /// Requested boundary on the current ancestry, never an abandoned branch.
 #[derive(Debug, Clone, Copy, Default)]
@@ -53,6 +55,10 @@ pub struct Export {
     /// The ownership record's recorded head (ADR 0035), when it is in
     /// version 2: a hint like the generation, not proof.
     pub owner_recorded: Option<wasmkeep_cluster::recorded_head::RecordedHead>,
+    /// How far it is certain that the actor's history ends at [`Export::listed_head`].
+    pub standing: Standing,
+    /// Objects of the listing that were left out: of holds that nobody built on.
+    pub left_out: usize,
     /// LTX checksum of the raw replay.
     pub raw_checksum: u64,
     /// Objects read in the successful attempt, including timestamp lookups.
@@ -323,9 +329,12 @@ async fn export_mode(
         .unwrap_or(Path::new("."));
     let scratch = scratch_in(options.tmpdir.unwrap_or(parent))?;
     let staged = scratch.path().join("verified.db");
+    let gate = Gate::of(store, root).await;
+    let owner = standing::owner_of(root, &tail);
     let mut last = String::new();
     for attempt in 1..=8 {
-        match attempt_export(
+        let looked = standing::look(store, &owner, &gate, || list_objects(store, &prefix)).await?;
+        match attempt_from_objects(
             store,
             &prefix,
             Some(sealed),
@@ -333,17 +342,22 @@ async fn export_mode(
             &staged,
             options.max_bytes,
             raw,
+            &looked.objects,
+            false,
         )
         .await
         {
             Ok(mut result) => {
                 result.attempts = attempt;
+                looked.tell(&mut result);
                 // A hint only. Read-only credentials may deliberately omit owners/.
-                let owner = StorePath::from(root.bucket_key(Family::Owners, &tail));
-                let record = get(store, &owner, None, 16 * 1024)
-                    .await
-                    .ok()
-                    .and_then(|bytes| wasmkeep_cluster::node_lease::OwnerRecord::decode(&bytes));
+                let record = match looked.record {
+                    Some(record) => Some(record),
+                    None => get(store, &owner, None, 16 * 1024)
+                        .await
+                        .ok()
+                        .and_then(|b| wasmkeep_cluster::node_lease::OwnerRecord::decode(&b)),
+                };
                 result.owner_generation = record.as_ref().map(|owner| owner.generation);
                 let vouched = record
                     .as_ref()
@@ -356,13 +370,15 @@ async fn export_mode(
                 let past = record
                     .as_ref()
                     .is_some_and(|r| past_recorded_end(r, result.listed_head));
+                let matches = match &result.standing {
+                    Standing::ByListing => {
+                        result.owner_generation == Some(result.listed_head.generation) || vouched
+                    }
+                    Standing::Certified => true,
+                    Standing::Provisional(_) => false,
+                };
                 result.owner_recorded = record.and_then(|owner| owner.recorded);
-                if options.require_owner_match
-                    && (pointed.is_some()
-                        || past
-                        || (result.owner_generation != Some(result.listed_head.generation)
-                            && !vouched))
-                {
+                if options.require_owner_match && (pointed.is_some() || past || !matches) {
                     let listed = result.listed_head.generation;
                     let why = match (pointed, result.owner_generation) {
                         (None, Some(_)) if past => format!(
@@ -379,6 +395,9 @@ async fn export_mode(
                              for it)",
                             node.as_str()
                         ),
+                        (None, _) if let Standing::Provisional(why) = &result.standing => {
+                            format!("the actor's history is provisional: {why}")
+                        }
                         (None, Some(owner)) => format!(
                             "the owner's generation is {owner} and the listed head's {listed}: \
                              the newest segment may never have been acknowledged"
@@ -433,34 +452,21 @@ struct Sealed<'a> {
     encoded: &'a str,
 }
 
-async fn attempt_export(
-    store: &Arc<dyn ObjectStore>,
-    prefix: &str,
-    sealed: Option<Sealed<'_>>,
-    point: Point,
-    output: &Path,
-    max: u64,
-    raw: bool,
-) -> Result<Export, Error> {
-    let objects = list_objects(store, prefix).await?;
-    attempt_from_objects(
-        store, prefix, sealed, point, output, max, raw, &objects, false,
-    )
-    .await
-}
-
-/// Read a head from the caller's fresh app listing. No ownership record is read.
-/// Missing links/objects and stale identities retry with an actor listing, at
-/// most eight attempts in total. Returns the listing actually verified.
+/// Reads a head from the caller's fresh app listing, if the app does not go by its records
+/// (`gate`); else from a look of its own. Missing links/objects and stale identities retry
+/// with an actor listing, at most eight attempts in total. Returns the objects that count, as
+/// actually verified.
 ///
 /// The actor is the one of `class` whose encoded name
 /// (`wasmkeep_storage::encode_segment`) is `encoded`, in the app of `opener`.
+#[allow(clippy::too_many_arguments)]
 pub async fn export_from_listing(
     store: &Arc<dyn ObjectStore>,
     opener: &Opener,
     class: &str,
     encoded: &str,
-    mut objects: BTreeMap<String, ObjectMeta>,
+    gate: &Gate,
+    objects: BTreeMap<String, ObjectMeta>,
     output: &Path,
     max: u64,
 ) -> Result<(Export, BTreeMap<String, ObjectMeta>), Error> {
@@ -471,13 +477,16 @@ pub async fn export_from_listing(
         class,
         encoded,
     };
+    let owner = standing::owner_of(opener.root(), &tail);
     // Before anything is written.
     opener.look().await?;
+    let mut listed = gate.is_shut().then_some(objects);
     let mut last = String::new();
     for attempt in 1..=8 {
-        if attempt > 1 {
-            objects = list_objects(store, &prefix).await?;
-        }
+        let looked = match listed.take() {
+            Some(objects) => Looked::by_listing(objects),
+            None => standing::look(store, &owner, gate, || list_objects(store, &prefix)).await?,
+        };
         match attempt_from_objects(
             store,
             &prefix,
@@ -486,14 +495,15 @@ pub async fn export_from_listing(
             output,
             max,
             false,
-            &objects,
+            &looked.objects,
             true,
         )
         .await
         {
             Ok(mut result) => {
                 result.attempts = attempt;
-                return Ok((result, objects));
+                looked.tell(&mut result);
+                return Ok((result, looked.objects));
             }
             Err(e @ (Error::Missing(_) | Error::Stale(_))) => last = e.to_string(),
             Err(e) => return Err(e),
@@ -651,6 +661,8 @@ async fn attempt_from_objects(
         timestamp_ms: stamp,
         owner_generation: None,
         owner_recorded: None,
+        standing: Standing::ByListing,
+        left_out: 0,
         raw_checksum: checksum.value(),
         objects: reader.read_count,
         attempts: 1,
@@ -1359,7 +1371,12 @@ pub async fn replay(
     output: &Path,
     max: u64,
 ) -> Result<Export, Error> {
-    attempt_export(store, prefix, None, Point::Head, output, max, true).await
+    let objects = list_objects(store, prefix).await?;
+    let point = Point::Head;
+    attempt_from_objects(
+        store, prefix, None, point, output, max, true, &objects, false,
+    )
+    .await
 }
 
 /// Snapshot, boundary segment and ascending replay segments, without duplicates.

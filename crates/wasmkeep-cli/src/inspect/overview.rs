@@ -233,9 +233,19 @@ async fn job_state(
     ensure!(!objects.is_empty(), "No saved scheduler");
     let dir = wasmkeep_cli::private_tempdir()?;
     let path = dir.path().join("job.db");
-    let (export, _) =
-        history::export_from_listing(store, opener, SCHEDULER_CLASS, id, objects, &path, 16 << 20)
-            .await?;
+    let gate = &history::standing::Gate::of(store, root).await;
+    let most = 16 << 20;
+    let (export, _) = history::export_from_listing(
+        store,
+        opener,
+        SCHEDULER_CLASS,
+        id,
+        gate,
+        objects,
+        &path,
+        most,
+    )
+    .await?;
     let app = root.app().to_owned();
     let name = id.to_owned();
     tokio::task::spawn_blocking(move || {

@@ -476,7 +476,9 @@ async fn an_actor_that_did_not_change_is_not_read_from_the_archive() {
             })
             .collect();
         let previous = json!({"objects":objects,"generation":1,"txid":2,"blob_namespace":null});
-        let read = copier.actor(ACTOR, listed, Some(&previous)).await;
+        let read = copier
+            .actor(ACTOR, listed, Some(&previous), &Gate::Shut)
+            .await;
         assert_eq!(read.unwrap()["objects"], previous["objects"]);
     }
 }

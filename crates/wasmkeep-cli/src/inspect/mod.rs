@@ -15,7 +15,7 @@ use wasmkeep_cluster::{
     replication::{Listing, plan_restore},
     state_root::{Family, StateRoot},
 };
-use wasmkeep_server::history;
+use wasmkeep_server::history::{self, standing};
 
 mod overview;
 
@@ -384,12 +384,13 @@ async fn api(
     );
     wasmkeep_runtime::ActorAddress::new(&state.app.0, class, "validation")?;
     if op == "history" {
-        let prefix = format!(
-            "{}/",
-            root.bucket_key(Family::History, &format!("{class}/{encoded}"))
-        );
-        let objects =
-            history::list_objects_bounded(&state.store, &prefix, MAX_LIST_OBJECTS).await?;
+        let tail = format!("{class}/{encoded}");
+        let prefix = format!("{}/", root.bucket_key(Family::History, &tail));
+        let gate = standing::Gate::of(&state.store, &root).await;
+        let owner = standing::owner_of(&root, &tail);
+        let list = || history::list_objects_bounded(&state.store, &prefix, MAX_LIST_OBJECTS);
+        let looked = standing::look(&state.store, &owner, &gate, list).await?;
+        let objects = &looked.objects;
         let listing = Listing::from_keys(objects.keys().map(String::as_str));
         let plan = plan_restore(&listing)?;
         let chain = history::ancestry(&listing, plan.head());
@@ -399,12 +400,14 @@ async fn api(
             .take(50)
             .map(|id| json!({"generation":id.generation,"txid":id.txid}))
             .collect();
-        let mut ordered: Vec<_> = objects.iter().collect();
+        let mut ordered: Vec<_> = objects.iter().chain(&looked.left_out).collect();
+        let retained = ordered.len();
         ordered.sort_by_key(|(_, meta)| std::cmp::Reverse(meta.last_modified));
         let recent: Vec<_> = ordered.into_iter().take(50).map(|(key, meta)| json!({"key":key,"bytes":meta.size,"uploaded":meta.last_modified.to_rfc3339()})).collect();
-        return Ok(
-            json!({"head":{"generation":plan.head().generation,"txid":plan.head().txid},"history":segments,"recent_objects":recent,"retained_objects":objects.len()}),
-        );
+        let mut result = json!({"head":{"generation":plan.head().generation,"txid":plan.head().txid},"history":segments,"recent_objects":recent,"retained_objects":retained});
+        let standing = looked.standing(plan.head());
+        standing.say(looked.left_out.len(), &mut result);
+        return Ok(result);
     }
     ensure!(op == "sql", "Unknown operation");
     let name = wasmkeep_storage::decode_segment(encoded)
@@ -439,6 +442,7 @@ async fn api(
         let (_dir, _permit) = (dir, permit);
         let mut result = query(&path, &sql)?;
         result["head"] = json!({"generation":export.position.generation,"txid":export.position.txid,"owner_generation":export.owner_generation});
+        export.standing.say(export.left_out, &mut result["head"]);
         Ok(result)
     }).await?
 }

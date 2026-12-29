@@ -231,12 +231,14 @@ async fn poll_dsn(
         root.bucket_key(wasmkeep_cluster::state_root::Family::History, "")
             .trim_end_matches('/')
     );
+    let gate = standing::Gate::of(store, &root).await;
     let mut groups = crate::actor_groups::actor_groups_with_errors(store, &history_prefix);
     let mut group = groups.try_next().await?;
     let mut saved = db.next_saved("").await?;
     let mut batch = Vec::new();
     let mut row_bytes = 0usize;
     let mut failed = false;
+    let mut provisional = 0;
     loop {
         let (actor_prefix, objects, old, missing) = if saved.as_ref().is_some_and(|s| {
             group
@@ -271,6 +273,7 @@ async fn poll_dsn(
             args,
             store,
             opener,
+            &gate,
             scratch.path(),
             &history_prefix,
             actor_prefix,
@@ -301,6 +304,7 @@ async fn poll_dsn(
                     row_bytes = 0;
                 }
                 row_bytes += bytes;
+                provisional += usize::from(actor.identity.starts_with(PROVISIONAL));
                 batch.push(actor);
                 checkpoint("listed")?;
             }
@@ -315,6 +319,7 @@ async fn poll_dsn(
     if !batch.is_empty() {
         commit(&mut db, batch, checkpoint).await?;
     }
+    say_provisional(provisional);
     if !failed {
         // Heads carry their own incarnation, including batches of a partial poll.
         db.client

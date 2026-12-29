@@ -13,6 +13,7 @@ use std::{
 };
 use wasmkeep_cluster::replication::{Listing, plan_restore};
 use wasmkeep_server::history;
+use wasmkeep_server::history::standing::{Gate, Looked, look};
 use wasmkeep_server::state_keys::{FilesUse, StateKeys};
 
 const MAX: u64 = 2 << 30;
@@ -42,14 +43,22 @@ const RUN_FORMAT_FLOOR: u64 = 2;
 /// sealed. Written only for such a run, floors or not: a `wasmkeep` from before
 /// it would restore the objects without what opens them, and refuses it.
 const RUN_FORMAT_SEALED: u64 = 3;
+/// The `format` of a run in which an app goes by its ownership records (ADR 0068): its app
+/// record says so ([`standing::BY_RECORD`]), and each of its actors carries what its history
+/// was read by, and whether that is certain. Written only for such a run: an older `wasmkeep`
+/// would restore a provisional actor and say nothing, and read another history out of an
+/// archive of `--history all`. It refuses the number instead.
+const RUN_FORMAT_BY_RECORD: u64 = 4;
 
 /// The format of a run whose app records are `apps`: the lowest that says all
 /// they hold.
 fn run_format<'a>(apps: impl IntoIterator<Item = &'a Value>) -> anyhow::Result<u64> {
     let mut format = RUN_FORMAT;
     for app in apps {
-        if reading::carried(app)?.is_some() {
-            format = RUN_FORMAT_SEALED;
+        if standing::by_record(app)? {
+            format = RUN_FORMAT_BY_RECORD;
+        } else if reading::carried(app)?.is_some() {
+            format = format.max(RUN_FORMAT_SEALED);
         } else if archived_floor(app)?.is_some() {
             format = format.max(RUN_FORMAT_FLOOR);
         }
@@ -88,6 +97,9 @@ fn needs_newer_note(format: u64, before: Option<&Value>) -> Option<&'static str>
         return None;
     }
     match format {
+        RUN_FORMAT_BY_RECORD => Some(
+            "This run says how certain each actor's history is (backup format 4): this archive now needs wasmkeep 0.28 or later for create, verify, restore and prune.",
+        ),
         RUN_FORMAT_SEALED => Some(
             "This run carries an app's data keys (backup format 3): this archive now needs wasmkeep 0.19 or later for create, verify, restore and prune.",
         ),
@@ -230,6 +242,7 @@ mod rekey;
 mod restore;
 mod schedule;
 mod scratch;
+mod standing;
 use lanes::Lanes;
 use reading::{Address, Reading};
 pub(crate) use restore::object_segment;
@@ -276,6 +289,9 @@ pub struct Restore {
     /// With --in-place: do not read the content of the backup's files, nor of those the undo backup carries over, before the old state is removed. A damaged one is then found only after.
     #[arg(long, requires = "in_place")]
     skip_file_bodies: bool,
+    /// Restore a run in which actors of the app are provisional: these may lack the last writes that a node had told, or hold a branch that the app left out.
+    #[arg(long)]
+    accept_provisional: bool,
     /// Allow old nodes and a partial undo backup, with a warning; never live nodes.
     #[arg(long)]
     force: bool,
@@ -928,9 +944,12 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                     safe_id(id)?;
                     match load(&store, &prefix, id).await {
                         Ok(run) => println!(
-                            "{id}: complete ({} actors, {} failed), {}",
+                            "{id}: complete ({} actors, {} failed{}), {}",
                             run.actors.len(),
                             array(&run.complete, "failed")?.len(),
+                            run.complete[standing::COUNT]
+                                .as_u64()
+                                .map_or_else(String::new, |n| format!(", {n} provisional")),
                             written_by(&run.complete)
                         ),
                         Err(e) => println!("{id}: incomplete or invalid ({e})"),
@@ -1075,9 +1094,14 @@ async fn load_with_budget(
         "started membership mismatch"
     );
     ensure!(
-        [RUN_FORMAT, RUN_FORMAT_FLOOR, RUN_FORMAT_SEALED]
-            .iter()
-            .any(|format| complete["format"] == *format)
+        [
+            RUN_FORMAT,
+            RUN_FORMAT_FLOOR,
+            RUN_FORMAT_SEALED,
+            RUN_FORMAT_BY_RECORD
+        ]
+        .iter()
+        .any(|format| complete["format"] == *format)
             && complete["run"] == id,
         "unknown or inconsistent backup format"
     );
@@ -1188,12 +1212,14 @@ async fn load_with_budget(
     );
     let mut addresses = BTreeSet::new();
     let mut failures = Vec::new();
+    let mut provisional = 0u64;
     for path in &actors {
         let actor = disk_actor(path)?;
         ensure!(
             addresses.insert(text(&actor, "prefix")?.to_owned()),
             "duplicate actor"
         );
+        provisional += u64::from(standing::provisional(&actor).is_some());
         if actor["status"] == "failed" {
             charge(
                 &mut index_bytes,
@@ -1204,6 +1230,11 @@ async fn load_with_budget(
             failures.push(actor["failure"].clone());
         }
     }
+    ensure!(
+        complete["format"] != RUN_FORMAT_BY_RECORD
+            || number(&complete, standing::COUNT)? == provisional,
+        "provisional membership mismatch"
+    );
     ensure!(
         json!(failures) == complete["failed"],
         "failed membership mismatch"
@@ -1535,8 +1566,7 @@ fn reachable_positions(listing: &Listing) -> BTreeSet<wasmkeep_cluster::replicat
     reachable
 }
 fn recoverable_ranges(actor: &Value) -> anyhow::Result<Vec<Value>> {
-    let objects = actor["objects"].as_object().context("missing objects")?;
-    let listing = Listing::from_keys(objects.keys().map(String::as_str));
+    let listing = standing::listing(actor)?;
     let mut ranges: Vec<Value> = Vec::new();
     for target in reachable_positions(&listing) {
         if let Some(last) = ranges.last_mut()
@@ -1568,7 +1598,7 @@ async fn verify_ranges(
         "recoverable range mismatch"
     );
     let objects = actor["objects"].as_object().context("missing objects")?;
-    let listing = Listing::from_keys(objects.keys().map(String::as_str));
+    let listing = standing::listing(actor)?;
     let reachable = reachable_positions(&listing);
     let segments: BTreeMap<_, _> = listing.segments.iter().map(|s| (s.id, *s)).collect();
     ensure!(
@@ -2094,6 +2124,15 @@ async fn verify_read(
             file_note(&files, record)
         );
     }
+    if record
+        && !scheduled
+        && let Some(count) = run.complete[standing::COUNT].as_u64().filter(|n| *n > 0)
+    {
+        println!(
+            "{count} of the actors in {id} are provisional: a restore of it asks for \
+             --accept-provisional."
+        );
+    }
     if bodies == files::Bodies::Deep && !scheduled {
         let noun = if files.opened == 1 { "file" } else { "files" };
         println!("Opened {} sealed {noun}.", files.opened);
@@ -2185,6 +2224,110 @@ fn same(meta: &ObjectMeta, old: &Value) -> bool {
         && old["etag"].as_str() == meta.e_tag.as_deref()
         && old["version"].as_str() == meta.version.as_deref()
 }
+/// The largest object that an entry of an earlier run has.
+fn largest_of(entry: Option<&Value>) -> u64 {
+    let objects = entry.and_then(|entry| entry["objects"].as_object());
+    let sizes = objects.into_iter().flat_map(|o| o.values());
+    let sizes = sizes.filter_map(|object| object["size"].as_u64());
+    sizes.max().unwrap_or(0)
+}
+
+/// What came of one actor in a [`Round`] of a run.
+enum Took {
+    /// Its entry, or why it has none.
+    Entry(anyhow::Result<Value>),
+    /// The run before has it as it is listed now, if its ownership record still has this ETag.
+    Later(String),
+}
+
+/// How often the actors of an app are gone through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Round {
+    /// As the app's listing has them.
+    Listed,
+    /// Those of [`Took::Later`].
+    Untouched,
+    /// Those that were provisional.
+    Again,
+}
+
+/// What is left for the rounds after the first: kept on disk, but for the names.
+struct Looks {
+    dir: tempfile::TempDir,
+    /// By the actor's prefix, the ETag that its record had.
+    untouched: Vec<(String, String)>,
+    again: Vec<(String, PathBuf)>,
+}
+
+/// An actor to take: its prefix, what the app's listing has of it, an entry that an earlier
+/// look left, and whether that entry stands as it is.
+type Next = (String, BTreeMap<String, ObjectMeta>, Option<PathBuf>, bool);
+
+impl Looks {
+    fn new(lanes: &Lanes) -> anyhow::Result<Self> {
+        Ok(Self {
+            dir: lanes.tempdir()?,
+            untouched: Vec::new(),
+            again: Vec::new(),
+        })
+    }
+
+    /// Keeps `actor`, provisional, for the last round.
+    fn again(&mut self, prefix: String, actor: &Value) -> anyhow::Result<()> {
+        let path = self
+            .dir
+            .path()
+            .join(format!("{:08}.json", self.again.len()));
+        std::fs::write(&path, encode_bounded(actor, ACTOR_MAX)?)?;
+        self.again.push((prefix, path));
+        Ok(())
+    }
+
+    /// The actors of `round`, of the app whose histories are under `prefix`; `old`: the
+    /// entries of the run before.
+    async fn round<'a>(
+        &mut self,
+        round: Round,
+        source: &'a Store,
+        prefix: &str,
+        old: &'a BTreeMap<String, &'a PathBuf>,
+    ) -> anyhow::Result<futures_util::stream::BoxStream<'a, anyhow::Result<Next>>> {
+        let before = |actor: &str| old.get(actor).map(|path| path.to_path_buf());
+        let next: Vec<anyhow::Result<Next>> = match round {
+            Round::Listed => {
+                let groups = actor_groups(source, prefix);
+                let groups = groups.map_ok(move |(actor, group)| {
+                    let from = before(&actor);
+                    (actor, group, from, false)
+                });
+                return Ok(groups.boxed());
+            }
+            Round::Untouched if self.untouched.is_empty() => Vec::new(),
+            Round::Untouched => {
+                let state = prefix.strip_suffix("actors/");
+                let owners = format!("{}owners/", state.context("invalid actors prefix")?);
+                let owners = list_bounded(source, &owners).await?;
+                let untouched = std::mem::take(&mut self.untouched).into_iter();
+                let judged = untouched.map(|(actor, etag)| {
+                    let tail = actor.strip_prefix(prefix).unwrap_or(&actor);
+                    let record = owners.get(tail.trim_end_matches('/'));
+                    let same = record.is_some_and(|r| r.e_tag.as_deref() == Some(&etag));
+                    let from = before(&actor);
+                    Ok((actor, BTreeMap::new(), from, same))
+                });
+                judged.collect()
+            }
+            Round::Again => {
+                let again = std::mem::take(&mut self.again).into_iter();
+                let again =
+                    again.map(|(actor, path)| Ok((actor, BTreeMap::new(), Some(path), false)));
+                again.collect()
+            }
+        };
+        Ok(futures_util::stream::iter(next).boxed())
+    }
+}
+
 struct Copier<'a> {
     source: &'a Store,
     dest: &'a Store,
@@ -2197,21 +2340,40 @@ struct Copier<'a> {
     retention: std::time::Duration,
 }
 impl Copier<'_> {
+    /// Counts the objects that `previous`, the entry of the run before, has of the actor
+    /// under `prefix`, of which `listed` is what the bucket has.
+    async fn reuse(
+        &self,
+        prefix: &str,
+        previous: &Value,
+        listed: &BTreeMap<String, ObjectMeta>,
+    ) -> anyhow::Result<()> {
+        let objects = previous["objects"].as_object().context("missing objects")?;
+        let reused = objects.iter().map(|(name, object)| {
+            let live = listed.get(name).is_some_and(|m| same(m, object));
+            (name, object, live)
+        });
+        self.reading.account(&Address::of(prefix)?, reused).await
+    }
+
     async fn actor(
         &self,
         prefix: &str,
+        // By the app's listing. Not used in an app that goes by its records, whose listing
+        // is made between two reads of the record.
         initial: BTreeMap<String, ObjectMeta>,
         previous: Option<&Value>,
+        gate: &Gate,
     ) -> anyhow::Result<Value> {
         // ADR 0054: an ended actor's last two objects (a delete's reset and
         // the snapshot at it), or nothing, may go during the run with its
         // record. Its history found empty on a later listing is a removal,
         // not a failure: the actor is left out of the run, as one removed
         // before its listing would be.
-        let ended_shape = {
-            let listing = Listing::from_keys(initial.keys().map(String::as_str));
-            initial.len() <= 2
-                && initial.len() == listing.segments.len() + listing.snapshots.len()
+        let ended_shape = |objects: &BTreeMap<String, ObjectMeta>| {
+            let listing = Listing::from_keys(objects.keys().map(String::as_str));
+            objects.len() <= 2
+                && objects.len() == listing.segments.len() + listing.snapshots.len()
                 && listing.segments.len() <= 1
                 && listing.snapshots.len() <= 1
                 && listing
@@ -2219,25 +2381,28 @@ impl Copier<'_> {
                     .iter()
                     .all(|s| listing.snapshots.iter().all(|p| *p == s.id))
         };
-        let mut objects = initial;
+        let owner = standing::owner_of(prefix)?;
+        let may_go = ended_shape(&initial);
+        let mut listed = gate.is_shut().then_some(initial);
         let mut reason = String::new();
         // Every key any attempt listed, with its last-modified time as
         // first listed.
         let mut expected: BTreeMap<String, chrono::DateTime<chrono::Utc>> = BTreeMap::new();
         let mut validated = serde_json::Map::new();
-        let mut relisted = None;
         for attempt in 0..ATTEMPTS {
-            if attempt > 0 {
-                objects = match relisted.take() {
-                    Some(objects) => objects,
-                    None => list_bounded(self.source, prefix).await?,
-                };
-                if objects.is_empty() && ended_shape {
-                    return Ok(json!({"prefix": prefix, "removed": true}));
+            let first = listed.is_some() && attempt == 0;
+            let looked = match listed.take() {
+                Some(objects) => Looked::by_listing(objects),
+                None => {
+                    let list = || list_bounded(self.source, prefix);
+                    look(self.source, &owner, gate, list).await?
                 }
+            };
+            if !first && may_go && looked.listed().next().is_none() {
+                return Ok(json!({"prefix": prefix, "removed": true}));
             }
-            validated.retain(|k, entry| objects.get(k).is_none_or(|meta| same(meta, entry)));
-            for (name, meta) in &objects {
+            validated.retain(|k, entry| looked.meta(k).is_none_or(|meta| same(meta, entry)));
+            for (name, meta) in looked.listed() {
                 expected.entry(name.clone()).or_insert(meta.last_modified);
             }
             let mut observed_bytes = 0;
@@ -2249,18 +2414,18 @@ impl Copier<'_> {
                     "actor observations memory",
                 )?;
             }
-            let bytes = objects
-                .values()
-                .map(|m| m.size)
+            let bytes = looked
+                .listed()
+                .map(|(_, m)| m.size)
                 .fold(0u64, u64::saturating_add);
             let deadline = std::time::Duration::from_secs(
                 30u64
                     .saturating_add(bytes.div_ceil(1 << 20))
-                    .saturating_add((objects.len() as u64).div_ceil(8)),
+                    .saturating_add((looked.listed().count() as u64).div_ceil(8)),
             );
             match tokio::time::timeout(
                 deadline,
-                self.attempt(prefix, &objects, previous, &mut validated),
+                self.attempt(prefix, &looked, previous, &mut validated),
             )
             .await
             .context("backup actor copy deadline exceeded")?
@@ -2303,10 +2468,11 @@ impl Copier<'_> {
                         if !gaps.is_empty()
                             && attempt + 1 < ATTEMPTS
                             && (gaps.iter().any(|k| now.contains_key(k))
-                                || !now.keys().eq(objects.keys()))
+                                || now.len() != looked.listed().count()
+                                || !now.keys().all(|k| looked.meta(k).is_some()))
                         {
                             reason = format!("retained history gone while read: {gaps:?}");
-                            relisted = Some(now);
+                            listed = gate.is_shut().then_some(now);
                             continue;
                         }
                     }
@@ -2423,6 +2589,8 @@ impl Copier<'_> {
             listed_head: plan.head(),
             timestamp_ms: stamp,
             owner_generation: None,
+            standing: history::standing::Standing::ByListing,
+            left_out: 0,
             raw_checksum: checksum,
             objects: plan.segments.len() - offset,
             attempts: 1,
@@ -2435,11 +2603,11 @@ impl Copier<'_> {
     async fn attempt(
         &self,
         prefix: &str,
-        listed: &BTreeMap<String, ObjectMeta>,
+        looked: &Looked,
         previous: Option<&Value>,
         validated: &mut serde_json::Map<String, Value>,
     ) -> anyhow::Result<Value> {
-        let listing = Listing::from_keys(listed.keys().map(String::as_str));
+        let listing = Listing::from_keys(looked.objects.keys().map(String::as_str));
         let plan = plan_restore(&listing)?;
         ensure!(plan.head().txid > 0, "actor has no retained history");
         let at = Address::of(prefix)?;
@@ -2461,24 +2629,33 @@ impl Copier<'_> {
                 && p["generation"].as_u64() == Some(plan.head().generation)
                 && p["txid"].as_u64() == Some(plan.head().txid)
         }) && keys.iter().all(|k| {
-            listed
-                .get(k)
+            looked
+                .meta(k)
                 .zip(old.and_then(|o| o.get(k)))
                 .is_some_and(|(m, o)| same(m, o))
         });
         if unchanged
             && validated.is_empty()
             && (!self.all
-                || listed
-                    .iter()
+                || looked
+                    .listed()
                     .all(|(k, m)| old.and_then(|o| o.get(k)).is_some_and(|o| same(m, o))))
         {
             let reused = old.into_iter().flatten().map(|(k, o)| {
-                let live = listed.get(k).is_some_and(|m| same(m, o));
+                let live = looked.meta(k).is_some_and(|m| same(m, o));
                 (k, o, live)
             });
             self.reading.account(&at, reused).await?;
-            return Ok(previous.context("previous entry")?.clone());
+            let mut actor = previous.context("previous entry")?.clone();
+            if standing::mark(&mut actor, looked)? {
+                let ranges = json!(recoverable_ranges(&actor)?);
+                let other = actor["ranges"] != ranges;
+                actor["ranges"] = ranges;
+                if other && self.all {
+                    verify_ranges(self.reading, self.dest, self.dp, &actor).await?;
+                }
+            }
+            return Ok(actor);
         }
         let mut copied = if self.all {
             old.cloned().unwrap_or_default()
@@ -2487,18 +2664,18 @@ impl Copier<'_> {
         };
         // A disappeared key keeps its validated reference; a key observed with
         // a new identity must never inherit the earlier bytes, even if GET fails.
-        validated.retain(|k, entry| listed.get(k).is_none_or(|meta| same(meta, entry)));
+        validated.retain(|k, entry| looked.meta(k).is_none_or(|meta| same(meta, entry)));
         copied.extend(validated.clone());
         let mut wanted = keys.clone();
         if self.all {
-            for k in listed.keys() {
+            for (k, _) in looked.listed() {
                 if !wanted.contains(k) {
                     wanted.push(k.clone());
                 }
             }
         }
         for k in &wanted {
-            let meta = listed.get(k).context("plan key missing from listing")?;
+            let meta = looked.meta(k).context("plan key missing from listing")?;
             if let Some(entry) = validated
                 .get(k)
                 .or_else(|| old.and_then(|o| o.get(k)))
@@ -2536,7 +2713,7 @@ impl Copier<'_> {
             copied.insert(k.clone(), entry);
         }
         let reused = copied.iter().filter(|(k, _)| !validated.contains_key(*k));
-        let reused = reused.map(|(k, o)| (k, o, listed.get(k).is_some_and(|m| same(m, o))));
+        let reused = reused.map(|(k, o)| (k, o, looked.meta(k).is_some_and(|m| same(m, o))));
         self.reading.account(&at, reused).await?;
         check_boundary(self.reading, self.dest, self.dp, prefix, &keys, &copied).await?;
         let tmp = self.reading.tempdir()?;
@@ -2592,6 +2769,7 @@ impl Copier<'_> {
             result.verification.replaced.as_deref(),
         )?;
         let mut actor = json!({"prefix":prefix,"blob_namespace":blob_namespace,"generation":result.position.generation,"txid":result.position.txid,"checksum":result.raw_checksum,"timestamp_ms":result.timestamp_ms,"replayed_objects":result.objects,"plan":keys,"objects":copied,"replacement":result.verification.replaced,"foreign_key_violations":result.verification.foreign_key_violations,"alarm":alarm,"alarm_indexed":alarm_indexed});
+        standing::mark(&mut actor, looked)?;
         actor["ranges"] = json!(recoverable_ranges(&actor)?);
         actor["gaps"] = json!([]);
         if self.all {
@@ -3069,6 +3247,9 @@ async fn create_run(
     let mut failures = Vec::new();
     let mut app_records = Vec::new();
     let mut format = RUN_FORMAT;
+    let mut sealed = false;
+    // Of the apps that go by their ownership records, by name.
+    let mut provisional = Vec::new();
     let mut key_notes = Vec::new();
     let mut run_index_bytes = 0;
     charge(
@@ -3082,115 +3263,162 @@ async fn create_run(
     let source_ms = std::sync::atomic::AtomicI64::new(i64::MIN);
     for (t, a) in apps {
         let app_start = actor_count;
+        let root = wasmkeep_cluster::state_root::StateRoot::new(sp, &t, &a);
+        let gate = Gate::of(source, &root).await;
+        let mut looks = Looks::new(lanes)?;
         let mut members = BTreeMap::new();
         let mut under = BTreeSet::new();
         let prefix = format!("{}/", key(sp, &format!("state/{t}/{a}/actors")));
         reading
             .forget_replayed(&format!("{t}/{a}"), args.cache.as_deref(), &prefix)
             .await?;
-        let mut copying = actor_groups(source, &prefix)
-            .map_ok(|(actor_prefix, group)| {
-                let copier = &copier;
-                let old = &old;
-                let newest = group.values().map(|m| m.last_modified.timestamp_millis());
-                let newest = newest.max().unwrap_or(i64::MIN);
-                source_ms.fetch_max(newest, std::sync::atomic::Ordering::Relaxed);
-                async move {
-                    let previous = old
-                        .get(&actor_prefix)
-                        .map(|path| disk_actor(path))
-                        .transpose()?
-                        .filter(|actor| actor["status"] == "copied");
-                    let previous = previous.as_ref();
-                    // Its requests follow each other: one place, for the
-                    // largest object it may carry.
-                    let result = if lanes.width() == 1 {
-                        copier.actor(&actor_prefix, group, previous).await
-                    } else {
-                        let largest = group.values().map(|m| m.size).max().unwrap_or(0);
-                        lanes
-                            .carry(largest, async || {
-                                copier.actor(&actor_prefix, group.clone(), previous).await
-                            })
-                            .await
-                    };
-                    Ok::<_, anyhow::Error>((actor_prefix, result))
-                }
-            })
-            .try_buffer_unordered(16);
-        while let Some((actor_prefix, result)) = copying.try_next().await? {
-            let mut actor = match result {
-                Ok(actor) if actor["removed"] == json!(true) => {
-                    if !scheduled {
-                        println!(
-                            "{actor_prefix}: its history went during the run (an ended actor removed, \
-                         ADR 0054); not in this backup"
-                        );
+        // First the actors as they are listed. In an app that goes by its records two rounds
+        // more, before its files are copied, since a file may not be older than the row that
+        // names it: those that nothing seems to have touched since the run before, judged by
+        // one listing of their records, and once more those that were provisional.
+        for round in [Round::Listed, Round::Untouched, Round::Again] {
+            let mut copying = looks
+                .round(round, source, &prefix, &old)
+                .await?
+                .map_ok(|(actor_prefix, group, from, known)| {
+                    let copier = &copier;
+                    let gate = &gate;
+                    let newest = group.values().map(|m| m.last_modified.timestamp_millis());
+                    let newest = newest.max().unwrap_or(i64::MIN);
+                    source_ms.fetch_max(newest, std::sync::atomic::Ordering::Relaxed);
+                    async move {
+                        let previous = from
+                            .map(|path| disk_actor(&path))
+                            .transpose()?
+                            .filter(|actor| actor["status"] == "copied");
+                        let previous = previous.as_ref();
+                        if let Some(previous) = previous.filter(|_| round == Round::Listed)
+                            && !gate.is_shut()
+                            && let Some(etag) = standing::still_by(previous, &group, copier.all)?
+                        {
+                            let later = match copier.reuse(&actor_prefix, previous, &group).await {
+                                Ok(()) => Took::Later(etag.to_owned()),
+                                Err(e) => Took::Entry(Err(e)),
+                            };
+                            return Ok((actor_prefix, later));
+                        }
+                        if let Some(previous) = previous.filter(|_| known) {
+                            // Everything that is listed is in it.
+                            let mut actor = previous.clone();
+                            actor["gaps"] = json!([]);
+                            actor["collected"] = json!([]);
+                            return Ok((actor_prefix, Took::Entry(Ok(actor))));
+                        }
+                        // Its requests follow each other: one place, for the
+                        // largest object it may carry.
+                        let result = if lanes.width() == 1 {
+                            copier.actor(&actor_prefix, group, previous, gate).await
+                        } else {
+                            let largest = group.values().map(|m| m.size).max();
+                            let largest = largest.unwrap_or_else(|| largest_of(previous));
+                            lanes
+                                .carry(largest, async || {
+                                    copier
+                                        .actor(&actor_prefix, group.clone(), previous, gate)
+                                        .await
+                                })
+                                .await
+                        };
+                        Ok::<_, anyhow::Error>((actor_prefix, Took::Entry(result)))
                     }
-                    continue;
-                }
-                Ok(mut actor) => {
-                    actor["status"] = json!("copied");
-                    if !scheduled && args.history == History::All {
-                        show_ranges(&actor)?;
+                })
+                .try_buffer_unordered(16);
+            while let Some((actor_prefix, took)) = copying.try_next().await? {
+                let result = match took {
+                    Took::Later(etag) => {
+                        looks.untouched.push((actor_prefix, etag));
+                        continue;
                     }
-                    if !scheduled && !array(&actor, "gaps")?.is_empty() {
-                        println!("{actor_prefix}: retained history gaps: {}", actor["gaps"]);
-                    }
-                    if args
-                        .require_continuous
-                        .unwrap_or(args.history == History::All)
-                        && !array(&actor, "gaps")?.is_empty()
+                    Took::Entry(Ok(mut actor))
+                        if round != Round::Again && standing::provisional(&actor).is_some() =>
                     {
-                        let failure = json!({"actor":actor_prefix,"error":"retained history gap", "gaps":actor["gaps"]});
-                        failures.push(failure.clone());
-                        actor["status"] = json!("failed");
-                        actor["failure"] = failure;
+                        actor["status"] = json!("copied");
+                        looks.again(actor_prefix, &actor)?;
+                        continue;
                     }
-                    actor
+                    Took::Entry(result) => result,
+                };
+                let mut actor = match result {
+                    Ok(actor) if actor["removed"] == json!(true) => {
+                        if !scheduled {
+                            println!(
+                                "{actor_prefix}: its history went during the run (an ended actor removed, \
+                         ADR 0054); not in this backup"
+                            );
+                        }
+                        continue;
+                    }
+                    Ok(mut actor) => {
+                        actor["status"] = json!("copied");
+                        if !scheduled && args.history == History::All {
+                            show_ranges(&actor)?;
+                        }
+                        if !scheduled && !array(&actor, "gaps")?.is_empty() {
+                            println!("{actor_prefix}: retained history gaps: {}", actor["gaps"]);
+                        }
+                        if args
+                            .require_continuous
+                            .unwrap_or(args.history == History::All)
+                            && !array(&actor, "gaps")?.is_empty()
+                        {
+                            let failure = json!({"actor":actor_prefix,"error":"retained history gap", "gaps":actor["gaps"]});
+                            failures.push(failure.clone());
+                            actor["status"] = json!("failed");
+                            actor["failure"] = failure;
+                        }
+                        actor
+                    }
+                    // Every other actor of the app would say the same: no run is
+                    // completed, and `latest` stays at the last one.
+                    Err(e) if reading::of_the_app(&e) => {
+                        return Err(e.context(format!(
+                            "the backup stopped at {actor_prefix}, and completed no run"
+                        )));
+                    }
+                    Err(e) => {
+                        let failure = json!({"actor":actor_prefix,"error":e.to_string()});
+                        failures.push(failure.clone());
+                        json!({"prefix":actor_prefix,"status":"failed","failure":failure})
+                    }
+                };
+                if actor["status"] == "failed" {
+                    charge(
+                        &mut run_index_bytes,
+                        encode_bounded(&actor["failure"], ACTOR_MAX)?.len() as u64,
+                        INDEX_MAX,
+                        "resident index",
+                    )?;
                 }
-                // Every other actor of the app would say the same: no run is
-                // completed, and `latest` stays at the last one.
-                Err(e) if reading::of_the_app(&e) => {
-                    return Err(e.context(format!(
-                        "the backup stopped at {actor_prefix}, and completed no run"
-                    )));
-                }
-                Err(e) => {
-                    let failure = json!({"actor":actor_prefix,"error":e.to_string()});
-                    failures.push(failure.clone());
-                    json!({"prefix":actor_prefix,"status":"failed","failure":failure})
-                }
-            };
-            if actor["status"] == "failed" {
+                actor["run"] = json!(id);
+                actor["started_sha256"] = json!(started_hash);
+                let encoded = encode_bounded(&actor, ACTOR_MAX)?;
+                charge(
+                    &mut run_disk_bytes,
+                    encoded.len() as u64,
+                    SPOOL_MAX,
+                    "spool disk",
+                )?;
                 charge(
                     &mut run_index_bytes,
-                    encode_bounded(&actor["failure"], ACTOR_MAX)?.len() as u64,
+                    actor_prefix.len() as u64 + 2048 + (encoded.len() as u64 / (1 << 20)) * 512,
                     INDEX_MAX,
                     "resident index",
                 )?;
+                if standing::provisional(&actor).is_some() {
+                    provisional.push(standing::named(&actor)?);
+                }
+                members.insert(actor_prefix, actor["status"].clone());
+                under.append(&mut reading::sealed_under(&actor)?);
+                actor_count += 1;
+                actors.push(actor);
+                flush_chunk(dest, &base, &mut chunks, &mut actors, &mut late_chunks).await?;
+                lanes.did(1, 0);
             }
-            actor["run"] = json!(id);
-            actor["started_sha256"] = json!(started_hash);
-            let encoded = encode_bounded(&actor, ACTOR_MAX)?;
-            charge(
-                &mut run_disk_bytes,
-                encoded.len() as u64,
-                SPOOL_MAX,
-                "spool disk",
-            )?;
-            charge(
-                &mut run_index_bytes,
-                actor_prefix.len() as u64 + 2048 + (encoded.len() as u64 / (1 << 20)) * 512,
-                INDEX_MAX,
-                "resident index",
-            )?;
-            members.insert(actor_prefix, actor["status"].clone());
-            under.append(&mut reading::sealed_under(&actor)?);
-            actor_count += 1;
-            actors.push(actor);
-            flush_chunk(dest, &base, &mut chunks, &mut actors, &mut late_chunks).await?;
-            lanes.did(1, 0);
         }
         let mut previous_files = BTreeMap::new();
         if compatible {
@@ -3249,6 +3477,17 @@ async fn create_run(
         if let Some(floor) = floor {
             app["floor"] = json!(floor.floor.to_string());
         }
+        if gate.is_shut() {
+            // Else its actors would have been copied by their listing alone, and the run would
+            // not say so.
+            let since = floor.is_some() && !Gate::of(source, &root).await.is_shut();
+            ensure!(
+                !since,
+                "{t}/{a} goes by its ownership records since this run began: run it again"
+            );
+        } else {
+            app[standing::BY_RECORD] = json!(true);
+        }
         let marked = floor.is_some_and(|floor| floor.sealed);
         // Its data keys, after its whole history: see `carry`.
         carry_keys(
@@ -3264,6 +3503,7 @@ async fn create_run(
         )
         .await?;
         format = format.max(run_format([&app])?);
+        sealed |= reading::carried(&app)?.is_some();
         for (field, value) in copied.fields.as_object().context("file fields")? {
             app[field] = value.clone();
         }
@@ -3325,9 +3565,17 @@ async fn create_run(
     complete[WRITTEN_BY] = json!(wasmkeep_cluster::VERSION);
     complete[BEGAN_MS] = json!(began);
     // Which of two buckets of one name: a restore into the other makes a copy,
-    // which draws a data key of its own. Only format 3 has it.
-    if format == RUN_FORMAT_SEALED && let Some(endpoint) = &args.endpoint {
+    // which draws a data key of its own. Only a run with such an app has it.
+    if sealed && let Some(endpoint) = &args.endpoint {
         complete[reading::SOURCE_ENDPOINT] = json!(endpoint);
+    }
+    if format == RUN_FORMAT_BY_RECORD {
+        complete[standing::COUNT] = json!(provisional.len());
+        // Made behind the fence of a restore, with no node live: what is provisional in it is
+        // as the app had it, and it may be put back as it is.
+        if undo_fence.is_some() {
+            complete[standing::UNDO] = json!(true);
+        }
     }
     charge(
         &mut run_index_bytes,
@@ -3365,6 +3613,11 @@ async fn create_run(
             failures.len()
         );
         for note in key_notes {
+            println!("{note}");
+        }
+        if let Some(note) = standing::said(&provisional, actor_count)
+            && undo_fence.is_none()
+        {
             println!("{note}");
         }
         if let Some(note) = needs_newer_note(format, previous_format.as_ref()) {
@@ -3715,6 +3968,8 @@ pub struct ActorExport {
     /// When the run began: whatever it holds of the actor was so then, or was
     /// written since.
     pub began_ms: Option<i64>,
+    /// Why the run marks the actor as provisional, if it does (ADR 0068).
+    pub provisional: Option<String>,
     /// Whether its app is encrypted in the run: what was exported is not, and
     /// goes nowhere that an encrypted app would not put it.
     pub encrypted: bool,
@@ -3808,9 +4063,12 @@ async fn export_actor_in(
         if actor["status"] == "failed" || text(&actor, "prefix")? != expected_prefix {
             continue;
         }
+        // Not what was left out when the run was made: a listing alone would take it.
+        let counts = standing::counts(&actor)?;
         let objects = actor["objects"].as_object().context("missing object map")?;
+        let objects: Vec<_> = objects.iter().filter(|(k, _)| counts(k.as_str())).collect();
         let mut total = 0;
-        for (tail, object) in objects {
+        for (tail, object) in &objects {
             let listing = Listing::from_keys([tail.as_str()]);
             ensure!(
                 listing.segments.len() + listing.snapshots.len() == 1,
@@ -3840,6 +4098,7 @@ async fn export_actor_in(
         return Ok(ActorExport {
             export,
             began_ms: began_ms(&id, &run.complete),
+            provisional: standing::provisional(&actor).map(str::to_owned),
             run: id,
             encrypted,
         });
