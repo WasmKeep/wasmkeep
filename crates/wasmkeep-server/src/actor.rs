@@ -824,19 +824,19 @@ impl ActorService {
     }
 
     /// `actors.call` from the front (ADR 0023): an inside call, with an
-    /// empty chain, given up after `limit`.
+    /// empty chain, given up at `deadline`.
     /// The response takes its bytes from `budget` (shared by the entries
     /// of a `calls.call-many`, ADR 0025).
     pub(crate) async fn front_call(
         &self,
         target: ActorAddress,
         request: CallRequest,
-        limit: Duration,
+        deadline: tokio::time::Instant,
         budget: &BodyBudget,
     ) -> Result<CallResponse, CallError> {
         let chain: Chain = Arc::from(Vec::new());
         Arc::clone(&self.inner)
-            .call(&Caller::Front, &chain, target, request, limit, budget)
+            .call_until(&Caller::Front, &chain, target, request, deadline, budget)
             .await
     }
 

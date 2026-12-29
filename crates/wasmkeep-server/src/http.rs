@@ -886,14 +886,14 @@ pub(crate) async fn serve_served(
     limits: ServeLimits,
 ) -> Result<(), Error> {
     let most = limits.max_connections.max(1);
-    let all = Arc::new(tokio::sync::Semaphore::new(most));
+    let all = edge::Places::new(most);
     let slots = edge::Slots {
         all: Arc::clone(&all),
         edge: None,
     };
     let edge_slots = edge::Slots {
         all,
-        edge: Some(Arc::new(tokio::sync::Semaphore::new(edge::places(most)))),
+        edge: Some(edge::Places::new(edge::places(most))),
     };
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();

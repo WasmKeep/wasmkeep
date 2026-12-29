@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
@@ -310,12 +311,7 @@ pub(super) async fn accept_on(
     loop {
         // Reap finished connection tasks so the set does not grow.
         while connections.try_join_next().is_some() {}
-        // A slot first: at the cap, new clients wait in the backlog
-        // instead of each taking a file descriptor.
-        let Some(slot) = slots.take().await else {
-            return std::future::pending().await;
-        };
-        let (stream, peer) = match listener.accept().await {
+        let (stream, peer, slot) = match slots.accept(listener).await {
             Ok(conn) => conn,
             Err(e) => {
                 // Per-connection accept errors (e.g. EMFILE) must not
@@ -345,23 +341,73 @@ pub(super) fn places(most: usize) -> usize {
     most - (most / 10).clamp(1, 256).min(most.saturating_sub(1))
 }
 
-/// Takes from `slots` for connections of the edge ports, which have `edge` of them at most.
-pub(super) struct Slots {
-    pub(super) all: Arc<Semaphore>,
-    pub(super) edge: Option<Arc<Semaphore>>,
+/// The listeners are polled by one task (`join!` in serve_served). Only
+/// that task takes places, so capacity cannot fall between the check and
+/// a successful poll_accept. Connection tasks only give places back.
+pub(super) struct Places {
+    free: AtomicUsize,
+    listener: futures_util::task::AtomicWaker,
 }
 
-/// A connection's place, held while it takes requests.
-pub(super) type Slot = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+impl Places {
+    pub(super) fn new(n: usize) -> Arc<Self> {
+        Arc::new(Self {
+            free: n.into(),
+            listener: futures_util::task::AtomicWaker::new(),
+        })
+    }
+
+    fn available(&self, cx: &std::task::Context<'_>) -> bool {
+        if self.free.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        self.listener.register(cx.waker());
+        self.free.load(Ordering::Acquire) != 0
+    }
+
+    fn take(self: &Arc<Self>) -> Permit {
+        self.free.fetch_sub(1, Ordering::Relaxed);
+        Permit(Arc::clone(self))
+    }
+}
+
+pub(super) struct Permit(Arc<Places>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if self.0.free.fetch_add(1, Ordering::Release) == 0 {
+            self.0.listener.wake();
+        }
+    }
+}
+
+pub(super) struct Slots {
+    pub(super) all: Arc<Places>,
+    pub(super) edge: Option<Arc<Places>>,
+}
+
+pub(super) type Slot = (Permit, Option<Permit>);
 
 impl Slots {
-    async fn take(&self) -> Option<Slot> {
-        // Its own first: a wait for one keeps none of the others'.
-        let edge = match &self.edge {
-            Some(edge) => Some(Arc::clone(edge).acquire_owned().await.ok()?),
-            None => None,
-        };
-        Some((Arc::clone(&self.all).acquire_owned().await.ok()?, edge))
+    async fn accept(
+        &self,
+        listener: &TcpListener,
+    ) -> std::io::Result<(TcpStream, SocketAddr, Slot)> {
+        std::future::poll_fn(|cx| {
+            // Check on every poll. While full, leave clients in the
+            // backlog. While idle, leave every place for another port.
+            if !self.all.available(cx) || self.edge.as_ref().is_some_and(|e| !e.available(cx)) {
+                return Poll::Pending;
+            }
+            listener.poll_accept(cx).map_ok(|(stream, peer)| {
+                (
+                    stream,
+                    peer,
+                    (self.all.take(), self.edge.as_ref().map(Places::take)),
+                )
+            })
+        })
+        .await
     }
 }
 
@@ -586,6 +632,41 @@ mod tests {
         say_where_from(&mut headers, "2001:db8::1".parse().unwrap());
         assert!(!headers.contains_key("x-forwarded-host"));
         assert_eq!(headers["x-forwarded-for"], "2001:db8::1");
+    }
+
+    #[tokio::test]
+    async fn a_full_listener_leaves_clients_in_the_backlog() {
+        let slots = Slots {
+            all: Places::new(1),
+            edge: Some(Places::new(1)),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first = TcpStream::connect(addr).await.unwrap();
+        let (_stream, peer, slot) = slots.accept(&listener).await.unwrap();
+        assert_eq!(peer, first.local_addr().unwrap());
+
+        let second = TcpStream::connect(addr).await.unwrap();
+        let mut waiting = Box::pin(slots.accept(&listener));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(waiting);
+        // The kernel still has the connection, even if the waiter goes away.
+        let (_, peer) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer, second.local_addr().unwrap());
+
+        let third = TcpStream::connect(addr).await.unwrap();
+        let release = async {
+            tokio::task::yield_now().await;
+            drop(slot)
+        };
+        let (_, accepted) = tokio::join!(
+            release,
+            tokio::time::timeout(Duration::from_secs(1), slots.accept(&listener))
+        );
+        assert_eq!(accepted.unwrap().unwrap().1, third.local_addr().unwrap());
     }
 
     #[test]

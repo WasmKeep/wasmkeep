@@ -74,6 +74,11 @@ impl Handshake {
         }
         let mut rate_headers = HeaderMap::new();
         for name in actors.rate_limit_headers() {
+            // Several paths can key on the same field. Keep its original
+            // values once, including any duplicates sent by the client.
+            if rate_headers.contains_key(&name) {
+                continue;
+            }
             for v in headers.get_all(&name) {
                 rate_headers.append(name.clone(), v.clone());
             }
@@ -145,6 +150,8 @@ pub(crate) fn accept(
 /// One turn of the writer.
 struct Batch {
     frames: Vec<WsMessage>,
+    /// Grace advertised by a `going` in this batch, starting at flush.
+    going: Option<Duration>,
     /// The charges of the data messages in `frames`, released once flushed.
     written: Vec<crate::websocket::WritingBytes>,
     close: Option<(u16, String)>,
@@ -177,6 +184,7 @@ struct Entry {
     ready: Option<(Vec<u8>, crate::websocket::WritingBytes)>,
     /// The client's `unsub`, or the host's own close for the channel.
     ending: Option<(u16, String, &'static str)>,
+    /// The writer has taken this channel's open into an ordered batch.
     open_sent: bool,
     terminal_sent: bool,
     /// The actor this channel holds on the socket, once the front named it.
@@ -190,9 +198,9 @@ struct State {
     channels: HashMap<u32, Entry>,
     held: HashSet<(String, String)>,
     in_flight: usize,
-    control: VecDeque<String>,
+    control: VecDeque<ServerFrame>,
     ready: VecDeque<u32>,
-    /// `going` was sent: no new channel.
+    /// No new channel from the moment `going` is queued.
     going: bool,
     /// The socket is closing with this code and reason.
     close: Option<(u16, String)>,
@@ -246,7 +254,7 @@ impl State {
             self.close_socket(1008, "control", "control", wake);
             return;
         }
-        self.control.push_back(frame.to_json());
+        self.control.push_back(frame);
         wake.notify_one();
     }
 
@@ -275,10 +283,23 @@ impl State {
         if std::mem::take(&mut self.ping) {
             frames.push(WsMessage::Ping(bytes::Bytes::new()));
         }
+        let mut going = None;
         while frames.len() < CONTROL_TURN
-            && let Some(text) = self.control.pop_front()
+            && let Some(frame) = self.control.pop_front()
         {
-            frames.push(WsMessage::Text(text.into()));
+            match frame {
+                ServerFrame::Open { c } => {
+                    if let Some(e) = self.channels.get_mut(&c) {
+                        e.open_sent = true;
+                        if e.ready.is_some() {
+                            self.ready.push_back(c);
+                        }
+                    }
+                }
+                ServerFrame::Going { d } => going = Some(Duration::from_secs(d.into())),
+                _ => {}
+            }
+            frames.push(WsMessage::Text(frame.to_json().into()));
         }
         // The window given back for the client's messages: one credit per
         // channel, its counts added since the last.
@@ -288,6 +309,9 @@ impl State {
                 if credits.len() + frames.len() >= CONTROL_TURN {
                     wake.notify_one();
                     break;
+                }
+                if !e.open_sent || e.terminal_sent || e.phase != Phase::Open || e.ending.is_some() {
+                    continue;
                 }
                 let Some(consumed) = &e.consumed else {
                     continue;
@@ -305,11 +329,12 @@ impl State {
                 e.in_bytes = (e.in_bytes + i64::from(n)).min(i64::from(frame::MAX_WINDOW_BYTES));
                 e.in_messages =
                     (e.in_messages + i64::from(m)).min(i64::from(frame::MAX_WINDOW_MESSAGES));
-                if !e.terminal_sent && e.phase == Phase::Open && e.ending.is_none() {
-                    credits.push(ServerFrame::Credit { c: *c, n, m }.to_json());
-                }
+                credits.push(ServerFrame::Credit { c: *c, n, m }.to_json());
             }
             frames.extend(credits.into_iter().map(|t| WsMessage::Text(t.into())));
+        } else {
+            // A credit notification may have coalesced with the controls.
+            wake.notify_one();
         }
         // One data message, the next channel in turn.
         while let Some(c) = self.ready.pop_front() {
@@ -327,6 +352,7 @@ impl State {
         }
         Batch {
             frames,
+            going,
             written,
             close: self.close.clone(),
             done: self.gone,
@@ -386,7 +412,6 @@ async fn run<S>(
     let mut pinged = false;
     let mut last_heard = Instant::now();
     let mut empty_since = Some(Instant::now());
-    let mut going_at: Option<Instant> = None;
     let mut closing_since: Option<Instant> = None;
     // Set once the writer ended on its own: its handle is not polled again.
     let mut writer_ended = false;
@@ -425,14 +450,11 @@ async fn run<S>(
                         ))
                 {
                     st.going = true;
-                    let d = u32::try_from(limits.going.as_secs()).unwrap_or(u32::MAX);
+                    let d = u32::try_from(limits.going.as_nanos().div_ceil(1_000_000_000)).unwrap_or(u32::MAX);
                     st.control(ServerFrame::Going { d }, &shared.wake);
-                    going_at = Some(now + limits.going);
                 }
-                if going_at.is_some_and(|at| now >= at) {
-                    st.close_socket(1012, "going", "going", &shared.wake);
-                }
-                if st.channels.is_empty() {
+                // An empty socket still gets the advertised migration time.
+                if !st.going && st.channels.is_empty() {
                     let since = *empty_since.get_or_insert(now);
                     if now.duration_since(since) >= limits.idle {
                         st.close_socket(1000, "idle", "idle", &shared.wake);
@@ -681,17 +703,22 @@ fn on_data(shared: &Shared, c: u32, kind: Kind, rest: &[u8]) {
                     Err(_) => return,
                 },
             };
-            let sent = !over
-                && e.to_leg
-                    .as_ref()
-                    .is_some_and(|tx| tx.try_send(LegIn::Message(msg)).is_ok());
-            if sent {
-                e.in_messages -= 1;
-                e.in_bytes -= rest.len() as i64;
-            } else {
-                e.ending = Some((1008, "credit".into(), "credit"));
-                e.ctl.notify_one();
+            if !over && let Some(tx) = &e.to_leg {
+                use tokio::sync::mpsc::error::TrySendError;
+                match tx.try_send(LegIn::Message(msg)) {
+                    Ok(()) => {
+                        e.in_messages -= 1;
+                        e.in_bytes -= rest.len() as i64;
+                        return;
+                    }
+                    // The leg ended. Let carry read its close code, in
+                    // particular 1012 when the actor moved.
+                    Err(TrySendError::Closed(_)) => return,
+                    Err(TrySendError::Full(_)) => {}
+                }
             }
+            e.ending = Some((1008, "credit".into(), "credit"));
+            e.ctl.notify_one();
         }
     }
 }
@@ -704,12 +731,14 @@ async fn write<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let mut going_at = None;
     loop {
         let wake = shared.wake.notified();
         // Charges of the data messages written in this turn: released once
         // they are flushed.
         let Batch {
             frames,
+            going,
             written,
             close,
             done,
@@ -721,6 +750,9 @@ async fn write<S>(
         }
         if sink.flush().await.is_err() {
             return;
+        }
+        if let Some(grace) = going {
+            going_at = Some(Instant::now() + grace);
         }
         drop(written);
         if let Some((code, reason)) = close {
@@ -737,7 +769,19 @@ async fn write<S>(
             let _ = sink.close().await;
             return;
         }
-        wake.await;
+        // The writer knows exactly when the client was told. Do not
+        // round the end of its grace to the reader's next drain check.
+        if let Some(at) = going_at {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(at) => {
+                    shared.lock().close_socket(1012, "going", "going", &shared.wake);
+                }
+                () = wake => {}
+            }
+        } else {
+            wake.await;
+        }
     }
 }
 
@@ -1004,7 +1048,6 @@ async fn carry(shared: &Arc<Shared>, c: u32, ctl: &Notify, mut leg: LegEnd) {
             e.to_leg = Some(leg.to_leg.clone());
             e.consumed = Some(Arc::clone(&leg.consumed));
             if !e.terminal_sent && !e.open_sent {
-                e.open_sent = true;
                 st.control(ServerFrame::Open { c }, &shared.wake);
             }
         }
@@ -1158,8 +1201,12 @@ fn take(shared: &Shared, c: u32, item: leg::Item) {
         e.out_messages -= 1;
         e.out_bytes -= payload.len() as i64;
         e.ready = Some((frame::encode_data(c, kind, &payload), charge));
-        st.ready.push_back(c);
-        shared.wake.notify_one();
+        // If open is still queued, the writer will put us in the rotation
+        // when it takes that frame. Other channels can keep flowing.
+        if e.open_sent {
+            st.ready.push_back(c);
+            shared.wake.notify_one();
+        }
     }
 }
 
@@ -1315,5 +1362,238 @@ mod tests {
             "data after closed: {sent:?}"
         );
         assert_eq!(queued.load(), 0, "its bytes given back");
+    }
+
+    fn fixture(dir: &std::path::Path) -> Shared {
+        let runtime = crate::test_runtime();
+        let wasm = wat::parse_str(include_str!("../../tests/support/activation.wat")).unwrap();
+        let front = HttpComponent::new(runtime.clone(), &runtime.compile(&wasm).unwrap()).unwrap();
+        let mut config = crate::ActorConfig::new(dir);
+        config.websocket_ping_after = Duration::from_secs(120);
+        let limits = config.channels;
+        let actors = ActorService::new(runtime, config, vec![]).unwrap();
+        let accept = Accept {
+            paths: vec![],
+            keep: vec![],
+        };
+        let handshake = Handshake::of(&HeaderMap::new(), accept, None, &actors, None);
+        Shared {
+            state: Mutex::default(),
+            wake: Arc::new(Notify::new()),
+            limits,
+            allowance: super::super::Allowance::new(limits.bytes_per_socket, limits.max()),
+            front,
+            actors,
+            handshake,
+        }
+    }
+
+    fn replay(scenario: &str, frames: &[WsMessage]) {
+        let args = frames.iter().map(|frame| match frame {
+            WsMessage::Text(t) => t.to_string(),
+            WsMessage::Binary(b) => serde_json::to_string(&b[..]).unwrap(),
+            _ => panic!("unexpected {frame:?}"),
+        });
+        let result = std::process::Command::new("node")
+            .arg("../../sim/channel-client.mjs")
+            .arg(scenario)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(result.success());
+    }
+
+    fn eight_closes(st: &mut State, wake: &Notify) {
+        for c in 1..=8 {
+            st.control(
+                ServerFrame::Closed {
+                    c,
+                    code: 1000,
+                    r: String::new(),
+                },
+                wake,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn welcome_follows_its_own_open_even_after_eight_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(fixture(dir.path()));
+        let mut e = entry();
+        e.phase = Phase::Pending;
+        e.open_sent = false;
+        let ctl = e.ctl.clone();
+        shared.lock().channels.insert(9, e);
+        eight_closes(&mut shared.lock(), &shared.wake);
+        let consumed = leg::Consumed::new(shared.wake.clone());
+        let (server, end) = leg::pair(1, 1, consumed.clone());
+        server
+            .data
+            .send(leg::Item {
+                msg: WsMessage::text("welcome"),
+                charge: charge(7).0,
+            })
+            .await
+            .unwrap();
+        let mut task = Box::pin(carry(&shared, 9, &ctl, end));
+        assert!(futures_util::poll!(&mut task).is_pending());
+        consumed.add(1);
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            frames.extend(shared.lock().batch(&shared.wake).frames);
+        }
+        assert_eq!(
+            frames[8],
+            WsMessage::text(ServerFrame::Open { c: 9 }.to_json())
+        );
+        assert_eq!(
+            frames[9],
+            WsMessage::text(ServerFrame::Credit { c: 9, n: 1, m: 1 }.to_json())
+        );
+        assert_eq!(
+            frames[10],
+            WsMessage::binary(frame::encode_data(9, Kind::Text, b"welcome"))
+        );
+        replay("welcome", &frames);
+
+        // A second message and credit pending when the channel ends
+        // must both disappear, even if the writer was asleep.
+        let (bytes, queued) = charge(4);
+        take(
+            &shared,
+            9,
+            leg::Item {
+                msg: WsMessage::text("late"),
+                charge: bytes,
+            },
+        );
+        consumed.add(4);
+        let closed = ServerFrame::Closed {
+            c: 9,
+            code: 1000,
+            r: String::new(),
+        };
+        let mut st = shared.lock();
+        st.terminal(9, closed.clone(), &shared.wake);
+        assert_eq!(
+            st.batch(&shared.wake).frames,
+            [WsMessage::text(closed.to_json())]
+        );
+        assert!(st.batch(&shared.wake).frames.is_empty());
+        assert_eq!(queued.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn move_close_survives_an_in_credit_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(fixture(dir.path()));
+        let (mut server, end) = leg::pair(1, 1, leg::Consumed::new(shared.wake.clone()));
+        let mut e = entry();
+        let ctl = e.ctl.clone();
+        e.to_leg = Some(end.to_leg.clone());
+        shared.lock().channels.insert(1, e);
+        shared
+            .lock()
+            .control(ServerFrame::Open { c: 1 }, &shared.wake);
+        let mut frames = shared.lock().batch(&shared.wake).frames;
+        server.closed(1012, "moved".into());
+        drop(server);
+        on_data(&shared, 1, Kind::Text, b"ok");
+        carry(&shared, 1, &ctl, end).await;
+        frames.extend(shared.lock().batch(&shared.wake).frames);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            frames[1],
+            WsMessage::text(
+                ServerFrame::Closed {
+                    c: 1,
+                    code: 1012,
+                    r: "moved".into()
+                }
+                .to_json()
+            )
+        );
+        replay("move", &frames);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_control_turn_wakes_writer_for_credit() {
+        let wake = Arc::new(Notify::new());
+        let mut st = State::default();
+        let consumed = leg::Consumed::new(wake.clone());
+        st.channels.insert(
+            9,
+            Entry {
+                in_bytes: 0,
+                consumed: Some(consumed.clone()),
+                ..entry()
+            },
+        );
+        eight_closes(&mut st, &wake);
+        consumed.add(65536);
+        wake.notified().await;
+        assert_eq!(st.batch(&wake).frames.len(), 8);
+        tokio::time::timeout(Duration::from_millis(1), wake.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            st.batch(&wake).frames,
+            [WsMessage::text(
+                ServerFrame::Credit {
+                    c: 9,
+                    n: 65536,
+                    m: 1
+                }
+                .to_json()
+            )]
+        );
+        assert_eq!(st.channels[&9].in_bytes, 65536);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn going_grace_begins_after_flush() {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let dir = tempfile::tempdir().unwrap();
+        let Shared {
+            front,
+            actors,
+            mut handshake,
+            ..
+        } = fixture(dir.path());
+        // The front has changed since the handshake.
+        handshake.front_deploy = Some(Arc::default());
+        let permit = actors.reserve_session().unwrap();
+        // A one-byte pipe blocks even the hello until the client reads.
+        let (a, b) = tokio::io::duplex(1);
+        let ws = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+        let task = tokio::spawn(run(ws, front, actors, handshake, permit));
+        tokio::time::sleep(Duration::from_millis(20_500)).await;
+        assert!(
+            client
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap()
+                .contains("hello")
+        );
+        assert_eq!(
+            client.next().await.unwrap().unwrap(),
+            WsMessage::text(ServerFrame::Going { d: 30 }.to_json())
+        );
+        let start = Instant::now();
+        let close = client.next().await.unwrap().unwrap();
+        assert!(matches!(close, WsMessage::Close(Some(f)) if u16::from(f.code)==1012));
+        assert!(
+            start.elapsed() >= Duration::from_secs(30),
+            "only {:?}",
+            start.elapsed()
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        drop(client);
+        task.await.unwrap();
     }
 }

@@ -726,3 +726,43 @@ fn a_handshake_is_checked_whole() {
     h.append(CONNECTION, "upgrade".parse().unwrap());
     assert!(handshake_key(&get, v11, &h).is_some());
 }
+
+#[test]
+fn channel_payload_limit_only_rejects_the_oversized_send() {
+    let sockets = Sockets::default();
+    let owner = actor("room");
+    let allowance = crate::channels::Allowance::new(16 << 20, 32);
+    let channel = || {
+        sockets
+            .open_leg(
+                owner.clone(),
+                Opener::Front,
+                Some(allowance.channel()),
+                None,
+            )
+            .unwrap()
+    };
+    let first = channel();
+    let mut sibling = channel();
+    sockets.accept(sibling.id);
+    let send = |id, msg| sockets.send(&owner, id, msg, Some(first.id));
+    let max = 1 << 20;
+    assert!(send(first.id, WsMessage::binary(vec![0; max])).is_ok());
+    let over = WsMessage::text("a".repeat(max + 1));
+    assert!(matches!(
+        send(first.id, over.clone()),
+        Err(SendError::Backpressure)
+    ));
+    assert_eq!(first.queued.load(), max);
+    sockets.accept(first.id);
+    assert!(matches!(
+        send(first.id, WsMessage::binary(vec![0; max + 1])),
+        Err(SendError::Backpressure)
+    ));
+    let ok = WsMessage::text("still here");
+    assert!(send(sibling.id, ok.clone()).is_ok());
+    assert!(matches!(sibling.outgoing.try_recv(), Ok(Outgoing::Message(msg)) if msg == ok));
+    let plain = sockets.open(owner).unwrap();
+    sockets.accept(plain.id);
+    assert!(sockets.send(&actor("room"), plain.id, over, None).is_ok());
+}

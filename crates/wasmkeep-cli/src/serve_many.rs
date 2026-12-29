@@ -49,6 +49,35 @@ struct Shared {
     connect_budget: wasmkeep_server::connect::ConnectPolicy,
 }
 
+pub(crate) fn process_budget(
+    file: &NodeFile,
+    requested: wasmkeep_server::fds::Budget,
+    descriptors: Option<u64>,
+) -> anyhow::Result<(wasmkeep_server::fds::Budget, u64)> {
+    // The connectors' sockets of every app come off the limit first (ADR
+    // 0032, section 8), one budget for the process.
+    let mut connector_sockets =
+        wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP * file.apps.len() as u64;
+    let effective = match descriptors {
+        Some(limit) => {
+            let (sockets, limit) = wasmkeep_server::fds::connector_reserve(limit, file.apps.len());
+            connector_sockets = sockets;
+            let sockets_asked = file.limits.max_sockets_per_node.is_some();
+            let effective =
+                wasmkeep_server::fds::budget_with_socket_priority(limit, requested, sockets_asked);
+            crate::serve::say_budget(limit, requested, effective, sockets_asked);
+            effective
+        }
+        None => requested,
+    };
+    file.check_resident_floors(effective.resident_actors)
+        .map_err(|why| match descriptors {
+            Some(limit) => anyhow::anyhow!("{why} with {limit} file descriptors available ({connector_sockets} reserved for connectors)"),
+            None => anyhow::anyhow!("{why}"),
+        })?;
+    Ok((effective, connector_sockets))
+}
+
 /// Serves the apps `file` lists, `base` holding the process's flags.
 pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()> {
     let mut entries = Vec::new();
@@ -90,8 +119,6 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
     let pool = runtime.max_instances() as usize;
     let front = front_requests(base.max_front_requests, pool, true, true)?;
     let wanted_resident = wasmkeep_server::fds::resident_limit(pool, front);
-    file.check_resident_floors(wanted_resident)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let requested_sockets = file.limits.max_sockets_per_node.unwrap_or(50_000);
     let requested = wasmkeep_server::fds::Budget {
         public_connections: base.max_connections,
@@ -99,22 +126,11 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         resident_actors: wanted_resident,
         socket_sessions: requested_sockets,
     };
-    // The connectors' sockets of every app come off the limit first (ADR
-    // 0032, section 8), one budget for the process.
-    let mut connector_sockets =
-        wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP * file.apps.len() as u64;
-    let effective = match wasmkeep_server::fds::raise_open_files_limit(1 << 20) {
-        Some(limit) => {
-            let (sockets, limit) = wasmkeep_server::fds::connector_reserve(limit, file.apps.len());
-            connector_sockets = sockets;
-            let sockets_asked = file.limits.max_sockets_per_node.is_some();
-            let effective =
-                wasmkeep_server::fds::budget_with_socket_priority(limit, requested, sockets_asked);
-            crate::serve::say_budget(limit, requested, effective, sockets_asked);
-            effective
-        }
-        None => requested,
-    };
+    let (effective, connector_sockets) = process_budget(
+        file,
+        requested,
+        wasmkeep_server::fds::raise_open_files_limit(1 << 20),
+    )?;
     let socket_budget = wasmkeep_server::SocketBudget::with_queued_bytes(
         requested_sockets,
         effective.socket_sessions,

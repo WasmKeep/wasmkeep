@@ -104,7 +104,7 @@ async fn connect(
     req.headers_mut()
         .insert("origin", "https://app.example".parse().unwrap());
     for (k, v) in extra {
-        req.headers_mut().insert(
+        req.headers_mut().append(
             hyper::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
             v.parse().unwrap(),
         );
@@ -1415,5 +1415,46 @@ async fn operator_limit_counts_the_handshake_and_each_sub_but_no_data() {
         "wasmkeep_app_limit_refusals_total{tenant=\"default\",app=\"default\",reason=\"request_rate\"} 1",
     ] {
         assert!(page.lines().any(|l| l == line), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn shared_policy_header_preserves_the_original_values() {
+    let node = start(quick(), |config| {
+        for name in ["rooms", "inbox"] {
+            let policy = wasmkeep_server::apps::limits::Policy::parse(
+                &format!("GET /sub/{name}"),
+                "header",
+                Some("x-client-id"),
+                "1/s",
+                2,
+            )
+            .unwrap();
+            config.limits.insert(name.into(), policy);
+        }
+    })
+    .await;
+    let headers = [("x-client-id", "abc"), ("x-client-id", "def")];
+    for copies in [1, 2] {
+        let (mut ws, _) = connect(node.addr, "/chan", &headers[..copies])
+            .await
+            .unwrap();
+        assert_eq!(next(&mut ws).await.control()["t"], "hello");
+        for (c, path) in [(1, "/sub/rooms"), (2, "/sub/inbox")] {
+            ctl(&mut ws, json!({"t":"sub","c":c,"p":path})).await;
+            let reply = loop {
+                if let Frame::Control(frame) = next(&mut ws).await
+                    && frame["c"] == c
+                {
+                    break frame;
+                }
+            };
+            if copies == 1 {
+                assert_eq!(reply["t"], "open", "{reply}");
+            } else {
+                assert_eq!(reply["t"], "refused", "{reply}");
+                assert_eq!(reply["s"], 400);
+            }
+        }
     }
 }
