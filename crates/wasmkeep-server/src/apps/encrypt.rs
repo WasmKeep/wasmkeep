@@ -64,9 +64,9 @@ impl AppRef {
                 return Ok(());
             }
             return Err(refused(
-                "it is there already, and its files cannot be encrypted yet: only an app that \
-                 begins so has encrypted files. Its state can, with `wasmkeep state seal`. Deploy \
-                 without --encrypt, or `encrypt` in the project file",
+                "it is there already, and only a first deploy encrypts an app by itself. `wasmkeep \
+                 state seal` encrypts its state, and then `wasmkeep state seal --files` its files. \
+                 Deploy without --encrypt, or `encrypt` in the project file",
             ));
         }
         let Some(copy) = self.copy.as_ref().filter(|_| !self.secrets_keys.is_empty()) else {
