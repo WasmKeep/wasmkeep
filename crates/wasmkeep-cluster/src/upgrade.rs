@@ -543,7 +543,10 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[]),
         "the_six_are_read_on_a_change_and_every_minute",
     ),
-    // The CLI's own.
+    // The CLI's own. Of a file a run says since 0.26 how it begins (`plain`), and of an app that
+    // nothing of it is encrypted (`encrypted`): a reader of before passes over both and loses
+    // nothing, since it restores into no app that encrypts its files. A restore reads the beginning
+    // of a file itself where a run does not say it. So neither has a number of its own.
     row(
         "backup run format 1",
         m(0, 6),
@@ -663,8 +666,9 @@ pub const FORMATS: &[Format] = &[
         "the_known_files_still_open_and_seal_the_same",
     ),
     // What the same field says of an app that is there already, whose files are still in the clear
-    // (`files=links`), and the time beside a step since when every node knows it (ADR 0063,
-    // section 8). A node of before refuses such a line.
+    // (`files=links:<made>`), and the time beside a step since when every node knows it (ADR 0063,
+    // section 8). A node of before refuses such a line. What a node says of it in its lease, and
+    // keeps of it in `wasmkeep-state-seen 1`, comes after the line, so under this gate too.
     row(
         "files of state-keys/current, for an app that has some",
         OLD_FILES_SEALING_RELEASE,
