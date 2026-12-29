@@ -94,6 +94,12 @@
   likewise delete the set before the current one, or one above it, too early. Each of these
   commands now writes and removes one small object under `probe/clock/`.
 
+- `wasmkeep state seal --rewrite-current` without `--oldest` wrote the line when a live node
+  remembered the number, though its help says that it only shows. It writes nothing now, and
+  names the number to pass.
+
+- `wasmkeep state status --help` said that files are never encrypted.
+
 - `wasmkeep state seal --rewrite-current` no longer marks an app as encrypted when the line it
   writes says `unused`. After a full stop of such an app its nodes refused it (`refused=half-way`),
   until `state give-up-sealing` or `state seal`.
