@@ -766,8 +766,13 @@ impl Cluster {
     ) {
         use control::Keys as _;
         use std::sync::atomic::Ordering::AcqRel;
+        // A failed marker read cannot service a pending command retry.
+        // Keep it for the next successful read, even if the marker is unchanged.
+        if marker.is_none() {
+            return;
+        }
         let again = self.asks_again.swap(false, AcqRel);
-        if marker.is_none() || (marker == *asked_with && !again) {
+        if marker == *asked_with && !again {
             return;
         }
         let keys = self.bounded_control();
@@ -802,6 +807,11 @@ impl Cluster {
     /// again.
     pub(crate) async fn claim_ask(&self, key: &str) -> Result<bool, String> {
         use wasmkeep_cluster::lease::Bucket as _;
+        // Leave the claim for a ready peer, or for a later pass on this
+        // node. An error is retried without writing a terminal answer.
+        if let Some(why) = self.not_ready() {
+            return Err(why.to_owned());
+        }
         let key = crate::asks::claim_key(key);
         let claim = (self.control_keys).create(&key, format!("{}\n", self.node_id).into_bytes());
         match tokio::time::timeout(self.heartbeat_read_attempt, claim).await {
@@ -918,6 +928,10 @@ impl Cluster {
             tracing::info!(state = state.as_str(), "drain state");
         }
         self.membership.set_drain_state(state);
+    }
+
+    pub(crate) fn set_jobs_source(&self, source: wasmkeep_cluster::membership::JobsSource) {
+        self.membership.set_jobs_source(source);
     }
 
     /// Where this node's heartbeats read payload line 10, as each is built.
@@ -1832,6 +1846,18 @@ impl Cluster {
             .iter()
             .filter_map(|n| Some((n.id.clone(), Peer::of(n, self.heartbeat_horizon_ms)?)))
             .collect();
+        #[cfg(test)]
+        {
+            let jobs = self
+                .scheduler_fixture_peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (id, peer) in &mut peers {
+                if jobs.contains(id) {
+                    peer.can_run_jobs = true;
+                }
+            }
+        }
         // A suspicion concerns the instance that failed: a node whose
         // heartbeat shows another one (it restarted) is chosen again at once
         // (ADR 0040, section 14, amendment of 2026-12-05).

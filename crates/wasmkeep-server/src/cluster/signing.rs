@@ -191,11 +191,12 @@ pub(crate) fn hop_refusal(headers: &hyper::HeaderMap) -> Response<HyperOutgoingB
 }
 
 /// The markers only a node's verified call may carry: a take (ADR 0017)
-/// and an alarm hand-off (ADR 0014). Honoured on a verified call;
+/// an alarm hand-off (ADR 0014), or a scheduled dispatch (ADR 0062).
+/// Honoured on a verified call;
 /// refused on any other request, on every port (#484, item 2), never
 /// stripped and served as a client's: the sender of a take reads a 200
 /// as "held", and of a hand-off as "armed".
-pub(crate) const HOP_MARKERS: [&str; 2] = [TAKE, ALARM_HANDOFF];
+pub(crate) const HOP_MARKERS: [&str; 3] = [TAKE, ALARM_HANDOFF, JOB_DISPATCH];
 
 /// Whether `headers` carry a hop marker ([`HOP_MARKERS`]).
 pub(crate) fn carries_hop_marker(headers: &hyper::HeaderMap) -> bool {
@@ -605,6 +606,9 @@ pub(super) fn signature(
         UPGRADE_MARK,
         PLACED,
         CALLER_INCARNATION,
+        // Optional, and sent only to a peer announcing jobs. Without it
+        // the authenticated bytes are unchanged.
+        JOB_DISPATCH,
     ] {
         for v in headers.get_all(name) {
             msg.extend_from_slice(name.as_bytes());

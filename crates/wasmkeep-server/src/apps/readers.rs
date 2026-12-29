@@ -380,6 +380,24 @@ impl AppRef {
         self.judge(&readers.as_first_deploy(this), manifest, format)
     }
 
+    /// Check the destination that recreation will leave before its first
+    /// write. Old or missing floors are raised by `recreate`; other floors,
+    /// live nodes and ownership-format requirements are unchanged.
+    pub(super) async fn check_recreated_readers(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<(), DeployError> {
+        let refused = |why: String| DeployError::Refused(format!("{}: {why}", self.name()));
+        let lowest = upgrade::lowest_floor().map_err(refused)?;
+        let mut readers = self.readers().await?;
+        if let Ok(found) = &mut readers.floor {
+            *found = Some(floor::in_force(*found).max(lowest));
+            readers.too_old = None;
+        }
+        let format = self.format_for(manifest).await?;
+        self.judge(&readers, manifest, format)
+    }
+
     /// The app's ownership-format setting (ADR 0035, section 5), read only
     /// for a manifest with a `peer-held` class (ADR 0046), which needs the
     /// recorded-head format; `None` for every other manifest.
@@ -468,6 +486,10 @@ impl AppRef {
         readers
             .gate(format)
             .map_err(|blocked| DeployError::Refused(format!("{app}: {blocked}")))?;
+        // No heartbeat can speak for the writer on an offline restore.
+        manifest
+            .require_support()
+            .map_err(|why| DeployError::Refused(format!("{app}: {why}")))?;
         self.this_minor()
             .and_then(|this| readers.writer(this))
             .map_err(|why| DeployError::Refused(format!("{app}: {why}")))

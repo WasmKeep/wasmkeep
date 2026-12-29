@@ -330,7 +330,7 @@ its first request.
 | `wasmkeep_requests_abandoned_total` | counter | Requests and actor calls not run because their sender had gone while they waited in the actor's queue (behind a long event, or a takeover's restore): a client that closed its connection, or a caller whose call timed out. Nobody would get the answer, and nothing they would have written was acknowledged. A request that has started runs to its end. Seen only for a request received whole (no body, or one that arrived in the server's first read, about 8 KiB): one whose body is still streaming (larger, chunked, or waiting for `100 Continue`) runs as before. |
 | `wasmkeep_early_objects_total{outcome}` | counter | Objects of an actor's history that this node read while the actor's node was only suspected dead: each one `read`, then `used` by the restore here, or `dropped` (the actor went elsewhere, or the bucket shows another object by then). Many dropped and few used: the reads were for nothing, and cost requests. |
 | `wasmkeep_restore_read_seconds` | histogram | One object (a segment or a snapshot) a restore read from the bucket, from its request to its last byte, resends included. A restore keeps up to 8 reads, and 32 MiB by their listed sizes, under way while it applies the objects in order (always at least one, however large); a node's restores together read at most 32 objects and 256 MiB at once, one read counting for at most 32 MiB. The time starts once a read has its share, so waiting for it is not counted, and reads overlap, so their sum can exceed the restore's time. A read is resent when the bucket leaves it unanswered for 5 s, when it takes longer than 5 s plus a second per megabyte read alongside it on the node (its own included), or when the bucket refuses it with an error a resend can get past (after a pause of half a second, then a second, without its share, then the wait for a share again: both are in this time); three tries at most. |
-| `wasmkeep_clock_offset_milliseconds{to}` | gauge | How far this node's clock is ahead (behind: negative) of the bucket's (`to="bucket"`, by the dates of its answers) and of the middle of all nodes' clocks (`to="nodes"`), to about half a second. Alert on `abs(wasmkeep_clock_offset_milliseconds{to="nodes"}) > 1000` for a few minutes: look at the machine's time service (`timedatectl`, `chronyc tracking`) and have it set the clock. If `bucket` is far and `nodes` is not, the bucket's clock is the wrong one. Absent while not known, as for a bucket whose answers have no date ([leases](protocols/leases.md#a-clock-that-is-off)). |
+| `wasmkeep_clock_offset_milliseconds{to}` | gauge | How far this node's clock is ahead (behind: negative) of the bucket's (`to="bucket"`, by the dates of its answers) and of the middle of all nodes' clocks (`to="nodes"`), to about half a second. `WasmKeepClockOff` tells you of the second one beyond 1,000: look at the machine's time service (`timedatectl`, `chronyc tracking`) and have it set the clock. If `bucket` is far and `nodes` is not, the bucket's clock is the wrong one. Absent while not known, as for a bucket whose answers have no date ([leases](protocols/leases.md#a-clock-that-is-off)). |
 | `wasmkeep_restore_part_seconds{part}` | histogram | What a restore is made of: `tail` (what the actor's witness held was brought to the bucket first; `peer-held` classes only), `list` (each listing of the actor's history; a takeover with a tail lists once more in its `tail`), `read` (the objects read and applied; those read early cost nothing here), and `whole` (a restore that succeeded, all of it). An actor whose history is long has a long `list`: it grows with the writes of the history kept (`--history-retention-secs`), not with the size of the database. |
 | `wasmkeep_takeover_seconds{step}` | histogram | After a node died: how long after its actors were free (15 s after its last lease write) this node had fenced it (`fenced`, once for each dead node, by the node that wrote the fence), and took each actor (`taken`). An actor is taken when somebody asks for it, so a long `taken` may be a quiet actor and no fault. What comes before is the lease and its grace, and is no part of it. |
 | `wasmkeep_restore_failures_total` | counter | Restores of an actor from the bucket that did not complete, whatever the reason: a read that failed three times, the bucket refusing, the deadline of its reads (30 s, plus a second per megabyte and a second per eight objects of what it reads, counting the time it waits for the bucket to give it the next object: not the listing, local disk work, waiting for a turn among the node's other restores, or the seconds those restores' bytes in flight add to a read's limit), a history that cannot be restored, or a local file error. A restore that fails before its database is complete leaves the node's files as they were; one that fails putting the complete database in place (a local file error) has set the previous file aside, and the next restore reads the bucket again either way. For the bucket's reasons the request that woke the actor got a 503 with `Retry-After` and the next one restores again from a fresh listing; the log line `restore failed` names the actor and the reason. A few during a bucket incident are expected; steadily rising with a healthy bucket means actors that cannot be restored in their time (see `wasmkeep_restore_read_seconds`) or a damaged history. |
@@ -372,7 +372,7 @@ its first request.
 | `wasmkeep_connect_pool_raises_total{tenant,app,binding,outcome}` | counter | Raises of this node's claim, by `outcome`: `confirmed`, `refused` (the claims did not fit), `unknown` (a live node shows no claim). Raises follow membership changes and deploys, not traffic. |
 | `wasmkeep_connect_no_share_total{tenant,app,binding}` | counter | Calls answered `unavailable("no pool share")`: the node's bound is 0 (it just started, its lease lapsed, or the total leaves it no part). Also counted in `wasmkeep_connect_calls_total{outcome="unavailable"}`. Steady on one node: the total is below what the nodes need. |
 | `wasmkeep_alarm_admission_retries_total` | counter | Alarm deliveries rescheduled because resident capacity or an actor queue was full; no actor labels. |
-| `wasmkeep_lease_reads_behind_total`, `wasmkeep_lease_reads_stale_total`, `wasmkeep_lease_reads_unpinned_total` | counters | Reads of a node's lease, made to judge an actor's ownership record, that returned a body older than one this process read before (a stale replica or cache), and were read again; judgements where all three reads were such a body, refused for now (the request is answered as unavailable); and bodies a process held as newest that no read confirmed for ttl plus grace, replaced by the newest older one read since (a clock that ran ahead or stepped back) ([ADR 0020](adr/0020-one-lease-per-node.md#amendment-of-2026-11-24-lease-reads-and-the-upgrade-floor)). Each is logged at most every 10 s. A steady rise of the first two means the bucket serves stale reads. |
+| `wasmkeep_lease_reads_behind_total`, `wasmkeep_lease_reads_stale_total`, `wasmkeep_lease_reads_unpinned_total` | counters | Reads of a node's lease, made to judge an actor's ownership record, that were behind the newest known state and read again; judgements where all three reads were behind, refused for now (the request is answered as unavailable); and bodies a process held as newest that no read confirmed for ttl plus grace, replaced by the newest older one read since (a clock that ran ahead or stepped back) ([ADR 0020](adr/0020-one-lease-per-node.md#amendment-of-2026-11-24-lease-reads-and-the-upgrade-floor)). The first two include live bodies read across a fence of the same instance and date, which parallel reads can normally produce: the counters alone do not prove stale bucket reads. Such crossings are logged at debug level; older or superseded bodies remain warnings. Each kind is logged at most every 10 s, with a separate limit for crossings so they cannot hide stale-read warnings. A steady rise warrants comparing these logs with bucket and cache behavior. |
 | `wasmkeep_node_lease_removals_total{outcome}` | counter | What the removal of released node leases did on this node, the lowest-id live node of its app ([ADR 0020](adr/0020-one-lease-per-node.md#amendment-of-2026-11-27-released-leases-removed-by-the-live-nodes)), by `outcome`: `removed` (a `released` or `fenced` lease older than the removal period, a day by default, removed through the mark of `cluster forget`), `fenced` (a `live` lease not written for the removal period, fenced as a takeover fences it; a later round removes it), `ended` (a mark a removal left behind, deleted), `changed` (the lease was written since it was read: a node started under that id; left alone), `unfinished` (the delete of the mark got no answer; a later round ends it), `named` (kept: an ownership record names the node, or a record could not be read), `failed` (a request failed; the round stopped). Steady `named` means records of a stopped node wait for their actor's next request. `serve --no-lease-removal` turns the removal off. |
 | `wasmkeep_node_lease_writes_total`, `wasmkeep_node_lease_failures_total` | counters | Writes of this node's lease (its heartbeat, [ADR 0020](adr/0020-one-lease-per-node.md)) that reached the bucket, and that failed or timed out. With the defaults (a write 2 s after the last acknowledged one, valid for 8 s, and a failed one tried again at once), after two that time out in a row the lease runs out unless the third is answered at once: the node reports not ready. A write that hangs is counted when it times out (2 s), so alert on the first increment. |
 | `wasmkeep_node_lease_conflicts_total{found}` | counter | Writes of this node's lease that the bucket refused although the lease is still this process's, by what a read then found: `landed` (an earlier write had reached the bucket without its answer: no failure, and the lease counts from that write's date), `unchanged` (the version the write named: the bucket refused without cause, or the read was behind) and `older` (the read was behind, or the node's clock went back). The lease lasts no longer for the last two, and the next write, 0.5 s later, settles it. `older` counts as a failure too, and `unchanged` when the write before it had failed: one alone needs nothing done. `older` that repeats asks for a look at the clock. |
@@ -469,6 +469,33 @@ Not there yet: traps by reason
 (`wasmkeep_events_total{outcome="failed"}` and
 `wasmkeep_cpu_budget_exceeded_total` cover them for now).
 
+### App limits
+
+Check each node separately. A node with a full bucket cannot help one
+that has run out. See [the node file](reference/node-file.md#request-and-actor-limits).
+
+| Metric | Type | What it tells you |
+|---|---|---|
+| `wasmkeep_app_requests_per_second{tenant,app}` | gauge | Tokens earned per second on this node. |
+| `wasmkeep_app_request_burst{tenant,app}` | gauge | Maximum tokens, also the starting balance. |
+| `wasmkeep_app_actor_cpu_budget_seconds{tenant,app}` | gauge | Effective guest CPU budget per actor event, including the node default. |
+| `wasmkeep_app_sql_cpu_budget_seconds{tenant,app}` | gauge | Effective CPU budget for SQLite per actor event. |
+| `wasmkeep_app_sql_slots{tenant,app}` | gauge | Maximum guest SQLite calls at once. |
+| `wasmkeep_app_sql_slots_in_use{tenant,app}` | gauge | Slots held now, including work waiting for a worker or the replica lock. |
+| `wasmkeep_app_sql_waits_total{tenant,app}` | counter | Calls that had to wait for a slot. |
+| `wasmkeep_app_sql_wait_seconds_total{tenant,app}` | counter | Time in the queue, counted when each wait ends, even on cancellation. |
+| `wasmkeep_app_sql_wait_timeouts_total{tenant,app}` | counter | Waits that reached the event deadline. |
+| `wasmkeep_app_limit_refusals_total{tenant,app,reason}` | counter | An empty app bucket (`reason="request_rate"`) refused an HTTP request, an upgrade or a subscription. |
+
+Slots and waits appear for apps with `max-sql-in-flight`. Compare
+waits with `wasmkeep_app_sql_seconds_total` and
+`wasmkeep_runtime_schedule_lag_seconds`. A slot timeout cuts the event.
+A SQL CPU refusal alone does not count as a timeout.
+
+The rate, burst and refusal series appear for apps with a rate limit.
+CPU traps still count in `wasmkeep_cpu_budget_exceeded_total`. The
+[client rules](project-file.md) have their own counters.
+
 ### Live app usage
 
 Each configured app has these counters from the first scrape. They start again
@@ -489,7 +516,9 @@ sum by (tenant, app) (rate(wasmkeep_app_resident_actor_seconds_total[5m]))
 | `wasmkeep_app_bytes_total{tenant,app,peer,direction}` | counter | Bytes `sent` or `received` by the node, by peer. |
 
 The node that takes the client request counts it once, even if another node
-runs it. This includes refusals after routing to a running app. Health checks,
+runs it. This includes refusals after routing to a running app. With an
+app request limit, each channel subscription also counts once, even if
+refused. Other frames add nothing. Health checks,
 requests rejected before routing, calls between actors, front calls and alarms
 add nothing. On a shared plaintext port a forward can be unsigned. A client
 that supplies both the forward mark and the app header can look like a peer.
@@ -558,7 +587,10 @@ Reusing an app name adds to the same report. With no bucket, read the
 server's data directory. A bare component or `--actor` uses `default/default`.
 
 A start without a final sample leaves the time after the last write
-unconfirmed. The process may still be running. When peers wrote, the
+unconfirmed. While reading the current period, the latest run does not
+warn until its last sample is more than twice its sampling interval old
+(ten minutes with five-minute samples). A later run or a past reporting
+period still exposes an unfinished record. When peers wrote, the
 command warns about gaps longer than twice the larger sampling interval
 at the two ends. That is ten minutes for two five-minute intervals.
 The node may have been idle or absent. The command prints UTC intervals
@@ -916,6 +948,9 @@ the target list has no `up` sample.
   ends within 14 days and was not renewed.
 - `WasmKeepCertificateRefused` means a node has not taken a certificate's new files
   for an hour. The one before is served to its end.
+- `WasmKeepClockOff` means a node's clock was more than a second off from the other nodes'
+  for five minutes. Have the machine's time service set it
+  ([how far is safe](protocols/leases.md#a-clock-that-is-off)).
 - `WasmKeepPoolFull` means all connections in a binding's confirmed share
   were busy for five minutes. This requires `pool-total` and a positive share.
 

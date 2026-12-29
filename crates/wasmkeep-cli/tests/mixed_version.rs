@@ -49,3 +49,60 @@ fn mixed_version_cluster() {
         "scripts/mixed-version.sh failed: see target/mixed-version/report.txt"
     );
 }
+
+#[path = "../src/backup/tests/s3.rs"]
+mod s3;
+
+/// The same bucket on either side of the format change. Leave the component
+/// out on purpose. Only a node that took the manifest will ask for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_validates_manifest_semantics_before_asking_for_code() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::app_format::floor;
+
+    let bucket = s3::S3::start("live", "us-east-1").await;
+    let put = async |key: &str, body: Vec<u8>| {
+        bucket.store.put(&key.into(), body.into()).await.unwrap();
+    };
+    put(
+        &floor::relative_key("acme", "shop"),
+        floor::encode(floor::OLDEST),
+    )
+    .await;
+    put("apps/acme/shop/current", b"v1 1 3\n".to_vec()).await;
+    let ten = include_str!("../../../scripts/mixed-version/manifest-10");
+    let eleven = include_str!("../../../scripts/mixed-version/manifest-11");
+    for (text, reason) in [
+        (ten, "v1/counter.wasm"),
+        (eleven, "v1/counter.wasm"),
+        (
+            include_str!("../../../scripts/mixed-version/manifest-11-tzif1"),
+            "TZif version",
+        ),
+        ("wasmkeep-manifest 99\n", "unreadable v1/manifest"),
+    ] {
+        put("apps/acme/shop/v1/manifest", text.as_bytes().to_vec()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .env_clear()
+            .envs(bucket.settings())
+            .current_dir(dir.path())
+            .args([
+                "serve",
+                "--app",
+                "acme/shop",
+                "--bucket",
+                "s3://live",
+                "--listen",
+                "127.0.0.1:0",
+                "--no-alarms",
+            ])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(reason),
+            "{error}"
+        );
+    }
+}

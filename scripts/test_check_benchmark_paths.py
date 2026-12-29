@@ -394,6 +394,18 @@ class PublicationPaths(unittest.TestCase):
         self.stage("docs/concepts.md", "/actors/private/customer/data\n")
         self.assertEqual(self.check().returncode, 1)
 
+    def test_scheduler_protocol_route_is_scoped_to_its_adr(self):
+        page = "docs/adr/0062-scheduled-jobs-in-a-version.md"
+        self.stage(page, "POST `/wasmkeep-jobs/v1/`\n")
+        self.assertEqual(self.check().returncode, 0)
+        self.stage(page, "POST `/wasmkeep-jobs/v1/` /mnt/private\n")
+        self.assertEqual(self.check().returncode, 1)
+        self.stage(page, "/wasmkeep-jobs/v1/private\n")
+        self.assertEqual(self.check().returncode, 1)
+        self.stage(page, "POST `/wasmkeep-jobs/v1/`\n")
+        self.stage("docs/notes/example.md", "/wasmkeep-jobs/v1/\n")
+        self.assertEqual(self.check().returncode, 1)
+
     def test_public_routes_are_accepted_throughout_documentation(self):
         self.stage(
             "docs/new-guide.md",

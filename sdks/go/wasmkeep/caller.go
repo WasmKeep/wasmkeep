@@ -49,7 +49,7 @@ func parseCaller(value string) (Origin, Address) {
 		return FromOutside, Address{}
 	}
 	decoded, ok := decodeName(name)
-	if !ok || class[0] < 'a' || class[0] > 'z' {
+	if !ok || (class != "_jobs" && (class[0] < 'a' || class[0] > 'z')) {
 		return FromOutside, Address{}
 	}
 	return FromActor, Address{Tenant: tenant, Class: class, Name: decoded}

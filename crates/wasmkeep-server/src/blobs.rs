@@ -19,6 +19,7 @@ pub(crate) mod host;
 pub(crate) mod keys;
 mod late;
 pub mod links;
+pub(crate) mod sealed;
 pub(crate) mod serve;
 mod streams;
 pub(crate) mod sweep;
@@ -67,6 +68,37 @@ pub const USAGE_KEY: &str = usage::USAGE_KEY;
 /// only read the bucket (`wasmkeep cluster verify`).
 pub fn decode_usage(body: &[u8]) -> Option<(String, u64, u64)> {
     usage::Count::decode(body).map(|c| (c.epoch, c.bytes, c.files))
+}
+
+/// The folder of an app's spool in its folder on the node.
+pub(crate) const SPOOL: &str = ".blob-spool";
+
+/// Removes what other apps under `data_dir` left in their spools: a node that crashed in the
+/// middle of a write left the file there in the clear, and an app that moved away since does
+/// not start on this node again to clear it. Not of an app that somebody serves. The folder
+/// stays: it tells that a node of a cluster had it ([`crate::data_home`]).
+pub(crate) fn clear_left_spools(data_dir: &std::path::Path) {
+    let inside = |dir: &std::path::Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.collect::<Vec<_>>()
+    };
+    for tenant in inside(&data_dir.join("state")) {
+        for app in inside(&tenant.path()) {
+            let left = inside(&app.path().join(SPOOL));
+            if left.is_empty() {
+                continue;
+            }
+            let (of, name) = (tenant.file_name(), app.file_name());
+            crate::data_lock::while_free(data_dir, &of, &name, || {
+                for file in &left {
+                    if let Err(error) = std::fs::remove_file(file.path()) {
+                        let path = file.path();
+                        tracing::warn!(path = %path.display(), %error, "a file that an app left");
+                    }
+                }
+            });
+        }
+    }
 }
 
 /// The process's spool budget, shared by every app runtime.
@@ -238,6 +270,27 @@ impl Blobs {
         Some(Receiving { blobs: self, claim })
     }
 
+    /// The same files, read as those of the app of `root`, whose files may be encrypted.
+    pub(crate) fn reads_with(
+        &self,
+        root: wasmkeep_cluster::state_root::StateRoot,
+        keys: Arc<dyn sealed::FileKeys>,
+    ) {
+        if let Backend::Bucket(b) = &self.backend {
+            b.reading
+                .get_or_init(|| Some(sealed::Reading::new(root, keys)));
+        }
+    }
+
+    /// The same files, of an app whose files are never encrypted.
+    #[cfg(test)]
+    pub(crate) fn in_the_clear(self) -> Self {
+        if let Backend::Bucket(b) = &self.backend {
+            b.reading.get_or_init(|| None);
+        }
+        self
+    }
+
     /// The same files, with links made and checked by `links`.
     pub(crate) fn with_links(mut self, links: links::Links) -> Self {
         self.links = Some(links);
@@ -319,6 +372,7 @@ impl Blobs {
         };
         let name = links::filename(filename, key);
         if let (Some(presigner), Backend::Bucket(b)) = (&links.settings.presigner, &self.backend)
+            && b.holds_files().await?
             && let Some(signer) = presigner.signer().await
         {
             let disposition = links::disposition(inline, &name);
@@ -371,9 +425,18 @@ impl Blobs {
         ns: &Namespace,
         key: &str,
     ) -> Result<Option<BlobInfo>, BlobError> {
+        Ok(self.look(ns, key).await?.map(|found| found.info))
+    }
+
+    /// [`Self::head`], for [`Self::open_part`] of the same version.
+    pub(crate) async fn look(
+        &self,
+        ns: &Namespace,
+        key: &str,
+    ) -> Result<Option<sealed::Found>, BlobError> {
         let r = match &self.backend {
-            Backend::Bucket(b) => b.head(ns, key).await,
-            Backend::Disk(d) => d.head(ns, key).await,
+            Backend::Bucket(b) => b.look(ns, key).await,
+            Backend::Disk(d) => d.head(ns, key).await.map(|i| i.map(sealed::Found::from)),
             Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
         };
         self.count_op("head", found(&r));
@@ -386,7 +449,7 @@ impl Blobs {
         key: &str,
     ) -> Result<Option<(BlobInfo, Vec<u8>)>, BlobError> {
         let r = match &self.backend {
-            Backend::Bucket(b) => b.get(ns, key).await,
+            Backend::Bucket(b) => b.read_whole(ns, key).await,
             Backend::Disk(d) => d.get(ns, key).await,
             Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
         };
@@ -482,23 +545,26 @@ impl Blobs {
         r
     }
 
-    /// The bytes `[start, start + length)`, within the file, of the version `info` is of.
+    /// The bytes `[start, start + length)`, within the file, of the version that was `found`.
     /// `None`: there is no file any more.
     pub(crate) async fn open_part(
         &self,
         ns: &Namespace,
-        info: &BlobInfo,
+        of: sealed::Found,
         start: u64,
         length: u64,
     ) -> Result<Option<streams::Source>, BlobError> {
         let r = match &self.backend {
-            Backend::Bucket(b) => b.open_part(ns, &info.key, &info.etag, start, length).await,
-            Backend::Disk(d) => match d.open_read(ns, &info.key, Some((start, length))).await {
-                Ok(Some((now, _))) if now.etag != info.etag => {
-                    Err(unavailable("the file changed while it was opened"))
+            Backend::Bucket(b) => b.stream_part(ns, of, start, length).await,
+            Backend::Disk(d) => {
+                let info = of.info;
+                match d.open_read(ns, &info.key, Some((start, length))).await {
+                    Ok(Some((now, _))) if now.etag != info.etag => {
+                        Err(unavailable("the file changed while it was opened"))
+                    }
+                    r => r.map(|found| found.map(|(_, source)| source)),
                 }
-                r => r.map(|found| found.map(|(_, source)| source)),
-            },
+            }
             Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
         };
         self.count_op("read", found(&r));
@@ -510,10 +576,12 @@ impl Blobs {
 
     /// A file to spool a streamed write to, until [`Self::commit`]: with
     /// `reserve`, that many bytes of the spool budgets are held first (an
-    /// upload link's size), else each byte is charged as it is written.
+    /// upload link's size), else each byte is charged as it is written. `kind` is the type
+    /// that the file will have.
     pub(crate) async fn spool(
         &self,
         ns: &Namespace,
+        kind: &str,
         reserve: Option<u64>,
     ) -> Result<streams::Spool, BlobError> {
         if let Err(e) = self.quota() {
@@ -530,12 +598,14 @@ impl Blobs {
                 "the node has no spool space for this write now; retry later".into(),
             ));
         }
-        let path = match &self.backend {
-            Backend::Bucket(b) => b.spool_path(),
-            Backend::Disk(d) => d.spool_path(ns).await?,
+        // On a bucket it is nobody's but this process's. On disk it becomes the app's file.
+        let (path, most, private) = match &self.backend {
+            Backend::Bucket(b) => (b.spool_path(), b.largest_file(kind).await?, true),
+            Backend::Disk(d) => (d.spool_path(ns).await?, None, false),
             Backend::Off(why) => return Err(BlobError::Unavailable(why.clone())),
         };
-        streams::Spool::create(path, self.max_file, held).await
+        let most = most.map_or(self.max_file, |most| most.min(self.max_file));
+        streams::Spool::create(path, most, held, private).await
     }
 
     /// Makes a spooled write the file at `key`, with its condition.

@@ -343,3 +343,65 @@ async fn a_node_reports_not_ready_once_it_starts_shutting_down() {
     // Still alive, still serving.
     assert_eq!(request(addr, "GET", "/_wasmkeep/health").await.0, 200);
 }
+
+#[tokio::test]
+async fn operator_limit_stops_a_busy_actor_and_leaves_its_sibling_alone() {
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 16,
+        cpu_budget: Duration::from_secs(2),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let wasm = guests::build_guest("tests/guests/test-actor", "test_actor");
+    let component = guests::compile(&runtime, &wasm);
+    let dir = tempfile::tempdir().unwrap();
+    let app = |name: &str, cpu| {
+        let mut config = ActorConfig::new(dir.path().join(name));
+        config.app = name.into();
+        config.app_limits.actor_cpu = cpu;
+        config.app_limits.set_request_rate(1, 4).unwrap();
+        ActorService::new(
+            runtime.clone(),
+            config,
+            vec![("t".into(), component.clone(), wasm.clone())],
+        )
+        .unwrap()
+    };
+    let small = app("small", Some(Duration::from_millis(2)));
+    let large = app("large", None);
+    let (a, _a) = start(small.clone()).await;
+    let (b, _b) = start(large).await;
+    let traps = wasmkeep_runtime::cpu_budget_exceeded_total();
+    assert_eq!(request(a, "POST", "/actor/t/x/burn").await.0, 500);
+    assert_eq!(wasmkeep_runtime::cpu_budget_exceeded_total(), traps + 1);
+    // Calls and alarms take CPU where they run, even when the last
+    // public request has spent the last token.
+    assert_eq!(
+        request(a, "POST", "/actor/t/x/call?to=t/y&path=/burn")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(wasmkeep_runtime::cpu_budget_exceeded_total(), traps + 2);
+    assert_eq!(
+        request(a, "POST", "/actor/t/x/on-alarm?do=burn").await.0,
+        200
+    );
+    assert_eq!(request(a, "POST", "/actor/t/x/alarm").await.0, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while wasmkeep_runtime::cpu_budget_exceeded_total() == traps + 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        wasmkeep_server::metrics::usage_snapshot("default", "small")[0],
+        4
+    );
+    assert_eq!(request(b, "POST", "/actor/t/x/burn").await.0, 200);
+    let metrics = wasmkeep_server::metrics::render_for(small.gauges(), small.metrics_identity());
+    assert!(metrics.contains(
+        "wasmkeep_app_actor_cpu_budget_seconds{tenant=\"default\",app=\"small\"} 0.002\n"
+    ));
+}

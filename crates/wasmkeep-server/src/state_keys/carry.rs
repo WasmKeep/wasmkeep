@@ -33,9 +33,9 @@ use object_store::memory::InMemory;
 use object_store::{ObjectStoreExt as _, PutPayload};
 
 use super::{
-    ATTEMPTS, CURRENT, Current, Listed, MAX_OBJECT, NONE, Plain, Proven as _, RESERVATION,
-    StateKeyError, StateKeys, Use, answered, copy_name, covered, id_of, new_key, object_name,
-    parse_copy, parse_object_name, unhex,
+    ATTEMPTS, CURRENT, Current, FilesUse, Listed, MAX_OBJECT, NONE, OfFiles, Plain, Proven as _,
+    RESERVATION, StateKeyError, StateKeys, Use, answered, copy_name, covered, id_of, new_key,
+    object_name, parse_copy, parse_object_name, unhex,
 };
 use crate::sealed::{DataKey, DataKeyId};
 use crate::secrets::SecretsKey;
@@ -50,7 +50,7 @@ pub struct Bring<'a> {
     pub run: &'a StateKeys,
     /// The secrets keys that open them.
     pub opens: &'a [SecretsKey],
-    /// The numbers that the history to be restored is sealed under.
+    /// The numbers that the history to be restored is sealed under, and its files.
     pub needed: &'a BTreeSet<u64>,
     /// The target is not the app the run was made from, but a copy of it: it
     /// gets a data key of its own, so that what it writes does not open there.
@@ -82,6 +82,18 @@ impl Adoption {
     pub fn seals_again(&self, number: u64) -> bool {
         number < self.after.oldest || self.other.contains(&number)
     }
+
+    /// Whether a file of the run sealed under `number` (`None`: in the clear) opens in the
+    /// target as it is. One that does not is not to be written: no file is sealed again.
+    #[must_use]
+    pub fn takes_file(&self, number: Option<u64>) -> bool {
+        match (number, self.after.files) {
+            (None, files) => files.is_none_or(|files| files.used < FilesUse::SealedOnly),
+            // It would be handed out as it lies there.
+            (Some(_), None) => false,
+            (Some(number), Some(files)) => number >= files.oldest && !self.other.contains(&number),
+        }
+    }
 }
 
 /// [`Adoption`], and the keys it brings.
@@ -100,6 +112,23 @@ enum Here {
     /// Another key, something that cannot be told to be the same one, or one of
     /// which a copy is damaged.
     Other,
+}
+
+/// What the target's line says of files once `run` is brought there. As strict as the stricter
+/// of the two: a run of an app that takes no file in the clear holds none. `apart`: the two drew
+/// data keys of their own, so the run's oldest number says nothing of the target's.
+fn files_after(before: Option<Current>, run: Current, apart: bool) -> Option<OfFiles> {
+    let here = before.and_then(|before| before.files);
+    let Some(theirs) = run.files else { return here };
+    let oldest = match (before, here) {
+        (Some(_), Some(here)) if apart => here.oldest,
+        (Some(_), None) if apart => 0,
+        (_, here) => here.map_or(0, |here| here.oldest).max(theirs.oldest),
+    };
+    Some(OfFiles {
+        used: here.map_or(theirs.used, |here| here.used.max(theirs.used)),
+        oldest,
+    })
 }
 
 /// Whether a run may hold an object of this name under `state-keys/`.
@@ -291,7 +320,11 @@ impl StateKeys {
             Some(before) if apart => before.oldest,
             Some(before) => before.oldest.max(run.oldest),
         };
-        keys.retain(|number, _| *number >= oldest);
+        // Files are not written again after a rotation: a key below the oldest of history may
+        // be that of one.
+        let files = files_after(before, run, apart);
+        let lowest = files.map_or(oldest, |files| files.oldest.min(oldest));
+        keys.retain(|number, _| *number >= lowest);
         let top = keys.keys().next_back().copied();
         let draws = apart
             && match &line {
@@ -320,6 +353,7 @@ impl StateKeys {
             number,
             oldest,
             used: before.map_or(Use::Sealed, |before| before.used.max(Use::Sealed)),
+            files,
         };
         let adoption = Adoption {
             before,

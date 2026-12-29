@@ -718,7 +718,8 @@ fn several_apps_without_a_socket_ceiling_are_warned_about() {
     )
     .unwrap();
     let w = none.warnings();
-    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w.len(), 3, "{w:?}");
+    assert!(w[1].contains("acme/shop") && w[2].contains("acme/blog"));
     assert!(w[0].contains("max-sockets"), "{w:?}");
     let some = parse_any(
         &format!(
@@ -729,7 +730,9 @@ fn several_apps_without_a_socket_ceiling_are_warned_about() {
         at(),
     )
     .unwrap();
-    assert!(some.warnings().is_empty());
+    let w = some.warnings();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w.iter().all(|line| line.contains("requests-per-second")));
     let one = parse(&format!("{LISTEN}{}", app("acme/shop", "shop-1", "")), at()).unwrap();
     assert!(one.warnings().is_empty());
 }
@@ -1206,5 +1209,123 @@ fn a_file_names_the_https_port_and_its_certificates() {
     ] {
         let e = err(&text);
         assert!(e.contains(why), "{e}");
+    }
+}
+
+#[test]
+fn operator_limits_are_local_to_each_app() {
+    let caps = "requests-per-second = 100\nrequest-burst = 20\nactor-cpu-budget-ms = 25";
+    let shop = app("acme/shop", "a", caps);
+    let blog = app("beta/shop", "b", "max-sockets = 100");
+    let file = parse(&format!("{LISTEN}{shop}{blog}"), at()).unwrap();
+    let warnings = file.warnings().join("\n");
+    assert!(warnings.contains("beta/shop"), "{warnings}");
+    assert!(!warnings.contains("acme/shop"), "{warnings}");
+    let one = parse(&format!("{LISTEN}{shop}"), at()).unwrap();
+    assert!(one.check_plaintext(true).is_err());
+    assert!(err_any(&format!("{PLAIN}{shop}")).contains("cluster listener"));
+    let mut args = through_file(&one);
+    let budget = Some(std::time::Duration::from_millis(25));
+    assert_eq!(args.app_limits.actor_cpu, budget);
+    assert!(args.app_limits.limits_requests());
+    args.cpu_budget_ms = 24;
+    for err in [one.apply_to(&mut args), file.apply_entry(0, &mut args)] {
+        assert!(err.unwrap_err().to_string().contains("--cpu-budget-ms"));
+    }
+    args.cpu_budget_ms = 25;
+    file.apply_entry(0, &mut args).unwrap();
+    assert!(args.app_limits.limits_requests());
+    assert_eq!(args.app_limits.actor_cpu, budget);
+    file.apply_entry(1, &mut args).unwrap();
+    assert!(!args.app_limits.limits_requests());
+    assert_eq!(args.app_limits.actor_cpu, None);
+}
+
+#[test]
+fn operator_limits_need_positive_integers_and_a_rate_pair() {
+    for bad in [
+        "requests-per-second = 100",
+        "request-burst = 1",
+        "requests-per-second = 0\nrequest-burst = 1",
+        "requests-per-second = 2\nrequest-burst = -1",
+        "requests-per-second = 2.5\nrequest-burst = 1",
+        "actor-cpu-budget-ms = 0",
+        "actor-cpu-budget-ms = \"10\"",
+    ] {
+        let error = err_any(&format!("{LISTEN}{}", app("acme/shop", "a", bad)));
+        assert!(!error.contains("unknown"), "{bad}: {error}");
+    }
+}
+
+#[test]
+fn the_two_app_example_sets_separate_limits() {
+    let doc = include_str!("../../../docs/deploy/several-apps.md");
+    let (_, example) = doc.split_once("```toml\n").unwrap();
+    let file = parse(example.split_once("```").unwrap().0, at()).unwrap();
+    assert_eq!(file.apps.len(), 2);
+    assert!(file.warnings().is_empty());
+    for (i, ms) in [25, 10].into_iter().enumerate() {
+        let mut args = serve(&["--bucket", "s3://b", "--node-file", "node.toml"]).unwrap();
+        file.apply_entry(i, &mut args).unwrap();
+        assert_eq!(
+            args.app_limits.actor_cpu,
+            Some(std::time::Duration::from_millis(ms))
+        );
+        assert!(args.app_limits.limits_requests());
+        assert_eq!(
+            args.app_limits.sql_cpu,
+            (i == 0).then_some(std::time::Duration::from_millis(40))
+        );
+        assert_eq!(args.app_limits.max_sql_in_flight(), (i == 0).then_some(2));
+    }
+}
+
+#[test]
+fn only_a_rate_on_a_cluster_node_needs_mutual_tls() {
+    let cpu = app("acme/shop", "a", "actor-cpu-budget-ms = 25");
+    let file = parse(&format!("{PLAIN}{cpu}"), at()).unwrap();
+    file.check_plaintext(true).unwrap();
+    assert!(through_file(&file).app_limits.actor_cpu.is_some());
+
+    let solo = "[[app]]\nname = \"acme/shop\"\nno-secrets = true\nrequests-per-second = 3\nrequest-burst = 1";
+    let file = parse(solo, at()).unwrap();
+    file.check_plaintext(true).unwrap();
+    let args = through_file(&file);
+    assert!(args.node_id.is_none());
+    assert!(args.app_limits.limits_requests());
+}
+
+#[test]
+fn sql_limits_can_only_tighten_the_nodes_budget() {
+    let caps = "sql-cpu-budget-ms = 20\nmax-sql-in-flight = 2";
+    let shop = app("acme/shop", "a", caps);
+    let one = parse(&format!("{PLAIN}{shop}"), at()).unwrap();
+    one.check_plaintext(true).unwrap();
+    let mut args = through_file(&one);
+    let budget = Some(std::time::Duration::from_millis(20));
+    assert_eq!(args.app_limits.sql_cpu, budget);
+    assert_eq!(args.app_limits.max_sql_in_flight(), Some(2));
+    let blog = app("beta/shop", "b", "");
+    let two = parse(&format!("{LISTEN}{shop}{blog}"), at()).unwrap();
+    args.sql_cpu_budget_ms = 19;
+    for err in [one.apply_to(&mut args), two.apply_entry(0, &mut args)] {
+        assert!(err.unwrap_err().to_string().contains("--sql-cpu-budget-ms"));
+    }
+    args.sql_cpu_budget_ms = 20;
+    two.apply_entry(0, &mut args).unwrap();
+    assert_eq!(args.app_limits.sql_cpu, budget);
+    two.apply_entry(1, &mut args).unwrap();
+    assert_eq!(args.app_limits.sql_cpu, None);
+    assert_eq!(args.app_limits.max_sql_in_flight(), None);
+    for bad in [
+        "sql-cpu-budget-ms = 0",
+        "max-sql-in-flight = 0",
+        "max-sql-in-flight = 9223372036854775807",
+    ] {
+        let error = err_any(&format!("{PLAIN}{}", app("acme/shop", "a", bad)));
+        assert!(
+            error.contains(bad.split_once(' ').unwrap().0) && !error.contains("unknown"),
+            "{error}"
+        );
     }
 }

@@ -41,6 +41,7 @@ MANIFESTS = [
     ('examples/ts-big-room/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('examples/ts-page-views/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('examples/ts-jobs/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
+    ('examples/ts-scheduled-job/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('examples/ts-workflows/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('examples/ts-db/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('examples/ts-pg/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),

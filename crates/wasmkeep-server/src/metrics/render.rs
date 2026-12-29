@@ -701,13 +701,13 @@ pub(super) fn render_page(
     counter(
         &mut out,
         "wasmkeep_lease_reads_behind_total",
-        "Node lease reads, made to judge an ownership record, older than a body this process read before: read again.",
+        "Node lease reads behind the newest known state, including live bodies read across a known fence: read again.",
         m.lease_reads_behind.load(Ordering::Relaxed),
     );
     counter(
         &mut out,
         "wasmkeep_lease_reads_stale_total",
-        "Ownership judgements refused because every node lease read was older than a body read before.",
+        "Ownership judgements refused because every node lease read was behind the newest known state.",
         m.lease_reads_stale.load(Ordering::Relaxed),
     );
     counter(
@@ -1725,6 +1725,101 @@ fn render_usage(out: &mut String, m: &Metrics, runs: &[AppRun]) {
         );
     }
     let seconds = |v: &AtomicU64| Duration::from_nanos(v.load(Ordering::Relaxed)).as_secs_f64();
+    for (name, help, read) in [
+        (
+            "wasmkeep_app_requests_per_second",
+            "Request tokens earned per second on this node.",
+            (|u: &usage::Usage| u.requests_per_second.load(Ordering::Relaxed) as f64)
+                as fn(&usage::Usage) -> f64,
+        ),
+        (
+            "wasmkeep_app_request_burst",
+            "Maximum request tokens on this node.",
+            |u: &usage::Usage| u.request_burst.load(Ordering::Relaxed) as f64,
+        ),
+        (
+            "wasmkeep_app_sql_cpu_budget_seconds",
+            "SQLite CPU budget per actor event.",
+            |u: &usage::Usage| {
+                Duration::from_millis(u.sql_cpu_ms.load(Ordering::Relaxed)).as_secs_f64()
+            },
+        ),
+        (
+            "wasmkeep_app_actor_cpu_budget_seconds",
+            "Guest CPU budget per actor event.",
+            |u: &usage::Usage| {
+                Duration::from_millis(u.actor_cpu_ms.load(Ordering::Relaxed)).as_secs_f64()
+            },
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+        for (labels, u) in &apps {
+            let value = read(u);
+            if value > 0.0 {
+                let _ = writeln!(out, "{name}{{{labels}}} {value}");
+            }
+        }
+    }
+    let queues: Vec<_> = apps
+        .iter()
+        .filter_map(|(labels, u)| {
+            let queue = u
+                .sql_queue
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()?;
+            Some((labels, queue))
+        })
+        .collect();
+    for (name, kind, help, read) in [
+        (
+            "wasmkeep_app_sql_slots",
+            "gauge",
+            "Maximum guest SQLite calls at once.",
+            (|q: &crate::sql_queue::SqlQueue| q.limit as f64)
+                as fn(&crate::sql_queue::SqlQueue) -> f64,
+        ),
+        (
+            "wasmkeep_app_sql_slots_in_use",
+            "gauge",
+            "Slots held for guest SQLite calls.",
+            |q| q.limit.saturating_sub(q.slots.available_permits()) as f64,
+        ),
+        (
+            "wasmkeep_app_sql_waits_total",
+            "counter",
+            "Guest SQLite calls that had to wait for a slot.",
+            |q| q.waits.load(Ordering::Relaxed) as f64,
+        ),
+        (
+            "wasmkeep_app_sql_wait_seconds_total",
+            "counter",
+            "Time spent waiting for SQLite slots, including cancelled waits.",
+            |q| Duration::from_nanos(q.wait_ns.load(Ordering::Relaxed)).as_secs_f64(),
+        ),
+        (
+            "wasmkeep_app_sql_wait_timeouts_total",
+            "counter",
+            "SQLite slot waits cut at the event deadline.",
+            |q| q.timeouts.load(Ordering::Relaxed) as f64,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for (labels, queue) in &queues {
+            let _ = writeln!(out, "{name}{{{labels}}} {}", read(queue));
+        }
+    }
+    let name = "wasmkeep_app_limit_refusals_total";
+    head(out, name, "Attempts refused by the operator's app limits.");
+    for (labels, u) in &apps {
+        if u.requests_per_second.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(
+                out,
+                "{name}{{{labels},reason=\"request_rate\"}} {}",
+                u.rate_refusals.load(Ordering::Relaxed)
+            );
+        }
+    }
     let name = "wasmkeep_app_guest_seconds_total";
     head(
         out,

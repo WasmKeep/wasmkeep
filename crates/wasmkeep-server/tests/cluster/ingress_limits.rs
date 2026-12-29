@@ -581,6 +581,7 @@ async fn fix3_rejection_never_creates_an_owner_record() {
         Arc::new(InMemory::new()),
         writes.clone(),
         Arc::new(AtomicBool::new(false)),
+        None,
     ));
     deploy(&store, policy("/*", "header")).await;
     let data = tempfile::tempdir().unwrap();
@@ -631,12 +632,28 @@ async fn fix3_rejection_never_creates_an_owner_record() {
         "rejected request wrote ownership"
     );
 }
+pub(super) fn watch_owner_read(miss: Arc<AtomicBool>) -> Arc<dyn ObjectStore> {
+    Arc::new(CountOwnerWrites(
+        Arc::new(InMemory::new()),
+        Arc::default(),
+        miss,
+        None,
+    ))
+}
+
 #[derive(Debug)]
 struct CountOwnerWrites(
     Arc<dyn ObjectStore>,
     Arc<std::sync::atomic::AtomicUsize>,
     Arc<AtomicBool>,
+    Option<Arc<PausedRead>>,
 );
+
+#[derive(Debug, Default)]
+struct PausedRead {
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
 impl std::fmt::Display for CountOwnerWrites {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "manifest-outage")
@@ -667,7 +684,13 @@ impl ObjectStore for CountOwnerWrites {
         p: &object_store::path::Path,
         o: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if p.as_ref().ends_with("/owners/t/race") && self.2.swap(false, Ordering::AcqRel) {
+        if (p.as_ref().ends_with("/owners/t/race") || p.as_ref().ends_with("/owners/counter/race"))
+            && self.2.swap(false, Ordering::AcqRel)
+        {
+            if let Some(wait) = &self.3 {
+                wait.started.notify_one();
+                wait.resume.notified().await;
+            }
             return Err(object_store::Error::NotFound {
                 path: p.to_string(),
                 source: "owner became visible after routing".into(),
@@ -714,6 +737,7 @@ async fn fix3_charged_before_owner_race_is_not_charged_twice() {
         store.clone(),
         Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         miss.clone(),
+        None,
     ));
     let da = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
@@ -742,4 +766,121 @@ async fn fix3_charged_before_owner_race_is_not_charged_twice() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(!miss.load(Ordering::Acquire));
     assert_eq!(send(b.addr, "GET", "/self", header).await.status, 429);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_limit_charges_a_forward_once_while_the_actor_moves() {
+    if !over_tls() {
+        return;
+    }
+    use super::front_deploys::configured_node;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store, policy("/*", "header")).await;
+    let pause = Arc::new(PausedRead::default());
+    let racing: Arc<dyn ObjectStore> = Arc::new(CountOwnerWrites(
+        store.clone(),
+        Arc::default(),
+        Arc::new(AtomicBool::new(true)),
+        Some(pause.clone()),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let a = configured_node("a", &dir.path().join("a"), &store, None, None).await;
+    let b = configured_node("b", &dir.path().join("b"), &racing, None, Some(1)).await;
+    let c = configured_node("c", &dir.path().join("c"), &store, None, Some(1)).await;
+    settle().await;
+    let path = "/actor/t/race/durable";
+    let header = "x-client-id: racing\r\n";
+    assert_eq!(send(a.addr, "GET", path, header).await.status, 200);
+    let forward = tokio::spawn(send(b.addr, "GET", path, header));
+    tokio::time::timeout(Duration::from_secs(5), pause.started.notified())
+        .await
+        .unwrap();
+    let second = send(b.addr, "GET", "/self", "x-client-id: fresh\r\n").await;
+    let beat = async || {
+        store
+            .get(&"nodes/b".into())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    };
+    let before = beat().await;
+    let root = StateRoot::new("", "default", "shop");
+    let key = wasmkeep_cluster::control::checked_move_key(&root, "t", "race", "c").unwrap();
+    let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), "");
+    wasmkeep_cluster::control::write_move(&keys, &key)
+        .await
+        .unwrap();
+    announce_intent(&store).await;
+    let owner = root.bucket_key(Family::Owners, "t/race").into();
+    eventually("c owns race while b waits for the lookup", async || {
+        let bytes = store.get(&owner).await.unwrap().bytes().await.unwrap();
+        wasmkeep_cluster::node_lease::OwnerRecord::decode(&bytes)
+            .and_then(|r| r.holder)
+            .is_some_and(|(node, _)| node == "c")
+    })
+    .await;
+    eventually("the lookup leaves b free to send heartbeats", async || {
+        beat().await != before
+    })
+    .await;
+    // Give b one token. The forward must not spend it again.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // C has no credit and this client already spent its token there.
+    assert_eq!(send(c.addr, "GET", "/self", header).await.status, 200);
+    pause.resume.notify_one();
+    let r = forward.await.unwrap();
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("c")),
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        (second.status, second.retry_after.as_deref()),
+        (429, Some("1"))
+    );
+    let r = send(b.addr, "GET", "/self", header).await;
+    assert_eq!(
+        r.retry_after.as_deref(),
+        Some("3600"),
+        "client token spent on b"
+    );
+    let r = send(b.addr, "GET", "/self", "x-client-id: fresh\r\n").await;
+    assert_eq!((r.status, r.retry_after.as_deref()), (429, Some("1")));
+}
+
+#[tokio::test]
+async fn operator_limit_covers_links_upgrades_and_front_before_body_or_client_rules() {
+    if !over_tls() {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store, policy("/*", "header")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let node =
+        super::front_deploys::configured_node("entry", dir.path(), &store, None, Some(2)).await;
+    let addr = node.addr;
+    eventually("ready", async || node.service.not_ready().is_none()).await;
+    for path in ["/_wasmkeep/health", "/_wasmkeep/ready"] {
+        assert_eq!(send(addr, "GET", path, "").await.status, 200);
+    }
+    let link = "/_wasmkeep/blobs/v1/invalid";
+    assert_eq!(send(addr, "GET", link, "").await.status, 400);
+    assert_eq!(send(addr, "GET", "/self", "").await.status, 400);
+    for path in [link, "/self", "/actor/t/new/durable"] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+        );
+        let r = tokio::time::timeout(Duration::from_secs(2), exchange(addr, &req))
+            .await
+            .unwrap();
+        assert_eq!((r.status, r.retry_after.as_deref()), (429, Some("1")));
+    }
+    assert_eq!(upgrade_status(addr, "/actor/t/socket").await, 429);
+    assert_eq!(
+        wasmkeep_server::metrics::usage_snapshot("default", "shop")[0],
+        6
+    );
 }

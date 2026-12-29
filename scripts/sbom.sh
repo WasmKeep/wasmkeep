@@ -19,7 +19,7 @@ target=${1:-$(rustc -vV | sed -n 's/^host: //p')}
 out=target/sbom/wasmkeep-$target.cdx.json
 # cargo-cyclonedx writes one <bin>_bin.cdx.json next to every binary crate's
 # manifest in the workspace; keep the wasmkeep one, remove the others.
-cleanup() { rm -f crates/*/*_bin.cdx.json sim/*_bin.cdx.json bench/*/*_bin.cdx.json; }
+cleanup() { rm -f crates/*/*_bin.cdx.json sim/*_bin.cdx.json bench/*/*_bin.cdx.json crates/wasmkeep-server/components/scheduler/*_cdylib.cdx.json; }
 trap cleanup EXIT
 cleanup
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) cargo cyclonedx --quiet \
@@ -30,5 +30,12 @@ mv crates/wasmkeep-cli/wasmkeep_bin.cdx.json "$out"
 # The vendored SQLite is at a path of ours: say which release it is, and that
 # it is patched.
 python3 -I scripts/vendored.py sbom "$out"
+python3 -I scripts/build-scheduler.py inputs
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) cargo cyclonedx --quiet \
+  --manifest-path crates/wasmkeep-server/components/scheduler/Cargo.toml --describe binaries \
+  --format json --spec-version 1.5 --target wasm32-wasip2
+python3 -I scripts/scheduler-sbom.py "$out" \
+  crates/wasmkeep-server/components/scheduler/wasmkeep_scheduler_cdylib.cdx.json \
+  crates/wasmkeep-server/components/scheduler/artifact.json
 count=$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["components"]))' "$out")
 echo "$out: $count components"

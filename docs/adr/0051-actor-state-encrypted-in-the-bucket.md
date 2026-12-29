@@ -1283,7 +1283,8 @@ it seals a run again.
   as sealed refuses it after 30 s of denied reads, and at once at a lease epoch.
   A bucket that does not answer refuses only what is being acquired.
 
-- **Files.** `state seal` refuses an app whose deployed version uses files
+- **Files** stay in the clear, but in an app that is encrypted from its first deploy on
+  ([ADR 0063](0063-files-encrypted-in-the-bucket.md)). `state seal` refuses an app whose deployed version uses files
   unless it is given `--files-stay-plain`, and says what that means.
 - **How far it is** is in the heartbeats: whether a node waits to begin with old history,
   is at it, or looked at the whole of it and found nothing (`pass=waits`, `runs`, `clean`),
@@ -1348,8 +1349,18 @@ requests that build the parts they concern:
    as corrupt. Two commands raise it:
    - `rotate-key --finish`, once nothing is sealed under a lower one;
    - `deploy --recreate` of a sealed app, which draws a new number first. No
-     live history is left, so nothing is lost, and no object of the deleted
-     app opens in the new one.
+     live history is left, so nothing is lost, and no sealed object of the deleted
+     app opens in the new one. It takes the secrets key (`--secrets-key`), and refuses
+     without it before it changes anything. The number and the oldest one move in one
+     write, before the tombstone goes. A node that had the deleted app stopped it, or was
+     fenced, before its data went, and one that starts the new app reads the line first, so
+     none writes under the older number. Stopped in between, the app is still deleted, and the next run goes on with
+     that data key: one is drawn for each delete, so of two commands at once the slower
+     one does not refuse what the new app wrote. A line that says `unused` while the app's
+     floor says that it was sealed is not believed. Where the deleted app was not `sealed-only`, an object in the clear
+     of its history still opens, until `state seal --finish` in the new one.
+     **Built in 0.26:** 0.22 to 0.25 did not do it
+     ([what to do then](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again)).
 
    A restore into another prefix draws a new number and does **not** raise
    it, since the copy's history keeps its bytes. The copy's new objects do
@@ -1642,7 +1653,11 @@ the floor.
   command reads `current` right before it takes the mark off, and again after, whatever came
   of its write, and puts the mark back unless that says `unused`. If it cannot, or if its write
   failed and may still land, its error says that the mark may be off, and `state status` names an encrypted app without one; `state seal`
-  again puts it back.
+  again puts it back. Each attempt to restore the mark has its own five-second limit,
+  even when the bucket client's timeout is disabled. A timeout does not prove the write
+  failed: the command retries with a fresh read and conditional write. It starts retries
+  within 30 seconds of beginning to remove the mark, but always tries restoration once
+  even if the preceding requests took longer. This is not a deadline for the whole command.
 - **What is left:** both at once, and one of them killed between its two steps, or its write on
   its way for longer than it waits. And while the mark is off for a moment, a node that begins
   just then and may not read `current` never saw the mark: it serves the app in the clear until

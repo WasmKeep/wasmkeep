@@ -9,8 +9,9 @@ pub const MAX_IDENT_LEN: usize = 64;
 
 /// Where an actor lives: `tenant/class/name`.
 ///
-/// `tenant` and `class` are identifiers (`[a-z0-9-]`, starting with a
-/// letter). `name` is chosen by tenants at runtime (room ids, user ids), so
+/// `tenant` and app classes are identifiers (`[a-z0-9-]`, starting with a
+/// letter). The platform also stores actors of class `_jobs`.
+/// `name` is chosen by tenants at runtime (room ids, user ids), so
 /// it accepts any UTF-8 except `/`, control characters, and the path
 /// segments `.` and `..`, up to 256 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,13 +35,22 @@ impl ActorAddress {
     ) -> Result<Self, AddressError> {
         let (tenant, class, name) = (tenant.into(), class.into(), name.into());
         validate_ident(&tenant, "tenant must match [a-z][a-z0-9-]{0,63}")?;
-        validate_ident(&class, "class must match [a-z][a-z0-9-]{0,63}")?;
+        if class != "_jobs" {
+            validate_ident(&class, "class must match [a-z][a-z0-9-]{0,63}")?;
+        }
         validate_name(&name)?;
         Ok(Self {
             tenant,
             class,
             name,
         })
+    }
+
+    /// An address an app can declare. Platform actors have storage and
+    /// alarms too, but never come from an app component.
+    pub fn application(tenant: &str, class: &str, name: &str) -> Result<Self, AddressError> {
+        validate_ident(class, "class must match [a-z][a-z0-9-]{0,63}")?;
+        Self::new(tenant, class, name)
     }
 
     /// The tenant.
@@ -101,6 +111,24 @@ fn validate_name(s: &str) -> Result<(), AddressError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduler_is_outside_the_class_grammar() {
+        assert_eq!(
+            ActorAddress::new("t", "_jobs", "nightly")
+                .unwrap()
+                .to_string(),
+            "t/_jobs/nightly"
+        );
+        for class in ["_jobs", "_front", "_command", "_other"] {
+            assert!(!is_identifier(class));
+            assert!(ActorAddress::application("t", class, "n").is_err());
+            assert!(ActorAddress::new(class, "c", "n").is_err());
+            if class != "_jobs" {
+                assert!(ActorAddress::new("t", class, "n").is_err());
+            }
+        }
+    }
 
     #[test]
     fn builds_and_displays() {

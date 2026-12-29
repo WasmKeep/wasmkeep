@@ -210,8 +210,20 @@ async fn bucket_listing_pages_are_scoped_to_app_and_class() {
         .await
         .unwrap()
     };
+    state
+        .store
+        .put(
+            &Key::from("state/t/a/actors/_jobs/nightly/wal/1-1-0.ltx"),
+            Bytes::new().into(),
+        )
+        .await
+        .unwrap();
     let classes = call(json!({"op":"classes"})).await;
-    assert_eq!(classes["items"], json!(["room"]));
+    assert_eq!(classes["items"], json!(["_jobs", "room"]));
+    assert_eq!(
+        call(json!({"op":"actors","class":"_jobs"})).await["items"],
+        json!(["nightly"])
+    );
     let first = call(json!({"op":"actors","class":"room"})).await;
     let second = call(json!({"op":"actors","class":"room","after":first["next"]})).await;
     let third = call(json!({"op":"actors","class":"room","after":second["next"]})).await;
@@ -246,16 +258,18 @@ async fn sql_and_history_use_verified_bucket_replay() {
             generation: 1,
             txid: 1,
         });
-    store
-        .put(
-            &Key::from(format!(
-                "{}/{snapshot_key}",
-                root.bucket_key(Family::History, "room/a%25%20b")
-            )),
-            snapshot.into(),
-        )
-        .await
-        .unwrap();
+    for address in ["room/a%25%20b", "_jobs/nightly"] {
+        store
+            .put(
+                &Key::from(format!(
+                    "{}/{snapshot_key}",
+                    root.bucket_key(Family::History, address)
+                )),
+                snapshot.clone().into(),
+            )
+            .await
+            .unwrap();
+    }
     let state = State {
         store,
         prefix: "prefix".into(),
@@ -276,6 +290,15 @@ async fn sql_and_history_use_verified_bucket_replay() {
         )
         .await
     };
+    let job = call(json!({"op":"history","class":"_jobs","actor":"nightly"}))
+        .await
+        .unwrap();
+    assert_eq!(job["head"]["txid"], 1);
+    let rows =
+        call(json!({"op":"sql","class":"_jobs","actor":"nightly","sql":"SELECT n FROM items"}))
+            .await
+            .unwrap();
+    assert_eq!(rows["rows"], json!([["42"]]));
     let actors = call(json!({"op":"actors","class":"room"})).await.unwrap();
     assert_eq!(actors["items"], json!(["a%25%20b"]));
     let history = call(json!({"op":"history","class":"room","actor":"a%25%20b"}))

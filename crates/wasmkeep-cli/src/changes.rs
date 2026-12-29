@@ -99,6 +99,9 @@ pub enum Operation {
     AppDeleteResume,
     AppFormatEnable,
     MapRepair(usize),
+    JobPause(String, u64),
+    JobResume(String, u64),
+    JobRun(String, u64),
     BackupRestore,
     BackupRestoreResume,
     BackupRestoreAbort,
@@ -130,6 +133,9 @@ impl Operation {
             Self::AppDeleteResume => "app-delete-resume",
             Self::AppFormatEnable => "app-format-enable",
             Self::MapRepair(..) => "map-repair",
+            Self::JobPause(..) => "job-pause",
+            Self::JobResume(..) => "job-resume",
+            Self::JobRun(..) => "job-run",
             Self::BackupRestore => "backup-restore",
             Self::BackupRestoreResume => "backup-restore-resume",
             Self::BackupRestoreAbort => "backup-restore-abort",
@@ -185,6 +191,12 @@ impl Operation {
                 out.push_str(&format!("actors {count}\n"));
             }
             Self::StateWasRestored(count) => out.push_str(&format!("actors {count}\n")),
+            Self::JobPause(name, seq) | Self::JobResume(name, seq) | Self::JobRun(name, seq) => {
+                out.push_str(&format!(
+                    "class _jobs\nactor {}\nsequence_from {seq}\nsequence_to {seq}\n",
+                    segment(name)
+                ));
+            }
             Self::MapRepair(count) => out.push_str(&format!("maps {count}\n")),
             Self::AssetsCollect(seconds) => out.push_str(&format!("retention_seconds {seconds}\n")),
             Self::Set(count) | Self::Unset(count) | Self::Reset(count) => {
@@ -308,6 +320,7 @@ fn target_lines(target: Target<'_>) -> String {
 struct Progress {
     recreated: bool,
     requested: bool,
+    unknown: bool,
     target: String,
     step: Option<Step>,
 }
@@ -486,6 +499,16 @@ impl Change {
         }
     }
 
+    /// A remote request may be accepted even if its publication or answer fails.
+    pub fn outcome_unknown(&self) {
+        self.progress().unknown = true;
+    }
+
+    /// A response matching the requested operation's identities was received.
+    pub fn outcome_confirmed(&self) {
+        self.progress().unknown = false;
+    }
+
     pub fn requested(&self) {
         self.progress().requested = true;
     }
@@ -557,6 +580,7 @@ impl Change {
             let progress = self.progress();
             let time = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
             let (outcome, step) = match (result, progress.step) {
+                _ if progress.unknown => ("unknown", None),
                 _ if progress.requested => ("requested", None),
                 (Ok(_), _)
                     if matches!(
@@ -682,5 +706,79 @@ impl Recorder for Change {
         let mut progress = self.progress();
         progress.recreated |= matches!(step, Step::Recreated);
         progress.step = Some(step);
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[tokio::test]
+    async fn job_history_keeps_selected_identity_and_distinguishes_unknown_from_requested() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        for (operation, published, confirmed, requested, expected) in [
+            (
+                Operation::JobPause("nightly".into(), 7),
+                false,
+                false,
+                false,
+                "failed",
+            ),
+            (
+                Operation::JobResume("nightly".into(), 7),
+                true,
+                false,
+                false,
+                "unknown",
+            ),
+            (
+                Operation::JobRun("nightly".into(), 7),
+                true,
+                true,
+                true,
+                "requested",
+            ),
+            (
+                Operation::JobPause("nightly".into(), 7),
+                true,
+                true,
+                false,
+                "ok",
+            ),
+            // Existing commands retain their prior outcome behavior.
+            (Operation::MapRepair(1), false, false, false, "failed"),
+        ] {
+            let is_job = !matches!(operation, Operation::MapRepair(_));
+            let change = Change::new(&bucket, "", Some(("acme", "shop")), operation, Some("test"));
+            change.begin().await.unwrap();
+            let intent = change.intent.get().unwrap().as_ref().unwrap();
+            let body = bucket.get(intent).await.unwrap().bytes().await.unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            if is_job {
+                assert!(
+                    body.contains("class _jobs\nactor nightly\nsequence_from 7\nsequence_to 7\n")
+                );
+            }
+            if published {
+                change.outcome_unknown();
+            }
+            if confirmed {
+                change.outcome_confirmed();
+            }
+            if requested {
+                change.requested();
+            }
+            let result = if confirmed {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("answer lost"))
+            };
+            change.finish(&result).await;
+            let end = Path::from(format!("{intent}.end"));
+            let body = bucket.get(&end).await.unwrap().bytes().await.unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains(&format!("outcome {expected}\n")), "{body}");
+        }
     }
 }

@@ -22,12 +22,13 @@
 #
 # Each step looks at what is already done first, so running it again after
 # a stop goes on from there. It stops at the first thing that is not as
-# expected, with the error. It never builds, publishes to a registry,
-# merges, approves a deployment, cancels a run, or moves, deletes or pushes
+# expected, with the error. Prepare rebuilds the embedded scheduler; it never
+# publishes to a registry, merges, approves a deployment, cancels a run,
+# or moves, deletes or pushes
 # again an existing tag; the commit and the tags are signed by git's own
 # configuration, which this script never overrides.
 #
-# Needs: git, gh (logged in), python3 3.11+, cargo (prepare), jq, curl,
+# Needs: git, gh (logged in), python3 3.11+, cargo and pinned wasm-tools (prepare), jq, curl,
 # cosign 3 (tag and verify), sha256sum, npm (verify).
 set -euo pipefail
 
@@ -140,10 +141,18 @@ prepare() {
     done
     python3 -I scripts/release_bump.py check-locks "$old" "$version" "${locks[@]}" \
       || die "a lockfile changed beyond the WasmKeep versions (above): nothing committed; to start again: git restore . && git clean -fdq docs/changelog && git switch - && git branch -D $branch"
+    # Version and lockfile changes are inputs to the checked-in component.
+    # Older maintained branches may predate scheduler packaging.
+    if [ -e scripts/build-scheduler.py ]; then
+      python3 -I scripts/build-scheduler.py refresh \
+        || die "scheduler refresh failed: install the pinned tools (crates/wasmkeep-server/components/scheduler/README.md), then finish preparing this branch; nothing committed"
+      python3 -I scripts/build-scheduler.py inputs \
+        || die "scheduler provenance failed after the bump; nothing committed"
+    fi
     python3 -I scripts/check-versions.py || die "scripts/check-versions.py failed after the bump"
     [ -n "$(scripts/release-notes.sh "$version")" ] || die "docs/changelog/$version.md has no text"
     git add -A
-    git commit --quiet -m "$title" -m "The version, every lockfile's WasmKeep packages, the SDK manifests, the release-pinned links in the docs, and the changelog: the unreleased notes become docs/changelog/$version.md, with their entry in CHANGELOG.md."
+    git commit --quiet -m "$title" -m "The version, every lockfile's WasmKeep packages, the embedded scheduler artifact and provenance when present, the SDK manifests, the release-pinned links in the docs, and the changelog: the unreleased notes become docs/changelog/$version.md, with their entry in CHANGELOG.md."
     [ "$(git log -1 --format=%G?)" = G ] || die "the commit is not signed with a good signature (git log --format=%G? says $(git log -1 --format=%G?)): check git's signing configuration"
     git push --quiet -u origin "$branch"
   fi

@@ -21,6 +21,9 @@ caller|x-wasmkeep-caller: default/_front/main|front
 caller|x-wasmkeep-caller: acme/_front/main|front
 caller|X-WasmKeep-Caller: default/_front/main|front
 caller|x-wasmkeep-caller: default/room/lobby|actor default room 6c6f626279
+caller|x-wasmkeep-caller: acme/_jobs/digest|actor acme _jobs 646967657374
+caller|x-wasmkeep-caller: acme/_command/main|outside
+caller|x-wasmkeep-caller: acme/_jobsx/digest|outside
 # A name is percent-encoded, and every byte counts.
 caller|x-wasmkeep-caller: acme/kv/a%2Fb%20c|actor acme kv 612f622063
 caller|x-wasmkeep-caller: acme/kv/%C3%A9|actor acme kv c3a9

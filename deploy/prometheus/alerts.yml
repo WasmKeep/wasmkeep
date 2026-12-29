@@ -269,6 +269,21 @@ groups:
             served, and the node does not take it. The one before is served to
             its end. The node's log says why.
 
+      - alert: WasmKeepClockOff
+        expr: abs(wasmkeep_clock_offset_milliseconds{to="nodes"}) > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The clock of {{ $labels.instance }} is {{ $value }} ms off from the other nodes'"
+          description: >-
+            The nodes' leases allow for one second. From seven seconds apart
+            on, a node that loses the bucket can act for an actor that another
+            one has taken. Look at the time service of this machine
+            (timedatectl, chronyc tracking) and have it set the clock. If two
+            nodes name each other, either clock may be the wrong one: compare
+            both with a third.
+
       - alert: WasmKeepLeaseLost
         expr: >-
           wasmkeep_not_ready{reason=~"bucket unreachable [(]node lease not renewed[)]|this node holds no lease"} == 1
@@ -330,6 +345,25 @@ groups:
             All connections in this node's share have been busy for five
             minutes. Calls to the database may wait or time out.
             Check for long transactions and blocked queries on this binding.
+
+      # The textfile remains readable when the timer stops. Also catch a
+      # previously scraped file or exporter that has disappeared.
+      - alert: WasmKeepBackupStale
+        expr: >-
+          time() - wasmkeep_backup_last_verified_timestamp_seconds
+            > wasmkeep_backup_alert_after_seconds
+          or wasmkeep_backup_last_verified_timestamp_seconds == 0
+          or wasmkeep_backup_last_verified_timestamp_seconds > time()
+          or (present_over_time(wasmkeep_backup_last_verified_timestamp_seconds[7d])
+              unless wasmkeep_backup_last_verified_timestamp_seconds)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Check backups for {{ $labels.tenant }}/{{ $labels.app }} on {{ $labels.instance }}"
+          description: >-
+            The last verified backup is overdue or its time is missing or invalid.
+            Check the timer journal, clock and node_exporter textfile.
 
       - alert: WasmKeepNodeDown
         expr: up{job="wasmkeep"} == 0

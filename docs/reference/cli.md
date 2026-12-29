@@ -317,6 +317,9 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 | `--expire-after-idle <CLASS=DURATION>` |  | How long a class's actors may stay idle before they are deleted, as CLASS=DURATION (`7d`, `36h`, `90m`; at least 1h) (ADR 0028): in a cluster, an actor with no event for that long, no pending alarm and no open WebSocket is deleted. |
 | `--writes <CLASS=MODE>` |  | How a class's plain writes reach the bucket, as CLASS=MODE: `strict` (each event's writes before the next event, the default), `batched` (several events to a segment, ADR 0034) or `peer-held` (a write is acknowledged once another node ... |
 | `--recreate` |  | Deploy to an app deleted with `wasmkeep app delete`: its tombstone is removed first, only if nothing else of it is left in the bucket |
+| `--secrets-key <FILE>` |  | The secrets key file of an app that is encrypted: with --encrypt, and with --recreate for one that was. |
+| `--encrypt` |  | Encrypt the app in the bucket from its first deploy on: what its actors store and its files (`wasmkeep:actor/blobs`), for good. |
+| `--key-is-backed-up <COPY>` |  | With --encrypt, a copy of the secrets key file, brought back from where it is kept, away from the nodes and from the bucket. |
 | `--replace-lost-version` |  | Deploy over a current version whose manifest, or a configuration, is gone from the bucket, which refuses every other deploy and rollback. |
 | `--without <NAMES>` |  | With --replace-lost-version, what was in the app and is left out on purpose, as NAME,NAME: classes, or classes whose configuration is lost (`_front` for the front) |
 | `--version-retention-secs <SECS>` | `3600` | Seconds an old version stays in the bucket before this command may delete it (ADR 0012). |
@@ -806,6 +809,7 @@ Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-ke
 | `--oldest <NUMBER>` |  | The oldest data key number the app accepts. |
 | `--give-up-older-objects` |  | Give up, for good, the objects of the history that are encrypted under a lower number than `--oldest`: they can never be read again |
 | `--sealed-only` |  | Say that the lost object said `sealed-only`: plain history is refused. |
+| `--files-oldest <NUMBER>` |  | Say that the lost object said that the app's files are encrypted, and the oldest data key number that one may be under: 0, or for an app that was created again with `deploy --recreate` the number that was drawn then. |
 
 #### `wasmkeep state try-copy`
 

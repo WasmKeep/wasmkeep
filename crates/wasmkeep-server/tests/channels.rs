@@ -1370,3 +1370,50 @@ async fn a_deploy_landing_while_the_front_accepts_tells_the_socket_going() {
     let mut fresh = channel_socket(&node).await;
     assert!(!says_going(&mut fresh, Duration::from_secs(1)).await);
 }
+
+#[tokio::test]
+async fn operator_limit_counts_the_handshake_and_each_sub_but_no_data() {
+    let node = start(quick(), |config| {
+        config.app_limits.set_request_rate(1, 3).unwrap()
+    })
+    .await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    ctl(&mut ws, json!({"t":"sub","c":1,"p":"/sub/r1"})).await;
+    until(&mut ws, "open", 1, &mut seen).await;
+    data(&mut ws, 1, "hello").await;
+    loop {
+        match next(&mut ws).await {
+            Frame::Data(1, _, bytes) => {
+                assert_eq!(bytes, b"hello");
+                break;
+            }
+            Frame::Control(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    ctl(&mut ws, json!({"t":"sub","c":2,"p":"/sub/r2"})).await;
+    until(&mut ws, "open", 2, &mut seen).await;
+    ctl(&mut ws, json!({"t":"sub","c":3,"p":"/sub/r3"})).await;
+    let r = loop {
+        let f = next(&mut ws).await;
+        if f.control()["c"] == 3 {
+            break f.control().clone();
+        }
+    };
+    assert_eq!(r["t"], "refused", "{r}");
+    assert_eq!(r["s"], 429);
+    assert_eq!(r["a"], 1);
+    assert_eq!(
+        wasmkeep_server::metrics::usage_snapshot("default", "default")[0],
+        4
+    );
+    let page = wasmkeep_server::metrics::render(node.service.gauges());
+    for line in [
+        "wasmkeep_app_requests_per_second{tenant=\"default\",app=\"default\"} 1",
+        "wasmkeep_app_request_burst{tenant=\"default\",app=\"default\"} 3",
+        "wasmkeep_app_limit_refusals_total{tenant=\"default\",app=\"default\",reason=\"request_rate\"} 1",
+    ] {
+        assert!(page.lines().any(|l| l == line), "{line}");
+    }
+}

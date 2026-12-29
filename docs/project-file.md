@@ -60,6 +60,7 @@ of the wrong type, is an error naming the file, line, column and key.
 | --- | --- | --- |
 | `tenant` | required | `[a-z][a-z0-9-]{0,63}` |
 | `name` | required | `[a-z][a-z0-9-]{0,63}` |
+| `encrypt` | `false` | `true`: the app is encrypted in the bucket from its first deploy on, state and files, as `deploy --encrypt`. The first deploy then needs `--secrets-key` and `--key-is-backed-up`; the key is never in this file. For good: taking the line out changes nothing. Refused for an app that is there already and is not ([a new app, with its files](deploy/encrypting-an-app.md#a-new-app-with-its-files)) |
 
 ### `[front]` and `[classes.<name>]`
 
@@ -81,6 +82,72 @@ least one class.
 | `spread` | classes only | `true`: an actor of this class that a call or an alarm wakes goes to the node chosen for its own name among the live nodes, as the class named `edge` does beside `room` and `pusher` without it. `false` turns that default off. Not `true` on a class that is kept apart from another: a class takes one of the two rules |
 | `build` | optional | a command for the system shell (`sh -c`, `cmd.exe` on Windows), run in the file's directory before `component` is read |
 | `watch` | optional | files or directories of sources; `wasmkeep dev` runs `build` again when one changes (name sources, not what the build writes) |
+
+### `[jobs.<name>]`
+
+A project deploy previews the next run times before building, then publishes
+the jobs with their exact timezone rules. Scheduled jobs require a versioned
+app with an upgrade floor of at least 0.26 and job support on every live node.
+`wasmkeep dev` builds and serves the app but does not run its schedules.
+A rollback still reads only `[app]`. See [scheduled jobs](scheduled-jobs.md)
+for target handlers, delivery rules and operator commands.
+
+For example, to schedule a weekday digest for an existing class named
+`worker`, add this table.
+
+```toml
+[jobs.digest]
+cron = "15 8 * * MON-FRI"
+timezone = "Europe/Paris"
+actor = "worker/digest"
+path = "/"
+attempts = 12
+timeout_seconds = 25
+```
+
+Declare up to 256 jobs. Use the same naming rules as for a class.
+Set `actor` to `CLASS/NAME`.
+The class must have `internal` access. A front cannot be a target.
+The plan takes no user body. The scheduler sends a POST with the
+job name, planned time, attempt, run id and manual flag as JSON.
+The path can include a query.
+Start it with exactly one `/`. Use up to 1,024 bytes of printable
+ASCII without spaces or `#`.
+
+Both numbers are optional. Set `attempts` to 1 through 100, including
+the first attempt. It defaults to 12. Set `timeout_seconds` to 1
+through 25 for each attempt. It defaults to 25.
+
+Give `cron` five fields in local time. The preview trims spaces and
+tabs and puts one space between fields. The result must fit in 256
+bytes of printable ASCII. The fields are minute (0 to 59), hour
+(0 to 23), day of month (1 to 31), month (1 to 12) and weekday (0 to 7).
+Sunday is 0 or 7. You can also use `JAN` to `DEC` and `SUN` to `SAT`.
+Use `*` for all values, commas for lists, a dash for a range and
+`/` for a step. For example, `0,30 8-16/2 * * MON-FRI` selects the hour
+and half hour every two hours from 08:00 through 16:30 on weekdays.
+
+A bare `*` in either day field leaves the choice to the other.
+When both specify values, either can match. This follows cron so that
+`0 9 1 * MON` includes every Monday and the first of every month.
+
+The preview skips missing times and uses the first 02:30 for `30 2 * * *`.
+Only a bare `*` in the hour field counts both occurrences of a repeated
+time, as in `*/5 * * * *` and `0 * * * *`.
+
+`timezone` is optional. It defaults to built-in `UTC`. For other
+zones use an IANA name such as `Asia/Tokyo`. At deploy, the command
+reads the named file under `/usr/share/zoneinfo`. It needs TZif version
+2, 3 or 4 with a future rule and no leap-second table. The plan shows
+the zone name, the SHA-256 digest for each named file and the
+installed data version when available. It lists the next
+three planned times in that zone and UTC, before any start delay.
+It does not check for updates.
+
+[Manifest 11](adr/0062-scheduled-jobs-in-a-version.md) stores the exact
+rules once per named zone. UTC needs no file.
+This build can read that form for backup.
+It cannot publish it or serve an app that uses it.
 
 <a id="ingress-limits"></a>
 

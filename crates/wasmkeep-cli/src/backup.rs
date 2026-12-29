@@ -127,6 +127,8 @@ type Store = Arc<dyn ObjectStore>;
 pub enum Command {
     /// Copy running apps into an archive, without stopping them.
     Create(Create),
+    /// Back up and fully verify one app on a UTC schedule.
+    Schedule(schedule::Schedule),
     /// List an archive's runs, with their ids.
     List(From),
     /// Check that a run of the archive can be restored, reading what it holds.
@@ -222,6 +224,7 @@ mod prune;
 mod reading;
 mod rekey;
 mod restore;
+mod schedule;
 mod scratch;
 use lanes::Lanes;
 use reading::{Address, Reading};
@@ -698,6 +701,39 @@ fn destination(args: &Create) -> anyhow::Result<(Store, String)> {
     )?;
     Ok((store, prefix))
 }
+struct CreateStores {
+    source: Store,
+    sp: String,
+    source_endpoint: String,
+    dest: Store,
+    dp: String,
+    dest_endpoint: String,
+    writer: Settings,
+}
+
+fn create_stores(args: &Create) -> anyhow::Result<CreateStores> {
+    let bucket = crate::parse_bucket(&args.bucket)?.0;
+    let (source, sp, source_endpoint) = configured(&args.bucket, None, None)?;
+    let writer = match &args.to_env {
+        Some(file) => Settings::read(file)?,
+        None => Settings::environment(),
+    };
+    let (dest, dp, dest_endpoint) = configured_settled(&args.to, &writer, Some(bucket), None)?;
+    disjoint(
+        (&source_endpoint, bucket, &sp),
+        (&dest_endpoint, crate::parse_bucket(&args.to)?.0, &dp),
+    )?;
+    Ok(CreateStores {
+        source,
+        sp,
+        source_endpoint,
+        dest,
+        dp,
+        dest_endpoint,
+        writer,
+    })
+}
+
 fn disjoint(source: (&str, &str, &str), dest: (&str, &str, &str)) -> anyhow::Result<()> {
     let source_prefix = Key::from(source.2);
     let dest_prefix = Key::from(dest.2);
@@ -869,22 +905,16 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                 change.finish(&result).await;
                 args.record.report(result)
             }
+            Command::Schedule(args) => schedule::run(args).await,
             Command::Create(args) => {
-                let (source, sp, se) = configured(&args.bucket, None, None)?;
-                let (dest, dp, de) = configured(
-                    &args.to,
-                    args.to_env.as_deref(),
-                    Some(crate::parse_bucket(&args.bucket)?.0),
-                )?;
-                disjoint(
-                    (&se, crate::parse_bucket(&args.bucket)?.0, &sp),
-                    (&de, crate::parse_bucket(&args.to)?.0, &dp),
-                )?;
+                let stores = create_stores(args)?;
                 let args = Create {
-                    endpoint: Some(se),
+                    endpoint: Some(stores.source_endpoint),
                     ..args.clone()
                 };
-                create(&args, &source, &sp, &dest, &dp).await.map(drop)
+                create(&args, &stores.source, &stores.sp, &stores.dest, &stores.dp)
+                    .await
+                    .map(drop)
             }
             Command::List(args) => {
                 let (store, prefix) = crate::open_bucket_unchecked(&args.from)?;
@@ -1284,6 +1314,139 @@ async fn check_boundary(
     }
     Ok(())
 }
+
+/// Verified restore fences for one scheduler actor. Host metadata can run
+/// ahead of the guest row; identity comparisons use the row's own sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerState {
+    pub required_deploy: u64,
+    row: Option<SchedulerRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchedulerRow {
+    seq: u64,
+    digest: Vec<u8>,
+}
+
+impl SchedulerState {
+    /// Check the selected version before restoring any history into it.
+    pub fn check(
+        &self,
+        name: &str,
+        manifest: &wasmkeep_server::apps::Manifest,
+        sequence: u64,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            wasmkeep_runtime::is_identifier(name),
+            "invalid scheduler name"
+        );
+        manifest
+            .check_job_sequence(sequence)
+            .map_err(anyhow::Error::msg)?;
+        check_scheduler_sequence(self.required_deploy, sequence)?;
+        if let Some(row) = self.row.as_ref().filter(|row| row.seq == sequence) {
+            let definition = match manifest.jobs.get(name) {
+                Some(job) => {
+                    let rules = if job.timezone == "UTC" {
+                        &[][..]
+                    } else {
+                        manifest
+                            .zones
+                            .get(&job.timezone)
+                            .context("scheduler zone is missing")?
+                            .as_ref()
+                    };
+                    Some((manifest.job_continuity[name], job, rules))
+                }
+                None => None,
+            };
+            let expected = wasmkeep_server::apps::jobs::definition_digest(definition);
+            ensure!(
+                row.digest == expected,
+                "Scheduler {name} differs from deploy {sequence} at the same sequence. Choose a matching backup or a newer deploy."
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Read the fence and identity from a verified scheduler database. Never
+/// inspect an application class for a table of this name.
+pub fn scheduler_state(
+    database: &std::path::Path,
+    verified: &wasmkeep_storage::readonly::Verification,
+    app: &str,
+) -> anyhow::Result<SchedulerState> {
+    use wasmkeep_storage::{SqlValue, readonly};
+    let host = readonly::backup_deploy_seq(database)?
+        .map(|s| s.parse::<u64>())
+        .transpose()
+        .context("invalid scheduler deploy sequence")?
+        .unwrap_or(0);
+    let mut state = SchedulerState {
+        required_deploy: host,
+        row: None,
+    };
+    // A deletion leaves only host tables, including its deploy fence.
+    if verified.tables.is_empty() {
+        return Ok(state);
+    }
+    let rows = readonly::query(
+        database,
+        "SELECT id,form,app,seq,encoding,digest FROM scheduler LIMIT 2",
+    )
+    .context("cannot check scheduler row")?;
+    let (seq, digest) = match rows.values.as_slice() {
+        [] => return Ok(state),
+        [row] => match row.as_slice() {
+            [
+                SqlValue::Integer(1),
+                SqlValue::Integer(1),
+                SqlValue::Text(owner),
+                SqlValue::Text(seq),
+                SqlValue::Integer(encoding),
+                SqlValue::Blob(digest),
+            ] if owner == app && *encoding == wasmkeep_server::apps::jobs::DIGEST_ENCODING => {
+                (seq, digest)
+            }
+            _ => bail!(
+                "invalid scheduler form, digest encoding or wrong app. Choose a matching backup."
+            ),
+        },
+        _ => bail!("invalid scheduler row. Choose a matching backup."),
+    };
+    let seq = seq.parse::<u64>().context("invalid scheduler sequence")?;
+    ensure!(
+        seq > 0 && matches!(digest.len(), 0 | 32),
+        "invalid scheduler identity"
+    );
+    state.required_deploy = seq.max(host);
+    state.row = Some(SchedulerRow {
+        seq,
+        digest: digest.clone(),
+    });
+    Ok(state)
+}
+
+/// Read just the required sequence of a verified scheduler database.
+pub fn scheduler_sequence(
+    database: &std::path::Path,
+    verified: &wasmkeep_storage::readonly::Verification,
+    app: &str,
+) -> anyhow::Result<u64> {
+    Ok(scheduler_state(database, verified, app)?.required_deploy)
+}
+
+/// A restore must not put the scheduler ahead of the version it will see.
+pub fn check_scheduler_sequence(required: u64, deploy: u64) -> anyhow::Result<()> {
+    ensure!(
+        required <= deploy,
+        "Scheduler sequence {required} exceeds deploy {deploy}. Choose a matching backup or a newer deploy."
+    );
+    Ok(())
+}
+
 async fn replay(
     reading: &Reading,
     dest: &Store,
@@ -1323,6 +1486,19 @@ async fn replay(
             && result.raw_checksum == number(actor, "checksum")?,
         "replay differs from recorded head/checksum"
     );
+    if let Some(app) = &reading.restoring {
+        let address = reading::Address::of(prefix)?;
+        if address.app == *app && address.class == wasmkeep_server::apps::jobs::SCHEDULER_CLASS {
+            let (_, name) = app.split_once('/').context("invalid app")?;
+            let state =
+                scheduler_state(&tmp.path().join("verified.db"), &result.verification, name)
+                    .with_context(|| format!("checking {prefix}"))?;
+            let job = wasmkeep_storage::decode_segment(address.object("").1)
+                .filter(|name| wasmkeep_runtime::is_identifier(name))
+                .context("invalid scheduler name")?;
+            reading.record_scheduler(job, state)?;
+        }
+    }
     let (alarm, indexed) =
         wasmkeep_storage::readonly::backup_alarm(&tmp.path().join("verified.db"))?;
     ensure!(
@@ -1486,10 +1662,14 @@ async fn verify_ranges(
         }
     }
     ensure!(checked == reachable.len(), "range positions omitted");
+    Ok(())
+}
+
+fn show_ranges(actor: &Value) -> anyhow::Result<()> {
     println!(
         "{} recoverable ranges: {}",
         text(actor, "prefix")?,
-        json!(ranges)
+        actor["ranges"]
     );
     Ok(())
 }
@@ -1532,7 +1712,15 @@ async fn verify(
         let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
         let reading = Reading::of_run(keys, source_prefix, &run.apps, lanes.scratch()).await?;
         verify_read(
-            &reading, store, prefix, id, run, sample, bodies, false, true, lanes,
+            &reading,
+            store,
+            prefix,
+            id,
+            run,
+            sample,
+            bodies,
+            Check::Verify,
+            lanes,
         )
         .await
     }
@@ -1713,6 +1901,12 @@ fn file_note(files: files::Checked, verifying: bool) -> String {
     }
 }
 
+enum Check {
+    Restore { partial: bool },
+    Verify,
+    Schedule,
+}
+
 /// Verifies a loaded run, and gives it back.
 #[allow(clippy::too_many_arguments)]
 async fn verify_read(
@@ -1723,10 +1917,12 @@ async fn verify_read(
     run: Run,
     sample: Option<u64>,
     bodies: files::Bodies,
-    partial: bool,
-    record: bool,
+    check: Check,
     lanes: &Lanes,
 ) -> anyhow::Result<Run> {
+    let partial = matches!(check, Check::Restore { partial: true });
+    let record = !matches!(check, Check::Restore { .. });
+    let scheduled = matches!(check, Check::Schedule);
     ensure!(
         partial || array(&run.complete, "failed")?.is_empty(),
         "partial run: verification refuses failed actors"
@@ -1801,6 +1997,9 @@ async fn verify_read(
                 if of_it > 0 && reading.is_closed(text(&actor, "prefix")?)? {
                     unopened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
+                    if !scheduled {
+                        show_ranges(&actor)?;
+                    }
                     count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 lanes.did(
@@ -1814,32 +2013,43 @@ async fn verify_read(
     let count = count.into_inner();
     let (sealed, unopened) = (sealed.into_inner(), unopened.into_inner());
     let no_verdict = unopened > 0 && !reading.digests_asked();
+    if scheduled {
+        ensure!(
+            sample.is_none()
+                && count == run.actors.len()
+                && unopened == 0
+                && files.read == files.files,
+            "incomplete verification"
+        );
+    }
     if record && !no_verdict {
         let mut report = json!({"checked":count,"digests_only":unopened,"total":run.actors.len(),"sample":sample,"at_ms":now_ms()?,
             "files":files.files,"file_bodies":files.read});
         if unopened > 0 {
             report["verdict"] = json!("digests only");
         }
-        json_put(
-            store,
-            &key(prefix, &format!("runs/{id}/verified")),
-            &report,
-            true,
-        )
-        .await?;
+        let path = key(prefix, &format!("runs/{id}/verified"));
+        let hash = json_put(store, &path, &report, true).await?;
+        if scheduled {
+            checked_json(store, &path, &hash)
+                .await
+                .context("verification report did not match")?;
+        }
     }
-    println!(
-        "{} {count}/{} actors in {id}{}{}{}",
-        if unopened > 0 { "Checked" } else { "Verified" },
-        run.actors.len(),
-        if sample.is_some() {
-            " (sample only)"
-        } else {
-            ""
-        },
-        sealed_note(sealed, unopened),
-        file_note(files, record)
-    );
+    if !scheduled {
+        println!(
+            "{} {count}/{} actors in {id}{}{}{}",
+            if unopened > 0 { "Checked" } else { "Verified" },
+            run.actors.len(),
+            if sample.is_some() {
+                " (sample only)"
+            } else {
+                ""
+            },
+            sealed_note(sealed, unopened),
+            file_note(files, record)
+        );
+    }
     if no_verdict {
         return Err(NoVerdict(format!(
             "{unopened} actors are encrypted, and were not opened: {}. Give that key's file with \
@@ -2443,8 +2653,8 @@ async fn app_metadata(
                         let vp = key(&base, &v);
                         let manifest_key = key(&vp, "manifest");
                         let manifest_bytes = read(source, &manifest_key, META_MAX).await?;
-                        let manifest = Manifest::parse(std::str::from_utf8(&manifest_bytes)?)
-                            .context("invalid deploy manifest")?;
+                        let manifest = Manifest::decode(&manifest_bytes)
+                            .map_err(|why| anyhow::anyhow!("invalid deploy manifest: {why}"))?;
                         insert_metadata(
                             &mut objects,
                             &mut metadata_bytes,
@@ -2671,22 +2881,10 @@ async fn create(
     dp: &str,
 ) -> anyhow::Result<String> {
     let lanes = Lanes::one().with_scratch()?;
-    create_undo(args, source, sp, dest, dp, None, None, &lanes).await
+    create_run(args, source, sp, dest, dp, Creation::Manual, None, &lanes).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn create_undo(
-    args: &Create,
-    source: &Store,
-    sp: &str,
-    dest: &Store,
-    dp: &str,
-    undo_fence: Option<&[u8]>,
-    // The archive's files already read; `None`: those carried over are not.
-    known: Option<&files::Known>,
-    lanes: &Lanes,
-) -> anyhow::Result<String> {
-    let started_at = now_ms()?;
+fn new_run_id() -> anyhow::Result<String> {
     let nonce = crate::private_tempdir()?;
     let seconds = i64::try_from(now_ms()? / 1000)?;
     let stamp = chrono::DateTime::from_timestamp(seconds, 0)
@@ -2697,6 +2895,34 @@ async fn create_undo(
         &digest(nonce.path().as_os_str().as_encoded_bytes())[..8]
     );
     drop(nonce);
+    Ok(id)
+}
+
+enum Creation<'a> {
+    Manual,
+    Scheduled(String),
+    Undo(&'a [u8]),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_run(
+    args: &Create,
+    source: &Store,
+    sp: &str,
+    dest: &Store,
+    dp: &str,
+    creation: Creation<'_>,
+    // The archive's files already read; `None`: those carried over are not.
+    known: Option<&files::Known>,
+    lanes: &Lanes,
+) -> anyhow::Result<String> {
+    let started_at = now_ms()?;
+    let scheduled = matches!(creation, Creation::Scheduled(_));
+    let (id, undo_fence) = match creation {
+        Creation::Scheduled(id) => (id, None),
+        Creation::Manual => (new_run_id()?, None),
+        Creation::Undo(fence) => (new_run_id()?, Some(fence)),
+    };
     let base = key(dp, &format!("runs/{id}"));
     let mut apps = BTreeSet::new();
     if let Some((t, a)) = &args.app {
@@ -2839,15 +3065,20 @@ async fn create_undo(
         while let Some((actor_prefix, result)) = copying.try_next().await? {
             let mut actor = match result {
                 Ok(actor) if actor["removed"] == json!(true) => {
-                    println!(
-                        "{actor_prefix}: its history went during the run (an ended actor removed, \
+                    if !scheduled {
+                        println!(
+                            "{actor_prefix}: its history went during the run (an ended actor removed, \
                          ADR 0054); not in this backup"
-                    );
+                        );
+                    }
                     continue;
                 }
                 Ok(mut actor) => {
                     actor["status"] = json!("copied");
-                    if !array(&actor, "gaps")?.is_empty() {
+                    if !scheduled && args.history == History::All {
+                        show_ranges(&actor)?;
+                    }
+                    if !scheduled && !array(&actor, "gaps")?.is_empty() {
                         println!("{actor_prefix}: retained history gaps: {}", actor["gaps"]);
                     }
                     if args
@@ -3048,16 +3279,18 @@ async fn create_undo(
         true,
     )
     .await?;
-    println!(
-        "{id}: {} actors, {} failed; no cross-actor consistency",
-        actor_count,
-        failures.len()
-    );
-    for note in key_notes {
-        println!("{note}");
-    }
-    if let Some(note) = needs_newer_note(format, previous_format.as_ref()) {
-        println!("{note}");
+    if !scheduled {
+        println!(
+            "{id}: {} actors, {} failed; no cross-actor consistency",
+            actor_count,
+            failures.len()
+        );
+        for note in key_notes {
+            println!("{note}");
+        }
+        if let Some(note) = needs_newer_note(format, previous_format.as_ref()) {
+            println!("{note}");
+        }
     }
     ensure!(
         failures.is_empty() || undo_fence.is_some(),
@@ -3200,7 +3433,7 @@ async fn verify_app(
             break;
         };
         let vp = key(&base, &v);
-        let manifest = Manifest::parse(std::str::from_utf8(
+        let manifest = Manifest::decode(
             &blob(
                 store,
                 dp,
@@ -3209,8 +3442,8 @@ async fn verify_app(
                     .context("deploy manifest missing")?,
             )
             .await?,
-        )?)
-        .context("invalid deploy manifest")?;
+        )
+        .map_err(|why| anyhow::anyhow!("invalid deploy manifest: {why}"))?;
         for (class, hash) in &manifest.classes {
             ensure!(
                 digest(

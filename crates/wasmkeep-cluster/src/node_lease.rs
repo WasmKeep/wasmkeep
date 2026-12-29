@@ -479,15 +479,15 @@ pub fn created_fence(o: &NodeLeaseObject) -> bool {
 }
 
 /// How many times a node lease read after a record is made before its
-/// caller gives up, when each read returns a body older than one this
-/// process has already read ([`NewestReads`]).
+/// caller gives up, when each read precedes the newest state this process
+/// has already read ([`NewestReads`]).
 pub const BEHIND_READS: usize = 3;
 
 /// What [`NewestReads`] reports, for the server's counters and logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadEvent {
-    /// A read made to judge a record returned a body older than the newest
-    /// held: it is read again.
+    /// A read made to judge a record precedes the newest state held: it
+    /// is read again, including a live body read across a known fence.
     Behind {
         /// The node.
         node: String,
@@ -495,6 +495,8 @@ pub enum ReadEvent {
         held_ms: u64,
         /// The date of the body read.
         read_ms: u64,
+        /// Why the read precedes the held state.
+        reason: BehindReason,
     },
     /// Every read of one judgement was behind: nothing judged.
     Exhausted {
@@ -517,6 +519,16 @@ pub enum ReadEvent {
         /// Whether the body that replaced it is one.
         read_created: bool,
     },
+}
+
+/// Why a lease read is behind the newest state known to this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BehindReason {
+    /// An older body, or one belonging to a superseded or displaced instance.
+    OlderOrSuperseded,
+    /// A live body of the same instance and date as a fence already read.
+    /// Parallel reads crossing that fence can return these two bodies.
+    FenceCrossing,
 }
 
 /// Deliberate faults in [`NewestReads`], for a simulation's broken
@@ -1181,6 +1193,7 @@ impl NewestReads {
                 node: node.to_owned(),
                 held_ms,
                 read_ms,
+                reason: BehindReason::OlderOrSuperseded,
             });
             return true;
         }
@@ -1300,6 +1313,16 @@ impl NewestReads {
         }
         let still_behind = held.behind_run.is_some() || refused_at_unpin;
         let (held_ms, read_ms) = (held.body.written_at_ms, body.written_at_ms);
+        let reason = if body.state == NodeState::Live
+            && held.body.state == NodeState::Fenced
+            && body.instance.is_some()
+            && body.instance == held.body.instance
+            && read_ms == held_ms
+        {
+            BehindReason::FenceCrossing
+        } else {
+            BehindReason::OlderOrSuperseded
+        };
         drop(newest);
         if let Some(event) = unpinned {
             self.report(event);
@@ -1313,6 +1336,7 @@ impl NewestReads {
             node: node.to_owned(),
             held_ms,
             read_ms,
+            reason,
         });
         true
     }

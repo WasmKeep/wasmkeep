@@ -240,6 +240,9 @@ async fn write_version(app: &AppRef, id: &str, previous: Option<String>) {
 
 fn manifest(previous: Option<String>) -> Manifest {
     Manifest {
+        zones: BTreeMap::new(),
+        jobs: BTreeMap::new(),
+        job_continuity: BTreeMap::new(),
         assets: None,
         previous,
         classes: BTreeMap::from([("counter".into(), "ff".into())]),

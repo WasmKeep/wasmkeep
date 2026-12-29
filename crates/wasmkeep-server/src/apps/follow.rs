@@ -401,7 +401,7 @@ impl AppRef {
         if current.seq <= service.deploy_seq() {
             return Ok(false);
         }
-        let manifest = match self.manifest(&current.version).await {
+        let manifest = match self.runnable_manifest(&current.version).await {
             Ok(manifest) => manifest,
             Err(error) => {
                 if matches!(error, DeployError::Corrupt(_)) {
@@ -410,10 +410,14 @@ impl AppRef {
                 return Err(error);
             }
         };
+        manifest
+            .check_job_sequence(current.seq)
+            .map_err(|why| DeployError::Corrupt(format!("{}/manifest ({why})", current.version)))?;
         // Remember decoded policies before fetching any components. A bucket
         // outage alone is not evidence of a policy; a decoded policy is.
         service.set_rate_limits_pending(!manifest.limits.is_empty());
         let Version {
+            manifest: _,
             assets,
             classes,
             access,
@@ -464,6 +468,7 @@ impl AppRef {
                 // request of this version runs with the bindings of the
                 // one before.
                 Some(connections),
+                Some(&manifest),
             )
             .map_err(|(name, e)| {
                 if name == FRONT {

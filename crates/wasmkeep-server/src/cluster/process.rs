@@ -405,15 +405,19 @@ struct RoundState {
     failed: bool,
 }
 
-/// Counts what the process's newest lease reads report, and warns, at most
-/// once per [`LEASE_READ_WARN_MS`] for each kind: a stale read is the
-/// bucket (or a cache in front of it) serving an earlier version.
+/// Counts what the process's newest lease reads report. Each kind is logged
+/// at most once per [`LEASE_READ_WARN_MS`]; reads crossing a known fence are
+/// debug events, with a separate limit so they do not suppress stale warnings.
 fn report_lease_read(event: &wasmkeep_cluster::node_lease::ReadEvent) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use wasmkeep_cluster::node_lease::ReadEvent;
-    static WARNED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    use wasmkeep_cluster::node_lease::{BehindReason, ReadEvent};
+    static WARNED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     let m = &crate::metrics::METRICS;
     let (counter, slot) = match event {
+        ReadEvent::Behind {
+            reason: BehindReason::FenceCrossing,
+            ..
+        } => (&m.lease_reads_behind, 3),
         ReadEvent::Behind { .. } => (&m.lease_reads_behind, 0),
         ReadEvent::Exhausted { .. } => (&m.lease_reads_stale, 1),
         ReadEvent::Unpinned { .. } => (&m.lease_reads_unpinned, 2),
@@ -433,15 +437,27 @@ fn report_lease_read(event: &wasmkeep_cluster::node_lease::ReadEvent) {
             node,
             held_ms,
             read_ms,
+            reason: BehindReason::FenceCrossing,
+        } => tracing::debug!(
+            node = %node,
+            held_written_at_ms = held_ms,
+            read_written_at_ms = read_ms,
+            "a live node lease read precedes a known fence of the same instance and date; reading it again"
+        ),
+        ReadEvent::Behind {
+            node,
+            held_ms,
+            read_ms,
+            ..
         } => tracing::warn!(
             node = %node,
             held_written_at_ms = held_ms,
             read_written_at_ms = read_ms,
-            "a node lease read returned a body older than one this process read before (a stale read); reading it again"
+            "a node lease read returned an older or superseded body (a stale read); reading it again"
         ),
         ReadEvent::Exhausted { node } => tracing::warn!(
             node = %node,
-            "every read of a node lease was stale: the acquisition is refused for now (ADR 0020, lease reads)"
+            "every read of a node lease was behind the newest known state: the acquisition is refused for now (ADR 0020, lease reads)"
         ),
         ReadEvent::Unpinned {
             node,
@@ -457,7 +473,7 @@ fn report_lease_read(event: &wasmkeep_cluster::node_lease::ReadEvent) {
     }
 }
 
-/// At most one warning of each kind per this long (ms).
+/// At most one log of each kind per this long (ms).
 const LEASE_READ_WARN_MS: u64 = 10_000;
 
 /// [`Transport::note_heartbeats`]'s state.
@@ -1079,6 +1095,48 @@ mod tests {
     use wasmkeep_cluster::state_root::StateRoot;
 
     use crate::cluster::Cluster;
+
+    #[test]
+    fn a_crossed_fence_is_debug_and_does_not_hide_a_stale_read_warning() {
+        use wasmkeep_cluster::node_lease::{BehindReason, ReadEvent};
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let counter = &crate::metrics::METRICS.lease_reads_behind;
+        let before = counter.load(std::sync::atomic::Ordering::Relaxed);
+        for reason in [
+            BehindReason::FenceCrossing,
+            BehindReason::OlderOrSuperseded,
+            BehindReason::FenceCrossing,
+        ] {
+            report_lease_read(&ReadEvent::Behind {
+                node: "b".into(),
+                held_ms: 21_000,
+                read_ms: 21_000,
+                reason,
+            });
+        }
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::Relaxed),
+            before + 3
+        );
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<_> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "{logged}");
+        assert!(
+            lines[0].contains("DEBUG") && lines[0].contains("known fence"),
+            "{logged}"
+        );
+        assert!(
+            lines[1].contains("WARN") && lines[1].contains("older or superseded"),
+            "{logged}"
+        );
+    }
 
     fn config(id: &str, store: &Arc<dyn ObjectStore>, process: &Arc<NodeProcess>) -> ClusterConfig {
         let mut config =

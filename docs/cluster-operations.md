@@ -1325,7 +1325,9 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
 3. **The tombstone stays.** `wasmkeep deploy --app acme/legacy --recreate
    ...` uses the name again: it removes the tombstone only once nothing
    else is left under the two prefixes, and not within 40 s of the
-   delete. A node whose data directory still
+   delete. An app whose state was encrypted takes its secrets key too, with
+   `--secrets-key` ([why](deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again)).
+   A node whose data directory still
    holds files of the app from before the delete (it was down throughout)
    removes them before it serves the new app, and so does its witness
    store with what it held of the deleted app's actors (ADR 0046). A

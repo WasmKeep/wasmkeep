@@ -3,7 +3,7 @@
 //! encrypted app writes.
 //!
 //! ```text
-//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> seals=<n> lacks=<id>,<id> refused=<word> unread=<word> window=<seconds> idle=kept pass=<word> left=<n> stuck=<n> drawn=<ms>
+//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> files=<use>:<oldest> seals=<n> lacks=<id>,<id> refused=<word> unread=<word> window=<seconds> idle=kept pass=<word> left=<n> stuck=<n> drawn=<ms>
 //! ```
 //!
 //! `seals=<n>` is what the end of a rotation, or of a conversion, waits for:
@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 mod line;
 mod quiet;
 pub mod standing;
-pub use line::{Current, Use};
+pub use line::{Current, FilesUse, OfFiles, Use};
 pub use quiet::{LATE_MS, LeaseSeen, NotQuiet, Quiet};
 
 /// The capability word of a node that opens and seals the history of an
@@ -89,6 +89,9 @@ pub struct Seen {
     pub oldest: u64,
     /// The use, as `current` spells it.
     pub used: String,
+    /// What it says of files, `<use>:<oldest>`, in a field of its own (`files=`): a reader of
+    /// before passes over it, and hears the rest.
+    pub files: Option<String>,
 }
 
 /// The line of one node, for the app it serves.
@@ -145,6 +148,13 @@ impl SealedState {
                     .unwrap_or_default(),
             ),
             (
+                "files",
+                self.seen
+                    .as_ref()
+                    .and_then(|s| s.files.clone())
+                    .unwrap_or_default(),
+            ),
+            (
                 "seals",
                 self.seals.map(|n| n.to_string()).unwrap_or_default(),
             ),
@@ -188,11 +198,13 @@ impl SealedState {
         }
         let mut out = Self::default();
         let mut known = Vec::new();
+        let mut files = None;
         for (name, value) in words.filter_map(|word| word.split_once('=')) {
             match name {
                 "secrets" => out.secrets = ids(value)?,
                 "keys" => out.keys = value.split(',').map(number).collect::<Option<_>>()?,
                 "seen" => out.seen = Some(seen(value)?),
+                "files" => files = Some(value.to_owned()),
                 "seals" => out.seals = Some(number(value)?),
                 "lacks" => out.lacks = ids(value)?,
                 "refused" => out.refused = Some(word(value)?),
@@ -213,6 +225,9 @@ impl SealedState {
                 return None;
             }
             known.push(name);
+        }
+        if let Some(seen) = &mut out.seen {
+            seen.files = files;
         }
         (out.keys.len() <= MOST).then_some(out)
     }
@@ -282,6 +297,7 @@ fn seen(value: &str) -> Option<Seen> {
         number: number(parts.next()?)?,
         oldest: number(parts.next()?)?,
         used: word(parts.next()?)?,
+        files: None,
     };
     let whole = parts.next().is_none() && seen.oldest <= seen.number;
     whole.then_some(seen)
@@ -319,6 +335,7 @@ mod tests {
                 number: 3,
                 oldest: 1,
                 used: "sealed-only".into(),
+                files: Some("sealed:1".into()),
             }),
             seals: Some(2),
             lacks: vec!["0123456789abcdef".into()],
@@ -336,7 +353,7 @@ mod tests {
     #[test]
     fn a_line_reads_back_and_later_fields_are_passed_over() {
         let line = "sealed-state secrets=00112233445566aa,ffeeddccbbaa9988 keys=0,3 \
-                    seen=3:1:sealed-only seals=2 lacks=0123456789abcdef refused=no-key unread=denied \
+                    seen=3:1:sealed-only files=sealed:1 seals=2 lacks=0123456789abcdef refused=no-key unread=denied \
                     window=3600 idle=kept pass=runs left=12 stuck=0 drawn=1796083200000";
         assert_eq!(whole().line(), line);
         assert_eq!(SealedState::parse(line), Some(whole()));

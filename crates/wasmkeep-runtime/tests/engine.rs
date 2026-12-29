@@ -49,6 +49,7 @@ fn rejects_bytes_that_are_not_a_component() {
 
 #[test]
 fn cache_miss_writes_artifact_and_hit_loads_it() {
+    use std::time::{Duration, SystemTime};
     let dir = tempfile::tempdir().unwrap();
     let runtime = small_runtime();
     let cache = ComponentCache::new(runtime.clone(), dir.path().join("cache")).unwrap();
@@ -59,14 +60,19 @@ fn cache_miss_writes_artifact_and_hit_loads_it() {
 
     let first = cache.get_or_compile(&wasm).unwrap();
     assert!(path.exists());
-    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let artifact = std::fs::read(&path).unwrap();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
     assert_eq!(call_run(&runtime, &first), 42);
 
     let second = cache.get_or_compile(&wasm).unwrap();
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().modified().unwrap(),
-        written
-    );
+    assert!(std::fs::metadata(&path).unwrap().modified().unwrap() > old);
+    assert_eq!(std::fs::read(&path).unwrap(), artifact);
     assert_eq!(call_run(&runtime, &second), 42);
 
     // Exactly one artifact, no leftover temp files.
@@ -266,7 +272,7 @@ fn a_symlinked_cache_entry_is_not_followed() {
 #[cfg(unix)]
 #[test]
 fn an_older_readable_artefact_is_loaded_and_made_private() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = tempfile::tempdir().unwrap();
     let runtime = small_runtime();
     let cache = ComponentCache::new(runtime.clone(), dir.path().join("cache")).unwrap();
@@ -274,16 +280,14 @@ fn an_older_readable_artefact_is_loaded_and_made_private() {
     cache.get_or_compile(&answer).unwrap();
     let path = cache.path_for(&answer);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    let artifact = std::fs::read(&path).unwrap();
 
     let component = cache.get_or_compile(&answer).unwrap();
     assert_eq!(call_run(&runtime, &component), 42);
     let meta = std::fs::metadata(&path).unwrap();
-    assert_eq!(
-        meta.modified().unwrap(),
-        written,
-        "loaded, not compiled again"
-    );
+    assert_eq!(meta.ino(), inode, "loaded, not replaced by a new compile");
+    assert_eq!(std::fs::read(&path).unwrap(), artifact);
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 }
 

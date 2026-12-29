@@ -25,8 +25,13 @@ include = ["src/**", "wit/**", "README.md", "LICENSE", "NOTICE"]
 [dependencies]
 wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc"] }
 wasip2 = "2.0.1"
+# Already locked. Use chrono for Gregorian dates without clock support.
+# SHA-256 gives the same spread on the host and in a component.
+chrono = { version = "0.4.45", default-features = false, features = ["std"], optional = true }
+sha2 = { version = "0.10.9", optional = true }
 
 [features]
+jobs = ["dep:chrono", "dep:sha2"]
 # The actor world: storage, alarms, WebSockets, the lifecycle hooks,
 # `export!`, and the actors of the key-value, queue and workflow patterns.
 # A front (ADR 0023) turns it off (`default-features = false`): it has no
@@ -54,7 +59,7 @@ workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
-# Turns `client` on for this crate's own tests and for workspace clippy and
+# Turns optional features on for this crate's tests, workspace clippy and
 # nextest (scripts/check.sh), which build default features only. Dropped from
 # the published package: a dev-dependency has no version.
-wasmkeep-sdk = { path = ".", features = ["client", "test-kit"] }
+wasmkeep-sdk = { path = ".", features = ["client", "test-kit", "jobs"] }

@@ -29,6 +29,16 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_app_requests_total` | counter | app | Outside HTTP requests and upgrade attempts at the node that accepted the client connection. A forward adds nothing at the owner. |
 | `wasmkeep_app_guest_seconds_total` | counter | app, `kind` (`actor`, `front`) | Seconds charged for completed guest segments, including instantiation. Host calls and waits are excluded. Short stretches use elapsed time. Longer work switches to thread CPU time on Linux and macOS. |
 | `wasmkeep_app_sql_seconds_total` | counter | app | Guest SQLite statement time, including failed statements. Thread CPU seconds on Linux and macOS. Elapsed seconds elsewhere. |
+| `wasmkeep_app_requests_per_second` | gauge | app | Request tokens that the operator's limit gives the app each second on this node. Absent without a limit. |
+| `wasmkeep_app_request_burst` | gauge | app | The most request tokens it can save up. |
+| `wasmkeep_app_limit_refusals_total` | counter | app, `reason` (`request_rate`) | Requests, upgrades and subscriptions that the limit refused. |
+| `wasmkeep_app_actor_cpu_budget_seconds` | gauge | app | Guest CPU for each actor event. |
+| `wasmkeep_app_sql_cpu_budget_seconds` | gauge | app | SQLite CPU for each actor event. |
+| `wasmkeep_app_sql_slots` | gauge | app | The most guest SQLite calls at once. Absent without a limit, as are the next four. |
+| `wasmkeep_app_sql_slots_in_use` | gauge | app | Slots held now, including work that waits for a worker or the replica lock. |
+| `wasmkeep_app_sql_waits_total` | counter | app | Calls that had to wait for a slot. |
+| `wasmkeep_app_sql_wait_seconds_total` | counter | app | Time waited, counted when each wait ends, a cancelled one too. |
+| `wasmkeep_app_sql_wait_timeouts_total` | counter | app | Waits that reached the event's deadline. |
 | `wasmkeep_app_resident_actor_seconds_total` | counter | app | Seconds with a registered mailbox, summed over actors. Includes actors still resident at scrape time. |
 | `wasmkeep_app_bucket_requests_total` | counter | app, `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`) | Store calls by key. Each deleted key counts once. Keys outside the app roots use `tenant=""`, `app="unattributed"`. |
 | `wasmkeep_app_bytes_total` | counter | app, `peer` (`client`, `service`, `connector`, `bucket`), `direction` (`sent`, `received`) | Bytes from the node's point of view. Counts HTTP bodies, WebSocket message payloads, connector socket bytes and bucket object data. Bucket bytes use the same ownership rule as bucket calls. |
@@ -125,9 +135,9 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_node_lease_writes_total` | counter | none | Node lease (heartbeat) writes that reached the bucket. |
 | `wasmkeep_node_lease_failures_total` | counter | none | Node lease writes that failed or timed out. |
 | `wasmkeep_node_lease_conflicts_total` | counter | `found` (`landed`, `unchanged`, `older`) | Node lease writes the bucket refused although the lease is still this process's, by what a read then found. |
-| `wasmkeep_lease_reads_behind_total` | counter | none | Node lease reads, made to judge an ownership record, older than a body this process read before: read again. |
+| `wasmkeep_lease_reads_behind_total` | counter | none | Node lease reads behind the newest known state, including live bodies read across a known fence: read again. |
 | `wasmkeep_node_lease_removals_total` | counter | `outcome` (`removed`, `fenced`, `ended`, `changed`, `unfinished`, `named`, `failed`) | What this node, as its app's remover, did with released, fenced and stale node leases and marks a removal left behind, by outcome. |
-| `wasmkeep_lease_reads_stale_total` | counter | none | Ownership judgements refused because every node lease read was older than a body read before. |
+| `wasmkeep_lease_reads_stale_total` | counter | none | Ownership judgements refused because every node lease read was behind the newest known state. |
 | `wasmkeep_lease_reads_unpinned_total` | counter | none | Newest node lease bodies replaced by the newest older one read since, after older bodies were read for ttl plus grace with none confirming them. |
 | `wasmkeep_node_lease_write_milliseconds` | histogram | none | One node lease write, from its send to its answer. |
 | `wasmkeep_node_fences_total` | counter | none | Fences this node wrote over a node that stopped renewing its lease. |

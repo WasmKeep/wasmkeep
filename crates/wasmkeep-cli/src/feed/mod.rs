@@ -669,6 +669,7 @@ async fn went_back(
         number,
         oldest,
         used: if only { Use::SealedOnly } else { Use::Sealed },
+        files: None,
     };
     match now {
         Some(now) if !now.is_behind(&seen) => {

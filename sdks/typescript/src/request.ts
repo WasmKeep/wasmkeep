@@ -93,7 +93,7 @@ export function parseCaller(value: string | undefined): Caller {
   const name = value.slice(j + 1);
   if (cls === "" || name === "") return { kind: "outside" };
   if (cls === "_front") return name === "main" ? { kind: "front" } : { kind: "outside" };
-  if (!/^[a-z]/.test(cls)) return { kind: "outside" };
+  if (cls !== "_jobs" && !/^[a-z]/.test(cls)) return { kind: "outside" };
   const decoded = decodeName(name);
   if (decoded === undefined) return { kind: "outside" };
   return { kind: "actor", address: { tenant, class: cls, name: decoded } };

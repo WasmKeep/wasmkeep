@@ -9,6 +9,104 @@ restored, how to restore it, and how to check that it works.
 
 ## Online archives
 
+### Schedule a backup
+
+Run one supervised process per app on one machine. Stop any old timer first.
+Give each app its own local state directory and archive prefix.
+The source needs LIST and GET. The archive needs LIST, GET and PUT.
+Keep the two accounts separate. The nodes can be offline.
+
+```bash
+wasmkeep backup schedule --app acme/shop --bucket s3://live/prod \
+  --to s3://archive/shop --to-env /etc/wasmkeep/archive.env \
+  --secrets-key /etc/wasmkeep/shop.key --daily-utc 02:00 \
+  --state shop-state
+```
+
+Put the source `AWS_*` settings in the environment. Put the archive settings
+in its own file, one `NAME=value` per line. Restrict both files to the service
+account. Omit `--secrets-key` for an unencrypted app. During rotation give
+both keys. Keep temporary files on an encrypted local disk.
+
+Use `--daily-utc HH:MM` or `--every-hours N` with 1 to 24 hours.
+Intervals count from midnight UTC on 1 January 1970. The first start waits
+for the next slot. After downtime only the most recent missed slot runs.
+A long run skips overlapping slots. Turning the clock back does not repeat
+a slot. Stagger apps to spread the load.
+
+The default is `--history head`. Use `--history all` for retained history.
+Each actor has its own point in time. A write still held only by a peer can
+be absent. The timer saves the slot and ID before copying. It reads that
+ID back from the archive and checks every actor and file body. Only a full
+verification updates the last verified time. A partial run can change
+`latest`. Never use that pointer as proof.
+
+After a crash the timer checks the pending ID again. It retries storage
+errors with a delay. A missing or invalid run fails. The next slot gets a
+new ID. Check the journal for the ID, duration and result.
+Follow [lock recovery](#prune-an-online-archive) if publication was interrupted.
+The timer never breaks an archive lock. The local lock covers one state
+directory on one machine. Stop the old process before moving that directory.
+Keep it with the same app, source and archive.
+
+**Retention is off by default.** To keep seven days, add
+`--keep-days 7 --prune-env /etc/wasmkeep/prune.env`. Give this file a
+different archive access key and secret with LIST, GET, PUT and DELETE.
+Use the same archive endpoint. Prune runs only after a verified backup.
+It counts days from each run's start by the archive clock. It keeps the
+verified run, partial runs, `latest` and pinned runs. Review unfinished runs
+[by hand](#prune-an-online-archive). A prune failure is logged separately.
+
+#### Run under systemd
+
+Save this as `/etc/systemd/system/wasmkeep-backup-shop.service`.
+Create the service account and give it write access to the textfile
+collector directory. Set node_exporter's `--collector.textfile.directory`
+to that directory. Omit `--metrics-file` if you do not use it.
+
+```ini
+[Unit]
+Description=Verify a daily backup of acme/shop
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=wasmkeep-backup
+StateDirectory=wasmkeep-shop
+StateDirectoryMode=0700
+Environment=TMPDIR=%S/wasmkeep-shop
+EnvironmentFile=/etc/wasmkeep/source.env
+ExecStart=/usr/local/bin/wasmkeep backup schedule --app acme/shop \
+  --bucket s3://live/prod --to s3://archive/shop \
+  --to-env /etc/wasmkeep/archive.env --secrets-key /etc/wasmkeep/shop.key \
+  --daily-utc 02:00 --state %S/wasmkeep-shop \
+  --metrics-file %S/node_exporter/textfile_collector/shop.prom
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now wasmkeep-backup-shop.service
+sudo journalctl --no-pager -n 10 -u wasmkeep-backup-shop.service
+state_root=$(systemd-path system-state-private)
+sudo -u wasmkeep-backup wasmkeep backup schedule --status \
+  --state "$state_root/wasmkeep-shop" --alert-after-hours 26
+```
+
+Status reads local state even when the service is stopped. It exits nonzero
+before the first verification, for a future time or after the age limit.
+The default is 26 hours. Set the limit on the service too to change the
+threshold in the metrics file. The `WasmKeepBackupStale` rule in
+`deploy/prometheus/alerts.yml` uses the last verified time. Monitor the
+exporter from another machine. Alert on a missing series for each expected
+app, including a new runner that has never been scraped.
+
+### Back up by hand
+
 Use `backup create` to copy a running app, then `backup verify` to check
 what the destination actually holds:
 
@@ -17,7 +115,7 @@ wasmkeep backup create --bucket s3://live/prod --app acme/shop \
   --to s3://archive/prod --to-env backup.env --history head --cache backup-cache
 # Use the archive account's AWS_* environment for both commands.
 wasmkeep backup list --from s3://archive/prod
-wasmkeep backup verify --from s3://archive/prod
+wasmkeep backup verify --from s3://archive/prod --run RUN_ID
 ```
 
 `backup.env` contains destination `AWS_*` settings as `NAME=value`, one per
@@ -492,6 +590,16 @@ pruner cannot discover fences in arbitrary live buckets.
 [operator history](changes.md) in the target bucket. Grant the
 [history right](buckets.md#change-history) there.
 
+**Start every node of a test copy with `--no-alarms`.** Both copies
+can fire a restored alarm. A pending manual run waits with the flag and
+`app jobs run` refuses new requests. Ordinary requests still run.
+The same scheduled date has the same `run_id` in both copies of the
+same app and job. Use it as the provider's idempotency key.
+
+If a renamed copy reports that a scheduler row belongs to another app,
+check the destination. On the copy, use `wasmkeep actor delete _jobs/NAME`,
+then deploy again. This loses the job's history, pause and request IDs.
+
 Stop the selected app's nodes first; other apps can keep running. Restore
 always verifies the entire selected run, even if a sampled verification
 previously passed. Partial or corrupt runs and tombstoned apps are refused.
@@ -608,6 +716,11 @@ A restore is checked like a deploy, before it writes anything in the target
   version's manifest and each kept one's. A version with `apart-from` or
   `spread` (manifest format 8) needs the floor at 0.9, which the backup of
   such an app carries.
+- **Scheduled jobs stay with their version.** Backup copies the zone rules
+  inside [manifest 11](../adr/0062-scheduled-jobs-in-a-version.md).
+  Prune keeps them with every retained version. To install or keep a
+  version with jobs, check the [scheduled job requirements](../scheduled-jobs.md).
+  The chosen deploy must cover the restored scheduler's sequence.
 - **A backup without a floor** (made by 0.8, or of an app never finalized)
   restores as before, and no floor is written. One exception: if it holds a
   version in manifest format 8 (its floor record was missing when the run was

@@ -74,8 +74,8 @@ fn home(app_dir: &Path) -> io::Result<Home> {
     if let Some(home) = marked(app_dir)? {
         return Ok(home);
     }
-    let joined =
-        app_dir.join(".blob-spool").is_dir() || any_file(&app_dir.join("actors"), &of_a_cluster)?;
+    let joined = app_dir.join(crate::blobs::SPOOL).is_dir()
+        || any_file(&app_dir.join("actors"), &of_a_cluster)?;
     Ok(if joined { Home::Cluster } else { Home::Alone })
 }
 

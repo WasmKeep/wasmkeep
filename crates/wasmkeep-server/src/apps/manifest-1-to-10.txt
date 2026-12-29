@@ -1,0 +1,94 @@
+wasmkeep-manifest 1
+previous abc
+class chat 11
+class counter 22
+
+wasmkeep-manifest 2
+previous abc
+class chat 11
+class counter 22
+access chat internal
+
+wasmkeep-manifest 3
+previous abc
+class chat 11
+class counter 22
+front main 33
+access chat internal
+
+wasmkeep-manifest 4
+previous abc
+class chat 11
+class counter 22
+front main 33
+access chat internal
+expire chat 3600
+
+wasmkeep-manifest 5
+previous abc
+class chat 11
+class counter 22
+front main 33
+access chat internal
+expire chat 3600
+writes chat batched
+
+wasmkeep-manifest 6
+previous abc
+class chat 11
+class counter 22
+front main 33
+access chat internal
+expire chat 3600
+writes chat batched
+limit login POST /login ip 5/s 10
+
+wasmkeep-manifest 7
+previous abc
+class chat 11
+class counter 22
+front main 33
+assets aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access chat internal
+expire chat 3600
+writes chat batched
+limit login POST /login ip 5/s 10
+
+wasmkeep-manifest 8
+previous abc
+class chat 11
+class counter 22
+front main 33
+assets aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access chat internal
+expire chat 3600
+writes chat batched
+limit login POST /login ip 5/s 10
+apart chat counter
+
+wasmkeep-manifest 9
+previous abc
+class chat 11
+class counter 22
+front main 33
+assets aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access chat internal
+expire chat 3600
+writes chat batched
+writes counter peer-held
+limit login POST /login ip 5/s 10
+apart chat counter
+
+wasmkeep-manifest 10
+previous abc
+class chat 11
+class counter 22
+front main 33
+assets aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+access chat internal
+expire chat 3600
+writes chat batched
+writes counter peer-held
+limit login POST /login ip 5/s 10
+apart chat counter
+connection main postgres 5 10000 8388608 chat,counter

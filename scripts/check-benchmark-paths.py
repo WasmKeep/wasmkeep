@@ -134,6 +134,10 @@ REVIEWED_PATHS = {
     "docs/concepts.md": {"/history?limit=20"},
     # A route of the examples of a sharded map.
     "docs/kv-and-queues.md": {"/setup"},
+    # The scheduled report handler's HTTP route, not a local directory.
+    "docs/scheduled-jobs.md": {"/daily"},
+    # Historical scheduler protocol route in the ADR, not a local directory.
+    "docs/adr/0062-scheduled-jobs-in-a-version.md": {"/wasmkeep-jobs/v1/"},
     "docs/deploy/three-nodes.md": {"/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache"},
     "docs/deploy/front-door.md": {"/actor"},
     "docs/deploy/https.md": {
@@ -183,6 +187,8 @@ REVIEWED_LITERALS = {
     CHANGELOG: ("`~/.wasi-sdk`",),
     # The names that a front lets in, as a pattern.
     "docs/build/react.md": ("(/^[a-z0-9-]{1,32}$/.test(list)",),
+    # A step in a cron expression, not a filename.
+    "docs/project-file.md": ("`*/5 * * * *`",),
     # A Redis URL's database index, not a filename.
     "docs/connect-redis.md": ("`/0` to `/9999`",),
     # Where the first hour installs the binary: a common place in anyone's home.
