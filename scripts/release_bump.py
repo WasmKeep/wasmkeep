@@ -326,7 +326,12 @@ def list_pages(summary, version, pages):
     names = [path.removeprefix('docs/') for path, _ in pages]
     lines = f'- [{version}]({names[0]})\n' + ''.join(
         f'  - [{version}, part {n}]({name})\n' for n, name in enumerate(names[1:], 2))
-    return summary[:first.start()] + lines + summary[first.start():]
+    # Keep the previous release and all of its parts together under the archive.
+    # Older release branches have a flat list.
+    current, archive, rest = summary[first.start():].partition('- [Earlier releases]()\n')
+    if archive:
+        current = ''.join('  ' + line for line in current.splitlines(keepends=True))
+    return summary[:first.start()] + lines + archive + current + rest
 
 
 # What a build names as still to come: in this file, X_BUILT says whether the

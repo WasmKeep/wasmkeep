@@ -145,8 +145,7 @@ pool under it too.
 
 ### An older copy of the disk
 
-A disk put back from a snapshot has the store's id, and not its newest writes. From 0.25
-the node tells it from the right one by a number, the store's **beat**.
+A disk put back from a snapshot has the store's id, and not its newest writes. The node tells it from the right one by a number, the store's **beat**.
 
 - **Counting.** Before each write of an app's lease, every 2 s, the node raises the number
   if the store changed since the last one: it took an append, a seal or a landing. A start
@@ -188,10 +187,8 @@ the right disk is set aside too when it comes back, and the takeovers go on wait
 person has to choose. The same happens without such a write if the process died before
 the late app came: its lease names the run, and nothing says whether it held something.
 
-The words are on line 11 of the lease: `witness-beat=<n>:<run>`,
-`witness-past=<id>:<n>:<run>` and `witness-older=<id>`. Versions before 0.25 skip them, and their witnesses are as
-unprotected as before. A node that goes back to 0.24 writes its lease without them: copies
-from before that are not found out later. What else is not seen is
+The words are on line 12 of the lease: `witness-beat=<n>:<run>`,
+`witness-past=<id>:<n>:<run>` and `witness-older=<id>`. The limits of detection are
 [in the guide](../cluster-operations.md#a-witness-with-an-older-disk).
 
 ## Writing
@@ -415,7 +412,7 @@ wait until it serves again. It says so in its log when it reports `drained`, and
 ### Without a call
 
 An event starts a takeover, and nobody may call the actor for a long time. So the
-witness starts the takeover itself (since 0.19.1). Twice in 15 s it looks at its own
+witness starts the takeover itself. Twice in 15 s it looks at its own
 tenures that hold bytes. It starts one if all of this holds:
 
 1. nobody called about the tenure for 15 s;
@@ -629,7 +626,7 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 - **A bucket slower than the writes** for longer than 10 s gives no snapshot. A takeover
   then replays more.
 - **`actor restore` waits** while the actor waits for a witness. Accept the loss first.
-- **A witness's disk put back from an older copy** is found out from 0.25 on
+- **A witness's disk put back from an older copy** is detected at startup
   ([how](#an-older-copy-of-the-disk)), except for changes that no lease had said yet:
   about the last 2 s before the witness died
   ([each case](../cluster-operations.md#a-witness-with-an-older-disk)).

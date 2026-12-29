@@ -145,7 +145,7 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 ## 0.19.0 (2026-12-25)
 
-- **Breaking:** go through the table of the [upgrade page](docs/deploy/upgrading-to-0.19.md) first. `actor restore` needs every node on 0.19 and the actor then waits 31 seconds, names that start with `WASMKEEP_HOST_` are refused, and a single server's data directory no longer joins a cluster by itself.
+- **Breaking:** go through the table of the [upgrade page](https://github.com/WasmKeep/wasmkeep/blob/v0.26.1/docs/deploy/upgrading-to-0.19.md) first. `actor restore` needs every node on 0.19 and the actor then waits 31 seconds, names that start with `WASMKEEP_HOST_` are refused, and a single server's data directory no longer joins a cluster by itself.
 - What a restore, a delete, a rollback or a file write answers holds, also when a node or an answer of the bucket is lost at the wrong moment. SQL limits now stop a statement inside one row and one sort.
 - After a clean stop, a node of a cluster of three was ready in 4 seconds instead of 20. `wasmkeep serve --project` puts a project on one server without a bucket.
 - 0.19 is the last version that takes over apps from older ones: finalize each app at 0.19 before you install 0.20.

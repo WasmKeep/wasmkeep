@@ -413,8 +413,8 @@ export default workflow.define(
 
 - **Start input** in Rust and TypeScript is at most 16,776,960 bytes
   (16 MiB less 256 bytes for the rest of the SQLite row). The runner
-  rejects a larger new input before scheduling work. It reads stored inputs,
-  including those from older versions, in pieces of up to 4 MiB on replay.
+  rejects a larger new input before scheduling work. It reads stored inputs
+  in pieces of up to 4 MiB on replay.
   The output or error shares that row with the input, so leave room for it.
 - **A step's work fits in one event**: under 30 s of wall clock and the
   event's 50 ms of CPU, less what replay used. Longer work goes to
@@ -424,8 +424,7 @@ export default workflow.define(
   16 MiB SQL result limit. Replay still decodes each recorded position
   in one event, so CPU time and memory can limit a run. Keep large data
   elsewhere and record a reference. The [Rust measurement](benchmarks.md#workflow-replay-against-recorded-steps)
-  of 7.7 ms for 5,000 steps predates paging. The tables are unchanged.
-  An older runner still needs the whole history to fit in one SQL result.
+  of 7.53 ms for 5,000 steps used unpaged history.
 - **Large inputs cost CPU in TypeScript on QuickJS**, the default engine,
   which interprets: the input is read in every event, and a step that
   sends it as a request body copies it again. In the example, a 64 KiB
@@ -439,9 +438,7 @@ export default workflow.define(
 - **Failover**: an instance is unavailable until a peer frees its dead
   node's actors (15 to about 16 s after that node's last write,
   [how](cluster.md#how-it-works)) and its actor is restored, and its alarm
-  fires late, as for any actor: 24 s at the median and 36 s at worst with
-  nodes next to their bucket, over twelve hours
-  ([measured](benchmarks.md#three-nodes-against-a-real-bucket)).
+  fires late, as for any actor.
 
 The example in [`examples/workflows`](../examples/workflows) runs an order
 through every case above.

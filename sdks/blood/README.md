@@ -110,11 +110,9 @@ key-value, queue and workflow clients. The C SDK has them all: add a function to
 - **No pointers or `size_t` in a C struct** on wasm32: Blood refuses them. Pass scalars and slices, as
   `flat.c` does.
 
-## Size and memory
+## Component size
 
-The counter is 70 KB. A resident counter takes about what C's does: 162 to 244 KB with Blood and 148 to 198 KB
-with C, over five and seven runs of 1,000 actors on one busy workstation (the growth of the server's resident
-memory, wasmkeep 0.18.3). These are measured by hand, not by `bench/run.sh`: a scale, not a benchmark.
+The counter is 70 KB.
 
 ## Tests
 

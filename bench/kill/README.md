@@ -2,12 +2,10 @@
 
 Three nodes on three machines and a real bucket, one node killed with SIGKILL
 every few minutes, and afterwards every acknowledged durable write looked for,
-through each node and in the bucket alone. The gates, and the results of the
-run on 0.18.2, are in
-[`bench/results/2026-12-24-v0.18.2-kill-test`](../results/2026-12-24-v0.18.2-kill-test/gates.md).
+through each node and in the bucket alone. See the [test criteria](../results/2026-12-29-v0.26.0-kill-test/gates.md)
+and [results for 0.26.0 on 2026-12-29](../results/2026-12-29-v0.26.0-kill-test/README.md).
 
-- `crates/wasmkeep-cli/tests/soak.rs` makes the main load and the kills, as in
-  the earlier runs (docs/benchmarks.md, "Three nodes against a real bucket").
+- `crates/wasmkeep-cli/tests/soak.rs` drives the [main load and kills](../../docs/benchmarks.md#what-the-soak-measures).
 - `bench/ledgerload` and `extra.py` add writes that carry an id, in a strict, a
   batched and a `peer-held` class, plain writes told apart, and WebSocket
   rooms.
@@ -15,13 +13,13 @@ run on 0.18.2, are in
   request.
 - `run.sh` runs all of it and the reads (`collect.py`); `check.py` gives the
   verdict.
-- [`PLAN.md`](PLAN.md) says what a kill test must contain, from 0.19 on.
+- [`PLAN.md`](PLAN.md) says what a kill test must contain.
 - `tamper.sh`, as `KILL_TAMPER` of a run of 360 s, takes acknowledged writes
   away near its end: the verdict must then be FAIL.
 
 - `pairs.py` is another test on the same nodes: it kills an actor's node and its
   witness together, round after round, and `pairs_check.py` judges the rounds
-  ([gates](../results/2026-12-24-v0.18.3-two-nodes-lost/gates.md)).
+  ([gates](../results/2026-12-29-v0.26.0-kill-test/gates.md)).
   Its rounds `hung` need `uploads.py` before each node's bucket: a relay that reads the
   requests, signs them again and holds only the uploads of segments
   ([gates](PLAN.md#uploads-that-hang-the-gates)).
@@ -51,15 +49,15 @@ run on 0.18.2, are in
    wasmkeep-cli --test soak`) and four guests (`bench/ledger`, `bench/room`,
    `bench/keeper` and the server's test actor) from the tag under test, so that they use its
    interface.
-2. On a new bucket prefix, before any node: `wasmkeep app format --enable
-   --app kill/held`; deploy `kill/main` with `t` and `tb` (the test actor),
+2. Set `KILL_BUCKET` to a fresh test prefix. Before starting any node, run
+   `wasmkeep app format --enable --app kill/held --bucket "$KILL_BUCKET"`. Then deploy `kill/main` with `t` and `tb` (the test actor),
    `ledger`, `ledgerb` and `room` (`--writes ledgerb=batched --writes tb=batched`);
    deploy `kill/held` with `ledgerh`, `hledger` and `hledgerb`
    (`--writes hledgerb=batched`).
 3. On each machine, `node.py` with `wasmkeep serve --node-file`: node ids `a`,
    `b`, `c` and hostname `t` for `kill/main`, `held-a`, `held-b`, `held-c` and
    hostname `held` for `kill/held`; `POST /start` to each.
-4. `wasmkeep cluster upgrade finalize --app kill/held --yes`, then deploy
+4. Run `wasmkeep cluster upgrade finalize --app kill/held --bucket "$KILL_BUCKET" --yes`, then deploy
    `kill/held` again with `--writes ledgerh=peer-held` too.
 5. `run.sh`, then copy each node's events file beside its results as
    `events-a.jsonl`, `events-b.jsonl`, `events-c.jsonl` and its log as `node-a.log`

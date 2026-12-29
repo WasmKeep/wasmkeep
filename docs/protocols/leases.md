@@ -86,7 +86,7 @@ live 5f0c1d2e3a4b5c6d
 1767000000000
 node-a
 http://10.0.0.1:8080
-0.20.0
+0.27.0
 default/default
 https://10.0.0.1:8443
 <pins>
@@ -163,10 +163,10 @@ app:
 
 ```text
 wasmkeep-floor 1
-0.19
+0.27
 ```
 
-An app with encrypted state has one more line
+An app with encrypted state has one more line, `state-sealed` with a counter once finalized at 0.27
 ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). Any other body
 stops the start. When the floor is written is in
 [ADR 0043](../adr/0043-rolling-upgrades.md).
@@ -187,7 +187,7 @@ The steps, in this order:
    keeps two processes off one disk. It never proves who owns an actor.
 2. **Test the bucket's conditional writes** on an object under `probe/`.
 3. **Read the upgrade floor.** A floor above this version stops the start, and so
-   does an unreadable one. So does a floor below 0.19, or none, in an app that has
+   does an unreadable one. So does an unsupported or missing floor, in an app that has
    actors in the bucket or another registered node. Then read the app's generation floor
    ([ADR 0045](../adr/0045-the-generation-floor-of-a-restored-app.md)).
 4. **Check the versions of the other nodes**

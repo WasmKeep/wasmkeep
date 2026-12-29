@@ -1,5 +1,7 @@
 # WasmKeep and celld
 
+The 2026-11-11 tests measured WasmKeep 0.2.0 code (`488369d` on one node, `c556110` on three) against celld v0.6.3.
+
 [celld](https://github.com/denoland/celld) and WasmKeep solve the same
 problem the same way: Durable Object-style actors on your own servers,
 each with its own SQLite database, replicated to an S3-compatible bucket,
@@ -11,7 +13,6 @@ and three nodes with a node killed under writes, five runs with the nodes'
 data on disk and five on tmpfs
 ([measured](benchmarks.md#three-nodes-wasmkeep-against-celld)).
 Everything else describes how the two are built, from their documentation.
-celld v0.6.3 was measured.
 
 ## Two meanings of durable
 
@@ -84,8 +85,8 @@ on disk, unless tmpfs is named.
   actors were writable again after 9 to 10 s on celld against 15 to 16 s
   on WasmKeep (medians, data on disk), celld sooner in every run; both are
   close to their default lease timings (10 s and 15 s). A celld
-  node starts in about 0.1 s; a WasmKeep cluster node's first start checks
-  for 15 s that no other process has its node id before it listens, and a
+  node started in about 0.1 s. In these tests a WasmKeep cluster node waited
+  15 s to check for another process with its node ID before listening. A
   node restarted after its peers fenced it was ready in about 1.6 s.
 - **Durable writes on three nodes with data on disk, waiting for the
   bucket: close, celld ahead.** In bucket mode, eight clients completed
@@ -113,7 +114,7 @@ on disk, unless tmpfs is named.
   mode answers writes sooner than waiting for the bucket, and by how much.
 - **Nodes on separate machines.** The three nodes ran as processes on one
   machine and shared its disk.
-- **Longer runs.** WasmKeep has a twelve-hour soak against a real bucket
+- **Longer runs.** The 2026-12-29 WasmKeep 0.26.0 test ran for two hours against a real bucket
   ([measured](benchmarks.md#three-nodes-against-a-real-bucket)); celld was
   run for minutes.
 

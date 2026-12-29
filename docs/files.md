@@ -9,11 +9,11 @@ design is [ADR 0030](adr/0030-files-and-static-assets.md); static files
 served as they are deployed are [static assets](static-assets.md), a
 separate feature.
 
-**Files are encrypted in the bucket only if you turn it on,** app by app: for
-[a new app](deploy/encrypting-an-app.md#a-new-app-with-its-files) from 0.26, for
-[one that is there already](deploy/encrypting-an-app.md#the-files-of-an-app-that-is-there-already) from 0.27. In every other
-one, also one of which only the state is encrypted, whoever can read the bucket can read them. Names and
-sizes are never hidden.
+**Turn on file encryption app by app,** either for
+[a new app](deploy/encrypting-an-app.md#a-new-app-with-its-files) or
+[an existing one](deploy/encrypting-an-app.md#the-files-of-an-app-that-is-there-already).
+Encrypting actor state alone still leaves files readable to anyone with
+read access to the bucket. Names and sizes are never hidden.
 
 ## Writing and reading
 
@@ -248,7 +248,7 @@ const up = blobs.linkUpload("uploads/7f3a9c", { size, contentType: "image/jpeg" 
   a bucket that write is one conditional `PUT`, which takes at most
   16 MiB, so an upload link allows 16 MiB at most there. For larger
   files, send them to the actor in chunks through a stream
-  (`open_write`). Larger presigned uploads may come in a later release.
+  (`open_write`).
 - **Node links** are `/_wasmkeep/blobs/v1/<token>` on the app's public
   port, under the app's own hostname: the node file's `blob-link-base`
   when set, else `https://` and the app's first hostname, else
@@ -417,20 +417,13 @@ bucket is the backstop:
   namespace nothing names. Expire objects under `<prefix>state/*/*/blobs/`
   older than the longest a file must live only if the app keeps no file
   that long; otherwise leave them, they cost storage only (and count in the
-  app's stored bytes). From 0.6.0 to 0.17.5, in a bucket with a prefix, files
-  whose removal at the delete failed or was cut short were left this way too,
-  and up to 0.17.6, in any bucket, when the node that checks ran no actor in the
-  day after. Up to 0.19.2 it was so in every app without the
-  [recorded-head format](cluster-upgrades.md#the-recorded-head-ownership-format)
-  (the default) for an actor that was not running, and in any app for an
-  upload that landed more than an hour after the delete:
-  `wasmkeep_blob_sweeps_total{outcome="aged_out"}` counted the deletes whose
-  check was given up, most of which left no file. From 0.19.3 the check is made
-  in each of these cases, and given up only when no file is there; the counter
+  app's stored bytes).
+  The sweep checks again while files remain. A counter
+  (`wasmkeep_blob_sweeps_total{outcome="aged_out"}`)
   and one line in the log, with the folder, say when files wait for more than
-  25 hours. What an earlier version left is not found again (a folder
-  `blobs/<epoch>/<class>/<id>/` of the app is that of the actor whose name has
-  the SHA-256 `<id>`): do not delete it by hand, since an actor made again at
+  25 hours. A folder `blobs/<epoch>/<class>/<id>/` belongs
+  to the actor whose name has
+  the SHA-256 `<id>`. Do not delete it by hand, since an actor made again at
   the same name keeps its files there too. The lifecycle rule above is the way
   to remove it. An
   [in-place restore](deploy/backup-and-restore.md#restore-an-online-archive)

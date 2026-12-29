@@ -18,7 +18,7 @@ if the run later fails or is cancelled.
 
 Use `workflow.wasm` from `wasmkeep-components-<version>.tar.gz`, a file of the
 [release](https://github.com/WasmKeep/wasmkeep/releases) that matches your node.
-Verify the archive against the signed `SHA256SUMS`. The licenses are in it. The older
+Verify the archive against the signed `SHA256SUMS`. The licenses are in it. The components
 `workflows-orders.wasm` and `workflows-ledger.wasm` serve the replay example.
 
 To build from source, run these commands from the repository root.

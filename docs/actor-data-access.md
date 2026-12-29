@@ -217,21 +217,19 @@ outcome are in the live bucket, so `--resume` takes neither `--from` nor
 changed head; `--no-wait` returns the request id immediately, and `--wait`
 defaults to 120 seconds (maximum 3000).
 
-From 0.19, every node of the app must run 0.19, stopped ones included: the command
-names those that do not, and writes nothing. **During an upgrade restore no single
-actor,** with an older command either: a node of 0.18 lets the actor run at once. Just after an upgrade, or a start of the actor's node, the
+Finish upgrading every node of the app before restoring an actor.
+Just after an upgrade, or a start of the actor's node, the
 restore first waits up to about 45 seconds. An actor of a sharded map is refused
 unless [the map is held](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 
-For an app that is encrypted in the bucket (from 0.22; 0.21 and before restore into
-none), give its key with `--secrets-key`, and the backup's with `--from-secrets-key` if it is
+For an app that is encrypted in the bucket, give its key with `--secrets-key`, and the backup's with `--from-secrets-key` if it is
 another. What is staged is then encrypted too. An actor of an encrypted backup is
 refused for an app that is not encrypted: it would be in the clear there.
 
 With `--at` and `writes = "peer-held"`, a write from before that moment can still be on
 its witness only, for up to two seconds, or for longer if the owner is gone. The owner
 looks for one after it has flushed. If there is one, the restore is refused and nothing
-is replaced: ask again, and it is in what is restored (from 0.19).
+is replaced: ask again, and it is in what is restored.
 
 The replacement is a **new write**, at the owner's current generation and a
 new transaction id. It does not rewind or edit history. A batched owner flushes
@@ -240,8 +238,7 @@ undo needs a retained position or a backup. An app restore fence or tombstone
 blocks the job. A request predating a later delete cannot resurrect that data;
 an intentional undo of a delete needs a new request, usually from a backup.
 Nor is it carried out in another app: if the app is deleted and created again, or restored
-as a whole, before the request ends, it is refused and nothing is replaced (from 0.26.1, on
-every node of the app; beside an older node the command warns).
+as a whole, before the request ends, it is refused and nothing is replaced.
 
 Validation, the initial `--if-head` comparison and restore fences run before
 any socket disruption. Only once a validated replacement starts draining do
@@ -266,7 +263,7 @@ alone does not.
 
 ### While a restored actor waits
 
-From 0.19 the actor does not run for **about 31 seconds** after its restore, and
+The actor does not run for **about 31 seconds** after its restore, and
 the command says so:
 
 ```
@@ -300,11 +297,9 @@ of the platform: an HTTP request, a message in a queue. If that matters, stop th
 traffic to the actor before the restore, for longer than your clients wait.
 
 **Numbers that the actor gave.** A counter in the actor's own tables goes back with
-the rows, so it gives numbers again that somebody holds already. The SDK's patterns
-count on from the clock after a restore (from 0.19.3: the key-value store, queues,
-rooms, aggregation trees). Before 0.20 they do not notice one case: the whole app restored
-from a backup that was taken before such an SDK ran in the actor. Restore that actor once
-more, by itself, to now. In your own tables that is yours to do: compare the
+the rows, so it gives numbers again that somebody holds already. The SDK's key-value store, queues,
+rooms and aggregation trees continue numbering from the clock after a restore.
+In your own tables that is yours to do: compare the
 [incarnation](concepts.md#incarnations) with one that you stored, or give random ids.
 
 An actor can also [tell that it was restored](concepts.md#incarnations).

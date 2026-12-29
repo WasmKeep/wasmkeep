@@ -269,6 +269,16 @@ class Changelog(unittest.TestCase):
     LONG = ('An introduction.\n\n### Added\n\n' + '- An addition.\n' * 500 + '\n### Changed\n\n- A change.\n\n'
             '### Fixed\n\n' + '- A fix.\n' * 1000)
 
+    def test_menu_moves_the_last_release_with_its_parts(self):
+        current = '- [0.13.0](changelog/0.13.0.md)\n  - [0.13.0, part 2](changelog/0.13.0-2.md)\n'
+        older = '  - [0.12](changelog/0.12.md)\n\n# Design decisions\n'
+        archive = '- [Earlier releases]()\n'
+        pages = rb.note_pages('0.13.1', '2026-12-09', self.LONG)
+        self.assertEqual(rb.list_pages('# Changelog\n' + current + archive + older, '0.13.1', pages),
+                         '# Changelog\n- [0.13.1](changelog/0.13.1.md)\n'
+                         '  - [0.13.1, part 2](changelog/0.13.1-2.md)\n' + archive +
+                         '  - [0.13.0](changelog/0.13.0.md)\n    - [0.13.0, part 2](changelog/0.13.0-2.md)\n' + older)
+
     def test_long_notes_are_cut_at_a_section(self):
         self.assertEqual([path for path, _ in rb.note_pages('0.13.1', '2026-12-09', 'Short.\n')],
                          ['docs/changelog/0.13.1.md'])

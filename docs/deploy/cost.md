@@ -38,10 +38,9 @@ bill, for one app and a month of 30 days:
 Each app more in the same processes adds a little more than the first one did.
 
 The counts come from [the model of an idle
-cluster](../cluster.md#what-an-idle-cluster-asks-of-the-bucket), for an app
-finalized at 0.17 or later. For three nodes, a [measurement of
-0.18.0](../benchmarks.md#bucket-requests-at-rest) agrees with it. It has no
-actors: alarms, open sockets and actors that wake add to it.
+cluster](../cluster.md#what-an-idle-cluster-asks-of-the-bucket), for a
+finalized app with no actors ([measurements](../benchmarks.md#bucket-requests-at-rest)).
+Active alarms, open sockets and actors that wake add to it.
 
 ## A cluster at work
 

@@ -1,9 +1,9 @@
 # Scheduled report, in Python
 
-**Prepared example: production scheduled jobs are not enabled in this build.**
-The [scheduled jobs guide](../../docs/scheduled-jobs.md) describes the contract,
-operator commands and remaining enablement boundary. This is separate from the
-existing `jobs` examples of key-value, queue and workflow clients.
+This [scheduled job](../../docs/scheduled-jobs.md) runs in a versioned app.
+Finish any cluster upgrade before deploying it. Every live node must support jobs.
+`wasmkeep dev` does not run schedules. For queue and key-value clients,
+see the separate [jobs example](../jobs).
 
 Build from this directory using the repository's [language toolchains](../../docs/languages.md):
 

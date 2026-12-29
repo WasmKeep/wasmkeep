@@ -42,15 +42,21 @@ the component carries an interpreter or a managed runtime, and is larger.
 
 ### Today
 
+The [workstation counter measurements](benchmarks.md#the-same-counter-in-every-language)
+are from 2026-11-10 (WasmKeep 0.2.0 code, build `e3856a5`). The
+[standard Go comparison](benchmarks.md#standard-go-against-tinygo-and-rust)
+used build `3f8f7b56` on 2026-12-18. Component sizes below are for the
+examples and can differ from those builds.
+
 | Language | Tier | Class | How it becomes a component | WASI 0.3 | Why this tier |
 | --- | --- | --- | --- | --- | --- |
-| **Rust** | Supported (Recommended) | N | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | Verified: the [counter](../examples/counter-p3) passes the server's 0.3 tests ([below](#wasi-03)) | SDK, examples, [tutorial](tutorials/first-actor.md); 99 KB; 104 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
-| **TypeScript / JavaScript** | Supported (embedded runtime) | T | [`@wasmkeep/sdk`](../sdks/typescript): esbuild, then componentize-qjs (QuickJS embedded, pre-initialized); or [ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS) (StarlingMonkey) with `--engine starlingmonkey` ([below](#typescript-on-quickjs)) | QuickJS: upstream (componentize-qjs 0.6; WasmKeep pins 0.5, built sync). StarlingMonkey: in progress | Counter, chat room and [jobs app](../examples/ts-jobs) (KV and queue clients) pass on both engines. QuickJS, the default: 1.7 MB; 230 µs of CPU per request (2.2× Rust) and 741 KB per actor (3×) ([measured](benchmarks.md#the-same-counter-in-every-language)), few Web APIs. StarlingMonkey: Web APIs and 1.5× faster plain JavaScript, for 4.6× the memory per actor ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)) |
-| **Go (TinyGo)** | Supported | N | [Go SDK](../sdks/go); TinyGo 0.45 or newer `-target=wasip2`, which writes a component directly | None | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 192 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go) |
-| **Python** | Supported (embedded runtime) | T | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Upstream (componentize-py 0.26); not tried in WasmKeep | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass, and outbound HTTP (`http.fetch`, `http.fetch_all`) passes the shared fetch tests. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)) |
-| **C / C++** | Supported | N | [C SDK](../sdks/c) over `wit-bindgen c`; clang and wasi-libc from wasi-sdk's `wasm32-wasip2` target, no adapter | Limited upstream (a `wasm32-wasip3` target; C async bindings in progress) | Counter, [chat room](../examples/c-chat-room) and [jobs app](../examples/c-jobs) (KV and queue clients) pass, and so do the scaling patterns' callers; 63 KB. On the previous link (the WASI 0.1 adapter, 170 KB) it performed like Rust: 110 µs of CPU per request, 244 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language)); not measured again on this link. Outbound HTTP (`wk_http_fetch`, `wk_http_fetch_all`) passes the shared fetch tests |
-| **Zig** | Supported | W | [Zig SDK](../sdks/zig) over the C SDK; the WASI 0.1 adapter | None (its bindings have no async) | Counter, [chat room](../examples/zig-chat-room) and [jobs app](../examples/zig-jobs) (KV and queue clients) pass, and so do the scaling patterns' callers; 30 KB, the smallest. Performs like Rust: 107 µs of CPU per request, 242 KB per actor (with `--stack 1048576`; Zig's 16 MiB default stack takes megabytes more) ([measured](benchmarks.md#the-same-counter-in-every-language)). Outbound HTTP (`wk.fetch`, `wk.fetchAll`, over the C SDK's) passes the shared fetch tests |
-| **Go (standard)** | Supported, by exception until 2027-03-10 (embedded runtime) | T | [Go SDK](../sdks/go#standard-go), the same source as on TinyGo; [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27 (`scripts/install-standard-go.sh` installs both, pinned) | Limited upstream (async worlds need a patched Go, golang/go#76775) | Counter, [chat room](../examples/go-std-chat-room) and [jobs app](../examples/go-std-jobs) (KV, queue and workflow clients) pass, and outbound HTTP and alarms; 2.75 MB. On a 4-vCPU VM, 526 µs of CPU per request (1.5× Rust, 1.3× TinyGo) and 1.89 MB per actor (7.5× Rust), with a shorter tail than TinyGo ([measured](benchmarks.md#standard-go-against-tinygo-and-rust)); see [standard Go](#standard-go-through-componentize-go). Exception: its nightly case reaches 90 days green on 2027-03-10 |
+| **Rust** | Supported (Recommended) | N | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | Verified: the [counter](../examples/counter-p3) passes the server's 0.3 tests ([below](#wasi-03)) | SDK, examples, [tutorial](tutorials/first-actor.md); 99 KB; 109 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
+| **TypeScript / JavaScript** | Supported (embedded runtime) | T | [`@wasmkeep/sdk`](../sdks/typescript): esbuild, then componentize-qjs (QuickJS embedded, pre-initialized); or [ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS) (StarlingMonkey) with `--engine starlingmonkey` ([below](#typescript-on-quickjs)) | QuickJS: upstream (componentize-qjs 0.6; WasmKeep pins 0.5, built sync). StarlingMonkey: in progress | Counter, chat room and [jobs app](../examples/ts-jobs) (KV and queue clients) pass on both engines. QuickJS, the default: 1.7 MB; 249 µs of CPU per request (2.3× Rust) and 742 KB per actor (3×) ([measured](benchmarks.md#the-same-counter-in-every-language)), few Web APIs. StarlingMonkey: Web APIs and 1.5× faster plain JavaScript, for 4.7× the memory per actor ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)) |
+| **Go (TinyGo)** | Supported | N | [Go SDK](../sdks/go); TinyGo 0.45 or newer `-target=wasip2`, which writes a component directly | None | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 192 KB. 278 µs of CPU per request (2.6× Rust) with a p99 up to 40× its median (the garbage collector), 388 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), direct host calls without the SDK wrapper); see [Go](#go) |
+| **Python** | Supported (embedded runtime) | T | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Upstream (componentize-py 0.26); not tried in WasmKeep | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass, and outbound HTTP (`http.fetch`, `http.fetch_all`) passes the shared fetch tests. 18.7 MB, the largest; 283 µs of CPU per request (2.6× Rust) and 8.0 MB per actor (32×) ([measured](benchmarks.md#the-same-counter-in-every-language)) |
+| **C / C++** | Supported | N | [C SDK](../sdks/c) over `wit-bindgen c`; clang and wasi-libc from wasi-sdk's `wasm32-wasip2` target, no adapter | Limited upstream (a `wasm32-wasip3` target; C async bindings in progress) | Counter, [chat room](../examples/c-chat-room) and [jobs app](../examples/c-jobs) (KV and queue clients) pass, and so do the scaling patterns' callers; 63 KB. The benchmark used the WASI 0.1 adapter (170 KB), with 114 µs of CPU per request, 244 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language)); the native target was not measured. Outbound HTTP (`wk_http_fetch`, `wk_http_fetch_all`) passes the shared fetch tests |
+| **Zig** | Supported | W | [Zig SDK](../sdks/zig) over the C SDK; the WASI 0.1 adapter | None (its bindings have no async) | Counter, [chat room](../examples/zig-chat-room) and [jobs app](../examples/zig-jobs) (KV and queue clients) pass, and so do the scaling patterns' callers; 30 KB, the smallest. Performs like Rust: 119 µs of CPU per request, 241 KB per actor (with `--stack 1048576`; Zig's 16 MiB default stack takes megabytes more) ([measured](benchmarks.md#the-same-counter-in-every-language)). Outbound HTTP (`wk.fetch`, `wk.fetchAll`, over the C SDK's) passes the shared fetch tests |
+| **Go (standard)** | Supported, by exception until 2027-03-10 (embedded runtime) | T | [Go SDK](../sdks/go#standard-go), the same source as on TinyGo; [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27 (`scripts/install-standard-go.sh` installs both, pinned) | Limited upstream (async worlds need a patched Go, golang/go#76775) | Counter, [chat room](../examples/go-std-chat-room) and [jobs app](../examples/go-std-jobs) (KV, queue and workflow clients) pass, and outbound HTTP and alarms; 2.75 MB. On a 4-vCPU VM, 526 µs of CPU per request (1.5× Rust, 1.3× TinyGo) and 1.89 MB per actor (7.5× Rust), with a shorter tail than TinyGo ([measured](benchmarks.md#standard-go-against-tinygo-and-rust)); see [standard Go](#standard-go-through-componentize-go). Its exception requires 90 days of passing nightly tests by 2027-03-10 |
 | **D** | Experimental | W | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Unknown | Counter, [chat room](../examples/d-chat-room) and [jobs app](../examples/d-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 88 KB. Missing for Supported: the batch helper for outbound HTTP, and numbers from `bench/run.sh` (see [D](#d)) |
 | **MoonBit** | Experimental | M | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | In progress upstream | Counter, [chat room](../examples/moonbit-chat-room) and [jobs app](../examples/moonbit-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 49 KB. Missing for Supported: the batch helper, numbers from `bench/run.sh`, and a year without a breaking upstream change (the language is pre-1.0) (see [MoonBit](#moonbit)) |
 | **C# / .NET** | Experimental (spike; embedded runtime) | N | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | In progress upstream | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK or chat room, and no published numbers yet (`bench/run.sh` measures it as `wasmkeep-csharp` when .NET is installed); every tool is preview (see [C#](#c-spike)) |
@@ -72,9 +78,9 @@ Supported languages, the [API reference](reference/api.md) says what each has.
 | Requests out | One at a time | One at a time | One at a time | One at a time | - |
 | Key-value, queue and workflow clients | Yes | Yes | None | None | - |
 | [Files](files.md) | None | None | None | None | - |
-| [PostgreSQL, MySQL, Redis, NATS](connections.md) | None | None | None | None | - |
+| [PostgreSQL, MySQL, Redis, NATS, S3](connections.md) | None | None | None | None | - |
 | Sharded maps, directories, counting trees | None | None | None | None | - |
-| The [database](database.md), big rooms, typed clients, fronts | None | None | None | None | - |
+| The [database](database.md) client, big rooms, typed clients, fronts | None | None | None | None | - |
 
 What an SDK lacks can still be called: it is all in the
 [WIT files](../crates/wasmkeep-wit/wit/actor.wit), and each of these SDKs is built on bindings generated
@@ -138,6 +144,19 @@ and both share an opt-in error envelope for HTTP failures
 The release's files are signed:
 [check a download](deploy/single-node.md#1-install-the-binary).
 
+### Scheduled jobs and workflows
+
+The [Rust scheduled report](../examples/scheduled-job) shows how to save a run ID
+with the effect so a retry returns the same answer. The example also comes
+in [TypeScript](../examples/ts-scheduled-job), [Python](../examples/py-scheduled-job),
+[Go](../examples/go-scheduled-job) (both compilers), [C](../examples/c-scheduled-job)
+and [Zig](../examples/zig-scheduled-job). See [scheduled jobs](scheduled-jobs.md)
+for deployment and delivery limits.
+
+Write [replay workflows](workflows.md) in Rust or TypeScript. Use
+[named step handlers](named-steps.md) in Rust, Python, Go, C or Zig.
+The TypeScript client can start and follow a named run.
+
 ### Several outbound requests at once
 
 A handler is synchronous: one outbound request waits for its answer
@@ -161,7 +180,7 @@ open together.
 | --- | --- |
 | Rust | `http::fetch_all` |
 | TypeScript (both engines) | `http.fetchAll` |
-| Go (TinyGo) | `FetchAll` |
+| Go (TinyGo and standard) | `FetchAll` |
 | Python | `http.fetch_all` |
 | D, MoonBit, Blood, Goose | One request at a time (`fetchUrl`, `fetch_url`, `fetch`, `try_fetch`); no batch helper yet |
 | C, Zig | `wk_http_fetch_all`, `wk.fetchAll` |
@@ -177,27 +196,12 @@ that has it, and `db_langs` runs every client against a real handler.
 | Language | Database handler | Database client |
 | --- | --- | --- |
 | Rust | `db::handle`, `db::migrate` | `db::Client` |
-| TypeScript (both engines) | Not planned: `db.wasm` | `db.Client` |
-| Any | `db.wasm` of a release, from 0.21 | |
-| Python | Not planned | `db.Client` |
-| Go (TinyGo and standard) | Not planned | `db.New` |
-| C (`wasmkeep_db.c` in the build) | Not planned | `wk_db_query`, `wk_db_exec`, `wk_db_batch`, `wk_db_read` |
-| Zig (the same) | Not planned | `wk.db.Client` |
-| D, MoonBit | Not planned | `actors.call` with the [format](adr/0029-a-database-client-as-an-sdk-pattern.md#the-wire-format) |
-
-### Next, in order
-
-1. **The batch helper for D and MoonBit**
-   ([several outbound requests at once](#several-outbound-requests-at-once)).
-2. **Go (TinyGo) bindings** on a maintained generator.
-3. **Numbers** from `bench/run.sh` for D and MoonBit.
-4. **A C# SDK** on the bindings the [spike](#c-spike) uses.
-
-**Recipes** through the C SDK, the way Zig does: Nim (which compiles to C)
-and Odin should work (C-sized components); Swift and Haskell are possible
-with more effort (no bindings generator, larger runtimes). None has been
-built, so they are unlisted until a counter passes
-([how a recipe enters](language-support.md#8-community-sdks-and-recipes)).
+| TypeScript (both engines) | `db.wasm` | `db.Client` |
+| Python | `db.wasm` | `db.Client` |
+| Go (TinyGo and standard) | `db.wasm` | `db.New` |
+| C (`wasmkeep_db.c` in the build) | `db.wasm` | `wk_db_query`, `wk_db_exec`, `wk_db_batch`, `wk_db_read` |
+| Zig (the same) | `db.wasm` | `wk.db.Client` |
+| D, MoonBit | `db.wasm` | `actors.call` with the [format](adr/0029-a-database-client-as-an-sdk-pattern.md#the-wire-format) |
 
 ### Unlisted (watch)
 
@@ -222,10 +226,8 @@ looked at on 2026-12-24.
 
 ## The same in every language
 
-Each SDK gives the same answers, whatever the language: one script of requests, with one expected
-answer each, is asked of an actor in every language (`crates/wasmkeep-server/tests/languages.rs`).
-
-Among them:
+The supported SDKs share tests for the same requests and expected answers
+(`crates/wasmkeep-server/tests/languages.rs`). These tests check the following behavior.
 
 - An actor without a WebSocket hook refuses the connection. One with only a hook for messages accepts
   it. (Rust cannot tell a hook left out from one that does nothing: there, accept it in
@@ -246,16 +248,15 @@ Among them:
   kills the node and reads on another one, in each language.
 - Files are written under the same conditions, and refused with the same kinds: `conflict` when the
   condition did not hold, `unavailable` when it is not known whether the write landed
-  ([files](files.md#writing-over-a-file)). Not in D and MoonBit.
+  ([files](files.md#writing-over-a-file)).
 - PostgreSQL, MySQL, Redis and NATS ([connections](connections.md)) give the same values, and each error
-  the same kind, text and answer to "may it have run?" and "is it safe to run again?". Not in D and
-  MoonBit.
+  the same kind, text and answer to "may it have run?" and "is it safe to run again?".
 - The client of a [big room](designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
-  publishes and reads the history with the same bytes and errors. Not in D and MoonBit; the front that
-  lets browsers join is in any of them.
+  publishes and reads the history with the same bytes and errors. Any supported language can provide
+  the front that lets browsers join.
 - Who sent a request is the app's front, another actor by its address, or outside. What a client says of
   itself in the caller's header never counts: the node takes it away, and a value the node would not send
-  is outside. Not in D and MoonBit.
+  is outside.
 - An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.
@@ -264,8 +265,7 @@ Not every SDK has everything yet. What Rust, TypeScript, Python, Go, C or Zig la
 them has it is in [one list](reference/api.md#what-an-sdk-does-not-have), each with its issue or the reason
 why it is not planned. CI fails when a host function, a module or a shared test file of one SDK is missing
 in another and is not in that list. It does not compare the functions inside a module that both have, but for
-those in the [tables of the clients](reference/api.md#the-clients). D and MoonBit have less:
-their rows in [the table](#which-language-to-use) say what.
+those in the [tables of the clients](reference/api.md#the-clients). See the [experimental SDKs](#what-the-experimental-sdks-lack) for their limits.
 
 ### Random numbers, and what a build freezes
 
@@ -278,7 +278,7 @@ program runs when an instance starts.
 | Language | For ids, tokens and secrets | Two instances draw the same from |
 | --- | --- | --- |
 | Rust | `getrandom`, `rand::rng()`, `uuid` | - |
-| TypeScript | `crypto.randomUUID()`, `crypto.getRandomValues()` (on QuickJS from 0.20.1) | `Math.random()` on QuickJS before 0.20.1: **all of it, everywhere**. From 0.20.1 only what the top of a module drew |
+| TypeScript | `crypto.randomUUID()`, `crypto.getRandomValues()` | Values drawn with `Math.random()` at the top of a module during the QuickJS build |
 | Python | `secrets`, `uuid.uuid4()`, `os.urandom()` | A `random.Random()` made at the top of a module. `random.random()` and the like are right. `hash()` of a text is the same in every instance too |
 | Go, both compilers | `crypto/rand` | - |
 | C | `arc4random()`, `getentropy()` | `rand()` without `srand()`: C defines it so |
@@ -308,10 +308,10 @@ it once and stays:
 | TypeScript (StarlingMonkey) | 0.7 ms | 1.1 ms | 13.3 MB |
 | Python | 1.5 ms | 1.9 ms | 18.7 MB |
 
-Means of 3,000 requests, one after another, on an AMD Ryzen 9 7950X that did other
-work too ([the file](../bench/results/2026-12-26-0b0d24d2-fronts.csv),
+Each mean covers 3,000 requests in sequence on 2026-12-26. The test used
+build `0.20.1+0b0d24d24fd5` on an AMD Ryzen 9 7950X running other work ([the file](../bench/results/2026-12-26-0b0d24d2-fronts.csv),
 [how to run it](../bench/README.md)). A second run was within a third of these.
-TinyGo is not measured yet.
+This test did not measure TinyGo.
 
 - **Rust**, **C** or **Zig** for a busy front: what it takes to start cannot be seen.
 - **TypeScript** on QuickJS, or **Go**, for most: some two thousand requests a second
@@ -365,9 +365,9 @@ The counter, the chat room and the jobs app pass the same tests on both
 engines (`crates/wasmkeep-server/tests/languages.rs`, `tests/chat.rs`,
 `tests/jobs_langs.rs`). Measured on one machine
 ([benchmarks](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)),
-QuickJS against StarlingMonkey: 1.7 MB instead of 13.4 MB, 741 KB of
-memory per resident actor instead of 3.4 MB, and 230 µs of CPU per request
-instead of 368 µs on the counter; but 5.8 ms instead of 3.8 ms on plain
+QuickJS against StarlingMonkey: 1.7 MB instead of 13.4 MB, 742 KB of
+memory per resident actor instead of 3.46 MB, and 249 µs of CPU per request
+instead of 394 µs on the counter; but 5.8 ms instead of 3.8 ms on plain
 JavaScript work.
 
 Choose StarlingMonkey when the code (or an npm package it uses) needs the
@@ -457,11 +457,8 @@ the counter, chat room and jobs app of TinyGo, unchanged, pass the same
 tests as on TinyGo ([`go-std-counter`](../examples/go-std-counter),
 [`go-std-chat-room`](../examples/go-std-chat-room),
 [`go-std-jobs`](../examples/go-std-jobs)), and `Fetch` and `FetchAll`
-give the same answers as on TinyGo (`fetch_langs.rs`). Go's runtime
-assumes it owns all linear memory past its data while the WASI 0.1
-adapter needs memory before Go starts, which blocked an earlier attempt;
-with componentize-go it does not show: the component instantiates,
-survives hibernation and restarts.
+give the same answers as on TinyGo (`fetch_langs.rs`). Components built with
+componentize-go instantiate, hibernate and restart.
 
 What works:
 
@@ -474,7 +471,7 @@ What works:
   builds with `go build` for `wasip1` builds here.
 
 Trade-offs, measured on one 4-vCPU cloud VM in one run with TinyGo (on
-its earlier `wit-bindgen-go` bindings) and Rust
+the `wit-bindgen-go` bindings) and Rust
 ([benchmarks](benchmarks.md#standard-go-against-tinygo-and-rust)):
 
 - **Memory.** 1.89 MB per resident actor, 7.5× Rust's and 5× TinyGo's:
@@ -483,8 +480,7 @@ its earlier `wit-bindgen-go` bindings) and Rust
   shorter tail than TinyGo: reads at p99 in 1.0 ms against 1.9 ms.
 - **Size and start.** 2.75 MB, most of it Go's runtime (stripping custom
   sections saves under 3%), against 116 KB on TinyGo in the same run
-  (192 KB since the TinyGo SDK moved to `wit-bindgen go` and frees what
-  the host writes); the node's first compile of it takes about 1.4 s, a
+  (192 KB with the current SDK); the node's first compile of it takes about 1.4 s, a
   new actor's first request 4.1 ms.
 - **Rough edges.** The build needs `-buildvcs=false` inside a git
   checkout. Installed with `go install`, componentize-go downloads its
@@ -645,10 +641,7 @@ the Rust crate and every other SDK manifest, changed together. Use the SDK
 with the same version as the server you run: other pairings are not
 tested.
 
-Every release so far targets `wasmkeep:actor@0.2.0`. That one SDK version
-was also `0.2.0` is a coincidence.
-
-The WIT package version is another number: it is the version of the
+The SDK targets `wasmkeep:actor@0.2.0`. The WIT package version identifies the
 interface between a component and the host
 ([`actor.wit`](../crates/wasmkeep-wit/wit/actor.wit)), and changes only when
 what it already has changes. An addition keeps it, and a component built
@@ -682,16 +675,14 @@ SDK's is `WASMKEEP_SDK_VERSION` in `wasmkeep.h`, the Zig SDK's `version` in
 
 The patterns (the key-value store, the queue, workflows, rooms, the
 directory, shards, aggregation, the `db` migrations) keep their rows in
-tables of their own, named `wasmkeep_*`, in the actor's database. From
-`0.14.1` the Rust and TypeScript SDKs keep one row per pattern in the
+tables of their own, named `wasmkeep_*`, in the actor's database. The Rust and TypeScript SDKs keep one row per pattern in the
 table `wasmkeep_schema` (`pattern`, `version`): the version of the form
 its tables are in, written when the pattern creates them. A pattern's
 init reads it first, and fails, naming the pattern and both versions,
 when it names a version later than the SDK reads: a later SDK release
 wrote those tables, and this one would misread them. Deploy that release,
-or a later one. No row is version 1, the form the `0.14.0` SDKs wrote: a
-database written before `0.14.1` opens unchanged, and the init writes
-nothing to it. Every form is version 1 so far. The forms each SDK writes
+or a later one. If the row is missing, init assumes version 1 and leaves the
+database unchanged. Every form is version 1 so far. The forms each SDK writes
 are listed in
 [`conformance/schema/patterns.json`](../conformance/schema/patterns.json),
 which both SDKs' tests check.
@@ -703,32 +694,29 @@ the old, then the new again. So a release that changes them follows one of two w
   default. Where its statement is an `INSERT OR REPLACE`, a row that it writes again gets the default too. So the new code
   must be right about rows that the old code wrote or changed since. The column goes into `added` in `patterns.json`, and the
   change needs a test that runs the statements of the release before on the new tables, as
-  [those of the queue of 0.25.0](../conformance/schema/queue-0.25.0.json) are. The queue's `settled_attempt` (0.26) is the
-  first. A new index that is not `UNIQUE`, or a new table that the old code can do without, is the same case. The table
+  [the queue tests](../conformance/schema/queue-0.25.0.json) do for `settled_attempt`.
+  A new index that is not `UNIQUE`, or a new table that the old code can do without, is the same case. The table
   `wasmkeep_schema` itself gets no column: the SDKs for Go, Python and C fill it by position.
 - **Anything else raises the version:** another type or meaning of a column, one that is gone or renamed, a new table that the old code
   would have to keep up. The init changes the tables and the row in `wasmkeep_schema` in one transaction, and writes the row over an older one.
-  Older SDKs then refuse the actor's pattern, so **going back means restoring a backup**: the page on upgrading says so.
+  An SDK that cannot read the new version refuses the pattern. **To roll back to that SDK, restore a backup.**
 
 Outside this check are the indexes, which SQLite keeps right whoever writes, and two tables of a big room: `wasmkeep_pusher_idle`, where a
 pusher begins after a cold start, and `wasmkeep_room_confirm`, a setting that each init writes again. A wrong or missing row there
 costs a round of catching up, never a message ([why](adr/0066-what-two-sdk-releases-share.md#5-what-no-form-lists)).
 
-**Classes and callers built with different releases.** The paths between them (`wasmkeep-queue/v1`, ...) keep their bytes, so any two releases since 0.15 work
-together, in either order. What a release adds has a path of its own. A class that is older than its caller refuses it, and does nothing. A caller
-from 0.27 says so, and names the class to build again; an older one can call it a failed call, which may have been done.
+**Classes and callers built with different releases.** A versioned path
+such as `wasmkeep-queue/v1` keeps the same bytes. New operations have
+their own paths. A class refuses an unknown path without doing the work.
+The caller names the class to rebuild.
 
-**A class's pattern data does not move between SDK languages.** A workflow's step results are
-stored as the code encodes them (a `Stored` value in Rust, JSON in
-TypeScript), which no column type tells apart. From 0.27 an instance has a mark that says whose they are, and a class in the other
-language refuses it with a message that says so. Give the new class another name, and let the old one finish its instances. One that an SDK
-before 0.27 started has no mark: keep its class in its language until it has ended. A sharded map, a directory, an aggregation tree and a big room are the exception: the Rust classes take over what
-the TypeScript ones wrote ([map](kv-and-queues.md#from-the-typescript-classes-to-the-components),
-[tree](designing-for-hot-actors.md#add-into-an-aggregation-tree),
-[room](designing-for-hot-actors.md#from-typescripts-own-classes)). Not back: TypeScript's pusher refuses
-what the Rust one has written. Of the other SDKs, those for Go, Python and C
-keep one table, the replies of a [workflow's step handler](workflows.md), in
-the same form and with the same bytes as in Rust.
+**Keep a stateful class in its SDK language.** A workflow stores step results
+as a `Stored` value in Rust or JSON in TypeScript. The column type cannot
+tell them apart. A workflow class refuses an instance marked for the other
+language. Keep even unmarked instances in their original language. Give
+the new class another name and let the old one finish its instances.
+The Go, Python and C SDKs store [step handler](named-steps.md) replies
+in the same form and with the same bytes as Rust.
 
 **The scaling patterns' callers.** The aggregation tree
 ([ADR 0047](adr/0047-aggregation-trees-on-the-directory.md)) and the
@@ -736,8 +724,8 @@ sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) have node classe
 (shard, keeper, directory) are Rust, and a release carries them [as
 components](kv-and-queues.md#the-map-without-a-rust-toolchain): no language needs a class of its own.
 A tree's (leaf, sum) are [a component
-too](designing-for-hot-actors.md#add-into-an-aggregation-tree). TypeScript had its own until 0.21.
-The Go and Python SDKs also have their callers: `directory` (a
+too](designing-for-hot-actors.md#add-into-an-aggregation-tree). The TypeScript SDK has clients for both.
+The Go and Python SDKs provide `directory` (a
 map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
 (`kv.NewMap` in Go, `kv.MapClient` in Python) and `shard.Admin`
 ([Go](kv-and-queues.md#go), [Python](kv-and-queues.md#python)), and so do

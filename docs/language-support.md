@@ -1,6 +1,6 @@
 # Guest language support policy
 
-Status: final, 2026-12-15.
+See [Languages](languages.md) for builds, examples and the features available in each SDK.
 
 ## 1. What this policy covers
 
@@ -43,7 +43,7 @@ How a toolchain produces a component decides what a developer has to do and what
 | **W: WasmKeep-wrapped** | The toolchain builds a WASI 0.1 reactor module that already contains the bindings; **WasmKeep's tooling** applies the preview1 adapter it pins and checks the result | WasmKeep: the adapter is pinned per release and its output is covered by the shared tests in CI | Zig, D (the SDKs' build scripts over `scripts/componentize-core.sh`; `wasmkeep build` applies the same adapter) |
 | **A: user-run adapter** | The same conversion, but the **developer** obtains the adapter, chooses its version and runs the step | The developer | Any recipe outside WasmKeep's tooling |
 
-Precedence: when WasmKeep's tooling supplies and pins the adapter, the path is **W**; it is **A** only when the developer supplies or versions the adapter. A language whose toolchain gains a native target moves from W to N when its SDK switches (C and C++ did, with wasi-sdk's `wasm32-wasip2`).
+Precedence: when WasmKeep's tooling supplies and pins the adapter, the path is **W**; it is **A** only when the developer supplies or versions the adapter. A language whose toolchain gains a native target moves from W to N when its SDK switches.
 
 **What the adapter changes, whoever runs it** (classes W and A, and class T tools that use it internally):
 - **The language's own runtime sees only WASI 0.1**: no sockets and no HTTP from its standard library. Outbound HTTP through the SDK works, because `wasi:http` and the whole WasmKeep world are bound by the bindings as real component imports and exports; the adapter is not in that path.
@@ -150,7 +150,6 @@ Rules:
 - **Whose failure it is.** A red case caused by a WasmKeep regression or a CI outage is WasmKeep's bug: it is fixed, and it never counts against the language. Only failures of the language's toolchain, its bindings or its SDK count toward a move.
 - **Reviews.** Every minor release checks each language against its tier's criteria, and no language goes more than a quarter unchecked. Watch notes are re-checked each quarter.
 - **Immediate review** on a security advisory in a toolchain or an embedded runtime, or when an upstream project is archived or declared unmaintained.
-- **History.** Every move is added to section 11.
 
 **WebAssembly features gate artifacts, not languages.** A component that needs a core feature the node is built without (garbage collection, exceptions, threads) cannot run, whatever language produced it. Enabling such a feature is its own decision, taken in the 1.0 decision record at the latest. A feature alone does not make a language usable: it still needs bindings and a build path. Until then Kotlin, Java, Scala, Dart and OCaml stay Unlisted for their garbage-collected outputs.
 
@@ -170,7 +169,7 @@ Rules:
 - **Licences.** A WasmKeep release lists the adapter it bundles and that adapter's licence. A component that embeds a runtime carries that runtime's licence; the language page names each runtime so you can check its terms before distributing a component.
 - **Measurements.** For each language with numbers, the docs publish component size, cold start, CPU per request (median and tail), memory per resident actor and peak memory, as far as `bench/run.sh` measures them, with the machine, the versions and the command to reproduce them. They are measured values, not thresholds or budgets: no tier requires a number to be below a limit, and limits are a property of the node, not of the tier.
 
-## 10. Placement (2026-12-24)
+## 10. Placement
 
 | Language | Class | Tier | WASI 0.3 | Reason and stated limits |
 |---|---|---|---|---|
@@ -181,7 +180,7 @@ Rules:
 | Python | T | **Supported** (embedded runtime) | Upstream (componentize-py 0.26) | Maintained tool, core list complete (outbound HTTP: `http.fetch` and `http.fetch_all`), numbers. The largest component |
 | C / C++ | N | **Supported** | Limited (wasi-sdk has a `wasm32-wasip3` target; C async bindings in progress) | Native target, core list complete (outbound HTTP: `wk_http_fetch` and `wk_http_fetch_all`), numbers. Built with wasi-sdk's `wasm32-wasip2` target, with no adapter |
 | Zig | W | **Supported** | None (its bindings have no async) | Core list complete over the C SDK (outbound HTTP: `wk.fetch` and `wk.fetchAll`), numbers |
-| Go (standard) | T | **Supported, by exception until 2027-03-10** (criterion 5; embedded runtime) | Limited (componentize-go builds async worlds only with a patched Go, for `runtime.wasiOnIdle`, golang/go#76775, not in a Go release; the 0.2 world builds with a released Go) | Maintained tool, core list complete (alarms included, on both Go paths), numbers, tools pinned by digest. Its chat room and jobs app entered nightly CI on 2026-12-10, so the 90 days of green nightly end on 2027-03-10; ends by: that window passing green; otherwise Experimental. Its component carries Go's runtime: 2.75 MB and 1.89 MB per resident actor, against 116 KB and 368 KB on TinyGo (its earlier bindings) in the same run |
+| Go (standard) | T | **Supported, by exception until 2027-03-10** (criterion 5; embedded runtime) | Limited (componentize-go builds async worlds only with a patched Go, for `runtime.wasiOnIdle`, golang/go#76775, not in a Go release; the 0.2 world builds with a released Go) | Maintained tool, core list complete (alarms included, on both Go paths), numbers, tools pinned by digest. Its chat room and jobs app entered nightly CI on 2026-12-10, so the 90 days of green nightly end on 2027-03-10; ends by: that window passing green; otherwise Experimental. Its component carries Go's runtime: 2.75 MB and 1.89 MB per resident actor, against 116 KB and 368 KB on TinyGo with `wit-bindgen-go` in the [same run](benchmarks.md#standard-go-against-tinygo-and-rust) |
 | D | W | **Experimental** | Unknown | Missing the batch helper (criterion 4) and numbers (criterion 6); `-betterC` only |
 | MoonBit | M | **Experimental** | In progress (its bindings model `future` and `stream`; untried) | Missing the batch helper and numbers; a breaking upstream change in 2026 (criterion 3) |
 | C# / .NET | N | **Experimental** (embedded runtime) | In progress | A counter on the raw bindings; no SDK, and every upstream release is a preview (criteria 3 to 6) |
@@ -192,27 +191,10 @@ Rules:
 | Swift | - | **Unlisted (watch)** | - | No WASI 0.2 target and no guest bindings generator |
 | Ruby, PHP, Lua | - | **Unlisted (watch)** | - | No componentizer for an arbitrary world; `wit-dylib` is the likely route |
 | Grain, Crystal, Elixir / Erlang | - | **Unlisted** | - | No component output found |
-| AssemblyScript, JavaScript via Javy | - | **Unlisted** | - | Core modules only, by their projects' choice (carried over from an earlier check, not re-verified on this date) |
+| AssemblyScript, JavaScript via Javy | - | **Unlisted** | - | Core modules only, by their projects' choice (carried over from an earlier check, not re-verified on 2026-12-24) |
 
 No language is Partial / community today.
 
-## 11. Tier history
-
-| Date | Language | Change | Reason |
-|---|---|---|---|
-| 2026-12-15 | All | This policy replaces the tiers Recommended, Supported, Experimental, Not yet | "Recommended" becomes a label of Supported; "Not yet" becomes Unlisted |
-| 2026-12-15 | Zig, C / C++ | "Recommended once it has a guide" dropped | One language carries the label |
-| 2026-12-15 | Python, C / C++, Zig | Supported by exception until 0.18 | Outbound HTTP missing from the SDK (criterion 4) |
-| 2026-12-15 | Go (TinyGo) | Supported by exception until 0.18 | Bindings generator marked unmaintained upstream (criterion 2) |
-| 2026-12-18 | Go (TinyGo) | Supported (exception ended) | The SDK moved to `wit-bindgen go`, maintained upstream, and carries the patched runtime support it needs on TinyGo (criterion 2 met) |
-| 2026-12-18 | C / C++ | Build class W to N; tier unchanged | The SDK links with wasi-sdk's `wasm32-wasip2` target, so the toolchain writes the component and no adapter is involved |
-| 2026-12-18 | Go (standard) | Supported by owner exception: 90-day nightly window ends 2027-03-10 | Every other criterion holds: numbers measured, tools pinned by digest, alarms in the shared tests (criterion 5 excepted) |
-| 2026-12-18 | Python | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper (criterion 4 met) |
-| 2026-12-18 | C / C++ | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper (criterion 4 met) |
-| 2026-12-18 | Zig | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper, over the C SDK's (criterion 4 met) |
-| 2026-12-24 | Blood | Unlisted (watch) to Experimental | A counter passes the shared test in nightly CI, on an SDK over the C SDK |
-| 2026-12-24 | Goose | Unlisted (watch) to Experimental | A counter passes the shared test in nightly CI, on an SDK over the C SDK |
-
-## 12. Review of this policy
+## 11. Review of this policy
 
 The policy itself is reviewed at each minor release with the placements, and before `1.0`. A change to a criterion is announced one minor release before it can demote a language.

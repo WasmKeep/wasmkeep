@@ -85,10 +85,10 @@ docker compose kill b                                                           
 curl -fsS --retry 40 --retry-delay 1 http://127.0.0.1:8081/actor/counter/alice    # 8082 if you killed a
 ```
 
-The actor comes back on
-another node 15 to about 21 s after the node's last heartbeat (10 s
-lease plus 5 s grace, up to a watch period more, then a restore from the
-bucket), with the value the last `POST` answered. Until then a request
+Another node can take the actor about 15 to 16 seconds after the
+[last heartbeat](../../docs/failover-and-scaling.md#a-node-that-dies) (10 s lease,
+5 s grace and up to a second to spread the checks). It then restores from
+the bucket, with the value the last `POST` answered. Until then a request
 waits or gets a `503`; `--retry` asks again. Do it within 30 s of the
 `POST`: an actor left alone longer is asleep, and no node runs it.
 `docker compose start b` brings the node back. Logs:

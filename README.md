@@ -1,36 +1,27 @@
 # WasmKeep
 
-**Run many tiny stateful actors on servers you own, using languages whose
-toolchains support WasmKeep's WASI 0.2 component interfaces.**
+WasmKeep runs **stateful actors on your own servers**. Write a WebAssembly
+component once and give each chat room, device or customer a name. WasmKeep
+creates an actor for each name, with its own SQLite database. The actor
+handles one event at a time. Different actors run in parallel.
 
-WasmKeep is a self-hosted platform for *actors*: small programs that each own a
-piece of state (a chat room, a user's session, a game lobby, a rate limit, a
-device) and handle one event at a time. Each actor is a WebAssembly component
-with its own SQLite database. Think **Cloudflare Durable Objects, but for
-standard Wasm components, on your own machines.**
+If you know Cloudflare Durable Objects, the model will feel familiar.
+You choose the machines, the language and, for a cluster, the bucket
+that holds your data. A single server needs no bucket.
 
 [Documentation](https://docs.wasmkeep.dev) ·
 [Your first hour](docs/tutorials/first-actor.md) ·
 [What it is good for today](#what-it-is-good-for-today) (alpha) ·
 [Changelog](CHANGELOG.md)
 
+<a id="install"></a>
+
 ## Start here
 
-On Linux, x86_64 or aarch64 (glibc 2.28 or newer). The latest version, into `~/.local/bin`:
-
-```bash
-curl -fsSL https://wasmkeep.dev/install.sh | sh
-```
-
-It checks the download's checksum, and its signature if you have cosign
-([the script](scripts/install.sh)). One fixed version, with the script of that release:
-
-```bash
-v=0.27.0
-curl -fsSL "https://raw.githubusercontent.com/WasmKeep/wasmkeep/v$v/scripts/install.sh" | sh -s -- --version "$v"
-```
-
-Or by hand:
+Install WasmKeep 0.27.0 on Linux (x86_64 or aarch64, glibc 2.28 or newer).
+You need `curl`. For this Rust example, install [rustup](https://rustup.rs)
+with Rust 1.97 or later and a C linker (`sudo apt install build-essential`
+on Debian or Ubuntu, `sudo dnf install gcc` on Fedora).
 
 <!-- test: download -->
 ```bash
@@ -49,10 +40,10 @@ export PATH="$HOME/.local/bin:$PATH"
 wasmkeep --version
 ```
 
-Make an app in Rust ([in TypeScript](docs/tutorials/first-actor.md#2-make-an-app)
-too) and run it. Rust needs [rustup](https://rustup.rs) and a C linker (`cc`: `sudo apt install build-essential`, or `sudo dnf install gcc`);
-TypeScript needs Node.js 22 or later, newer than Debian 13 and Ubuntu 24.04 install it; Python
-needs 3.10 or later, on Debian and Ubuntu with `python3-venv`.
+Check for `OK` and the version number. The checksum detects a damaged
+download. To check who built the binary, [verify the signature](docs/deploy/single-node.md#1-install-the-binary).
+
+Create a counter app and add the Rust target it uses.
 
 <!-- test: new-rust -->
 ```bash
@@ -60,12 +51,14 @@ wasmkeep new hits --lang rust && cd hits
 rustup target add wasm32-wasip2
 ```
 
+Build the app and leave the development server running.
+
 <!-- test: dev -->
 ```bash
 wasmkeep dev
 ```
 
-In a second terminal:
+In a second terminal, increment one counter twice and read another.
 
 <!-- test: try -->
 ```bash
@@ -74,198 +67,94 @@ curl -X POST localhost:8080/actor/counter/alice   # 2
 curl localhost:8080/actor/counter/bob             # 0, another actor
 ```
 
-**[Your first hour](docs/tutorials/first-actor.md)** goes on from here, with the
-same app and nothing to clone: change the code, restart it, run it on three
-nodes, kill the one that holds your data and see the data come back, then
-restore a backup somewhere else. Then put the app on
-[one server](docs/deploy/single-node.md): no account and no bucket.
+The URL names the class (`counter`) and the actor (`alice` or `bob`).
+Both run the same code. Each has its own count. Save a change to the
+handler and `wasmkeep dev` rebuilds it. Restart the server in the same
+directory and the counts are still there.
 
-On macOS and Windows there is no binary yet:
-[what to do there](docs/deploy/toolchain.md#on-macos). Every file of a release
-is signed: [check the signature](docs/deploy/single-node.md#1-install-the-binary).
-Other ways to install, and an SDK for each language: [below](#install).
+If a reply gets lost, retrying this `POST` counts the hit twice.
+[Your first hour](docs/tutorials/first-actor.md#4-change-the-handler)
+shows how to give each hit an ID so a retry counts only once. Continue
+with the same app to try three nodes and restore a backup.
 
-> **Status: alpha.** What works today: actors with their own SQLite
-> database, one-event-at-a-time execution, hibernation, alarms that fire at
-> least once, calls between actors, WebSockets that stay open while an actor
-> sleeps, hot reload, and **clusters**: several nodes on one S3-compatible
-> bucket, each actor on one node at a time, its database replicated to the
-> bucket and restored elsewhere when a node dies (free on another node 15
-> to about 16 s after its last write, then the restore;
-> [how it works](docs/cluster.md#how-it-works)), and `wasmkeep deploy` for new versions of
-> an app. **39 nodes killed under load in two hours on 0.18.2:
-> 868,801 acknowledged durable writes, none lost, none doubled**
-> ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)), and none by itself in the runs
-> [on 0.19.0](bench/results/2026-12-25-v0.19.0-kill-test/README.md), which lists those that did not pass too. Plain
-> writes may be lost; a durable one is answered once it is in the bucket (or on
-> another node, where a class asks for that).
-> [What it is good for today](#what-it-is-good-for-today), and the
-> [roadmap](ROADMAP.md).
->
-> **Scale, as measured so far** (before 0.1.0, builds of 2026-11-05; one
-> workstation, data in RAM, in-memory bucket; [benchmarks](docs/benchmarks.md#restart-and-alarm-recovery-against-actor-count)):
-> a node with 100,000 actors on its disk serves 4 ms after a restart and
-> re-arms their alarms within 12 s; the 10,000 pending alarms of a node
-> that dies fire on the others within about 4 minutes at default timings
-> (23.2 s measured with timings at a tenth of the defaults; the 4 minutes
-> is a ×10 estimate). Millions of actors are a goal, not
-> yet measured.
+For other setups, see the [installer](docs/tutorials/first-actor.md#other-ways-to-install),
+[prebuilt counter](docs/tutorials/first-actor.md#try-the-counter-without-a-compiler),
+[source build](docs/tutorials/first-actor.md#building-from-source),
+[server image](deploy/compose/README.md#the-image-on-its-own) and
+[toolchain image](docs/deploy/toolchain.md). There is no native release
+binary for macOS or Windows. See [the tutorial](docs/tutorials/first-actor.md)
+for options on those systems.
 
-## Why WasmKeep
+## What it is good for today
 
-- **No locks, no data races on an actor's state.** Each actor handles one
-  event at a time, in arrival order. Two requests to the same chat room can
-  never interleave. Different actors run in parallel, so what an actor
-  learns from another actor or an outside system can still change between
-  two of its events.
-- **State next to the code.** Every actor gets a real SQLite database, private
-  to it. No separate database to run, size or connect to.
-- **Cheap when idle.** An idle actor's Wasm instance is released: it costs
-  disk, plus a little host state for any open WebSocket. It wakes in about
-  a millisecond on the node that holds its data (measured before 0.1.0), with
-  its pending alarm and even its open WebSockets. In a cluster, a wake first
-  takes the actor's ownership in the bucket: 116 ms at the median on three
-  servers ([measured](docs/benchmarks.md#durable-counter-writes-and-wake-from-idle)).
-- **Languages with WASI 0.2 component toolchains.** Actors implement
-  WasmKeep's component interfaces; an app can be polyglot, its actors in
-  different languages calling each other. SDK capabilities and runtime
-  tradeoffs vary. Rust, TypeScript, Python, C, Zig and Go (TinyGo and
-  standard Go) have SDKs and pass the same
-  tests; D, MoonBit, Blood and Goose are experimental, and a C# counter
-  builds through componentize-dotnet; more are next ([languages](docs/languages.md)). An
-  actor imports WasmKeep's own interfaces (`wasmkeep:actor`, for storage,
-  alarms, calls and sockets) besides WASI, so it runs on a host that
-  implements them: WasmKeep today.
-- **Sandboxed.** Each actor runs in its own Wasm instance with no
-  filesystem, raw sockets or environment access, outbound HTTP to public
-  addresses only by default (the node's own left out), and no data but its own
-  database. A CPU
-  budget per event, memory limits and SQL limits per actor: a guest that
-  loops forever is stopped and its caller gets a 500, while other actors
-  keep running. Every actor
-  of a node shares one process, so this is not a boundary for hostile
-  tenants yet
-  ([security model](docs/security.md)).
-- **Survives a dead server.** Run several nodes on one S3-compatible bucket
-  and each actor's database is replicated to it; when a node dies, another
-  takes its actors over (15 to about 16 s after the node's last write,
-  then the restore). Writes made with `exec-durable` are
-  acknowledged only once they are in the bucket, so they survive the node
-  (a class may opt in to an acknowledgement once a second node
-  holds the write, the bucket's upload right behind:
-  [writes held by a peer](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer));
-  ordinary writes are replicated right after the event and can be lost with
-  the node in that moment ([the replication contract](docs/cluster.md)). No
-  consensus cluster to operate: the bucket holds the leases, the ownership
-  records and each actor's replicated database. A node cut off from it for
-  8 s stops serving its actors until it reaches the bucket again.
-- **Built to operate.** `wasmkeep cluster status` reads a cluster's state
-  from the bucket alone; `wasmkeep cluster drain` empties a node before you
-  replace it, moving its actors and their alarms, and `wasmkeep actor move`
-  moves one; `wasmkeep secrets` keeps
-  an app's secrets sealed in the bucket and changes them without a deploy;
-  old history and deploys are garbage-collected
-  ([running a cluster](docs/cluster.md)).
-- **Yours to run.** One binary on a VPS is a complete deployment. Apache-2.0.
-  No WasmKeep account or service fee. You pay your provider's compute,
-  storage, request and network charges.
+WasmKeep is **alpha**. Use it for side projects, internal tools, prototypes
+and staging with code you trust. Keep [backups](docs/deploy/backup-and-restore.md)
+and test a restore. Keep another copy of data you cannot afford to lose.
+Before 1.0 a minor release can change an interface or a stored format.
+Read the [upgrade guide](docs/cluster-upgrades.md) before changing versions.
 
-## Who it is for
+A good use case has many independent pieces of state. Choose a name for
+each piece and let the requests that need it meet at that actor.
 
-- **Teams that like the Durable Objects programming model** but want to run
-  it themselves, in Rust, TypeScript, Python, C, Zig or Go.
-- **Companies that need on-premises or sovereign deployments**: everything
-  runs on your hardware, and replication goes to any S3-compatible bucket
-  (AWS S3, Cloudflare R2, MinIO, Ceph...).
-- **SaaS products with a state for each customer**: automations, limits,
-  sessions, each with its own database and resource limits, in code you wrote.
-  Code your customers write is not for today: the sandbox protects the host
-  from buggy actors, and is not yet a promise against a hostile one
-  ([security model](docs/security.md)).
-- **Edge and IoT deployments**: a single small binary per site.
+- **One actor per [chat room](examples/chat-room).** WebSocket messages
+  and HTTP requests queue up together. When the room goes quiet, its
+  Wasm instance leaves memory. Its database, pending alarm and open
+  WebSockets survive hibernation.
+- **One actor per [API key](examples/rate-limiter).** Check and update a
+  limit in one handler. No other event on that actor can change the count
+  in the middle. An alarm can reset the window.
+- **One actor per [order](examples/shop).** Save the order and use an
+  alarm to [call an outside API](docs/apis-outside.md). Alarms can fire
+  more than once. Make the effect safe to repeat. For work on a calendar,
+  [schedule a job](docs/scheduled-jobs.md) and save the run ID with its effect.
 
-It is not a replacement for Postgres and stateless servers: it is for the
-parts of an application where that stack gets awkward (state many requests
-fight over, WebSockets that must meet, timers, per-customer isolation).
-[Who it is for, and real-world use cases](docs/use-cases.md) compares the
-two and walks through each pattern.
+Adding nodes helps when the work divides among actors. One busy actor
+still handles one event at a time. See [designing for hot actors](docs/designing-for-hot-actors.md)
+for ways to split the work. For joins, reporting or transactions across
+customers, keep a shared database such as [PostgreSQL](docs/connect-postgres.md).
+[Use cases](docs/use-cases.md) walks through that choice.
 
-## How it compares
+Actors run on Wasmtime. You can mix Rust, TypeScript, Python, Go, C and Zig
+in one app. A class implements WasmKeep's interfaces alongside WASI 0.2.
+[Languages](docs/languages.md) covers SDKs, experimental languages, build
+tools and runtime costs.
 
-| | Language of your code | Stateful actors | Self-hosted, with failover | Wake / cold start |
-| --- | --- | --- | --- | --- |
-| **WasmKeep** | Any WASI 0.2 component (Rust, TypeScript, Python, C, Zig, Go today) | Yes, SQLite per actor | Yes: nodes on one S3 bucket, actors free on another node 15 to about 16 s after a node dies, then the restore | ~1 ms wake on one node, 116 ms in a three-server cluster (median); ~20 µs instantiate |
-| Cloudflare Workers + Durable Objects | JS/TS; Rust, Python and others via Wasm inside a JavaScript isolate | Yes | The managed platform: no. `workerd`: yes since December 2026, on one bucket ([experimental](https://workerd.dev/docs/cluster/)) | ms |
-| [celld](https://daily.dev/posts/celld-self-hosted-distributed-durable-objects-sxggesxkd.md) | JavaScript | Yes, SQLite per cell | Yes (alpha), S3 as coordinator | ~4 ms wake |
-| [Rivet](https://rivet.dev) | Mostly JS/TS | Yes | Yes | ms |
-| [Golem](https://github.com/golemcloud/golem) | TypeScript, Rust, Go and others, compiled to Wasm | Yes, durable actors that replay recorded results | Self-hosted; not compared yet | Not compared yet |
-| [Spin](https://spinframework.dev) / wasmCloud | Wasm components | No (stateless functions) | Yes | µs |
+Each actor has limits on CPU, memory and SQL. Guests have no direct access
+to the host filesystem, raw sockets or the host environment. Outbound HTTP
+defaults to public addresses excluding the node's own. Actors on a node
+share a process. **Do not run hostile tenants together.** There has been
+no independent security audit. Read the [security model](docs/security.md)
+and [current limits](docs/limitations.md).
 
-Cloudflare can run Rust and other languages, compiled to Wasm and hosted inside
-a V8 JavaScript isolate with JavaScript glue, against Cloudflare's own APIs.
-WasmKeep runs standard components directly on Wasmtime, with no JavaScript in
-between, and you run it. [WasmKeep and Cloudflare Workers](docs/compared-with-workers.md)
-says where each is the better choice, and why;
-[WasmKeep and celld](docs/compared-with-celld.md) does the same for
-celld, measured on one node and on three.
+## How it survives a dead server
 
-Our numbers come from [`bench/`](bench/) and are reproducible with
-`./bench/run.sh`: see [Benchmarks](docs/benchmarks.md), including a first
-comparison with Cloudflare's workerd on the same counter. WasmKeep with Rust
-used 81% of workerd's server CPU per request on a 16-core workstation and
-39% on a 4-vCPU VM; its memory per resident actor was about workerd's on
-both (250 KB against 277 KB on the workstation). WasmKeep with TypeScript (on
-QuickJS, the default engine) used about twice Rust's CPU per request.
-We want this comparison measured independently too: see the
-[benchmark showdown goal](ROADMAP.md#stretch-goal-the-benchmark-showdown).
+Run several nodes on one S3-compatible bucket. The bucket holds a lease
+for each node, a record of which node owns each actor and the changes
+to each database. A node cut off from the bucket for 8 seconds stops
+serving its actors. After a node dies, its actors become available for
+takeover about 15 to 16 seconds after its last heartbeat. Another node
+then restores the data. A request can wait or get a `503`.
 
-## Install
+**Choose what a successful write means.** A plain write can be lost if
+the node dies before the upload. By default, `exec-durable` waits for
+the bucket in a cluster and for a disk sync on a standalone node.
+A class can opt into [writes held by a peer](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer).
+Then a second node can hold the write on disk while the upload follows.
+Losing both copies before the upload can lose acknowledged writes.
 
-- **The binary**, for Linux: [Start here](#start-here).
-- **The container image**, for linux/amd64 and linux/arm64:
-  `ghcr.io/wasmkeep/wasmkeep:0.27.0`
-  ([running it](deploy/compose/README.md#the-image-on-its-own)). It serves apps;
-  it does not build them.
-- **The toolchain image**, `ghcr.io/wasmkeep/toolchain:0.21.0`, with `wasmkeep`
-  and the build tools of the languages: for macOS, or to install nothing else
-  ([how](docs/deploy/toolchain.md)).
-- **From source**: `git clone https://github.com/wasmkeep/wasmkeep && cd wasmkeep
-  && cargo build --release -p wasmkeep-cli`, with [rustup](https://rustup.rs).
+In the [2026-12-29 kill test](docs/benchmarks.md#three-nodes-against-a-real-bucket)
+on WasmKeep 0.26.0, three servers underwent 39 process kills in two hours,
+including an upgrade under load. All 845,811 acknowledged durable writes
+survived exactly once. The ledgers lost two plain writes. A separate test
+lost acknowledged peer-held writes when both holders failed. These tests
+did not cut power to the servers or test AWS S3.
 
-To try an actor with no toolchain at all, a release carries the counter example
-already built, in an archive with the ready classes that apps in every language use:
+A backup lets you undo changes that replication faithfully copied. A
+restore rolls back writes after the chosen point. For part of a sharded
+map, [hold the map and follow the repair procedure](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)
+before reopening it.
 
-```bash
-# $v as in "Start here"
-c=wasmkeep-components-$v
-curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
-  tar xz --strip-components=1 "$c/counter.wasm"
-wasmkeep serve --actor counter=counter.wasm
-```
-
-It answers at `localhost:8080/actor/counter/<name>`, and keeps its data under
-`.wasmkeep/data/`. The same counter comes in five other languages:
-`counter-typescript.wasm`, `counter-python.wasm`, `counter-go.wasm` (TinyGo),
-`counter-c.wasm` and `counter-zig.wasm`. The archive's README says what else is
-in it, and `THIRD_PARTY_NOTICES-components.txt` there holds the notices of what is
-compiled into them.
-
-`wasmkeep new` writes a project in Rust, TypeScript, Python or Go, and in the first
-two with a front (a page and an API) if you ask for one:
-[what it writes](docs/tutorials/first-actor.md#starting-a-project-with-wasmkeep-new).
-For the other languages, install the SDK, at the version of your server:
-
-| Language | Install | Start from |
-| --- | --- | --- |
-| Rust | `cargo add wasmkeep-sdk` | [Your first hour](docs/tutorials/first-actor.md) |
-| TypeScript | `npm install @wasmkeep/sdk` | [its README](sdks/typescript/README.md) |
-| Python | `pip install wasmkeep` | [its README](sdks/python/README.md) |
-| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.27.0` | [its README](sdks/go/README.md) |
-| C, Zig | `wasmkeep-c-sdk-0.27.0.tar.gz`, `wasmkeep-zig-sdk-0.27.0.tar.gz` from the release | the README in each archive |
-
-[Languages](docs/languages.md) has the trade-offs of each, with numbers.
-
-## See it survive a kill
+### See it survive a kill
 
 [Your first hour](docs/tutorials/first-actor.md#7-kill-the-node-that-holds-it)
 does it with the binary alone. With containers instead,
@@ -297,99 +186,34 @@ deploy, and Prometheus and Grafana on the same cluster;
 [Running a cluster](docs/cluster.md) has replication, failover and
 `wasmkeep deploy` on your own nodes.
 
+## How it compares
+
+- [Cloudflare Workers and Durable Objects](docs/compared-with-workers.md)
+  offer a managed global network and a JavaScript ecosystem. WasmKeep
+  runs standard components directly on Wasmtime. You operate the servers
+  and pay your provider for compute, storage, requests and traffic.
+  There is no WasmKeep account or service fee.
+- [celld](docs/compared-with-celld.md) also runs SQLite-backed objects
+  on your servers with an S3-compatible bucket. It fits existing Workers
+  code. Compare what each system waits for before acknowledging a write.
+- [Benchmarks](docs/benchmarks.md) compares the same counter on WasmKeep,
+  workerd and celld, with the builds, dates and limits of each test.
+  [Run it yourself](bench/README.md) with `./bench/run.sh` or join the
+  [independent comparison](ROADMAP.md#stretch-goal-the-benchmark-showdown).
+
 ## Learn more
 
-- [What is WasmKeep?](docs/overview.md): the model, use cases, and when *not* to use it
-- [Your first hour](docs/tutorials/first-actor.md), in Rust or TypeScript
-- [Languages](docs/languages.md): which languages work today and how
-- [Language support policy](docs/language-support.md): the tiers, what each promises, and how a language moves
-- [Concepts](docs/concepts.md): addresses, events, life cycle, storage, alarms, calls, WebSockets
-- [API reference](docs/reference/api.md): every host function and hook, with its name in the Rust, TypeScript, Python, C and Zig SDKs
-- [CLI reference](docs/reference/cli.md) and [metrics reference](docs/reference/metrics.md): every command, flag and metric
-- [Troubleshooting](docs/troubleshooting.md): what a 503, 421, 403, 431, 408 or 409 means, a node that is not ready or will not start, and what to do; and a [glossary](docs/glossary.md)
-- Deploying: [one server (VPS)](docs/deploy/single-node.md), [three nodes](docs/deploy/three-nodes.md), [back up and restore the bucket](docs/deploy/backup-and-restore.md), [what it costs](docs/deploy/cost.md)
-- Examples: [counter](examples/counter), [chat room](examples/chat-room) (WebSockets),
-  [rate limiter](examples/rate-limiter) (alarms), [AI agent](examples/agent) (a model over
-  HTTP, a reminder tool on an alarm), [jobs](examples/jobs) (the SDK's
-  [key-value and queue](docs/kv-and-queues.md) patterns, with its clients in every SDK),
-  [sharded KV](examples/sharded-kv) (split and merge ranges under writes),
-  [shop](examples/shop) ([calling outside APIs](docs/apis-outside.md) from an alarm),
-  [orders in PostgreSQL](examples/pg) (a connection binding, writes keyed to be safe to
-  retry; also [in TypeScript](examples/ts-pg)),
-  [Redis and Valkey](examples/redis) (a connection binding, commands, pipelines and atomic
-  blocks; also [in TypeScript](examples/ts-redis)), a
-  [counter built for WASI 0.3](examples/counter-p3) (experimental, opt-in per node), and
-  the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go (TinyGo and standard Go), the counter,
-  chat room and jobs app in D and MoonBit, a counter in C#, Blood and Goose,
-  [workflows](examples/workflows) and [Watch](examples/watch), an uptime monitor (`examples/`)
-- [Running a cluster](docs/cluster.md): replication, failover, forwarding, `wasmkeep deploy`
-- [When a node dies, and how it scales](docs/failover-and-scaling.md): what callers get meanwhile, what adding a node does, what does not happen, and when to keep a database
-- [Roadmap](ROADMAP.md): what is built, what comes next, and what is not planned
-- Design decisions: [docs/adr](docs/adr); how the pieces fit: [Concepts](docs/concepts.md) and [Running a cluster](docs/cluster.md#how-it-works)
-- [Security model](docs/security.md): what is protected, the limits, the known gaps; report vulnerabilities as in [SECURITY.md](SECURITY.md)
+- [Concepts](docs/concepts.md), [examples](examples), [SDK installation](docs/languages.md#getting-an-sdk)
+  and the [API reference](docs/reference/api.md)
+- [One server](docs/deploy/single-node.md), [three nodes](docs/deploy/three-nodes.md),
+  [failover and scaling](docs/failover-and-scaling.md) and [costs](docs/deploy/cost.md)
+- [CLI](docs/reference/cli.md), [metrics](docs/reference/metrics.md),
+  [troubleshooting](docs/troubleshooting.md) and [glossary](docs/glossary.md)
+- [Roadmap](ROADMAP.md), [design decisions](docs/adr) and
+  [reporting vulnerabilities](SECURITY.md)
 
 All of it also builds as a site: `./scripts/docs-site.sh` (needs
 `cargo install mdbook --version 0.5.4`), then open `target/book/index.html`.
-
-## Status
-
-WasmKeep is young and **alpha**: releases remain pre-releases
-([changelog](CHANGELOG.md)). See [current limitations](docs/limitations.md)
-for the restrictions and acceptance work that remain open.
-
-- **Works, and is tested**: everything in the status note at the top,
-  each feature with automated tests, the node lease,
-  replication, the alarm index, draining and moving an actor checked in
-  deterministic simulation on node leases, and an internal
-  security review in ten parts, done during development with AI-assisted
-  adversarial review; no independent third-party audit yet
-  ([security model](docs/security.md#audits)).
-- **Killed under load, on the current line**: 0.18.2 on three servers and
-  OVHcloud Object Storage, two hours, a node killed every three minutes, 39 in
-  all. 868,801 acknowledged durable writes: none lost, none doubled, read through
-  each node and from the bucket alone. All 312 alarms fired. An actor of a killed
-  node takes writes again in 20.8 s at the median, 24.5 s at worst. Two plain
-  writes were lost, as the contract permits
-  ([gates, numbers and what it does not cover](bench/results/2026-12-24-v0.18.2-kill-test/README.md)).
-- **Again on 0.19.0**, eight runs, the longest three hours: servers killed, stopped and started, actors held
-  for longer than their history is kept, and a node killed together with its witness. No
-  acknowledged durable write was lost by itself and none doubled; where a node and its witness died together and the loss
-  was accepted, the newest 2 s at most. Four runs passed; the others are listed with the
-  reason ([results](bench/results/2026-12-25-v0.19.0-kill-test/README.md)).
-- **A short one on 0.20.1**, two hours, 39 nodes killed: 647,561 acknowledged durable writes, none lost, none doubled;
-  the other cells of the test were not run ([results](bench/results/2026-12-26-v0.20.1-kill-test/README.md)).
-- **Earlier, on real infrastructure**: three-node soaks against Cloudflare
-  R2 and OVHcloud Object Storage, from a desktop and from three VPS next
-  to the bucket, 36 nodes killed under load without losing or duplicating
-  an acknowledged durable write (builds from before 0.1.0)
-  ([benchmarks](docs/benchmarks.md#three-nodes-against-a-real-bucket)).
-- **On node leases** (one lease per node, which replaced one per actor:
-  [ADR 0020](docs/adr/0020-one-lease-per-node.md)): a twelve-hour soak
-  before 0.1.0 (build `82dab617`)
-  with no acknowledged durable writes lost or duplicated over 35 kills,
-  writable again in 18.2 s at the median, 24.4 s at p99. Those historical
-  runs included a 90 s recovery (most of it a 56 s restore) and durable
-  write p99 about 1.7 times that of per-actor leases, measured side by side
-  ([benchmarks](docs/benchmarks.md#three-nodes-against-a-real-bucket)).
-  After the upload and restore fixes, the 0.4.2 candidate
-  (`563cb94`, in 0.4.2) ran for two hours: 39 kills, 378,472 acknowledged durable
-  writes, none lost or duplicated; writable again at 17.4 s median,
-  22.5 s p99 and 29.0 s maximum. One plain write was lost, as the contract
-  permits ([result CSV](bench/results/2026-11-14-563cb94-soak-ovh-bhs-3vps-2h-0.4.2-rc.csv)).
-- **Not yet**: weeks of real traffic, a run against AWS S3. What is left is on the [roadmap](ROADMAP.md).
-
-### What it is good for today
-
-- **Side projects, internal tools, prototypes and staging,** on one server or
-  three, with code you wrote or trust. Set up
-  [backups](docs/deploy/backup-and-restore.md) and try a restore once, as for
-  any database; use durable writes for what must not be lost.
-- **Not yet:** the only copy of data you cannot lose, or code from people you do
-  not trust. Before 1.0 a minor version may change the interface or a format;
-  each comes with an [upgrade guide](docs/deploy/upgrading-to-0.18.md).
-- **Read first** if you restore a part of a sharded map whose shards are written in
-  TypeScript, or built with a Rust SDK before 0.19: that can lose acknowledged writes. Move
-  the map to the release's classes first ([current limits](docs/limitations.md)).
 
 If you run WasmKeep for something real, I would like to hear what worked and
 what did not: [open an issue](https://github.com/WasmKeep/wasmkeep/issues/new).

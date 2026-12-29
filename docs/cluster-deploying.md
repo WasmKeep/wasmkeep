@@ -43,9 +43,6 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --rollback
   to deploys and keeps its actors. `wasmkeep app delete` removes an app
   ([Deleting an app](cluster-operations.md#deleting-an-app)).
 
-- Nodes and `deploy` refuse a tenant whose actor state is still where a
-  version before 0.4.0 wrote it, and say how to move it
-  ([upgrading before 0.15](deploy/upgrading-before-0.15.md)).
 - The tenant and app names of a new app match `[a-z][a-z0-9-]{0,63}`; an
   app deployed earlier keeps its name.
 - `deploy` compiles and checks every component before uploading anything;
@@ -56,6 +53,13 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --rollback
   marker (`apps/<tenant>/<app>/changed`), which every deploy, rollback,
   secrets change, delete and restore rewrites; the version is read when
   it changed, and once a minute anyway.
+- **If only the marker write failed, the change already took effect.**
+  Nodes see it within a minute. Check `cluster status` before retrying.
+  Do not repeat a rollback, which would go back one more version.
+  Resuming `app delete` writes the marker again. A deploy with no changes
+  checks the version's objects but does not rewrite the marker. Once a
+  restore or abort has removed its fence, a marker warning does not mean
+  you should repeat the restore. That would start another one.
 - A node may start before the app's first deploy: `serve --app` then logs
   `waiting for the first deploy of TENANT/APP` and reads `current` every
   3 s, as for new versions. Until a deploy lands it does not listen,
@@ -71,7 +75,7 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --rollback
 - An actor never runs older code than it already ran: a node that has not
   caught up yet refuses it (the client retries) and updates at once.
 - Rollback makes the previous version current again (as a new deploy),
-  with its access rules and configuration. From 0.19 it makes a copy of
+  with its access rules and configuration. It makes a copy of
   it in the bucket, a version `V` with an id of its own, so it takes as
   long as that copy; no component is uploaded.
 - Old versions are removed by `wasmkeep deploy` itself, after every deploy
@@ -253,7 +257,7 @@ Access rules ([ADR 0010](adr/0010-who-may-create-an-actor.md)) and plain
 configuration are part of the deployed version
 ([ADR 0013](adr/0013-access-rules-and-config-in-deploys.md)): every node
 applies the same ones, at the same moment as the code they go with, and
-a node started without flags no longer serves a restricted class open.
+a node started without flags still enforces the access rules.
 
 ```bash
 wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo \
@@ -269,6 +273,9 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo \
   configuration. `deploy` prints what changed (class code, rules, the
   names of configuration values) and warns when a class removed with a
   rule leaves an added one open (a rename).
+- **Names starting with `WASMKEEP_HOST_` are reserved for the host.**
+  Keep them out of `--env`, `--front-env`, deployed configuration,
+  required names and secrets.
 - **`--config` is stored in the clear**, as parsed (no comments). Keep
   secrets in the bucket with `wasmkeep secrets set`
   ([Secrets in the bucket](#secrets-in-the-bucket)) or in `serve --env`
@@ -278,10 +285,9 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo \
 - **Rollback** brings back the previous version's rules too. One that
   would make a class more open (`existing` to `open`, say) is refused
   unless `--allow-reopen` is given.
-- **A hold of a sharded map stays until you lift it** (from 0.20): a deploy or rollback
-  that would take `WASMKEEP_SHARD_HOLD` out of a class's configuration by not naming it is
-  refused; `--lift-hold CLASS/MAP` does it on purpose. From 0.20.1 that is so for each map: 0.20.0 let one
-  through that named fewer.
+- **A sharded map stays held until you lift its hold.** A deploy or rollback
+  that omits any map from `WASMKEEP_SHARD_HOLD` is refused unless you
+  explicitly open it with `--lift-hold CLASS/MAP`.
 - New values drop the class's resident instances at their next event (the
   database is kept, `on-init` does not rerun); rules alone do not. A class
   made `internal` closes its open sockets (1008) at their next message.
@@ -382,15 +388,11 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
   lifecycle rule removes them.
 - **Finish with the version that rotated, never with an older one.** The
   secrets key also wraps the data keys of an app whose state you
-  [encrypted](deploy/encrypting-an-app.md) (from 0.22).
+  [encrypted](deploy/encrypting-an-app.md).
   `rotate-key` wraps them again under the new key, with `--all` in every app
   that has some: one without secrets and one that was deleted too. `--finish`
   deletes nothing of an app while one of its data keys does not open with
-  `--new-key`, and names it. **WasmKeep 0.17.5 and earlier know nothing of
-  data keys:** their `rotate-key` wraps none, and their `--finish` says "only
-  key X opens what is left" while the old key may be all that opens an app's
-  state. Do not destroy the old key on the word of such a version: run both
-  steps again with the newer one.
+  `--new-key`, and names it. Keep the old key until both steps succeed.
 - **When `--finish` keeps refusing** over a data key:
   - it is wrapped under the old key only: run `rotate-key` without
     `--finish` again. A command that still held the old key alone may have

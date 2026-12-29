@@ -189,8 +189,8 @@ the queue. Neither limit reserves memory. See [ADR 0065](../adr/0065-sqlite-work
 Omit the rate pair for no app request cap. On a shared node startup
 names each app without one. A deploy or an app restart keeps the credit.
 A process restart refills it. A node without the keys can send a request
-to a capped owner without a rate check. Upgrade all nodes before adding
-the keys and remove them before a downgrade. Older readers reject them.
+to a capped owner without a rate check. Finish the cluster upgrade before
+adding the keys. Remove them before downgrading to a version that rejects them.
 
 See [Several apps on one node](../deploy/several-apps.md) for a complete
 example and the numbers for three nodes.

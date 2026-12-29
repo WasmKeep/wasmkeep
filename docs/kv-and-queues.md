@@ -14,6 +14,10 @@ be Rust or any other SDK: the [TypeScript](#typescript),
 [MoonBit](#moonbit) SDKs have the same
 clients and talk to the same Rust classes.
 
+If a class answers `501` for an operation it does not know, rebuild the
+class with the SDK of its caller or a later one. A `501` tells you nothing
+about whether a key exists.
+
 Those callers need no Rust toolchain: a release carries the two classes
 of [`examples/jobs`](../examples/jobs) already built, as `kv.wasm` (the
 ready-made shard) and `queue.wasm` (its queue class: three attempts, a
@@ -24,7 +28,7 @@ notices of the libraries compiled into them.
 a clone instead.
 
 ```bash
-# $v: the version of your wasmkeep binary, 0.27.0 or later
+v=0.27.0   # the version your nodes run
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/kv.wasm" "$c/queue.wasm"
@@ -59,7 +63,7 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
 
 - **Keys** are bytes, up to 1 KiB (`&str` works). **Values** up to
   16 MiB less 64 KiB. This leaves room for the SQL result and reply.
-  The fixed shard reads larger values written by older releases in parts.
+  The fixed shard reads larger stored values in parts.
   For values over 16 MiB less 20 bytes, upgrade both shard and client.
   The first reply gives the version, expiry and length. A second call
   reads the bytes at that version. If the key changes or expires between
@@ -122,7 +126,7 @@ use wasmkeep_sdk::directory::Directory;
 wasmkeep_sdk::export!(Directory);
 ```
 
-No Rust toolchain is needed: from 0.20 a release carries both classes
+No Rust toolchain is needed. The release includes both classes
 [as components](#the-map-without-a-rust-toolchain). Then, from any other actor:
 
 ```rust
@@ -161,16 +165,14 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   `source()` and the sizes.
 - **Which shard answered**: after a key request, `client.last_answered()`
   names the shard that served it and the map version of the range it
-  served from (the shard's `wasmkeep-shard-version` header; none from a
-  shard before 0.16.1), for a log that checks no key was served by two
+  served from (the shard's `wasmkeep-shard-version` header), for a log that checks no key was served by two
   shards under one version.
 - **Lists** cover each serving range once, but are not a snapshot across
   shards.
 - **TypeScript** calls a map: `kv.Client.onMap("kv", "users")` and `new
   shard.Admin("kv", "users")`, with versions and hash points as `bigint`
-  ([the TypeScript SDK](../sdks/typescript/README.md)). Its own class of the
-  store, `kv.defineMapped()`, went in 0.22:
-  [use the components](#from-the-typescript-classes-to-the-components).
+  ([the TypeScript SDK](../sdks/typescript/README.md)). Deploy the
+  [map components](#the-map-without-a-rust-toolchain).
 - **Go** calls a map: `kv.NewMap("kv", "users", ...)` and
   `shard.NewAdmin("kv", "users", ...)` ([Go](#go)).
 - **Python** calls a map: `kv.MapClient("kv", "users")` and
@@ -178,13 +180,12 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
 - **C and Zig** call a map: `wk_kv_map_client("kv", "users")`
   and `wk_shard_admin_of("kv", "users")` ([C](#c)), `wk.kv.MapClient` and
   `wk.shard.Admin` ([Zig](#zig)).
-- **Versions**: from 0.16 the map's wire (`wasmkeep-shard/v1/`) is frozen,
+- **Versions**: the map's wire (`wasmkeep-shard/v1/`) is frozen,
   so shards and callers built from different SDK releases work together
   and can be rebuilt in any order
   ([ADR 0049's amendment](adr/0049-sharding-on-the-directory.md#amendment-of-2026-12-14-the-v1-wire-is-settled)).
-  A refusal may name the shard a range went to, and the 0.16 client then
-  tries that shard first; a 0.16 shard names it only at the end of a
-  change.
+  A refusal may name the shard a range went to, and the client
+  tries that shard first.
 - **By size, by itself** (off by default):
   `admin.auto(Policy::default())?` has the keeper read every shard's size
   every 5 minutes, split a shard above 64 MiB and merge two neighbours
@@ -193,18 +194,13 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   map, a `check` line, a single key above `split_above`, a change not
   committed); `admin.summary().auto` says why, and only `auto` starts it
   again. `admin.auto_off()` turns it off; a change it started finishes.
-  The keeper must be built with the Rust SDK of 0.17 or later. After an
-  upgrade or a rollback of the keeper's class, call `admin.summary()`:
+  After an upgrade or a rollback of the keeper's class, call `admin.summary()`:
   the keeper's next event wakes a policy left on, and the summary shows
   whether it runs.
   **With a policy on, hold the map before any restore**, `actor restore`
   of one shard included: a change may be in flight that nobody started
   ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
-- **Set no `expire-after-idle` on the store's class or the directory's.** From 0.18.3
-  the limit does not apply to a map. Before, a node deletes each shard, the keeper and
-  the directory that nobody used for that long: the keys read as absent, and the map
-  takes writes as a new one
-  ([has it happened?](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map)).
+- **Idle expiry** skips the shards, keeper and directory of a map.
 - **An `aside` range** left by a `repair` is reopened or dropped with
   `admin.clear_aside(highest, shard, lo, how)` while the map is held.
 - **After restoring an app with a sharded store, hold the map and have its
@@ -213,14 +209,14 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
 
 #### The map without a Rust toolchain
 
-From 0.20 a release carries the map's classes, built from
+The release includes the map's classes, built from
 [`examples/sharded-kv`](../examples/sharded-kv): `sharded-kv.wasm` (the shards
 and their keeper), `directory.wasm` (the published map) and `map-operator.wasm`
-([its operator](#the-operator-of-a-map)). From 0.27 they are in the archive
+([its operator](#the-operator-of-a-map)). They are in the archive
 `wasmkeep-components-<version>.tar.gz`, with the notices of the libraries in them.
 
 ```bash
-# $v: the version of your wasmkeep binary, 0.27.0 or later
+v=0.27.0   # the version your nodes run
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/sharded-kv.wasm" "$c/directory.wasm" "$c/map-operator.wasm"
@@ -361,34 +357,23 @@ The advice names Rust's calls: `Admin::repair(7)` is `operator.repair(7, ...)`.
   class's `access`. `OPERATOR_CALLERS=admin` in its configuration allows those classes only.
   **Add `_command` to it for `wasmkeep map check` and `map repair`** (`OPERATOR_CALLERS=admin,_command`): by that name a
   command calls. `_front` is the app's front.
-  In a later version the shards will take the steps of a repair from the operator alone.
 - **The class is named `operator`,** and its `access` is `internal`: `wasmkeep deploy` warns
   otherwise. An outside request is refused in any case, but would create an actor.
 - **One or the other, never both on one map:** the operator, or `repair` from the app's own
-  SDK. An app that is built with 0.19 repairs in the order of 0.19 and does not see all that
-  the shards say.
+  SDK.
 - **Its release** is that of the shards or a later one. It refuses to repair a map with a part
   that is built with a later SDK. Never upgrade while a map is held.
 
-#### From the TypeScript classes to the components
+<a id="from-the-typescript-classes-to-the-components"></a>
 
-The TypeScript SDK had both classes until 0.21, as `kv.defineMapped()` and `directory.define()`. Those that are
-deployed run on, and the map moves by one deploy: give the classes of the same names the
-components, both in the same deploy. The rows, their versions, the ranges set aside
-and the map stay as they are, and a split or a merge in progress goes on where it was.
-This is tested with maps written by 0.18.7 and 0.19.0, stopped at each step of a split
-and of a merge. Your app's calls do not change.
+#### Deploying the map components together
 
-- **Both classes, not one.** With the store alone in Rust, a change that has begun
-  ends, but a new one waits for a directory of 0.19 (`old-directory`).
-- **`allow` and `config` of `kv.defineMapped`** have no counterpart in the component
-  (the table above). A class that needs them is written with the Rust SDK.
-- **To check or repair such a map before it moves,** deploy `map-operator.wasm` and call `shard.Operator`: tested with
-  shards of 0.19.0 and 0.20.2, one of them put back. The `check` and `repair` of `shard.Admin` went with the classes.
-- **The way back is not tested.** Take a [backup](deploy/backup-and-restore.md) first.
-- **The directory of an aggregation tree or of a big room** (`directory.define()`) is
-  `directory.wasm` too. The tree's own classes [are `tree.wasm`](designing-for-hot-actors.md#add-into-an-aggregation-tree)
-  from 0.21, and the room's `big-room.wasm`.
+Use `sharded-kv.wasm` and `directory.wasm` together, including for a TypeScript
+app. If replacing classes on an existing map, [back it up](deploy/backup-and-restore.md)
+first. Keep both class names and replace both in one deploy. A directory
+that cannot confirm the map blocks new changes (`old-directory`).
+The components have no custom `allow` or `config` hook. Use the Rust SDK
+for a class that needs one. Going back is untested.
 
 ## Queues
 
@@ -477,14 +462,13 @@ It takes the first messages in order that fit the byte budget, up to
 The queue keeps up to 4 KiB of a consumer's error for the dead letter,
 less if an older message needs the space.
 
-An SDK before 0.26 stored messages up to almost 16 MiB. One very close to that
-stopped its queue: every lease failed on it, and those behind it waited. Now
-it goes out if it is at least 128 bytes below 16 MiB. A larger one fits in no call. The queue
+A stored message can be delivered if it is at least 128 bytes below 16 MiB.
+A larger one fits in no call. The queue
 moves it to the dead letters without counting an attempt, and goes on. `dead_letters`
 of a client lists it with an empty body, `body_omitted` and the reason `too large: ... bytes`; the
 queue's own class gets the whole body from `store::dead_letters`. Of a reason, a listing gives the first 8 KiB.
 
-`dead_letters` starts at the oldest each time. From 0.27, `dead_letters_after` goes on from a
+`dead_letters` starts at the oldest each time. `dead_letters_after` goes on from a
 place, and `delete_dead_letters` deletes the ones that you have dealt with (up to 1,000, in one durable write):
 
 ```rust
@@ -517,7 +501,7 @@ The class makes an index for these pages when it starts. In a database that is f
 [time that an event has for SQL](reference/cli.md). The next build that you deploy tries again. If your class has statements of its own in
 `on_init`, put them before `queue::store::init`: the index can use up what is left of that time.
 
-The queue's class needs an SDK from 0.27 too: an older one refuses both calls, and the error says so. The other SDKs have
+Build the queue class as well as the caller with the current SDK for both calls. The other SDKs have
 the same two: `deadLettersAfter` and `deleteDeadLetters` in TypeScript, Zig and D, `DeadLettersAfter` and `DeleteDeadLetters` in Go,
 `dead_letters_after` and `delete_dead_letters` in Python and MoonBit, `wk_queue_get_dead_letters_after` and `wk_queue_delete_dead_letters` in C.
 
@@ -1122,26 +1106,13 @@ The differences from Rust:
   A push delivery is not held to the deadline: the queue waits for the
   consumer, and nobody else can lease the messages meanwhile.
   After the last attempt, the next lease moves the message to dead letters.
-- **Upgrades and rollback.** The queue adds a `settled_attempt` column.
-  Older SDKs ignore it and still increment the attempt on each lease.
-  A worker can finish a live lease across an upgrade or a rollback. A
-  rollback restores the older settlement rules. Rows that an SDK before 0.26 wrote
-  cannot distinguish a scheduled retry from a live lease. So if a worker
-  returned a message with a delay before the upgrade, and then
-  acknowledges the same attempt after all, the message is deleted, as it was
-  before 0.26. That ends when the delay is over. The other
-  choice was to refuse the acknowledgement of every lease that is out at the upgrade: then work
-  that is done would be done again, for every queue, to guard against a worker that says
-  both of one attempt. Before restoring a historical snapshot, stop workers and discard
+- **Restoring a queue.** Before restoring a historical snapshot, stop workers and discard
   outstanding leases. A restore can rewind attempts on existing rows.
 - **A message id is never used again,** not after `wasmkeep actor restore`
-  either (from 0.19.3): a queue that was put back goes on from the clock, so
+  either: a queue that was put back goes on from the clock, so
   its ids jump once, to about 1,798,000,000,000,000. A worker's ack for a
   message that the restore took back then does nothing, and a new message is
-  no duplicate of one that a consumer recorded. A queue class built with an
-  SDK before 0.19.3 gives the ids again: stop its workers before the restore,
-  and drop from what its consumers recorded the ids above the highest one that
-  the queue had at that moment.
+  no duplicate of one that a consumer recorded.
 - **Ordering**: oldest visible first; FIFO only with one consumer, batches
   of one and no retries.
 - **Failover**: a shard or queue is one actor, unavailable while another

@@ -19,14 +19,14 @@ Each actor:
 1. **Handles one event at a time, in arrival order.** HTTP requests, WebSocket
    messages and alarms queue up in the actor's mailbox. Inside an actor you
    never need a lock.
-2. **Owns a private SQLite database.** Nothing else can read or write it.
+2. **Owns a private SQLite database.** Other actors have no direct access to it.
    Use `exec-durable` for acknowledgement after fsync on a standalone node
    or replication to the bucket in a cluster, while the hold is valid (or,
    for a class that opts in, once a second node holds the write:
    [writes held by a peer](what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
    Plain writes may be lost on failure.
 3. **Hibernates when idle.** Its code leaves memory after a timeout (30 s by
-   default) and is brought back by the next event, in about a millisecond.
+   default). The next event brings it back.
    Data, the pending alarm and open WebSockets all survive this.
 4. **Is sandboxed and limited.** It can only use what the
    [`wasmkeep:actor` interface](../crates/wasmkeep-wit/wit/actor.wit) grants:
@@ -69,8 +69,7 @@ servers, Postgres and Valkey, and walks through each pattern):
 - **The only copy of data you cannot lose, today**: WasmKeep is alpha.
   Side projects, internal tools and staging are a good fit, with
   [backups](deploy/backup-and-restore.md). Clustering has been
-  soaked against R2 and OVHcloud Object Storage with nodes killed under
-  load ([measured](benchmarks.md#three-nodes-against-a-real-bucket)), but
+  tested on three servers with processes killed under load ([measured](benchmarks.md#three-nodes-against-a-real-bucket)), but
   has not yet carried real users' traffic.
 
 [WasmKeep and Cloudflare Workers](compared-with-workers.md) compares the

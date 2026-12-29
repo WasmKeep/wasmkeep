@@ -3,7 +3,7 @@
 `wasmkeep.toml` describes an app: its front, its classes, who may reach
 each class, their configuration files and required names, and how each
 part is built. `wasmkeep deploy` deploys exactly what it says,
-`wasmkeep serve --project` serves it on one node without a bucket (from 0.19),
+`wasmkeep serve --project` serves it on one node without a bucket,
 and `wasmkeep dev` runs it locally the way a node runs the deployed version.
 The decision and its reasons are in
 [ADR 0026](adr/0026-the-project-file.md).
@@ -76,7 +76,7 @@ least one class.
 | `access` | classes only | `internal` (the default: the app's actors, alarms and front only), `existing`, `existing:NAME,...` or `open`, as `deploy --access` |
 | `config` | optional | a file of `NAME=value` lines, plain configuration (stored in the bucket in the clear: never secrets) |
 | `requires` | optional | names that must be set (by the configuration, the app's secrets or a node's `--env`) before the class or front runs |
-| `expire-after-idle` | classes only | how long an actor of the class may stay idle before it is deleted: a whole number and one unit, `s`, `m`, `h` or `d` (`"7d"`, `"36h"`), at least `"1h"`; none by default (actors are kept). In a cluster only ([idle expiry](cluster-operations.md#idle-expiry)). It does nothing on the parts of a sharded map (from 0.18.3), of an aggregation tree or of a large room (from 0.18.4); before, it loses data there: [what does not expire](cluster-operations.md#idle-expiry) |
+| `expire-after-idle` | classes only | how long an actor of the class may stay idle before it is deleted: a whole number and one unit, `s`, `m`, `h` or `d` (`"7d"`, `"36h"`), at least `"1h"`; none by default (actors are kept). In a cluster only ([idle expiry](cluster-operations.md#idle-expiry)). Idle expiry skips the parts of a sharded map or aggregation tree and a large room's directory, pusher and edges. See [what does not expire](cluster-operations.md#idle-expiry) |
 | `writes` | classes only | how the class's plain writes reach the bucket: `"strict"` (the default: an event's writes are uploaded before the next event starts) or `"batched"` (uploaded behind the events, several to a segment, [ADR 0034](adr/0034-batched-plain-writes.md)) or `"peer-held"` (a durable write is acknowledged once a second node holds it, the bucket's upload right behind, [what saved means](what-saved-means.md#opt-in-to-writes-held-by-a-peer); what it needs is below). The same as `deploy --writes CLASS=MODE`. `"strict"` written or not makes the same version, byte for byte |
 | `apart-from` | classes only | another class of the file: an actor of this class and the actor of the same name in that class wake on different nodes when they can (`fan/lobby` and `feed/lobby`), as the classes named `room` and `pusher` do without it ([placement](designing-for-hot-actors.md#place-a-large-rooms-pusher-on-another-node)). One entry is enough for a pair, and a class is in one pair at most. `false`: kept apart from no class, which turns the default off for a class named `room` or `pusher`. Not on a class with `spread = true`, nor naming one |
 | `spread` | classes only | `true`: an actor of this class that a call or an alarm wakes goes to the node chosen for its own name among the live nodes, as the class named `edge` does beside `room` and `pusher` without it. `false` turns that default off. Not `true` on a class that is kept apart from another: a class takes one of the two rules |
@@ -86,8 +86,9 @@ least one class.
 ### `[jobs.<name>]`
 
 A project deploy previews the next run times before building, then publishes
-the jobs with their exact timezone rules. Scheduled jobs require a versioned
-app with an upgrade floor of at least 0.26 and job support on every live node.
+the jobs with their exact timezone rules. Deploy jobs to a versioned
+app after [finishing the upgrade](cluster-upgrades.md). Every live node
+must support jobs.
 `wasmkeep dev` builds and serves the app but does not run its schedules.
 A rollback still reads only `[app]`. See [scheduled jobs](scheduled-jobs.md)
 for target handlers, delivery rules and operator commands.
@@ -146,8 +147,6 @@ It does not check for updates.
 
 [Manifest 11](adr/0062-scheduled-jobs-in-a-version.md) stores the exact
 rules once per named zone. UTC needs no file.
-A deploy with jobs needs the app's upgrade floor at 0.26 or later, and every
-node on such a version ([scheduled jobs](scheduled-jobs.md)).
 
 <a id="ingress-limits"></a>
 
@@ -432,10 +431,10 @@ file. A rollback that would make a class more open (from a file's
 `internal` back to a flag deploy's `open`, say) is refused without
 `--allow-reopen`.
 
-**The hold of a sharded map is lifted on purpose only** (from 0.20). While the current
-version has `WASMKEEP_SHARD_HOLD` in a class's configuration, a deploy or a rollback to a
-version that does not name it is refused, and changes nothing. From 0.20.1 it must name every
-map that is held; 0.20.0 let one through that named another map, or fewer. Name them in the file that
+**Lift a sharded map's hold explicitly.** A deploy or rollback must keep every map
+held by `WASMKEEP_SHARD_HOLD` in the current class configuration unless you explicitly
+lift its hold. Otherwise the command refuses the change and leaves the deployment
+untouched. Name the held maps in the file that
 `config` gives, or pass `--lift-hold CLASS/MAP` for each that is to be lifted, or
 `--lift-hold CLASS` for all that the file does not name
 ([after a restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).

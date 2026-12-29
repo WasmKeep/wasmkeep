@@ -1,66 +1,65 @@
 # Upgrading WasmKeep
 
-Upgrading the `wasmkeep` binary itself (not your application: that is
-[Deploying](cluster-deploying.md#deploying), which rolls from node to node
-safely). Which way a cluster moves between two versions is what the
-upgrading page of the release you move to says
-([0.15.0](deploy/upgrading-to-0.15.md), [0.16.0](deploy/upgrading-to-0.16.md),
-[0.17](deploy/upgrading-to-0.17.md), [0.18](deploy/upgrading-to-0.18.md),
-[0.19](deploy/upgrading-to-0.19.md), [0.20](deploy/upgrading-to-0.20.md), [0.21](deploy/upgrading-to-0.21.md),
-[0.22](deploy/upgrading-to-0.22.md), [0.23](deploy/upgrading-to-0.23.md), [0.24](deploy/upgrading-to-0.24.md), [0.25](deploy/upgrading-to-0.25.md),
-[0.26](deploy/upgrading-to-0.26.md)):
-it is the rule for that release, and this page does not override it.
+This page covers the `wasmkeep` binary. To roll out application code, see
+[Deploying](cluster-deploying.md#deploying).
 
-- **From 0.25 to 0.26: one node at a time**, with each app finalized at 0.25 first.
-  [Upgrading to 0.26](deploy/upgrading-to-0.26.md) has the order, what changes by itself, what to look at, and what cannot
-  be undone from which moment.
-- **From 0.24 to 0.25: one node at a time**, with each app finalized at 0.24 first.
-  [Upgrading to 0.25](deploy/upgrading-to-0.25.md) has the order, the right that the command needs, and what cannot be
-  undone from which moment.
-- **From 0.23 to 0.24: one node at a time**, with each app finalized at 0.23 first.
-  [Upgrading to 0.24](deploy/upgrading-to-0.24.md) has the order, what to change in your code, and what cannot be undone
-  from which moment.
-- **From 0.22 to 0.23: one node at a time**, with each app finalized at 0.22 first.
-  [Upgrading to 0.23](deploy/upgrading-to-0.23.md) has the order, and what cannot be undone
-  from which moment.
-- **From 0.21 to 0.22: one node at a time**, with each app finalized at 0.21 first.
-  [Upgrading to 0.22](deploy/upgrading-to-0.22.md) has the order, what is gone from the SDKs, and what cannot be undone
-  from which moment.
-- **From 0.20 (0.20.1 or later) to 0.21: one node at a time**, with each app finalized at 0.20 first.
-  [Upgrading to 0.21](deploy/upgrading-to-0.21.md) has the order, what to build again, and what cannot be undone
-  from which moment.
-- **From 0.19 (0.19.1 or later) to 0.20: one node at a time**, with each app finalized at 0.19 first.
-  [Upgrading to 0.20](deploy/upgrading-to-0.20.md) has the order, how to find an app that 0.20 would
-  refuse before the first node, and what cannot be undone from which moment.
-- **From 0.18.7 to 0.19: one node at a time**, with each app finalized at 0.18 first.
-  [Upgrading to 0.19](deploy/upgrading-to-0.19.md) has the order, what to change before the
-  first node, and how to go back. Until every node runs 0.19, stopped ones included, restore no
-  single actor, with a 0.18 command either.
-- **From 0.17.6 to 0.18: one node at a time, or stop every node**, with each
-  app finalized at 0.17 first. Some settings and apps that work on 0.17 stop
-  working: [upgrading to 0.18](deploy/upgrading-to-0.18.md) says how to find
-  out before the first node. Until every node runs 0.18, no single actor can be
-  restored. Finalize once you will not go back.
-- **Between 0.18 patches: one node at a time.** The notes of each patch name the
-  versions to start from: 0.18.1 or 0.17.6 for
-  [0.18.2](changelog/0.18.2.md), for example.
-- **From 0.16.1 to the latest 0.17, or between 0.17 patches: one node at a
-  time.** [Upgrading to 0.17](deploy/upgrading-to-0.17.md) lists the
-  pairs that were tested and the tracing configuration change in 0.17.1.
-  A patch upgrade leaves the app's upgrade floor unchanged. From 0.16.1,
-  the 0.17 finalization and record-backfill steps still apply.
-- **From 0.14.x to 0.15.0: one node at a time**, with each app finalized at
-  0.14 first ([upgrading to 0.15](deploy/upgrading-to-0.15.md)).
-- **Every other pair: stop every node, upgrade them all, start them
-  all**, unless that release's page names the pair as one that can be
-  upgraded one node at a time
-  ([the steps](#with-every-node-stopped)). Without such a statement,
-  WasmKeep does not support nodes of different versions in one cluster,
-  even for the length of a rolling restart. The cluster then serves
-  nothing between the last stop and the first start, so plan a short
-  window.
+## From 0.26 to 0.27
 
-**Classes with `writes = "peer-held"` during a roll.** From 0.19, the
+**One node at a time, while the cluster serves.** Start with **0.26.1** on every
+node: this pair passed the [mixed-version check](releasing.md#the-mixed-version-check).
+From an older version, move up one minor version at a time, by the guide in the
+Git tag of each release you move to. Between any other two versions,
+[stop every node](#with-every-node-stopped).
+
+1. **Finalize every app at 0.26** with the 0.26.1 command. Check the plan before
+   passing `--yes`.
+
+   ```sh
+   wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX
+   wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
+   ```
+
+2. With the **0.27** binary run `wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX`.
+   Check that every app shows `floor: 0.26`. Resolve any refusal before moving a node.
+   [Make a backup](deploy/backup-and-restore.md).
+3. **Move one node at a time.** Wait for `serving` and check
+   [every app](deploy/several-apps.md) before the next node. Include nodes that
+   were offline. Clients may need to retry a request and reconnect a socket.
+
+   ```sh
+   wasmkeep cluster drain node-b --bucket s3://BUCKET/PREFIX
+   wasmkeep cluster status --bucket s3://BUCKET/PREFIX   # wait for drained
+   # Stop node-b cleanly and install the new binary.
+   wasmkeep cluster undrain node-b --bucket s3://BUCKET/PREFIX
+   # Start node-b.
+   wasmkeep cluster status --bucket s3://BUCKET/PREFIX
+   ```
+
+   Keep the cluster mixed only for the upgrade.
+4. **Upgrade every machine that runs commands, including backup hosts, to 0.27.**
+   Run the plan from step 1 with 0.27. It names encrypted apps whose floor
+   record will number the `state-sealed` line (for example, `state-sealed 4`).
+   A 0.26 backup job cannot read that record and completes **no run for any
+   app it covers**. Check the writers with `wasmkeep backup list --from ARCHIVE`.
+5. **When you will no longer go back**, repeat the finalize with `--yes` using
+   0.27. Check `cluster upgrade status` for every app. Only then can you
+   [encrypt an existing app's files](deploy/encrypting-an-app.md#the-files-of-an-app-that-is-there-already).
+
+Until step 5 you can return to 0.26.1 by the same steps, one node at a time.
+**If you may go back, do not create an app once the last 0.26 node is
+gone.** The new app can start with a floor of 0.27. Once an app has that
+floor, you cannot serve it with 0.26. You can restore a backup made before
+finalization into another prefix.
+
+For the command output and refusal cases see [the walkthrough](deploy/operating.md).
+Update install scripts to [verify the signed checksums](deploy/single-node.md#1-install-the-binary)
+and extract [components from the release archive](kv-and-queues.md#a-store-on-a-map-preview).
+Rebuild the queue class as well as its callers for [dead-letter pagination
+and deletion](kv-and-queues.md#queues).
+
+### What the check of a pair covers
+
+**Classes with `writes = "peer-held"` during a roll.** The
 [mixed-version check](releasing.md#the-mixed-version-check) of a release covers them:
 under a small, steady load, it replaces three nodes one at a time, and kills an owner
 of each version while writes that it acknowledged are on its witness only. The witness
@@ -72,10 +71,8 @@ and a roll while the bucket is slow or fails.
 
 ## Versions, the upgrade floor and `finalize`
 
-The tools for an upgrade one node at a time are in the binary
-([ADR 0043](adr/0043-rolling-upgrades.md)). Whether a given pair of
-versions may be upgraded that way is still what the release's upgrading
-page says; these are the checks and the commands it uses.
+[ADR 0043](adr/0043-rolling-upgrades.md) describes the checks. A patch
+upgrade leaves the floor unchanged. Never lower or delete the floor.
 
 - **A node refuses to start beside a version it cannot run with.** A node
   of minor version N starts only while every live node of its app runs
@@ -87,26 +84,17 @@ page says; these are the checks and the commands it uses.
   over a minor version.
 - **Each app has an upgrade floor**, `formats/<tenant>/<app>/floor` in
   the bucket: the lowest minor version allowed to serve it. A node below
-  the floor does not start. Without a record the
-  floor is 0.8. A new app gets its floor at the version that creates it:
+  the floor does not start. A new app gets its floor at the version that creates it:
   the first deploy of an app that never ran (no deploy, no state, no
   registered node), or its first node. A deploy never sets the floor
   above the lowest version live under the bucket prefix, so the nodes
   that run the other apps can start into the new one. A backup carries
-  the floor, and a whole-app restore leaves the higher of the target's
-  and the backup's
+  the floor. A whole-app restore never lowers it
   ([backup and restore](deploy/backup-and-restore.md#the-upgrade-floor-and-the-deploys-format)).
-  For an app whose state is encrypted (from 0.22), the object
-  has one more line, `state-sealed`: do not remove it. **Upgrade `wasmkeep` on every machine that
-  runs its commands too**, a backup host for one, before you encrypt an app: with
-  a version from before that line, `wasmkeep backup` ends with "the upgrade floor
-  of TENANT/APP ... is unreadable", and completes no run for **any** app it was to
-  cover. `state seal`, the command that encrypts an app, asks you to say that this
-  is done; `wasmkeep backup list --from ARCHIVE` shows which
-  version wrote each run of an archive. From a floor of 0.27 that line carries a
-  number (`state-sealed 4`), which versions before 0.27 do not read either: upgrade
-  those machines to 0.27 before you run `cluster upgrade finalize` for it. An interrupted `state seal` can leave the line on an app
-  that is not encrypted. That stops the same old commands, and nodes whose
+  For an encrypted app the record also contains `state-sealed`. **Do not
+  remove it.** Upgrade command hosts before encrypting an app. `state seal`
+  asks you to confirm this. An interrupted `state seal` can leave the line on an app
+  that is not encrypted. That can stop nodes whose
   credentials may not read `formats/TENANT/APP/state-keys/`: give them GET and
   LIST there, and run `state seal` again. Nodes that start then may refuse the app, whatever
   their rights ([what to do](deploy/encrypting-an-app.md#2-encrypt-from-now-on)).
@@ -179,21 +167,14 @@ decode, with exit code 1; the floor stays.
 
 Finalize before you stop the last node of the previous version for the
 next upgrade. A node refuses to start two minor versions above an app's
-floor, even alone: restarted in place from 0.17 on 0.18 in an app whose
-floor is still 0.16, it does not start. Put 0.17 back, finalize, then
-upgrade.
+floor when it has registered nodes, even if none are live. Finish the
+previous upgrade first.
 
 `node below the floor` means a node of an older version is live under a
 floor above it. Either it started while the floor was being written, or
 its read of the floor got no answer after its first lease write and it
 keeps checking without serving; its `/_wasmkeep/ready` answer says which.
 Stop it.
-
-## Exceptions before 0.9.0
-
-A cluster before 0.15 goes through the versions in between:
-[Upgrading before 0.15](deploy/upgrading-before-0.15.md) has the steps for each
-pair.
 
 ## With every node stopped
 
@@ -212,7 +193,7 @@ pair.
 Going back to the previous binary is the same procedure, until the app is
 finalized at the new version. Builds made from
 a git checkout report the release they follow and their commit
-(`0.18.2+4f1c2a9e7b3d`), a release's tag the release alone, so the version
+(`0.27.0+4f1c2a9e7b3d`), a release's tag the release alone, so the version
 column tells two builds of `main` apart. A build without git (a source
 tarball, a container image built locally) reports the release alone:
 step 3 is what proves no old node is left.
@@ -245,8 +226,7 @@ reads the imports of each component of the version it would make
 current (those it is given, and those it keeps or a `--rollback` brings
 back, read from the bucket when a live node lacks a word), and refuses,
 naming the nodes and the classes, while a live node of the app lacks
-what a component imports. Every node of 0.17.6 or later has all the
-functions of `wasmkeep:actor`; a component built for
+what a component imports. A component built for
 [WASI 0.3](wasi-0-3.md) needs every live node to be started with
 `--experimental-wasi-0-3`.
 
@@ -266,7 +246,7 @@ What the check does not cover, during a rolling upgrade:
   actors: their events are refused until it is upgraded. The data is
   safe (it uploads nothing it could not run); availability is not.
 
-A class's `writes` (`strict`, the default, or `batched`) is part of its
+A class's `writes` (`strict`, the default, `batched` or `peer-held`) is part of its
 version: `strict`, written or not, is the same.
 
 ## The recorded-head ownership format

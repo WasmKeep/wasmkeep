@@ -17,16 +17,13 @@ An actor's address is `tenant/class/name`:
 - **tenant**: the owner of apps (a team, or a client of the operator; not
   a customer of your app, which is an actor name). A node started with
   `--actor` serves the tenant `default`; `--app acme/shop` serves app
-  `shop` of tenant `acme`. What an app is, and what is planned for it, is
-  in [ADR 0021](adr/0021-the-app-model.md).
+  `shop` of tenant `acme`. See [ADR 0021](adr/0021-the-app-model.md).
 
 Class and tenant are identifiers: lowercase letters, digits and `-`,
 starting with a letter, up to 64 bytes (`[a-z][a-z0-9-]{0,63}`). So is
-the app name in `--app TENANT/APP`: the first `wasmkeep deploy` of an app
-refuses a tenant or app name outside it. An app deployed before that rule
-keeps its name. Only the first deploy checks it: `wasmkeep secrets set`
-before that accepts any name, so set secrets after the first deploy, or
-check the name yourself.
+the app name in `--app TENANT/APP`. Only the first `wasmkeep deploy` checks
+the tenant and app names. Before that, `wasmkeep secrets set` accepts any
+name, so set secrets after the first deploy or check the name yourself.
 
 Over HTTP, an actor lives at `/actor/<class>/<name>`, and anything after the
 name is the path it sees:
@@ -230,7 +227,7 @@ first event ─▶ on-init ─▶ resident ──idle 30 s──▶ hibernated
   are lost on hibernation, a crash, a deploy or a move to another node.
 - **Hibernation**: after `--idle-timeout-secs` (30 s) without events, the
   instance is dropped. Its database, its pending alarm and its WebSockets
-  stay. The next event wakes it in about a millisecond.
+  stay. The next event wakes it.
 - **`delete-self`** removes the actor once the current event ends: its
   database and alarm are gone, and the next event to the address starts a
   new actor. In a cluster it is replicated like a plain `exec`, so it can
@@ -341,11 +338,7 @@ due, `on-alarm` runs as an event.
 - Alarms survive hibernation, restarts and moves between nodes. In a
   cluster, if an actor's node dies, another node fires its alarm a lease
   period plus grace after it was due, plus up to 10 s, plus restoring the
-  actor (with the defaults, 24 s late at the median and 36 s at worst
-  with nodes next to their bucket, over twelve hours,
-  [measured](benchmarks.md#three-nodes-against-a-real-bucket) on
-  [one lease per node](adr/0020-one-lease-per-node.md);
-  [ADR 0009](adr/0009-alarms-in-a-cluster.md)). An alarm is as
+  actor ([ADR 0009](adr/0009-alarms-in-a-cluster.md)). An alarm is as
   durable as the rest of the event that set it.
 - They fire **at least once**. A failed or trapped `on-alarm` is retried
   after 1 s, doubling up to 5 minutes, so make handlers idempotent (record
@@ -415,15 +408,15 @@ actor of the same tenant and waits for the answer.
 
 ### Incarnations
 
-Since 0.18, a call from an actor carries two more headers, which tell
-whether either actor was restored or deleted since they last spoke:
+On a call between actors, compare these headers with their saved values
+to detect a restore or a deletion and recreation.
 
 | Header | Value |
 | --- | --- |
 | `x-wasmkeep-caller-incarnation` | the calling actor's incarnation |
 | `x-wasmkeep-incarnation` | the called actor's own |
 
-From 0.19 an actor also reads its own in its environment, **in every event**: a
+An actor can also read its own incarnation from its environment in **every event**, including a
 request, a call, an alarm, a WebSocket event, `on-init`.
 
 | Language | |
@@ -433,9 +426,8 @@ request, a call, an alarm, a WebSocket event, `on-init`.
 | Go, C, Zig, MoonBit | the `env` interface's `get`, or the SDK's wrapper of it |
 
 It is one value for the whole event. **Nothing** (`null`, `None`) means "not known": the
-actor's first `on-init` is not recorded yet, it deleted itself in this event, the
-code runs in the front, or the node is older than 0.19. An actor on such a node can have been restored, so do not
-read "never restored" into it. To act on a restore, store the value in your
+actor's first `on-init` is not recorded yet, the actor deleted itself in this event,
+or the code runs in the front. Do not read "never restored" into it. To act on a restore, store the value in your
 database with what it covers, and compare it at the start of an event: if it
 differs, the rows are from before. Names that start with `WASMKEEP_HOST_` are
 the host's: `deploy --config`, `--env`, `dev` and `secrets set` refuse them.
@@ -445,14 +437,10 @@ decimal number without leading zeros, such as `3f9a1c0e5b7d2a44.2`. `n`
 grows by one with each `wasmkeep actor restore` of the actor. `scope`
 changes when the actor is deleted and used again, and when the whole app is
 restored or recreated. A failover, a move, a restart, an upgrade or a
-deploy changes neither. (Two more things change the scope, once: the first
-restore of an actor created before 0.18, and the first event on 0.18 of an
-actor an older node restored.) Compare `n` only between two values of the same
-scope; two scopes have no order. After a restore of the whole app, each actor that
-it put back starts a new scope at `.1`, once, before its first event (from 0.20,
-where both `wasmkeep backup restore` and the node are of 0.20). **`.0` does not
-prove that the actor was never restored:** before 0.20 a restored app left it at
-`.0`, and a node of 0.18 could give `.0` to a restored actor. A restore always changes the
+deploy changes neither. Compare `n` only within the same scope. Scopes
+have no order. After `wasmkeep backup restore` restores the whole app, each
+restored actor starts a new scope at `.1` before its first event.
+**`.0` alone does not prove that an actor was never restored.** A restore always changes the
 value, so compare it with the one you stored.
 
 **A rewind that the host did not make is not seen.** Objects of the bucket put back
@@ -464,11 +452,10 @@ After an `actor restore`, the actor runs again only once no call that it sent
 before can still start somewhere
 ([about 31 s](actor-data-access.md#while-a-restored-actor-waits)).
 
-The host sets both, and removes them from what a guest or a client sends.
-Either can be missing: on a call from outside or from the front, while a
-node older than 0.18 runs one of the two actors, on a call made during the
-caller's first `on-init`, and after `delete-self-durable` in the same event.
-Missing means not known; treat the call as you did before
+The host sets both headers and strips any copies supplied by guests or clients.
+Either can be missing on calls from outside or from the front, during the caller's
+first `on-init`, or after `delete-self-durable` in the same event. Treat a missing
+incarnation as unknown
 ([ADR 0049](adr/0049-sharding-on-the-directory.md#amendment-of-2026-12-22-the-host-says-which-incarnation-calls)).
 
 ## WebSockets
@@ -546,9 +533,9 @@ default: a front must accept channel sockets, and the browser client
   that node drains or the front is redeployed, it tells the client
   `going` and closes the socket 30 s later (1012), and the client moves
   its channels to a new socket.
-- **Older nodes** do not select the protocol: the client then opens one
-  plain socket per actor (`plain(path)`) and does not try channels again
-  for five minutes.
+- **If the node does not select the protocol**, for example when channels
+  are off, the client opens one plain socket per actor (`plain(path)`) and
+  waits five minutes before trying channels again.
 
 ## Clusters
 

@@ -33,7 +33,7 @@ and `allocateRaw`, with these differences:
    `runtime.AddCleanup` that drops a resource the program never dropped;
    in TinyGo 0.45 `AddCleanup` does nothing, so no drop ever runs from the
    collector (and a resource the program forgets stays open until the
-   instance ends, as with the bindings used before). The SDK drops every
+   instance ends). The SDK drops every
    resource it opens explicitly. On a TinyGo upgrade, check whether
    `AddCleanup` now runs cleanups, and when: a cleanup that calls a drop
    import from inside an allocation would break the rule above.
@@ -54,10 +54,8 @@ leaves them in place.
 ## Freeing what the host writes
 
 TinyGo's `cabi_realloc` allocations are freed only by `free`. The lifting
-code `wit-bindgen go` generates (like wit-bindgen-go's before it) aliases
-them with `unsafe.String` and `unsafe.Slice` and never frees them, so each
-string, list and row the host wrote into the guest stayed allocated for
-the life of the instance, until it ran out of memory and was restarted.
+code `wit-bindgen go` generates aliases
+them with `unsafe.String` and `unsafe.Slice` and does not free them.
 `generate.sh` runs `scripts/liftfree.go` over `internal/gen` to rewrite the
 lifting: `runtime/lift.go`'s `LiftString` and `LiftSlice` copy a string or
 a list of numbers into Go memory and free the host's allocation, and

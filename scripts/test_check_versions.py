@@ -1,4 +1,4 @@
-"""Tests for scripts/check-versions.py: SDK manifests carry the workspace version."""
+"""Tests for scripts/check-versions.py: SDK manifests and release references in documentation."""
 import json
 import pathlib
 import shutil
@@ -20,16 +20,20 @@ class Versions(unittest.TestCase):
         (self.root / 'scripts').mkdir()
         shutil.copy2(SCRIPTS / 'check-versions.py', self.root / 'scripts/check-versions.py')
         (self.root / 'sdks/typescript').mkdir(parents=True)
-        self.workspace('1.2.3')
-        self.package('1.2.3')
-        self.lock('1.2.3', '1.2.3')
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        self.set_version('1.2.3')
+
+    def set_version(self, version):
+        self.workspace(version)
+        self.package(version)
+        self.lock(version, version)
         for example in EXAMPLES:
-            self.example(example, '1.2.3')
-        self.guest('1.2.3')
-        self.python('1.2.3')
-        self.header('1.2.3')
-        self.zig('1.2.3')
-        self.installer('1.2.3')
+            self.example(example, version)
+        self.guest(version)
+        self.python(version)
+        self.header(version)
+        self.zig(version)
+        self.installer(version)
 
     def installer(self, version):
         path = self.root / 'scripts/install.sh'
@@ -92,6 +96,59 @@ class Versions(unittest.TestCase):
         for text in expected:
             self.assertIn(text, result.stderr)
 
+    def page(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_older_release_prose_names_page_and_line(self):
+        self.set_version('0.27.0')
+        cases = {
+            'docs/guide.md': 'Before 0.19, this failed.',
+            'deploy/guide/README.md': 'Since `0.18.0` it works.',
+            'examples/app/README.md': '**From 0.22**, it works.',
+            'sdks/go/README.md': 'Fixed in v0.20.',
+            'README.md': 'An upgrade floor of **0.22** is required.',
+            'ROADMAP.md': 'With an SDK older than 0.19 this fails.\n## Now\n**[0.27.0](notes.md)**\n## Next\n',
+            'docs/a.md': '0.20.0 did not look at each map.',
+            'docs/b.md': 'WasmKeep 0.25.99 supports this.',
+            'docs/c.md': 'A node of 0.24 can start.',
+            'docs/d.md': 'Since\n0.18.0 this works.',
+            'docs/e.md': 'Use a Rust SDK of 0.19 or later.',
+            'docs/f.md': 'On [0.18](page.md), this fails.',
+            'docs/g.md': 'A cluster at 0.23 works.',
+            'docs/h.md': 'A floor of 0.3 is required.',
+        }
+        for name, line in cases.items():
+            self.page(name, 'A heading\n\n' + line + '\n')
+        self.fails(*(f'{name}:{4 if name == "docs/d.md" else 3}: stale' for name in cases))
+
+    def test_prose_cutoff_moves_with_the_workspace(self):
+        self.page('README.md', 'From 1.1.0. Since 1.2.0. In 1.3.\n')
+        self.assertEqual(self.check().returncode, 0)
+        self.set_version('1.3.0')
+        self.fails('README.md:1: stale', '1.1.0')
+
+    def test_exception_covers_only_the_measurement(self):
+        name = 'docs/compared-with-workers.md'
+        self.page(name, 'We measured WasmKeep 0.2.0 code.\nSince 0.19, use this.\n')
+        result = self.check()
+        self.assertIn(name + ':2: stale', result.stderr)
+        self.assertNotIn(name + ':1: stale', result.stderr)
+
+    def test_release_history_and_unrelated_numbers(self):
+        for name in ('CHANGELOG.md', 'docs/adr/a.md', 'docs/changelog/a.md',
+                     'docs/benchmarks.md', 'bench/README.md',
+                     'docs/reference/cli.md', 'other/README.md'):
+            self.page(name, 'Before 1.0.0.\n')
+        self.page('README.md', 'WASI 0.2 and 0.3. In 0.2, from 0.3.\n'
+                  'Zig 0.17.1, componentize-py==0.25.1, celld v0.6.3, crate foo = "0.19".\n'
+                  'celld from 0.6.3, Zig since 0.17.1. Reads in 0.18 s, from 0.5 ms.\n'
+                  'Listen on 10.0.19.1. Wasmtime 50.0.5. mdbook --version 0.5.4.\n'
+                  'The foo crate in 0.18.2, celld version 0.6.3. WASI 0.3 can wait.\n')
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_the_same_version_everywhere_passes(self):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -142,7 +199,6 @@ class Versions(unittest.TestCase):
         readme, history = self.root / 'README.md', self.root / 'CHANGELOG.md'
         history.write_text('`wasmkeep-c-sdk-1.0.0.tar.gz`\n')
         readme.write_text('```bash\nv=1.2.3\nf=x\n```\nupgrading from 1.2.2\n')
-        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
         subprocess.run(['git', 'add', '-A'], cwd=self.root, check=True)
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -154,7 +210,6 @@ class Versions(unittest.TestCase):
         guide = self.root / 'guide.md'
         identity = 'https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v'
         guide.write_text(f'{identity}1.2.3\n{identity}$v\n{identity}X.Y.Z\n')
-        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
         subprocess.run(['git', 'add', '-A'], cwd=self.root, check=True)
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)

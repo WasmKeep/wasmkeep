@@ -14,54 +14,52 @@ The reference for each is elsewhere:
 that stopped half-way is
 [Resuming destructive operations](../operations.md).
 
-## 1. An upgrade, from 0.17 to 0.18
+## 1. A rolling upgrade
 
-[Upgrading to 0.18](upgrading-to-0.18.md) is the rule for this
-pair, with what must be true before you start: go through its table of what can
-stop working first. This is one pass through its rolling way, one node at a
-time, from 0.17.6 to 0.18.2. The next minor version follows the same steps, by
-its own page.
+[Upgrading WasmKeep](../cluster-upgrades.md#from-026-to-027) is the rule, with
+what must be true before you start. This is one pass through it, one node at a
+time, from 0.26.1 to 0.27.0. It starts with every app finalized at 0.26 and a backup in hand.
 
-**Look first.** With the 0.18.2 `wasmkeep`:
+**Look first.** With the 0.27.0 `wasmkeep`:
 
 ```bash
 wasmkeep cluster status --bucket s3://wasmkeep-demo
 wasmkeep cluster upgrade status --bucket s3://wasmkeep-demo
 ```
 
-Three nodes live on 0.17.6, and the floor, the oldest version allowed to serve
-the app, at 0.17. The output begins:
+Three nodes live on 0.26.1, and the floor, the oldest version allowed to serve
+the app, at 0.26. The output begins:
 
 ```text
-Upgrade of s3://wasmkeep-demo (this wasmkeep: 0.18)
+Upgrade of s3://wasmkeep-demo (this wasmkeep: 0.27)
 
 acme/shop
-  floor: 0.17
+  floor: 0.26
   state: one version
-  every live node runs 0.17
+  every live node runs 0.26
   NODE  VERSION  LIVE
-  a     0.17.6   yes
-  b     0.17.6   yes
-  c     0.17.6   yes
+  a     0.26.1   yes
+  b     0.26.1   yes
+  c     0.26.1   yes
 ```
 
 A lower floor means that an earlier upgrade was not finalized: do that first,
-with the 0.17.6 `wasmkeep`.
+with the 0.26.1 `wasmkeep`.
 
-**Move node `a`.** Drain it, wait for `drained`, stop it, install 0.18.2,
+**Move node `a`.** Drain it, wait for `drained`, stop it, install 0.27.0,
 withdraw the drain request, start it:
 
 ```bash
 wasmkeep cluster drain a --bucket s3://wasmkeep-demo
 wasmkeep cluster status --bucket s3://wasmkeep-demo      # until a shows STATE drained
 sudo systemctl stop wasmkeep                             # on a's machine
-# install the 0.18.2 binary on a's machine
+# install the 0.27.0 binary on a's machine
 wasmkeep cluster undrain a --bucket s3://wasmkeep-demo
 sudo systemctl start wasmkeep                            # on a's machine
 ```
 
 **Wait for `serving`.** `a` is back when `/_wasmkeep/ready` answers 200
-on it and `cluster status` lists it live, on 0.18.2, with `STATE`
+on it and `cluster status` lists it live, on 0.27.0, with `STATE`
 `serving`. If it does not come back, its log and its readiness answer
 say why: a node refuses to start beside a live node more than one
 minor version away, for example, and names that node.
@@ -70,29 +68,28 @@ The cluster is now mixed, which `upgrade status` says with exit code 3:
 
 ```text
 acme/shop
-  floor: 0.17
+  floor: 0.26
   state: mixed
-  b (0.17.6), c (0.17.6) on 0.17, a (0.18.2) on 0.18
+  b (0.26.1), c (0.26.1) on 0.26, a (0.27.0) on 0.27
   blocks a finalize: b, c
 ```
 
 `cluster status` warns that live nodes run different versions. Both are
-expected until the last node. Deploys, secrets and the rest keep working
-with the 0.18.2 `wasmkeep`, but for what the upgrading page names (`actor
-restore`, for 0.18). A format that a new minor version brings is refused until
-the finalize; 0.18 brings none.
+expected until the last node. Wait for finalization before enabling encryption
+on an existing app's files.
 
 **Do the same for `b`, then `c`.** After the last one:
 
 ```text
 acme/shop
-  floor: 0.17
+  floor: 0.26
   state: finalize pending
-  every live node runs 0.18 and the floor is 0.17: run `wasmkeep cluster upgrade finalize` to end the upgrade (no node of an older version can start after it)
+  every live node runs 0.27 and the floor is 0.26: run `wasmkeep cluster upgrade finalize` to end the upgrade (no node of an older version can start after it)
 ```
 
-Up to here any node can go back to 0.17.6, by the same steps
-([what to undo first](upgrading-to-0.18.md#going-back)).
+Up to here any node can go back to 0.26.1, by the same steps.
+**Upgrade all command hosts now, including scheduled backup jobs.**
+The plan names any encrypted apps that 0.26 backup jobs will no longer read.
 
 **Finalize.** First without `--yes`, which writes nothing and exits with
 2:
@@ -102,7 +99,7 @@ wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo
 ```
 
 ```text
-acme/shop: would raise the upgrade floor from 0.17 to 0.18; no node older than 0.18 could start after it, and going back would not be supported
+acme/shop: would raise the upgrade floor from 0.26 to 0.27; no node older than 0.27 could start after it, and going back would not be supported
 Nothing written. Pass --yes to finalize.
 ```
 
@@ -113,22 +110,22 @@ wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo --yes
 ```
 
 It writes the floor, waits one start check (about 25 s), lists the
-nodes again, and ends with `acme/shop: finalized at 0.18` and exit code
+nodes again, and ends with `acme/shop: finalized at 0.27` and exit code
 0. `upgrade status` now says `one version` and exits with 0.
 
 **When finalize refuses:**
 
 | It says | Do |
 | --- | --- |
-| `live nodes are older than 0.18: ...` | Upgrade or stop each node it names, then finalize |
-| `nodes older than 0.18 are not live, but their lease was never released, nor fenced ...` | The node vanished without a clean stop. Make sure it is stopped, run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
-| `no node of this app is live, and stopped nodes name a version older than 0.18: ...` | A node left a lease of the older version. Start the app once on 0.18, then finalize. A released lease of a node that will not serve the app again: `wasmkeep cluster forget <id>`. A fenced one: finalize while a 0.18 node of the app is live |
+| `live nodes are older than 0.27: ...` | Upgrade or stop each node it names, then finalize |
+| `nodes older than 0.27 are not live, but their lease was never released, nor fenced ...` | The node vanished without a clean stop. Make sure it is stopped, run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
+| `no node of this app is live, and stopped nodes name a version older than 0.27: ...` | A node left a lease of the older version. Start the app once on 0.27, then finalize. A released lease of a node that will not serve the app again: `wasmkeep cluster forget <id>`. A fenced one: finalize while a 0.27 node of the app is live |
 | `no node of this app is live, and leases were never released, nor fenced ...` | Make sure the node is stopped, run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
 | `no node of this app is live, and objects under nodes/ do not decode: ...` | Start a node of the app and finalize, or delete the object by hand once no running node writes it |
 | `no node of this app is live or registered under this prefix ...` | Start a node of the app, then finalize |
 | `live nodes run a newer version than this ...` | Finalize with that version's `wasmkeep` |
 | After the wait: `objects under nodes/ do not decode at the listing after the write ...`, exit code 1 | Find what writes each object and stop it, then delete the object by hand. The floor stays |
-| After the wait: `nodes older than the floor 0.18 are live ...`, exit code 1 | A 0.17 node started while the floor was written. Stop it. The floor stays |
+| After the wait: `nodes older than the floor 0.27 are live ...`, exit code 1 | A 0.26 node started while the floor was written. Stop it. The floor stays |
 
 ## 2. A `cluster verify`
 
@@ -145,22 +142,18 @@ actor:
 wasmkeep cluster verify --bucket s3://wasmkeep-demo
 ```
 
-A report looks like this one, from a run with `--app acme/shop --deep`
-on the small bucket of the test suite (hence `bodies read`, and the
-time):
+An excerpt from `--app acme/shop --deep`:
 
 ```text
 Verifying s3://wasmkeep-demo, bodies read
-app acme/shop: deployed 7d551a82e742945e (deploy 2), recorded-head format, floor 0.8
+app acme/shop: deployed 7d551a82e742945e (deploy 2), recorded-head format, floor 0.27
   actors: 4 with history, 4 restorable (34 objects, 17 KiB); 4 ownership records, 4 read; 4 read whole
-  alarms: 2 entries; lease markers left: 4
+  alarms: 2 entries; lease markers left: 0
+  generation floor: 1, markers none
 nodes: 3 leases
-Read 18 objects (400 KiB) and listed 47 keys in 38 requests, 0.0 s.
+[...]
 The bucket is whole.
 ```
-
-(The run is an old one: an app of today shows a higher floor, no lease markers and
-its generation floor.)
 
 **Read it from the bottom.** The last line is the verdict, and the exit
 code says the same:
@@ -176,19 +169,16 @@ code says the same:
 A running actor of a `peer-held` class has its writes of the last seconds on two nodes;
 a `note:` line counts such actors, and the code stays 0. Before you remove data
 directories, stop the nodes cleanly, wait 15 s and run it then: a node that was killed looks
-live until its lease has ended. A `waiting:` line names each actor behind a 3. From 0.19.1
-its witness brings the writes into the bucket by itself: about a minute after the actor's
+live until its lease has ended. A `waiting:` line names each actor behind a 3. Its witness brings the writes into the bucket by itself: about a minute after the actor's
 own node was given up, and some minutes for a thousand actors. If one is still named
 after 15 minutes, look at `wasmkeep_witness_owed_oldest_seconds` and at the log of the
-node that the line names. A witness of 0.19.0 or before, and an actor with a very long
-name, need one request for the actor; the line says so. Up to 0.19 the code was 0 in this case.
+node that the line names. An actor with a very long name needs one request for the actor.
+The line says so.
 
 **"Whole" means that every actor can be restored, not that nothing is
 missing.** If the newest object of an actor's history is deleted, nothing in
 the bucket says it was there, unless the actor's ownership record [names
-it](../cluster-upgrades.md#the-recorded-head-ownership-format): the kill
-test of 0.18.2 [deleted one, and `--deep` did not see
-it](../../bench/results/2026-12-24-v0.18.2-kill-test/README.md#the-checks-can-fail).
+it](../cluster-upgrades.md#the-recorded-head-ownership-format).
 To know that no write is missing, compare with a list of the ids you
 acknowledged, kept elsewhere.
 

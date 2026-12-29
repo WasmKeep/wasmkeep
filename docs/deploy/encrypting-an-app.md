@@ -1,8 +1,8 @@
 # Encrypting an app's state, from start to end
 
-From 0.22, WasmKeep can encrypt the state of an app's actors in the bucket, and so in the
+WasmKeep can encrypt the state of an app's actors in the bucket, and so in the
 backups that you make once that has ended ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)).
-**This page is about an app that is there already.** Its [files](../files.md) come after its state, from 0.27:
+**This page is about an app that is there already.** Its [files](../files.md) come after its state:
 [the files of an app that is there already](#the-files-of-an-app-that-is-there-already). For an app that
 you are about to deploy it is one command for both:
 [a new app, with its files](#a-new-app-with-its-files). Static assets are never encrypted. What must be ready before is in [Before you encrypt an app's state](encrypted-state.md): rights, keys, jobs and
@@ -20,7 +20,7 @@ app is served all the while.
 
 ## A new app, with its files
 
-From 0.26, an app can begin encrypted: what its actors store and what it writes as
+An app can begin encrypted: what its actors store and what it writes as
 [files](../files.md). From nothing to there in five commands:
 
 ```bash
@@ -51,7 +51,7 @@ files and its backups.** [What is gone when](#1-first-the-key).
 | Still visible | Each file's key as the app chose it, its size and time, and how many there are. If a name says too much, let the app choose random keys |
 | Links | A [link](../files.md) to a file is signed under the secrets key, by a node that has it. During a change of that key, links from every node stay good on every other |
 | Between nodes | Keep the default, `--cluster-plaintext refuse`. With `accept`, whoever can read the bucket and reach a node can call the app's actors as a node does, and read what they answer |
-| Before your first backup | Every machine that runs `wasmkeep backup` for this bucket needs 0.26 and the key |
+| Before your first backup | Every machine that runs `wasmkeep backup` for this bucket needs the current command and the key |
 
 An app that is there already gets there [step by step](#1-first-the-key); a deploy that asks for it is
 refused, and changes nothing. A backup of an app that was not encrypted is not restored into
@@ -191,6 +191,7 @@ Too early, it says what is in the way:
 ```text
 Error: 80 object(s) of the history are still in the clear, or under an older data key, and could never be read again:
   - 40 actor(s) that the nodes have not written again yet, or cannot (counter/c1, counter/c10, counter/c11, ...). [...]
+  [...]
 Nothing written
 ```
 
@@ -214,13 +215,9 @@ need them no more.
 
 ### "Actors without an ownership record"
 
-```text
-  - 40 actor(s) without an ownership record, whose history opens (counter/c1, ...): a wasmkeep before 0.20 restored the whole app and they have not run since, or they were removed. [...]
-```
-
-**Was the whole app ever brought back with `wasmkeep backup restore` before 0.20?** Such a
-restore left nothing that tells its actors from those that were removed. The nodes bring no
-removed actor back by themselves, so they leave these alone until you say what they are:
+When history opens but there is no ownership record, the nodes cannot
+tell a restored actor from a removed one. They leave it alone. **Only
+if you know these actors were restored**, review the list and confirm:
 
 ```bash
 wasmkeep state was-restored --bucket s3://live/prod --app acme/shop
@@ -242,9 +239,6 @@ refuse it. So only one of the two is at work at a time. While a restore is, or i
 `--finish` refuses and writes nothing: let the restore end, then run `--finish` again. A restore
 waits for a `--finish`, for a minute at most if that one was cut off.
 
-A `--finish` from before 0.26.1 does not shut a restore out: do not run one beside it. If they meet
-all the same, the restore fails and says what to do.
-
 ### Afterwards
 
 If a node had ended without a word, it is named, with one more thing to do: run
@@ -252,7 +246,7 @@ If a node had ended without a word, it is named, with one more thing to do: run
 
 ## The files of an app that is there already
 
-From 0.27, once the app's state is encrypted (step 2 above is enough), its [files](../files.md) can
+Once the app's state is encrypted (step 2 above is enough), its [files](../files.md) can
 be too. It is a decision of its own. The app's code does not change, and it is served all the while.
 
 **Should you?** Yes, if whoever can read the bucket or a backup must not read the files. No, if the app serves
@@ -271,8 +265,8 @@ large public files: every download then goes through your nodes. What it is like
 | 4. The files from before | the nodes, by themselves, from an hour later on | no |
 | 5. The end | you: `state seal --files --finish` | no |
 
-**1. Look.** Every node and every machine that makes backups needs 0.27, and the app is
-[finalized](../cluster-upgrades.md) at it.
+**1. Look.** Upgrade every node and backup host, then
+[finalize the app](../cluster-upgrades.md) before encrypting its files.
 
 ```bash
 wasmkeep app files --app acme/shop --bucket s3://live/prod --probe
@@ -370,11 +364,8 @@ was still in the clear, and that part can be put back until you run `state seal 
 app too. The command says so. Restore a backup from before the encryption first, if you want one:
 after `--finish` it is refused.
 
-**Did you create an encrypted app again with 0.22 to 0.25?** Those did not do this. The
-two commands of [a new data key](#a-new-data-key), `rotate-key` and its `--finish`, close it **from
-then on**, on each node as soon as it has read the change, some seconds later. What somebody had put back before looks like the app's own, and is encrypted again
-with the rest: if you do not trust it, look for actors that the new app never had.
-`--rewrite-current --oldest` does not: it refuses while the app's line is in order.
+Changing keys cannot detect data put back before the change. If you
+suspect that happened, look for actors the new app never had.
 
 ## When an actor stays closed
 

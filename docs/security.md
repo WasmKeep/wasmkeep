@@ -13,7 +13,7 @@ limits below are enforced by the code (each has a test), not aspirations.
 | Party | Can | Cannot |
 | --- | --- | --- |
 | Anyone who reaches the HTTP port | Send requests and open WebSockets to actors of `open` classes (creating actors by naming them), and to existing actors of `existing` classes | Reach `internal` classes; pass for another actor or node; create actors of `existing` classes; hold connections, bodies or sockets past the limits below |
-| An actor (tenant code) | Use its own database, alarm, sockets, configuration; call actors of its tenant; make outbound HTTP to public addresses | Read files, open sockets, see the node's environment, reach private networks or cloud metadata, touch another actor's data, crash the host, run past its CPU, wall-clock, memory and SQL limits (**up to 0.18, except in SQL:** no time limit stops the computation of a single row, or a sort before its end, see the SQLite sandbox below) |
+| An actor (tenant code) | Use its own database, alarm, sockets, configuration; call actors of its tenant; make outbound HTTP to public addresses | Read files, open sockets, see the node's environment, reach private networks or cloud metadata, touch another actor's data, crash the host, run past its CPU, wall-clock, memory and SQL limits (see the SQLite sandbox below) |
 | A node of the cluster | Sign calls to other nodes; take leases; write the bucket | (Trusted: nodes and the bucket's owner control the cluster) |
 | Whoever can write the bucket | Everything: data, deploys, the cluster secret | (Trusted) |
 
@@ -179,6 +179,19 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   `--allow-outbound` and `--outbound-ca` open specific internal services;
   an address allowed is open on every port HTTP may use, and a range
   allowed includes the node's own addresses in it.
+  Check destinations on each node, from inside the container's network
+  if applicable. On Linux, a route starting with `local` reaches this machine.
+
+  ```sh
+  for host in shop.example.com api.example.com; do
+    getent ahosts "$host" | awk '{print $1}' | sort -u | xargs -n1 ip route get
+  done
+  ```
+
+  Allow each address you need, including both IPv4 and IPv6 if using both.
+  A refusal can look like a DNS error for a name, or `destination-ip-prohibited`
+  for an address. Check the node's log. Prefer `actors.call` for your own actors.
+
   What this does not cover, for a firewall on the machine itself:
   - the public address of the host of a container, or one behind NAT,
     unless one of those settings gives it as an IP address (a name in them
@@ -254,9 +267,8 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   wrote.
 - `dbstat` and `sqlite_dbpage`, SQLite's tables that describe the database
   file, are refused to guests: they list every table with its sizes.
-- Before 0.8 a guest could give a view, index or trigger a reserved name,
-  rename a table onto one, or declare a foreign key to a host table. Such
-  objects found in a database are logged once per process at open (a
+- If the database contains objects with reserved names or foreign keys to
+  host tables, WasmKeep logs them once per process at open (a
   warning naming a few of them) and left as they are: nothing is dropped
   or renamed, the actor opens, and its backups and exports verify (only an
   object holding a host table's own name fails verification). The guest can neither change them (drop,
@@ -292,9 +304,7 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   up to 0.4 s in our measurements, which its size bounds. SQLite as published
   checks in fewer places, and neither stops in the computation of one row nor
   in a sort: WasmKeep builds it with a few changes
-  ([what they are](../vendor/libsqlite3-sys/README.md)). Up to 0.18,
-  WasmKeep had SQLite as published: on those versions, the SQL limits do not
-  protect a node from code you do not trust.
+  ([what they are](../vendor/libsqlite3-sys/README.md)).
   When an event is cut (its wall clock ends, the node loses the actor's
   lease, or, for a batched class, a clean stop reaches its deadline or
   replication stops), its running statement is stopped at the next of those
@@ -392,7 +402,7 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   side within 500 ms, and answers from it or to it (forwarded responses,
   `actors.call`) are not delivered, even if already streaming. A request
   it sent before that still runs to the end: only its answer is withheld.
-- `--cluster-plaintext refuse` (the default; phase B of [ADR 0011](adr/0011-node-to-node-mtls.md)) closes the plaintext path: a
+- `--cluster-plaintext refuse` (the default; [ADR 0011](adr/0011-node-to-node-mtls.md)) closes the plaintext path: a
   node's call counts only on the cluster port. A signed call on the
   public port is treated as an outside client's (access rules apply, no
   caller, no chain, `internal` classes refused), and a valid signature
@@ -482,8 +492,7 @@ with the server's group, which the service cannot rewrite. The same holds for `-
 files and for `wasmkeep dev`'s local values, which are read with a
 warning on a filesystem that keeps no file modes). A `--connection` or
 `[dev] connections` file, whose URLs can hold passwords, is judged by the
-same rule from 0.18: one that fails it is refused at start, where 0.17 read
-it with a warning. A secret mounted by Kubernetes or Docker Swarm fails it
+same rule. The node refuses to start if the file fails it. A secret mounted by Kubernetes or Docker Swarm fails it
 unless [its mode is set](deploy/where-to-run.md#secret-files-in-a-container).
 A file of bucket credentials given to `backup --to-env`, `--from-env` or
 `actor restore --from-env`, or of secrets given to `secrets set --file` or
@@ -523,7 +532,7 @@ the command that fixes the directory. New cache directories are created
 key derived per app from a 32-byte secrets key, which the operator gives
 to the nodes (`--secrets-key`) and to the machine running `wasmkeep
 secrets`. The key file is refused if others can open it, or its group, but
-for one case (from 0.18): root's file, which its group can only read
+for one case: root's file, which its group can only read
 (`0440`, `0640`). So it is `0600` and owned by
 the service's user, or root's with the service's group, whose every member
 can then read it: keep that group to the service. An access control list on
@@ -538,8 +547,7 @@ never from the command line, and are never printed or logged.
   they see neither names nor values, and cannot forge or move a sealed
   object.
 - **Does not protect against** whoever can write the bucket: they can
-  deploy code that reads `env.get` and sends the values out. Signed deploys
-  (planned, not yet designed) would narrow that.
+  deploy code that reads `env.get` and sends the values out.
 - **Changing the key** (`secrets rotate-key`, then `rotate-key --finish`
   once no node holds the old key, which deletes the objects it sealed)
   does not change the values. Whoever held the old key, or a copy of the
@@ -739,9 +747,6 @@ app admission runs.
 ## Known gaps
 
 - Hostile multi-tenancy: every actor of a node shares one process (see the note above).
-  Isolation tiers per app (a process per app, or one started by an
-  operator's launcher inside a microVM, Kata Containers or gVisor) are
-  planned, not built ([roadmap](../ROADMAP.md#later-on-demand)).
 - Node-to-node traffic goes over mutual TLS by default
   ([ADR 0011](adr/0011-node-to-node-mtls.md)): a node in a cluster needs
   `--cluster-listen` and `--cluster-advertise`, and refuses plain HTTP
@@ -771,15 +776,9 @@ app admission runs.
 
 ## Audits
 
-Before the first public release the code had an internal security review
-in ten parts (front door, guest boundary, cluster); each fix came with a
-test that fails without it. Later hardening: plain HTTP between nodes
-refused by default, outbound HTTP refusing the ports browsers block, and
-limits on what actors print reaching the node's log (all described above).
-In November 2026, before 0.8.0, another internal review covered the
-guest boundary, the cluster's signatures, uploads and local files; its
-fixes are in 0.8.0 and 0.8.1 (their release notes list what changed for
-operators). No independent third-party audit has been done yet.
+Internal reviews have covered the front door, guest boundary, cluster
+signatures, uploads and local files. There has been no independent
+third-party audit.
 
 ## Reporting a vulnerability
 
