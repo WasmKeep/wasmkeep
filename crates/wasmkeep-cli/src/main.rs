@@ -125,7 +125,7 @@ enum Command {
     /// app with `--secrets-key` read them within a few seconds.
     #[command(subcommand)]
     Secrets(secrets_cmd::SecretsCommand),
-    /// The state of an app's actors, but not its files, encrypted in the bucket (ADR 0051),
+    /// An app's state and its files, encrypted in the bucket (ADR 0051 and 0063),
     /// and the keys for it.
     #[command(subcommand)]
     State(state_cmd::StateCommand),

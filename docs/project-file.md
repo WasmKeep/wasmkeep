@@ -60,7 +60,7 @@ of the wrong type, is an error naming the file, line, column and key.
 | --- | --- | --- |
 | `tenant` | required | `[a-z][a-z0-9-]{0,63}` |
 | `name` | required | `[a-z][a-z0-9-]{0,63}` |
-| `encrypt` | `false` | `true`: the app is encrypted in the bucket from its first deploy on, state and files, as `deploy --encrypt`. The first deploy then needs `--secrets-key` and `--key-is-backed-up`; the key is never in this file. For good: taking the line out changes nothing. Refused for an app that is there already and is not ([a new app, with its files](deploy/encrypting-an-app.md#a-new-app-with-its-files)) |
+| `encrypt` | `false` | `true`: the app is encrypted in the bucket from its first deploy on, state and files, as `deploy --encrypt`. The first deploy then needs `--secrets-key` and `--key-is-backed-up`; the key is never in this file. For good: taking the line out changes nothing. Refused for an app that is there already and is not ([a new app, with its files](deploy/encrypting-an-app.md#a-new-app-with-its-files); [one that is there already](deploy/encrypting-an-app.md#the-files-of-an-app-that-is-there-already)) |
 
 ### `[front]` and `[classes.<name>]`
 

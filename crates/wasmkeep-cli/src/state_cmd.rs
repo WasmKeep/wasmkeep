@@ -26,8 +26,8 @@ pub(crate) enum StateCommand {
     /// what it then could not check. Exits with an error when something is
     /// missing or damaged.
     Status(StatusArgs),
-    /// Encrypt the state of an app's actors, but not its files, in the bucket from now on, for
-    /// good. Files and static assets are not encrypted. Every live node must be able to serve it then; it
+    /// Encrypt the state of an app's actors in the bucket from now on, for good. Its files come
+    /// after that, with `--files`; static assets are not encrypted. Every live node must be able to serve it then; it
     /// waits until each says that all it writes is encrypted. Run again, it goes on from
     /// where it was. `--finish` ends it, once the nodes have written again what was there
     /// before.

@@ -9,10 +9,11 @@ design is [ADR 0030](adr/0030-files-and-static-assets.md); static files
 served as they are deployed are [static assets](static-assets.md), a
 separate feature.
 
-**Files are encrypted in the bucket only in an app that
-[begins so](deploy/encrypting-an-app.md#a-new-app-with-its-files),** from 0.26. In every other
-one, also one whose state is encrypted, whoever can read the bucket can read them: encrypt what
-must not be read before you write it. Names and sizes are never hidden.
+**Files are encrypted in the bucket only if you turn it on,** app by app: for
+[a new app](deploy/encrypting-an-app.md#a-new-app-with-its-files) from 0.26, for
+[one that is there already](deploy/encrypting-an-app.md#the-files-of-an-app-that-is-there-already) from 0.27. In every other
+one, also one of which only the state is encrypted, whoever can read the bucket can read them. Names and
+sizes are never hidden.
 
 ## Writing and reading
 

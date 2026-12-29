@@ -2,8 +2,9 @@
 
 From 0.22, WasmKeep can encrypt the state of an app's actors in the bucket, and so in the
 backups that you make once that has ended ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)).
-**This page is about an app that is there already: its [files](../files.md) stay in the clear.** For one that
-you are about to deploy it is one command, and takes in the files too:
+**This page is about an app that is there already.** Its [files](../files.md) come after its state, from 0.27:
+[the files of an app that is there already](#the-files-of-an-app-that-is-there-already). For an app that
+you are about to deploy it is one command for both:
 [a new app, with its files](#a-new-app-with-its-files). Static assets are never encrypted. What must be ready before is in [Before you encrypt an app's state](encrypted-state.md): rights, keys, jobs and
 versions.
 
@@ -52,8 +53,8 @@ files and its backups.** [What is gone when](#1-first-the-key).
 | Between nodes | Keep the default, `--cluster-plaintext refuse`. With `accept`, whoever can read the bucket and reach a node can call the app's actors as a node does, and read what they answer |
 | Before your first backup | Every machine that runs `wasmkeep backup` for this bucket needs 0.26 and the key |
 
-**Not yet:** an app that is there already cannot get its files encrypted; a deploy that asks for it is
-refused, and changes nothing. Nor is a backup of an app that was not encrypted restored into
+An app that is there already gets there [step by step](#1-first-the-key); a deploy that asks for it is
+refused, and changes nothing. A backup of an app that was not encrypted is not restored into
 this one. Its [static assets](../static-assets.md) are not encrypted.
 
 ## 1. First the key
@@ -98,8 +99,8 @@ wasmkeep state seal --bucket s3://live/prod --app acme/shop \
 
 - `--backups-are-upgraded`: every machine that runs `wasmkeep backup` for this bucket has a
   version that backs up an encrypted app, and the key.
-- `--files-stay-plain`: [files](../files.md) are not encrypted. Asked for only if the app can
-  use them.
+- `--files-stay-plain`: [files](../files.md) are not encrypted by this. Asked for only if the app can
+  use them. They have [a way of their own](#the-files-of-an-app-that-is-there-already), after this one.
 
 Without `--yes` it says what will follow, and changes nothing:
 
@@ -248,6 +249,90 @@ all the same, the restore fails and says what to do.
 
 If a node had ended without a word, it is named, with one more thing to do: run
 `wasmkeep cluster verify` a day later.
+
+## The files of an app that is there already
+
+From 0.27, once the app's state is encrypted (step 2 above is enough), its [files](../files.md) can
+be too. It is a decision of its own. The app's code does not change, and it is served all the while.
+
+**Should you?** Yes, if whoever can read the bucket or a backup must not read the files. No, if the app serves
+large public files: every download then goes through your nodes. What it is like afterwards is
+[the same as for a new app](#a-new-app-with-its-files). Two things come on top, once:
+
+- **Each file gets another `etag` and time.** A condition with an `etag` that your app kept in a row from
+  before fails with `conflict`.
+- **Every byte is read from the bucket and sent back,** and the next backup copies every file once more.
+
+| Step | Who does it | Can you go back? |
+|---|---|---|
+| 1. Look | you: `wasmkeep app files --probe` | it changes nothing |
+| 2. Links first | you: `state seal --files --links-only` | **yes**, with `--files --give-up` |
+| 3. Encrypt from now on | you, an hour later: `state seal --files` | **no, from here on there is no way back** |
+| 4. The files from before | the nodes, by themselves, from an hour later on | no |
+| 5. The end | you: `state seal --files --finish` | no |
+
+**1. Look.** Every node and every machine that makes backups needs 0.27, and the app is
+[finalized](../cluster-upgrades.md) at it.
+
+```bash
+wasmkeep app files --app acme/shop --bucket s3://live/prod --probe
+```
+
+It counts the files, and names those that are in the way: too large, or beginning with WasmKeep's own mark.
+Have the app change these first. `--probe` says whether the bucket takes a condition on the last request of
+a large write. **If it does not, the nodes leave each file over 16 MiB as it is,** and the app has to write
+these again itself before step 5.
+
+**2. Links first.**
+
+```bash
+wasmkeep state seal --files --links-only --bucket s3://live/prod --app acme/shop \
+  --secrets-key /etc/wasmkeep/secrets.key --backups-are-upgraded
+```
+
+Download links lead to your nodes from now on, also with `--blob-links presigned`. One to the bucket that is out
+lives for an hour, so the next step waits for that. This is the moment to look at the traffic of
+your nodes, and `wasmkeep_blob_downloads_open`: nothing is encrypted yet. To go back:
+`wasmkeep state seal --files --give-up`, with the same `--bucket`, `--app` and `--secrets-key`.
+
+**3. Encrypt from now on,** an hour later or whenever you like. Too early, the command says how long to wait.
+
+```bash
+wasmkeep state seal --files --bucket s3://live/prod --app acme/shop \
+  --secrets-key /etc/wasmkeep/secrets.key --key-is-backed-up /media/safe/copy.key
+```
+
+Without `--yes` it says what will follow and changes nothing. With it, each file that the app writes is
+encrypted, for good. Those from before are still in the clear, and are read as before. **From here on the
+files are lost with the key,** as the state is.
+
+**4. The files from before.** An hour later one node begins to read each and write it back, only if the app
+has not written or deleted it meanwhile. It does that one by one for files over 16 MiB, and these
+wait on the node's disk. If the node stops, another goes on. `wasmkeep app files` counts what is left in
+the clear, and `wasmkeep_blob_sealed_again_total` what was done. With
+`outcome="stuck"` the node's log names files and why.
+
+**5. The end.**
+
+```bash
+wasmkeep state seal --files --finish --bucket s3://live/prod --app acme/shop \
+  --secrets-key /etc/wasmkeep/secrets.key
+```
+
+It reads the first bytes of every file, and refuses while one is in the clear, with its name. **Only from here
+on do nodes refuse a file in the clear** that somebody puts into the bucket. Before that, whoever may
+write to it can still put one in the place of yours. So do not stop at step 4.
+
+Before it, end the process of any node that hangs, and delete a suspended machine that ran one instead of
+waking it: what such a node still had to send would come too late.
+
+Afterwards a backup from before step 5 that has files in the clear is refused by `restore`, before
+anything changes. Backups from before hold the files as they were: delete them once you need them no more,
+and old versions under `state/acme/shop/` too, as [for the state](#4-the-end).
+
+**A restore of the app between two steps** changes nothing about them: the next one looks at the files
+that it brought as at any other, and after step 3 the nodes encrypt those in the clear. Beside steps 3
+and 5 it is as [for the state](#a-restore-at-the-same-time): only one of the two is at work at a time.
 
 ## A new data key
 
