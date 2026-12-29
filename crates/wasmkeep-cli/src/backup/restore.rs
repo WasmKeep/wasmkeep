@@ -1958,7 +1958,7 @@ async fn execute_in(
         let keepers =
             verify_target(&run, &source_root, target, &settled.opener, &state, lanes).await?;
         // How the app stands, once all of it was read back and before a node may.
-        let says = settled.finish(args.in_place).await?;
+        let says = settled.finish(args.in_place, journal["before_restore"].as_str()).await?;
         // Once the fence is gone a node may write: nothing of this restore
         // may land after it, on a file or a pointer written since.
         wait_settled(&settle, late_ms, "A write of this restore got no answer: opening the app in").await;

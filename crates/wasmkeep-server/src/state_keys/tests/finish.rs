@@ -18,6 +18,7 @@ use crate::sealed::{ObjectName, seal};
 
 /// An encrypted app under data key 0, and its operator, who does not wait for long.
 struct App {
+    bucket: Arc<Bucket>,
     app: StateKeys,
     operator: Operator,
     keys: [SecretsKey; 2],
@@ -27,13 +28,14 @@ struct App {
 const SEALED: Current = current(0, 0, Use::Sealed);
 
 async fn sealed() -> App {
-    let (_, app, operator) = next_release().await;
+    let (bucket, app, operator) = next_release().await;
     let keys = two_keys();
     operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
     let first = app.read(&keys, 0).await.unwrap();
     let lease = LeaseConfig::new(300, 100, 50, 20).unwrap();
     let (late, every) = (Duration::from_millis(200), Duration::from_millis(20));
     App {
+        bucket,
         app,
         operator: operator.with_pace(lease, late, every),
         keys,
@@ -538,6 +540,52 @@ async fn a_whole_app_restore_that_ends_meanwhile_is_seen() {
         .await;
     assert!(matches!(ended, Err(OperateError::Left(_))), "{ended:?}");
     assert_eq!(app.line().await, SEALED);
+}
+
+/// The restore of the whole app begins, or begins and ends, between the last look for one
+/// and the line. The line is written, and that restore may not have seen it: the end is
+/// never reported as if all were well, and what is said names the way back.
+#[tokio::test]
+async fn a_whole_app_restore_beside_the_line_is_seen() {
+    let restored = wasmkeep_cluster::restored_to::RestoredTo {
+        generation: 1,
+        at_ms: 5,
+        id: "0123456789abcdef".into(),
+    };
+    let at = wasmkeep_cluster::restored_to::key(&StateRoot::new("", "acme", "shop"));
+    let fence = ("prod/apps/acme/shop/restoring".to_owned(), b"{}".to_vec());
+    let ended = (format!("prod/{at}"), restored.encode());
+    let before = "before-restore/0123456789abcdef";
+    for (brings, says) in [
+        (fence, ["is being restored", "the restore says what to do"]),
+        (ended, ["was restored", before]),
+    ] {
+        let app = sealed().await;
+        // Its rotation, whose end has the same race.
+        let rotated = app.operator.rotate(&app.keys, None, Wait::none()).await;
+        rotated.unwrap();
+        for what in [Finish::Rotation, Finish::Conversion] {
+            let follows = Some(("current".to_owned(), vec![brings.clone()]));
+            *app.bucket.follows.lock().unwrap() = follows;
+            let refused = app.finish(what).await.unwrap_err();
+            let said = refused.to_string();
+            for part in says {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+            assert!(!said.contains("othing written"), "{said}");
+            assert_eq!(app.line().await, refused_line(&refused), "{said}");
+            app.deletes(&brings.0).await;
+        }
+        assert_eq!(app.line().await, current(1, 1, Use::SealedOnly));
+    }
+}
+
+/// The line that an end was written with beside a restore.
+fn refused_line(e: &OperateError) -> Current {
+    match e {
+        OperateError::BesideRestore { line, .. } => *line,
+        e => panic!("{e}"),
+    }
 }
 
 /// The whole app was restored by a version that left no word of it, and encrypted since.
