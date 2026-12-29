@@ -741,9 +741,9 @@ impl OutputStream for SpoolStream {
         let total = s.written + (s.pending.len() + bytes.len()) as u64;
         if total > s.max {
             s.failure = Some(Fail::TooLarge);
-            drop(s);
             return Err(StreamError::LastOperationFailed(wasmtime::format_err!(
-                "the file is past the node's limit"
+                "the file is past the node's limit of {} bytes",
+                s.max
             )));
         }
         if !s.charge(total) {

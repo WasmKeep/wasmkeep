@@ -132,7 +132,13 @@ pub(super) async fn class_node_on(
 /// `method path` with `headers` (whole lines) and `body`, sent again while
 /// the actor's node is not in view or cannot run it yet (refusals made
 /// before the actor's code runs).
-async fn call(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &[u8]) -> Reply {
+pub(super) async fn call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+) -> Reply {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let mut req = format!(

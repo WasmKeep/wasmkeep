@@ -62,13 +62,32 @@ fn sealed(file: &[u8]) -> Vec<u8> {
     sealed_as(5, KEY, KIND, file)
 }
 
+mod writing;
+
+/// The steps of an app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Files {
+    Plain,
+    Sealed,
+    Only,
+}
+
 /// The app's step and its keys, 3 to 7 of them.
 struct Stands(Mutex<(Files, u64)>);
 
 #[wasmtime_wasi::async_trait]
 impl FileKeys for Stands {
-    async fn stand(&self) -> Result<(Files, u64), String> {
-        Ok(*self.0.lock().unwrap())
+    async fn stand(&self) -> Result<Stand, String> {
+        let (files, oldest) = *self.0.lock().unwrap();
+        if files == Files::Plain {
+            return Ok(Stand::InTheClear);
+        }
+        Ok(Stand::Encrypted {
+            only: files == Files::Only,
+            oldest,
+            // A test that has the oldest beyond every key has none to write with.
+            number: oldest.max(5),
+        })
     }
 
     async fn key(&self, number: u64) -> Result<Arc<DataKey>, NoKey> {
@@ -77,11 +96,6 @@ impl FileKeys for Stands {
             8 => Err(NoKey::Unasked("no answer".into())),
             _ => Err(NoKey::None(format!("there is no data key {number}"))),
         }
-    }
-
-    async fn seals(&self) -> Result<Option<Arc<DataKey>>, String> {
-        let files = self.0.lock().unwrap().0;
-        Ok((files >= Files::Sealed).then(|| Arc::new(data_key(5))))
     }
 }
 
@@ -111,6 +125,8 @@ struct Watched {
     fails_after: Mutex<Option<usize>>,
     /// It answers whatever version is asked for.
     any_version: AtomicBool,
+    /// The uploads in parts: what became of them.
+    parts: Arc<writing::Parts>,
 }
 
 impl std::fmt::Debug for Watched {
@@ -144,7 +160,18 @@ impl ObjectStore for Watched {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        let body = payload.iter().flatten().copied().collect();
+        self.parts.puts.lock().unwrap().push(body);
+        let put = self.inner.put_opts(location, payload, opts).await;
+        if self.parts.loses() {
+            let kind = object_store::client::HttpErrorKind::Interrupted;
+            let source = object_store::client::HttpError::new(kind, std::io::Error::other("lost"));
+            return Err(object_store::Error::Generic {
+                store: "watched",
+                source: Box::new(source),
+            });
+        }
+        put
     }
 
     async fn put_multipart_opts(
@@ -152,7 +179,8 @@ impl ObjectStore for Watched {
         location: &Path,
         opts: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
+        let upload = self.inner.put_multipart_opts(location, opts).await?;
+        Ok(self.parts.watch(upload))
     }
 
     async fn get_opts(
@@ -590,7 +618,7 @@ async fn an_app_that_made_no_choice_reads_as_before() {
             let super::super::Backend::Bucket(bucket) = &mut app.blobs.backend else {
                 panic!("no bucket")
             };
-            Arc::get_mut(bucket).unwrap().reading = std::sync::OnceLock::new();
+            Arc::get_mut(bucket).unwrap().reading = std::sync::OnceLock::from(None);
         }
         for object in [content(3 * C), sealed(&content(2 * C)), Vec::new()] {
             app.put(KEY, object.clone()).await;

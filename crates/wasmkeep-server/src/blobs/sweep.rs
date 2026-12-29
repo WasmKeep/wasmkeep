@@ -336,7 +336,8 @@ mod tests {
             "00000000000000e1",
             tmp.path().join("s"),
             super::super::DEFAULT_MAX_FILE,
-        );
+        )
+        .in_the_clear();
         let id = keys::name_id("n");
         let other = keys::name_id("m");
         let keep = [
@@ -396,7 +397,8 @@ mod tests {
             "00000000000000e1",
             tmp.path().join("s"),
             super::super::DEFAULT_MAX_FILE,
-        );
+        )
+        .in_the_clear();
         blobs
             .write_record("c", "n m", "0", State::Pending)
             .await

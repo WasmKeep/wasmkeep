@@ -1,7 +1,8 @@
 # 0063. An app's files encrypted in the bucket
 
-- Status: proposed for 0.27. The form of section 2 and the reading of section 5 are
-  built. Nothing writes a sealed file yet, and no app can choose it
+- Status: accepted, for apps that begin with it (section 7), once a backup and a restore take
+  such an app: until then no deploy can ask for it. An app that is there already cannot yet
+  (section 8)
 - [Issue 967](https://github.com/WasmKeep/wasmkeep/issues/967)
 - Follows [ADR 0030](0030-files-and-static-assets.md) (files) and
   [ADR 0051](0051-actor-state-encrypted-in-the-bucket.md) (state, the data keys, and the
@@ -18,8 +19,8 @@ It helps against whoever can read the bucket, a bucket key that
 leaked, and every copy made after it. It does not help against whoever has a node, the
 secrets key or a link to the file.
 
-It is a choice for each app, off until an operator makes it, and only for an app whose
-state is encrypted. An app that does not make it stays as it is, byte for byte.
+It is a choice for each app, made at its first deploy, and only together with the encryption of
+its state. An app that does not make it stays as it is, byte for byte.
 
 **What the bucket still shows:**
 
@@ -243,8 +244,95 @@ tries that again, nor `unavailable`: the app does, if it wants to.
 deployed version and are nobody's upload. What a front keeps with `blobs` is a file like an
 actor's, and is.
 
-## 6. What is still to be written here
+## 6. Writing
 
-Writing through the form, the steps of an app's choice with the gate, the pass
-over old files, and what backup and restore check. Each is added with the change that
-builds it.
+**Every way to write a file seals it,** once the app's files are encrypted: `put`, a streamed
+write, an upload to a link of a node, and the front's files as an actor's. The static assets of a
+deploy are something else and are not sealed.
+
+**The data key is asked for once for each file that is stored.** If it cannot be had, the
+write is refused. It is never stored in the clear instead.
+
+| The file | How it is written |
+| --- | --- |
+| 16 MiB at most | sealed in memory, then one `PUT` with the conditions it had before |
+| Larger | read once for the salt, before anything is sent; then sealed chunk by chunk into parts of 8 MiB, all of one size but the last, since some stores take no others. One part is in memory at a time |
+
+- **A body that comes once waits on the node's disk,** in the file where a streamed write
+  or an upload has always waited, and in the clear. This is about the bucket, not about
+  who has a node. That file goes when the write ends or is cut, and it takes part in the
+  spool budgets. What a node left there when it crashed goes when the app starts on it again.
+- **The second reading must give what the first gave.** If it does not, there is no last
+  chunk, the upload is given up, and the file that was there before stays. Otherwise two files
+  could have one salt.
+- **What is sent again was sealed once.** A repeat after a lost answer is the same bytes.
+- **A write that is cut in the middle leaves the file before it.** Parts of a large one may
+  stay in the bucket, sealed, until its rule for unfinished uploads takes them, as before.
+- **The answer to a write** has the file's size and type, and the object's `ETag`. Writing the
+  same content again gives another `ETag`, also where it did not before. Conditions,
+  and which of two writers comes first, are as they were.
+- **The largest file** is the one whose object has 5 GiB: 5,367,398,550 bytes with a content
+  type of 62 bytes at most, or `--max-blob-bytes` if that is less. A guest's stream fails at the byte
+  that is too much, with that number in the error; one that is found too large only at the end is
+  refused before the first request.
+- **What an app stores is counted as the bucket has it,** tags and headers with it.
+- **Links to upload by lead to a node, as they always did.** What a browser sent to the
+  bucket itself would lie there in the clear.
+
+**A rotation in the middle of a write does no harm.** No data key is ever deleted, and the
+oldest number that files may be under does not move with it, only with `deploy --recreate`,
+which begins once the app's nodes have stopped. A later pass that seals files anew, so that an old
+key can go, has to know what is still being written under it.
+
+## 7. The choice: an app that begins encrypted
+
+```bash
+wasmkeep deploy --app acme/shop --bucket s3://live/prod --encrypt \
+  --secrets-key /etc/wasmkeep/secrets.key --key-is-backed-up /media/safe/copy.key ...
+```
+
+**On its first deploy, or with `--recreate`, and never after.** No node runs an app before its
+first version is published. So what the app's line says before that holds for every object that
+it will ever have: none was written in the clear, no link to the bucket is out, there is
+nothing to convert and nobody to wait for.
+
+The line gets one more field, `files=<use>:<oldest>`, the use as for state (`sealed`,
+`sealed-only`), and the oldest data key number that a file may be under. It is there only for an
+app whose files are encrypted: every other line stays as every version reads it. It moves
+forward only, and a node that saw it refuses a line without it, as for the rest of the line
+([ADR 0051](0051-actor-state-encrypted-in-the-bucket.md), section 8).
+
+**In this order:**
+
+1. The app's upgrade floor is raised to the release that serves such an app.
+2. The line is read. Then: no version is published, and the app holds nothing.
+3. A data key is drawn, and in the same write the line says `sealed`, of files too, if it still is
+   what 2 read. The copy of the secrets key has to open it.
+4. The version is published, if none is.
+5. The line says `sealed-only`, of files too.
+
+| What happens | What it does |
+| --- | --- |
+| Another first deploy, which encrypts nothing, publishes between 2 and 4 | This one stops at 4. The app is encrypted from then on, and what a node wrote in the clear until it read the line is still read, since 5 never comes |
+| Two that encrypt at once | The second finds the line of the first, and draws no data key |
+| It is stopped before 4 | Run again, it goes on with that data key |
+| It is stopped between 4 and 5 | The app is encrypted, and goes on to take what is in the clear. `state status` says so. Nothing tells whose version is published, so no later run ends it |
+| A node of before | It does not start under the floor. If it did, it would refuse the line as corrupt |
+| A node that encrypts state and not files | It refuses the app |
+| A node without the secrets key, or that may not read the line | It refuses the app, as for state |
+
+**A node goes by one answer** when it reads a file and when it writes one: in the clear, or
+encrypted with this data key number and this oldest one. That it does not know is an error, for
+both. It never writes in the clear for want of an answer.
+
+**`state seal --rewrite-current`** writes what live nodes saw of files too. With none to ask it
+looks for an encrypted file, and refuses to write a line that says nothing of them:
+`--files-oldest N` says it.
+
+**What it cannot do yet:** a restore of a backup from before is refused in such an app, since it
+takes nothing in the clear.
+
+## 8. What is still to be written here
+
+How an app that is there already gets there: links to nodes first, then a pass over its old
+files. And what backup and restore check, with the change that builds it.

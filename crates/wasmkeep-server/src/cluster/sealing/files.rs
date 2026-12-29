@@ -2,7 +2,7 @@
 //! line, and with the same data keys, as its state.
 
 use super::*;
-use crate::blobs::sealed::{FileKeys, Files, NoKey};
+use crate::blobs::sealed::{FileKeys, NoKey, Stand};
 use wasmkeep_cluster::sealed_state::FilesUse;
 
 /// What `blobs` asks of the node's cluster.
@@ -31,15 +31,16 @@ impl ClusterFiles {
 
 #[wasmtime_wasi::async_trait]
 impl FileKeys for ClusterFiles {
-    async fn stand(&self) -> Result<(Files, u64), String> {
-        let files = self.line().await?.and_then(|line| line.files);
-        Ok(files.map_or((Files::Plain, 0), |files| {
-            let step = match files.used {
-                FilesUse::Sealed => Files::Sealed,
-                FilesUse::SealedOnly => Files::Only,
-            };
-            (step, files.oldest)
-        }))
+    async fn stand(&self) -> Result<Stand, String> {
+        let line = self.line().await?;
+        Ok(match line.and_then(|line| Some((line, line.files?))) {
+            None => Stand::InTheClear,
+            Some((line, files)) => Stand::Encrypted {
+                only: files.used == FilesUse::SealedOnly,
+                oldest: files.oldest,
+                number: line.number,
+            },
+        })
     }
 
     async fn key(&self, number: u64) -> Result<Arc<DataKey>, NoKey> {
@@ -68,16 +69,6 @@ impl FileKeys for ClusterFiles {
             NotOpened::Corrupt(why) | NotOpened::TakenNoMore(why) | NotOpened::NoKey(why) => {
                 NoKey::None(why)
             }
-        })
-    }
-
-    async fn seals(&self) -> Result<Option<Arc<DataKey>>, String> {
-        let Some(line) = self.line().await? else {
-            return Ok(None);
-        };
-        let key = self.key(line.number).await;
-        key.map(Some).map_err(|e| match e {
-            NoKey::Unasked(why) | NoKey::None(why) => why,
         })
     }
 }

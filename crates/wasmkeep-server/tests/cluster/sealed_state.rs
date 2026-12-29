@@ -1996,3 +1996,101 @@ async fn a_first_deploy_in_the_clear_at_the_same_time_loses_nothing() {
     let r = post().await;
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
 }
+
+/// From end to end: an app is deployed encrypted, a guest writes files, small and in parts, and
+/// another node reads them, whole, in part and by a link. In the bucket nothing of it can be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_an_encrypted_app_are_written_by_one_node_and_read_by_another() {
+    files_end_to_end(Arc::new(InMemory::new())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_files_of_an_encrypted_app_are_written_by_one_node_and_read_by_another() {
+    super::s3::run("encrypted-files", files_end_to_end).await;
+}
+
+async fn files_end_to_end(store: Arc<dyn ObjectStore>) {
+    const MARK: &str = "the-patients-name";
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    deploys(&store, |app| {
+        app.with_secrets_keys(keys.to_vec())
+            .that_is_encrypted(key.clone())
+    })
+    .await
+    .unwrap();
+    let small = MARK.repeat(3);
+    // Past what goes in one request; the guest writes `i % 251`.
+    let large: usize = 17 << 20;
+    let sum = |from: usize, len: usize| (from..from + len).map(|i| i % 251).sum::<usize>();
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let (a, follows) = app_node_adjusted("a", dirs[0].path(), &store, of_the_release(keys))
+        .await
+        .unwrap();
+    settle().await;
+    let call = super::blobs::call;
+    let r = call(
+        a.addr,
+        "PUT",
+        "/actor/blob/x/b/small?type=text/plain",
+        "",
+        small.as_bytes(),
+    );
+    let r = r.await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        r.body.ends_with(&format!(" {} text/plain", small.len())),
+        "{}",
+        r.body
+    );
+    let path = format!("/actor/blob/x/stream/large?n={large}&chunk=65536");
+    let r = call(a.addr, "POST", &path, "", b"").await;
+    assert_eq!((r.status, r.body), (200, format!("ok {large}")));
+    follows.abort();
+    drop(a);
+    after_stopped(dirs[0].path()).await;
+
+    let files: Vec<_> = all_state(&store).await;
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|(at, _)| at.as_ref().contains("/blobs/"))
+        .collect();
+    assert_eq!(
+        files.len(),
+        2,
+        "{:?}",
+        files.iter().map(|f| &f.0).collect::<Vec<_>>()
+    );
+    for (at, body) in &files {
+        assert!(body.starts_with(b"WKSEAL\0\x02"), "{at}");
+        assert!(
+            !body.windows(MARK.len()).any(|part| part == MARK.as_bytes()),
+            "{at}"
+        );
+    }
+
+    let (b, _follows) = app_node_adjusted("b", dirs[1].path(), &store, of_the_release(keys))
+        .await
+        .unwrap();
+    settle().await;
+    let r = call(b.addr, "GET", "/actor/blob/x/b/small", "", b"").await;
+    assert_eq!((r.status, &r.body), (200, &small));
+    let whole = (String::new(), 0, large);
+    for (query, from, len) in [whole, ("?start=65500&len=100".into(), 65_500, 100)] {
+        let path = format!("/actor/blob/x/stream/large{query}");
+        let r = call(b.addr, "GET", &path, "", b"").await;
+        let read = format!("size={large} read={len} sum={}", sum(from, len));
+        assert_eq!((r.status, r.body), (200, read));
+    }
+    let r = call(b.addr, "GET", "/actor/blob/x/list", "", b"").await;
+    let listed = format!("small {} text/plain", small.len());
+    assert!(
+        r.body.contains(&listed) && r.body.contains(&format!("large {large} ")),
+        "{}",
+        r.body
+    );
+    let link = call(b.addr, "GET", "/actor/blob/x/link/small", "", b"").await;
+    let path = link.body.trim().strip_prefix(&format!("http://{}", b.addr));
+    let r = call(b.addr, "GET", path.expect("a link to the node"), "", b"").await;
+    assert_eq!((r.status, &r.body), (200, &small));
+}
