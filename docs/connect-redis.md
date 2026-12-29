@@ -365,8 +365,8 @@ another is refused at the call. Then:
   counts the connections to every primary together. An idle connection
   to a node that is no longer a primary of the map is closed. When the
   pool is full and a call needs a primary none of its idle connections
-  reaches, it waits for a connection of its own primary that is in use,
-  rather than close another primary's idle one. Another primary's idle
+  reaches, it waits for a connection of its own primary that is in use or
+  being opened, rather than close another primary's idle one. Another primary's idle
   connection is closed to open one for it only when its primary has
   none, when that idle connection has served nothing for 250 ms, or,
   once the call has waited 500 ms (half its wait if shorter), when that

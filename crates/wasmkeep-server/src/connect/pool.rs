@@ -48,10 +48,10 @@
 //! serves a call, is the kind's to say ([`super::endpoints`]). Every
 //! connection, to whichever endpoint, is opened by [`open`] through the
 //! connection policy. With the pool full, a call whose endpoint has no idle
-//! connection waits for one of its own in use ([`Busy`]) rather than close
-//! another endpoint's idle one, unless that one sat idle [`EVICT_IDLE`] or
-//! the call waited [`PATIENCE`] and its endpoint keeps another (#662); an
-//! endpoint with no connection at all gets one at once.
+//! connection waits for one of its own in use or opening ([`Busy`]) rather
+//! than close another endpoint's idle one, unless that one sat idle
+//! [`EVICT_IDLE`] or the call waited [`PATIENCE`] and its endpoint keeps
+//! another (#662); an endpoint with no connection at all gets one at once.
 //!
 //! When the app's connectors close ([`AppConnectors::close_all`]: its
 //! tombstone, the service stopping), the transactions across calls the
@@ -229,18 +229,19 @@ pub(super) struct Conn {
     pub(super) busy: Option<Busy>,
 }
 
-/// A pool's connections in use by endpoint (a connect in progress is not
-/// counted: a call does not queue behind a server that may never answer):
-/// what a
-/// checkout asks before it closes another endpoint's idle connection for
-/// room (#662). Its lock is the innermost: taken under the pool's, never
-/// the other way.
+/// A pool's connections by endpoint that are in use, or that a connect is
+/// opening there: what a checkout asks before it closes another endpoint's
+/// idle connection for room (#662). Were a connect not counted, every call
+/// waiting for an endpoint would close another connection to open its own
+/// for as long as the first one takes: with connects slower than calls,
+/// the calls then reopen connections for ever. Its lock is the innermost:
+/// taken under the pool's, never the other way.
 type BusyAt = Arc<Mutex<HashMap<Endpoint, usize>>>;
 
-/// One connection in use at `at`, counted in its pool's [`BusyAt`] until
-/// dropped or put back idle. Built under the pool's lock by the checkout
-/// that hands an idle connection out, or by the connect that opened it
-/// before it is handed over, so no checkout sees a connection in use
+/// One connection in use at `at`, or being opened to it, counted in its
+/// pool's [`BusyAt`] until dropped or put back idle. Built under the pool's
+/// lock by the checkout that hands an idle connection or a slot out, and by
+/// the connect before it hands over what it opened, so no checkout sees one
 /// uncounted.
 pub(super) struct Busy {
     of: BusyAt,
@@ -1086,10 +1087,10 @@ impl AppConnectors {
         crate::metrics::connect_pool_wait(&self.app, binding, started.elapsed());
         let conn = match lease? {
             Lease::Idle(conn) => *conn,
-            Lease::New => {
+            Lease::New(coming) => {
                 // The connect owns the slot until it hands the connection
                 // over, as for a call ([`Self::piece`]).
-                let (_task, mut waiting) = start_opening(&pool, class, to_try);
+                let (_task, mut waiting) = start_opening(&pool, class, to_try, coming);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -1219,6 +1220,7 @@ impl AppConnectors {
                     pool: Arc::clone(&pool),
                     class: class.to_owned(),
                     armed: true,
+                    coming: None,
                 })
             };
             if let Err(e) = s3::checked(
@@ -1368,14 +1370,14 @@ impl AppConnectors {
         };
         match lease {
             Lease::Idle(conn) => call.conn = Some(*conn),
-            Lease::New => {
+            Lease::New(coming) => {
                 // The connect runs on its own, under its own connect timeout,
                 // and owns the slot until it hands the connection over: a
                 // call whose deadline comes first answers `unavailable`, and
                 // the connection, once open, goes idle for the next call. A
                 // deadline cut is never counted as a failed connect.
                 call.finished = true;
-                let (_task, mut waiting) = start_opening(&pool, class, to_try);
+                let (_task, mut waiting) = start_opening(&pool, class, to_try, coming);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -1553,11 +1555,12 @@ fn start_opening(
     pool: &Arc<Pool>,
     class: &str,
     to_try: Vec<Endpoint>,
+    coming: Busy,
 ) -> (tokio::task::JoinHandle<()>, Opening) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     // The pool's own policy: the node's, narrowed to the binding (#627).
     let (policy, task_pool) = (pool.policy.clone(), Arc::clone(pool));
-    let task = spawn_holding_slot(pool, class, move |slot| {
+    let task = spawn_holding_slot(pool, class, coming, move |slot| {
         opening(policy, task_pool, to_try, slot, tx)
     });
     let waiting = Opening {
@@ -1572,7 +1575,12 @@ fn start_opening(
 /// before the spawn and moved into the task: however the task ends
 /// (finished, panicked, aborted, never polled, or dropped with its
 /// runtime), the slot is freed unless `body` disarmed it.
-fn spawn_holding_slot<F, Fut>(pool: &Arc<Pool>, class: &str, body: F) -> tokio::task::JoinHandle<()>
+fn spawn_holding_slot<F, Fut>(
+    pool: &Arc<Pool>,
+    class: &str,
+    coming: Busy,
+    body: F,
+) -> tokio::task::JoinHandle<()>
 where
     F: FnOnce(SlotGuard) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -1581,6 +1589,7 @@ where
         pool: Arc::clone(pool),
         class: class.to_owned(),
         armed: true,
+        coming: Some(coming),
     };
     tokio::spawn(body(slot))
 }
@@ -1604,6 +1613,7 @@ async fn opening(
     match open(&policy, &pool, &to_try).await {
         Ok(mut conn) => {
             conn.busy = Some(Busy::new(&pool.busy_at, conn.at.clone()));
+            slot.coming = None;
             pool.connected(&conn.at);
             slot.armed = false;
             if let Err(Ok(conn)) = tx.send(Ok(conn)) {
@@ -1672,10 +1682,14 @@ struct SlotGuard {
     pool: Arc<Pool>,
     class: String,
     armed: bool,
+    /// The connection it opens, counted at the endpoint it goes to first.
+    coming: Option<Busy>,
 }
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
+        // Before the slot is freed, which wakes the calls that wait for it.
+        self.coming = None;
         if self.armed {
             lock(&self.pool.state).attempting = false;
             self.pool.release(&self.class, None);
@@ -2471,10 +2485,11 @@ impl Drop for InFlight {
     }
 }
 
-/// What a checkout hands out: an idle connection, or a slot to open one in.
+/// What a checkout hands out: an idle connection, or a slot to open one in,
+/// counted at the endpoint its connect goes to first.
 enum Lease {
     Idle(Box<Conn>),
-    New,
+    New(Busy),
 }
 
 /// One binding's connections on this node, for one URL.
@@ -2765,16 +2780,16 @@ impl Pool {
                     }
                     // Nowhere to open one: nothing is closed for room, and
                     // nothing is waited for.
-                    if to.is_none() {
+                    let Some(to) = to else {
                         drop(slots);
                         queue.leave(&mut state);
                         return Err(Failure::Unavailable(CONNECT_FAILED.into()));
-                    }
+                    };
                     // Full, and what is idle serves other calls: one goes,
                     // so one bound holds every endpoint and none starves
                     // another; but not while this call's endpoint has a
-                    // connection in use to wait for and the others' idle
-                    // ones still serve theirs (#662).
+                    // connection to wait for (in use, or opening) and the
+                    // others' idle ones still serve theirs (#662).
                     // A connect that could not start now (the backoff
                     // after a failed connect, or one attempt already
                     // under way) closes nothing for room.
@@ -2822,7 +2837,7 @@ impl Pool {
                         drop(slots);
                         queue.leave(&mut state);
                         self.gauge("in_use", 1);
-                        return Ok(Lease::New);
+                        return Ok(Lease::New(Busy::new(&self.busy_at, to.clone())));
                     }
                 }
                 drop(slots);
@@ -2847,7 +2862,7 @@ impl Pool {
 
     /// Which idle connection a call for `to` closes to make room, the pool
     /// full and none of them serving it. Any, when `to` has no connection
-    /// in use (it must get one). Else one idle for at
+    /// in use or opening (it must get one). Else one idle for at
     /// least [`EVICT_IDLE`], or, once the call is past `patient_until`
     /// ([`PATIENCE`]), one whose endpoint keeps another connection: an
     /// endpoint's last connection still in demand is never taken for
@@ -2857,11 +2872,11 @@ impl Pool {
     fn victim(
         &self,
         idle: &[Conn],
-        to: Option<&Endpoint>,
+        to: &Endpoint,
         patient_until: Instant,
     ) -> Result<usize, Instant> {
         let busy = lock(&self.busy_at);
-        let waits = to.is_some_and(|at| busy.contains_key(at));
+        let waits = busy.contains_key(to);
         let impatient = Instant::now() >= patient_until;
         let held = |at: &Endpoint| {
             busy.get(at).copied().unwrap_or(0) + idle.iter().filter(|c| &c.at == at).count()
@@ -3338,7 +3353,7 @@ impl AppConnectors {
             )
             .await
             .unwrap();
-        assert!(matches!(lease, Lease::New));
+        assert!(matches!(lease, Lease::New(_)));
         pool.release(
             class,
             Some(Conn {
@@ -3399,9 +3414,11 @@ impl AppConnectors {
             )
             .await
             .unwrap();
-        assert!(matches!(lease, Lease::New));
+        let Lease::New(coming) = lease else {
+            panic!("an idle connection");
+        };
         let attempting_before = lock(&pool.state).attempting;
-        let (task, waiting) = start_opening(&pool, class, pool.url.hosts.clone());
+        let (task, waiting) = start_opening(&pool, class, pool.url.hosts.clone(), coming);
         if let Some(reached) = reached {
             let until = Instant::now() + Duration::from_secs(10);
             while !reached() {
@@ -3432,13 +3449,14 @@ impl AppConnectors {
             ),
         )
         .await;
-        let next_checkout = matches!(next, Ok(Ok(Lease::New)));
+        let next_checkout = matches!(next, Ok(Ok(Lease::New(_))));
         if next_checkout {
             // Given back as an opening task would on a failure.
             drop(SlotGuard {
                 pool: Arc::clone(&pool),
                 class: class.to_owned(),
                 armed: true,
+                coming: None,
             });
         }
         Aborted {
@@ -3481,9 +3499,11 @@ impl AppConnectors {
             )
             .await
             .unwrap();
-        assert!(matches!(lease, Lease::New));
+        let Lease::New(coming) = lease else {
+            panic!("an idle connection");
+        };
         let attempting_before = lock(&pool.state).attempting;
-        let task = spawn_holding_slot(&pool, class, |slot| async move {
+        let task = spawn_holding_slot(&pool, class, coming, |slot| async move {
             let _slot = slot;
             tokio::task::yield_now().await;
             panic!("a connect task panics");
