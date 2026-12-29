@@ -976,14 +976,13 @@ fn apply(i: usize, sql: &str, now: u64) -> Result<(), Stopped> {
     apply_on(&mut storage, i, sql, now)
 }
 
-/// [`apply`], on a storage that runs `(sql, params, durable)`.
+/// Runs `(sql, params, durable)`.
 #[cfg(feature = "actor")]
-fn apply_on(
-    storage: &mut dyn FnMut(&str, &[Value], bool) -> Result<u64, SqlError>,
-    i: usize,
-    sql: &str,
-    now: u64,
-) -> Result<(), Stopped> {
+type RunSql<'a> = dyn FnMut(&str, &[Value], bool) -> Result<u64, SqlError> + 'a;
+
+/// [`apply`], on a storage of the caller's.
+#[cfg(feature = "actor")]
+fn apply_on(storage: &mut RunSql<'_>, i: usize, sql: &str, now: u64) -> Result<(), Stopped> {
     let stopped = |error| Stopped { error, kept: false };
     storage("BEGIN", &[], false).map_err(stopped)?;
     let row = [
