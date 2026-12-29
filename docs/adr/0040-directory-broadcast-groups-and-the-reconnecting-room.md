@@ -426,6 +426,14 @@ when a header-only push said 375 stayed at 373 until the next publish.
 A socket that joined the woken edge before that push already had its
 `ready` with `n: null` and gets no second one.
 
+(Amended 2026-12-29.) A header-only first push now tells that socket
+too, with the same `ready` carrying `b`. It read the head over HTTP
+before the push, and a message published between the two was in
+neither: it stayed behind until the next publish or its next keepalive.
+Told the head, it fetches the gap, and makes no request when it missed
+nothing. A first push that carries messages still sends it no second
+frame.
+
 (Amended 2026-11-23.) "First push" means the first since the instance
 started, whatever head it already has:
 

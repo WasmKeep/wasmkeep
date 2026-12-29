@@ -149,6 +149,12 @@
   each on its own. A read request could keep a write that way. The check now reads the mark as SQLite
   does, in requests and in migrations.
 
+- **A message could reach a page up to 45 s late on a room edge that had just started.** A page that
+  joined before the edge had its first push read the head over HTTP. A message published between that
+  and a first push without messages was in neither, and the page got it only with the next message or
+  its next keepalive. The edge now tells such a page the head, as it tells the sockets it kept through
+  a hibernation, and the page fetches what it lacks.
+
 - **A migration whose commit could not be made durable was reported as failed.** The database actor
   answered `migration-failed` with "nothing of the request ran" and refused the same list for 30 s,
   though the migration was applied on the node and usually became durable soon after. It now answers

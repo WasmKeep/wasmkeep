@@ -71,12 +71,15 @@ push 1 0 5 5 1
 1 m 1 0 5 1
 2 m 1 0 5 1
 
-# The same, the first push header-only: the kept socket is told where the
-# stream starts, the client that joined is not told twice.
+# The same, the first push header-only: both are told where the stream
+# starts. The client that joined read the head over HTTP before this push,
+# and a message published in between is in neither: told the head, it
+# fetches what it lacks, and asks nothing when it lacks nothing.
 sockets 2
 open 1 1 3
 1 ready 0 null
 push 1 0 6 5 0
+1 ready 1 0 5
 2 ready 1 0 5
 push 1 0 6 6 1
 1 m 1 0 6 1
