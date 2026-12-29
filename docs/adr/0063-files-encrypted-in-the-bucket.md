@@ -512,6 +512,10 @@ does: into an app whose files are encrypted that one is not restored. A backup f
 say how a file begins. For an app at `sealed` the restore then reads the first 32 bytes of each file in
 the archive, before it writes anything. For any other app it reads nothing more.
 
+`sim/tests/madsim_sealed_files.rs` runs the three steps with the rules of the nodes and of the commands,
+beside nodes that hear late or never or come back on an old disk, writes and links of any age,
+restores and their lock, an app created again, and commands that are cut off at any request.
+
 A deploy with `--encrypt` leaves such an app to `--finish`. It ends only what a first deploy began,
 which it knows by the version noted beside the data key (section 7).
 
