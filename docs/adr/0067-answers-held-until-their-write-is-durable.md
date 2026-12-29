@@ -1,7 +1,7 @@
 # 0067. Answers held until their write is durable
 
-- Status: proposed, 2026-12-29. **Nothing is built.** A model has to come first
-  ([below](#the-model-before-the-code)).
+- Status: proposed, 2026-12-29. **Nothing is built.** There is a model of it, `sim/tests/madsim_gated.rs`, and it
+  [changed the design](#what-the-model-changed). The code comes in 0.28 at the earliest.
 - Issue: [#816](https://github.com/WasmKeep/wasmkeep/issues/816)
 - Follows: [ADR 0007](0007-replication-protocol.md) (the acknowledgement rule),
   [ADR 0034](0034-batched-plain-writes.md) (one segment in flight; it reserved the name
@@ -104,8 +104,13 @@ A `gated` hold is a `batched` hold, with a **gate** in front of all that leaves 
   guest sets its answer, and at each commit after that in the same event.
 - The **position** of something that leaves is the last boundary at the moment when the host
   takes it from the guest. All commits that it can speak of are at or below that.
+- An answer that is set **inside an open transaction** can show rows that are not committed, and no boundary
+  can be marked there. Its position is the next boundary: after the commit or the rollback, at the event's end at the latest.
 - The gate is **open to a position** once the segment that covers it was uploaded while the
   hold was valid. That is the acknowledgement rule of ADR 0007, and nothing else opens it.
+- **What a hold restored is not durable by itself** (G8). The gate starts open to it only if the last hold
+  before this one wrote the end of the history, or nothing was there. Otherwise the hold writes one row of its own first, and the first
+  answers wait for that upload.
 
 An answer leaves in pieces: the head, then each frame of the body. Each has its position.
 So an event that answers and works on does not delay its answer, and a long body shows
@@ -187,10 +192,12 @@ bound: `2r` in place of `2r + e` (ADR 0034, section 3).
 | G1 | Nothing leaves before its position is durable. Reads too. | A reader acts on a value that the next owner never had |
 | G2 | Only an upload that ended while the hold was valid opens the gate | A late upload is on no chain, and its writer was told "saved" |
 | G3 | Each held answer is settled once: sent, or failed | A caller waits for ever, or is told both |
-| G4 | A hold ends in this order: it is invalid; the gate closes; what is still held fails; the hold is released | The next owner serves while an old answer goes out |
+| G4 | A hold ends before its release is sent: it can acknowledge nothing more, so its gate opens no further. Then the gate closes, and what is still held fails. At a lapse the lease's own task sends the release before the actor closes its gate. That is harmless. | The next owner serves while the old one acknowledges |
 | G5 | A held answer belongs to the hold it ran under, never to the actor | After a hold is taken again on the same node, the new one's upload frees the old one's answer |
 | G6 | An event that asks another actor flushes first | See "Two actors that wait for each other" |
 | G7 | A failed answer is always "unknown", never "not run" | A peer runs the write a second time |
+| G8 | What was restored counts as durable once no earlier hold can change it | A reader is told of a commit that a late upload of a hold in between then takes away |
+| G9 | The pieces of one body leave in order, and it breaks off after those that may still go | A caller gets a body with a hole, or loses a piece that was durable |
 
 **A hold is lost with several answers held.** All that is above the last acknowledged position
 fails with one reason. What is at or below it goes out, also if the hold is gone by then: its
@@ -204,7 +211,8 @@ read counts at the moment when its segment became durable, and the hold was vali
 A, which waits for B's answer, and cannot run it. Without G6 both stand still until a
 deadline. With it, B's event flushes before its call: that makes the held answer durable, and
 A goes on. A strict class has no such wait, so this is the one new kind of standstill to look
-for.
+for. The capture that does not wait for the event (section 4) prevents it a second time: the upload task frees B's answer
+while B's event waits. So G6 is needed for G1, and this standstill needs both rules broken.
 
 | What happens | What becomes of the held answers |
 | --- | --- |
@@ -323,16 +331,37 @@ witness.
 It is not a candidate for the default soon: an event that calls out in each run gains nothing,
 and the guest's `ok` changes its meaning.
 
-**The first thing to try,** before anything else is written: a mark in the log when the guest
-sets its answer. The function belongs to the WASI library, and the host only gets a callback
-without the database. If the host cannot put its own function in front of it, the answer's
-position is the event's end, and section 1 has to be weaker.
+**The first thing to try was a mark in the log when the guest sets its answer,** since that function belongs to the WASI library. It was
+tried on the server's code, and works. The host links its own `[static]response-outparam.set` over the library's, marks the boundary
+there, and hands the answer on. A guest built for an older 0.2 release gets it too. An answer set between two commits of one event got
+the position between them. The mark took some tenths of a millisecond at most in a debug build, and the cluster tests that were run passed with it in place.
+One case is left, an answer set inside a transaction: section 1 has the rule for it.
 
 ## The model, before the code
 
+It is written: `sim/tests/madsim_gated.rs`, on three nodes and two actors. It calls the server's code for the node lease and its fences,
+the acknowledgement under a hold's cell, the choice of what a restore reads, the keys and the alarm entries. The gate, the upload task that
+captures and the order of a hold's end are written in the model, because the server has none yet. When they are built, the model has to call them.
+It has no snapshots, no frames of the log, no checkpoint and no transaction inside an event. The sharded map's fourth kind (below) is not written.
+
+### What the model changed
+
+- **A restored history can still be taken back** (G8). Three holds in a row upload late. The third one restores what the first one left, and answers a
+  read of it. Then the upload of the second one lands. It is of a later hold, so the next restore takes it, and what was read is gone. ADR 0007
+  speaks of acknowledged writes, and none is lost here: the first writer was told "unknown". But somebody was told.
+  The server has the rule already for a delete and for the alarm index, as a fence. It costs one upload, and only after a hold that ended without a write of its own.
+- **G4 was too strong.** At a lapse the release goes out before the gate closes, and nothing breaks. What must not happen is that the
+  hold goes on until its release was answered.
+- **The standstill of two actors** needs two broken rules, not one (above).
+- **A body needs an order** (G9). Each piece with its own position and its own wait could leave before the one in front of it.
+- A read that ran while nothing was uncaptured goes out with the segment in flight. No check objected.
+
+
+### What it checks
+
 `sim/tests/support/batched.rs` has the commits, captures, uploads, late uploads, barriers,
-snapshots and resets. It says itself that it has no effects. So a new `madsim_gated.rs` on the
-same model adds: callers that read and write, answers with a position, a second actor that is
+snapshots and resets. It says itself that it has no effects. So `madsim_gated.rs` is a model
+of its own, with callers that read and write, answers with a position, a second actor that is
 called, and a watcher that keeps all that anybody was told.
 
 **What it checks,** on every seed:
@@ -355,7 +384,8 @@ called, and a watcher that keeps all that anybody was told.
 - a cut at every step of a capture, an upload and a settlement;
 - a delete, a move and a stop, each with a full gate; a stop past its deadline;
 - A calls B, and B's next event calls A;
-- an alarm that fires before its setting is durable, and an event of it that calls out.
+- an alarm that fires before its setting is durable, and an event of it that calls out;
+- three holds in a row whose uploads all land late (added for G8).
 
 **Each of these faults must be caught:**
 
@@ -364,13 +394,19 @@ called, and a watcher that keeps all that anybody was told.
 | An answer sent at its commit | 1 |
 | Reads not held | 1 |
 | The gate opened by the captured position, or by an upload that came late | 1 |
-| A call made without a flush | 1, 5 |
+| A call made without a flush | 1 |
 | A frame of the body sent at the position of its head | 1 |
 | `exec-durable`'s meaning given to `flush` | 1 |
 | A gate that belongs to the actor and not to the hold | 1 |
-| The hold released before the gate closed | 2 |
+| The hold goes on until its release was answered | 2 |
 | Answers that wait for the actor's next event to be settled | 3 |
 | `delete-self` answered before its reset | 1 |
+| *Added:* what was restored taken for durable | 1 |
+| *Added:* a capture that waits for the running event | 3 |
+| *Added:* the same, and a call without a flush | 5 |
+| *Added:* a failed answer said to have not run | A write runs twice |
+
+The run also shows that one order does no harm: a gate that closes only after the release (G4).
 
 **The sharded map has a model of its own** in the SDK. Its database makes `exec_durable` wait
 for the bucket. It gets a fourth kind, where that call does not and answers are held, and runs
@@ -386,7 +422,7 @@ An estimate, in lines with their tests:
 
 | Part | Lines | Risk |
 | --- | --- | --- |
-| The model, and the map's fourth kind | about 1,400 | None: no product code |
+| The model: written. The map's fourth kind: not yet | about 2,300, and about 300 | None: no product code |
 | The capture leaves the mailbox | about 700 | **High.** It is the one place where a mistake loses data of `batched` classes that exist. |
 | The gate, the flush in front of each way out | about 1,300 | **High** |
 | The mode: project file, manifest, word, refusals | about 500 | Low: done twice before |
@@ -399,7 +435,7 @@ That work rewrites data, and wants the reviews and the long tests for itself. Th
 risky parts touch every write of a class, and would go through the same tests at the same
 time. So:
 
-- **0.27:** this record, and the model if it is ready. Neither changes a program that runs.
+- **0.27:** this record, and the model. Neither changes a program that runs.
 - **0.28 at the earliest:** the capture, then `gated` as a preview.
 
 What an app can do until then is written down and measured
@@ -439,8 +475,7 @@ more shards.
 
 ## Open
 
-- Whether a read that ran while nothing was uncaptured may go out with the segment in flight.
-  By section 1 it does. The model has to say so.
+- Whether a read of a strict class needs G8 too. By the server's code nothing holds it back after a restore. No test has shown it on a node yet.
 - Whether an event that wrote nothing and sent nothing may fail as "not run", so that a peer can
   try it again.
 - The bounds of section 5. They are guesses until a run.

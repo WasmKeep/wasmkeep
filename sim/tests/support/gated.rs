@@ -69,6 +69,10 @@ const CALLER_MS: u64 = 5_000;
 const SETTLE_MS: u64 = 2 * (2 * UPLOAD_MS) + 100;
 /// Between the end of the upload that frees an answer and its leaving: this model's own steps.
 const SLACK_MS: u64 = 5;
+/// When the uploads of three holds in a row land, each after its budget: the first one just
+/// after the second hold restored, the second one while the third hold serves what the first
+/// one left, the last one not before a fourth has restored.
+const LATE_MS: [u64; 3] = [UPLOAD_MS + 150, 2 * UPLOAD_MS + 300, 4 * UPLOAD_MS];
 /// How long the callers go on, and the faults with them.
 const RUN_MS: u64 = 9_000;
 
@@ -343,6 +347,8 @@ impl Counts {
             "7: stop past its deadline, answers held",
             "8: B's next event calls A, its answer to A held",
             "9: alarm fired before its setting is durable, and called out",
+            // Not in the record's first list: see `RestoredIsDurable`.
+            "uploads of three holds in a row, all late",
         ] {
             wanted.push(what.to_owned());
         }
@@ -454,6 +460,8 @@ struct Shared {
     rows_given: u64,
     holds: u64,
     aim: Option<Aim>,
+    /// The actor whose next uploads are late, and which of [`LATE_MS`] comes next.
+    in_a_row: Option<(usize, usize)>,
     /// Nodes asked to stop cleanly.
     stop: Vec<bool>,
     told: Vec<Told>,
@@ -1353,7 +1361,20 @@ impl Hold {
             *self.listed.borrow_mut() = entry;
         }
         let key = format!("{}{}", prefix(self.actor), segment_key(&segment));
-        if w.healthy || madsim::rand::random::<u64>() % 100 < 88 {
+        let late = {
+            let mut s = w.lock();
+            let in_turn = s.in_a_row.filter(|(actor, _)| *actor == self.actor);
+            if let Some((actor, turn)) = in_turn {
+                s.in_a_row = (turn + 1 < LATE_MS.len()).then_some((actor, turn + 1));
+                if turn + 1 == LATE_MS.len() {
+                    s.counts.add("uploads of three holds in a row, all late", 1);
+                }
+            }
+            in_turn.map(|(_, turn)| LATE_MS[turn])
+        };
+        if let Some(ms) = late {
+            bucket::delay_next(&key, ms);
+        } else if w.healthy || madsim::rand::random::<u64>() % 100 < 88 {
             bucket::delay_next(&key, 20 + madsim::rand::random::<u64>() % 80);
         }
         w.lock().sent.push((self.p.index, self.actor, key.clone()));
@@ -1916,6 +1937,10 @@ async fn faults_until(
                 _ => Aim::EndBeside(Side::After),
             });
         }
+        if w.lock().in_a_row.is_none() && rng.below(500) == 0 {
+            let actor = usize::try_from(rng.below(ACTORS as u64)).unwrap();
+            w.lock().in_a_row = Some((actor, 0));
+        }
         match rng.below(800) {
             0 if w.up(i).is_some() => {
                 w.down(i);
@@ -1933,7 +1958,8 @@ async fn faults_until(
             _ => {}
         }
     }
-    w.lock().aim = None;
+    let mut s = w.lock();
+    (s.aim, s.in_a_row) = (None, None);
 }
 
 /// The checks that need the whole run.
