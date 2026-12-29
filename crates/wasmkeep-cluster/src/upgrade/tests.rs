@@ -963,8 +963,8 @@ mod bucket {
         let junk = born(&b, FirstWriter::Deploy, v(0, 20)).await;
         assert_eq!(junk, Ok(Born::HasFloor));
         let record = |floor| floor::Record {
-            floor,
             sealed: true,
+            ..floor::Record::plain(floor)
         };
         b.put_body(key, floor::encode_record(record(v(0, 18))))
             .await

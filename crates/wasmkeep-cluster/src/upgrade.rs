@@ -1666,6 +1666,10 @@ pub async fn finalize_write<B: Bucket + Directory>(
             Err(floor::RaiseError::Unreadable { len, .. }) => {
                 return Err(FinalizeRefusal::Unreadable { len });
             }
+            // A raise counts nothing: only a mark can say so.
+            Err(e @ floor::RaiseError::Spent { .. }) => {
+                return Err(FinalizeRefusal::Bucket(e.to_string()));
+            }
             Err(floor::RaiseError::Bucket(e)) => return Err(FinalizeRefusal::Bucket(e)),
         }
     }
@@ -2105,7 +2109,7 @@ pub async fn born_finalized(
     let target = deploy_floor(this, live);
     let body = floor::encode_record(floor::Record {
         floor: target,
-        sealed: found.is_some_and(|record| record.sealed),
+        ..found.unwrap_or(floor::Record::plain(target))
     });
     let written = match &read {
         Some((_, version)) => bucket.replace(&key, body, version).await,

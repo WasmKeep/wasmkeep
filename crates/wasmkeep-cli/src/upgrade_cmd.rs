@@ -465,23 +465,40 @@ pub(crate) async fn finalize(
     );
     let mut out = String::new();
     if !yes {
+        // Apps marked as encrypted, whose floor is, or would be, one that numbers the mark.
+        let mut numbered = Vec::new();
         for app in &apps {
             let (tenant, name) = app.app.split_once('/').unwrap_or((&app.app, ""));
-            let line =
-                match upgrade::finalize_plan(bucket, tenant, name, target, now(), horizon).await {
-                    Ok(Finalize::Already(floor)) => {
-                        format!("{}: already finalized at {floor}", app.app)
-                    }
-                    Ok(Finalize::Raise(..)) => format!(
-                        "{}: would raise the upgrade floor from {} to {target}; no node older \
+            let plan = upgrade::finalize_plan(bucket, tenant, name, target, now(), horizon).await;
+            if plan.is_ok() && target >= floor::COUNTED && marked(bucket, tenant, name).await? {
+                numbered.push(app.app.as_str());
+            }
+            let line = match plan {
+                Ok(Finalize::Already(floor)) => {
+                    format!("{}: already finalized at {floor}", app.app)
+                }
+                Ok(Finalize::Raise(..)) => format!(
+                    "{}: would raise the upgrade floor from {} to {target}; no node older \
                          than {target} could start after it, and going back would not be \
                          supported",
-                        app.app,
-                        app.floor_text()
-                    ),
-                    Err(refused) => format!("{}: would be refused: {refused}", app.app),
-                };
+                    app.app,
+                    app.floor_text()
+                ),
+                Err(refused) => format!("{}: would be refused: {refused}", app.app),
+            };
             let _ = writeln!(out, "{line}");
+        }
+        if !numbered.is_empty() {
+            let _ = writeln!(
+                out,
+                "Encrypted: {}. From a floor of {} the app's floor record numbers its line \
+                 `state-sealed`, which a `wasmkeep backup` older than {} does not read: it \
+                 completes no run from then on, for any app it covers. Upgrade the machines \
+                 that make backups first",
+                numbered.join(", "),
+                floor::COUNTED,
+                floor::COUNTED
+            );
         }
         out.push_str("Nothing written. Pass --yes to finalize.\n");
         return Ok((out, 2));
@@ -594,6 +611,19 @@ pub(crate) async fn finalize(
         change.finish_checked(&result, |(_, code)| *code == 0).await;
     }
     result
+}
+
+/// Whether the app's floor record says that its state is encrypted. One that
+/// cannot be read says nothing: the plan refuses that app.
+async fn marked(bucket: &ObjectStoreBucket, tenant: &str, app: &str) -> anyhow::Result<bool> {
+    use wasmkeep_cluster::lease::Bucket as _;
+    let key = floor::relative_key(tenant, app);
+    let read = bucket
+        .get(&key)
+        .await
+        .map_err(|e| anyhow::anyhow!("reading the upgrade floor of {tenant}/{app}: {e}"))?;
+    let record = floor::decode_record(read.as_ref().map(|(body, _)| body.as_slice()));
+    Ok(matches!(record, Ok(Some(record)) if record.sealed))
 }
 
 #[cfg(test)]
