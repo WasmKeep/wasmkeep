@@ -500,3 +500,30 @@ tests:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 90m
         exp_samples: []
+
+  - name: The backup timer stopped or its textfile disappeared
+    interval: 1m
+    input_series:
+      - series: wasmkeep_backup_last_verified_timestamp_seconds{instance="runner",tenant="acme",app="shop"}
+        values: '_ 60x14'
+      - series: wasmkeep_backup_alert_after_seconds{instance="runner",tenant="acme",app="shop"}
+        values: '300x15'
+      - series: wasmkeep_backup_last_verified_timestamp_seconds{instance="runner",tenant="acme",app="lost"}
+        values: '_ 60 stale'
+      - series: wasmkeep_backup_alert_after_seconds{instance="runner",tenant="acme",app="lost"}
+        values: '_ 93600 stale'
+    alert_rule_test:
+      - alertname: WasmKeepBackupStale
+        eval_time: 6m
+        exp_alerts: []
+      - alertname: WasmKeepBackupStale
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels: {instance: runner, tenant: acme, app: shop, severity: warning}
+            exp_annotations:
+              summary: Check backups for acme/shop on runner
+              description: The last verified backup is overdue or its time is missing or invalid. Check the timer journal, clock and node_exporter textfile.
+          - exp_labels: {instance: runner, tenant: acme, app: lost, severity: warning}
+            exp_annotations:
+              summary: Check backups for acme/lost on runner
+              description: The last verified backup is overdue or its time is missing or invalid. Check the timer journal, clock and node_exporter textfile.

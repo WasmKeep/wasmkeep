@@ -127,6 +127,8 @@ type Store = Arc<dyn ObjectStore>;
 pub enum Command {
     /// Copy running apps into an archive, without stopping them.
     Create(Create),
+    /// Back up and fully verify one app on a UTC schedule.
+    Schedule(schedule::Schedule),
     /// List an archive's runs, with their ids.
     List(From),
     /// Check that a run of the archive can be restored, reading what it holds.
@@ -222,6 +224,7 @@ mod prune;
 mod reading;
 mod rekey;
 mod restore;
+mod schedule;
 mod scratch;
 use lanes::Lanes;
 use reading::{Address, Reading};
@@ -698,6 +701,39 @@ fn destination(args: &Create) -> anyhow::Result<(Store, String)> {
     )?;
     Ok((store, prefix))
 }
+struct CreateStores {
+    source: Store,
+    sp: String,
+    source_endpoint: String,
+    dest: Store,
+    dp: String,
+    dest_endpoint: String,
+    writer: Settings,
+}
+
+fn create_stores(args: &Create) -> anyhow::Result<CreateStores> {
+    let bucket = crate::parse_bucket(&args.bucket)?.0;
+    let (source, sp, source_endpoint) = configured(&args.bucket, None, None)?;
+    let writer = match &args.to_env {
+        Some(file) => Settings::read(file)?,
+        None => Settings::environment(),
+    };
+    let (dest, dp, dest_endpoint) = configured_settled(&args.to, &writer, Some(bucket), None)?;
+    disjoint(
+        (&source_endpoint, bucket, &sp),
+        (&dest_endpoint, crate::parse_bucket(&args.to)?.0, &dp),
+    )?;
+    Ok(CreateStores {
+        source,
+        sp,
+        source_endpoint,
+        dest,
+        dp,
+        dest_endpoint,
+        writer,
+    })
+}
+
 fn disjoint(source: (&str, &str, &str), dest: (&str, &str, &str)) -> anyhow::Result<()> {
     let source_prefix = Key::from(source.2);
     let dest_prefix = Key::from(dest.2);
@@ -869,22 +905,16 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                 change.finish(&result).await;
                 args.record.report(result)
             }
+            Command::Schedule(args) => schedule::run(args).await,
             Command::Create(args) => {
-                let (source, sp, se) = configured(&args.bucket, None, None)?;
-                let (dest, dp, de) = configured(
-                    &args.to,
-                    args.to_env.as_deref(),
-                    Some(crate::parse_bucket(&args.bucket)?.0),
-                )?;
-                disjoint(
-                    (&se, crate::parse_bucket(&args.bucket)?.0, &sp),
-                    (&de, crate::parse_bucket(&args.to)?.0, &dp),
-                )?;
+                let stores = create_stores(args)?;
                 let args = Create {
-                    endpoint: Some(se),
+                    endpoint: Some(stores.source_endpoint),
                     ..args.clone()
                 };
-                create(&args, &source, &sp, &dest, &dp).await.map(drop)
+                create(&args, &stores.source, &stores.sp, &stores.dest, &stores.dp)
+                    .await
+                    .map(drop)
             }
             Command::List(args) => {
                 let (store, prefix) = crate::open_bucket_unchecked(&args.from)?;
@@ -1632,10 +1662,14 @@ async fn verify_ranges(
         }
     }
     ensure!(checked == reachable.len(), "range positions omitted");
+    Ok(())
+}
+
+fn show_ranges(actor: &Value) -> anyhow::Result<()> {
     println!(
         "{} recoverable ranges: {}",
         text(actor, "prefix")?,
-        json!(ranges)
+        actor["ranges"]
     );
     Ok(())
 }
@@ -1678,7 +1712,15 @@ async fn verify(
         let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
         let reading = Reading::of_run(keys, source_prefix, &run.apps, lanes.scratch()).await?;
         verify_read(
-            &reading, store, prefix, id, run, sample, bodies, false, true, lanes,
+            &reading,
+            store,
+            prefix,
+            id,
+            run,
+            sample,
+            bodies,
+            Check::Verify,
+            lanes,
         )
         .await
     }
@@ -1859,6 +1901,12 @@ fn file_note(files: files::Checked, verifying: bool) -> String {
     }
 }
 
+enum Check {
+    Restore { partial: bool },
+    Verify,
+    Schedule,
+}
+
 /// Verifies a loaded run, and gives it back.
 #[allow(clippy::too_many_arguments)]
 async fn verify_read(
@@ -1869,10 +1917,12 @@ async fn verify_read(
     run: Run,
     sample: Option<u64>,
     bodies: files::Bodies,
-    partial: bool,
-    record: bool,
+    check: Check,
     lanes: &Lanes,
 ) -> anyhow::Result<Run> {
+    let partial = matches!(check, Check::Restore { partial: true });
+    let record = !matches!(check, Check::Restore { .. });
+    let scheduled = matches!(check, Check::Schedule);
     ensure!(
         partial || array(&run.complete, "failed")?.is_empty(),
         "partial run: verification refuses failed actors"
@@ -1947,6 +1997,9 @@ async fn verify_read(
                 if of_it > 0 && reading.is_closed(text(&actor, "prefix")?)? {
                     unopened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
+                    if !scheduled {
+                        show_ranges(&actor)?;
+                    }
                     count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 lanes.did(
@@ -1960,32 +2013,43 @@ async fn verify_read(
     let count = count.into_inner();
     let (sealed, unopened) = (sealed.into_inner(), unopened.into_inner());
     let no_verdict = unopened > 0 && !reading.digests_asked();
+    if scheduled {
+        ensure!(
+            sample.is_none()
+                && count == run.actors.len()
+                && unopened == 0
+                && files.read == files.files,
+            "incomplete verification"
+        );
+    }
     if record && !no_verdict {
         let mut report = json!({"checked":count,"digests_only":unopened,"total":run.actors.len(),"sample":sample,"at_ms":now_ms()?,
             "files":files.files,"file_bodies":files.read});
         if unopened > 0 {
             report["verdict"] = json!("digests only");
         }
-        json_put(
-            store,
-            &key(prefix, &format!("runs/{id}/verified")),
-            &report,
-            true,
-        )
-        .await?;
+        let path = key(prefix, &format!("runs/{id}/verified"));
+        let hash = json_put(store, &path, &report, true).await?;
+        if scheduled {
+            checked_json(store, &path, &hash)
+                .await
+                .context("verification report did not match")?;
+        }
     }
-    println!(
-        "{} {count}/{} actors in {id}{}{}{}",
-        if unopened > 0 { "Checked" } else { "Verified" },
-        run.actors.len(),
-        if sample.is_some() {
-            " (sample only)"
-        } else {
-            ""
-        },
-        sealed_note(sealed, unopened),
-        file_note(files, record)
-    );
+    if !scheduled {
+        println!(
+            "{} {count}/{} actors in {id}{}{}{}",
+            if unopened > 0 { "Checked" } else { "Verified" },
+            run.actors.len(),
+            if sample.is_some() {
+                " (sample only)"
+            } else {
+                ""
+            },
+            sealed_note(sealed, unopened),
+            file_note(files, record)
+        );
+    }
     if no_verdict {
         return Err(NoVerdict(format!(
             "{unopened} actors are encrypted, and were not opened: {}. Give that key's file with \
@@ -2817,22 +2881,10 @@ async fn create(
     dp: &str,
 ) -> anyhow::Result<String> {
     let lanes = Lanes::one().with_scratch()?;
-    create_undo(args, source, sp, dest, dp, None, None, &lanes).await
+    create_run(args, source, sp, dest, dp, Creation::Manual, None, &lanes).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn create_undo(
-    args: &Create,
-    source: &Store,
-    sp: &str,
-    dest: &Store,
-    dp: &str,
-    undo_fence: Option<&[u8]>,
-    // The archive's files already read; `None`: those carried over are not.
-    known: Option<&files::Known>,
-    lanes: &Lanes,
-) -> anyhow::Result<String> {
-    let started_at = now_ms()?;
+fn new_run_id() -> anyhow::Result<String> {
     let nonce = crate::private_tempdir()?;
     let seconds = i64::try_from(now_ms()? / 1000)?;
     let stamp = chrono::DateTime::from_timestamp(seconds, 0)
@@ -2843,6 +2895,34 @@ async fn create_undo(
         &digest(nonce.path().as_os_str().as_encoded_bytes())[..8]
     );
     drop(nonce);
+    Ok(id)
+}
+
+enum Creation<'a> {
+    Manual,
+    Scheduled(String),
+    Undo(&'a [u8]),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_run(
+    args: &Create,
+    source: &Store,
+    sp: &str,
+    dest: &Store,
+    dp: &str,
+    creation: Creation<'_>,
+    // The archive's files already read; `None`: those carried over are not.
+    known: Option<&files::Known>,
+    lanes: &Lanes,
+) -> anyhow::Result<String> {
+    let started_at = now_ms()?;
+    let scheduled = matches!(creation, Creation::Scheduled(_));
+    let (id, undo_fence) = match creation {
+        Creation::Scheduled(id) => (id, None),
+        Creation::Manual => (new_run_id()?, None),
+        Creation::Undo(fence) => (new_run_id()?, Some(fence)),
+    };
     let base = key(dp, &format!("runs/{id}"));
     let mut apps = BTreeSet::new();
     if let Some((t, a)) = &args.app {
@@ -2985,15 +3065,20 @@ async fn create_undo(
         while let Some((actor_prefix, result)) = copying.try_next().await? {
             let mut actor = match result {
                 Ok(actor) if actor["removed"] == json!(true) => {
-                    println!(
-                        "{actor_prefix}: its history went during the run (an ended actor removed, \
+                    if !scheduled {
+                        println!(
+                            "{actor_prefix}: its history went during the run (an ended actor removed, \
                          ADR 0054); not in this backup"
-                    );
+                        );
+                    }
                     continue;
                 }
                 Ok(mut actor) => {
                     actor["status"] = json!("copied");
-                    if !array(&actor, "gaps")?.is_empty() {
+                    if !scheduled && args.history == History::All {
+                        show_ranges(&actor)?;
+                    }
+                    if !scheduled && !array(&actor, "gaps")?.is_empty() {
                         println!("{actor_prefix}: retained history gaps: {}", actor["gaps"]);
                     }
                     if args
@@ -3194,16 +3279,18 @@ async fn create_undo(
         true,
     )
     .await?;
-    println!(
-        "{id}: {} actors, {} failed; no cross-actor consistency",
-        actor_count,
-        failures.len()
-    );
-    for note in key_notes {
-        println!("{note}");
-    }
-    if let Some(note) = needs_newer_note(format, previous_format.as_ref()) {
-        println!("{note}");
+    if !scheduled {
+        println!(
+            "{id}: {} actors, {} failed; no cross-actor consistency",
+            actor_count,
+            failures.len()
+        );
+        for note in key_notes {
+            println!("{note}");
+        }
+        if let Some(note) = needs_newer_note(format, previous_format.as_ref()) {
+            println!("{note}");
+        }
     }
     ensure!(
         failures.is_empty() || undo_fence.is_some(),

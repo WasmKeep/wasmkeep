@@ -6,6 +6,10 @@
 
 ### Added
 
+- [Schedule a backup](../deploy/backup-and-restore.md#schedule-a-backup)
+  daily or every few hours. The timer checks the full copy in the archive
+  and reports the last verified time. Retention is optional.
+
 - Operators can [limit each app](../deploy/several-apps.md) on a node.
   Set its request rate and burst, guest and SQLite CPU per event, and the
   number of SQLite calls at once. Metrics show limits, refusals and waits.

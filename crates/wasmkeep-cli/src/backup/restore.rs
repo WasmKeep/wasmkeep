@@ -533,7 +533,15 @@ async fn verify_run(
     reading.restoring = keys.only.map(|only| only.app.to_owned());
     let bodies = files::Bodies::Unread;
     let run = verify_read(
-        &reading, archive, ap, id, run, None, bodies, partial, false, lanes,
+        &reading,
+        archive,
+        ap,
+        id,
+        run,
+        None,
+        bodies,
+        Check::Restore { partial },
+        lanes,
     )
     .await?;
     Ok((run, reading))
@@ -1610,7 +1618,7 @@ async fn execute_in(
                         endpoint: args.endpoint.clone() };
                     let fence_bytes = read(target, &fence, META_MAX).await?;
                     lanes.step("backing up the state it replaces", 0, 0);
-                    let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), known.as_ref(), lanes).await?;
+                    let undo = create_run(&create_args, target, tp, archive, ap, Creation::Undo(&fence_bytes), known.as_ref(), lanes).await?;
                     verify_undo(archive, ap, &undo, args.force, &undo_keys, lanes).await?;
                     journal["before_restore"] = json!(undo);
                     if known.is_some() { journal["undo_files"] = json!("read"); }
