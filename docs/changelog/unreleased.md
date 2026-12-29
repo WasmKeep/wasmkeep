@@ -112,7 +112,7 @@
 
 - **`wasmkeep app delete` could delete objects of an app that was created again meanwhile,** if it stood still, as on a
   laptop that sleeps, or ran beside a second `app delete` and a `deploy --recreate`. It now deletes in rounds of 20 s at
-  most, each after a new look at the app, and `--recreate` waits until 41 s after the last round began. A `--recreate` of 0.25 or
+  most, each after a new look at the app, and `--recreate` waits until 41 s after the last round began (it is written down under `probe/delete/`). A `--recreate` of 0.25 or
   older does not wait: do not run one beside an `app delete`.
 
 - **Commands tell which nodes run by the bucket's clock,** and no more by the clock of the machine they run on. With

@@ -975,7 +975,7 @@ impl ObjectStore for Meanwhile {
             && !self.done.swap(true, Ordering::SeqCst)
         {
             // Stamps are whole seconds on a real bucket; here the body differs.
-            app_ref(&self.inner).announce_change().await.unwrap();
+            app_ref(&self.inner).begin_round().await.unwrap();
         }
         self.inner.put_opts(p, b, o).await
     }
@@ -1078,9 +1078,9 @@ async fn a_delete_leaves_alone_an_app_created_again_before_its_listing() {
     }
 }
 
-/// `deploy --recreate` waits out the change marker, which an `app delete`
-/// writes anew before each round of its deletes, as it waits out the
-/// tombstone; and it looks at the marker once more before it takes the
+/// `deploy --recreate` waits out the mark that an `app delete` writes
+/// before each round of its deletes, as it waits out the tombstone; and
+/// it looks at the mark once more before it takes the
 /// tombstone away.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recreate_waits_for_a_delete_that_is_at_work() {
@@ -1090,7 +1090,7 @@ async fn a_recreate_waits_for_a_delete_that_is_at_work() {
     let app = app_ref(&inner);
     // The tombstone is old enough; a round of another `app delete` begins.
     tokio::time::sleep(Duration::from_millis(3_500)).await;
-    app.announce_change().await.unwrap();
+    app.begin_round().await.unwrap();
     let too_soon = app.recreate(Duration::from_secs(2)).await.unwrap_err();
     assert!(
         too_soon.to_string().contains("may still land"),

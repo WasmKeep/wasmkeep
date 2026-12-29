@@ -2090,7 +2090,7 @@ async fn the_late_listings_of_a_delete_are_due_by_the_buckets_clock() {
 /// A round of an app's deletes sends none later than 20 s after it began, on
 /// a clock that counts the time the machine slept: a command that stood
 /// still after its look at the tombstone deletes nothing of an app that was
-/// created again meanwhile. Each round begins with the change marker, which
+/// created again meanwhile. Each round begins with a mark, which
 /// `--recreate` waits out.
 #[tokio::test]
 async fn a_delete_that_stood_still_sends_nothing_after_its_round() {
@@ -2108,8 +2108,7 @@ async fn a_delete_that_stood_still_sends_nothing_after_its_round() {
     put("state/acme/shop/owners/c/n", "x").await;
     let keys = app.app_keys().await.unwrap();
     assert_eq!(keys.len(), 2);
-    let marker = app.marker_seen().await.unwrap();
-    assert!(marker.is_none());
+    assert!(app.round_seen().await.unwrap().is_none());
 
     // Each look at the clock is 21 s after the one before.
     let looks = AtomicU64::new(0);
@@ -2119,7 +2118,7 @@ async fn a_delete_that_stood_still_sends_nothing_after_its_round() {
     let refused = done.await.unwrap_err().to_string();
     assert!(refused.contains("what is left stays"), "{refused}");
     assert_eq!(app.app_keys().await.unwrap(), keys);
-    assert!(app.marker_seen().await.unwrap().is_some());
+    assert!(app.round_seen().await.unwrap().is_some());
 
     // In time, all of them go; and not once the tombstone is another.
     let steady = || 1_000;

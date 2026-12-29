@@ -1632,6 +1632,7 @@ app's actor state is under its own root, `state/<tenant>/<app>/` (written
 | `cluster/migration`, `cluster/migrated/<tenant>`, `cluster/removed/<tenant>` | Left by the one-time move of the bucket's data to 0.4.0 ([how](upgrading-before-0.15.md)) | By `cluster migrate` of 0.4 to 0.8; read only since |
 | `R leases/<class>/<name>` | One small marker per actor, left by nodes up to 0.9 | No longer; nodes ignore them |
 | `probe/` | The object a node's start check writes to test conditional writes, and the one a command writes under `probe/clock/` to read the bucket's clock | Deleted right after |
+| `probe/delete/<tenant>/<app>` | When `app delete` last began to delete objects of that app; `deploy --recreate` waits for it | By `app delete`; one small object that stays |
 | `diagnose/` | Scratch objects of `wasmkeep cluster diagnose` ([buckets](buckets.md)) | Deleted when the run ends |
 
 An app backup excludes `usage/`. A restore leaves any saved usage at the

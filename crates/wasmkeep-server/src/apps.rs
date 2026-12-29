@@ -238,8 +238,8 @@ struct Deleted {
     body: String,
     /// The tombstone's stamp and version.
     seen: object_store::ObjectMeta,
-    /// The change marker's, if there is one.
-    marker: Option<object_store::ObjectMeta>,
+    /// The latest round of deletes of an `app delete`, if there was one.
+    round: Option<object_store::ObjectMeta>,
 }
 
 /// Where an app lives in the bucket.
@@ -739,12 +739,34 @@ impl AppRef {
         Ok(done)
     }
 
-    /// The change marker's stamp and version (`None`: absent): what an `app
-    /// delete` writes anew before each round of deletes, and `--recreate`
+    /// Where an `app delete` says that a round of its deletes begins. Outside the app, beside
+    /// the clock probes: no listing of the app has it, and nothing else writes it (the app's
+    /// change marker is written by `--recreate` itself, when it draws a new data key). It
+    /// stays, one small object for each name that was deleted.
+    fn round_key(&self) -> StorePath {
+        StorePath::from(format!(
+            "{}probe/delete/{}/{}",
+            self.prefix, self.tenant, self.app
+        ))
+    }
+
+    /// Says that a round of deletes begins, with a new body each time: what `--recreate`
     /// waits out.
-    async fn marker_seen(&self) -> Result<Option<object_store::ObjectMeta>, DeployError> {
-        let marker = self.path(wasmkeep_cluster::app_changed::MARKER);
-        match self.store.head(&marker).await {
+    ///
+    /// # Errors
+    /// The bucket.
+    pub async fn begin_round(&self) -> Result<(), DeployError> {
+        let body = format!("{}\n", wasmkeep_cluster::control::new_request_id());
+        self.store
+            .put(&self.round_key(), PutPayload::from(body.into_bytes()))
+            .await
+            .map(drop)
+            .map_err(provider)
+    }
+
+    /// The stamp and version of the latest round of deletes (`None`: there was none).
+    async fn round_seen(&self) -> Result<Option<object_store::ObjectMeta>, DeployError> {
+        match self.store.head(&self.round_key()).await {
             Ok(meta) => Ok(Some(meta)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(provider(e)),
@@ -780,13 +802,11 @@ impl AppRef {
         };
         let written = stamp_ms(&seen);
         let served = self.name();
-        // An `app delete` writes the change marker anew before each round of
-        // its deletes, and sends none of that round later than half of `late`
+        // An `app delete` writes this anew before each round of its
+        // deletes, and sends none of that round later than half of `late`
         // after: so none of them falls into the app that begins here.
-        let marker = self.marker_seen().await?;
-        let written = marker
-            .as_ref()
-            .map_or(written, |m| written.max(stamp_ms(m)));
+        let round = self.round_seen().await?;
+        let written = round.as_ref().map_or(written, |m| written.max(stamp_ms(m)));
         let last = self
             .heartbeats_stored(&served)
             .await?
@@ -814,7 +834,7 @@ impl AppRef {
                  finish removing it, then --recreate",
             ));
         }
-        Ok(Some(Deleted { body, seen, marker }))
+        Ok(Some(Deleted { body, seen, round }))
     }
 
     /// How a deleted app that was encrypted stands, whose data keys the keys given open;
@@ -958,7 +978,7 @@ impl AppRef {
     /// # Errors
     /// Something is left (run `app delete` again), too soon, or the bucket.
     pub async fn recreate(&self, late: Duration) -> Result<bool, DeployError> {
-        let Some(Deleted { body, seen, marker }) = self.check_recreate(late).await? else {
+        let Some(Deleted { body, seen, round }) = self.check_recreate(late).await? else {
             return Ok(false);
         };
         // The old life's floor, or none, stays under `formats/`, and leases of
@@ -988,19 +1008,18 @@ impl AppRef {
             .await
             .map_err(provider)?;
         // The last look before the tombstone goes: an `app delete` that began a round of
-        // deletes since the check above has written the change marker anew, and reads the
-        // tombstone after that.
+        // deletes since the check above has said so, and reads the tombstone after that.
         let same = |a: &object_store::ObjectMeta, b: &object_store::ObjectMeta| {
             a.e_tag == b.e_tag && a.last_modified == b.last_modified
         };
-        let still = match (&self.marker_seen().await?, &marker) {
+        let still = match (&self.round_seen().await?, &round) {
             (Some(now), Some(then)) => same(now, then),
             (None, None) => true,
             _ => false,
         };
         if !still {
             return Err(DeployError::Refused(format!(
-                "{}: an `app delete` of it is at work (its change marker moved while --recreate \
+                "{}: an `app delete` of it is at work (it began to delete while --recreate \
                  checked): it is still deleted. Run this again once that command has ended",
                 self.name()
             )));

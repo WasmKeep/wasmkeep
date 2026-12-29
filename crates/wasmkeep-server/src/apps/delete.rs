@@ -15,7 +15,7 @@ use super::DeployError;
 const ROUNDS: usize = 10;
 
 /// How long after a look at the app's tombstone its deletes are still sent:
-/// half of what `deploy --recreate` waits after the change marker that the
+/// half of what `deploy --recreate` waits after the mark that the
 /// look began with ([`LATE_WRITES`]). Counted on a clock that goes on while
 /// the machine sleeps.
 const ROUND: Duration = Duration::from_secs(20);
@@ -283,10 +283,10 @@ pub async fn delete_app_through(
 }
 
 /// Deletes `keys`, as listed under a tombstone that read `tombstone`, in
-/// rounds that a `deploy --recreate` cannot fall into. Each round writes the
-/// app's change marker anew, which `--recreate` waits [`LATE_WRITES`] after
+/// rounds that a `deploy --recreate` cannot fall into. Each round writes a
+/// mark ([`super::AppRef::begin_round`]), which `--recreate` waits [`LATE_WRITES`] after
 /// and looks at once more before it takes the tombstone away; then reads the
-/// tombstone; then sends deletes for [`ROUND`] from before the marker's
+/// tombstone; then sends deletes for [`ROUND`] from before the mark's
 /// write, by `steady`, a clock that counts the time a machine sleeps. So a
 /// command that stood still, for a minute or a night, sends nothing into an
 /// app that was created again meanwhile.
@@ -294,7 +294,7 @@ pub async fn delete_app_through(
 /// What is left: a command that stands still between its look at the clock
 /// and the one request after it, a request that reaches the bucket much
 /// later than it was sent, and a `--recreate` of a version that does not
-/// wait for the marker, within [`ROUND`] of a look.
+/// wait for the mark, within [`ROUND`] of a look.
 pub(super) async fn delete_listed(
     app: &super::AppRef,
     once: &dyn ObjectStore,
@@ -307,8 +307,8 @@ pub(super) async fn delete_listed(
     let (mut rest, mut idle) = (keys, 0);
     while !rest.is_empty() {
         let began = steady();
-        app.announce_change().await?;
-        // A `--recreate` between its last look at the marker and its delete
+        app.begin_round().await?;
+        // A `--recreate` between its last look at the mark and its delete
         // of the tombstone gets this long to end.
         tokio::time::sleep(settle.min(ROUND / 4)).await;
         ensure!(

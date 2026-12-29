@@ -807,23 +807,26 @@ after a second `app delete` had finished the work. The first command then delete
 the new app, and its `recreated` marker.
 
 - **A round of deletes.** The command lists as before. Then, for what it listed, in rounds: it
-  writes the app's change marker anew, waits a moment, reads the tombstone, which must be the
-  one it began with, and sends deletes for at most 20 s from before the marker's write. The 20 s
+  writes a mark, `probe/delete/<tenant>/<app>`, anew, waits a moment, reads the tombstone, which
+  must be the one it began with, and sends deletes for at most 20 s from before the mark's write.
+  The mark is a key of its own, not the app's change marker: `--recreate` writes that one itself
+  when it draws a new data key for an encrypted app, and would take its own write for a delete
+  at work. The mark stays, one small object for each name that was deleted. The 20 s
   are counted on a clock that goes on while the machine sleeps, asked right before each request;
   the requests go through a client that sends none twice, and one without an answer by then is
   given up. Three rounds in a row without one delete answered end the command.
-- **`--recreate` waits for the marker.** It is ready 41 s after the latest of the tombstone,
-  the app's stored heartbeats and now the change marker, by the bucket's clock, and it reads the
-  marker once more right before its one delete of the tombstone: moved, it stops, and the app is
+- **`--recreate` waits for the mark.** It is ready 41 s after the latest of the tombstone,
+  the app's stored heartbeats and now this mark, by the bucket's clock, and it reads the
+  mark once more right before its one delete of the tombstone: moved, it stops, and the app is
   still deleted. So a round that began before that last look is over before the tombstone goes,
   and one that begins after it finds the tombstone gone.
 - **`recreated` stays.** A delete leaves it, as the tombstone and the change marker; the next
   `--recreate` writes over it. An app that holds nothing else counts as empty.
 
 **What is left.** A command that stands still between its look at the clock and the one
-request after it, or a `--recreate` that does between its last look at the marker and its
+request after it, or a `--recreate` that does between its last look at the mark and its
 delete, for longer than the moment the other waits. A request that reaches the bucket long
-after it was sent. And a `--recreate` of 0.25 or earlier, which does not wait for the marker:
+after it was sent. And a `--recreate` of 0.25 or earlier, which does not wait for the mark:
 beside it only the 20 s hold. Closing these needs deletes that take a condition, which not
 every bucket has, or a lock that both commands hold.
 

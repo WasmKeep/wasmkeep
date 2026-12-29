@@ -1492,7 +1492,9 @@ impl ObjectStore for AtSwap {
             });
         }
         let mut got = self.inner.get_opts(p, o).await?;
-        if self.old_tombstone && p.as_ref() == "apps/default/shop/deleted" {
+        // The whole delete was long ago: its tombstone, and its last round of deletes.
+        let delete = ["apps/default/shop/deleted", "probe/delete/default/shop"];
+        if self.old_tombstone && delete.contains(&p.as_ref()) {
             got.meta.last_modified -= Duration::from_secs(120);
         }
         Ok(got)

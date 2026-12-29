@@ -1160,6 +1160,8 @@ fn app_delete_removes_both_prefixes_and_keeps_the_tombstone() {
             // The change marker stays with the tombstone.
             "p/apps/acme/legacy/changed",
             "p/apps/acme/legacy/deleted",
+            // When it last deleted: what `deploy --recreate` waits after.
+            "p/probe/delete/acme/legacy",
             "p/state/acme/other/owners/c/n",
             "p/usage/acme/legacy/2026-12-27/n-00000000000000000000000000000001",
         ]
