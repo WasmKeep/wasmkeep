@@ -539,7 +539,7 @@ struct ServiceInner {
     /// Kept so new class versions can be linked (`replace_class`).
     linker: Linker<ActorHost>,
     runtime: Runtime,
-    component_cache: Option<ComponentCache>,
+    component_cache: std::sync::RwLock<Option<ComponentCache>>,
     mailboxes: Mailboxes<ActorState>,
     alarms: AlarmHandle,
     cluster: Option<Arc<Cluster>>,
@@ -776,9 +776,24 @@ impl ActorService {
         &self.inner.runtime
     }
 
-    /// The node's cache of compiled components ([`ActorConfig::component_cache`]).
-    pub(crate) fn component_cache(&self) -> Option<&ComponentCache> {
-        self.inner.component_cache.as_ref()
+    /// Protect a candidate version alongside the one still serving.
+    pub(crate) fn next_component_cache(&self) -> Option<ComponentCache> {
+        read_lock(&self.inner.component_cache)
+            .as_ref()
+            .map(ComponentCache::for_version)
+    }
+
+    /// Only release the previous version after a successful swap. Another
+    /// update may already have installed a different version.
+    pub(crate) fn installed_components(&self, seq: u64, cache: Option<ComponentCache>) {
+        let _classes = read_lock(&self.inner.classes);
+        if self.deploy_seq() == seq {
+            *self
+                .inner
+                .component_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = cache;
+        }
     }
 
     /// The rule the front door sees for an actor, to refuse early: the

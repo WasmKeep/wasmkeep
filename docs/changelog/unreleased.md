@@ -209,3 +209,15 @@
   changes nothing. Use the command of 0.26 for it: an older one still creates the app without a
   new data key. Did you do this with 0.22 to 0.25?
   [Two commands close it](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again).
+
+- `--cache-dir` removed the compiled component of an app that never changes before those of apps deployed later, also while it was
+  running, so the next start compiled it again. What the node runs now stays, and what is used is not old (#1122).
+
+- `wasmkeep map check`, `map repair` and the commands for jobs could end with `this node has not yet checked whether its app was
+  deleted` seconds after a node had started. Another node takes the call now, or the command waits (#1134).
+
+- Two reads of a node's lease that crossed while another node fenced it were logged and counted as old answers of the bucket.
+  They no longer are; what a node decides has not changed (#1136).
+
+- `wasmkeep state seal` and `state give-up-sealing` could wait without end while they put the mark of an encrypted app back.
+  Each try has a limit now, and the message says how to look and what to run (#1142).

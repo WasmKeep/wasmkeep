@@ -79,10 +79,14 @@ impl ActorService {
         config.deploy_seq = snapshot.current.seq;
         let scheduler = if let Some(bytes) = scheduler_bytes {
             let compiled = match config.component_cache.clone() {
-                Some(cache) => tokio::task::spawn_blocking(move || cache.get_or_compile(bytes))
-                    .await
-                    .map_err(|e| Error::Config(format!("compiling the platform scheduler: {e}")))
-                    .and_then(|result| result.map_err(Error::from)),
+                Some(cache) => {
+                    tokio::task::spawn_blocking(move || cache.get_or_compile_shared(bytes))
+                        .await
+                        .map_err(|e| {
+                            Error::Config(format!("compiling the platform scheduler: {e}"))
+                        })
+                        .and_then(|result| result.map_err(Error::from))
+                }
                 None => Err(Error::Config(
                     "a deployed scheduler requires a component cache".into(),
                 )),
@@ -611,7 +615,7 @@ impl ActorService {
                 alarms: alarms.clone(),
                 linker,
                 runtime: factory_runtime,
-                component_cache: config.component_cache,
+                component_cache: std::sync::RwLock::new(config.component_cache),
                 cluster,
                 deploy_seq: std::sync::atomic::AtomicU64::new(config.deploy_seq),
                 deploy_wakeup: Arc::new(tokio::sync::Notify::new()),

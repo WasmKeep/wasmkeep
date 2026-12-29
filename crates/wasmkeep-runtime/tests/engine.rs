@@ -381,16 +381,27 @@ fn cache_misses_prune_without_invalidating_loaded_components() {
     let runtime = small_runtime();
     let cache = ComponentCache::new(runtime.clone(), dir.path()).unwrap();
     let wasm = answer_wasm();
+    // A hit in the current version must outlive the one that wrote it.
+    cache.for_version().get_or_compile(&wasm).unwrap();
     let loaded = cache.get_or_compile(&wasm).unwrap();
     let path = cache.path_for(&wasm);
-    // Extend the cached file sparsely to the byte limit. A second artifact
-    // then evicts it; the component already loaded must remain executable.
+    // The loaded component alone fills the cache. Serve the second
+    // component without storing it, even though it is newer.
     let file = std::fs::File::options().write(true).open(&path).unwrap();
     file.set_len(1024 * 1024 * 1024).unwrap();
     file.set_modified(SystemTime::now() - Duration::from_secs(10))
         .unwrap();
     drop(file);
     let other = wat::parse_str(ANSWER_WAT.replace("i32.const 42", "i32.const 7")).unwrap();
+    let second = cache.clone().get_or_compile(&other).unwrap();
+    assert!(path.exists());
+    assert!(!cache.path_for(&other).exists());
+    assert_eq!(call_run(&runtime, &second), 7);
+    assert_eq!(call_run(&runtime, &loaded), 42);
+    // Once this version retires, pruning may evict its file. Even a
+    // component still held by a finishing request remains executable.
+    drop(cache);
+    let cache = ComponentCache::new(runtime.clone(), dir.path()).unwrap();
     cache.get_or_compile(&other).unwrap();
     assert!(!path.exists());
     assert_eq!(call_run(&runtime, &loaded), 42);

@@ -665,10 +665,10 @@ pub(crate) struct Metrics {
     pub(crate) node_lease_conflicts: Family<AtomicU64>,
     /// Node lease reads made to judge an ownership record that returned a
     /// body behind the newest known state (ADR 0020, lease reads): read
-    /// again. Includes live bodies read across a fence of the same instance
-    /// and date, as well as older or superseded bodies.
+    /// again. Excludes live bodies read across a fence of the same instance
+    /// and date.
     pub(crate) lease_reads_behind: AtomicU64,
-    /// Judgements where every read was such a body: refused for now.
+    /// Judgements refused after all reads fell behind, at least one stale.
     pub(crate) lease_reads_stale: AtomicU64,
     /// Newest lease bodies replaced by an older one after no read
     /// confirmed them for ttl plus grace.

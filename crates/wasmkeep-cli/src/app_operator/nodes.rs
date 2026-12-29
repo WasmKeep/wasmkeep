@@ -146,6 +146,20 @@ struct JobWait<'a> {
     publishing: &'a dyn Fn(),
 }
 
+/// Older nodes could claim before checking for app deletion. This one
+/// refusal precedes execution. Leave other failures (including an unknown
+/// outcome) alone, especially for repair and manual job runs.
+fn completed(called: Called) -> Option<Carried<Called>> {
+    match &called {
+        Called::Failed(why)
+            if why == "this node has not yet checked whether its app was deleted" =>
+        {
+            None
+        }
+        _ => Some(Carried::Plain(called)),
+    }
+}
+
 impl Asked<'_> {
     /// Asks every node, and gives what they answered: once each live one has, and the
     /// call's answer is there if a node took it, or at `until`. The request's objects are
@@ -222,7 +236,7 @@ impl Asked<'_> {
             for (node, answer) in &mut answered {
                 if let Some(called) = answer.called.take() {
                     let called = self.asker.read(&key, node, asked, called).await;
-                    answer.called = Some(Carried::Plain(called));
+                    answer.called = completed(called);
                 }
             }
         }
@@ -269,9 +283,7 @@ impl Asked<'_> {
                     if job.is_some()
                         && let (Some(asked), Some(called)) = (&ask.call, answer.called.take())
                     {
-                        answer.called = Some(Carried::Plain(
-                            self.asker.read(key, node, asked, called).await,
-                        ));
+                        answer.called = completed(self.asker.read(key, node, asked, called).await);
                     }
                     answered.insert(node.to_owned(), answer);
                 }
@@ -468,6 +480,84 @@ mod tests {
                 .to_string()
                 .into_bytes(),
         )
+    }
+
+    #[tokio::test]
+    async fn an_older_nodes_startup_refusal_leaves_the_call_for_retry() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let root = StateRoot::new("", "acme", "shop");
+        let keys = ObjectStoreBucket::new(Arc::clone(&store), "");
+        let asker = Asker::new(&store, &root, vec![]);
+        let asked = Asked {
+            keys: &keys,
+            root: &root,
+            run: "startup".into(),
+            app: "acme/shop",
+            bucket: "s3://test",
+            asker: &asker,
+        };
+        let nodes = [node("worker")];
+        let why = "this node has not yet checked whether its app was deleted";
+        for call in [
+            Call::Map {
+                map: "counts".into(),
+                op: "check".into(),
+                body: vec![],
+            },
+            Call::Map {
+                map: "counts".into(),
+                op: "repair".into(),
+                body: vec![],
+            },
+        ] {
+            for reason in [why, "the app was deleted"] {
+                let respond = async {
+                    let (key, _) = request(&keys, &root).await;
+                    keys.put_body(
+                        &asks::answer_key(&key, "worker"),
+                        answer(7, Some(Called::Failed(reason.into()))).encode(),
+                    )
+                    .await
+                    .unwrap();
+                };
+                let command = asked.ask(&nodes, 7, &[], Some(call.clone()), Instant::now() + WAIT);
+                let (result, ()) = tokio::join!(command, respond);
+                let expected =
+                    (reason != why).then(|| Carried::Plain(Called::Failed(reason.into())));
+                assert_eq!(result.unwrap()["worker"].called, expected);
+            }
+        }
+
+        let call = JobCall::Run {
+            name: "nightly".into(),
+            request_id: "same-id".into(),
+        };
+        let respond = async {
+            let (first, ask) = request(&keys, &root).await;
+            keys.put_body(
+                &asks::answer_key(&first, "worker"),
+                answer(7, Some(Called::Failed(why.into()))).encode(),
+            )
+            .await
+            .unwrap();
+            loop {
+                let (key, retry) = request(&keys, &root).await;
+                if key != first {
+                    assert_eq!(retry.deploy, ask.deploy);
+                    assert_eq!(retry.call, ask.call);
+                    keys.put_body(
+                        &asks::answer_key(&key, "worker"),
+                        answer(7, Some(success(7, "nightly"))).encode(),
+                    )
+                    .await
+                    .unwrap();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (result, ()) = tokio::join!(asked.job(&nodes, 7, call, &|| {}), respond);
+        assert_eq!(result.unwrap()["job"]["name"], "nightly");
     }
 
     #[tokio::test]

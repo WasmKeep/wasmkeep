@@ -441,7 +441,8 @@ impl AppRef {
         // would hold back events and lease renewals queued behind it. This
         // follower waits for it, so the swap still comes after it.
         let runtime = service.runtime().clone();
-        let cache = service.component_cache().cloned();
+        let candidate = service.next_component_cache();
+        let cache = candidate.clone();
         let compile = move |wasm: &[u8]| match &cache {
             Some(cache) => cache.get_or_compile(wasm),
             None => runtime.compile(wasm),
@@ -477,6 +478,7 @@ impl AppRef {
                     DeployError::Invalid(name, e.to_string())
                 }
             })?;
+        service.installed_components(current.seq, candidate);
         service.set_expiry(&expire);
         tracing::info!(version = %current.version, seq = current.seq, "now running the deployed version");
         Ok(true)

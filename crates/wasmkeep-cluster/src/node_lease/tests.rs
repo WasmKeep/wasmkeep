@@ -2737,6 +2737,54 @@ fn a_lease_gone_for_the_window_is_kept() {
     assert!(off.is_empty());
 }
 
+#[test]
+fn only_crossings_exhaust_the_same_reads_without_reporting_a_stale_bucket() {
+    use crate::lease::tests::{At, Mem, run};
+    use std::sync::{Arc, Mutex};
+    let mem = Mem::default();
+    let t = std::cell::Cell::new(100_000);
+    let held = NodeLeaseObject {
+        state: NodeState::Fenced,
+        instance: Some("i".into()),
+        written_at_ms: 90_000,
+    };
+    let live = NodeLeaseObject {
+        state: NodeState::Live,
+        ..held.clone()
+    };
+    let older = NodeLeaseObject {
+        written_at_ms: live.written_at_ms - 1,
+        ..live.clone()
+    };
+    mem.overwrite("nodes/b", Some(&live.encode()));
+    for old_reads in 0..=BEHIND_READS {
+        if old_reads != 0 {
+            *mem.serve_stale.borrow_mut() =
+                Some(("nodes/b".into(), older.encode(), old_reads as u32));
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let reads = NewestReads::new().with_report(move |e| seen.lock().unwrap().push(e.clone()));
+        reads.observe("b", &held, &cfg());
+        let owners =
+            Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg()).with_reads(Arc::new(reads));
+        assert!(matches!(run(owners.read_lease("b")), LeaseRead::Stale));
+        assert_eq!(owners.reads().newest("b"), Some(held.clone()));
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, ReadEvent::Behind { .. }))
+                .count(),
+            BEHIND_READS
+        );
+        assert_eq!(
+            events.contains(&ReadEvent::Exhausted { node: "b".into() }),
+            old_reads != 0
+        );
+    }
+}
+
 /// A stale read of a predecessor's body never frees a record its
 /// current instance holds, once this process has read that instance's
 /// lease: b's i1 stopped cleanly long ago, b runs as i2 and holds the

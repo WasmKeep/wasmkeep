@@ -1800,3 +1800,41 @@ async fn polled_check<B: Bucket, C: Clock>(
         }
     }
 }
+
+/// The heartbeat and ownership reads can finish in either order. Reporting
+/// a crossing must never allow the late live read to undo a fence.
+#[test]
+fn a_live_read_and_its_fence_in_either_order() {
+    use wasmkeep_cluster::node_lease::BehindReason;
+    let config = LeaseConfig::default_safe();
+    let live = NodeLeaseObject {
+        instance: Some("i".into()),
+        written_at_ms: 1_000,
+        state: NodeState::Live,
+    };
+    let fence = NodeLeaseObject {
+        state: NodeState::Fenced,
+        ..live.clone()
+    };
+    for fence_first in [false, true] {
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let seen = reported.clone();
+        let reads = NewestReads::new().with_report(move |event| {
+            if let ReadEvent::Behind { reason, .. } = event {
+                seen.lock().unwrap_or_else(|p| p.into_inner()).push(*reason);
+            }
+        });
+        if fence_first {
+            reads.observe("b", &fence, &config);
+        }
+        assert_eq!(reads.behind("b", &live, 10, &config), fence_first);
+        reads.observe("b", &fence, &config);
+        assert!(!reads.behind("b", &fence, 11, &config));
+        assert_eq!(reads.newest("b").as_ref(), Some(&fence));
+        let expected = fence_first.then_some(BehindReason::FenceCrossing);
+        assert_eq!(
+            *reported.lock().unwrap_or_else(|p| p.into_inner()),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+}

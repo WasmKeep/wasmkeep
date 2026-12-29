@@ -337,14 +337,15 @@ async fn start_runtime(
     config.limits = deployed.limits;
     config.assets = deployed.assets;
     config.assets_cache = shared.assets_cache.clone();
-    config.component_cache = Some(shared.cache.clone());
+    let cache = shared.cache.for_version();
+    config.component_cache = Some(cache.clone());
     config.expire_after_idle = deployed
         .expire
         .iter()
         .map(|(c, s)| (c.clone(), std::time::Duration::from_secs(*s)))
         .collect();
     if let Some(front) = deployed.front {
-        let cache = shared.cache.clone();
+        let cache = cache.clone();
         let wasm = front.wasm;
         let component = tokio::task::spawn_blocking(move || cache.get_or_compile(&wasm))
             .await
@@ -393,7 +394,6 @@ async fn start_runtime(
     // Compiled on a blocking thread: the other apps of this process serve
     // on this runtime meanwhile, and a component embedding a JavaScript
     // engine takes seconds to compile on a cache miss.
-    let cache = shared.cache.clone();
     let classes = tokio::task::spawn_blocking(move || {
         let mut classes = Vec::new();
         for (class, wasm) in deployed.classes {

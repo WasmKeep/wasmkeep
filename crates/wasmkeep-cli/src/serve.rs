@@ -968,6 +968,7 @@ fn serve_on(
             config.limits = deployed.limits;
             config.assets = deployed.assets;
             config.assets_cache = wasmkeep_server::assets::Cache::new(args.assets_cache_bytes);
+            let cache = cache.for_version();
             config.component_cache = Some(cache.clone());
             config.expire_after_idle = deployed
                 .expire

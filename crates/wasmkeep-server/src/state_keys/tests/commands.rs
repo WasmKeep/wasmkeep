@@ -2126,6 +2126,35 @@ async fn a_slow_answer_does_not_keep_the_mark_from_going_back() {
     assert!(back > 5, "{back}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn sealing_an_encrypted_app_bounds_a_stalled_mark_repair() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    put_at(&app, FLOOR, &floor::encode(NEXT)).await;
+    let remark = Arc::new(StalledRemark {
+        sealed: body_of(&app, CURRENT).await.unwrap(),
+        attempts: 0.into(),
+        hang_count: usize::MAX,
+        landed: false,
+        slow_unmark: false,
+    });
+    let raced = raced(&app, |plan| plan.remark = Some(remark.clone())).await;
+    let operator =
+        Operator::new(Arc::new(Meanwhile(raced)), "prod", "acme", "shop").with_built(NEXT);
+    let err = tokio::time::timeout(
+        Duration::from_secs(36),
+        operator.seal(&keys, &keys[0], Wait::none()),
+    )
+    .await
+    .expect("the repair must have its own timeout")
+    .unwrap_err();
+    assert!(matches!(err, OperateError::MarkMayBeOff(_)), "{err}");
+    assert!(err.to_string().contains("state status"));
+    assert!(err.to_string().contains("state seal"));
+    assert!(remark.attempts.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
 /// A store with no request timeout must not hide the recovery outcome forever.
 #[tokio::test(start_paused = true)]
 async fn stalled_mark_restoration_is_bounded_and_reports_uncertainty() {
@@ -2161,6 +2190,8 @@ async fn stalled_mark_restoration_is_bounded_and_reports_uncertainty() {
             assert_eq!(after.marked().await, Ok(Marked::Sealed));
         } else {
             assert!(matches!(result, OperateError::MarkMayBeOff(_)), "{result}");
+            assert!(result.to_string().contains("mark may be off"), "{result}");
+            assert!(!result.to_string().contains("Nothing written"), "{result}");
             assert!(result.to_string().contains("state status"));
             assert!(result.to_string().contains("`wasmkeep state seal` again"));
             assert_eq!(after.marked().await, Ok(Marked::Never));
